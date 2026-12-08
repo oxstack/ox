@@ -85,6 +85,8 @@ mod new_thread_route;
 ))]
 mod paired_terminal_smoke;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
+mod pairing_expiry;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
 mod pairing_open;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod preferences;
@@ -107,6 +109,8 @@ mod remote;
 mod rotation;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod route_picker;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod routine_tools;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod running;
 #[cfg(any(target_os = "ios", target_os = "android", test))]

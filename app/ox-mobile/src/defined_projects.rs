@@ -429,6 +429,21 @@ pub(crate) fn set_new_session(
     }
 }
 
+/// Validate an optional name for `Client::NewWorktree` (`ox/<name>`).
+pub(crate) fn normalize_worktree_name(raw: &str) -> Result<Option<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > 128 {
+        return Err("Worktree name must be 128 characters or fewer.".into());
+    }
+    if !trimmed.chars().any(|c| c.is_ascii_alphanumeric()) {
+        return Err("Give the worktree a name with a letter or digit in it.".into());
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
 fn repository(text: &str) -> Option<String> {
     Some(text.trim().to_owned()).filter(|r| !r.is_empty())
 }
@@ -1399,5 +1414,17 @@ mod tests {
             bad(|d| d.named = vec![("a".into(), "x".into()), (" a".into(), "y".into())])
                 .contains("two placement rules")
         );
+    }
+
+    #[test]
+    fn worktree_name_validation_matches_host_rules() {
+        assert_eq!(normalize_worktree_name(""), Ok(None));
+        assert_eq!(normalize_worktree_name("   "), Ok(None));
+        assert_eq!(
+            normalize_worktree_name(" feature-login "),
+            Ok(Some("feature-login".into()))
+        );
+        assert!(normalize_worktree_name("...").is_err());
+        assert!(normalize_worktree_name(&"x".repeat(129)).is_err());
     }
 }

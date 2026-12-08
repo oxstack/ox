@@ -648,7 +648,11 @@ pub(crate) fn new_scratch(client: PairedClient) -> io::Result<PathBuf> {
 
 /// Ask the paired host for a Git worktree of `project`, started from its committed
 /// `HEAD`. The path it returns is an ordinary checkout for the next subscribe.
-pub(crate) fn new_worktree(client: PairedClient, project: PathBuf) -> io::Result<PathBuf> {
+pub(crate) fn new_worktree(
+    client: PairedClient,
+    project: PathBuf,
+    name: Option<String>,
+) -> io::Result<PathBuf> {
     let mut link = Link::open(&client)?;
     if !link.directory.support.worktrees {
         return Err(io::Error::new(
@@ -662,7 +666,7 @@ pub(crate) fn new_worktree(client: PairedClient, project: PathBuf) -> io::Result
         &Client::NewWorktree {
             id: id.clone(),
             project,
-            name: None,
+            name,
         },
     )?;
     loop {

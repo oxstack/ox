@@ -1,21 +1,23 @@
 use super::{Mobile, Screen, button, keyboard, scroll};
 use crate::{
     arcade::{self, Palette, Tone},
-    keyboard_on_tap, project_memory,
+    keyboard_on_tap,
+    project_memory::{
+        self, EditDraft, EditStatus, EditTarget, KindChoice, ScopeChoice, SensitivityChoice,
+    },
 };
 use gpui::{
     AppContext as _, Context, Entity, EntityId, Focusable as _, IntoElement, ParentElement as _,
     Styled as _, Subscription, Task, Window, div, px, rgb,
 };
 use gpui_component::{
-    Disableable as _,
+    Disableable as _, Selectable as _,
     button::ButtonVariants as _,
-    input::{InputEvent, Textarea, TextareaState},
+    input::{Input, InputEvent, InputState, Textarea, TextareaState},
 };
 use ox_desk_core::host_protocol::Scope;
 use ox_host_web::client::{self, PairedClient};
-use project_memory::{EditDraft, EditStatus, EditTarget};
-use std::{collections::HashSet, io};
+use std::{collections::HashSet, io, path::PathBuf};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Pending {
@@ -29,15 +31,19 @@ enum Pending {
 struct Draft {
     text: Entity<TextareaState>,
     _subscription: Subscription,
+    tags: Entity<InputState>,
+    _tags_subscription: Subscription,
+    scope: ScopeChoice,
+    kind: KindChoice,
+    sensitivity: SensitivityChoice,
+    pin: bool,
     edit: Option<EditDraft>,
 }
 
-/// Project memory for the conversation that opened it.
+/// OX Memory screen state, scoped either to the conversation's project or all scopes on the host.
 ///
-/// The entries belong to one paired host and one `Scope`. `generation` is
-/// bumped when the screen is left or a request replaces an earlier one, and a
-/// reply is dropped unless the host, project and screen still match, so an
-/// answer for an earlier conversation is never shown.
+/// `generation` is bumped when the screen is left or a request replaces an earlier one, and a
+/// reply is dropped unless the host, scope, and screen still match.
 #[derive(Default)]
 pub(super) struct ProjectMemoryState {
     entries: Option<Vec<project_memory::Entry>>,
@@ -45,13 +51,28 @@ pub(super) struct ProjectMemoryState {
     pending: Option<Pending>,
     saved: bool,
     draft: Option<Draft>,
+    filter: Option<(Entity<InputState>, Subscription)>,
     pairing: Option<String>,
     scope: Option<Scope>,
+    all_scopes: bool,
+    back: Option<Screen>,
     generation: u64,
     request: Option<Task<()>>,
 }
 
 impl ProjectMemoryState {
+    pub(super) fn back_screen(&self) -> Screen {
+        self.back.unwrap_or(Screen::Conversation)
+    }
+
+    fn active_project(&self) -> Option<PathBuf> {
+        if self.all_scopes {
+            None
+        } else {
+            self.scope.as_ref().map(|scope| scope.project.clone())
+        }
+    }
+
     fn editing(&self, id: EntityId) -> bool {
         self.pending.is_none()
             && self
@@ -72,12 +93,15 @@ impl ProjectMemoryState {
         self.error = None;
         self.saved = false;
         self.draft = None;
+        self.filter = None;
         self.pairing = None;
         self.scope = None;
+        self.all_scopes = false;
+        self.back = None;
     }
 }
 
-/// Send a signed setting and return the host's projection for the project.
+/// Send a signed setting and return the host's memory projection.
 async fn project_memory(
     client: PairedClient,
     request: project_memory::Request,
@@ -88,6 +112,17 @@ async fn project_memory(
 }
 
 impl Mobile {
+    fn init_memory_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter memories"));
+        let subscription = cx.subscribe_in(&input, window, |_, _, event, _, cx| {
+            keyboard(event);
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
+        self.project_memory.filter = Some((input, subscription));
+    }
+
     /// Open memory for the conversation's own project.
     pub(super) fn open_project_memory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((client, scope)) = self.client.as_ref().zip(self.scope.clone()) else {
@@ -97,28 +132,59 @@ impl Mobile {
         self.navigate(Screen::ProjectMemory, window, cx);
         self.project_memory.reset();
         self.project_memory.scope = Some(scope);
+        self.project_memory.all_scopes = false;
+        self.project_memory.back = Some(Screen::Conversation);
         self.project_memory.pairing = Some(pairing);
+        self.init_memory_filter(window, cx);
+        self.refresh_project_memory(window, cx);
+    }
+
+    /// Open all-scopes OX Memory from Settings (no conversation required).
+    pub(super) fn open_host_memory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self.client.as_ref() else {
+            return;
+        };
+        let pairing = client.local_pairing_id().to_owned();
+        self.navigate(Screen::ProjectMemory, window, cx);
+        self.project_memory.reset();
+        self.project_memory.scope = None;
+        self.project_memory.all_scopes = true;
+        self.project_memory.back = Some(Screen::Settings);
+        self.project_memory.pairing = Some(pairing);
+        self.init_memory_filter(window, cx);
         self.refresh_project_memory(window, cx);
     }
 
     fn refresh_project_memory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(scope) = &self.scope {
-            self.request_project_memory(
-                project_memory::Request::Read {
-                    project: scope.project.clone(),
-                },
-                window,
-                cx,
-            );
+        let project = self.project_memory.active_project();
+        self.request_project_memory(project_memory::Request::Read { project }, window, cx);
+    }
+
+    fn set_memory_all_scopes(
+        &mut self,
+        all_scopes: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.project_memory.scope.is_none()
+            || self.project_memory.all_scopes == all_scopes
+            || self.project_memory.pending.is_some()
+            || self.project_memory.draft.is_some()
+        {
+            return;
         }
+        self.project_memory.all_scopes = all_scopes;
+        self.refresh_project_memory(window, cx);
     }
 
     fn memory_view_current(&self, generation: u64) -> bool {
         let state = &self.project_memory;
         self.screen == Screen::ProjectMemory
             && state.generation == generation
-            && state.scope.is_some()
-            && self.scope == state.scope
+            && state
+                .scope
+                .as_ref()
+                .is_none_or(|scope| self.scope.as_ref() == Some(scope))
             && self
                 .client
                 .as_ref()
@@ -151,7 +217,7 @@ impl Mobile {
         let text = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(2, 4)
-                .placeholder("Project note")
+                .placeholder("Memory note")
                 .default_value(initial)
         });
         let subscription = cx.subscribe_in(&text, window, |_, _, event, _, cx| {
@@ -160,9 +226,28 @@ impl Mobile {
                 cx.notify();
             }
         });
+        let tags = cx
+            .new(|cx| InputState::new(window, cx).placeholder("Tags, comma-separated (optional)"));
+        let tags_subscription = cx.subscribe_in(&tags, window, |_, _, event, _, cx| {
+            keyboard(event);
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
+        let default_scope = if state.scope.is_some() && !state.all_scopes {
+            ScopeChoice::Project
+        } else {
+            ScopeChoice::Global
+        };
         state.draft = Some(Draft {
             text,
             _subscription: subscription,
+            tags,
+            _tags_subscription: tags_subscription,
+            scope: default_scope,
+            kind: KindChoice::Preference,
+            sensitivity: SensitivityChoice::Private,
+            pin: false,
             edit: target.map(|base| EditDraft {
                 base,
                 review_required: false,
@@ -180,9 +265,7 @@ impl Mobile {
         cx: &mut Context<Self>,
     ) {
         let state = &mut self.project_memory;
-        let (Some(draft), Some(entries), Some(scope)) =
-            (&state.draft, state.entries.as_deref(), &state.scope)
-        else {
+        let (Some(draft), Some(entries)) = (&state.draft, state.entries.as_deref()) else {
             return;
         };
         if draft.edit.as_ref().map(|edit| &edit.base) != expected
@@ -201,16 +284,30 @@ impl Mobile {
                 return;
             }
         };
-        let project = scope.project.clone();
         let request = match expected {
             Some(target) if text == target.text => return,
             Some(target) => project_memory::Request::Edit {
-                project,
+                project: state.active_project(),
                 id: target.revision.id.clone(),
                 expected_seq: target.revision.seq,
                 text,
             },
-            None => project_memory::Request::Add { project, text },
+            None => {
+                let tags = project_memory::parse_tags(&draft.tags.read(cx).value());
+                let project = match draft.scope {
+                    ScopeChoice::Project => state.scope.as_ref().map(|s| s.project.clone()),
+                    ScopeChoice::Global | ScopeChoice::Host => state.active_project(),
+                };
+                project_memory::Request::Add {
+                    project,
+                    text,
+                    scope: Some(draft.scope.as_str().to_owned()),
+                    kind: Some(draft.kind.as_str().to_owned()),
+                    sensitivity: Some(draft.sensitivity.as_str().to_owned()),
+                    pin: draft.pin,
+                    tags,
+                }
+            }
         };
         self.request_project_memory(request, window, cx);
     }
@@ -229,24 +326,27 @@ impl Mobile {
         }) else {
             return;
         };
-        let Some(scope) = self
-            .project_memory
-            .scope
-            .clone()
-            .filter(|scope| self.scope.as_ref() == Some(scope))
-        else {
-            return;
-        };
-        let (pending, project) = match &request {
-            project_memory::Request::Read { project } => (Pending::Read, project),
-            project_memory::Request::Add { project, .. } => (Pending::Add, project),
-            project_memory::Request::Edit { project, .. } => (Pending::Edit, project),
-            project_memory::Request::Pin { project, .. } => (Pending::Pin, project),
-            project_memory::Request::Forget { project, .. } => (Pending::Forget, project),
-        };
-        if *project != scope.project {
+        let scope = self.project_memory.scope.clone();
+        if scope
+            .as_ref()
+            .is_some_and(|expected| self.scope.as_ref() != Some(expected))
+        {
             return;
         }
+        let (pending, request_project) = match &request {
+            project_memory::Request::Read { project } => (Pending::Read, project.as_ref()),
+            project_memory::Request::Add { project, .. } => (Pending::Add, project.as_ref()),
+            project_memory::Request::Edit { project, .. } => (Pending::Edit, project.as_ref()),
+            project_memory::Request::Pin { project, .. } => (Pending::Pin, project.as_ref()),
+            project_memory::Request::Forget { project, .. } => (Pending::Forget, project.as_ref()),
+        };
+        if let Some(project) = request_project
+            && scope.as_ref().is_none_or(|s| &s.project != project)
+        {
+            return;
+        }
+        let reload_all_after_add =
+            pending == Pending::Add && self.project_memory.all_scopes && request_project.is_some();
         self.project_memory.generation = self.project_memory.generation.wrapping_add(1);
         self.project_memory.pending = Some(pending);
         self.project_memory.error = None;
@@ -257,21 +357,28 @@ impl Mobile {
             window.blur(cx);
         }
         let task = cx.background_spawn(async move {
-            client::runtime()?.block_on(project_memory(client, request))
+            client::runtime()?.block_on(async {
+                let reply = project_memory(client.clone(), request).await?;
+                if reload_all_after_add {
+                    project_memory(client, project_memory::Request::Read { project: None }).await
+                } else {
+                    Ok(reply)
+                }
+            })
         });
         self.project_memory.request = Some(cx.spawn_in(window, async move |view, cx| {
             let result = task.await;
             let _ = view.update_in(cx, |app, _, cx| {
-                // The host, the active project or the screen changed while the
-                // request was out: this answer describes something else.
                 if app.screen != Screen::ProjectMemory
                     || app
                         .client
                         .as_ref()
                         .is_none_or(|client| client.local_pairing_id() != pairing)
                     || app.project_memory.generation != generation
-                    || app.scope.as_ref() != Some(&scope)
-                    || app.project_memory.scope.as_ref() != Some(&scope)
+                    || app.project_memory.scope != scope
+                    || scope
+                        .as_ref()
+                        .is_some_and(|expected| app.scope.as_ref() != Some(expected))
                 {
                     return;
                 }
@@ -328,68 +435,113 @@ impl Mobile {
         let generation = state.generation;
         let busy = state.pending.is_some();
         let saving = matches!(state.pending, Some(Pending::Add | Pending::Edit));
-        let mut view = scroll("project-memory").child(
-            arcade::card(palette)
-                .child(arcade::eyebrow(palette, Tone::Accent, "PROJECT MEMORY", cx))
-                .child(div().text_sm().text_color(rgb(palette.fg)).child(format!(
-                    "Saved memory available to {}.",
-                    project.as_deref().unwrap_or("this project")
-                )))
+        let has_project = state.scope.is_some();
+        let subtitle = if state.all_scopes || !has_project {
+            "All global, host, and project memories on this host.".to_owned()
+        } else {
+            format!(
+                "Saved memory available to {}.",
+                project.as_deref().unwrap_or("this project")
+            )
+        };
+        let mut header_card = arcade::card(palette)
+            .child(arcade::eyebrow(
+                palette,
+                Tone::Accent,
+                if state.all_scopes || !has_project {
+                    "OX MEMORY"
+                } else {
+                    "PROJECT MEMORY"
+                },
+                cx,
+            ))
+            .child(div().text_sm().text_color(rgb(palette.fg)).child(subtitle))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(palette.muted))
+                    .child("Pin a note to make it eligible for new sessions."),
+            );
+        if has_project {
+            header_card = header_card.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        button("memory-view-project", "This project")
+                            .selected(!state.all_scopes)
+                            .toggled(!state.all_scopes)
+                            .disabled(busy || state.draft.is_some())
+                            .on_click(cx.listener(move |app, _, window, cx| {
+                                if app.memory_view_current(generation) {
+                                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                    app.set_memory_all_scopes(false, window, cx);
+                                }
+                            })),
+                    )
+                    .child(
+                        button("memory-view-all", "All scopes")
+                            .selected(state.all_scopes)
+                            .toggled(state.all_scopes)
+                            .disabled(busy || state.draft.is_some())
+                            .on_click(cx.listener(move |app, _, window, cx| {
+                                if app.memory_view_current(generation) {
+                                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                    app.set_memory_all_scopes(true, window, cx);
+                                }
+                            })),
+                    ),
+            );
+        }
+        header_card = header_card.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
                 .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(palette.muted))
-                        .child("Local-only entries can be viewed on the host."),
+                    button(
+                        "refresh-project-memory",
+                        if state.pending == Some(Pending::Read) {
+                            "Refreshing…"
+                        } else {
+                            "Refresh"
+                        },
+                    )
+                    .disabled(
+                        busy || state
+                            .draft
+                            .as_ref()
+                            .is_some_and(|draft| draft.edit.is_none()),
+                    )
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        if app.memory_view_current(generation)
+                            && app
+                                .project_memory
+                                .draft
+                                .as_ref()
+                                .is_none_or(|draft| draft.edit.is_some())
+                        {
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                            app.refresh_project_memory(window, cx);
+                        }
+                    })),
                 )
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap_2()
-                        .child(
-                            button(
-                                "refresh-project-memory",
-                                if state.pending == Some(Pending::Read) {
-                                    "Refreshing…"
-                                } else {
-                                    "Refresh"
-                                },
-                            )
-                            .disabled(
-                                busy || state
-                                    .draft
-                                    .as_ref()
-                                    .is_some_and(|draft| draft.edit.is_none()),
-                            )
-                            .on_click(cx.listener(
-                                move |app, _, window, cx| {
-                                    if app.memory_view_current(generation)
-                                        && app
-                                            .project_memory
-                                            .draft
-                                            .as_ref()
-                                            .is_none_or(|draft| draft.edit.is_some())
-                                    {
-                                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                                        app.refresh_project_memory(window, cx);
-                                    }
-                                },
-                            )),
-                        )
-                        .children((state.draft.is_none() && state.entries.is_some()).then(|| {
-                            arcade::primary_keycap(button("add-memory-note", "Add note"), palette)
-                                .disabled(busy)
-                                .on_click(cx.listener(move |app, _, window, cx| {
-                                    if app.memory_view_current(generation) {
-                                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                                        app.open_memory_draft(None, window, cx);
-                                    }
-                                }))
-                        })),
-                ),
+                .children((state.draft.is_none() && state.entries.is_some()).then(|| {
+                    arcade::primary_keycap(button("add-memory-note", "Add note"), palette)
+                        .disabled(busy)
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            if app.memory_view_current(generation) {
+                                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                app.open_memory_draft(None, window, cx);
+                            }
+                        }))
+                })),
         );
+        let mut view = scroll("project-memory").child(header_card);
         if let Some(draft) = &state.draft {
             let focus = draft.text.read(cx).focus_handle(cx);
+            let tags_focus = draft.tags.read(cx).focus_handle(cx);
             let draft_id = draft.text.entity_id();
             let expected = draft.edit.as_ref().map(|edit| edit.base.clone());
             let text = draft.text.read(cx).value();
@@ -417,15 +569,129 @@ impl Mobile {
                 ))
                 .child(div().text_sm().text_color(rgb(palette.muted)).child(
                     if draft.edit.is_some() {
-                        "Edit this project note."
+                        "Edit this saved note."
                     } else {
-                        "Save a note for future conversations in this project."
+                        "Save a memory note on this host."
                     },
                 ))
                 .child(keyboard_on_tap(
                     Textarea::new(&draft.text).disabled(busy),
                     focus,
                 ));
+            if draft.edit.is_none() {
+                draft_card = draft_card
+                    .child(arcade::eyebrow(palette, Tone::Muted, "SCOPE", cx))
+                    .child(
+                        div().flex().flex_wrap().gap_2().children(
+                            ScopeChoice::ALL
+                                .into_iter()
+                                .enumerate()
+                                .map(|(index, option)| {
+                                    let enabled =
+                                        !busy && (option != ScopeChoice::Project || has_project);
+                                    button(("memory-scope", index), option.label())
+                                        .selected(draft.scope == option)
+                                        .toggled(draft.scope == option)
+                                        .disabled(!enabled)
+                                        .on_click(cx.listener(move |app, _, _, cx| {
+                                            if app.memory_view_current(generation)
+                                                && app.project_memory.editing(draft_id)
+                                                && let Some(draft) =
+                                                    app.project_memory.draft.as_mut()
+                                            {
+                                                arcade::haptics::trigger(
+                                                    arcade::haptics::Haptic::Light,
+                                                );
+                                                draft.scope = option;
+                                                cx.notify();
+                                            }
+                                        }))
+                                }),
+                        ),
+                    )
+                    .child(arcade::eyebrow(palette, Tone::Muted, "KIND", cx))
+                    .child(
+                        div().flex().flex_wrap().gap_2().children(
+                            KindChoice::ALL
+                                .into_iter()
+                                .enumerate()
+                                .map(|(index, option)| {
+                                    button(("memory-kind", index), option.label())
+                                        .selected(draft.kind == option)
+                                        .toggled(draft.kind == option)
+                                        .disabled(busy)
+                                        .on_click(cx.listener(move |app, _, _, cx| {
+                                            if app.memory_view_current(generation)
+                                                && app.project_memory.editing(draft_id)
+                                                && let Some(draft) =
+                                                    app.project_memory.draft.as_mut()
+                                            {
+                                                arcade::haptics::trigger(
+                                                    arcade::haptics::Haptic::Light,
+                                                );
+                                                draft.kind = option;
+                                                cx.notify();
+                                            }
+                                        }))
+                                }),
+                        ),
+                    )
+                    .child(arcade::eyebrow(palette, Tone::Muted, "SENSITIVITY", cx))
+                    .child(
+                        div().flex().flex_wrap().gap_2().children(
+                            SensitivityChoice::ALL.into_iter().enumerate().map(
+                                |(index, option)| {
+                                    button(("memory-sensitivity", index), option.label())
+                                        .selected(draft.sensitivity == option)
+                                        .toggled(draft.sensitivity == option)
+                                        .disabled(busy)
+                                        .on_click(cx.listener(move |app, _, _, cx| {
+                                            if app.memory_view_current(generation)
+                                                && app.project_memory.editing(draft_id)
+                                                && let Some(draft) =
+                                                    app.project_memory.draft.as_mut()
+                                            {
+                                                arcade::haptics::trigger(
+                                                    arcade::haptics::Haptic::Light,
+                                                );
+                                                draft.sensitivity = option;
+                                                cx.notify();
+                                            }
+                                        }))
+                                },
+                            ),
+                        ),
+                    )
+                    .child(
+                        button(
+                            "memory-draft-pin",
+                            if draft.pin {
+                                "Pinned for new sessions"
+                            } else {
+                                "Pin for new sessions"
+                            },
+                        )
+                        .selected(draft.pin)
+                        .toggled(draft.pin)
+                        .disabled(busy)
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            if app.memory_view_current(generation)
+                                && app.project_memory.editing(draft_id)
+                                && let Some(draft) = app.project_memory.draft.as_mut()
+                            {
+                                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                draft.pin = !draft.pin;
+                                cx.notify();
+                            }
+                        })),
+                    )
+                    .child(keyboard_on_tap(
+                        Input::new(&draft.tags)
+                            .min_h(px(arcade::TOUCH_TARGET))
+                            .disabled(busy),
+                        tags_focus,
+                    ));
+            }
             if let Some(edit) = &draft.edit {
                 match state.entries.as_deref() {
                     Some(entries) if !edit.can_save(entries) => {
@@ -561,6 +827,26 @@ impl Mobile {
                 cx,
             ));
         }
+        let query = state
+            .filter
+            .as_ref()
+            .map(|(input, _)| input.read(cx).value().to_string())
+            .unwrap_or_default();
+        if let Some((filter_input, _)) = state
+            .filter
+            .as_ref()
+            .filter(|_| state.entries.as_ref().is_some_and(|e| !e.is_empty()))
+        {
+            let filter_focus = filter_input.read(cx).focus_handle(cx);
+            view = view.child(
+                arcade::card(palette).child(keyboard_on_tap(
+                    Input::new(filter_input)
+                        .min_h(px(arcade::TOUCH_TARGET))
+                        .disabled(busy),
+                    filter_focus,
+                )),
+            );
+        }
         match &self.project_memory.entries {
             Some(entries) if entries.is_empty() => {
                 view = view.child(arcade::banner(
@@ -578,13 +864,26 @@ impl Mobile {
                     .filter_map(|entry| entry.edit.as_ref().map(|revision| revision.id.as_str()))
                     .filter(|id| !ids.insert(*id))
                     .collect();
-                view = view
-                    .child(arcade::section_rule(
+                let filtered: Vec<_> = entries
+                    .iter()
+                    .filter(|entry| entry.matches_query(&query))
+                    .collect();
+                let active_project = state.active_project();
+                view = view.child(arcade::section_rule(
+                    palette,
+                    format!("SAVED NOTES · {}", filtered.len()),
+                    cx,
+                ));
+                if filtered.is_empty() {
+                    view = view.child(arcade::banner(
                         palette,
-                        format!("SAVED NOTES · {}", entries.len()),
+                        Tone::Muted,
+                        "NO MATCHES",
+                        "No memories match this filter.",
                         cx,
-                    ))
-                    .children(entries.iter().enumerate().map(|(index, entry)| {
+                    ));
+                } else {
+                    view = view.children(filtered.into_iter().enumerate().map(|(index, entry)| {
                         let mut row = arcade::card(palette)
                             .gap(px(6.))
                             .child(
@@ -606,8 +905,8 @@ impl Mobile {
                             let pin_id = target.revision.id.clone();
                             let next_pin = !entry.pinned;
                             let forget_id = target.revision.id.clone();
-                            let project = state.scope.as_ref().map(|s| s.project.clone());
-                            let project_for_pin = project.clone();
+                            let project_for_pin = active_project.clone();
+                            let project_for_forget = active_project.clone();
                             row = row.child(
                                 div()
                                     .flex()
@@ -639,15 +938,13 @@ impl Mobile {
                                         .disabled(busy || state.draft.is_some())
                                         .on_click(
                                             cx.listener(move |app, _, window, cx| {
-                                                if app.memory_view_current(generation)
-                                                    && let Some(project) = project_for_pin.clone()
-                                                {
+                                                if app.memory_view_current(generation) {
                                                     arcade::haptics::trigger(
                                                         arcade::haptics::Haptic::Light,
                                                     );
                                                     app.request_project_memory(
                                                         project_memory::Request::Pin {
-                                                            project,
+                                                            project: project_for_pin.clone(),
                                                             id: pin_id.clone(),
                                                             pin: next_pin,
                                                         },
@@ -663,15 +960,13 @@ impl Mobile {
                                             .danger()
                                             .disabled(busy || state.draft.is_some())
                                             .on_click(cx.listener(move |app, _, window, cx| {
-                                                if app.memory_view_current(generation)
-                                                    && let Some(project) = project.clone()
-                                                {
+                                                if app.memory_view_current(generation) {
                                                     arcade::haptics::trigger(
                                                         arcade::haptics::Haptic::Warning,
                                                     );
                                                     app.request_project_memory(
                                                         project_memory::Request::Forget {
-                                                            project,
+                                                            project: project_for_forget.clone(),
                                                             id: forget_id.clone(),
                                                         },
                                                         window,
@@ -684,13 +979,14 @@ impl Mobile {
                         }
                         row
                     }));
+                }
             }
             None if busy => {
                 view = view.child(arcade::banner(
                     palette,
                     Tone::Accent,
                     "LOADING",
-                    "Reading project memory…",
+                    "Reading OX Memory…",
                     cx,
                 ));
             }

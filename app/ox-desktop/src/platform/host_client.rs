@@ -916,6 +916,17 @@ impl HostLink {
         {
             return Err(io::Error::other("Update this host to use Routines."));
         }
+        if matches!(
+            request,
+            ox_desk_core::routines::RoutineRequest::GithubWebhook { .. }
+        ) && !caps
+            .iter()
+            .any(|cap| cap == ox_desk_core::routines::GITHUB_WEBHOOK_CAPABILITY)
+        {
+            return Err(io::Error::other(
+                "Update this host to configure GitHub webhooks.",
+            ));
+        }
         stream.set_read_timeout(Some(Duration::from_secs(30)))?;
         let id = "desktop-routines".to_owned();
         write_frame(

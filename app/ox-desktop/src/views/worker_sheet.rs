@@ -7,16 +7,21 @@ use super::model_picker::{ModelPicker, ModelPickerEvent};
 use super::workbench::Workbench;
 use crate::appearance::Palette;
 use crate::appearance::Step;
-use crate::kit::{button, choice_button, col, icon_button, row, small, toolbar_button};
+use crate::kit::{
+    button, choice_button, col, field as kit_field, icon_button, input as kit_input, row, small,
+    toolbar_button,
+};
 use gpui::*;
-use gpui_component::input::{Textarea, TextareaState};
+use gpui_component::input::{InputState, Textarea, TextareaState};
 use gpui_component::scroll::ScrollableElement;
 pub(super) use hosts::OpenWorkerHosts;
 use ox_desk_core::actions::Action as DeskAction;
+use ox_desk_core::host_protocol::WorktreeInfo;
 use ox_desk_core::modes::{Level, ModeRequest};
 use ox_desk_core::origin::{WorkerMode, WorkerStart};
 use ox_desk_core::runtime::{Billing, Route, Runtime};
 use ox_desk_core::store::Connection;
+use std::path::PathBuf;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum LaunchKind {
@@ -56,6 +61,10 @@ pub(super) struct WorkerDraft {
     pub choice: Choice,
     pub mode: WorkerMode,
     pub task: Entity<TextareaState>,
+    pub checkout: Entity<InputState>,
+    pub worktrees: Vec<WorktreeInfo>,
+    pub max_minutes: Entity<InputState>,
+    pub subscription_model: Entity<InputState>,
     hosts: hosts::Picker,
     /// The project's guardrails, shown and not applied: they limit agents, not this sheet.
     rules_note: Option<String>,
@@ -150,6 +159,42 @@ pub(super) fn yolo_confirmed(permission: ModeRequest) -> bool {
 pub(super) fn set_permission(choice: &mut Choice, permission: ModeRequest) {
     choice.permission = permission;
     choice.error = None;
+}
+
+/// Whether a worker launch supports pinning a runtime account model (`subscription_model`).
+pub(super) fn supports_subscription_model(runtime: Runtime, api_model: Option<&str>) -> bool {
+    api_model.is_none() && matches!(runtime, Runtime::Claude | Runtime::Antigravity)
+}
+
+/// Applies optional checkout, time limit, and subscription model fields and validates `start`.
+pub(super) fn apply_worker_options(
+    start: &mut WorkerStart,
+    checkout: &str,
+    max_minutes: &str,
+    subscription_model: &str,
+) -> Result<(), String> {
+    let checkout = checkout.trim();
+    start.checkout = (!checkout.is_empty()).then(|| PathBuf::from(checkout));
+    let max_minutes = max_minutes.trim();
+    start.max_minutes = if max_minutes.is_empty() {
+        None
+    } else {
+        let parsed = max_minutes
+            .parse::<u32>()
+            .ok()
+            .filter(|&minutes| (1..=7 * 24 * 60).contains(&minutes))
+            .ok_or_else(|| "Time limit must be between 1 and 10080 minutes.".to_owned())?;
+        Some(parsed)
+    };
+    let subscription_model = subscription_model.trim();
+    start.subscription_model = if subscription_model.is_empty()
+        || !supports_subscription_model(start.runtime, start.model.as_deref())
+    {
+        None
+    } else {
+        Some(subscription_model.to_owned())
+    };
+    start.validate()
 }
 
 /// Builds the start the worker sheet sends. It applies the same checks as `/worker`.
@@ -304,12 +349,45 @@ impl Workbench {
                         .placeholder("What should the worker do?")
                 });
                 task.read(cx).focus_handle(cx).focus(window, cx);
+                let checkout = kit_field(
+                    "",
+                    "Current project folder (or pick a worktree)",
+                    false,
+                    window,
+                    cx,
+                );
+                let max_minutes = kit_field("", "No limit (1 to 10080)", false, window, cx);
+                let subscription_model = kit_field(
+                    "",
+                    "Account default (e.g. claude-sonnet-4-6)",
+                    false,
+                    window,
+                    cx,
+                );
                 let hosts = hosts::Picker::new(self.link.clone(), self.project.clone(), window, cx);
+                let link = self.link.clone();
+                let project = self.project.clone();
+                let worktrees_task = cx.background_spawn(async move { link.worktrees(&project) });
+                cx.spawn(async move |this, cx| {
+                    if let Ok(worktrees) = worktrees_task.await {
+                        let _ = this.update(cx, |s, cx| {
+                            if let Some(Launch::Worker(draft)) = &mut s.launch {
+                                draft.worktrees = worktrees;
+                                cx.notify();
+                            }
+                        });
+                    }
+                })
+                .detach();
                 Launch::Worker(Box::new(WorkerDraft {
                     hosts,
                     choice,
                     mode: WorkerMode::Session,
                     task,
+                    checkout,
+                    worktrees: Vec::new(),
+                    max_minutes,
+                    subscription_model,
                     rules_note,
                 }))
             }
@@ -478,6 +556,9 @@ impl Workbench {
         let result = match self.launch.as_ref() {
             Some(Launch::Worker(draft)) => {
                 let task = draft.task.read(cx).value().to_string();
+                let checkout = draft.checkout.read(cx).value().to_string();
+                let max_minutes = draft.max_minutes.read(cx).value().to_string();
+                let subscription_model = draft.subscription_model.read(cx).value().to_string();
                 let c = &draft.choice;
                 let inherit_yolo = c.permission == ModeRequest::Inherit
                     && draft.hosts.same_as_parent()
@@ -494,6 +575,7 @@ impl Workbench {
                     if inherit_yolo {
                         start.yolo_confirmed = true;
                     }
+                    apply_worker_options(&mut start, &checkout, &max_minutes, &subscription_model)?;
                     draft.hosts.apply(&mut start, cx)?;
                     Ok(DeskAction::StartWorker(start))
                 })
@@ -687,6 +769,93 @@ impl Workbench {
         )
     }
 
+    fn worker_options_rows(
+        &self,
+        p: Palette,
+        draft: &WorkerDraft,
+        choice: &Choice,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut options = col().gap_2();
+        let current_checkout = draft.checkout.read(cx).value().trim().to_owned();
+        let mut checkout_body = col().gap_1();
+        if !draft.worktrees.is_empty() {
+            let mut chips = row().flex_wrap().gap_1().child(choice_button(
+                p,
+                "launch-checkout-default",
+                "Current folder",
+                current_checkout.is_empty(),
+                true,
+                cx.listener(|s, _, window, cx| {
+                    if let Some(Launch::Worker(draft)) = &mut s.launch {
+                        draft
+                            .checkout
+                            .update(cx, |input, cx| input.set_value("", window, cx));
+                        draft.choice.error = None;
+                        cx.notify();
+                    }
+                }),
+            ));
+            for (index, worktree) in draft.worktrees.iter().enumerate() {
+                let path_str = worktree.path.display().to_string();
+                let name = worktree
+                    .path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path_str.clone());
+                let label = match &worktree.branch {
+                    Some(branch) => format!("{name} · {branch}"),
+                    None => name,
+                };
+                let selected = current_checkout == path_str;
+                let value = path_str;
+                chips = chips.child(choice_button(
+                    p,
+                    ("launch-checkout-worktree", index),
+                    label,
+                    selected,
+                    true,
+                    cx.listener(move |s, _, window, cx| {
+                        if let Some(Launch::Worker(draft)) = &mut s.launch {
+                            draft
+                                .checkout
+                                .update(cx, |input, cx| input.set_value(value.clone(), window, cx));
+                            draft.choice.error = None;
+                            cx.notify();
+                        }
+                    }),
+                ));
+            }
+            checkout_body = checkout_body.child(chips);
+        }
+        checkout_body = checkout_body.child(kit_input(&draft.checkout));
+        options = options
+            .child(crate::preferences::layout::field(
+                p,
+                "Checkout / worktree (optional)",
+                checkout_body,
+            ))
+            .child(crate::preferences::layout::field(
+                p,
+                "Time limit (minutes, optional)",
+                kit_input(&draft.max_minutes),
+            ));
+        if supports_subscription_model(choice.runtime, choice.model.as_deref()) {
+            options = options.child(crate::preferences::layout::field(
+                p,
+                "Subscription model (optional)",
+                col()
+                    .gap_1()
+                    .child(kit_input(&draft.subscription_model))
+                    .child(small(
+                        p,
+                        "Pin an exact account model ID (e.g. claude-sonnet-4-6 or gemini-2.5-pro), or leave blank for the account default.",
+                    )),
+            ));
+        }
+        options
+    }
+
     /// The sheet above the composer, for whichever launch is open on the selected session.
     pub(super) fn launch_sheet(
         &self,
@@ -758,7 +927,8 @@ impl Workbench {
                     .child(field(p, "Task", Textarea::new(&draft.task)))
                     .child(self.runtime_row(p, &choice, cx))
                     .child(self.mode_row(p, draft, cx))
-                    .child(self.model_row(p, &choice, cx));
+                    .child(self.model_row(p, &choice, cx))
+                    .child(self.worker_options_rows(p, draft, &choice, cx));
                 if let Some(note) = &draft.rules_note {
                     body = body.child(small(p, note.clone()));
                 }
@@ -1074,5 +1244,60 @@ mod tests {
         assert!(
             permission_note(ModeRequest::Level(Level::Yolo), Runtime::Claude).contains("no review")
         );
+    }
+
+    #[test]
+    fn worker_options_validate_checkout_time_limit_and_subscription_model() {
+        let mut start = worker_start(
+            "s1",
+            Runtime::Claude,
+            WorkerMode::Session,
+            ModeRequest::Inherit,
+            None,
+            "Audit tests",
+        )
+        .unwrap();
+        super::apply_worker_options(
+            &mut start,
+            " /repo/.worktrees/fix ",
+            "90",
+            "claude-sonnet-4-6",
+        )
+        .unwrap();
+        assert_eq!(
+            start.checkout.as_deref(),
+            Some(std::path::Path::new("/repo/.worktrees/fix"))
+        );
+        assert_eq!(start.max_minutes, Some(90));
+        assert_eq!(
+            start.subscription_model.as_deref(),
+            Some("claude-sonnet-4-6")
+        );
+
+        for bad_minutes in ["0", "10081", "-5", "abc"] {
+            let mut copy = start.clone();
+            assert!(super::apply_worker_options(&mut copy, "", bad_minutes, "").is_err());
+        }
+        let mut max_ok = start.clone();
+        super::apply_worker_options(&mut max_ok, "", "10080", "").unwrap();
+        assert_eq!(max_ok.max_minutes, Some(10080));
+
+        // Codex and API-billed workers ignore subscription_model.
+        let mut codex = worker_start(
+            "s1",
+            Runtime::Codex,
+            WorkerMode::Session,
+            ModeRequest::Inherit,
+            None,
+            "Audit tests",
+        )
+        .unwrap();
+        super::apply_worker_options(&mut codex, "", "30", "claude-sonnet-4-6").unwrap();
+        assert_eq!(codex.subscription_model, None);
+        assert_eq!(codex.max_minutes, Some(30));
+
+        // Invalid model ID on Claude subscription fails validation.
+        let mut bad_model = start.clone();
+        assert!(super::apply_worker_options(&mut bad_model, "", "", "bad model!").is_err());
     }
 }

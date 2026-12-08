@@ -7306,12 +7306,12 @@ impl Mobile {
             | Screen::SessionDetails
             | Screen::Model
             | Screen::FindTranscript
-            | Screen::ProjectMemory
             | Screen::TurnReview
             | Screen::WorkerLaunch
             | Screen::Handoff
             | Screen::MoveDestinations
             | Screen::LinkedWorkers => Some(Screen::Conversation),
+            Screen::ProjectMemory => Some(self.project_memory.back_screen()),
             Screen::Pair => self.pair_back,
             Screen::Appearance => Some(self.appearance_back),
             Screen::TextSize => Some(self.text_size_back),
@@ -9940,6 +9940,24 @@ impl Mobile {
             key_transfer
         };
 
+        let memory_row = Self::settings_disclosure(
+            "settings-memory",
+            "OX Memory",
+            "Global, host, and project notes",
+            None,
+            connected,
+            palette,
+            cx,
+        );
+        let memory_row = if connected {
+            memory_row.on_click(cx.listener(|app, _, window, cx| {
+                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                app.open_host_memory(window, cx);
+            }))
+        } else {
+            memory_row
+        };
+
         let advanced_enabled = !busy && connected;
         let advanced = Self::settings_disclosure(
             "settings-advanced",
@@ -10196,6 +10214,7 @@ impl Mobile {
             .child(key_transfer)
             .child(arcade::section_rule(palette, "WORKSPACE", cx))
             .children(self.new_threads_setting(cx))
+            .child(memory_row)
             .child(app_card)
             .children(android_alert_controls)
             .children(notification_controls)

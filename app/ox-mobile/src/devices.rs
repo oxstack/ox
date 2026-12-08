@@ -3,13 +3,14 @@ use crate::{
     arcade::{self, Palette, Tone},
     keyboard_on_tap,
     mobile::{Mobile, button, column, keyboard, scroll},
+    pairing_expiry,
 };
 use gpui::{
     AppContext as _, Context, Entity, Focusable as _, FontWeight, IntoElement, ParentElement as _,
     Styled as _, Subscription, Task, Window, div, prelude::FluentBuilder as _, px, rgb,
 };
 use gpui_component::{
-    Disableable as _,
+    Disableable as _, Selectable as _,
     button::ButtonVariants as _,
     input::{Input, InputState},
 };
@@ -62,6 +63,8 @@ pub(crate) struct Reply {
     /// Devices the host dropped because they had paired through Tailscale.
     #[serde(default)]
     pub legacy_tailscale: Vec<LegacyPairing>,
+    #[serde(default = "ox_host_web::admin::default_pairing_expiry_days")]
+    pub pairing_expiry_days: Option<u32>,
 }
 
 impl Reply {
@@ -139,6 +142,9 @@ enum Action {
     Deny {
         id: String,
         label: String,
+    },
+    PairingExpiry {
+        days: Option<u32>,
     },
 }
 
@@ -232,6 +238,13 @@ async fn apply(client: PairedClient, action: Action) -> io::Result<(Reply, Optio
             format!("Declined {label}."),
             json!({"action": "deny_pending", "id": id}),
         ),
+        Action::PairingExpiry { days } => {
+            let reply = client.settings(pairing_expiry::request(days)).await?;
+            pairing_expiry::confirm(&reply, days)?;
+            return load(client)
+                .await
+                .map(|reply| (reply, Some(pairing_expiry::notice(days))));
+        }
     };
     let expected = match request["action"].as_str() {
         Some("approve_pending") => "approved",
@@ -498,6 +511,7 @@ pub(crate) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
             })
             .child(pairing_window(app, reply, busy, cx))
             .child(invitation::controls(app, cx))
+            .child(pairing_expiry_card(reply, busy, cx))
             .when(!reply.pending.is_empty(), |view| {
                 view.child(section("Waiting to pair", cx)).children(
                     reply.pending.iter().enumerate().map(|(index, waiting)| {
@@ -525,6 +539,49 @@ pub(crate) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
 
 fn section(title: &'static str, cx: &mut Context<Mobile>) -> gpui::Div {
     arcade::section_rule(Palette::get(cx), title.to_uppercase(), cx)
+}
+
+fn pairing_expiry_card(reply: &Reply, busy: bool, cx: &mut Context<Mobile>) -> gpui::Div {
+    let p = Palette::get(cx);
+    let current = reply.pairing_expiry_days;
+    column()
+        .child(section("Pairing inactivity expiry", cx))
+        .child(
+            arcade::card(p)
+                .child(div().flex().flex_wrap().gap_2().children(
+                    pairing_expiry::PRESETS.into_iter().enumerate().map(
+                        |(index, (preset, label))| {
+                            let selected = current == preset;
+                            button(("pairing-expiry-preset", index), label)
+                                .selected(selected)
+                                .toggled(selected)
+                                .disabled(busy)
+                                .on_click(cx.listener(move |app, _, window, cx| {
+                                    if app
+                                        .devices
+                                        .snapshot
+                                        .as_ref()
+                                        .is_some_and(|r| r.pairing_expiry_days != preset)
+                                    {
+                                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                        perform(
+                                            app,
+                                            window,
+                                            cx,
+                                            Action::PairingExpiry { days: preset },
+                                        );
+                                    }
+                                }))
+                        },
+                    ),
+                ))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(p.muted))
+                        .child(pairing_expiry::summary(current)),
+                ),
+        )
 }
 
 fn pending_row(

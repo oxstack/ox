@@ -1,32 +1,147 @@
-//! Signed settings for the authenticated project of an open conversation.
+//! Signed settings for OX Memory (project-scoped or all scopes on the paired host).
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScopeChoice {
+    Project,
+    Global,
+    Host,
+}
+
+impl ScopeChoice {
+    pub(crate) const ALL: [Self; 3] = [Self::Project, Self::Global, Self::Host];
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Project => "project",
+            Self::Global => "global",
+            Self::Host => "host",
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Project => "Project",
+            Self::Global => "Global",
+            Self::Host => "Host",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KindChoice {
+    Preference,
+    Fact,
+    RoutingPolicy,
+}
+
+impl KindChoice {
+    pub(crate) const ALL: [Self; 3] = [Self::Preference, Self::Fact, Self::RoutingPolicy];
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Preference => "preference",
+            Self::Fact => "fact",
+            Self::RoutingPolicy => "routing_policy",
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Preference => "Preference",
+            Self::Fact => "Fact",
+            Self::RoutingPolicy => "Routing policy",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SensitivityChoice {
+    Private,
+    Public,
+    LocalOnly,
+}
+
+impl SensitivityChoice {
+    pub(crate) const ALL: [Self; 3] = [Self::Private, Self::Public, Self::LocalOnly];
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Private => "private",
+            Self::Public => "public",
+            Self::LocalOnly => "local_only",
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Private => "Private",
+            Self::Public => "Public",
+            Self::LocalOnly => "Local only",
+        }
+    }
+}
+
+pub(crate) fn parse_tags(raw: &str) -> Vec<String> {
+    let mut tags = Vec::new();
+    for part in raw.split(',') {
+        let tag = part.trim();
+        if !tag.is_empty() && !tags.iter().any(|existing: &String| existing == tag) {
+            tags.push(tag.to_owned());
+        }
+    }
+    tags
+}
 
 /// A settings request this screen may send.
 #[derive(Serialize)]
 #[serde(tag = "action")]
 pub(crate) enum Request {
-    /// `project` is always the one from the active `Scope`.
+    /// `project` is `Some` for one project's memory or `None` for all scopes.
     #[serde(rename = "read_project_memory")]
-    Read { project: PathBuf },
-    /// Save the note as a private project preference on the host.
+    Read {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        project: Option<PathBuf>,
+    },
+    /// Save a note on the host with optional scope, kind, sensitivity, pin, and tags.
     #[serde(rename = "add_project_memory")]
-    Add { project: PathBuf, text: String },
+    Add {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        project: Option<PathBuf>,
+        text: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        scope: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        kind: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        sensitivity: Option<String>,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        pin: bool,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        tags: Vec<String>,
+    },
     #[serde(rename = "edit_project_memory")]
     Edit {
-        project: PathBuf,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        project: Option<PathBuf>,
         id: String,
         expected_seq: u64,
         text: String,
     },
     #[serde(rename = "pin_project_memory")]
     Pin {
-        project: PathBuf,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        project: Option<PathBuf>,
         id: String,
         pin: bool,
     },
     #[serde(rename = "forget_project_memory")]
-    Forget { project: PathBuf, id: String },
+    Forget {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        project: Option<PathBuf>,
+        id: String,
+    },
 }
 
 /// The current project memory projection, with a write outcome for an edit.
@@ -86,6 +201,18 @@ impl Entry {
         .flatten()
         .collect::<Vec<_>>()
         .join(" · ")
+    }
+
+    pub(crate) fn matches_query(&self, query: &str) -> bool {
+        let needle = query.trim().to_lowercase();
+        if needle.is_empty() {
+            return true;
+        }
+        self.text.to_lowercase().contains(&needle)
+            || self.scope.to_lowercase().contains(&needle)
+            || self.kind.to_lowercase().contains(&needle)
+            || self.sensitivity.to_lowercase().contains(&needle)
+            || self.detail().to_lowercase().contains(&needle)
     }
 
     pub(crate) fn edit_target(&self) -> Option<EditTarget> {
