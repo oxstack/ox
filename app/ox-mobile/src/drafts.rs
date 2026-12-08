@@ -265,6 +265,14 @@ impl DraftWriter {
         }
     }
 
+    /// Remove one persisted draft and wait until the deletion completes on disk.
+    /// Used before dispatching a send so a crash after the host accepts the prompt
+    /// cannot restore and duplicate it on relaunch.
+    pub(crate) fn remove_and_flush(&self, scope: Scope, thread: Option<String>) {
+        self.remove(scope, thread);
+        self.flush();
+    }
+
     /// Wait until every previously enqueued write has finished on disk.
     pub(crate) fn flush(&self) {
         if let Some(tx) = &self.tx {
@@ -649,9 +657,17 @@ mod tests {
         assert_eq!(drafts[0].thread(), Some("t1"));
         assert_eq!(drafts[0].text(), "final thread draft");
 
-        // Remove followed by restore via the writer observes the removal immediately.
-        let writer = DraftWriter::new(reloaded);
-        writer.remove(scope.clone(), Some("t1".into()));
+        // `remove_and_flush` persists the deletion before returning, so a direct
+        // read from disk immediately observes it without waiting for Drop.
+        let writer = DraftWriter::new(reloaded.clone());
+        writer.replace_scope(
+            scope.clone(),
+            vec![(Some("t1".into()), "queued before send".into())],
+            vec![],
+        );
+        writer.remove_and_flush(scope.clone(), Some("t1".into()));
+        let (on_disk_immediately, _) = reloaded.restore(&scope);
+        assert!(on_disk_immediately.is_empty());
         let (after_remove, _) = writer.restore(&scope);
         assert!(after_remove.is_empty());
     }

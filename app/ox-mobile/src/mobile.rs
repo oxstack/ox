@@ -1515,7 +1515,7 @@ impl Mobile {
         let (Some(storage), Some(scope)) = (&self.draft_storage, &self.scope) else {
             return;
         };
-        storage.remove(scope.clone(), owner.map(str::to_owned));
+        storage.remove_and_flush(scope.clone(), owner.map(str::to_owned));
     }
 
     pub(crate) fn owner(&self) -> Option<&str> {

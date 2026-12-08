@@ -4,8 +4,8 @@ use crate::{
     image_attachments,
 };
 use gpui::{
-    Context, FontWeight, IntoElement, ParentElement as _, Styled as _, Window, div,
-    prelude::FluentBuilder as _, px, rgb,
+    AppContext as _, Context, FontWeight, IntoElement, ParentElement as _, Styled as _, Window,
+    div, prelude::FluentBuilder as _, px, rgb,
 };
 use gpui_component::button::ButtonVariants as _;
 use ox_desk_core::{mentions::ImageInput, store::Connection};
