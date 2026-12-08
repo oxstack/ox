@@ -2000,7 +2000,7 @@ mod tests {
             Profile {
                 project: dir.path().to_path_buf(),
                 route: Runtime::Antigravity.route(None),
-                provider: ox_desk_core::store::antigravity::PROVIDER.into(),
+                provider: "antigravity".into(),
             },
             std::ffi::OsString::new(),
             std::path::PathBuf::new(),

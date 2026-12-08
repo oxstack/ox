@@ -251,13 +251,28 @@ impl Engine {
                     ox_desk_core::runtime::Runtime::Claude => {
                         live.store.claude_answering_models(id).to_vec()
                     }
-                    ox_desk_core::runtime::Runtime::Codex => live
-                        .store
-                        .transcript(id)
-                        .and_then(|t| t.model())
-                        .filter(|model| !model.is_empty())
-                        .map(|model| vec![model.to_owned()])
-                        .unwrap_or_default(),
+                    ox_desk_core::runtime::Runtime::Codex => {
+                        // `thread/start` sets `transcript.model` before inference begins; wait
+                        // for actual model output before recording `actual_model`.
+                        let has_answer = live.state.transcripts.get(id).is_some_and(|t| {
+                            t.items.iter().any(|item| {
+                                matches!(
+                                    item.role.as_str(),
+                                    "assistant" | "thinking" | "plan" | "tool"
+                                )
+                            })
+                        });
+                        if has_answer {
+                            live.store
+                                .transcript(id)
+                                .and_then(|t| t.model())
+                                .filter(|model| !model.is_empty())
+                                .map(|model| vec![model.to_owned()])
+                                .unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        }
+                    }
                     ox_desk_core::runtime::Runtime::OpenCode => {
                         let timeline = live.state.transcripts.get(id);
                         let has_answer = timeline.is_some_and(|t| {

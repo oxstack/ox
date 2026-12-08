@@ -280,23 +280,46 @@ fn capture_finals_records_actual_model_for_codex_and_opencode_workers() {
     let (tx, _rx) = std::sync::mpsc::sync_channel(64);
     let mut host = Engine::open(config(root.path()), root.path(), tx).unwrap();
 
-    // 1. Codex worker: actual_model comes from transcript.model.
+    // 1. Codex worker: stays pending when only thread/start set transcript.model,
+    //    then records actual_model once an assistant response arrives.
     let codex_scope = Scope {
         project: project.clone(),
         route: Runtime::Codex.route(None),
     };
-    let codex_row = view(&codex_scope, "cx-worker", "idle", "read_only");
+    let codex_row = view(&codex_scope, "cx-worker", "running", "read_only");
+    let user_item = ox_desk_core::transcript::item::Item::UserMessage {
+        content: vec![ox_desk_core::transcript::item::Content {
+            text: Some("Run check".into()),
+            path: None,
+        }],
+    };
     let (codex_live, _) = live_with(
         &codex_scope,
         vec![codex_row],
         vec![(
             "cx-worker",
             Timeline {
+                items: vec![TimelineItem {
+                    turn: "t1".into(),
+                    id: "u1".into(),
+                    role: "user".into(),
+                    text: "Run check".into(),
+                    revision: 0,
+                    detail: json!(user_item),
+                }],
                 detail: json!({"active": "t1", "ready": true, "model": "gpt-5.4"}),
                 ..Default::default()
             },
         )],
         vec![],
+    );
+    assert_eq!(
+        codex_live
+            .store
+            .transcript("cx-worker")
+            .and_then(|t| t.model()),
+        Some("gpt-5.4"),
+        "thread/start model is set on the transcript before any assistant reply"
     );
     host.running.insert(codex_scope.clone(), codex_live);
     let mut codex_origin = origin(workers_parent(&codex_scope, LEAD), Ceiling::Read);
@@ -304,6 +327,34 @@ fn capture_finals_records_actual_model_for_codex_and_opencode_workers() {
     codex_origin.route = codex_scope.route.clone();
     codex_origin.pinned_model = Some("gpt-5.4".into());
     host.workers.stamp(&codex_scope, "cx-worker", codex_origin);
+    assert!(
+        !host.capture_finals(&codex_scope),
+        "thread/start model alone must not mark actual_model before an answer"
+    );
+    assert_eq!(
+        host.workers
+            .get(&codex_scope, "cx-worker")
+            .unwrap()
+            .marks
+            .actual_model,
+        None
+    );
+
+    let live_cx = host.running.get_mut(&codex_scope).unwrap();
+    live_cx
+        .state
+        .transcripts
+        .get_mut("cx-worker")
+        .unwrap()
+        .items
+        .push(TimelineItem {
+            turn: "t1".into(),
+            id: "a1".into(),
+            role: "assistant".into(),
+            text: "All checks pass.".into(),
+            revision: 0,
+            detail: Value::Null,
+        });
     assert!(host.capture_finals(&codex_scope));
     assert_eq!(
         host.workers
