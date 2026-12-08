@@ -38,6 +38,11 @@ pub(crate) enum Message {
     Runtime(Scope, u64),
     Schema(Scope, u64, Box<ox_desk_core::slash::Capabilities>),
     Discovered(u64, Box<Server>),
+    MentionSearch {
+        scope: Scope,
+        version: u64,
+        result: Result<Vec<PathBuf>, String>,
+    },
     /// A finished worktree operation, the path it made or removed, and its reply.
     Worktree {
         made: Option<PathBuf>,
@@ -863,6 +868,16 @@ impl Engine {
                         self.index_discovered(scope, rows);
                     }
                     self.reply(id, *frame)?;
+                }
+                Some(Message::MentionSearch {
+                    scope,
+                    version,
+                    result,
+                }) => {
+                    if let Some(live) = self.running.get_mut(&scope) {
+                        live.store.apply_host_mention(version, result);
+                        self.process(&scope, vec![], true)?;
+                    }
                 }
                 Some(Message::Worktree {
                     made,
@@ -2194,6 +2209,36 @@ impl Engine {
             _ => (),
         }
         let live = self.running.get_mut(scope).expect("validated live scope");
+        if let Action::Mention(owner, query) = &action
+            && !live.store.has_native_mention()
+        {
+            if let Some(version) = live
+                .store
+                .begin_host_mention(owner.as_deref(), query.as_deref())
+                && let Some(query) = query.clone()
+            {
+                let project = scope.project.clone();
+                let target_scope = scope.clone();
+                let tx = self.tx.clone();
+                let spawn = thread::Builder::new()
+                    .name("ox-mention-search".into())
+                    .spawn(move || {
+                        let result = crate::workspace_files::fuzzy_search_paths(&project, &query);
+                        let _ = tx.send(Message::MentionSearch {
+                            scope: target_scope,
+                            version,
+                            result,
+                        });
+                    });
+                if let Err(err) = spawn {
+                    live.store.apply_host_mention(
+                        version,
+                        Err(format!("Could not start workspace file search: {err}")),
+                    );
+                }
+            }
+            return Ok(());
+        }
         if let Action::AnswerAsk(ask, _)
         | Action::AnswerQuestions(ask, _)
         | Action::AnswerOpenCodeQuestions(ask, _) = &action
@@ -2454,11 +2499,6 @@ impl Engine {
                     }
                 } else if level == Some(ox_desk_core::modes::Level::Yolo) {
                     let action = match action {
-                        // OpenCode takes text only. Its store sends the draft and
-                        // clears it once stock accepts the turn.
-                        Action::Submit(owner) if scope.route.runtime == Runtime::OpenCode => {
-                            Action::Submit(owner)
-                        }
                         Action::Submit(owner) => Action::SendImages(
                             owner.clone(),
                             live.store.draft(owner.as_deref()).to_owned(),

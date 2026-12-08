@@ -25,6 +25,8 @@ pub enum Command {
         /// None starts a new session.
         id: Option<String>,
         text: String,
+        /// Attached inline/local images to send with this prompt.
+        images: Vec<crate::mentions::ImageInput>,
         /// A new session starts with the rules of this preset, if any.
         access: Option<Access>,
         /// What OX tells the agent along with this message, such as who sent it and,
@@ -391,109 +393,127 @@ impl Store {
             notice: None,
             attachment: None,
         };
-        let command =
-            match action {
-                Action::NewDraft => {
-                    self.new_session();
-                    self.changed.mark(Changed::CONNECTION);
+        let command = match action {
+            Action::NewDraft => {
+                self.new_session();
+                self.changed.mark(Changed::CONNECTION);
+                return Ok(());
+            }
+            Action::DraftEdit(id, text) => {
+                self.edit(id.as_deref(), text);
+                return Ok(());
+            }
+            Action::DismissNotice => {
+                self.dismiss_notice();
+                return Ok(());
+            }
+            Action::DismissError(id) => {
+                self.dismiss_error(&id);
+                return Ok(());
+            }
+            Action::OpenCatalogRow(row) => Command::Select(row.id),
+            Action::SelectThread(id) => Command::Select(id),
+            Action::LoadOlder(id) => {
+                if self.catalog.get(&id).is_some()
+                    && self
+                        .transcript(&id)
+                        .is_some_and(|t| t.loading || !t.has_older())
+                {
                     return Ok(());
                 }
-                Action::DraftEdit(id, text) => {
-                    self.edit(id.as_deref(), text);
-                    return Ok(());
+                pending.loading_older = Some(id.clone());
+                Command::LoadOlder(id)
+            }
+            Action::Stop(id) => {
+                let sequence = self
+                    .opencode()
+                    .sequences
+                    .get(&id)
+                    .copied()
+                    .ok_or_else(|| io::Error::other("No OpenCode turn is available to stop"))?;
+                Command::Stop(id, sequence)
+            }
+            Action::AnswerAsk(id, choice) => {
+                let (thread, ask) = self.opencode_ask(&id)?;
+                if choice >= ask.choices.len() {
+                    return Err(io::Error::other("Invalid OpenCode approval choice"));
                 }
-                Action::DismissNotice => {
-                    self.dismiss_notice();
-                    return Ok(());
+                Command::Answer(thread.clone(), id, ask.token.clone(), choice)
+            }
+            Action::AnswerOpenCodeQuestions(id, answers) => {
+                let (thread, ask) = self.opencode_ask(&id)?;
+                if ask.questions.is_empty() {
+                    return Err(io::Error::other("OpenCode questions are no longer pending"));
                 }
-                Action::DismissError(id) => {
-                    self.dismiss_error(&id);
-                    return Ok(());
-                }
-                Action::OpenCatalogRow(row) => Command::Select(row.id),
-                Action::SelectThread(id) => Command::Select(id),
-                Action::LoadOlder(id) => {
-                    if self.catalog.get(&id).is_some()
-                        && self
-                            .transcript(&id)
-                            .is_some_and(|t| t.loading || !t.has_older())
-                    {
-                        return Ok(());
-                    }
-                    pending.loading_older = Some(id.clone());
-                    Command::LoadOlder(id)
-                }
-                Action::Stop(id) => {
-                    let sequence =
-                        self.opencode().sequences.get(&id).copied().ok_or_else(|| {
-                            io::Error::other("No OpenCode turn is available to stop")
-                        })?;
-                    Command::Stop(id, sequence)
-                }
-                Action::AnswerAsk(id, choice) => {
-                    let (thread, ask) = self.opencode_ask(&id)?;
-                    if choice >= ask.choices.len() {
-                        return Err(io::Error::other("Invalid OpenCode approval choice"));
-                    }
-                    Command::Answer(thread.clone(), id, ask.token.clone(), choice)
-                }
-                Action::AnswerOpenCodeQuestions(id, answers) => {
-                    let (thread, ask) = self.opencode_ask(&id)?;
-                    if ask.questions.is_empty() {
-                        return Err(io::Error::other("OpenCode questions are no longer pending"));
-                    }
-                    Command::AnswerQuestions(thread.clone(), id, ask.token.clone(), answers)
-                }
-                Action::Submit(id) => {
-                    let text = self.draft(id.as_deref()).to_owned();
-                    pending.submitted = Some(text.clone());
-                    self.opencode_send(&mut pending, id, text)
-                }
-                Action::SendText(id, text) => self.opencode_send(&mut pending, id, text),
-                // The carried conversation is one delimited block ahead of the request.
-                Action::InjectHandoff(text, _) => self.opencode_send(&mut pending, None, text),
-                Action::SetNextAccess(access) => {
-                    self.set_next_access(access);
-                    self.changed.mark(Changed::CONNECTION);
-                    return Ok(());
-                }
-                Action::SetAccess(id, access) => {
-                    if !self.can_apply_access(&id)
-                        || !Access::choices(self.profile.route.runtime).contains(&access)
-                    {
-                        return Err(io::Error::other(
-                            "Permissions cannot be changed for this thread right now",
-                        ));
-                    }
-                    if self.opencode_access(&id) == Some(access) {
-                        return Ok(());
-                    }
-                    pending.access = Some(id.clone());
-                    Command::SetAccess(id, access)
-                }
-                Action::EndSession(id) | Action::ForceEndSession(id) => {
-                    return self.opencode_end(&id);
-                }
-                _ => {
+                Command::AnswerQuestions(thread.clone(), id, ask.token.clone(), answers)
+            }
+            Action::Submit(id) => {
+                let text = self.draft(id.as_deref()).to_owned();
+                let images = self.draft_images(id.as_deref()).to_vec();
+                pending.submitted = Some(text.clone());
+                self.opencode_send(&mut pending, id, text, images)
+            }
+            Action::SendText(id, text) => self.opencode_send(&mut pending, id, text, Vec::new()),
+            Action::SendImages(id, text, images) => {
+                self.opencode_send(&mut pending, id, text, images)
+            }
+            // The carried conversation is one delimited block ahead of the request.
+            Action::InjectHandoff(text, _) => {
+                self.opencode_send(&mut pending, None, text, Vec::new())
+            }
+            Action::SetNextAccess(access) => {
+                self.set_next_access(access);
+                self.changed.mark(Changed::CONNECTION);
+                return Ok(());
+            }
+            Action::SetAccess(id, access) => {
+                if !self.can_apply_access(&id)
+                    || !Access::choices(self.profile.route.runtime).contains(&access)
+                {
                     return Err(io::Error::other(
-                        "This action is unavailable for hosted OpenCode",
+                        "Permissions cannot be changed for this thread right now",
                     ));
                 }
-            };
+                if self.opencode_access(&id) == Some(access) {
+                    return Ok(());
+                }
+                pending.access = Some(id.clone());
+                Command::SetAccess(id, access)
+            }
+            Action::EndSession(id) | Action::ForceEndSession(id) => {
+                return self.opencode_end(&id);
+            }
+            _ => {
+                return Err(io::Error::other(
+                    "This action is unavailable for hosted OpenCode",
+                ));
+            }
+        };
         if self.state != Connection::Ready {
             return Err(io::Error::other("OpenCode is connecting or offline"));
         }
         match &command {
             Command::Send {
-                id: owner, text, ..
+                id: owner,
+                text,
+                images,
+                ..
             } => {
                 if !self.can_send(owner.as_deref()) {
                     return Err(io::Error::other(
                         "Open this OpenCode session before sending, or wait for its current turn",
                     ));
                 }
-                if text.trim().is_empty() || text.len() > MAX_PROMPT_BYTES {
+                if (text.trim().is_empty() && images.is_empty()) || text.len() > MAX_PROMPT_BYTES {
                     return Err(io::Error::other("Invalid OpenCode prompt size"));
+                }
+                if images
+                    .iter()
+                    .any(|img| matches!(img, crate::mentions::ImageInput::Document { .. }))
+                {
+                    return Err(io::Error::other(
+                        "Upload files through the OX session host.",
+                    ));
                 }
             }
             Command::Select(id)
@@ -545,7 +565,13 @@ impl Store {
     }
 
     /// A message for a session, with what OX tells the agent along with it.
-    fn opencode_send(&self, pending: &mut Pending, id: Option<String>, text: String) -> Command {
+    fn opencode_send(
+        &self,
+        pending: &mut Pending,
+        id: Option<String>,
+        text: String,
+        images: Vec<crate::mentions::ImageInput>,
+    ) -> Command {
         pending.sending = Some(id.clone());
         let (context, attachment) = if id.is_none() {
             self.first_turn_context()
@@ -557,6 +583,7 @@ impl Store {
             access: id.is_none().then(|| self.next_access()).flatten(),
             id,
             text,
+            images,
             context: context.map(|context| format!("<ox-context>\n{context}\n</ox-context>")),
         }
     }
@@ -1076,7 +1103,12 @@ impl Store {
             session.capabilities.push("ended".into());
         }
         if self.can_send(Some(id)) {
-            session.capabilities.push("send".into());
+            session.capabilities.extend([
+                "send".into(),
+                "attach_file".into(),
+                "attach_image".into(),
+                "mention".into(),
+            ]);
         }
         if self.state == Connection::Ready
             && matches!(session.status.as_str(), "running" | "needs_input")
@@ -1761,5 +1793,56 @@ mod tests {
         );
         assert_eq!(store.transcript("thread").unwrap().prepended(), 2);
         assert!(!store.transcript("thread").unwrap().has_older());
+    }
+
+    #[test]
+    fn opencode_advertises_mentions_and_attachments_and_sends_images() {
+        let route = Runtime::OpenCode.route(Some("api/model".into()));
+        let scope = Scope {
+            project: "/project".into(),
+            route: route.clone(),
+        };
+        let (tx, commands) = std::sync::mpsc::sync_channel(8);
+        let mut store = Store::open_opencode(
+            Profile {
+                project: scope.project.clone(),
+                route,
+                provider: "opencode".into(),
+            },
+            tx,
+        );
+        store.opencode_event(Event::Ready(vec![])).unwrap();
+        let state = store.host_snapshot(&scope);
+        for cap in ["start", "access", "attach_file", "attach_image", "mention"] {
+            assert!(
+                state.capabilities.iter().any(|c| c == cap),
+                "missing scope cap {cap} in {:?}",
+                state.capabilities
+            );
+        }
+
+        let image = crate::mentions::ImageInput::Clipboard(
+            "image/png".into(),
+            "data:image/png;base64,AQID".into(),
+        );
+        // Image-only prompt is accepted for OpenCode.
+        store
+            .dispatch_opencode(
+                "img-key",
+                Action::SendImages(None, String::new(), vec![image.clone()]),
+            )
+            .unwrap();
+        let (key, cmd) = commands.try_recv().unwrap();
+        assert_eq!(key, "img-key");
+        match cmd {
+            Command::Send {
+                id, text, images, ..
+            } => {
+                assert_eq!(id, None);
+                assert!(text.is_empty());
+                assert_eq!(images, vec![image]);
+            }
+            _ => panic!("expected Command::Send"),
+        }
     }
 }

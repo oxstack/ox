@@ -19,10 +19,14 @@ pub struct Key {
 }
 impl Key {
     pub(crate) fn row(row: &ThreadRow) -> Self {
-        let runtime = match row.id.split_once(':').map(|(prefix, _)| prefix) {
-            Some("claude") => Runtime::Claude,
-            Some("antigravity") => Runtime::Antigravity,
-            _ => Runtime::Codex,
+        let runtime = if row.model_provider == "opencode" {
+            Runtime::OpenCode
+        } else {
+            match row.id.split_once(':').map(|(prefix, _)| prefix) {
+                Some("claude") => Runtime::Claude,
+                Some("antigravity") => Runtime::Antigravity,
+                _ => Runtime::Codex,
+            }
         };
         let subscription = runtime == Runtime::Antigravity
             || matches!(
@@ -181,5 +185,50 @@ mod tests {
         assert!(concise("Title\nfollowed by commentary").is_none());
         assert!(concise(&"x".repeat(81)).is_none());
         assert!(concise("").is_none());
+    }
+
+    #[test]
+    fn title_keys_distinguish_antigravity_and_opencode_routes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut agy: ThreadRow = serde_json::from_value(json!({
+            "id": "antigravity:conv-1",
+            "cwd": "/project",
+            "modelProvider": "antigravity",
+            "preview": "First message"
+        }))
+        .unwrap();
+        let agy_key = Key::row(&agy);
+        assert_eq!(agy_key.runtime, Runtime::Antigravity);
+        assert_eq!(agy_key.alias, None);
+        Title {
+            key: agy_key,
+            name: "Antigravity saved title".into(),
+        }
+        .persist(dir.path())
+        .unwrap();
+
+        let mut oc: ThreadRow = serde_json::from_value(json!({
+            "id": "00000000-0000-0000-0000-000000000001",
+            "cwd": "/project",
+            "modelProvider": "opencode",
+            "model": "vendor/model",
+            "preview": "First opencode prompt"
+        }))
+        .unwrap();
+        let oc_key = Key::row(&oc);
+        assert_eq!(oc_key.runtime, Runtime::OpenCode);
+        assert_eq!(oc_key.alias.as_deref(), Some("vendor/model"));
+        Title {
+            key: oc_key,
+            name: "OpenCode saved title".into(),
+        }
+        .persist(dir.path())
+        .unwrap();
+
+        let index = Index::load(dir.path()).unwrap();
+        index.decorate(&mut agy);
+        index.decorate(&mut oc);
+        assert_eq!(agy.title(), "Antigravity saved title");
+        assert_eq!(oc.title(), "OpenCode saved title");
     }
 }

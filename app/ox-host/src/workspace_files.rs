@@ -11,10 +11,11 @@ use ox_desk_core::{
     settings_protocol::workspace_preview,
 };
 use std::{
-    collections::BinaryHeap,
+    collections::{BinaryHeap, HashSet, VecDeque},
     fs::{self, File},
     io::Read as _,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 /// Maximum text bytes returned in one workspace preview.
@@ -376,6 +377,423 @@ fn is_protected_ox_secret(
         canonical_target.file_name().and_then(|n| n.to_str()),
         Some("ox-api-keys.json" | "iroh-key.json" | "relay.json")
     )
+}
+
+/// Maximum filesystem entries inspected during one host-side `@` file search.
+const MAX_SEARCH_ENTRIES: usize = 20_000;
+/// Maximum directory depth visited during one host-side `@` file search.
+const MAX_SEARCH_DEPTH: usize = 32;
+/// Maximum wall-clock time spent scanning the workspace for one `@` file search.
+const MAX_SEARCH_DURATION: Duration = Duration::from_millis(250);
+/// Maximum ranked matches returned for one `@` file search.
+const MAX_SEARCH_RESULTS: usize = 50;
+
+/// One ranked workspace file match returned by host-side `@` mention search.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FuzzyMatch {
+    pub(crate) root: PathBuf,
+    pub(crate) path: PathBuf,
+    pub(crate) file_name: String,
+    pub(crate) indices: Vec<usize>,
+    pub(crate) score: i64,
+}
+
+/// Search `project` for files matching `query`, returning relative paths in rank order.
+pub(crate) fn fuzzy_search_paths(project: &Path, query: &str) -> Result<Vec<PathBuf>, String> {
+    Ok(fuzzy_search(project, query)?
+        .into_iter()
+        .map(|item| item.path)
+        .collect())
+}
+
+/// Bounded, safe host-side workspace file fuzzy search confined to `project`.
+pub(crate) fn fuzzy_search(project: &Path, query: &str) -> Result<Vec<FuzzyMatch>, String> {
+    fuzzy_search_with_limits(project, query, MAX_SEARCH_ENTRIES, MAX_SEARCH_DURATION)
+}
+
+fn fuzzy_search_with_limits(
+    project: &Path,
+    query: &str,
+    max_entries: usize,
+    max_duration: Duration,
+) -> Result<Vec<FuzzyMatch>, String> {
+    if !project.is_absolute() {
+        return Err("Workspace root must be an absolute path.".into());
+    }
+    let canonical_project = fs::canonicalize(project)
+        .map_err(|_| "This project folder is no longer available on the host.".to_owned())?;
+    if !canonical_project.is_dir() {
+        return Err("This project folder is no longer available on the host.".to_owned());
+    }
+
+    let query = query.trim();
+    let query_chars: Vec<char> = query.chars().collect();
+    let query_lower: Vec<char> = query_chars.iter().flat_map(|c| c.to_lowercase()).collect();
+
+    let deadline = Instant::now() + max_duration;
+    let mut visited_entries: usize = 0;
+    let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
+    seen_dirs.insert(canonical_project.clone());
+
+    let root_rules = read_gitignore(&canonical_project);
+    let mut queue: VecDeque<(PathBuf, usize, Vec<IgnoreRule>)> = VecDeque::new();
+    queue.push_back((canonical_project.clone(), 0, root_rules));
+
+    let mut matches: Vec<FuzzyMatch> = Vec::new();
+
+    'walk: while let Some((dir, depth, inherited_rules)) = queue.pop_front() {
+        if visited_entries >= max_entries || Instant::now() >= deadline {
+            break;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut dir_entries: Vec<_> = entries.flatten().collect();
+        dir_entries.sort_by_key(|entry| entry.file_name());
+
+        for entry in dir_entries {
+            if visited_entries >= max_entries || Instant::now() >= deadline {
+                break 'walk;
+            }
+            visited_entries += 1;
+
+            let name_os = entry.file_name();
+            let Some(name) = name_os.to_str() else {
+                continue;
+            };
+            let entry_path = entry.path();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+
+            let (is_dir, is_file, canonical_target) = if ft.is_symlink() {
+                let Ok(canon) = fs::canonicalize(&entry_path) else {
+                    continue;
+                };
+                if !canon.starts_with(&canonical_project) {
+                    continue;
+                }
+                let Ok(meta) = fs::metadata(&canon) else {
+                    continue;
+                };
+                (meta.is_dir(), meta.is_file(), Some(canon))
+            } else {
+                (ft.is_dir(), ft.is_file(), None)
+            };
+
+            if is_dir && should_skip_dir(name) {
+                continue;
+            }
+            let Ok(relative) = entry_path.strip_prefix(&canonical_project) else {
+                continue;
+            };
+            if !relative
+                .components()
+                .all(|part| matches!(part, Component::Normal(_)))
+            {
+                continue;
+            }
+            let Some(rel_str) = relative.to_str() else {
+                continue;
+            };
+            let normalized = rel_str.replace('\\', "/");
+
+            if is_ignored(&inherited_rules, &normalized, name, is_dir) {
+                continue;
+            }
+
+            if is_dir {
+                if depth < MAX_SEARCH_DEPTH {
+                    let canon_dir = match canonical_target {
+                        Some(canon) => canon,
+                        None => match fs::canonicalize(&entry_path) {
+                            Ok(canon) if canon.starts_with(&canonical_project) => canon,
+                            _ => continue,
+                        },
+                    };
+                    if seen_dirs.insert(canon_dir) {
+                        let mut next_rules = inherited_rules.clone();
+                        next_rules.extend(read_gitignore_in(&entry_path, &normalized));
+                        queue.push_back((entry_path, depth + 1, next_rules));
+                    }
+                }
+                continue;
+            }
+
+            if !is_file {
+                continue;
+            }
+            if matches!(name, "ox-api-keys.json" | "iroh-key.json" | "relay.json") {
+                continue;
+            }
+
+            if query_lower.is_empty() {
+                matches.push(FuzzyMatch {
+                    root: canonical_project.clone(),
+                    path: relative.to_path_buf(),
+                    file_name: name.to_owned(),
+                    indices: Vec::new(),
+                    score: -(depth as i64 * 1000) - normalized.len() as i64,
+                });
+            } else if let Some((score, indices)) =
+                fuzzy_score(&normalized, name, &query_chars, &query_lower)
+            {
+                matches.push(FuzzyMatch {
+                    root: canonical_project.clone(),
+                    path: relative.to_path_buf(),
+                    file_name: name.to_owned(),
+                    indices,
+                    score,
+                });
+            }
+        }
+    }
+
+    matches.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| a.path.as_os_str().len().cmp(&b.path.as_os_str().len()))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    matches.truncate(MAX_SEARCH_RESULTS);
+    Ok(matches)
+}
+
+fn should_skip_dir(name: &str) -> bool {
+    matches!(
+        name,
+        ".git"
+            | "target"
+            | "node_modules"
+            | "dist"
+            | "build"
+            | "out"
+            | ".next"
+            | ".nuxt"
+            | ".venv"
+            | "venv"
+            | "__pycache__"
+            | ".cache"
+            | ".gradle"
+            | ".idea"
+            | ".tox"
+            | ".worktrees"
+            | "DerivedData"
+            | "Pods"
+            | "zig-out"
+            | ".zig-cache"
+    ) || name.starts_with(".scratch-")
+}
+
+#[derive(Clone, Debug)]
+struct IgnoreRule {
+    prefix: String,
+    pattern: String,
+    dir_only: bool,
+    anchored: bool,
+    negated: bool,
+}
+
+fn read_gitignore(dir: &Path) -> Vec<IgnoreRule> {
+    read_gitignore_in(dir, "")
+}
+
+fn read_gitignore_in(dir: &Path, rel_prefix: &str) -> Vec<IgnoreRule> {
+    let path = dir.join(".gitignore");
+    let Ok(meta) = fs::symlink_metadata(&path) else {
+        return Vec::new();
+    };
+    if !meta.is_file() || meta.len() > 64 * 1024 {
+        return Vec::new();
+    }
+    let Ok(content) = fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let mut rules = Vec::new();
+    for raw in content.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (negated, rest) = match line.strip_prefix('!') {
+            Some(rest) => (true, rest),
+            None => (false, line),
+        };
+        let (dir_only, rest) = match rest.strip_suffix('/') {
+            Some(rest) => (true, rest),
+            None => (false, rest),
+        };
+        let (anchored, rest) = match rest.strip_prefix('/') {
+            Some(rest) => (true, rest),
+            None => (rest.contains('/'), rest),
+        };
+        if rest.is_empty() {
+            continue;
+        }
+        rules.push(IgnoreRule {
+            prefix: rel_prefix.to_owned(),
+            pattern: rest.to_owned(),
+            dir_only,
+            anchored,
+            negated,
+        });
+    }
+    rules
+}
+
+fn is_ignored(rules: &[IgnoreRule], rel_path: &str, name: &str, is_dir: bool) -> bool {
+    let mut ignored = false;
+    for rule in rules {
+        if rule.dir_only && !is_dir {
+            continue;
+        }
+        let local_path = if rule.prefix.is_empty() {
+            rel_path
+        } else if let Some(rest) = rel_path
+            .strip_prefix(&rule.prefix)
+            .and_then(|s| s.strip_prefix('/'))
+        {
+            rest
+        } else {
+            continue;
+        };
+        let target = if rule.anchored { local_path } else { name };
+        if glob_match(&rule.pattern, target) {
+            ignored = !rule.negated;
+        }
+    }
+    ignored
+}
+
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_p, mut star_t) = (None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_p = Some(pi);
+            star_t = ti;
+            pi += 1;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn is_boundary(prev: Option<char>, current: char) -> bool {
+    match prev {
+        None => true,
+        Some('/' | '_' | '-' | '.' | ' ') => true,
+        Some(p) => p.is_lowercase() && current.is_uppercase(),
+    }
+}
+
+fn fuzzy_score(
+    path: &str,
+    file_name: &str,
+    query_chars: &[char],
+    query_lower: &[char],
+) -> Option<(i64, Vec<usize>)> {
+    if query_lower.is_empty() {
+        return Some((0, Vec::new()));
+    }
+    let path_chars: Vec<char> = path.chars().collect();
+    let path_lower: Vec<char> = path_chars
+        .iter()
+        .map(|c| c.to_lowercase().next().unwrap_or(*c))
+        .collect();
+    let name_start = path_chars.len().saturating_sub(file_name.chars().count());
+
+    // Try matching strictly inside the filename first for a tighter, higher-signal match.
+    let best = score_subsequence(
+        &path_chars,
+        &path_lower,
+        query_chars,
+        query_lower,
+        name_start,
+        name_start,
+    )
+    .or_else(|| {
+        score_subsequence(
+            &path_chars,
+            &path_lower,
+            query_chars,
+            query_lower,
+            0,
+            name_start,
+        )
+    })?;
+
+    let (mut score, indices) = best;
+    let name_lower: String = file_name.to_lowercase();
+    let query_lower_str: String = query_lower.iter().collect();
+    if name_lower == query_lower_str {
+        score += 500;
+    } else if name_lower.starts_with(&query_lower_str) {
+        score += 250;
+    } else if name_lower.contains(&query_lower_str) {
+        score += 150;
+    } else if indices.first().is_some_and(|&idx| idx >= name_start) {
+        score += 100;
+    }
+    score -= (path_chars.len() / 4) as i64;
+    Some((score, indices))
+}
+
+fn score_subsequence(
+    path_chars: &[char],
+    path_lower: &[char],
+    query_chars: &[char],
+    query_lower: &[char],
+    start: usize,
+    name_start: usize,
+) -> Option<(i64, Vec<usize>)> {
+    let mut indices = Vec::with_capacity(query_lower.len());
+    let mut qi = 0usize;
+    let mut score: i64 = 0;
+    let mut prev_match: Option<usize> = None;
+
+    for pi in start..path_lower.len() {
+        if qi >= query_lower.len() {
+            break;
+        }
+        if path_lower[pi] == query_lower[qi] {
+            indices.push(pi);
+            score += 10;
+            if query_chars.get(qi) == Some(&path_chars[pi]) {
+                score += 2;
+            }
+            if pi >= name_start {
+                score += 8;
+            }
+            let prev_char = pi.checked_sub(1).and_then(|i| path_chars.get(i).copied());
+            if is_boundary(prev_char, path_chars[pi]) {
+                score += 20;
+            }
+            if let Some(prev) = prev_match {
+                if pi == prev + 1 {
+                    score += 15;
+                } else {
+                    score -= (pi - prev - 1) as i64;
+                }
+            }
+            prev_match = Some(pi);
+            qi += 1;
+        }
+    }
+    (qi == query_lower.len()).then_some((score, indices))
 }
 
 #[cfg(test)]
@@ -849,5 +1267,90 @@ mod tests {
         let actual: Vec<&str> = got.content.as_deref().unwrap().lines().collect();
         assert_eq!(actual.len(), MAX_DIRECTORY_ENTRIES);
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn fuzzy_search_ranks_exact_and_prefix_filename_matches_first() {
+        let root = TempDir::new().unwrap();
+        fs::create_dir_all(root.path().join("src/nested/deep")).unwrap();
+        fs::create_dir_all(root.path().join("docs")).unwrap();
+        fs::write(root.path().join("src/nested/deep/engine.rs"), "").unwrap();
+        fs::write(root.path().join("src/engine_helper.rs"), "").unwrap();
+        fs::write(root.path().join("src/engine.rs"), "").unwrap();
+        fs::write(root.path().join("docs/my_engine_notes.md"), "").unwrap();
+
+        let results = fuzzy_search(root.path(), "engine.rs").unwrap();
+        let paths: Vec<_> = results.iter().map(|m| m.path.clone()).collect();
+        assert_eq!(paths[0], PathBuf::from("src/engine.rs"));
+        assert_eq!(paths[1], PathBuf::from("src/nested/deep/engine.rs"));
+        assert!(!results[0].indices.is_empty());
+        assert_eq!(results[0].file_name, "engine.rs");
+        assert_eq!(results[0].root, fs::canonicalize(root.path()).unwrap());
+
+        let prefix = fuzzy_search(root.path(), "eng").unwrap();
+        assert!(prefix.iter().any(|m| m.path == Path::new("src/engine.rs")));
+        assert!(
+            prefix
+                .iter()
+                .any(|m| m.path == Path::new("src/engine_helper.rs"))
+        );
+
+        let empty_match = fuzzy_search(root.path(), "zzz_no_such_file").unwrap();
+        assert!(empty_match.is_empty());
+
+        let all = fuzzy_search(root.path(), "").unwrap();
+        assert_eq!(all.len(), 4);
+    }
+
+    #[test]
+    fn fuzzy_search_skips_git_target_node_modules_and_gitignore() {
+        let root = TempDir::new().unwrap();
+        fs::write(root.path().join(".gitignore"), "*.log\ngenerated/\n").unwrap();
+        fs::create_dir_all(root.path().join(".git/objects")).unwrap();
+        fs::create_dir_all(root.path().join("target/debug")).unwrap();
+        fs::create_dir_all(root.path().join("node_modules/pkg")).unwrap();
+        fs::create_dir_all(root.path().join("generated")).unwrap();
+        fs::create_dir_all(root.path().join("src")).unwrap();
+
+        fs::write(root.path().join(".git/config"), "").unwrap();
+        fs::write(root.path().join("target/debug/app.rs"), "").unwrap();
+        fs::write(root.path().join("node_modules/pkg/index.js"), "").unwrap();
+        fs::write(root.path().join("generated/out.rs"), "").unwrap();
+        fs::write(root.path().join("debug.log"), "").unwrap();
+        fs::write(root.path().join("src/main.rs"), "").unwrap();
+
+        let paths = fuzzy_search_paths(root.path(), "").unwrap();
+        assert!(paths.contains(&PathBuf::from("src/main.rs")));
+        assert!(!paths.iter().any(|p| p.starts_with(".git")));
+        assert!(!paths.iter().any(|p| p.starts_with("target")));
+        assert!(!paths.iter().any(|p| p.starts_with("node_modules")));
+        assert!(!paths.iter().any(|p| p.starts_with("generated")));
+        assert!(!paths.contains(&PathBuf::from("debug.log")));
+    }
+
+    #[test]
+    fn fuzzy_search_blocks_escaping_symlinks_cycles_and_respects_entry_cap() {
+        let root = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        fs::write(outside.path().join("secret.txt"), "nope").unwrap();
+        fs::create_dir_all(root.path().join("src")).unwrap();
+        fs::write(root.path().join("src/inside.txt"), "ok").unwrap();
+        symlink(
+            outside.path().join("secret.txt"),
+            root.path().join("escaped.txt"),
+        )
+        .unwrap();
+        symlink(outside.path(), root.path().join("escaped_dir")).unwrap();
+        symlink(root.path(), root.path().join("src/loop")).unwrap();
+
+        let paths = fuzzy_search_paths(root.path(), "").unwrap();
+        assert_eq!(paths, vec![PathBuf::from("src/inside.txt")]);
+
+        // Entry cap bounds large walks cleanly.
+        for i in 0..40 {
+            fs::write(root.path().join(format!("file_{i:02}.rs")), "").unwrap();
+        }
+        let capped = fuzzy_search_with_limits(root.path(), "", 10, Duration::from_secs(5)).unwrap();
+        assert!(capped.len() <= 10);
     }
 }

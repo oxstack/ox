@@ -163,15 +163,12 @@ impl Workbench {
         editor: Entity<TextareaState>,
         cx: &mut Context<Self>,
     ) {
-        if self.route.runtime == Runtime::OpenCode {
-            return;
-        }
         let read = editor.read(cx);
         let value = read.value();
         let Some(store) = &mut self.store else {
             return;
         };
-        if store.selected() != owner.as_deref() {
+        if store.selected() != owner.as_deref() || !store.can_mention() {
             return;
         }
         let range = token(&value, read.cursor());
@@ -189,6 +186,7 @@ impl Workbench {
             let _ = this.update(cx, |s, cx| {
                 if let Some(store) = &mut s.store
                     && store.selected() == owner.as_deref()
+                    && store.can_mention()
                 {
                     if let Err(err) = store.find_mention(owner.as_deref(), Some(&query)) {
                         s.launch_error = Some(err.to_string());
@@ -333,7 +331,7 @@ impl Workbench {
     pub(super) fn can_pick_files(&self, store: &Store, owner: Option<&str>) -> bool {
         store.replica_can_attach_image(owner)
             || store.replica_can_attach_file(owner)
-            || (self.link.remote().is_none() && self.route.runtime != Runtime::OpenCode)
+            || self.link.remote().is_none()
     }
     pub(super) fn prompt_attach_files(
         &mut self,
@@ -681,9 +679,6 @@ pub(super) fn composer_input(
     dismissed_mention_error: Option<&str>,
     cx: &mut Context<Workbench>,
 ) -> Div {
-    if !can_attach && store.profile().route.runtime == Runtime::OpenCode {
-        return col().child(Textarea::new(&editor).appearance(false));
-    }
     let p = Palette::get(cx);
     let view = cx.weak_entity();
     let dest = owner.clone();

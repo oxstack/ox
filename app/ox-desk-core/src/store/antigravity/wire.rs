@@ -657,61 +657,7 @@ pub(super) fn diff_change(
     new: &str,
     line: u64,
 ) -> Option<FileChange> {
-    // Keep provider-controlled filenames from impersonating patch headers.
-    if path.is_empty() || path.contains(['\n', '\r', '\t', '\0']) {
-        return None;
-    }
-    if old == Some(new) {
-        return None;
-    }
-    let old_lines: Vec<&str> = old.unwrap_or_default().split_inclusive('\n').collect();
-    let new_lines: Vec<&str> = new.split_inclusive('\n').collect();
-    let shared = old_lines
-        .iter()
-        .zip(&new_lines)
-        .take_while(|(old, new)| old == new)
-        .count();
-    let tail = old_lines[shared..]
-        .iter()
-        .rev()
-        .zip(new_lines[shared..].iter().rev())
-        .take_while(|(old, new)| old == new)
-        .count();
-    let before = shared.saturating_sub(3);
-    let after = tail.saturating_sub(3);
-    let old_end = old_lines.len() - after;
-    let new_end = new_lines.len() - after;
-    let old_count = old_end - before;
-    let new_count = new_end - before;
-    let line = line.max(1);
-    let hunk_start = |count| {
-        line.saturating_add(before as u64)
-            .saturating_sub(u64::from(count == 0))
-    };
-    let name = path.trim_start_matches('/');
-    let source = old.map_or_else(|| "/dev/null".into(), |_| format!("a/{name}"));
-    let old_start = hunk_start(old_count);
-    let new_start = hunk_start(new_count);
-    let mut patch = format!(
-        "--- {source}\n+++ b/{name}\n@@ -{old_start},{old_count} +{new_start},{new_count} @@\n"
-    );
-    let mut push = |prefix, lines: &[&str]| {
-        for line in lines {
-            patch.push(prefix);
-            patch.push_str(line);
-            if !line.ends_with('\n') {
-                patch.push_str("\n\\ No newline at end of file\n");
-            }
-        }
-    };
-    push(' ', &old_lines[before..shared]);
-    push('-', &old_lines[shared..old_lines.len() - tail]);
-    push('+', &new_lines[shared..new_lines.len() - tail]);
-    push(' ', &old_lines[old_lines.len() - tail..old_end]);
-    Some(FileChange {
-        path: path.into(),
-        diff: patch.into(),
-    })
+    crate::transcript::review::diff_change(path, old, new, line)
 }
 
 pub(super) struct Permission {

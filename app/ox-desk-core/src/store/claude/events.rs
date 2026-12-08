@@ -13,6 +13,7 @@ pub(super) struct EventState {
     alive: Arc<()>,
     awaiting_echo: Vec<(String, String, Vec<crate::mentions::ImageInput>)>,
     needs_sign_in: bool,
+    usage_last_message: HashMap<String, (String, crate::usage::TokenCounts)>,
 }
 impl EventState {
     pub(super) fn lifetime(&self) -> std::sync::Weak<()> {
@@ -332,12 +333,17 @@ impl Store {
     fn claude_frame(&mut self, owner: &str, event: wire::Event) -> io::Result<()> {
         use wire::Event;
         if let Event::SubscriptionLimit { info, session_id } = event {
-            if let Some(id) = self.claude().sessions[owner].limit_reporter
-                && session_id == stock_id(owner)?
-            {
-                use crate::usage::reported::{Observation, WorkerReport};
-                self.usage.worker_report =
-                    Some(WorkerReport::windows(id, Observation::claude(info)));
+            if session_id == stock_id(owner)? {
+                if self.profile.route.billing == Billing::Subscription
+                    && self.usage.update_claude_limit(&info)
+                {
+                    self.changed.mark(Changed::NOTICE);
+                }
+                if let Some(id) = self.claude().sessions[owner].limit_reporter {
+                    use crate::usage::reported::{Observation, WorkerReport};
+                    self.usage.worker_report =
+                        Some(WorkerReport::windows(id, Observation::claude(info)));
+                }
             }
             return Ok(());
         }
@@ -352,7 +358,9 @@ impl Store {
             Event::Init(i) => Some(&i.session_id),
             Event::Title { session_id, .. } | Event::Model { session_id, .. } => Some(session_id),
             Event::Result(r) => Some(&r.session_id),
-            Event::Item { scope, .. } | Event::Delta { scope, .. } => Some(&scope.session_id),
+            Event::Item { scope, .. } | Event::Delta { scope, .. } | Event::Usage { scope, .. } => {
+                Some(&scope.session_id)
+            }
             _ => None,
         };
         if let Some(session) = session
@@ -370,6 +378,36 @@ impl Store {
                 if !p.answering.contains(&model) && p.answering.len() < 8 {
                     p.answering.push(model);
                 }
+            }
+            Event::Usage {
+                scope,
+                message_id,
+                usage,
+            } => {
+                let display = self.claude_display(owner, scope);
+                let counts = usage.to_counts();
+                let prev = self
+                    .claude_mut()
+                    .sessions
+                    .get_mut(owner)
+                    .unwrap()
+                    .events
+                    .usage_last_message
+                    .insert(display.clone(), (message_id.clone(), counts.clone()));
+                let t = self.transcripts.entry(display.clone()).or_default();
+                let entry = t.usage.get_or_insert_with(|| crate::usage::TokenUsage {
+                    total: crate::usage::TokenCounts::default(),
+                    last: crate::usage::TokenCounts::default(),
+                    model_context_window: None,
+                });
+                if let Some((prev_id, prev_counts)) = prev
+                    && prev_id == message_id
+                {
+                    entry.total.sub_assign(&prev_counts);
+                }
+                entry.total.add_assign(&counts);
+                entry.last = counts;
+                self.changed.transcript(&display);
             }
             Event::Title { name, .. } => {
                 if let Some(row) = self.claude_mut().catalog.get_mut(owner) {
@@ -602,15 +640,51 @@ impl Store {
                 self.claude_activity(&display);
             }
             Event::Result(r) => {
+                let active_model = self.transcripts.get(owner).and_then(|t| t.model.clone());
+                let answering_last = self
+                    .claude()
+                    .sessions
+                    .get(owner)
+                    .and_then(|p| p.answering.last().cloned());
+                let mut chosen_window = None;
+                let mut model_total = crate::usage::TokenCounts::default();
                 for (model, usage) in &r.model_usage {
+                    let counts = usage.to_message_usage().to_counts();
+                    model_total.add_assign(&counts);
                     if let Some(window) = usage.context_window.filter(|w| *w > 0) {
                         self.context_windows.push((Some(model.clone()), window));
+                        if chosen_window.is_none()
+                            || answering_last.as_deref() == Some(model.as_str())
+                            || active_model.as_deref() == Some(model.as_str())
+                        {
+                            chosen_window = Some(window);
+                        }
                     }
                 }
                 if !r.is_error {
                     self.title_after_turn(owner);
                 }
                 let t = self.transcripts.entry(owner.into()).or_default();
+                let window = chosen_window.and_then(|w| i64::try_from(w).ok());
+                if let Some(existing) = t.usage.as_mut() {
+                    if let Some(window) = window {
+                        existing.model_context_window = Some(window);
+                    }
+                } else {
+                    let fallback = r
+                        .usage
+                        .as_ref()
+                        .filter(|u| u.has_tokens())
+                        .map(wire::MessageUsage::to_counts)
+                        .or_else(|| (model_total.total_tokens > 0).then_some(model_total));
+                    if let Some(counts) = fallback {
+                        t.usage = Some(crate::usage::TokenUsage {
+                            total: counts.clone(),
+                            last: counts,
+                            model_context_window: window,
+                        });
+                    }
+                }
                 let finished = t.active_turn.take();
                 t.interrupted = finished.is_some() && finished == t.stop_requested.take();
                 if let Some(turn) = finished {
@@ -2223,5 +2297,118 @@ mod tests {
             argv.windows(2).any(|w| w == ["--effort", "xhigh"]),
             "expected --effort xhigh in relaunch argv: {argv:?}"
         );
+    }
+
+    #[test]
+    fn claude_assistant_usage_result_window_and_subscription_limits_project_live() {
+        let (mut s, a, _) = fixture();
+
+        let mut decoder = wire::Decoder::default();
+        let frames = [
+            json!({
+                "type": "assistant",
+                "session_id": A,
+                "uuid": "u-1",
+                "message": {
+                    "id": "msg-1",
+                    "model": "claude-sonnet-4-6",
+                    "content": [{"type": "text", "text": "Part 1"}],
+                    "usage": {
+                        "input_tokens": 1000,
+                        "cache_creation_input_tokens": 2000,
+                        "cache_read_input_tokens": 7000,
+                        "output_tokens": 50
+                    }
+                }
+            }),
+            // Second block of same assistant message updates output_tokens without double-counting input.
+            json!({
+                "type": "assistant",
+                "session_id": A,
+                "uuid": "u-2",
+                "message": {
+                    "id": "msg-1",
+                    "model": "claude-sonnet-4-6",
+                    "content": [{"type": "text", "text": "Part 2"}],
+                    "usage": {
+                        "input_tokens": 1000,
+                        "cache_creation_input_tokens": 2000,
+                        "cache_read_input_tokens": 7000,
+                        "output_tokens": 200
+                    }
+                }
+            }),
+            // Second API call accumulates into total and replaces last.
+            json!({
+                "type": "assistant",
+                "session_id": A,
+                "uuid": "u-3",
+                "message": {
+                    "id": "msg-2",
+                    "model": "claude-sonnet-4-6",
+                    "content": [{"type": "text", "text": "Done"}],
+                    "usage": {
+                        "input_tokens": 500,
+                        "cache_creation_input_tokens": 0,
+                        "cache_read_input_tokens": 19500,
+                        "output_tokens": 300
+                    }
+                }
+            }),
+            json!({
+                "type": "result",
+                "subtype": "success",
+                "is_error": false,
+                "session_id": A,
+                "stop_reason": "end_turn",
+                "modelUsage": {
+                    "claude-sonnet-4-6": {
+                        "contextWindow": 200000,
+                        "inputTokens": 1500,
+                        "outputTokens": 500,
+                        "cacheReadInputTokens": 26500,
+                        "cacheCreationInputTokens": 2000
+                    }
+                }
+            }),
+            json!({
+                "type": "rate_limit_event",
+                "session_id": A,
+                "rate_limit_info": {
+                    "status": "allowed_warning",
+                    "rateLimitType": "five_hour",
+                    "utilization": 0.92,
+                    "resetsAt": 9999999999i64
+                }
+            }),
+        ];
+        for frame in frames {
+            for event in decoder.decode_value(frame).unwrap() {
+                update(&mut s, &a, 2, Data::Stock(pipe::Event::Frame(event))).unwrap();
+            }
+        }
+        let usage = s
+            .transcript(&a)
+            .and_then(|t| t.usage.as_ref())
+            .expect("claude transcript usage");
+        // msg-1: input=10000, cached=7000, output=200, total=10200
+        // msg-2: input=20000, cached=19500, output=300, total=20300
+        assert_eq!(usage.last.input_tokens, 20_000);
+        assert_eq!(usage.last.cached_input_tokens, 19_500);
+        assert_eq!(usage.last.output_tokens, 300);
+        assert_eq!(usage.last.total_tokens, 20_300);
+        assert_eq!(usage.total.input_tokens, 30_000);
+        assert_eq!(usage.total.cached_input_tokens, 26_500);
+        assert_eq!(usage.total.output_tokens, 500);
+        assert_eq!(usage.total.total_tokens, 30_500);
+        assert_eq!(usage.model_context_window, Some(200_000));
+        let pct = usage.context_percent().unwrap();
+        assert!((pct - 10.15).abs() < 1e-6, "unexpected context %: {pct}");
+
+        // SubscriptionLimit must also project into store.usage.limits.
+        let (label, limit) = s.usage.closest_limit(1000).expect("claude limit warning");
+        assert_eq!(label, "Claude");
+        assert_eq!(limit.used_percent, 92);
+        assert_eq!(limit.window_duration_mins, Some(300));
     }
 }

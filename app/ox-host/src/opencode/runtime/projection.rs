@@ -5,10 +5,14 @@ use ox_desk_core::{
     asks::{CommandApproval, Question},
     host_protocol::{AskView, SessionResult, SessionView, Timeline, TimelineItem},
     runtime::RequestId,
-    transcript::item::{Content, Item},
+    transcript::{
+        item::{Content, FileChange, Item},
+        review::{Reviews, diff_change, split_patch},
+    },
+    usage::{TokenCounts, TokenUsage},
 };
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::{collections::HashSet, path::PathBuf};
 use uuid::Uuid;
 
 fn latest_assistant<'a>(page: &'a HistoryPage, user: &str) -> Option<&'a HistoryEntry> {
@@ -75,6 +79,7 @@ pub(super) fn snapshot(
     page: HistoryPage,
     idle: bool,
     asks: Vec<AskView>,
+    context_window: Option<u64>,
 ) -> Snapshot {
     let receipt = record.turn.as_ref().map(Turn::receipt);
     let active = record
@@ -82,6 +87,9 @@ pub(super) fn snapshot(
         .as_ref()
         .filter(|turn| turn.phase.outcome().is_none());
     let mut transcript = timeline(&page);
+    if let Some(usage) = extract_usage(&page, context_window) {
+        transcript.detail["usage"] = json!(usage);
+    }
     transcript.detail["active"] = json!(active.map(|turn| &turn.native_message));
     transcript.detail["interrupted"] =
         json!(receipt.is_some_and(|receipt| receipt.phase == Phase::Stopped));
@@ -145,75 +153,425 @@ pub(super) fn session_view(
     }
 }
 
-pub(super) fn timeline(page: &HistoryPage) -> Timeline {
-    let items = page
-        .entries
-        .iter()
-        .flat_map(|entry| {
-            let info = &entry.info;
-            let role = info["role"].as_str();
-            let turn = info["parentID"].as_str().or_else(|| info["id"].as_str());
-            entry.parts.iter().filter_map(move |part| {
-                let turn = turn?;
-                let id = part["id"].as_str()?;
-                let (role, text, detail) = match (part["type"].as_str()?, role) {
-                    ("text", Some("user")) if part["synthetic"] != true => {
-                        let text = part["text"].as_str()?.to_owned();
-                        let item = Item::UserMessage {
-                            content: vec![Content {
-                                text: Some(text.clone()),
-                                path: None,
-                            }],
-                        };
-                        ("user", text, json!(item))
-                    }
-                    ("text", Some("assistant")) if part["synthetic"] != true => {
-                        ("assistant", part["text"].as_str()?.to_owned(), Value::Null)
-                    }
-                    ("reasoning", Some("assistant")) if part["synthetic"] != true => {
-                        let text = part["text"]
-                            .as_str()
-                            .filter(|text| !text.is_empty())?
-                            .to_owned();
-                        let item = Item::Reasoning {
-                            summary: vec![text.clone()],
-                        };
-                        ("thinking", text, json!(item))
-                    }
-                    ("tool", Some("assistant")) => {
-                        let tool = part["tool"].as_str()?;
-                        let state = &part["state"];
-                        let status = state["status"].as_str().unwrap_or("pending").to_owned();
-                        let output = state["output"].as_str().or_else(|| state["error"].as_str());
-                        let item = Item::ToolCall {
-                            status: status.clone(),
-                            tool: tool.to_owned(),
-                        };
-                        (
-                            "tool",
-                            output
-                                .map_or_else(|| tool.into(), |output| format!("{tool}\n{output}")),
-                            json!({"item":item, "status":status, "output":output}),
-                        )
-                    }
-                    _ => return None,
-                };
-                Some(TimelineItem {
-                    turn: turn.into(),
-                    id: id.into(),
-                    role: role.into(),
-                    text,
-                    detail,
-                    revision: 0,
+fn extract_usage(page: &HistoryPage, context_window: Option<u64>) -> Option<TokenUsage> {
+    let mut total = TokenCounts::default();
+    let mut last: Option<TokenCounts> = None;
+    for entry in &page.entries {
+        if entry.info["role"] != "assistant" {
+            continue;
+        }
+        let Some(counts) = parse_token_counts(&entry.info["tokens"]) else {
+            continue;
+        };
+        total.add_assign(&counts);
+        last = Some(counts);
+    }
+    let last = last?;
+    Some(TokenUsage {
+        total,
+        last,
+        model_context_window: context_window
+            .filter(|&w| w > 0)
+            .and_then(|w| i64::try_from(w).ok()),
+    })
+}
+
+fn parse_token_counts(tokens: &Value) -> Option<TokenCounts> {
+    let obj = tokens.as_object()?;
+    let read_u64 = |value: Option<&Value>| -> u64 {
+        value
+            .and_then(|v| {
+                v.as_u64().or_else(|| {
+                    v.as_f64()
+                        .filter(|f| f.is_finite() && *f >= 0.)
+                        .map(|f| f.round() as u64)
                 })
             })
+            .unwrap_or(0)
+    };
+    let raw_input = read_u64(obj.get("input"));
+    let output = read_u64(obj.get("output"));
+    let reasoning = read_u64(obj.get("reasoning"));
+    let cache = obj.get("cache");
+    let cache_read = read_u64(cache.and_then(|c| c.get("read")));
+    let cache_write = read_u64(cache.and_then(|c| c.get("write")));
+    let input = raw_input
+        .saturating_add(cache_read)
+        .saturating_add(cache_write);
+    let total = input.saturating_add(output).saturating_add(reasoning);
+    if total == 0 {
+        return None;
+    }
+    Some(TokenCounts {
+        total_tokens: i64::try_from(total).unwrap_or(i64::MAX),
+        input_tokens: i64::try_from(input).unwrap_or(i64::MAX),
+        output_tokens: i64::try_from(output).unwrap_or(i64::MAX),
+        cached_input_tokens: i64::try_from(cache_read).unwrap_or(i64::MAX),
+        reasoning_output_tokens: i64::try_from(reasoning).unwrap_or(i64::MAX),
+    })
+}
+
+fn normalize_tool_status(raw: Option<&str>) -> String {
+    match raw {
+        Some("completed") => "completed".into(),
+        Some("error" | "failed") => "failed".into(),
+        Some("pending" | "running" | "inProgress" | "streaming") | None => "inProgress".into(),
+        Some(other) => other.into(),
+    }
+}
+
+fn input_file_path(input: &Value) -> Option<&str> {
+    input["filePath"]
+        .as_str()
+        .or_else(|| input["file_path"].as_str())
+        .or_else(|| input["path"].as_str())
+        .filter(|s| !s.is_empty())
+}
+
+fn project_file_changes(tool: &str, state: &Value) -> Vec<FileChange> {
+    let metadata = &state["metadata"];
+    let input = &state["input"];
+
+    if let Some(files) = metadata["files"].as_array() {
+        let mut out = Vec::new();
+        for file in files {
+            let path = file["filePath"]
+                .as_str()
+                .or_else(|| file["relativePath"].as_str())
+                .or_else(|| file["path"].as_str())
+                .or_else(|| file["file"].as_str())
+                .unwrap_or_default();
+            if let Some(diff) = file["diff"].as_str().filter(|d| !d.trim().is_empty()) {
+                let mut parsed = split_patch(diff);
+                if parsed.len() == 1 && parsed[0].path == "Patch" && !path.is_empty() {
+                    parsed[0].path = path.to_owned();
+                }
+                out.extend(parsed);
+            } else if let Some(after) = file["after"].as_str()
+                && let Some(change) = diff_change(path, file["before"].as_str(), after, 1)
+            {
+                out.push(change);
+            } else if !path.is_empty() {
+                out.push(FileChange {
+                    path: path.to_owned(),
+                    diff: "".into(),
+                });
+            }
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+
+    if let Some(diff) = metadata["diff"].as_str().filter(|d| !d.trim().is_empty()) {
+        let mut parsed = split_patch(diff);
+        if parsed.len() == 1
+            && parsed[0].path == "Patch"
+            && let Some(path) = input_file_path(input)
+        {
+            parsed[0].path = path.to_owned();
+        }
+        if !parsed.is_empty() {
+            return parsed;
+        }
+    }
+
+    if let Some(filediff) = metadata["filediff"].as_object() {
+        let path = filediff
+            .get("file")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .or_else(|| input_file_path(input));
+        if let (Some(path), Some(after)) = (path, filediff.get("after").and_then(Value::as_str)) {
+            if let Some(change) = diff_change(
+                path,
+                filediff.get("before").and_then(Value::as_str),
+                after,
+                1,
+            ) {
+                return vec![change];
+            }
+            return vec![FileChange {
+                path: path.to_owned(),
+                diff: "".into(),
+            }];
+        }
+    }
+
+    match tool {
+        "edit" => {
+            if let Some(path) = input_file_path(input) {
+                let old = input["oldString"]
+                    .as_str()
+                    .or_else(|| input["old_string"].as_str());
+                let new = input["newString"]
+                    .as_str()
+                    .or_else(|| input["new_string"].as_str());
+                if let Some(new) = new
+                    && let Some(change) = diff_change(path, old, new, 1)
+                {
+                    return vec![change];
+                }
+                return vec![FileChange {
+                    path: path.to_owned(),
+                    diff: "".into(),
+                }];
+            }
+        }
+        "write" => {
+            if let Some(path) = input_file_path(input) {
+                if let Some(content) = input["content"].as_str()
+                    && let Some(change) = diff_change(path, None, content, 1)
+                {
+                    return vec![change];
+                }
+                return vec![FileChange {
+                    path: path.to_owned(),
+                    diff: "".into(),
+                }];
+            }
+        }
+        "apply_patch" | "patch" => {
+            if let Some(patch) = input["patchText"]
+                .as_str()
+                .or_else(|| input["patch"].as_str())
+                .filter(|p| !p.trim().is_empty())
+            {
+                let parsed = split_patch(patch);
+                if !parsed.is_empty() {
+                    return parsed;
+                }
+            }
+        }
+        _ => {}
+    }
+
+    Vec::new()
+}
+
+fn project_tool(tool: &str, state: &Value) -> (&'static str, String, Value) {
+    let status = normalize_tool_status(state["status"].as_str());
+    let output = state["output"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            state["metadata"]["output"]
+                .as_str()
+                .filter(|s| !s.is_empty())
         })
-        .collect();
-    Timeline {
+        .or_else(|| state["error"].as_str());
+    match tool {
+        "bash" | "shell" => {
+            let command = state["input"]["command"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            let cwd = state["input"]["workdir"]
+                .as_str()
+                .or_else(|| state["input"]["cwd"].as_str())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from);
+            let exit_code = state["metadata"]["exit"]
+                .as_i64()
+                .or_else(|| state["metadata"]["exitCode"].as_i64())
+                .or_else(|| state["metadata"]["exit_code"].as_i64())
+                .and_then(|n| i32::try_from(n).ok());
+            let aggregated_output = output.map(str::to_owned);
+            let text = format!("{command}\n{}", aggregated_output.as_deref().unwrap_or(""));
+            let item = Item::CommandExecution {
+                cwd,
+                command,
+                status: status.clone(),
+                aggregated_output,
+                exit_code,
+            };
+            (
+                "tool",
+                text,
+                json!({
+                    "item": item,
+                    "output": output.unwrap_or(""),
+                    "status": status,
+                    "exit": exit_code,
+                }),
+            )
+        }
+        "edit" | "write" | "apply_patch" | "patch" => {
+            let changes = project_file_changes(tool, state);
+            let item = Item::FileChange { status, changes };
+            (
+                "tool",
+                "File changes".into(),
+                json!({
+                    "item": item,
+                    "output": output.unwrap_or(""),
+                }),
+            )
+        }
+        _ => {
+            let item = Item::ToolCall {
+                status: status.clone(),
+                tool: tool.to_owned(),
+            };
+            (
+                "tool",
+                output.map_or_else(|| tool.into(), |output| format!("{tool}\n{output}")),
+                json!({"item": item, "status": status, "output": output}),
+            )
+        }
+    }
+}
+
+/// Rebuild `timeline.detail["reviews"]` from projected `Item::FileChange` / `Item::Plan`
+/// entries so spliced older pages and refreshed snapshots stay in sync.
+pub fn rebuild_reviews(timeline: &mut Timeline) {
+    let mut reviews = Reviews::default();
+    for entry in &timeline.items {
+        if entry.role != "tool" {
+            continue;
+        }
+        if let Ok(item) = serde_json::from_value::<Item>(entry.detail["item"].clone())
+            && matches!(item, Item::FileChange { .. } | Item::Plan { .. })
+        {
+            reviews.record_item(&entry.turn, &entry.id, &item);
+        }
+    }
+    timeline.detail["reviews"] = json!(reviews);
+}
+
+pub(super) fn timeline(page: &HistoryPage) -> Timeline {
+    let mut items = Vec::new();
+    for entry in &page.entries {
+        let info = &entry.info;
+        let role = info["role"].as_str();
+        let Some(turn) = info["parentID"].as_str().or_else(|| info["id"].as_str()) else {
+            continue;
+        };
+        if role == Some("user") {
+            let mut has_text_part = false;
+            let mut file_parts: Vec<Content> = Vec::new();
+            for part in &entry.parts {
+                if part["type"] == "file" && part["synthetic"] != true {
+                    file_parts.push(Content {
+                        text: None,
+                        path: part["filename"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned),
+                    });
+                }
+            }
+            for part in &entry.parts {
+                if part["type"] == "text"
+                    && part["synthetic"] != true
+                    && let (Some(id), Some(text)) = (part["id"].as_str(), part["text"].as_str())
+                {
+                    if text.is_empty() && file_parts.is_empty() {
+                        continue;
+                    }
+                    has_text_part = true;
+                    let mut content = Vec::new();
+                    if !text.is_empty() {
+                        content.push(Content {
+                            text: Some(text.to_owned()),
+                            path: None,
+                        });
+                    }
+                    content.append(&mut file_parts);
+                    let display_text = if text.is_empty() {
+                        content
+                            .iter()
+                            .filter_map(|c| c.path.as_deref())
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    } else {
+                        text.to_owned()
+                    };
+                    let item = Item::UserMessage { content };
+                    items.push(TimelineItem {
+                        turn: turn.into(),
+                        id: id.into(),
+                        role: "user".into(),
+                        text: display_text,
+                        detail: json!(item),
+                        revision: 0,
+                    });
+                }
+            }
+            if !has_text_part && !file_parts.is_empty() {
+                let id = entry
+                    .parts
+                    .iter()
+                    .find(|part| part["type"] == "file")
+                    .and_then(|part| part["id"].as_str())
+                    .unwrap_or(turn);
+                let display_text = file_parts
+                    .iter()
+                    .filter_map(|c| c.path.as_deref())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let item = Item::UserMessage {
+                    content: file_parts,
+                };
+                items.push(TimelineItem {
+                    turn: turn.into(),
+                    id: id.into(),
+                    role: "user".into(),
+                    text: display_text,
+                    detail: json!(item),
+                    revision: 0,
+                });
+            }
+            continue;
+        }
+        for part in &entry.parts {
+            let Some(id) = part["id"].as_str() else {
+                continue;
+            };
+            let Some(kind) = part["type"].as_str() else {
+                continue;
+            };
+            let (item_role, text, detail) = match (kind, role) {
+                ("text", Some("assistant")) if part["synthetic"] != true => {
+                    let Some(text) = part["text"].as_str() else {
+                        continue;
+                    };
+                    ("assistant", text.to_owned(), Value::Null)
+                }
+                ("reasoning", Some("assistant")) if part["synthetic"] != true => {
+                    let Some(text) = part["text"].as_str().filter(|text| !text.is_empty()) else {
+                        continue;
+                    };
+                    let item = Item::Reasoning {
+                        summary: vec![text.to_owned()],
+                    };
+                    ("thinking", text.to_owned(), json!(item))
+                }
+                ("tool", Some("assistant")) => {
+                    let Some(tool) = part["tool"].as_str() else {
+                        continue;
+                    };
+                    project_tool(tool, &part["state"])
+                }
+                _ => continue,
+            };
+            items.push(TimelineItem {
+                turn: turn.into(),
+                id: id.into(),
+                role: item_role.into(),
+                text,
+                detail,
+                revision: 0,
+            });
+        }
+    }
+    let mut timeline = Timeline {
         items,
         detail: json!({"ready":true, "loading":false, "older":page.before.is_some()}),
         ..Default::default()
-    }
+    };
+    rebuild_reviews(&mut timeline);
+    timeline
 }
 
 pub(super) fn asks(
@@ -376,7 +734,7 @@ mod tests {
             }),
             access: None,
         };
-        let snap = snapshot(Uuid::new_v4(), record, page, true, vec![]);
+        let snap = snapshot(Uuid::new_v4(), record, page, true, vec![], None);
         assert_eq!(snap.transcript.detail["error"], "Upstream quota exhausted");
         assert_eq!(snap.transcript.items.len(), 3);
         assert_eq!(snap.transcript.items[1].role, "thinking");
@@ -415,5 +773,159 @@ mod tests {
         assert!(views[0].choice_details[1].is_some());
         assert!(views[0].choice_details[2].is_none());
         assert_eq!(views[0].command.as_ref().unwrap().decline, 2);
+    }
+
+    #[test]
+    fn projection_maps_commands_file_changes_reviews_and_token_usage() {
+        let page = HistoryPage {
+            entries: vec![
+                HistoryEntry {
+                    info: json!({"id": "msg_1", "sessionID": "ses_1", "role": "user"}),
+                    parts: vec![json!({
+                        "id": "prt_1", "sessionID": "ses_1", "messageID": "msg_1",
+                        "type": "text", "text": "Fix the bug and run tests"
+                    })],
+                },
+                HistoryEntry {
+                    info: json!({
+                        "id": "msg_2", "sessionID": "ses_1", "role": "assistant",
+                        "parentID": "msg_1",
+                        "tokens": {
+                            "input": 1000,
+                            "output": 200,
+                            "reasoning": 50,
+                            "cache": { "read": 4000, "write": 500 }
+                        }
+                    }),
+                    parts: vec![
+                        json!({
+                            "id": "prt_cmd", "sessionID": "ses_1", "messageID": "msg_2",
+                            "type": "tool", "tool": "shell",
+                            "state": {
+                                "status": "completed",
+                                "input": { "command": "cargo test", "workdir": "/work" },
+                                "output": "test result: ok.",
+                                "metadata": { "exit": 0 }
+                            }
+                        }),
+                        json!({
+                            "id": "prt_edit", "sessionID": "ses_1", "messageID": "msg_2",
+                            "type": "tool", "tool": "edit",
+                            "state": {
+                                "status": "completed",
+                                "input": {
+                                    "filePath": "src/lib.rs",
+                                    "oldString": "fn old() {}\n",
+                                    "newString": "fn new() {}\n"
+                                },
+                                "output": "Edited src/lib.rs"
+                            }
+                        }),
+                        json!({
+                            "id": "prt_patch", "sessionID": "ses_1", "messageID": "msg_2",
+                            "type": "tool", "tool": "apply_patch",
+                            "state": {
+                                "status": "completed",
+                                "input": {},
+                                "metadata": {
+                                    "diff": "--- a/README.md\n+++ b/README.md\n@@ -1,1 +1,1 @@\n-old\n+new\n"
+                                },
+                                "output": "Patched README.md"
+                            }
+                        }),
+                        json!({
+                            "id": "prt_read", "sessionID": "ses_1", "messageID": "msg_2",
+                            "type": "tool", "tool": "read",
+                            "state": {
+                                "status": "completed",
+                                "input": { "filePath": "Cargo.toml" },
+                                "output": "[package]"
+                            }
+                        }),
+                    ],
+                },
+            ],
+            before: None,
+        };
+        let record = Record {
+            native: "ses_1".into(),
+            title: "Fix bug".into(),
+            updated_at: 20,
+            turn: Some(Turn {
+                sequence: 1,
+                digest: "d".into(),
+                native_message: "msg_1".into(),
+                phase: Phase::Completed,
+            }),
+            access: None,
+        };
+        let snap = snapshot(Uuid::new_v4(), record, page, true, vec![], Some(200_000));
+
+        // 1. TokenUsage with context window
+        let usage: TokenUsage = serde_json::from_value(snap.transcript.detail["usage"].clone())
+            .expect("opencode usage projected");
+        // input = 1000 + 4000 + 500 = 5500, total = 5500 + 200 + 50 = 5750
+        assert_eq!(usage.total.input_tokens, 5500);
+        assert_eq!(usage.total.cached_input_tokens, 4000);
+        assert_eq!(usage.total.output_tokens, 200);
+        assert_eq!(usage.total.reasoning_output_tokens, 50);
+        assert_eq!(usage.total.total_tokens, 5750);
+        assert_eq!(usage.model_context_window, Some(200_000));
+        assert!(usage.context_percent().unwrap() > 2.8);
+
+        // 2. CommandExecution
+        let cmd: Item =
+            serde_json::from_value(snap.transcript.items[1].detail["item"].clone()).unwrap();
+        assert_eq!(
+            cmd,
+            Item::CommandExecution {
+                cwd: Some(PathBuf::from("/work")),
+                command: "cargo test".into(),
+                status: "completed".into(),
+                aggregated_output: Some("test result: ok.".into()),
+                exit_code: Some(0),
+            }
+        );
+
+        // 3. FileChange from edit (generated unified diff)
+        let edit: Item =
+            serde_json::from_value(snap.transcript.items[2].detail["item"].clone()).unwrap();
+        match edit {
+            Item::FileChange { status, changes } => {
+                assert_eq!(status, "completed");
+                assert_eq!(changes.len(), 1);
+                assert_eq!(changes[0].path, "src/lib.rs");
+                assert!(changes[0].diff.contains("-fn old() {}"));
+                assert!(changes[0].diff.contains("+fn new() {}"));
+            }
+            other => panic!("expected FileChange, got {other:?}"),
+        }
+
+        // 4. FileChange from apply_patch (metadata.diff)
+        let patch: Item =
+            serde_json::from_value(snap.transcript.items[3].detail["item"].clone()).unwrap();
+        assert!(
+            matches!(patch, Item::FileChange { ref changes, .. } if changes.len() == 1 && changes[0].path == "README.md")
+        );
+
+        // 5. Unknown tool stays ToolCall
+        let read_tool: Item =
+            serde_json::from_value(snap.transcript.items[4].detail["item"].clone()).unwrap();
+        assert_eq!(
+            read_tool,
+            Item::ToolCall {
+                status: "completed".into(),
+                tool: "read".into(),
+            }
+        );
+
+        // 6. Reviews populated from FileChange items
+        let reviews: Reviews = serde_json::from_value(snap.transcript.detail["reviews"].clone())
+            .expect("opencode reviews projected");
+        let turn_review = reviews.get("msg_1").expect("turn review present");
+        let summary = turn_review.change_summary().expect("change summary");
+        assert_eq!(summary.files, 2);
+        assert_eq!(summary.added, 2);
+        assert_eq!(summary.removed, 2);
     }
 }

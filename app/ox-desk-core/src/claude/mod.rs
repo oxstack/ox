@@ -225,6 +225,17 @@ impl Decoder {
                 model: model.to_owned(),
             });
         }
+        if let Some(usage) = msg
+            .get("usage")
+            .and_then(|value| serde_json::from_value::<MessageUsage>(value.clone()).ok())
+            .filter(MessageUsage::has_tokens)
+        {
+            out.push(Event::Usage {
+                scope: scope.clone(),
+                message_id: id.to_owned(),
+                usage,
+            });
+        }
         let cursor = self.message(&scope, id);
         let start = cursor.next_index;
         cursor.next_index = cursor.next_index.saturating_add(blocks.len() as u64);
