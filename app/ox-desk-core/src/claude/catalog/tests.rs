@@ -1,3 +1,4 @@
+#[cfg(test)]
 use super::*;
 use serde_json::json;
 use std::os::unix::fs::symlink;
@@ -295,4 +296,264 @@ fn the_project_is_the_first_rows_cwd_so_a_cd_or_a_subagent_directory_is_not_a_ch
             )
             .is_err()
     );
+}
+
+#[test]
+fn tail_and_older_pages_reproduce_full_history_with_utf8_and_huge_lines() {
+    use std::collections::HashSet;
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().canonicalize().unwrap().join("proj");
+    fs::create_dir_all(&project).unwrap();
+    let profiles = Profiles {
+        subscription: root.path().join("native"),
+        api: root.path().join("relay"),
+    };
+    let dir = profiles
+        .subscription
+        .join("projects")
+        .join(project_key(&project));
+    fs::create_dir_all(&dir).unwrap();
+    let journal = dir.join(format!("{ID}.jsonl"));
+
+    let mut body = String::new();
+    let pad = "日本語・🚀・café ".repeat(120); // ~2.8 KiB UTF-8 payload
+    for turn in 0..450 {
+        let user_uuid = format!("00000000-0000-4000-8000-{:012}", turn * 4);
+        let asst_uuid = format!("00000000-0000-4000-8000-{:012}", turn * 4 + 1);
+        let user_text = if turn == 180 {
+            // Single > 512 KiB user line in the middle of the file.
+            format!("huge-user-{turn}: {}", "漢".repeat(220_000))
+        } else {
+            format!("user-{turn}: {pad}")
+        };
+        body.push_str(&format!(
+            "{}\n",
+            json!({
+                "type": "user",
+                "uuid": user_uuid,
+                "cwd": project,
+                "sessionId": ID,
+                "message": {"role": "user", "content": user_text}
+            })
+        ));
+        if turn % 5 == 0 {
+            // Include a tool_use / tool_result pair spanning turns across boundaries.
+            let tool_id = format!("toolu_{turn}");
+            let tool_uuid = format!("00000000-0000-4000-8000-{:012}", turn * 4 + 2);
+            let res_uuid = format!("00000000-0000-4000-8000-{:012}", turn * 4 + 3);
+            body.push_str(&format!(
+                "{}\n{}\n",
+                json!({
+                    "type": "assistant",
+                    "uuid": tool_uuid,
+                    "cwd": project,
+                    "sessionId": ID,
+                    "message": {
+                        "id": format!("msg_tool_{turn}"),
+                        "role": "assistant",
+                        "content": [{"type": "tool_use", "id": tool_id, "name": "Bash", "input": {"command": format!("echo {turn}")}}]
+                    }
+                }),
+                json!({
+                    "type": "user",
+                    "uuid": res_uuid,
+                    "cwd": project,
+                    "sessionId": ID,
+                    "toolUseResult": {"stdout": format!("out-{turn}"), "exitCode": 0},
+                    "message": {
+                        "role": "user",
+                        "content": [{"type": "tool_result", "tool_use_id": tool_id, "content": format!("out-{turn}")}]
+                    }
+                }),
+            ));
+        }
+        let asst_text = if turn == 449 {
+            // Single > 512 KiB assistant line at the very end of the file.
+            format!("huge-tail-{turn}: {}", "é".repeat(320_000))
+        } else {
+            format!("assistant-{turn}: {pad}")
+        };
+        body.push_str(&format!(
+            "{}\n",
+            json!({
+                "type": "assistant",
+                "uuid": asst_uuid,
+                "cwd": project,
+                "sessionId": ID,
+                "message": {
+                    "id": format!("msg_{turn}"),
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": asst_text}]
+                }
+            })
+        ));
+        if turn % 10 == 0 {
+            body.push_str(&format!(
+                "{}\n",
+                json!({"type": "progress", "sessionId": ID, "step": turn})
+            ));
+        }
+    }
+    assert!(body.len() > 2 * 1024 * 1024, "expected > 2 MiB journal");
+    fs::write(&journal, &body).unwrap();
+
+    let session = profiles
+        .session(&project, ID, Origin::Subscription)
+        .unwrap();
+    let mut full = Vec::new();
+    session
+        .history(|v| {
+            full.push(v);
+            Ok(())
+        })
+        .unwrap();
+
+    let mut cursor = HistoryCursor::default();
+    let mut pages = Vec::new();
+    let mut tail = Vec::new();
+    let chunk = session
+        .history_tail_from(&mut cursor, &HashSet::new(), false, |v| {
+            tail.push(v);
+            Ok(())
+        })
+        .unwrap();
+    assert!(chunk.start > 0, "multi-MB journal should page from tail");
+    assert!(tail.len() < full.len(), "tail should be a strict suffix");
+    pages.push(tail);
+
+    let mut offset = chunk.start;
+    let mut page_count = 1;
+    while offset > 0 {
+        let mut page = Vec::new();
+        let older = session
+            .history_older(offset, |v| {
+                page.push(v);
+                Ok(())
+            })
+            .unwrap();
+        assert!(older.start < offset, "offset must strictly decrease");
+        pages.push(page);
+        offset = older.start;
+        page_count += 1;
+    }
+    assert!(page_count >= 4, "expected multiple pages, got {page_count}");
+
+    let stitched: Vec<Value> = pages.into_iter().rev().flatten().collect();
+    assert_eq!(stitched, full);
+}
+
+#[test]
+fn metadata_only_tail_steps_backward_to_visible_rows_and_tracks_eof() {
+    use std::collections::HashSet;
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().canonicalize().unwrap().join("proj");
+    fs::create_dir_all(&project).unwrap();
+    let profiles = Profiles {
+        subscription: root.path().join("native"),
+        api: root.path().join("relay"),
+    };
+    let dir = profiles
+        .subscription
+        .join("projects")
+        .join(project_key(&project));
+    fs::create_dir_all(&dir).unwrap();
+    let journal = dir.join(format!("{ID}.jsonl"));
+
+    let mut body = format!(
+        "{}\n{}\n",
+        json!({"type":"user","uuid":"u1","cwd":project,"sessionId":ID,"message":{"role":"user","content":"hello"}}),
+        json!({"type":"assistant","uuid":"a1","cwd":project,"sessionId":ID,"message":{"id":"m1","role":"assistant","content":[{"type":"text","text":"world"}]}})
+    );
+    let meta = format!(
+        "{}\n",
+        json!({"type":"progress","sessionId":ID,"payload":"x".repeat(1024)})
+    );
+    while body.len() < 700 * 1024 {
+        body.push_str(&meta);
+    }
+    fs::write(&journal, &body).unwrap();
+
+    let session = profiles
+        .session(&project, ID, Origin::Subscription)
+        .unwrap();
+    let mut cursor = HistoryCursor::default();
+    let mut initial = Vec::new();
+    let chunk = session
+        .history_tail_from(&mut cursor, &HashSet::new(), false, |v| {
+            initial.push(v);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(chunk.start, 0);
+    assert_eq!(initial.len(), 2);
+
+    // Appending a new row after the metadata tail must read only the newly appended row.
+    use std::io::Write;
+    let mut f = fs::OpenOptions::new().append(true).open(&journal).unwrap();
+    writeln!(
+        f,
+        "{}",
+        json!({"type":"user","uuid":"u2","cwd":project,"sessionId":ID,"message":{"role":"user","content":"after"}})
+    )
+    .unwrap();
+    let mut appended = Vec::new();
+    assert!(
+        session
+            .history_from(&mut cursor, |v| {
+                appended.push(v);
+                Ok(())
+            })
+            .unwrap()
+    );
+    assert_eq!(appended.len(), 1);
+    assert_eq!(appended[0]["uuid"], "u2");
+}
+
+#[test]
+fn tail_read_rejects_a_large_journal_whose_head_project_changed() {
+    use std::collections::HashSet;
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().canonicalize().unwrap().join("proj");
+    let elsewhere = root.path().canonicalize().unwrap().join("other");
+    fs::create_dir_all(&project).unwrap();
+    fs::create_dir_all(&elsewhere).unwrap();
+    let profiles = Profiles {
+        subscription: root.path().join("native"),
+        api: root.path().join("relay"),
+    };
+    let dir = profiles
+        .subscription
+        .join("projects")
+        .join(project_key(&project));
+    fs::create_dir_all(&dir).unwrap();
+    let journal = dir.join(format!("{ID}.jsonl"));
+
+    let tail_row = format!(
+        "{}\n",
+        json!({"type":"user","uuid":"u","cwd":project,"sessionId":ID,"message":{"role":"user","content":"a".repeat(2048)}})
+    );
+    let mut body = tail_row.repeat(320); // > 640 KiB
+    fs::write(&journal, &body).unwrap();
+    let session = profiles
+        .session(&project, ID, Origin::Subscription)
+        .unwrap();
+
+    // Rewrite line 1 with a different cwd while keeping the tail > 512 KiB away intact.
+    let bad_head = format!(
+        "{}\n",
+        json!({"type":"user","uuid":"u0","cwd":elsewhere,"sessionId":ID,"message":{"role":"user","content":"hijacked"}})
+    );
+    body.insert_str(0, &bad_head);
+    fs::write(&journal, &body).unwrap();
+
+    let err = session
+        .history_tail_from(
+            &mut HistoryCursor::default(),
+            &HashSet::new(),
+            false,
+            |_| Ok(()),
+        )
+        .err()
+        .expect("head project mismatch must be rejected on tail read");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
 }
