@@ -708,10 +708,7 @@ pub(super) fn diff_change(
     push('-', &old_lines[shared..old_lines.len() - tail]);
     push('+', &new_lines[shared..new_lines.len() - tail]);
     push(' ', &old_lines[old_lines.len() - tail..old_end]);
-    Some(FileChange {
-        path: path.into(),
-        diff: patch.into(),
-    })
+    Some(FileChange::new(path, patch))
 }
 
 pub(super) struct Permission {

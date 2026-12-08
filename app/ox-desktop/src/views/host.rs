@@ -233,6 +233,8 @@ pub struct Host {
     fleet_tree: crate::app::fleet::tree::Tree,
     discovery: Discovery,
     running: Entity<Running>,
+    sky_sidebar: Entity<crate::sky::SkyView>,
+    sky_compact: Entity<crate::sky::SkyView>,
     list_focus: FocusHandle,
     list_scroll: UniformListScrollHandle,
     navigator: navigator::Navigator,
@@ -392,6 +394,8 @@ impl Host {
             fleet_tree: Default::default(),
             discovery: Discovery::default(),
             running: cx.new(|_| Running::new(link)),
+            sky_sidebar: cx.new(crate::sky::SkyView::new),
+            sky_compact: cx.new(crate::sky::SkyView::new),
             list_focus: cx.focus_handle().tab_stop(true),
             list_scroll: Default::default(),
             navigator: Default::default(),
@@ -4055,7 +4059,7 @@ impl Host {
                 .w(px(self.sidebar_width as f32 - 2. * crate::kit::GUTTER))
                 .flex_shrink_0()
                 .gap(px(SPACE_XS))
-                .child(activity::horizon(p, &crate::sky::now(cx)))
+                .child(activity::horizon(&self.sky_sidebar))
                 .when(show_tools, |bar| {
                     bar.child(
                         div()
@@ -4335,7 +4339,7 @@ impl Host {
                 .h(px(crate::chrome::SKY_HEADER_CHROME_HEIGHT))
                 .flex_shrink_0()
                 .when(owns_top_chrome && inline, |d| d.rounded_tl(radii.top_left))
-                .child(activity::horizon(p, &crate::sky::now(cx)))
+                .child(activity::horizon(&self.sky_sidebar))
                 .child(
                     crate::chrome::drag_strip("sidebar-titlebar", window, cx)
                         .h(px(crate::chrome::TITLEBAR_HEIGHT))
@@ -4393,7 +4397,7 @@ impl Host {
                 .px(gutter)
                 .gap(px(SPACE_S))
                 .justify_between()
-                .child(activity::horizon(p, &crate::sky::now(cx)))
+                .child(activity::horizon(&self.sky_sidebar))
                 .child(
                     div()
                         .id("sidebar-marquee-plain")
@@ -4745,7 +4749,7 @@ impl Host {
                                 .when(owns_top_chrome, |d| {
                                     d.rounded_tl(radii.top_left).rounded_tr(radii.top_right)
                                 })
-                                .child(activity::horizon(p, &crate::sky::now(cx)))
+                                .child(activity::horizon(&self.sky_compact))
                                 .children(leading)
                                 .child(
                                     div()

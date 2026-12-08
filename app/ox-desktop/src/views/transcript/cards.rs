@@ -336,20 +336,16 @@ fn shell_summary(mut command: &str) -> String {
 }
 
 /// Added and removed line counts over every change's diff.
+#[cfg(test)]
 pub(in crate::views) fn diff_stats<'a>(diffs: impl IntoIterator<Item = &'a str>) -> (usize, usize) {
-    let (mut added, mut removed) = (0, 0);
-    for line in diffs.into_iter().flat_map(str::lines) {
-        if line.starts_with('+') && !line.starts_with("+++") {
-            added += 1;
-        } else if line.starts_with('-') && !line.starts_with("---") {
-            removed += 1;
-        }
-    }
-    (added, removed)
+    diffs.into_iter().fold((0, 0), |(added, removed), diff| {
+        let (a, r) = ox_desk_core::transcript::item::diff_line_counts(diff);
+        (added + a, removed + r)
+    })
 }
 
 fn stats_label(changes: &[ox_desk_core::transcript::item::FileChange]) -> String {
-    match diff_stats(changes.iter().map(|c| &*c.diff)) {
+    match ox_desk_core::transcript::item::changes_diff_stats(changes) {
         (0, 0) => String::new(),
         (added, removed) => format!(" · +{added} −{removed}"),
     }
@@ -540,9 +536,160 @@ pub(super) fn full_text(entry: &Entry) -> String {
     write_detail(&entry.item, &entry.output, &mut result).expect("writing to a string");
     result
 }
+const PREVIEW_HALF: usize = PREVIEW_BYTES / 2;
+
+/// Streaming collector that computes the collapsed preview directly from `write_detail`
+/// without allocating the entire detail string when `show_all == false`.
+struct PreviewCollector {
+    total_bytes: usize,
+    newlines: usize,
+    last_was_newline: bool,
+    short: Option<String>,
+    head: String,
+    head_done: bool,
+    tail: String,
+}
+
+impl PreviewCollector {
+    fn new() -> Self {
+        Self {
+            total_bytes: 0,
+            newlines: 0,
+            last_was_newline: false,
+            short: Some(String::new()),
+            head: String::new(),
+            head_done: false,
+            tail: String::new(),
+        }
+    }
+
+    fn line_count(&self) -> usize {
+        if self.total_bytes == 0 {
+            0
+        } else if self.last_was_newline {
+            self.newlines
+        } else {
+            self.newlines + 1
+        }
+    }
+
+    fn push_head(&mut self, s: &str) {
+        if self.head_done {
+            return;
+        }
+        let room = PREVIEW_HALF - self.head.len();
+        if s.len() <= room {
+            self.head.push_str(s);
+            if self.head.len() == PREVIEW_HALF {
+                self.head_done = true;
+            }
+        } else {
+            let take = s.floor_char_boundary(room);
+            self.head.push_str(&s[..take]);
+            self.head_done = true;
+        }
+    }
+
+    fn push_tail(&mut self, s: &str) {
+        const KEEP: usize = PREVIEW_HALF + 1;
+        if s.len() >= KEEP {
+            let start = s.floor_char_boundary(s.len() - KEEP);
+            self.tail.clear();
+            self.tail.push_str(&s[start..]);
+            return;
+        }
+        self.tail.push_str(s);
+        if self.tail.len() > KEEP * 2 {
+            let start = self.tail.floor_char_boundary(self.tail.len() - KEEP);
+            self.tail.drain(..start);
+        }
+    }
+
+    fn finish(self) -> (String, bool) {
+        let lines = self.line_count();
+        if lines <= PREVIEW_HEAD + PREVIEW_TAIL && self.total_bytes <= PREVIEW_BYTES {
+            return (self.short.unwrap_or_default(), false);
+        }
+        let (head, tail, hidden) = if lines > PREVIEW_HEAD + PREVIEW_TAIL {
+            let head_end = self
+                .head
+                .match_indices('\n')
+                .nth(PREVIEW_HEAD - 1)
+                .map_or(self.head.len(), |(i, _)| i);
+            let tail_start = self
+                .tail
+                .rmatch_indices('\n')
+                .nth(PREVIEW_TAIL - 1)
+                .map_or(0, |(i, _)| i + 1);
+            let head = &self.head[..head_end];
+            let tail = &self.tail[tail_start..];
+            let tail = &tail[tail.ceil_char_boundary(tail.len().saturating_sub(PREVIEW_HALF))..];
+            (
+                head,
+                tail,
+                format!("{} lines", lines - PREVIEW_HEAD - PREVIEW_TAIL),
+            )
+        } else {
+            let head = self.head.as_str();
+            let tail_cut = self.tail.len().saturating_sub(PREVIEW_HALF);
+            let tail = &self.tail[self.tail.ceil_char_boundary(tail_cut)..];
+            let hidden_bytes = self
+                .total_bytes
+                .saturating_sub(tail.len())
+                .saturating_sub(head.len());
+            (head, tail, format!("{hidden_bytes} bytes"))
+        };
+        (format!("{head}\n… {hidden} hidden …\n{tail}"), true)
+    }
+}
+
+impl Write for PreviewCollector {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        if s.is_empty() {
+            return Ok(());
+        }
+        self.total_bytes += s.len();
+        self.newlines += s.bytes().filter(|&b| b == b'\n').count();
+        self.last_was_newline = s.ends_with('\n');
+        self.push_head(s);
+        self.push_tail(s);
+        let lines = self.line_count();
+        if let Some(short) = &mut self.short {
+            if self.total_bytes <= PREVIEW_BYTES && lines <= PREVIEW_HEAD + PREVIEW_TAIL {
+                short.push_str(s);
+            } else {
+                self.short = None;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn is_truncated(full: &str) -> bool {
+    full.len() > PREVIEW_BYTES || full.lines().nth(PREVIEW_HEAD + PREVIEW_TAIL).is_some()
+}
+
+fn detail_text_parts(item: &Item, output: &str, show_all: bool) -> (String, bool) {
+    if show_all {
+        let mut full = String::new();
+        write_detail(item, output, &mut full).expect("writing to a string");
+        let truncated = is_truncated(&full);
+        (full, truncated)
+    } else {
+        let mut collector = PreviewCollector::new();
+        write_detail(item, output, &mut collector).expect("collecting preview text");
+        collector.finish()
+    }
+}
+
+fn detail_text(entry: &Entry, show_all: bool) -> (String, bool) {
+    detail_text_parts(&entry.item, &entry.output, show_all)
+}
+
 /// What the collapsed output shows: the whole text when short, otherwise its head and tail with
 /// a marker for what is hidden, because errors and totals sit at the end. The count is lines
 /// hidden, or bytes hidden when a few lines are very long. `None` means nothing is hidden.
+#[cfg(test)]
 fn preview_text(full: &str) -> Option<String> {
     let lines = full.lines().count();
     if lines <= PREVIEW_HEAD + PREVIEW_TAIL && full.len() <= PREVIEW_BYTES {
@@ -619,14 +766,8 @@ pub(super) fn detail(
     copy: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     report: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Div {
-    let full = full_text(entry);
-    let shortened = preview_text(&full);
-    let truncated = shortened.is_some();
+    let (text, truncated) = detail_text(entry, show_all);
     let copied = crate::kit::copied_recently(&copy_key);
-    let text = match (&shortened, show_all) {
-        (Some(short), false) => short.clone(),
-        _ => full,
-    };
     let is_diff = matches!(entry.item, Item::FileChange { .. });
     let title = if grouped {
         format!(
@@ -847,6 +988,49 @@ mod tests {
         let cut = preview_text(&wide).unwrap();
         assert!(cut.len() <= PREVIEW_BYTES + 40);
         assert!(cut.contains("bytes hidden"));
+
+        // Streaming collector matches preview_text byte-for-byte without allocating full_text.
+        for (item_case, output_case) in [
+            (
+                Item::ToolCall {
+                    tool: "short".into(),
+                    status: "completed".into(),
+                },
+                "line 1\nline 2".to_owned(),
+            ),
+            (item.clone(), output.clone()),
+            (
+                Item::ToolCall {
+                    tool: "wide".into(),
+                    status: "completed".into(),
+                },
+                wide,
+            ),
+            (
+                Item::CommandExecution {
+                    cwd: None,
+                    command: "big".into(),
+                    status: "completed".into(),
+                    aggregated_output: Some(format!(
+                        "{}\n{}",
+                        "a".repeat(PREVIEW_BYTES / 2 - 2),
+                        "🦀".repeat(2000)
+                    )),
+                    exit_code: Some(0),
+                },
+                String::new(),
+            ),
+        ] {
+            let full = full_text_of(&item_case, &output_case);
+            let expected_preview = preview_text(&full);
+            let (streamed, truncated) = super::detail_text_parts(&item_case, &output_case, false);
+            assert_eq!(truncated, expected_preview.is_some());
+            assert_eq!(streamed, expected_preview.unwrap_or_else(|| full.clone()));
+            let (shown_all, truncated_all) =
+                super::detail_text_parts(&item_case, &output_case, true);
+            assert_eq!(shown_all, full);
+            assert_eq!(truncated_all, truncated);
+        }
     }
 
     fn full_text_of(item: &Item, output: &str) -> String {

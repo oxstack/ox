@@ -990,6 +990,25 @@ fn is_in_progress_tool(item: &Item) -> bool {
     }
 }
 
+/// Sort and merge row indices into contiguous `start..end` ranges within `0..len`.
+///
+/// Virtualized lists rebuild layout metadata once per `remeasure_items` call, so merging
+/// neighbouring indices turns an O(N²) per-row loop into a single range call per run.
+pub fn coalesce_ranges(mut indices: Vec<usize>, len: usize) -> Vec<std::ops::Range<usize>> {
+    indices.retain(|&index| index < len);
+    indices.sort_unstable();
+    let mut ranges = Vec::new();
+    let mut iter = indices.into_iter().peekable();
+    while let Some(start) = iter.next() {
+        let mut end = start + 1;
+        while let Some(next) = iter.next_if(|&index| index <= end) {
+            end = end.max(next + 1);
+        }
+        ranges.push(start..end);
+    }
+    ranges
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1006,10 +1025,7 @@ mod tests {
             "first",
             "edit",
             Item::FileChange {
-                changes: vec![item::FileChange {
-                    path: "a.rs".into(),
-                    diff: "+text\n".into(),
-                }],
+                changes: vec![item::FileChange::new("a.rs", "+text\n")],
                 status: "completed".into(),
             },
         );
@@ -1025,10 +1041,7 @@ mod tests {
             "second",
             "edit",
             Item::FileChange {
-                changes: vec![item::FileChange {
-                    path: "b.rs".into(),
-                    diff: "".into(),
-                }],
+                changes: vec![item::FileChange::new("b.rs", "")],
                 status: "completed".into(),
             },
         );
@@ -1345,5 +1358,22 @@ mod tests {
             &t.entry(&ItemKey { turn: "t3".into(), item: "m3".into() }).unwrap().item,
             Item::AgentMessage { text, .. } if text == "newest"
         ));
+    }
+
+    #[test]
+    fn coalesce_ranges_merges_adjacent_and_duplicate_indices_and_drops_out_of_bounds() {
+        assert_eq!(
+            coalesce_ranges(vec![], 10),
+            Vec::<std::ops::Range<usize>>::new()
+        );
+        assert_eq!(
+            coalesce_ranges(vec![0, 1, 2], 0),
+            Vec::<std::ops::Range<usize>>::new()
+        );
+        assert_eq!(
+            coalesce_ranges(vec![5, 2, 3, 2, 10, 7, 4, 99], 10),
+            vec![2..6, 7..8]
+        );
+        assert_eq!(coalesce_ranges((0..100).rev().collect(), 100), vec![0..100]);
     }
 }

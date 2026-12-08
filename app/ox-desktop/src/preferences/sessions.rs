@@ -63,6 +63,26 @@ pub(super) fn sandbox_text(missing: &[&str]) -> String {
 }
 
 impl Preferences {
+    pub(super) fn refresh_sandbox_tools(&mut self, cx: &mut Context<Self>) {
+        if self.link.remote().is_some() {
+            return;
+        }
+        if cfg!(target_os = "macos") {
+            self.missing_sandbox_tools = Some(Vec::new());
+            return;
+        }
+        let path = std::env::var_os("PATH");
+        let probe = cx.background_spawn(async move { missing_sandbox_tools(path.as_deref()) });
+        self.sandbox_probe_task = Some(cx.spawn(async move |this, cx| {
+            let missing = probe.await;
+            let _ = this.update(cx, |s, cx| {
+                s.missing_sandbox_tools = Some(missing);
+                s.sandbox_probe_task = None;
+                cx.notify();
+            });
+        }));
+    }
+
     pub(super) fn sessions_page(&self, p: Palette, cx: &mut Context<Self>) -> Div {
         let remote = self.link.remote();
         let note = |text: &'static str| {
@@ -132,11 +152,13 @@ impl Preferences {
             std::env::var("OX_HOST_IDLE_MINUTES").ok().as_deref(),
             configured,
         );
-        // macOS has Claude Code's sandbox built in (Seatbelt); Linux needs bwrap and socat.
-        let missing = if cfg!(target_os = "macos") {
-            vec![]
-        } else {
-            missing_sandbox_tools(std::env::var_os("PATH").as_deref())
+        // macOS has Claude Code's sandbox built in (Seatbelt); Linux probes bwrap and socat
+        // asynchronously when Settings opens or navigates to Sessions.
+        let missing = self.missing_sandbox_tools.as_deref();
+        let sandbox_warning = missing.is_some_and(|tools| !tools.is_empty());
+        let sandbox_value = match missing {
+            Some(tools) => sandbox_text(tools),
+            None => "Checking…".to_owned(),
         };
         let idle_note = if overridden {
             div()
@@ -183,7 +205,7 @@ impl Preferences {
                 .child(
                     div()
                         .text_size(p.text(Step::Ui))
-                        .text_color(rgb(if label == "Worker sandbox" && !missing.is_empty() {
+                        .text_color(rgb(if label == "Worker sandbox" && sandbox_warning {
                             p.warning
                         } else {
                             p.fg
@@ -216,7 +238,7 @@ impl Preferences {
             ))
             .child(fact(
                 "Worker sandbox",
-                sandbox_text(&missing),
+                sandbox_value,
                 note(
                     "Claude write workers run commands in Claude Code's sandbox where it can run (built \
                      in on macOS, bwrap and socat on Linux). This is a status check only.",
