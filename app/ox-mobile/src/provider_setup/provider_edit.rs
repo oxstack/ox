@@ -5,7 +5,7 @@
 //! host. The typed `Edit` request carries only the changed visible fields and
 //! leaves the provider ID, protocol, options, models and credentials alone.
 
-use super::{ProviderView, adapter};
+use super::{ProviderView, WIRE_CHOICES, adapter, reserved_env_name, valid_env_name};
 use ox_desk_core::settings_protocol::{
     Request,
     model::{Cell, Changes, Edit, Key, ProviderEdit, RowEdit},
@@ -47,13 +47,56 @@ pub(crate) fn valid_base_url(base_url: &str) -> bool {
         && url.fragment().is_none()
 }
 
+pub(crate) fn editable_wire_api(provider: &ProviderView) -> Option<&str> {
+    provider
+        .wire_api_field
+        .editable()
+        .map(|wire| wire.map(String::as_str).unwrap_or("responses"))
+}
+
+pub(crate) fn editable_env_key(provider: &ProviderView) -> Option<&str> {
+    provider
+        .env_key_field
+        .editable()
+        .map(|env| env.map(String::as_str).unwrap_or(""))
+}
+
+pub(crate) fn editable_discovery(provider: &ProviderView) -> Option<bool> {
+    provider
+        .discovery
+        .editable()
+        .map(|flag| flag.copied().unwrap_or(true))
+}
+
+pub(crate) fn editable_models_url(provider: &ProviderView) -> Option<&str> {
+    provider
+        .models_url
+        .editable()
+        .map(|url| url.map(String::as_str).unwrap_or(""))
+}
+
 pub(crate) fn editable(provider: &ProviderView) -> bool {
     visible_name(provider).is_some()
         || visible_base_url(provider).is_some()
+        || editable_wire_api(provider).is_some()
+        || editable_env_key(provider).is_some()
+        || editable_discovery(provider).is_some()
+        || editable_models_url(provider).is_some()
         || provider
             .adapter
             .iter()
             .any(|field| matches!(field.setting, adapter::Setting::Editable(_)))
+}
+
+#[derive(Default)]
+pub(crate) struct EditDraft<'a> {
+    pub name: Option<&'a str>,
+    pub base_url: Option<&'a str>,
+    pub wire_api: Option<&'a str>,
+    pub env_key: Option<&'a str>,
+    pub discovery: Option<bool>,
+    pub models_url: Option<&'a str>,
+    pub adapter: Option<&'a adapter::Draft>,
 }
 
 /// The trimmed display name, when the host shows one and the phone changed it.
@@ -100,6 +143,7 @@ impl Target {
         self.request_with_adapter(providers, revision, name, base_url, &adapter::Draft::new())
     }
 
+    #[cfg(test)]
     pub(crate) fn request_with_adapter(
         &self,
         providers: &[ProviderView],
@@ -108,29 +152,112 @@ impl Target {
         base_url: Option<&str>,
         draft: &adapter::Draft,
     ) -> Option<Request> {
-        let provider = self.current(providers, revision)?;
+        self.request_edit(
+            providers,
+            revision,
+            EditDraft {
+                name,
+                base_url,
+                adapter: Some(draft),
+                ..EditDraft::default()
+            },
+        )
+        .ok()
+        .flatten()
+    }
+
+    pub(crate) fn request_edit(
+        &self,
+        providers: &[ProviderView],
+        revision: &str,
+        draft: EditDraft<'_>,
+    ) -> Result<Option<Request>, String> {
+        let Some(provider) = self.current(providers, revision) else {
+            return Ok(None);
+        };
         // A visible field must stay non-empty: this form replaces values and
         // never clears a provider's name or endpoint.
-        if visible_name(provider).is_some() && name.is_some_and(|value| value.trim().is_empty()) {
-            return None;
+        if visible_name(provider).is_some()
+            && draft.name.is_some_and(|value| value.trim().is_empty())
+        {
+            return Err("Enter a display name.".into());
         }
         if visible_base_url(provider).is_some()
-            && base_url.is_some_and(|value| !valid_base_url(value))
+            && draft.base_url.is_some_and(|value| !valid_base_url(value))
         {
-            return None;
+            return Err(
+                "Use HTTPS or loopback HTTP. Omit credentials, a query string and a fragment."
+                    .into(),
+            );
         }
         let mut fields = Changes::new();
-        if let Some(name) = name_change(provider, name) {
+        if let Some(name) = name_change(provider, draft.name) {
             fields.insert(Key::Name, Some(Cell::Text(name)));
         }
-        if let Some(base_url) = base_url_change(provider, base_url) {
+        if let Some(base_url) = base_url_change(provider, draft.base_url) {
             fields.insert(Key::BaseUrl, Some(Cell::Text(base_url)));
         }
-        fields.extend(adapter::changes(&provider.adapter, draft).ok()?);
-        if fields.is_empty() {
-            return None;
+        let mut wire_changed = false;
+        if let (Some(wire), Some(before)) = (draft.wire_api, editable_wire_api(provider)) {
+            let wire = wire.trim();
+            if !WIRE_CHOICES.contains(&wire) {
+                return Err("Choose responses, chat_completions or anthropic_messages.".into());
+            }
+            if wire != before {
+                wire_changed = true;
+                fields.insert(Key::WireApi, Some(Cell::Text(wire.to_owned())));
+            }
         }
-        Some(Request::Edit {
+        if let (Some(env_key), Some(before)) = (draft.env_key, editable_env_key(provider)) {
+            let trimmed = env_key.trim();
+            if !trimmed.is_empty() {
+                if !valid_env_name(trimmed) {
+                    return Err(
+                        "Enter a key environment variable name such as OPENROUTER_API_KEY, not the key value."
+                            .into(),
+                    );
+                }
+                if reserved_env_name(trimmed) {
+                    return Err(
+                        "That environment variable is reserved by OX. Choose another name.".into(),
+                    );
+                }
+            }
+            if trimmed != before {
+                fields.insert(
+                    Key::CredentialEnv,
+                    (!trimmed.is_empty()).then(|| Cell::Text(trimmed.to_owned())),
+                );
+            }
+        }
+        if let (Some(discovery), Some(before)) = (draft.discovery, editable_discovery(provider))
+            && discovery != before
+        {
+            fields.insert(Key::Discovery, Some(Cell::Bool(discovery)));
+        }
+        if let (Some(models_url), Some(before)) = (draft.models_url, editable_models_url(provider))
+        {
+            let trimmed = models_url.trim();
+            if !trimmed.is_empty() && !valid_base_url(trimmed) {
+                return Err(
+                    "Use HTTPS or loopback HTTP for the model catalog URL. Omit credentials, a query string and a fragment."
+                        .into(),
+                );
+            }
+            if trimmed != before {
+                fields.insert(
+                    Key::ModelsUrl,
+                    (!trimmed.is_empty()).then(|| Cell::Text(trimmed.to_owned())),
+                );
+            }
+        }
+        if !wire_changed && let Some(adapter_draft) = draft.adapter {
+            fields.extend(adapter::changes(&provider.adapter, adapter_draft)?);
+        }
+        if fields.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(Request::Edit {
             revision: self.revision.clone(),
             edit: Edit::Providers {
                 changes: vec![ProviderEdit {
@@ -142,7 +269,7 @@ impl Target {
                     models: Vec::new(),
                 }],
             },
-        })
+        }))
     }
 }
 
@@ -471,5 +598,100 @@ mod tests {
                     .is_some()
             );
         }
+    }
+
+    #[test]
+    fn provider_edit_supports_wire_api_env_key_discovery_and_models_url() {
+        let snapshot = Snapshot {
+            lossless_provider_scalars: true,
+            registry: Some(Registry {
+                providers: vec![ProviderRow {
+                    id: "gateway".into(),
+                    fields: [
+                        (Key::Name, Cell::Text("Gateway".into())),
+                        (
+                            Key::BaseUrl,
+                            Cell::Text("https://gateway.example.test/v1".into()),
+                        ),
+                        (Key::WireApi, Cell::Text("responses".into())),
+                        (Key::CredentialEnv, Cell::Text("OLD_API_KEY".into())),
+                        (Key::Discovery, Cell::Bool(false)),
+                    ]
+                    .into(),
+                    models: Vec::new(),
+                }],
+                ..Registry::default()
+            }),
+            ..Snapshot::default()
+        };
+        let providers = super::super::providers(&snapshot);
+        let target = Target {
+            id: "gateway".into(),
+            revision: "r1".into(),
+        };
+        let req = target
+            .request_edit(
+                &providers,
+                "r1",
+                EditDraft {
+                    wire_api: Some("chat_completions"),
+                    env_key: Some("NEW_API_KEY"),
+                    discovery: Some(true),
+                    models_url: Some("https://gateway.example.test/v1/models"),
+                    ..EditDraft::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(req).unwrap()["edit"]["changes"][0]["row"]["fields"],
+            json!({
+                "wire_api": {"type": "text", "value": "chat_completions"},
+                "env_key": {"type": "text", "value": "NEW_API_KEY"},
+                "discovery": {"type": "bool", "value": true},
+                "models_url": {"type": "text", "value": "https://gateway.example.test/v1/models"}
+            })
+        );
+
+        // Clearing env_key and rejecting invalid env_key or models_url.
+        let cleared = target
+            .request_edit(
+                &providers,
+                "r1",
+                EditDraft {
+                    env_key: Some(""),
+                    ..EditDraft::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(cleared).unwrap()["edit"]["changes"][0]["row"]["fields"],
+            json!({"env_key": serde_json::Value::Null})
+        );
+        assert!(
+            target
+                .request_edit(
+                    &providers,
+                    "r1",
+                    EditDraft {
+                        env_key: Some("sk-secret-key"),
+                        ..EditDraft::default()
+                    },
+                )
+                .is_err()
+        );
+        assert!(
+            target
+                .request_edit(
+                    &providers,
+                    "r1",
+                    EditDraft {
+                        models_url: Some("http://remote.example.test/models"),
+                        ..EditDraft::default()
+                    },
+                )
+                .is_err()
+        );
     }
 }

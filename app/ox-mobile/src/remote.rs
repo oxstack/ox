@@ -4,9 +4,10 @@ use crate::{
 };
 use flume::Receiver;
 use ox_desk_core::{
+    handoff::{HandoffStart, HandoffTransfer},
     host_protocol::{
-        Change, Client, ProcessView, Project, ProjectEdit, ProjectQuery, Scope, ScopeState, Server,
-        SessionView, VERSION, WorkspaceFile, read_frame, write_frame,
+        Change, Client, ProcessView, Project, ProjectCheckout, ProjectEdit, ProjectQuery, Scope,
+        ScopeState, Server, SessionView, VERSION, WorkspaceFile, read_frame, write_frame,
     },
     links::LinkEvent,
     live_catalog::{LiveCatalogEvent, decode_delta, decode_snapshot},
@@ -345,6 +346,7 @@ pub(crate) fn operator(
 #[derive(Clone, Default)]
 pub(crate) struct Directory {
     pub projects: Vec<PathBuf>,
+    pub checkouts: Vec<ProjectCheckout>,
     pub routes: Vec<Route>,
     /// The host's own signed name, when it sent one. The phone shows this
     /// instead of an address.
@@ -372,6 +374,8 @@ pub(crate) struct SignInStatus {
     pub account: Option<String>,
     /// Whether the host has a saved Claude account.
     pub claude: bool,
+    /// Whether Brave Search is enabled on this host, from the same `ReadRows` snapshot.
+    pub web_search_enabled: Option<bool>,
     /// Why the snapshot could not be read, once the device facts were known.
     pub account_error: Option<String>,
     pub terminal: bool,
@@ -383,12 +387,14 @@ pub(crate) struct SignInStatus {
 pub(crate) struct Accounts {
     pub chatgpt: Option<String>,
     pub claude: bool,
+    pub web_search_enabled: Option<bool>,
 }
 
 fn accounts(rows: &serde_json::Value) -> Accounts {
     Accounts {
         chatgpt: rows["chatgpt_account"].as_str().map(str::to_owned),
         claude: rows["claude_account"].as_bool().unwrap_or(false),
+        web_search_enabled: crate::web_search::enabled_from_rows(rows),
     }
 }
 
@@ -412,6 +418,7 @@ pub(crate) fn sign_in_status(client: PairedClient) -> io::Result<SignInStatus> {
                 Accounts {
                     chatgpt: None,
                     claude: false,
+                    web_search_enabled: None,
                 },
                 Some(error.to_string()),
             ),
@@ -419,6 +426,7 @@ pub(crate) fn sign_in_status(client: PairedClient) -> io::Result<SignInStatus> {
         Ok(SignInStatus {
             account: saved.chatgpt,
             claude: saved.claude,
+            web_search_enabled: saved.web_search_enabled,
             account_error,
             terminal,
             device,
@@ -535,9 +543,10 @@ pub(crate) fn directory(client: PairedClient) -> io::Result<Directory> {
                     Some(directory) => Ok(Directory {
                         projects: directory
                             .checkouts
-                            .into_iter()
-                            .map(|entry| entry.path)
+                            .iter()
+                            .map(|entry| entry.path.clone())
                             .collect(),
+                        checkouts: directory.checkouts,
                         routes: directory.routes,
                         host_name: link.directory.host_name.clone(),
                         support: link.directory.support,
@@ -1045,6 +1054,7 @@ impl Link {
                         support,
                         routines,
                         projects,
+                        checkouts: Vec::new(),
                         routes,
                         host_name: host.as_ref().and_then(|host| host.name.clone()),
                         defined: None,
@@ -1534,4 +1544,267 @@ pub(crate) fn host_resources(
 
 pub(crate) fn host_connection(client: PairedClient) -> io::Result<ConnectionOverview> {
     Ok(Link::open(&client)?.overview)
+}
+
+/// Discover other paired hosts that advertise `remote_handoff` and hold a
+/// checkout matching `source_repository`.
+pub(crate) fn discover_handoff_destinations(
+    source_repository: &str,
+    current_pairing: Option<&str>,
+    hosts: &[PairedHost],
+) -> Vec<crate::handoff::RemoteDestination> {
+    let mut matches = Vec::new();
+    for host in hosts {
+        if host.legacy || current_pairing == Some(host.pairing.as_str()) {
+            continue;
+        }
+        let Ok(client) = paired_read_client(&host.pairing) else {
+            continue;
+        };
+        let Ok(mut link) = Link::open(&client) else {
+            continue;
+        };
+        if !link.caps.iter().any(|cap| cap == "remote_handoff")
+            || !link.caps.iter().any(|cap| cap == "project_directory")
+        {
+            continue;
+        }
+        let Some(host_id) = link.host_id.clone() else {
+            continue;
+        };
+        let host_name = link
+            .directory
+            .host_name
+            .clone()
+            .or_else(|| host.name.clone())
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| host.origin.clone());
+        let Ok(id) = request_id("mobile-handoff-dir") else {
+            continue;
+        };
+        if write_frame(
+            &mut link.socket,
+            &Client::Discover {
+                id: id.clone(),
+                projects: Some(ProjectQuery::List),
+            },
+        )
+        .is_err()
+        {
+            continue;
+        }
+        let dir = loop {
+            match read_frame(&mut link.input) {
+                Ok(Server::DiscoveredEnd {
+                    id: got, directory, ..
+                }) if got == id => break directory,
+                Ok(Server::Error { .. }) | Err(_) => break None,
+                Ok(_) => {}
+            }
+        };
+        let Some(dir) = dir else {
+            continue;
+        };
+        for checkout in dir
+            .checkouts
+            .into_iter()
+            .filter(|c| c.repository.as_deref() == Some(source_repository))
+        {
+            matches.push(crate::handoff::RemoteDestination {
+                pairing: host.pairing.clone(),
+                origin: host.origin.clone(),
+                host_id: host_id.clone(),
+                host_name: host_name.clone(),
+                project: checkout.path,
+                repository: source_repository.to_owned(),
+                routes: dir.routes.clone(),
+            });
+        }
+    }
+    matches.sort_by(|a, b| {
+        (&a.host_name, &a.host_id, &a.project).cmp(&(&b.host_name, &b.host_id, &b.project))
+    });
+    matches
+}
+
+fn handoff_call(
+    link: &mut Link,
+    request: Client,
+    key: &str,
+    mut on_approval: impl FnMut(),
+) -> io::Result<serde_json::Value> {
+    if !request.supported_by(link.version) {
+        return Err(io::Error::other(
+            "Update this host to use Antigravity handoffs.",
+        ));
+    }
+    link.socket
+        .set_read_timeout(Some(Duration::from_secs(300)))?;
+    write_frame(&mut link.socket, &request)?;
+    loop {
+        match read_frame(&mut link.input)? {
+            Server::WorkerReply {
+                id,
+                result: Some(result),
+                ..
+            } if id == key => {
+                if key == "receive-handoff" && result["awaiting_approval"] == true {
+                    link.socket.set_read_timeout(None)?;
+                    on_approval();
+                } else {
+                    return Ok(result);
+                }
+            }
+            Server::WorkerReply {
+                id,
+                error: Some(error),
+                ..
+            } if id == key => return Err(io::Error::other(error)),
+            Server::Error { id, message } if id.as_deref().is_none_or(|id| id == key) => {
+                return Err(io::Error::other(message));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Execute `InspectHandoffTarget` → `PrepareRemoteHandoff` →
+/// `ReceiveRemoteHandoff` from this phone, matching Desktop's cross-host
+/// handoff protocol and reporting phase transitions as they happen.
+pub(crate) fn execute_remote_handoff(
+    source_client: PairedClient,
+    source_scope: Scope,
+    start: HandoffStart,
+    dest: crate::handoff::RemoteDestination,
+    phases: flume::Sender<crate::handoff::RemotePhase>,
+) -> io::Result<(Scope, String)> {
+    let mut phase = crate::handoff::RemotePhase::default();
+    phase.begin();
+    let _ = phases.send(phase);
+
+    let target_scope = Scope {
+        project: dest.project.clone(),
+        route: start.route(),
+    };
+    let transfer_id = request_id("mobile-handoff")?;
+    let target_client = paired_read_client(&dest.pairing)?;
+    let mut target_link = Link::open(&target_client)?;
+    if !target_link.caps.iter().any(|cap| cap == "remote_handoff") {
+        return Err(io::Error::other(
+            "Update the destination host to use cross-host handoffs.",
+        ));
+    }
+    let inspect_reply = handoff_call(
+        &mut target_link,
+        Client::InspectHandoffTarget {
+            id: transfer_id.clone(),
+            scope: target_scope.clone(),
+        },
+        &transfer_id,
+        || {},
+    )?;
+    let inspect =
+        crate::handoff::parse_inspect_reply(&inspect_reply, &dest.host_id, &dest.repository)
+            .map_err(io::Error::other)?;
+    let window = match &inspect {
+        crate::handoff::InspectOutcome::Ready { window } => *window,
+        crate::handoff::InspectOutcome::Recovered(_) => None,
+    };
+    let recovered = phase.on_inspected(inspect);
+    let _ = phases.send(phase);
+    if let Some(session) = recovered {
+        return Ok((target_scope, session));
+    }
+
+    let mut source_link = Link::open(&source_client)?;
+    if !source_link.caps.iter().any(|cap| cap == "remote_handoff") {
+        return Err(io::Error::other(
+            "Update this host to use cross-host handoffs.",
+        ));
+    }
+    let prepare_reply = handoff_call(
+        &mut source_link,
+        Client::PrepareRemoteHandoff {
+            id: transfer_id.clone(),
+            scope: source_scope,
+            start,
+            target_host: dest.host_id.clone(),
+            window,
+        },
+        &transfer_id,
+        || {},
+    )?;
+    let mut packet: HandoffTransfer =
+        serde_json::from_value(prepare_reply).map_err(io::Error::other)?;
+    crate::handoff::validate_transfer_packet(
+        &packet,
+        &transfer_id,
+        &dest.host_id,
+        &target_scope.route,
+        &dest.repository,
+    )
+    .map_err(io::Error::other)?;
+    if !ox_desk_core::host_protocol::project_handoff_transfer(target_link.version, &mut packet) {
+        return Err(io::Error::other(
+            "Update the destination host to use Antigravity handoffs.",
+        ));
+    }
+    packet.source.history_broker = None;
+
+    phase.on_prepared();
+    let _ = phases.send(phase);
+
+    let receive_reply = handoff_call(
+        &mut target_link,
+        Client::ReceiveRemoteHandoff {
+            id: "receive-handoff".into(),
+            scope: target_scope.clone(),
+            packet: Box::new(packet),
+        },
+        "receive-handoff",
+        || {
+            let mut awaiting = phase;
+            let _ = awaiting.on_receive(crate::handoff::ReceiveOutcome::AwaitingApproval);
+            let _ = phases.send(awaiting);
+        },
+    )?;
+    let outcome = crate::handoff::parse_receive_reply(&receive_reply).map_err(io::Error::other)?;
+    let started = phase.on_receive(outcome);
+    let _ = phases.send(phase);
+    match started {
+        Some(session) => Ok((target_scope, session)),
+        None => Err(io::Error::other(
+            "The receiving host is waiting for approval.",
+        )),
+    }
+}
+
+/// Subscribe to a newly created cross-host handoff thread on its destination
+/// paired host, verifying the host identity before switching.
+pub(crate) fn subscribe_remote_handoff(
+    pairing: &str,
+    origin: &str,
+    host_id: &str,
+    scope: &Scope,
+) -> io::Result<VerifiedSession> {
+    let credential = crate::credentials::credential(pairing)?;
+    if credential.origin() != origin {
+        return Err(io::Error::other(
+            "The destination host pairing changed. Open it from Hosts.",
+        ));
+    }
+    let (_, client) = paired_client(&credential)?;
+    let link = Link::open(&client)?;
+    if link.host_id.as_deref() != Some(host_id) {
+        return Err(io::Error::other(
+            "The destination host identity changed. Open it from Hosts.",
+        ));
+    }
+    let directory = link.directory.clone();
+    let session = subscribe_link(link, scope.clone(), None)?;
+    Ok(VerifiedSession {
+        session,
+        client,
+        directory,
+    })
 }

@@ -7,12 +7,198 @@
 //! and the operator can choose any supported permission mode including YOLO.
 
 use ox_desk_core::{
-    handoff::HandoffStart,
+    handoff::{HandoffStart, HandoffTransfer},
     host_protocol::{Scope, Server},
     links::LinkEvent,
     modes::{Level, ModeRequest},
     runtime::{Billing, Route, Runtime},
 };
+use std::path::PathBuf;
+
+/// A paired remote host checkout that shares the source conversation's
+/// repository and can receive a cross-host handoff.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct RemoteDestination {
+    pub pairing: String,
+    pub origin: String,
+    pub host_id: String,
+    pub host_name: String,
+    pub project: PathBuf,
+    pub repository: String,
+    pub routes: Vec<Route>,
+}
+
+/// Whether "Continue in…" targets the active host or another paired host.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) enum TargetHost {
+    #[default]
+    Current,
+    Remote(RemoteDestination),
+}
+
+impl TargetHost {
+    pub(crate) fn routes<'a>(&'a self, local_routes: &'a [Route]) -> &'a [Route] {
+        match self {
+            Self::Current => local_routes,
+            Self::Remote(dest) => &dest.routes,
+        }
+    }
+
+    pub(crate) fn remote(&self) -> Option<&RemoteDestination> {
+        match self {
+            Self::Current => None,
+            Self::Remote(dest) => Some(dest),
+        }
+    }
+
+    pub(crate) fn matches_destination(&self, dest: &RemoteDestination) -> bool {
+        matches!(
+            self,
+            Self::Remote(current)
+                if current.pairing == dest.pairing
+                    && current.host_id == dest.host_id
+                    && current.project == dest.project
+                    && current.repository == dest.repository
+        )
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum InspectOutcome {
+    Ready { window: Option<u64> },
+    Recovered(String),
+}
+
+/// Validate the receiving host's `InspectHandoffTarget` answer before sending
+/// `PrepareRemoteHandoff` to the source host.
+pub(crate) fn parse_inspect_reply(
+    reply: &serde_json::Value,
+    expected_host_id: &str,
+    expected_repository: &str,
+) -> Result<InspectOutcome, String> {
+    if reply["host"].as_str() != Some(expected_host_id)
+        || reply["repository"].as_str() != Some(expected_repository)
+    {
+        return Err("The selected host or checkout changed. Choose the destination again.".into());
+    }
+    if let Some(session) = reply["recovered"].as_str().filter(|s| !s.is_empty()) {
+        return Ok(InspectOutcome::Recovered(session.to_owned()));
+    }
+    Ok(InspectOutcome::Ready {
+        window: reply["window"].as_u64(),
+    })
+}
+
+/// Validate that the prepared handoff packet matches the transfer id, target
+/// host, target route, and repository before sending it to `ReceiveRemoteHandoff`.
+pub(crate) fn validate_transfer_packet(
+    packet: &HandoffTransfer,
+    expected_id: &str,
+    expected_host_id: &str,
+    expected_route: &Route,
+    expected_repository: &str,
+) -> Result<(), String> {
+    if packet.id != expected_id
+        || packet.target_host != expected_host_id
+        || packet.start.route() != *expected_route
+        || packet.repository != expected_repository
+    {
+        return Err(
+            "The source or destination checkout changed. Choose the destination again.".into(),
+        );
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum ReceiveOutcome {
+    AwaitingApproval,
+    Started(String),
+}
+
+/// Interpret one `WorkerReply` payload from `ReceiveRemoteHandoff`.
+pub(crate) fn parse_receive_reply(reply: &serde_json::Value) -> Result<ReceiveOutcome, String> {
+    if reply["awaiting_approval"] == true {
+        return Ok(ReceiveOutcome::AwaitingApproval);
+    }
+    let session = reply["session"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "The receiving host did not confirm a session.".to_owned())?;
+    Ok(ReceiveOutcome::Started(session.to_owned()))
+}
+
+/// State machine for a cross-host handoff (`InspectHandoffTarget` →
+/// `PrepareRemoteHandoff` → `ReceiveRemoteHandoff`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum RemotePhase {
+    #[default]
+    Idle,
+    Inspecting,
+    Preparing,
+    Receiving,
+    AwaitingApproval,
+    Completed,
+    Failed,
+}
+
+impl RemotePhase {
+    pub(crate) fn in_flight(self) -> bool {
+        matches!(
+            self,
+            Self::Inspecting | Self::Preparing | Self::Receiving | Self::AwaitingApproval
+        )
+    }
+
+    #[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
+    pub(crate) fn status_label(self, host_name: &str) -> Option<String> {
+        match self {
+            Self::Inspecting => Some(format!("Checking checkout on {host_name}…")),
+            Self::Preparing => Some("Preparing handoff on this host…".into()),
+            Self::Receiving => Some(format!("Starting session on {host_name}…")),
+            Self::AwaitingApproval => Some(format!("Waiting for approval on {host_name}…")),
+            Self::Idle | Self::Completed | Self::Failed => None,
+        }
+    }
+
+    pub(crate) fn begin(&mut self) {
+        *self = Self::Inspecting;
+    }
+
+    pub(crate) fn on_inspected(&mut self, outcome: InspectOutcome) -> Option<String> {
+        match outcome {
+            InspectOutcome::Ready { .. } => {
+                *self = Self::Preparing;
+                None
+            }
+            InspectOutcome::Recovered(session) => {
+                *self = Self::Completed;
+                Some(session)
+            }
+        }
+    }
+
+    pub(crate) fn on_prepared(&mut self) {
+        *self = Self::Receiving;
+    }
+
+    pub(crate) fn on_receive(&mut self, outcome: ReceiveOutcome) -> Option<String> {
+        match outcome {
+            ReceiveOutcome::AwaitingApproval => {
+                *self = Self::AwaitingApproval;
+                None
+            }
+            ReceiveOutcome::Started(session) => {
+                *self = Self::Completed;
+                Some(session)
+            }
+        }
+    }
+
+    pub(crate) fn on_failed(&mut self) {
+        *self = Self::Failed;
+    }
+}
 
 /// The exact source an open form belongs to. A form may only act while the
 /// phone still shows this scope, thread and paired host.
@@ -394,5 +580,204 @@ mod tests {
             ),
             Some(Reply::Unknown),
         );
+    }
+
+    #[test]
+    fn target_host_switches_routes_between_local_and_remote_destination() {
+        let local = routes();
+        let remote_routes = vec![Runtime::Claude.route(None)];
+        let dest = RemoteDestination {
+            pairing: "pair-remote".into(),
+            origin: "iroh://6666666666666666666666666666666666666666666666666666666666666666"
+                .into(),
+            host_id: "host-remote".into(),
+            host_name: "Studio".into(),
+            project: PathBuf::from("/remote/repo"),
+            repository: "git@example.test:org/repo".into(),
+            routes: remote_routes.clone(),
+        };
+        assert_eq!(TargetHost::Current.routes(&local), local.as_slice());
+        assert!(TargetHost::Current.remote().is_none());
+        let selected = TargetHost::Remote(dest.clone());
+        assert_eq!(selected.remote(), Some(&dest));
+        assert_eq!(selected.routes(&local), remote_routes.as_slice());
+        assert!(selected.matches_destination(&dest));
+        assert!(!TargetHost::Current.matches_destination(&dest));
+    }
+
+    #[test]
+    fn validate_transfer_packet_checks_id_host_route_and_repository() {
+        let route = Runtime::Claude.route(None);
+        let start = start(
+            &binding(scope(Runtime::Codex, None)),
+            &route,
+            &routes(),
+            "continue there",
+            ModeRequest::Inherit,
+            false,
+        )
+        .unwrap();
+        let packet = ox_desk_core::handoff::HandoffTransfer {
+            id: "tx-1".into(),
+            target_host: "host-b".into(),
+            repository: "git@example.test:org/repo".into(),
+            start,
+            source: ox_desk_core::handoff::HandoffSource {
+                history_broker: None,
+                host: None,
+                scope: scope(Runtime::Codex, None),
+                session: "source-thread".into(),
+                native: None,
+                title: "Source thread".into(),
+                runtime: Runtime::Codex,
+                route: Runtime::Codex.route(None),
+                source_access: None,
+                source_level: None,
+                decision: ox_desk_core::modes::Decision::Inherited,
+                selection: ox_desk_core::handoff::SelectionRefs::default(),
+            },
+            carried: Vec::new(),
+            child_ceiling: None,
+        };
+        assert!(
+            validate_transfer_packet(
+                &packet,
+                "tx-1",
+                "host-b",
+                &route,
+                "git@example.test:org/repo"
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_transfer_packet(
+                &packet,
+                "tx-other",
+                "host-b",
+                &route,
+                "git@example.test:org/repo"
+            )
+            .is_err()
+        );
+        assert!(
+            validate_transfer_packet(
+                &packet,
+                "tx-1",
+                "host-other",
+                &route,
+                "git@example.test:org/repo"
+            )
+            .is_err()
+        );
+        assert!(
+            validate_transfer_packet(
+                &packet,
+                "tx-1",
+                "host-b",
+                &Runtime::Codex.route(None),
+                "git@example.test:org/repo"
+            )
+            .is_err()
+        );
+        assert!(validate_transfer_packet(&packet, "tx-1", "host-b", &route, "org/other").is_err());
+    }
+
+    #[test]
+    fn remote_handoff_inspect_prepare_and_receive_state_machine() {
+        let mut phase = RemotePhase::default();
+        assert!(!phase.in_flight());
+        phase.begin();
+        assert_eq!(phase, RemotePhase::Inspecting);
+        assert!(phase.in_flight());
+
+        // Host or repository mismatch is refused.
+        assert!(
+            parse_inspect_reply(
+                &serde_json::json!({"host": "other", "repository": "org/repo"}),
+                "host-b",
+                "org/repo"
+            )
+            .is_err()
+        );
+        assert!(
+            parse_inspect_reply(
+                &serde_json::json!({"host": "host-b", "repository": "org/other"}),
+                "host-b",
+                "org/repo"
+            )
+            .is_err()
+        );
+
+        // Ready inspect transitions to Preparing.
+        let ready = parse_inspect_reply(
+            &serde_json::json!({"host": "host-b", "repository": "org/repo", "window": 128000}),
+            "host-b",
+            "org/repo",
+        )
+        .unwrap();
+        assert_eq!(
+            ready,
+            InspectOutcome::Ready {
+                window: Some(128000)
+            }
+        );
+        assert_eq!(phase.on_inspected(ready), None);
+        assert_eq!(phase, RemotePhase::Preparing);
+
+        // Prepared transitions to Receiving.
+        phase.on_prepared();
+        assert_eq!(phase, RemotePhase::Receiving);
+
+        // Awaiting approval holds in flight until final session confirmation arrives.
+        let awaiting =
+            parse_receive_reply(&serde_json::json!({"awaiting_approval": true})).unwrap();
+        assert_eq!(awaiting, ReceiveOutcome::AwaitingApproval);
+        assert_eq!(phase.on_receive(awaiting), None);
+        assert_eq!(phase, RemotePhase::AwaitingApproval);
+        assert!(phase.in_flight());
+
+        let started =
+            parse_receive_reply(&serde_json::json!({"session": "remote-thread-42"})).unwrap();
+        assert_eq!(started, ReceiveOutcome::Started("remote-thread-42".into()));
+        assert_eq!(
+            phase.on_receive(started).as_deref(),
+            Some("remote-thread-42")
+        );
+        assert_eq!(phase, RemotePhase::Completed);
+        assert!(!phase.in_flight());
+
+        // Missing/empty session id is rejected.
+        assert!(parse_receive_reply(&serde_json::json!({})).is_err());
+        assert!(parse_receive_reply(&serde_json::json!({"session": ""})).is_err());
+
+        // Recovered session short-circuits directly to Completed.
+        let mut recovered_phase = RemotePhase::default();
+        recovered_phase.begin();
+        let recovered = parse_inspect_reply(
+            &serde_json::json!({
+                "host": "host-b",
+                "repository": "org/repo",
+                "recovered": "existing-session"
+            }),
+            "host-b",
+            "org/repo",
+        )
+        .unwrap();
+        assert_eq!(
+            recovered,
+            InspectOutcome::Recovered("existing-session".into())
+        );
+        assert_eq!(
+            recovered_phase.on_inspected(recovered).as_deref(),
+            Some("existing-session")
+        );
+        assert_eq!(recovered_phase, RemotePhase::Completed);
+
+        // Failure transitions cleanly.
+        let mut failed = RemotePhase::default();
+        failed.begin();
+        failed.on_failed();
+        assert_eq!(failed, RemotePhase::Failed);
+        assert!(!failed.in_flight());
     }
 }

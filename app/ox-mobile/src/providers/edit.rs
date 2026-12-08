@@ -1,15 +1,17 @@
-use super::{Message, Providers, SaveKind, button, field, hint};
+use super::{Message, Providers, SaveKind, button, field, hint, wire_label};
 use crate::{
     arcade::{self, Palette, Tone},
     mobile::keyboard,
     preferences::TextSize,
-    provider_setup::{adapter, provider_edit},
+    provider_setup::{WIRE_CHOICES, adapter, provider_edit},
 };
 use gpui::{
     AppContext as _, Context, Entity, Focusable as _, ParentElement as _, SharedString,
     Styled as _, Subscription, Window, div, prelude::FluentBuilder as _, px,
 };
-use gpui_component::{ActiveTheme as _, Disableable as _, Selectable as _, input::InputState};
+use gpui_component::{
+    ActiveTheme as _, Disableable as _, Selectable as _, input::InputState, switch::Switch,
+};
 use ox_desk_core::settings_protocol::model::Key;
 use std::collections::BTreeMap;
 
@@ -17,6 +19,10 @@ pub(super) struct Editor {
     target: provider_edit::Target,
     name: Option<Entity<InputState>>,
     base_url: Option<Entity<InputState>>,
+    wire_api: Option<String>,
+    env_key: Option<Entity<InputState>>,
+    discovery: Option<bool>,
+    models_url: Option<Entity<InputState>>,
     advanced_open: bool,
     advanced_inputs: BTreeMap<Key, Entity<InputState>>,
     advanced_choices: adapter::Draft,
@@ -70,6 +76,8 @@ impl Providers {
         for (label, input) in [
             ("Display name", editor.name.as_ref()),
             ("API endpoint", editor.base_url.as_ref()),
+            ("Key environment variable", editor.env_key.as_ref()),
+            ("Model catalog URL", editor.models_url.as_ref()),
         ]
         .into_iter()
         .chain(advanced)
@@ -105,6 +113,22 @@ impl Providers {
         let base_url = provider_edit::visible_base_url(provider).map(|base_url| {
             cx.new(|cx| InputState::new(window, cx).default_value(base_url.to_owned()))
         });
+        let wire_api = provider_edit::editable_wire_api(provider).map(str::to_owned);
+        let env_key = provider_edit::editable_env_key(provider).map(|env_key| {
+            cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("PROVIDER_API_KEY")
+                    .default_value(env_key.to_owned())
+            })
+        });
+        let discovery = provider_edit::editable_discovery(provider);
+        let models_url = provider_edit::editable_models_url(provider).map(|models_url| {
+            cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("Defaults to provider's /models")
+                    .default_value(models_url.to_owned())
+            })
+        });
         let advanced_inputs: BTreeMap<_, _> = provider
             .adapter
             .iter()
@@ -134,6 +158,8 @@ impl Providers {
         let subscriptions = name
             .iter()
             .chain(base_url.iter())
+            .chain(env_key.iter())
+            .chain(models_url.iter())
             .chain(advanced_inputs.values())
             .map(|input| {
                 cx.subscribe_in(input, window, |_, _, event, _, cx| {
@@ -146,6 +172,10 @@ impl Providers {
             target,
             name,
             base_url,
+            wire_api,
+            env_key,
+            discovery,
+            models_url,
             advanced_open: false,
             advanced_inputs,
             advanced_choices: adapter::Draft::new(),
@@ -185,33 +215,49 @@ impl Providers {
             .base_url
             .as_ref()
             .map(|input| input.read(cx).value().to_string());
+        let env_key = editor
+            .env_key
+            .as_ref()
+            .map(|input| input.read(cx).value().to_string());
+        let models_url = editor
+            .models_url
+            .as_ref()
+            .map(|input| input.read(cx).value().to_string());
         let Some(provider) = editor.target.current(&self.rows, &self.revision) else {
             return;
         };
-        let name_changed = provider_edit::name_change(provider, name.as_deref());
         let base_url_changed = provider_edit::base_url_change(provider, base_url.as_deref());
         let advanced = editor.adapter_draft(cx);
-        let Some(request) = editor.target.request_with_adapter(
+        let request = match editor.target.request_edit(
             &self.rows,
             &self.revision,
-            name.as_deref(),
-            base_url.as_deref(),
-            &advanced,
-        ) else {
-            cx.notify();
-            return;
+            provider_edit::EditDraft {
+                name: name.as_deref(),
+                base_url: base_url.as_deref(),
+                wire_api: editor.wire_api.as_deref(),
+                env_key: env_key.as_deref(),
+                discovery: editor.discovery,
+                models_url: models_url.as_deref(),
+                adapter: Some(&advanced),
+            },
+        ) {
+            Ok(Some(request)) => request,
+            Ok(None) => {
+                cx.notify();
+                return;
+            }
+            Err(error) => {
+                self.message = Some(Message::error(error));
+                cx.notify();
+                return;
+            }
         };
         let origin = self.client.origin();
-        let notice = match (name_changed.is_some(), base_url_changed.as_deref()) {
-            (true, Some(base_url)) => format!(
-                "Saved display name and endpoint for {} on {origin}: {base_url}",
-                provider.id
-            ),
-            (false, Some(base_url)) => {
-                format!("Saved endpoint for {} on {origin}: {base_url}", provider.id)
+        let notice = match base_url_changed.as_deref() {
+            Some(base_url) => {
+                format!("Saved settings for {} on {origin}: {base_url}", provider.id)
             }
-            (true, None) => format!("Saved display name for {} on {origin}.", provider.id),
-            (false, None) => format!("Saved advanced settings for {} on {origin}.", provider.id),
+            None => format!("Saved settings for {} on {origin}.", provider.id),
         };
         self.save_request(request, notice, SaveKind::ProviderEdit, window, cx);
     }
@@ -238,25 +284,34 @@ impl Providers {
             .base_url
             .as_ref()
             .map(|input| input.read(cx).value().to_string());
-        let name_changed = provider_edit::name_change(provider, name.as_deref()).is_some();
+        let env_key = editor
+            .env_key
+            .as_ref()
+            .map(|input| input.read(cx).value().to_string());
+        let models_url = editor
+            .models_url
+            .as_ref()
+            .map(|input| input.read(cx).value().to_string());
         let base_url_changed =
             provider_edit::base_url_change(provider, base_url.as_deref()).is_some();
-        let name_valid = editor
-            .name
-            .as_ref()
-            .map(|input| !input.read(cx).value().trim().is_empty())
-            .unwrap_or(true);
         let base_url_valid = base_url
             .as_deref()
             .is_none_or(provider_edit::valid_base_url);
         let draft = editor.adapter_draft(cx);
-        let advanced = adapter::changes(&provider.adapter, &draft);
-        let can_save = !self.busy
-            && name_valid
-            && base_url_valid
-            && advanced
-                .as_ref()
-                .is_ok_and(|fields| !fields.is_empty() || name_changed || base_url_changed);
+        let edit_preview = editor.target.request_edit(
+            &self.rows,
+            &self.revision,
+            provider_edit::EditDraft {
+                name: name.as_deref(),
+                base_url: base_url.as_deref(),
+                wire_api: editor.wire_api.as_deref(),
+                env_key: env_key.as_deref(),
+                discovery: editor.discovery,
+                models_url: models_url.as_deref(),
+                adapter: Some(&draft),
+            },
+        );
+        let can_save = !self.busy && matches!(edit_preview, Ok(Some(_)));
 
         if let Some(input) = &editor.name {
             view = view.child(field("Display name", input, self.busy, cx));
@@ -284,6 +339,76 @@ impl Providers {
             }
         } else {
             view = view.child(hint("The API endpoint stays private on the host.", cx));
+        }
+        if let Some(selected_wire) = editor.wire_api.as_deref() {
+            let target_id = editor.target.id.clone();
+            let revision = editor.target.revision.clone();
+            let mut protocols = div().flex().flex_wrap().gap_2();
+            for (index, wire) in WIRE_CHOICES.into_iter().enumerate() {
+                let target_id = target_id.clone();
+                let revision = revision.clone();
+                protocols = protocols.child(
+                    button(("edit-provider-wire", index), wire_label(wire))
+                        .selected(selected_wire == wire)
+                        .disabled(self.busy)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if !this.busy
+                                && this.registry_readable
+                                && let Some(editor) = this.provider_editor.as_mut()
+                                && editor.target.id == target_id
+                                && editor.target.revision == revision
+                                && revision == this.revision
+                            {
+                                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                editor.wire_api = Some(wire.to_owned());
+                                cx.notify();
+                            }
+                        })),
+                );
+            }
+            view = view
+                .child(arcade::eyebrow(palette, Tone::Muted, "PROTOCOL", cx))
+                .child(protocols);
+        }
+        if let Some(input) = &editor.env_key {
+            view = view
+                .child(field("Key environment variable", input, self.busy, cx))
+                .child(hint(
+                    "Variable name such as OPENROUTER_API_KEY, or leave blank if no key is needed.",
+                    cx,
+                ));
+        }
+        if let Some(discovery) = editor.discovery {
+            let target_id = editor.target.id.clone();
+            let revision = editor.target.revision.clone();
+            view = view.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .min_h(px(arcade::TOUCH_TARGET))
+                    .child(
+                        Switch::new("edit-provider-discovery")
+                            .label("Discover models automatically")
+                            .checked(discovery)
+                            .disabled(self.busy)
+                            .on_change(cx.listener(move |this, on: &bool, _, cx| {
+                                if !this.busy
+                                    && this.registry_readable
+                                    && let Some(editor) = this.provider_editor.as_mut()
+                                    && editor.target.id == target_id
+                                    && editor.target.revision == revision
+                                    && revision == this.revision
+                                {
+                                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                    editor.discovery = Some(*on);
+                                    cx.notify();
+                                }
+                            })),
+                    ),
+            );
+        }
+        if let Some(input) = &editor.models_url {
+            view = view.child(field("Model catalog URL", input, self.busy, cx));
         }
         let can_expand = !provider.adapter.is_empty();
         view.when(can_expand, |view| {
@@ -315,7 +440,9 @@ impl Providers {
                 )
             })
         })
-        .when_some(advanced.err(), |view, error| view.child(hint(error, cx)))
+        .when_some(edit_preview.err(), |view, error| {
+            view.child(hint(error, cx))
+        })
         .child(
             arcade::primary_keycap(
                 button(
