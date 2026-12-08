@@ -2243,10 +2243,11 @@ mod tests {
     #[test]
     fn stale_lazy_child_snapshot_does_not_clobber_follower_tail_updates() {
         use std::io::Write;
-        let mut r = rig(1);
+        let mut r = cold_rig("");
         let child_id = child_key(&r.key, "call-child");
 
         // Parent invokes a background Agent (`call-child`), sidecar not yet on disk.
+        let mut parent = row_json("user", &r.project, "start");
         let call = json!({
             "type": "assistant",
             "uuid": "44444444-0000-4000-8000-000000000001",
@@ -2264,12 +2265,8 @@ mod tests {
                 }]
             }
         });
-        std::fs::OpenOptions::new()
-            .append(true)
-            .open(&r.journal)
-            .unwrap()
-            .write_all(format!("{call}\n").as_bytes())
-            .unwrap();
+        parent.push_str(&format!("{call}\n"));
+        std::fs::write(&r.journal, parent).unwrap();
 
         // Open live viewer: `call-child` is registered as unloaded.
         r.store.select(&r.key).unwrap();
