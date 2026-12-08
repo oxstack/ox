@@ -1248,7 +1248,7 @@ async fn run_antigravity(
         acp_rpc(
             prompt_id,
             "session/prompt",
-            json!({"sessionId": session_id, "prompt": [{"type":"text","text": clean(&prompt_text, secrets)}]}),
+            json!({"sessionId": session_id, "prompt": [{"type":"text","text": task_text(&prompt_text, secrets)}]}),
         ),
     )
     .await?;
@@ -2176,5 +2176,80 @@ for line in sys.stdin:
         let secrets = ["sk-test-123".to_owned()];
         let redacted = task_text("use sk-test-123 then finish", &secrets);
         assert_eq!(redacted, "use [redacted] then finish");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn antigravity_worker_preserves_full_task_above_64k_and_redacts_secrets() {
+        const SCRIPT: &str = r#"
+python3 -u -c '
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    mid = msg.get("id")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1}}), flush=True)
+    elif m == "session/new":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"agy-large"}}), flush=True)
+    elif m == "session/set_mode":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{}}), flush=True)
+    elif m == "session/prompt":
+        prompt_text = msg["params"]["prompt"][0]["text"]
+        assert len(prompt_text) > 64 * 1024, len(prompt_text)
+        assert prompt_text.endswith("END_OF_AGY_TASK"), prompt_text[-64:]
+        assert "sk-agy-secret" not in prompt_text
+        assert "[redacted]" in prompt_text
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{
+            "sessionId":"agy-large","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Large task received."}}
+        }}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}), flush=True)
+        break
+'
+"#;
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", SCRIPT])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .process_group(0);
+        let long_task = format!(
+            "use sk-agy-secret {}END_OF_AGY_TASK",
+            "a".repeat(100 * 1024)
+        );
+        let request = start(json!({
+            "runtime": "antigravity", "mode": "session", "task": long_task,
+            "permission_mode": "read"
+        }));
+        assert_eq!(request.validate(), Ok(()));
+        let state = Mutex::new(State {
+            checkout: ".".into(),
+            runtime: Runtime::Antigravity,
+            mode: Mode::Session,
+            can_steer: false,
+            messages: VecDeque::new(),
+            status: "running",
+            native_session: None,
+            progress: String::new(),
+            result: None,
+            error: None,
+            model: "Google Antigravity".into(),
+            started: std::time::Instant::now(),
+            max_minutes: None,
+            warning: None,
+            models: Models::of(&request),
+        });
+        let secrets = vec!["sk-agy-secret".to_owned()];
+        let (_tx, rx) = mpsc::channel::<Instruction>(1);
+        let status = run_antigravity(command, &request, &state, &secrets, rx)
+            .await
+            .expect("antigravity ACP worker completes large task");
+        assert_eq!(status, "completed");
+        assert_eq!(
+            state.lock().unwrap().result.as_deref(),
+            Some("Large task received.")
+        );
     }
 }
