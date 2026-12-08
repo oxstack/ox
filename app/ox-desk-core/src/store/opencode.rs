@@ -16,6 +16,8 @@ use std::{
     sync::mpsc::SyncSender,
 };
 
+pub const PROVIDER: &str = "opencode";
+
 const MAX_PROMPT_BYTES: usize = 1024 * 1024;
 
 /// Native I/O stays off the host actor. This transport is internal to the host.

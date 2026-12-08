@@ -593,7 +593,7 @@ impl Start {
         }
         match (self.billing, &self.model, &self.subscription_model) {
             (_, Some(_), Some(_)) | (Some(Billing::Subscription), Some(_), None) => {
-                return Err("model is an ox API alias, billed by its provider. Leave model out for a subscription. An exact Claude or Antigravity model goes in subscription_model. Nothing was started.".into());
+                return Err("model is an ox API alias, billed by its provider. Leave model out for a subscription. An exact Codex, Claude, or Antigravity account model goes in subscription_model. Nothing was started.".into());
             }
             (Some(Billing::Api), None, _) => {
                 return Err("billing api needs an ox API model alias in model. Check list_ox_models. Nothing was started.".into());
@@ -601,12 +601,18 @@ impl Start {
             _ => {}
         }
         if let Some(pinned) = &self.subscription_model {
-            if !matches!(self.runtime, Runtime::Claude | Runtime::Antigravity) {
-                return Err("subscription_model pins a Claude or Antigravity account model. Leave it out to use the ChatGPT subscription with Codex.".into());
+            if !matches!(
+                self.runtime,
+                Runtime::Codex | Runtime::Claude | Runtime::Antigravity
+            ) {
+                return Err(
+                    "subscription_model pins a Codex, Claude, or Antigravity account model. OpenCode runs only on OX API aliases."
+                        .into(),
+                );
             }
             if !crate::claude_models::valid_model(pinned) {
                 return Err(
-                    "Provide an account model ID such as claude-fable-5-2 or gemini-4-neon-high."
+                    "Provide an account model ID such as gpt-5.4, claude-fable-5-2, or gemini-4-neon-high."
                         .into(),
                 );
             }
@@ -964,13 +970,63 @@ async fn run_codex(
                     .into(),
             );
         }
+        if let Some(requested) = request.subscription_model.as_deref() {
+            let mut offered = Vec::new();
+            let mut cursor: Option<String> = None;
+            for rpc_id in 8u64..24 {
+                let page = rpc(
+                    &mut input,
+                    &mut lines,
+                    rpc_id,
+                    "model/list",
+                    json!({"modelProvider":"openai","limit":100,"cursor":cursor}),
+                )
+                .await?;
+                if let Some(data) = page["data"].as_array() {
+                    for entry in data {
+                        if let Some(id) = entry["model"]
+                            .as_str()
+                            .or_else(|| entry["id"].as_str())
+                            .filter(|s| !s.is_empty())
+                        {
+                            offered.push(id.to_owned());
+                        }
+                    }
+                }
+                cursor = page["nextCursor"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                if cursor.is_none() {
+                    break;
+                }
+            }
+            if !offered.iter().any(|id| id == requested) {
+                return Err(if offered.is_empty() {
+                    format!(
+                        "Codex did not advertise subscription model \"{requested}\". Nothing was run."
+                    )
+                } else {
+                    format!(
+                        "Codex did not advertise subscription model \"{requested}\". Nothing was run. Choose one of: {}.",
+                        offered.join(", ")
+                    )
+                }
+                .into());
+            }
+            state.lock().unwrap().models.pinned = Some(clean(requested, secrets));
+        }
     }
+    let requested_model = request
+        .model
+        .as_deref()
+        .or(request.subscription_model.as_deref());
     let session = rpc(
         &mut input,
         &mut lines,
         2,
         "thread/start",
-        json!({"model":request.model,"sandbox":request.sandbox(),"approvalPolicy":"never"}),
+        json!({"model":requested_model,"sandbox":request.sandbox(),"approvalPolicy":"never"}),
     )
     .await?;
     let thread = session["thread"]["id"]

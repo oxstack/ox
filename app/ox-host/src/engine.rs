@@ -4999,6 +4999,11 @@ fn advance_launch(live: &mut Live) -> Option<String> {
         return result;
     }
     let goal = matches!(&l.payload, Payload::Worker(w) if w.mode == WorkerMode::Goal);
+    let pinned_model = match &l.payload {
+        Payload::Worker(w) if !l.origin.route.is_api() => w.subscription_model.clone(),
+        _ => None,
+    };
+    let needs_schema = goal || pinned_model.is_some();
     match l.stage {
         Stage::Opening if live.store.can_send(None) => {
             l.stage = Stage::AccessRequested;
@@ -5008,7 +5013,8 @@ fn advance_launch(live: &mut Live) -> Option<String> {
             advance_launch(live)
         }
         Stage::AccessRequested
-            if goal && (!live.store.has_command_schema() || live.store.commands_loading()) =>
+            if needs_schema
+                && (!live.store.has_command_schema() || live.store.commands_loading()) =>
         {
             None
         }
@@ -5016,10 +5022,34 @@ fn advance_launch(live: &mut Live) -> Option<String> {
             Some("Codex Goal mode is not enabled on the worker's route.".into())
         }
         Stage::AccessRequested
+            if pinned_model
+                .as_deref()
+                .is_some_and(|model| !live.store.command_caps(None).models.contains_key(model)) =>
+        {
+            let requested = pinned_model.as_deref().unwrap_or_default();
+            Some(format!(
+                "Codex did not advertise the requested subscription model \"{requested}\". Nothing was run."
+            ))
+        }
+        Stage::AccessRequested
             if live.store.can_send(None)
                 && (live.store.next_access() == Some(preset)
                     || live.store.applied_access(None) == Some(preset)) =>
         {
+            let saved_draft = if let Some(requested) = pinned_model {
+                let saved = live.store.swap_draft_launch_settings(Some(preset), None);
+                if let Err(error) = live.store.dispatch(Action::ModelOptions(
+                    None,
+                    ox_desk_core::store::routes_thread::Choice::Model(requested.clone()),
+                )) {
+                    live.store.swap_draft_launch_settings(saved.0, saved.1);
+                    return Some(error.to_string());
+                }
+                l.origin.pinned_model = Some(requested);
+                Some(saved)
+            } else {
+                None
+            };
             l.stage = Stage::Sent;
             let sender = l.payload.sender();
             let action = match &mut l.payload {
@@ -5038,6 +5068,9 @@ fn advance_launch(live: &mut Live) -> Option<String> {
                 .err()
                 .map(|e| e.to_string());
             live.store.set_memory_brief_override(None);
+            if let Some((access, options)) = saved_draft {
+                live.store.swap_draft_launch_settings(access, options);
+            }
             result
         }
         _ => None,
@@ -10003,6 +10036,7 @@ mod tests {
                     },
                     index: root.join("index.json"),
                     aliases: vec![],
+                    alias_efforts: Default::default(),
                 },
                 move |event| {
                     let _ = etx.send(event);
@@ -12536,6 +12570,7 @@ for line in sys.stdin:
                     },
                     index: root.path().join("index.json"),
                     aliases: vec![],
+                    alias_efforts: Default::default(),
                 },
                 move |event| {
                     let _ = etx.send(event);

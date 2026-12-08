@@ -209,9 +209,26 @@ pub(super) fn timeline(page: &HistoryPage) -> Timeline {
             })
         })
         .collect();
+    let model = page
+        .entries
+        .iter()
+        .rev()
+        .filter(|entry| entry.info["role"].as_str() == Some("assistant"))
+        .find_map(|entry| {
+            entry.info["modelID"]
+                .as_str()
+                .or_else(|| entry.info["model"]["modelID"].as_str())
+                .or_else(|| entry.info["model"]["id"].as_str())
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+        });
+    let mut detail = json!({"ready":true, "loading":false, "older":page.before.is_some()});
+    if let Some(model) = model {
+        detail["model"] = json!(model);
+    }
     Timeline {
         items,
-        detail: json!({"ready":true, "loading":false, "older":page.before.is_some()}),
+        detail,
         ..Default::default()
     }
 }

@@ -512,6 +512,7 @@ mod tests {
             profiles,
             index: PathBuf::new(),
             aliases: vec![],
+            alias_efforts: Default::default(),
         };
         let project_state = Project {
             launcher: Arc::new(launcher),
@@ -642,6 +643,7 @@ mod tests {
             profiles,
             index: PathBuf::new(),
             aliases: vec![],
+            alias_efforts: Default::default(),
         };
         let project_state = Project {
             launcher: Arc::new(launcher),
@@ -1282,6 +1284,7 @@ mod tests {
             profiles,
             index: PathBuf::new(),
             aliases: vec![],
+            alias_efforts: Default::default(),
         };
         let project_state = Project {
             launcher: Arc::new(launcher),

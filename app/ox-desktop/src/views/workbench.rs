@@ -10,7 +10,6 @@ use ox_desk_core::actions::Action as DeskAction;
 use ox_desk_core::{
     inbox::Inbox,
     links::LinkEvent,
-    runtime::Runtime,
     store::{Connection, Route, Store},
 };
 use std::{
@@ -1595,7 +1594,7 @@ impl Workbench {
             .store
             .as_ref()
             .and_then(Store::selected)
-            .filter(|_| self.link.remote().is_none() && self.route.runtime != Runtime::OpenCode)
+            .filter(|_| self.link.remote().is_none())
             .map(str::to_owned);
         let has_tools = phone_thread.is_some()
             || review_toggle.is_some()

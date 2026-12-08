@@ -42,8 +42,7 @@ fn submit_label(
     term: bool,
     is_command: bool,
     busy: bool,
-    running: bool,
-    antigravity: bool,
+    can_steer: bool,
 ) -> &'static str {
     if discovering {
         "Finding commands…"
@@ -53,7 +52,7 @@ fn submit_label(
         "Run command"
     } else if busy {
         "Sending…"
-    } else if running && !antigravity {
+    } else if can_steer {
         "Steer"
     } else {
         "Send"
@@ -165,12 +164,12 @@ impl Workbench {
         let selected = store.selected().map(str::to_owned);
         let key = selected.as_deref();
         let show_attach = self.can_pick_files(store, key);
-        let antigravity = self.route.runtime == Runtime::Antigravity;
         let draft = store.draft(key);
         let busy = store.sending(key);
         let running = key
             .and_then(|id| store.transcript(id))
             .is_some_and(|t| t.active_turn().is_some());
+        let can_steer = key.is_some_and(|id| store.can_steer(id));
         let enabled = store.can_compose(key)
             && !self.image_work.contains_key(&selected)
             && (native_command(store, key) || attachments_ready(store, key))
@@ -259,7 +258,7 @@ impl Workbench {
                 Some(ox_desk_core::slash::Action::Terminal)
             );
         let enabled = enabled && !discovering;
-        let send = submit_label(discovering, term, is_command, busy, running, antigravity);
+        let send = submit_label(discovering, term, is_command, busy, can_steer);
         let effective = store.applied_access(key);
         let mode = store.displayed_access(key);
         let granted = key
@@ -740,35 +739,21 @@ mod tests {
     #[test]
     fn send_label_stays_steer_for_every_draft_length() {
         for _draft in ["", "keep going", "  ", "a long steer instruction"] {
-            assert_eq!(
-                submit_label(false, false, false, false, true, false),
-                "Steer"
-            );
+            assert_eq!(submit_label(false, false, false, false, true), "Steer");
         }
+        assert_eq!(submit_label(false, false, false, false, false), "Send");
         assert_eq!(
-            submit_label(false, false, false, false, true, true),
-            "Send",
-            "Antigravity keeps its stock send label beside Stop"
-        );
-        assert_eq!(
-            submit_label(false, false, false, false, false, false),
-            "Send"
-        );
-        assert_eq!(
-            submit_label(true, false, false, false, true, false),
+            submit_label(true, false, false, false, true),
             "Finding commands…"
         );
         assert_eq!(
-            submit_label(false, true, true, false, true, false),
+            submit_label(false, true, true, false, true),
             "Open in terminal ↗"
         );
         assert_eq!(
-            submit_label(false, false, true, false, false, false),
+            submit_label(false, false, true, false, false),
             "Run command"
         );
-        assert_eq!(
-            submit_label(false, false, false, true, false, false),
-            "Sending…"
-        );
+        assert_eq!(submit_label(false, false, false, true, false), "Sending…");
     }
 }

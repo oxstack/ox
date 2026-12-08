@@ -276,6 +276,7 @@ fn recording_store(
             profiles: profiles.clone(),
             index: project.join("index"),
             aliases: vec![],
+            alias_efforts: Default::default(),
         },
         move |e| {
             let _ = tx.send(e);
