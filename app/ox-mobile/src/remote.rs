@@ -128,6 +128,9 @@ pub(crate) fn hosts() -> io::Result<Vec<PairedHost>> {
 pub(crate) fn remove_tailscale(pairing: &str) -> io::Result<()> {
     crate::credentials::remove_tailscale(pairing)?;
     let _ = crate::drafts::DraftStorage::clear_pairing(pairing);
+    if let Ok(dir) = crate::storage::directory() {
+        crate::handoff_history::prune_for_pairing(&dir, pairing);
+    }
     Ok(())
 }
 
@@ -248,7 +251,11 @@ pub(crate) fn moved_unavailable() -> io::Error {
 /// Explicitly discard pairing data this build cannot read. Only the Pair
 /// screen calls this, after a decode failure.
 pub(crate) fn reset() -> io::Result<bool> {
-    crate::credentials::reset()
+    let removed = crate::credentials::reset()?;
+    if removed && let Ok(dir) = crate::storage::directory() {
+        crate::handoff_history::clear_all(&dir);
+    }
+    Ok(removed)
 }
 
 /// Remove the exact active pairing whose local credential is damaged.
@@ -256,6 +263,9 @@ pub(crate) fn discard_damaged(damaged: DamagedPairing) -> io::Result<bool> {
     let removed = crate::credentials::discard_damaged(&damaged.pairing, &damaged.identity)?;
     if removed {
         let _ = crate::drafts::DraftStorage::clear_pairing(&damaged.pairing);
+        if let Ok(dir) = crate::storage::directory() {
+            crate::handoff_history::prune_for_pairing(&dir, &damaged.pairing);
+        }
         #[cfg(target_os = "ios")]
         let _ = crate::push::settings::clear_intent(&damaged.identity);
         #[cfg(all(target_os = "android", feature = "android-fcm"))]
@@ -321,6 +331,9 @@ pub(crate) fn remove(
 ) -> io::Result<(Option<String>, Option<String>)> {
     let revoked = client::runtime().and_then(|runtime| runtime.block_on(client.revoke_self()));
     let next = crate::credentials::remove(&pairing)?;
+    if let Ok(dir) = crate::storage::directory() {
+        crate::handoff_history::prune_for_pairing(&dir, &pairing);
+    }
     // Clear only this pairing's alert preference after durable removal.
     #[cfg(target_os = "ios")]
     let _ = crate::push::settings::clear_intent(client.local_pairing_id());
@@ -1655,6 +1668,30 @@ impl HandoffBroker {
     }
 }
 
+/// Read persisted handoff receipts on disk and start history brokers for any
+/// recipient pairings not yet present in `existing`.
+pub(crate) fn sync_handoff_brokers(
+    existing: std::collections::BTreeSet<String>,
+) -> (
+    std::collections::BTreeSet<String>,
+    Vec<(String, HandoffBroker)>,
+) {
+    let Ok(dir) = crate::storage::directory() else {
+        return (std::collections::BTreeSet::new(), Vec::new());
+    };
+    let receipt_hosts = crate::handoff_history::recipient_pairings(&dir);
+    let mut started = Vec::new();
+    for pairing in &receipt_hosts {
+        if existing.contains(pairing) {
+            continue;
+        }
+        if let Ok(client) = paired_read_client(pairing) {
+            started.push((pairing.clone(), HandoffBroker::start(client)));
+        }
+    }
+    (receipt_hosts, started)
+}
+
 impl Drop for HandoffBroker {
     fn drop(&mut self) {
         self.stopped.store(true, Ordering::Release);
@@ -2069,6 +2106,7 @@ pub(crate) fn execute_remote_handoff(
         &dir,
         &source_pairing,
         source_client.local_pairing_id(),
+        &dest.pairing,
         target_client.local_pairing_id(),
         source_link.host_id.as_deref(),
         &packet,

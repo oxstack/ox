@@ -14,6 +14,7 @@ use ox_desk_core::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeSet,
     fs,
     io::{self, Read as _, Seek as _, Write as _},
     path::{Path, PathBuf},
@@ -31,6 +32,10 @@ pub(crate) struct Receipt {
     /// Local credential store reference used to open `sender`.
     pub sender_pairing: String,
     pub recipient: Pairing,
+    /// Local credential store reference used to open `recipient` so this phone
+    /// can keep a history broker connected for it even after switching hosts.
+    #[serde(default)]
+    pub recipient_pairing: String,
     pub scope: Scope,
 }
 
@@ -210,6 +215,7 @@ pub(crate) fn record(
     dir: &Path,
     sender_pairing: &str,
     sender_identity: &str,
+    recipient_pairing: &str,
     recipient_identity: &str,
     expected_source_host: Option<&str>,
     packet: &HandoffTransfer,
@@ -232,6 +238,7 @@ pub(crate) fn record(
             host: packet.target_host.clone(),
             device: recipient_identity.to_owned(),
         },
+        recipient_pairing: recipient_pairing.to_owned(),
         scope: packet.source.scope.clone(),
     };
     let file = receipt_file(dir, &packet.id)?;
@@ -274,6 +281,56 @@ pub(crate) fn load_receipt(
 #[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
 pub(crate) fn broker_key_path(dir: &Path, pairing_id: &str) -> PathBuf {
     broker_file(dir, pairing_id)
+}
+
+/// Return every distinct local recipient pairing reference with an outstanding
+/// handoff receipt on disk so the phone keeps their history brokers connected
+/// even after switching to another paired host.
+pub(crate) fn recipient_pairings(dir: &Path) -> BTreeSet<String> {
+    let mut pairings = BTreeSet::new();
+    let Ok(entries) = fs::read_dir(dir.join("handoff-sources")) else {
+        return pairings;
+    };
+    for entry in entries.flatten() {
+        let Ok(file) = fs::File::open(entry.path()) else {
+            continue;
+        };
+        let Ok(receipt) = serde_json::from_reader::<_, Receipt>(file) else {
+            continue;
+        };
+        if !receipt.recipient_pairing.is_empty() {
+            pairings.insert(receipt.recipient_pairing);
+        }
+    }
+    pairings
+}
+
+/// Delete stored receipts that reference `removed_pairing` as sender or
+/// recipient so removing a host stops maintaining a history broker for it.
+pub(crate) fn prune_for_pairing(dir: &Path, removed_pairing: &str) {
+    let Ok(entries) = fs::read_dir(dir.join("handoff-sources")) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(file) = fs::File::open(entry.path()) else {
+            continue;
+        };
+        let Ok(receipt) = serde_json::from_reader::<_, Receipt>(file) else {
+            continue;
+        };
+        if receipt.sender_pairing == removed_pairing || receipt.recipient_pairing == removed_pairing
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Remove all stored handoff receipts, broker keys, and pending transfer locks
+/// on a full pairing reset.
+pub(crate) fn clear_all(dir: &Path) {
+    for subdir in ["handoff-sources", "handoff-brokers", "pending-handoffs"] {
+        let _ = fs::remove_dir_all(dir.join(subdir));
+    }
 }
 
 #[cfg(test)]
@@ -352,6 +409,7 @@ mod tests {
             dir.path(),
             "local-a",
             "dev-a",
+            "local-b",
             "dev-b",
             Some("host-a"),
             &packet,
@@ -365,6 +423,7 @@ mod tests {
                 dir.path(),
                 "local-a",
                 "dev-a",
+                "local-b",
                 "dev-b",
                 Some("host-a"),
                 &packet,
@@ -378,6 +437,7 @@ mod tests {
                 dir.path(),
                 "local-a",
                 "dev-a",
+                "local-b",
                 "dev-b",
                 Some("host-other"),
                 &packet,
@@ -391,6 +451,7 @@ mod tests {
                 dir.path(),
                 "local-a",
                 "dev-other",
+                "local-b",
                 "dev-b",
                 Some("host-a"),
                 &packet,
@@ -400,6 +461,7 @@ mod tests {
 
         let loaded = load_receipt(dir.path(), &id, "host-b", "dev-b").unwrap();
         assert_eq!(loaded.sender_pairing, "local-a");
+        assert_eq!(loaded.recipient_pairing, "local-b");
         assert_eq!(loaded.sender.host, "host-a");
         assert_eq!(loaded.sender.device, "dev-a");
         assert_eq!(loaded.recipient.host, "host-b");
@@ -476,5 +538,69 @@ mod tests {
         let after_finish = PendingTransfer::reserve(dir.path(), &key).unwrap();
         assert_ne!(after_finish.id(), id1);
         after_finish.finish().unwrap();
+    }
+
+    #[test]
+    fn recipient_pairings_tracks_outstanding_receipts_and_prunes_removed_hosts() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(recipient_pairings(dir.path()).is_empty());
+
+        let id1 = uuid::Uuid::new_v4().to_string();
+        let id2 = uuid::Uuid::new_v4().to_string();
+        let p1 = sample_packet(&id1, "host-b");
+        let p2 = sample_packet(&id2, "host-c");
+        record(
+            dir.path(),
+            "local-a",
+            "dev-a",
+            "local-b",
+            "dev-b",
+            Some("host-a"),
+            &p1,
+        )
+        .unwrap();
+        record(
+            dir.path(),
+            "local-a",
+            "dev-a",
+            "local-c",
+            "dev-c",
+            Some("host-a"),
+            &p2,
+        )
+        .unwrap();
+
+        let recipients = recipient_pairings(dir.path());
+        assert_eq!(
+            recipients,
+            BTreeSet::from(["local-b".to_owned(), "local-c".to_owned()])
+        );
+
+        // Removing local-b prunes only its receipt; local-c stays active.
+        prune_for_pairing(dir.path(), "local-b");
+        assert_eq!(
+            recipient_pairings(dir.path()),
+            BTreeSet::from(["local-c".to_owned()])
+        );
+
+        // Removing the sender local-a also prunes receipts originating from it.
+        prune_for_pairing(dir.path(), "local-a");
+        assert!(recipient_pairings(dir.path()).is_empty());
+
+        // Full reset clears receipts, broker keys, and pending reservations.
+        let _ = broker_key(dir.path(), "dev-a").unwrap();
+        record(
+            dir.path(),
+            "local-a",
+            "dev-a",
+            "local-b",
+            "dev-b",
+            Some("host-a"),
+            &p1,
+        )
+        .unwrap();
+        clear_all(dir.path());
+        assert!(recipient_pairings(dir.path()).is_empty());
+        assert!(!dir.path().join("handoff-brokers").exists());
     }
 }

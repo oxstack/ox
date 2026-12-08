@@ -335,7 +335,21 @@ struct RemoteHandoffOpen {
     pairing: String,
     origin: String,
     host_id: String,
-    thread: String,
+    /// `Some(thread)` opens the started conversation directly; `None` subscribes
+    /// to the destination scope on `Screen::Sessions` so a `YoloAsksEveryTime`
+    /// approval can be answered on screen.
+    thread: Option<String>,
+}
+
+/// An in-flight cross-host handoff tracked independently of [`HandoffForm`] so
+/// switching to the destination host and scope to answer a `YoloAsksEveryTime`
+/// approval keeps the waiting `ReceiveRemoteHandoff` request alive.
+struct PendingRemoteHandoff {
+    generation: u64,
+    dest_pairing: String,
+    awaiting_approval: bool,
+    _remote_task: Task<()>,
+    _phase_task: Task<()>,
 }
 
 /// The open "Continue in…" form. Its source binding is fixed when it opens, so
@@ -354,8 +368,6 @@ struct HandoffForm {
     /// This attempt finished or its delivery could not be confirmed.
     done: bool,
     _discover_task: Option<Task<()>>,
-    _remote_task: Option<Task<()>>,
-    _phase_task: Option<Task<()>>,
 }
 
 /// Key-transfer review and explicit send state.
@@ -500,8 +512,12 @@ pub(crate) struct Mobile {
     /// Bumped for every paired connection, so a reply for an earlier client
     /// cannot be mistaken for one from the client now on screen.
     pairing_epoch: u64,
-    _handoff_broker: Option<remote::HandoffBroker>,
-    handoff_dest_broker: Option<(String, remote::HandoffBroker)>,
+    /// Active history brokers keyed by local pairing reference. Kept alive
+    /// across host switches for hosts with outstanding handoff receipts.
+    handoff_brokers: HashMap<String, remote::HandoffBroker>,
+    _handoff_brokers_sync: Option<Task<()>>,
+    remote_handoff: Option<PendingRemoteHandoff>,
+    remote_handoff_generation: u64,
     move_offer: Option<(MoveSource, Option<remote::MovePairing>)>,
     move_offer_generation: u64,
     move_offer_task: Option<Task<()>>,
@@ -1058,8 +1074,10 @@ impl Mobile {
             advanced_configuration: None,
             key_transfer: KeyTransferState::default(),
             pairing_epoch: 0,
-            _handoff_broker: None,
-            handoff_dest_broker: None,
+            handoff_brokers: HashMap::new(),
+            _handoff_brokers_sync: None,
+            remote_handoff: None,
+            remote_handoff_generation: 0,
             move_offer: None,
             move_offer_generation: 0,
             move_offer_task: None,
@@ -2393,6 +2411,8 @@ impl Mobile {
                         // the legacy file or one validated pairing reference are
                         // touched, so the reset cannot reach another path.
                         app.abandon_host(window, cx);
+                        app._handoff_brokers_sync = None;
+                        app.handoff_brokers.clear();
                         app.inline_terminals.clear();
                         let _ = DraftStorage::reset_all();
                         app.drafts.clear();
@@ -2443,6 +2463,8 @@ impl Mobile {
                 app.busy = false;
                 match result {
                     Ok(true) => {
+                        app._handoff_brokers_sync = None;
+                        app.handoff_brokers.remove(&removed);
                         app.inline_terminals.retain(|key, _| key.pairing != removed);
                         app.damaged_pairing = None;
                         app.open_hosts(window, cx);
@@ -3074,6 +3096,27 @@ impl Mobile {
         }
     }
 
+    fn sync_handoff_brokers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let existing: BTreeSet<String> = self.handoff_brokers.keys().cloned().collect();
+        let task = cx.background_spawn(async move { remote::sync_handoff_brokers(existing) });
+        self._handoff_brokers_sync = Some(cx.spawn_in(window, async move |this, cx| {
+            let (receipt_hosts, started) = task.await;
+            let _ = this.update_in(cx, |app, _, _| {
+                for (pairing, broker) in started {
+                    app.handoff_brokers.entry(pairing).or_insert(broker);
+                }
+                app.handoff_brokers.retain(|pairing, _| {
+                    receipt_hosts.contains(pairing)
+                        || app.pairing.as_deref() == Some(pairing.as_str())
+                        || app
+                            .remote_handoff
+                            .as_ref()
+                            .is_some_and(|pending| pending.dest_pairing == *pairing)
+                });
+            });
+        }));
+    }
+
     fn adopt_host(
         &mut self,
         pairing: String,
@@ -3084,24 +3127,27 @@ impl Mobile {
         cx: &mut Context<Self>,
     ) {
         // Flush and drop the previous host first, while its drafts still have
-        // their original pairing and credential identity. Preserve a broker
-        // already watching this destination from a just-finished handoff.
-        let promoted_broker = self
-            .handoff_dest_broker
+        // their original pairing and credential identity. Preserve an in-flight
+        // cross-host handoff when adopting its destination to answer a
+        // `YoloAsksEveryTime` approval on that scope.
+        let awaiting_handoff = self
+            .remote_handoff
             .take()
-            .filter(|(saved, _)| saved == &pairing)
-            .map(|(_, broker)| broker);
+            .filter(|pending| pending.awaiting_approval && pending.dest_pairing == pairing);
         self.abandon_host(window, cx);
+        self.remote_handoff = awaiting_handoff;
         self.inline_terminals
             .retain(|key, _| key.pairing != pairing || key.credential == identity);
         self.drafts
             .retain(|key, _| key.pairing != pairing || key.credential == identity);
         self.draft_storage = DraftStorage::open(pairing.clone(), identity).ok();
+        self.handoff_brokers
+            .entry(pairing.clone())
+            .or_insert_with(|| remote::HandoffBroker::start(client.clone()));
         self.pairing = Some(pairing);
         self.origin = origin;
-        self._handoff_broker =
-            promoted_broker.or_else(|| Some(remote::HandoffBroker::start(client.clone())));
         self.client = Some(client);
+        self.sync_handoff_brokers(window, cx);
         if self.screen == Screen::Settings {
             self.refresh_preview_access(window, cx);
         }
@@ -3141,8 +3187,7 @@ impl Mobile {
         self.cancel_linked_worker_open();
         self.fleet.pause_home();
         self.pairing_epoch = self.pairing_epoch.wrapping_add(1);
-        self._handoff_broker = None;
-        self.handoff_dest_broker = None;
+        self.remote_handoff = None;
         self.temporary_host = false;
         self.clear_move_offer();
         self.key_transfer.reset();
@@ -3405,6 +3450,8 @@ impl Mobile {
                 app.busy = false;
                 match result {
                     Ok(()) => {
+                        app._handoff_brokers_sync = None;
+                        app.handoff_brokers.remove(&removed);
                         app.inline_terminals.retain(|key, _| key.pairing != removed);
                         app.drafts.retain(|key, _| key.pairing != removed);
                         app.hosts.retain(|host| host.pairing != removed);
@@ -4321,8 +4368,10 @@ impl Mobile {
                 if let Some(moved) = moved {
                     app.open_thread(moved.source.receipt.thread.clone(), window, cx);
                 }
-                if let Some(opening) = remote_handoff {
-                    app.open_thread(opening.thread, window, cx);
+                if let Some(opening) = remote_handoff
+                    && let Some(thread) = opening.thread
+                {
+                    app.open_thread(thread, window, cx);
                 }
                 if let Some((_, thread)) = invitation {
                     app.open_thread(thread, window, cx);
@@ -5379,8 +5428,6 @@ impl Mobile {
             error: None,
             done: false,
             _discover_task: discover_task,
-            _remote_task: None,
-            _phase_task: None,
         });
         self.navigate(Screen::Handoff, window, cx);
     }
@@ -5391,7 +5438,11 @@ impl Mobile {
         let Some(form) = self.handoff.as_ref() else {
             return;
         };
-        if form.request_id.is_some() || form.remote_phase.in_flight() || form.done {
+        if form.request_id.is_some()
+            || form.remote_phase.in_flight()
+            || self.remote_handoff.is_some()
+            || form.done
+        {
             return;
         }
         let binding = form.binding.clone();
@@ -5448,10 +5499,17 @@ impl Mobile {
                 return;
             };
             let source_scope = binding.scope.clone();
+            let approval_scope = Scope {
+                project: dest.project.clone(),
+                route: start.route(),
+            };
             let expected_binding = binding.clone();
             let phase_binding = binding.clone();
-            let epoch = self.pairing_epoch;
+            self.remote_handoff_generation = self.remote_handoff_generation.wrapping_add(1);
+            let handoff_gen = self.remote_handoff_generation;
+            let dest_pairing = dest.pairing.clone();
             let dest_for_task = dest.clone();
+            let approval_dest = dest.clone();
             let (phase_tx, phase_rx) = flume::unbounded();
             let task = cx.background_spawn(async move {
                 remote::execute_remote_handoff(
@@ -5467,15 +5525,45 @@ impl Mobile {
             let phase_task = cx.spawn_in(window, async move |this, cx| {
                 while let Ok(phase) = phase_rx.recv_async().await {
                     if this
-                        .update_in(cx, |app, _, cx| {
-                            if app.pairing_epoch == epoch
-                                && let Some(form) =
-                                    app.handoff.as_mut().filter(|f| f.binding == phase_binding)
+                        .update_in(cx, |app, window, cx| {
+                            if !app
+                                .remote_handoff
+                                .as_ref()
+                                .is_some_and(|pending| pending.generation == handoff_gen)
+                            {
+                                return;
+                            }
+                            if let Some(form) =
+                                app.handoff.as_mut().filter(|f| f.binding == phase_binding)
                                 && !form.done
                             {
                                 form.remote_phase = phase;
-                                cx.notify();
                             }
+                            if phase == handoff::RemotePhase::AwaitingApproval {
+                                let should_open =
+                                    if let Some(pending) = app.remote_handoff.as_mut().filter(|p| {
+                                        p.generation == handoff_gen && !p.awaiting_approval
+                                    }) {
+                                        pending.awaiting_approval = true;
+                                        true
+                                    } else {
+                                        false
+                                    };
+                                if should_open {
+                                    app.connect(
+                                        approval_scope.clone(),
+                                        SessionOpen::RemoteHandoff(RemoteHandoffOpen {
+                                            pairing: approval_dest.pairing.clone(),
+                                            origin: approval_dest.origin.clone(),
+                                            host_id: approval_dest.host_id.clone(),
+                                            thread: None,
+                                        }),
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            }
+                            cx.notify();
                         })
                         .is_err()
                     {
@@ -5486,56 +5574,84 @@ impl Mobile {
             let remote_task = cx.spawn_in(window, async move |this, cx| {
                 let result = task.await;
                 let _ = this.update_in(cx, |app, window, cx| {
-                    if app.pairing_epoch != epoch {
-                        return;
-                    }
-                    let Some(form) = app
-                        .handoff
-                        .as_mut()
-                        .filter(|f| f.binding == expected_binding)
+                    let Some(pending) = app
+                        .remote_handoff
+                        .take_if(|pending| pending.generation == handoff_gen)
                     else {
                         return;
                     };
-                    form._remote_task = None;
-                    form._phase_task = None;
+                    let was_awaiting_approval = pending.awaiting_approval;
+                    drop(pending);
                     match result {
                         Ok((target_scope, session, dest_broker)) => {
-                            form.remote_phase = handoff::RemotePhase::Completed;
-                            form.status = Some(format!(
-                                "Continued on {} ({}).",
-                                dest.host_name,
-                                target_scope.route.label()
-                            ));
-                            form.done = true;
-                            app.handoff_dest_broker = Some((dest.pairing.clone(), dest_broker));
+                            app.handoff_brokers
+                                .entry(dest.pairing.clone())
+                                .or_insert(dest_broker);
+                            if let Some(form) = app
+                                .handoff
+                                .as_mut()
+                                .filter(|f| f.binding == expected_binding)
+                            {
+                                form.remote_phase = handoff::RemotePhase::Completed;
+                                form.status = Some(format!(
+                                    "Continued on {} ({}).",
+                                    dest.host_name,
+                                    target_scope.route.label()
+                                ));
+                                form.done = true;
+                            }
                             app.handoff_request
                                 .update(cx, |input, cx| input.set_value("", window, cx));
-                            app.connect(
-                                target_scope,
-                                SessionOpen::RemoteHandoff(RemoteHandoffOpen {
-                                    pairing: dest.pairing.clone(),
-                                    origin: dest.origin.clone(),
-                                    host_id: dest.host_id.clone(),
-                                    thread: session,
-                                }),
-                                window,
-                                cx,
-                            );
+                            if app.pairing.as_deref() == Some(dest.pairing.as_str())
+                                && app.scope.as_ref() == Some(&target_scope)
+                                && app.session.is_some()
+                            {
+                                app.open_thread(session, window, cx);
+                            } else {
+                                if was_awaiting_approval && app.busy {
+                                    app.request = None;
+                                    app.busy = false;
+                                }
+                                app.connect(
+                                    target_scope,
+                                    SessionOpen::RemoteHandoff(RemoteHandoffOpen {
+                                        pairing: dest.pairing.clone(),
+                                        origin: dest.origin.clone(),
+                                        host_id: dest.host_id.clone(),
+                                        thread: Some(session),
+                                    }),
+                                    window,
+                                    cx,
+                                );
+                            }
                         }
                         Err(error) => {
-                            form.remote_phase.on_failed();
-                            form.error = Some(error.to_string());
+                            if let Some(form) = app
+                                .handoff
+                                .as_mut()
+                                .filter(|f| f.binding == expected_binding)
+                            {
+                                form.remote_phase.on_failed();
+                                form.error = Some(error.to_string());
+                            } else if was_awaiting_approval {
+                                app.failure(error, cx);
+                            }
                         }
                     }
                     cx.notify();
                 });
             });
+            self.remote_handoff = Some(PendingRemoteHandoff {
+                generation: handoff_gen,
+                dest_pairing,
+                awaiting_approval: false,
+                _remote_task: remote_task,
+                _phase_task: phase_task,
+            });
             if let Some(form) = self.handoff.as_mut() {
                 form.remote_phase.begin();
                 form.status = None;
                 form.error = None;
-                form._remote_task = Some(remote_task);
-                form._phase_task = Some(phase_task);
             }
             cx.notify();
             return;
@@ -5624,6 +5740,8 @@ impl Mobile {
                 match result {
                     Ok((next, warning)) => {
                         app.abandon_host(window, cx);
+                        app._handoff_brokers_sync = None;
+                        app.handoff_brokers.remove(&removed);
                         // Only this host's drafts go; the other hosts keep theirs.
                         app.inline_terminals.retain(|key, _| key.pairing != removed);
                         app.drafts.retain(|key, _| key.pairing != removed);
