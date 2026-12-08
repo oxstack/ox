@@ -2239,4 +2239,97 @@ mod tests {
         expected.push("after parent replacement");
         assert_old_messages(&r, &expected);
     }
+
+    #[test]
+    fn stale_lazy_child_snapshot_does_not_clobber_follower_tail_updates() {
+        use std::io::Write;
+        let mut r = rig(1);
+        let child_id = child_key(&r.key, "call-child");
+
+        // Parent invokes a background Agent (`call-child`), sidecar not yet on disk.
+        let call = json!({
+            "type": "assistant",
+            "uuid": "44444444-0000-4000-8000-000000000001",
+            "cwd": r.project,
+            "sessionId": ID,
+            "entrypoint": "cli",
+            "message": {
+                "role": "assistant",
+                "id": "44444444-0000-4000-8000-000000000001",
+                "content": [{
+                    "type": "tool_use",
+                    "id": "call-child",
+                    "name": "Agent",
+                    "input": {"description": "Overlap child"}
+                }]
+            }
+        });
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&r.journal)
+            .unwrap()
+            .write_all(format!("{call}\n").as_bytes())
+            .unwrap();
+
+        // Open live viewer: `call-child` is registered as unloaded.
+        r.store.select(&r.key).unwrap();
+        assert!(pump_kinds(&mut r.store, &r.rx).0);
+        assert!(!r.store.transcript(&child_id).unwrap().is_ready());
+
+        // Opening the child before its sidecar lands registers it as a pending watch
+        // on the live follower while keeping the transcript unloaded.
+        r.store.select(&child_id).unwrap();
+        pump_history(&mut r.store, &r.rx);
+        assert!(!r.store.transcript(&child_id).unwrap().is_ready());
+
+        // Sidecar and first child record land on disk.
+        let dir = r.journal.with_extension("").join("subagents");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("agent-a0.meta.json"),
+            r#"{"toolUseId":"call-child"}"#,
+        )
+        .unwrap();
+        let child_path = dir.join("agent-a0.jsonl");
+        std::fs::write(&child_path, child_row(&r, "first child msg")).unwrap();
+
+        // Trigger a second lazy child read that captures only the first record, holding
+        // its `Data::ChildLoaded` update before delivery to simulate an overlapping tick.
+        r.store.select(&r.key).unwrap();
+        r.store.select(&child_id).unwrap();
+        let LinkEvent::Claude(stale_loaded) = r.rx.recv_timeout(Duration::from_secs(10)).unwrap()
+        else {
+            panic!("expected claude update");
+        };
+        assert!(matches!(stale_loaded.data, Data::ChildLoaded(_)));
+
+        // Meanwhile a second record is appended and the live follower tick discovers
+        // the sidecar and streams both records into the store via `Tail::apply`.
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&child_path)
+            .unwrap()
+            .write_all(child_row(&r, "second child msg").as_bytes())
+            .unwrap();
+        assert_eq!(poll_view(&mut r), (false, true));
+        assert_eq!(child_messages(&r), ["first child msg", "second child msg"]);
+
+        // Now deliver the stale `ChildLoaded` snapshot: it must be rejected so neither
+        // the live transcript nor the follower's cursor/decoder regresses.
+        r.store.claude_event(stale_loaded).unwrap();
+        assert_eq!(child_messages(&r), ["first child msg", "second child msg"]);
+
+        // Subsequent child appends must continue streaming cleanly.
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&child_path)
+            .unwrap()
+            .write_all(child_row(&r, "third child msg").as_bytes())
+            .unwrap();
+        assert_eq!(poll_view(&mut r), (false, true));
+        assert_eq!(
+            child_messages(&r),
+            ["first child msg", "second child msg", "third child msg"]
+        );
+    }
 }

@@ -529,6 +529,12 @@ pub(super) struct ChildLoaded {
 
 impl ChildLoaded {
     pub(super) fn apply(self, store: &mut Store) {
+        // A live follower tick may have discovered this child's sidecar and streamed newer
+        // records while the lazy read was in flight. Do not roll back the live transcript
+        // or clobber the follower's decoder/projection with an older snapshot.
+        if store.transcripts.get(&self.id).is_some_and(|t| t.ready) {
+            return;
+        }
         if let Some(agent) = self.agent
             && let Some(source) = store.claude_mut().children.get_mut(&self.id)
         {
@@ -680,18 +686,26 @@ impl Tail {
         for row in self.born {
             let key = row.id.clone();
             store.remember_claude(row);
-            let t = store.transcripts.entry(key).or_default();
+            let t = store.transcripts.entry(key.clone()).or_default();
+            let was_unloaded = !t.ready;
             t.loading = false;
             t.ready = true;
             t.verified = true;
+            if was_unloaded {
+                store.claude_mut().history_loads.remove(&key);
+            }
         }
         for (key, ops) in self.ops {
             let t = store.transcripts.entry(key.clone()).or_default();
+            let was_unloaded = !t.ready;
             t.loading = false;
             t.ready = true;
             t.verified = true;
             for op in ops {
                 t.observe_item(op.turn, op.id, op.item, op.completed, op.output);
+            }
+            if was_unloaded {
+                store.claude_mut().history_loads.remove(&key);
             }
             store.changed.transcript(&key);
         }
@@ -705,8 +719,10 @@ impl Follower {
         self.cursor.watches_children()
     }
     pub(super) fn attach_child(&mut self, mut child: AttachedChild) {
+        if !self.cursor.attach_child(child.watched) {
+            return;
+        }
         self.decoder.adopt_scope(&mut child.decoder, &child.scope);
-        self.cursor.attach_child(child.watched);
         self.projection
             .parents
             .insert(child.id.clone(), child.parent);

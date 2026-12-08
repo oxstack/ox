@@ -176,9 +176,13 @@ impl HistoryCursor {
     }
 
     /// Start following a lazily opened subagent from the tail EOF position it already read.
-    pub(crate) fn attach_child(&mut self, child: WatchedChild) {
+    /// Returns `false` if the follower is already tracking this child.
+    pub(crate) fn attach_child(&mut self, child: WatchedChild) -> bool {
         self.links.pending.remove(&child.tool);
         self.monitored_agents.remove(&child.agent);
+        if self.links.children.iter().any(|c| c.tool == child.tool) {
+            return false;
+        }
         if self.links.agents.insert(child.agent.clone()) {
             self.links.children.push(Child {
                 agent: child.agent,
@@ -187,6 +191,9 @@ impl HistoryCursor {
                 description: child.description,
                 position: Some(child.position),
             });
+            true
+        } else {
+            false
         }
     }
 
