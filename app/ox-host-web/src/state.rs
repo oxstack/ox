@@ -96,8 +96,9 @@ impl Registered {
         self.device.last_used.max(self.last_seen)
     }
 
-    fn current(&self) -> bool {
-        self.device.class == DeviceClass::Host || self.last_used().saturating_add(INACTIVE) > now()
+    fn current(&self, expiry: Option<i64>) -> bool {
+        self.device.class == DeviceClass::Host
+            || expiry.is_none_or(|limit| self.last_used().saturating_add(limit) > now())
     }
 }
 // Older releases only read the operator registry. Keeping worker credentials
@@ -111,7 +112,13 @@ struct WorkerDisk {
 }
 /// The anchor older releases expect for worker grants made on the host key.
 const WORKER_ANCHOR: &str = "iroh";
-#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+fn default_inactive_expiry() -> Option<i64> {
+    Some(INACTIVE)
+}
+fn is_default_inactive_expiry(value: &Option<i64>) -> bool {
+    *value == Some(INACTIVE)
+}
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct Disk {
     /// Unused. Older releases require it to read this file.
     #[serde(default)]
@@ -128,6 +135,31 @@ struct Disk {
     /// Devices dropped because they paired through Tailscale.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     legacy_tailscale: Vec<LegacyPairing>,
+    /// Opt-in guardrail: require a preview confirmation before starting paired
+    /// remote terminals. Off by default once a device holds terminal access.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    confirm_terminal_start: bool,
+    /// Inactivity expiry for paired operator devices, in seconds.
+    /// Defaults to 30 days (`Some(INACTIVE)`). Explicit `None` (`null` on disk)
+    /// disables automatic expiry when configured by the operator.
+    #[serde(
+        default = "default_inactive_expiry",
+        skip_serializing_if = "is_default_inactive_expiry"
+    )]
+    inactive_expiry_secs: Option<i64>,
+}
+impl Default for Disk {
+    fn default() -> Self {
+        Self {
+            port: 0,
+            devices: HashMap::new(),
+            iroh: false,
+            iroh_known: false,
+            legacy_tailscale: Vec::new(),
+            confirm_terminal_start: false,
+            inactive_expiry_secs: Some(INACTIVE),
+        }
+    }
 }
 impl Disk {
     fn split(mut self) -> (Self, WorkerDisk) {
@@ -321,7 +353,8 @@ impl State {
         // A device paired through Tailscale cannot reach this host any more.
         // Drop it, and remember it so the operator learns to pair it again.
         let now = now();
-        let stale = state.disk.devices.values().any(|r| !r.current())
+        let expiry = state.disk.inactive_expiry_secs;
+        let stale = state.disk.devices.values().any(|r| !r.current(expiry))
             || state.disk.devices.values().any(|r| r.device.login != LOGIN)
             || state
                 .disk
@@ -330,7 +363,8 @@ impl State {
                 .any(|l| l.id.is_empty() || l.dropped_at.saturating_add(INACTIVE) <= now);
         if stale {
             state.update(|d| {
-                d.devices.retain(|_, r| r.current());
+                let expiry = d.inactive_expiry_secs;
+                d.devices.retain(|_, r| r.current(expiry));
                 let dropped = d
                     .devices
                     .values()
@@ -489,12 +523,50 @@ impl State {
             None => crate::push_service::PushService::read(&self.dir),
         }
     }
+    pub fn confirm_terminal_start(&self) -> bool {
+        self.disk.confirm_terminal_start
+    }
+    pub fn set_confirm_terminal_start(&mut self, enabled: bool) -> io::Result<()> {
+        if self.disk.confirm_terminal_start == enabled {
+            return Ok(());
+        }
+        self.update(|d| d.confirm_terminal_start = enabled)?;
+        self.signal();
+        Ok(())
+    }
+    pub fn inactive_expiry_days(&self) -> Option<u32> {
+        self.disk
+            .inactive_expiry_secs
+            .map(|secs| (secs / (24 * 3600)).clamp(1, 3650) as u32)
+    }
+    pub fn set_inactive_expiry_days(&mut self, days: Option<u32>) -> io::Result<()> {
+        let secs = match days {
+            None => None,
+            Some(d) if (1..=3650).contains(&d) => Some(i64::from(d) * 24 * 3600),
+            Some(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Pairing expiry must be between 1 and 3650 days, or never.",
+                ));
+            }
+        };
+        if self.disk.inactive_expiry_secs == secs {
+            return Ok(());
+        }
+        self.update(|d| {
+            d.inactive_expiry_secs = secs;
+            d.devices.retain(|_, r| r.current(secs));
+        })?;
+        self.signal();
+        Ok(())
+    }
     pub fn reply(&self, pairing: Option<Pairing>) -> Reply {
+        let expiry = self.disk.inactive_expiry_secs;
         let mut devices: Vec<_> = self
             .disk
             .devices
             .values()
-            .filter(|r| r.current())
+            .filter(|r| r.current(expiry))
             .map(|r| Device {
                 last_used: r.last_used(),
                 ..r.device.clone()
@@ -522,6 +594,8 @@ impl State {
             window: self.window(),
             pending: self.pending(),
             legacy_tailscale: self.disk.legacy_tailscale.clone(),
+            confirm_terminal_start: self.disk.confirm_terminal_start,
+            pairing_expiry_days: self.inactive_expiry_days(),
         }
     }
     /// An invitation made by the operator on this host.
@@ -778,7 +852,13 @@ impl State {
         rows
     }
     /// The operator's decision. The device is only registered here.
+    #[cfg(test)]
     pub fn approve_pending(&mut self, id: &str) -> Option<()> {
+        self.approve_pending_with_terminal(id, false)
+    }
+    /// Approve a pending pairing request, optionally granting terminal access
+    /// to an operator device (worker hosts never receive terminal access).
+    pub fn approve_pending_with_terminal(&mut self, id: &str, terminal: bool) -> Option<()> {
         let entry = self.pending.get(id).filter(|p| p.expires > now())?;
         if entry.token.is_some() {
             return Some(());
@@ -789,7 +869,8 @@ impl State {
         };
         let (key, label, class) = (entry.key.clone(), entry.label.clone(), entry.class);
         let client = entry.client.clone();
-        let (token, device) = self.register(&key, &label, class, false, worker, client)?;
+        let grant_terminal = terminal && class != DeviceClass::Host;
+        let (token, device) = self.register(&key, &label, class, grant_terminal, worker, client)?;
         let entry = self.pending.get_mut(id)?;
         entry.token = Some(token);
         entry.device = Some(device);
@@ -924,7 +1005,8 @@ impl State {
             return None;
         }
         self.update(|d| {
-            d.devices.retain(|_, r| r.current());
+            let expiry = d.inactive_expiry_secs;
+            d.devices.retain(|_, r| r.current(expiry));
             d.devices.insert(id.clone(), registered);
             // This device replaces one dropped Tailscale pairing of its kind.
             if let Some(i) = d.legacy_tailscale.iter().position(|l| l.class == class) {
@@ -939,15 +1021,17 @@ impl State {
             return None;
         }
         let hash = digest(cookie);
+        let expiry = self.disk.inactive_expiry_secs;
         self.disk
             .devices
             .values()
-            .find(|r| r.token_hash == hash && r.current())
+            .find(|r| r.token_hash == hash && r.current(expiry))
             .map(|r| r.device.id.clone())
     }
     /// A current registration, while the host answers on its key.
     pub fn alive(&self, id: &str) -> bool {
-        self.iroh.is_some() && self.disk.devices.get(id).is_some_and(Registered::current)
+        let expiry = self.disk.inactive_expiry_secs;
+        self.iroh.is_some() && self.disk.devices.get(id).is_some_and(|r| r.current(expiry))
     }
     pub fn device_class(&self, id: &str) -> Option<DeviceClass> {
         Some(self.disk.devices.get(id)?.device.class)
@@ -1032,10 +1116,11 @@ impl State {
     }
     /// The endpoint keys of the current paired devices and worker links.
     pub fn relay_endpoint_ids(&self) -> Vec<String> {
+        let expiry = self.disk.inactive_expiry_secs;
         self.disk
             .devices
             .values()
-            .filter(|r| r.current())
+            .filter(|r| r.current(expiry))
             .filter_map(|r| r.endpoint.clone())
             .collect()
     }
@@ -1102,11 +1187,12 @@ impl State {
                 "Enter a device name of 1 to 64 characters without control characters.",
             ));
         }
+        let expiry = self.disk.inactive_expiry_secs;
         let device = &self
             .disk
             .devices
             .get(id)
-            .filter(|r| r.current())
+            .filter(|r| r.current(expiry))
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Unknown paired device"))?
             .device;
         let label = label.trim();
@@ -1127,9 +1213,10 @@ impl State {
         Ok(())
     }
     pub fn push_alerts_enabled(&self, id: &str) -> bool {
+        let expiry = self.disk.inactive_expiry_secs;
         self.disk.devices.get(id).is_some_and(|r| {
             r.device.class == DeviceClass::Phone
-                && r.current()
+                && r.current(expiry)
                 && r.push_preferences.alerts_enabled()
         })
     }
@@ -1836,7 +1923,7 @@ mod tests {
         assert_eq!(read.device.id, id);
         assert!(!read.token_hash.is_empty());
 
-        // A device no longer in use is not vouched for.
+        // A device no longer in use is not vouched for under the default 30-day expiry.
         at(start + INACTIVE + 1);
         assert!(state.relay_endpoint_ids().is_empty());
     }
@@ -2612,7 +2699,8 @@ mod tests {
         let paired = issued + PAIR_TTL - 1;
         let id = s.identity(&cookie).unwrap();
 
-        // A pairing that is not used for 30 days expires, in memory and on reload.
+        // By default, a pairing that is not used for 30 days expires, in memory and on reload.
+        assert_eq!(s.inactive_expiry_days(), Some(30));
         at(paired + INACTIVE - 1);
         assert_eq!(s.identity(&cookie).as_deref(), Some(id.as_str()));
         at(paired + INACTIVE);
@@ -2620,6 +2708,29 @@ mod tests {
         assert!(!s.alive(&id));
         assert!(s.reply(None).devices.is_empty());
         assert!(State::load(dir.path()).unwrap().disk.devices.is_empty());
+
+        // Explicitly disabling inactivity expiry (`None`) persists across reload and keeps
+        // unused operator pairings valid past 30 days until revoked.
+        s.set_inactive_expiry_days(None).unwrap();
+        assert_eq!(s.inactive_expiry_days(), None);
+        let reloaded = open(dir.path());
+        assert_eq!(reloaded.inactive_expiry_days(), None);
+        let never_code = long_code(&s.invite(Grants::DEVICE).unwrap());
+        let never_cookie = pair(&mut s, &never_code, "Persistent Phone").unwrap();
+        let never_id = s.identity(&never_cookie).unwrap();
+        at(paired + 3 * INACTIVE);
+        assert_eq!(
+            s.identity(&never_cookie).as_deref(),
+            Some(never_id.as_str())
+        );
+        assert!(s.alive(&never_id));
+        assert_eq!(
+            open(dir.path()).identity(&never_cookie).as_deref(),
+            Some(never_id.as_str())
+        );
+        s.revoke(&never_id).unwrap();
+        s.set_inactive_expiry_days(Some(30)).unwrap();
+        at(paired + INACTIVE);
 
         // Use renews the window: a device used on day 29 survives past day 30.
         let fresh = long_code(&s.invite(Grants::DEVICE).unwrap());

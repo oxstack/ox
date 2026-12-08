@@ -33,6 +33,46 @@ use tokio::{
     sync::Semaphore,
 };
 
+/// Bounded FIFO-evicting set of discovered `(project, route)` scopes.
+/// Evicts the oldest scope at capacity instead of returning permanent 429s.
+#[derive(Default)]
+pub(crate) struct DiscoveredScopes {
+    order: std::collections::VecDeque<ox_desk_core::host_protocol::Scope>,
+    set: std::collections::HashSet<ox_desk_core::host_protocol::Scope>,
+}
+
+impl DiscoveredScopes {
+    pub(crate) const CAPACITY: usize = 8192;
+
+    pub(crate) fn insert(&mut self, scope: ox_desk_core::host_protocol::Scope) -> bool {
+        if self.set.contains(&scope) {
+            return false;
+        }
+        while self.set.len() >= Self::CAPACITY {
+            if let Some(oldest) = self.order.pop_front() {
+                self.set.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(scope.clone());
+        self.set.insert(scope)
+    }
+
+    pub(crate) fn contains(&self, scope: &ox_desk_core::host_protocol::Scope) -> bool {
+        self.set.contains(scope)
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &ox_desk_core::host_protocol::Scope> {
+        self.set.iter()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.set.len()
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct App {
     pub state: Arc<Mutex<State>>,
@@ -42,7 +82,7 @@ pub(crate) struct App {
     pub(crate) terminals: operator::Registry,
     pub jobs: Option<crate::linked_jobs::Dispatch>,
     pub moves: Option<crate::move_transport::Receiver>,
-    pub discovered: Arc<Mutex<std::collections::HashSet<ox_desk_core::host_protocol::Scope>>>,
+    pub discovered: Arc<Mutex<DiscoveredScopes>>,
     /// Native push enrollment under the host's existing state directory.
     /// `None` in tests that do not exercise it; the server always sets it.
     pub push_relay: Option<Arc<crate::push_relay::service::Service>>,
@@ -352,11 +392,11 @@ async fn administer(
             app.state.lock().unwrap().open_window()?;
         }
         Request::CloseWindow => app.state.lock().unwrap().close_window(),
-        Request::ApprovePending { id } => app
+        Request::ApprovePending { id, terminal } => app
             .state
             .lock()
             .unwrap()
-            .approve_pending(&id)
+            .approve_pending_with_terminal(&id, terminal)
             .ok_or_else(|| io::Error::other("That pairing request expired."))?,
         Request::DenyPending { id } => app.state.lock().unwrap().deny_pending(&id),
         Request::Iroh { enabled: true } => {
@@ -390,6 +430,15 @@ async fn administer(
         }
         Request::TerminalGrant { id, enabled } => {
             app.state.lock().unwrap().terminal_grant(&id, enabled)?
+        }
+        Request::ConfirmTerminalStart { enabled } => {
+            app.state
+                .lock()
+                .unwrap()
+                .set_confirm_terminal_start(enabled)?;
+        }
+        Request::PairingExpiry { days } => {
+            app.state.lock().unwrap().set_inactive_expiry_days(days)?;
         }
         Request::RenameDevice { id, label } => {
             app.state.lock().unwrap().rename_device(&id, &label)?

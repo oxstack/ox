@@ -89,7 +89,7 @@ enum Preset {
 use crate::terminal_protocol::{
     ClientTheme, Control, Input, MAX_FRAME_BYTES, MAX_KEY_BYTES, MAX_OUTPUT_BYTES, Offers, Pointer,
     PointerAction, PointerButton, TerminalNotice, TerminalSession, TerminalTarget,
-    antigravity_login_url, claude_login_url, scroll_allowed, size_allowed,
+    antigravity_login_url, clamp_size, claude_login_url, scroll_allowed,
 };
 enum Transport {
     Paired(WebSocket),
@@ -480,7 +480,10 @@ async fn serve(app: App, grant: Grant, mut ws: Transport, request: Request) {
             .await;
         return;
     }
-    if !interactive_shell {
+    let confirm_terminal_start = app.state.lock().unwrap().confirm_terminal_start();
+    let review_required = approval.is_some()
+        || (grant.is_some() && (confirm_terminal_start || !request.protocols.immediate_start));
+    if review_required {
         let Ok(preview) = cmd.preview() else {
             ws.send_error("The host could not prepare a terminal preview.")
                 .await;
@@ -836,8 +839,8 @@ async fn attach(
                                 *deadline = tokio::time::Instant::now() + PASTE_IDLE;
                                 state.chunk(&text, first, last)
                             }
-                            Ok(Input::Resize { rows, cols }) if size_allowed(rows, cols) => {
-                                pty.resize((rows, cols));
+                            Ok(Input::Resize { rows, cols }) => {
+                                pty.resize(clamp_size(rows, cols));
                                 continue;
                             }
                             Ok(Input::Resync) => {
@@ -1061,7 +1064,9 @@ async fn manage(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::terminal_protocol::{Event, OpenTerminal, VersionedOpenTerminal};
+    use crate::terminal_protocol::{
+        Event, MAX_COLS, MAX_ROWS, OpenTerminal, VersionedOpenTerminal,
+    };
     use std::sync::{Arc, Mutex};
     use tokio_tungstenite::{WebSocketStream, tungstenite::protocol::Role};
 
@@ -1384,5 +1389,223 @@ mod tests {
         active.0.send_async(Input::Close).await.unwrap();
         while !matches!(event(&mut active).await, Event::Exit { .. }) {}
         assert!(list(&app).await.is_empty());
+    }
+
+    async fn connect_paired_with_offers(
+        app: &App,
+        request: OpenTerminal,
+        protocols: Offers,
+    ) -> (Socket, tokio::task::JoinHandle<()>) {
+        let (client, server) = UnixStream::pair().unwrap();
+        let open = serde_json::to_string(&VersionedOpenTerminal { protocols, request }).unwrap();
+        let grant = signed_grant(app, &open);
+        let ws = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+        let task = tokio::spawn(serve(
+            app.clone(),
+            grant,
+            Transport::Local(ws),
+            serde_json::from_str(&open).unwrap(),
+        ));
+        (
+            crate::client::terminal_channels(
+                WebSocketStream::from_raw_socket(client, Role::Client, None).await,
+            ),
+            task,
+        )
+    }
+
+    async fn connect_paired(
+        app: &App,
+        request: OpenTerminal,
+    ) -> (Socket, tokio::task::JoinHandle<()>) {
+        connect_paired_with_offers(app, request, Offers::local()).await
+    }
+
+    #[tokio::test]
+    async fn paired_terminal_starts_immediately_by_default_and_reviews_when_opted_in() {
+        let (_directory, path, app) = app();
+        // Make project known to the paired operator check via `discovered`.
+        app.discovered
+            .lock()
+            .unwrap()
+            .insert(ox_desk_core::host_protocol::Scope {
+                project: path.clone(),
+                route: ox_desk_core::runtime::Route::CODEX_SUBSCRIPTION,
+            });
+        // Need a tiny fake host socket returning Hello so `project(...)` accepts the discovered path.
+        let listener = tokio::net::UnixListener::bind(app.host.as_ref()).unwrap();
+        let project_for_hello = path.clone();
+        let host_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let project = project_for_hello.clone();
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(&mut stream);
+                    let mut line = Vec::new();
+                    if bridge::line(&mut reader, &mut line).await.is_ok() {
+                        let hello = Server::Hello {
+                            version: VERSION,
+                            projects: vec![project],
+                            routes: vec![],
+                            capabilities: vec![],
+                            host: None,
+                        };
+                        let _ = bridge::write(&mut stream, &hello).await;
+                    }
+                });
+            }
+        });
+
+        // Default: `confirm_terminal_start == false` -> starts immediately with no `Event::Review`.
+        assert!(!app.state.lock().unwrap().confirm_terminal_start());
+        let (mut instant, instant_task) = connect_paired(
+            &app,
+            OpenTerminal::Shell {
+                project: path.clone(),
+            },
+        )
+        .await;
+        loop {
+            match event(&mut instant).await {
+                Event::Review { .. } => {
+                    panic!("default confirm_terminal_start=false must not block on review")
+                }
+                Event::Running { running: true } => break,
+                _ => {}
+            }
+        }
+        instant.0.send_async(Input::Close).await.unwrap();
+        while !matches!(event(&mut instant).await, Event::Exit { .. }) {}
+        let _ = instant_task.await;
+
+        // Opt-in: `confirm_terminal_start == true` -> sends `Event::Review` and waits for `Input::Run`.
+        app.state
+            .lock()
+            .unwrap()
+            .set_confirm_terminal_start(true)
+            .unwrap();
+        let (mut reviewed, reviewed_task) =
+            connect_paired(&app, OpenTerminal::Shell { project: path }).await;
+        let first = event(&mut reviewed).await;
+        assert!(
+            matches!(first, Event::Review { .. }),
+            "expected Event::Review when confirm_terminal_start=true"
+        );
+        reviewed.0.send_async(Input::Run).await.unwrap();
+        loop {
+            if matches!(event(&mut reviewed).await, Event::Running { running: true }) {
+                break;
+            }
+        }
+        reviewed.0.send_async(Input::Close).await.unwrap();
+        while !matches!(event(&mut reviewed).await, Event::Exit { .. }) {}
+        let _ = reviewed_task.await;
+        host_task.abort();
+    }
+
+    #[tokio::test]
+    async fn older_client_without_immediate_start_still_receives_review_when_confirmation_is_off() {
+        let (_directory, path, app) = app();
+        assert!(!app.state.lock().unwrap().confirm_terminal_start());
+        let listener = tokio::net::UnixListener::bind(app.host.as_ref()).unwrap();
+        let project_for_hello = path.clone();
+        let host_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let project = project_for_hello.clone();
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(&mut stream);
+                    let mut line = Vec::new();
+                    if bridge::line(&mut reader, &mut line).await.is_ok() {
+                        let hello = Server::Hello {
+                            version: VERSION,
+                            projects: vec![project],
+                            routes: vec![],
+                            capabilities: vec![],
+                            host: None,
+                        };
+                        let _ = bridge::write(&mut stream, &hello).await;
+                    }
+                });
+            }
+        });
+
+        // An older paired client omits `immediate_start` (`false`) and must still
+        // receive `Event::Review` before `Event::Running` even when host confirmation is off.
+        let older_offers = Offers {
+            immediate_start: false,
+            ..Offers::local()
+        };
+        let (mut older, older_task) = connect_paired_with_offers(
+            &app,
+            OpenTerminal::Shell {
+                project: path.clone(),
+            },
+            older_offers,
+        )
+        .await;
+        let first = event(&mut older).await;
+        assert!(
+            matches!(first, Event::Review { .. }),
+            "older client without immediate_start must still receive Event::Review"
+        );
+        older.0.send_async(Input::Run).await.unwrap();
+        loop {
+            if matches!(event(&mut older).await, Event::Running { running: true }) {
+                break;
+            }
+        }
+        older.0.send_async(Input::Close).await.unwrap();
+        while !matches!(event(&mut older).await, Event::Exit { .. }) {}
+        let _ = older_task.await;
+
+        // A new paired client advertises `immediate_start: true` and skips `Event::Review`.
+        let (mut newer, newer_task) = connect_paired_with_offers(
+            &app,
+            OpenTerminal::Shell { project: path },
+            Offers::local(),
+        )
+        .await;
+        loop {
+            match event(&mut newer).await {
+                Event::Review { .. } => {
+                    panic!("new client with immediate_start=true must not block on Event::Review")
+                }
+                Event::Running { running: true } => break,
+                _ => {}
+            }
+        }
+        newer.0.send_async(Input::Close).await.unwrap();
+        while !matches!(event(&mut newer).await, Event::Exit { .. }) {}
+        let _ = newer_task.await;
+        host_task.abort();
+    }
+
+    #[tokio::test]
+    async fn oversized_and_undersized_resize_clamps_without_closing_terminal() {
+        let (_directory, path, app) = app();
+        let (mut socket, _task) = connect(&app, OpenTerminal::Shell { project: path }).await;
+        session(&mut socket).await;
+        // Send both oversized and undersized resize frames; neither may close the WS/PTY.
+        socket
+            .0
+            .send_async(Input::Resize {
+                rows: MAX_ROWS + 250,
+                cols: MAX_COLS + 500,
+            })
+            .await
+            .unwrap();
+        socket
+            .0
+            .send_async(Input::Resize { rows: 1, cols: 2 })
+            .await
+            .unwrap();
+        keys(&mut socket, "printf 'STILL_ALIVE\\n'; exit 0\r").await;
+        wait_for_line(&mut socket, "STILL_ALIVE").await;
+        while !matches!(event(&mut socket).await, Event::Exit { exit: Some(0) }) {}
     }
 }

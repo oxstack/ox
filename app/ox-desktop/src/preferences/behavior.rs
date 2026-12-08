@@ -80,21 +80,54 @@ impl Preferences {
         p: Palette,
         cx: &mut Context<Self>,
     ) -> Div {
+        let host = if self.page == Page::Accounts {
+            self.link.remote().cloned()
+        } else {
+            None
+        };
+        self.preference_choices_on(host, label, options, current, p, cx)
+    }
+    fn preference_choices_on(
+        &self,
+        host: Option<crate::platform::hosts::SavedHost>,
+        label: &'static str,
+        options: &[(&'static str, Behavior)],
+        current: Behavior,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let mut controls = div().flex().gap_1().flex_wrap();
         for &(caption, next) in options {
+            let target = host.clone();
             controls = controls.child(super::rail::segmented_button(
                 p,
                 SharedString::from(format!("{label}:{caption}")),
                 caption,
                 next == current,
                 !self.saving,
-                cx.listener(move |s, _, _, cx| s.save_behavior(current, next, cx)),
+                cx.listener(move |s, _, _, cx| {
+                    s.save_behavior_on(target.clone(), current, next, cx)
+                }),
             ));
         }
         super::layout::field(p, label, controls)
     }
     pub(super) fn save_behavior(
         &mut self,
+        current: Behavior,
+        next: Behavior,
+        cx: &mut Context<Self>,
+    ) {
+        let host = if self.page == Page::Accounts {
+            self.link.remote().cloned()
+        } else {
+            None
+        };
+        self.save_behavior_on(host, current, next, cx);
+    }
+    pub(super) fn save_behavior_on(
+        &mut self,
+        host: Option<crate::platform::hosts::SavedHost>,
         current: Behavior,
         next: Behavior,
         cx: &mut Context<Self>,
@@ -107,11 +140,6 @@ impl Preferences {
         self.message.clear();
         self.error = false;
         cx.notify();
-        let host = if self.page == Page::Accounts {
-            self.link.remote().cloned()
-        } else {
-            None
-        };
         let remote = host.is_some();
         let location = match self.page {
             Page::Accounts => "Desktop → Settings → Accounts → Save agent preferences",
@@ -453,19 +481,47 @@ impl Preferences {
                 view.child(self.preference_choices(
                     "Terminal Option key",
                     &[
-                        ("Compose text", Behavior { terminal_option_as_alt: false, ..b }),
-                        ("Send Alt", Behavior { terminal_option_as_alt: true, ..b }),
+                        (
+                            "Compose text",
+                            Behavior {
+                                terminal_option_as_alt: false,
+                                ..b
+                            },
+                        ),
+                        (
+                            "Send Alt",
+                            Behavior {
+                                terminal_option_as_alt: true,
+                                ..b
+                            },
+                        ),
                     ],
-                    b, p, cx,
+                    b,
+                    p,
+                    cx,
                 ))
             })
             .child(self.preference_choices(
                 "Unbracketed multiline paste",
                 &[
-                    ("Paste immediately", Behavior { terminal_confirm_multiline_paste: false, ..b }),
-                    ("Confirm paste", Behavior { terminal_confirm_multiline_paste: true, ..b }),
+                    (
+                        "Paste immediately",
+                        Behavior {
+                            terminal_confirm_multiline_paste: false,
+                            ..b
+                        },
+                    ),
+                    (
+                        "Confirm paste",
+                        Behavior {
+                            terminal_confirm_multiline_paste: true,
+                            ..b
+                        },
+                    ),
                 ],
-                b, p, cx,
+                b,
+                p,
+                cx,
             ))
             .child(self.preference_choices(
                 "Theme",
@@ -500,17 +556,17 @@ impl Preferences {
                 p,
                 self.anchor_for(super::rail::SearchField::Font),
                 self.preference_choices(
-                "Text size",
-                &[
-                    ("Small", Behavior { font_size: 14, ..b }),
-                    ("Default", Behavior { font_size: 16, ..b }),
-                    ("Large", Behavior { font_size: 18, ..b }),
-                    ("Extra large", Behavior { font_size: 20, ..b }),
-                ],
-                b,
-                p,
-                cx,
-            ),
+                    "Text size",
+                    &[
+                        ("Small", Behavior { font_size: 14, ..b }),
+                        ("Default", Behavior { font_size: 16, ..b }),
+                        ("Large", Behavior { font_size: 18, ..b }),
+                        ("Extra large", Behavior { font_size: 20, ..b }),
+                    ],
+                    b,
+                    p,
+                    cx,
+                ),
             ))
             .child(self.preference_choices(
                 "Animation",
@@ -534,110 +590,7 @@ impl Preferences {
                 p,
                 cx,
             ))
-            .child(self.preference_choices(
-                "OX updates",
-                &[
-                    (
-                        if crate::updates::finder_install(cx) {
-                            "Install when idle"
-                        } else {
-                            "Download automatically"
-                        },
-                        Behavior {
-                            background_updates: true,
-                            ..b
-                        },
-                    ),
-                    (
-                        "Check manually",
-                        Behavior {
-                            background_updates: false,
-                            ..b
-                        },
-                    ),
-                ],
-                b,
-                p,
-                cx,
-            ))
-            .child(self.preference_choices(
-                "Automatic session titles",
-                &[
-                    (
-                        "Generate after first turn",
-                        Behavior {
-                            automatic_titles: true,
-                            ..b
-                        },
-                    ),
-                    (
-                        "Manual only",
-                        Behavior {
-                            automatic_titles: false,
-                            ..b
-                        },
-                    ),
-                ],
-                b,
-                p,
-                cx,
-            ))
-            .child(super::layout::section(p, "Host · This computer"))
-            .when_some(idle_override, |view, value| {
-                view.child(
-                    div()
-                        .text_size(p.text(Step::Ui))
-                        .text_color(rgb(p.warning))
-                        .child(format!(
-                            "OX_HOST_IDLE_MINUTES={} overrides End idle sessions for this OX process. Unset it before starting OX to use the saved choice.",
-                            value.trim()
-                        )),
-                )
-            })
-            .child(self.preference_choices(
-                "End idle sessions",
-                &[
-                    (
-                        "After 30 minutes",
-                        Behavior {
-                            idle_minutes: 30,
-                            ..b
-                        },
-                    ),
-                    (
-                        "After 2 hours",
-                        Behavior {
-                            idle_minutes: 120,
-                            ..b
-                        },
-                    ),
-                    (
-                        "Never",
-                        Behavior {
-                            idle_minutes: 0,
-                            ..b
-                        },
-                    ),
-                ],
-                b,
-                p,
-                cx,
-            ))
-            .child(self.preference_choices(
-                "Terminal worker permission ceiling",
-                &ox_desk_core::modes::Level::ALL.map(|level| {
-                    (
-                        level.name(),
-                        Behavior {
-                            terminal_worker_ceiling: level,
-                            ..b
-                        },
-                    )
-                }),
-                b,
-                p,
-                cx,
-            ))
+            .child(self.host_behavior_section(p, b, idle_override, cx))
             .child(super::layout::section(p, "Weather on this desktop"))
             .child(self.preference_choices(
                 "Live weather (MET Norway)",
@@ -666,26 +619,34 @@ impl Preferences {
             .child(super::layout::field(
                 p,
                 "Weather coordinates",
-                div().flex().flex_wrap().items_center().gap_2()
-                            .child(div().min_w(px(180.)).max_w_full().flex_grow_1().child(
-                                gpui_component::input::Input::new(&self.weather_coordinates),
-                            ))
-                            .child(crate::kit::button(
-                                p,
-                                "save-weather-location",
-                                "Use coordinates",
-                                false,
-                                !self.saving,
-                                cx.listener(move |s, _, _, cx| s.manual_location(b, cx)),
-                            ))
-                            .child(crate::kit::button(
-                                p,
-                                "locate-weather",
-                                "Use my location",
-                                false,
-                                !self.saving,
-                                cx.listener(move |s, _, _, cx| s.locate_weather(b, cx)),
-                            )),
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .min_w(px(180.))
+                            .max_w_full()
+                            .flex_grow_1()
+                            .child(gpui_component::input::Input::new(&self.weather_coordinates)),
+                    )
+                    .child(crate::kit::button(
+                        p,
+                        "save-weather-location",
+                        "Use coordinates",
+                        false,
+                        !self.saving,
+                        cx.listener(move |s, _, _, cx| s.manual_location(b, cx)),
+                    ))
+                    .child(crate::kit::button(
+                        p,
+                        "locate-weather",
+                        "Use my location",
+                        false,
+                        !self.saving,
+                        cx.listener(move |s, _, _, cx| s.locate_weather(b, cx)),
+                    )),
             ))
             .child(
                 div()
@@ -702,6 +663,166 @@ impl Preferences {
                         }
                     }),
             )
+    }
+
+    fn host_behavior_section(
+        &self,
+        p: Palette,
+        local_behavior: Behavior,
+        idle_override: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let remote = self.link.remote().cloned();
+        let heading = remote.as_ref().map_or_else(
+            || "Host · This computer".to_owned(),
+            |host| format!("Host · {}", host.name),
+        );
+        let section = div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(super::layout::section(p, heading));
+        let hb = match &remote {
+            None => local_behavior,
+            Some(_) => match &self.remote_behavior {
+                None => {
+                    return section.child(
+                        div()
+                            .text_size(p.text(Step::Ui))
+                            .text_color(rgb(p.muted))
+                            .child("Loading host preferences…"),
+                    );
+                }
+                Some(Err(error)) => {
+                    return section
+                        .child(
+                            div()
+                                .text_size(p.text(Step::Ui))
+                                .text_color(rgb(p.error))
+                                .child(format!("Could not read host preferences: {error}")),
+                        )
+                        .child(crate::kit::button(
+                            p,
+                            "retry-remote-behavior",
+                            "Retry",
+                            false,
+                            !self.saving,
+                            cx.listener(|s, _, _, cx| s.refresh_remote_behavior(cx)),
+                        ));
+                }
+                Some(Ok(behavior)) => *behavior,
+            },
+        };
+        section
+            .child(self.preference_choices_on(
+                remote.clone(),
+                "OX updates",
+                &[
+                    (
+                        if remote.is_none() && crate::updates::finder_install(cx) {
+                            "Install when idle"
+                        } else {
+                            "Download automatically"
+                        },
+                        Behavior {
+                            background_updates: true,
+                            ..hb
+                        },
+                    ),
+                    (
+                        "Check manually",
+                        Behavior {
+                            background_updates: false,
+                            ..hb
+                        },
+                    ),
+                ],
+                hb,
+                p,
+                cx,
+            ))
+            .child(self.preference_choices_on(
+                remote.clone(),
+                "Automatic session titles",
+                &[
+                    (
+                        "Generate after first turn",
+                        Behavior {
+                            automatic_titles: true,
+                            ..hb
+                        },
+                    ),
+                    (
+                        "Manual only",
+                        Behavior {
+                            automatic_titles: false,
+                            ..hb
+                        },
+                    ),
+                ],
+                hb,
+                p,
+                cx,
+            ))
+            .when(remote.is_none(), |view| {
+                view.when_some(idle_override, |view, value| {
+                    view.child(
+                        div()
+                            .text_size(p.text(Step::Ui))
+                            .text_color(rgb(p.warning))
+                            .child(format!(
+                                "OX_HOST_IDLE_MINUTES={} overrides End idle sessions for this OX process. Unset it before starting OX to use the saved choice.",
+                                value.trim()
+                            )),
+                    )
+                })
+            })
+            .child(self.preference_choices_on(
+                remote.clone(),
+                "End idle sessions",
+                &[
+                    (
+                        "After 30 minutes",
+                        Behavior {
+                            idle_minutes: 30,
+                            ..hb
+                        },
+                    ),
+                    (
+                        "After 2 hours",
+                        Behavior {
+                            idle_minutes: 120,
+                            ..hb
+                        },
+                    ),
+                    (
+                        "Never",
+                        Behavior {
+                            idle_minutes: 0,
+                            ..hb
+                        },
+                    ),
+                ],
+                hb,
+                p,
+                cx,
+            ))
+            .child(self.preference_choices_on(
+                remote,
+                "Terminal worker permission ceiling",
+                &ox_desk_core::modes::Level::ALL.map(|level| {
+                    (
+                        level.name(),
+                        Behavior {
+                            terminal_worker_ceiling: level,
+                            ..hb
+                        },
+                    )
+                }),
+                hb,
+                p,
+                cx,
+            ))
     }
 }
 

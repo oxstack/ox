@@ -112,7 +112,9 @@ install code that is not ours.
   the app's protected storage or memory can recover the credential and act
   within that pairing's grants until the host revokes or expires it.
 - Revoking a device removes its record and closes its live sockets and
-  terminals. Phone and desktop pairings expire after 30 days unused.
+  terminals. Phone and desktop pairings expire after 30 days unused by default;
+  the operator can adjust or disable this expiry with a host setting
+  (`ox host pairing-expiry`).
 
 ### What is reachable from where
 
@@ -146,8 +148,10 @@ install code that is not ours.
 - Send prompts, stop, fork and rename sessions, answer approvals, change a
   session's permission mode, and start workers and handoffs.
 - Open a terminal on the host only if the user granted that device terminal
-  access, which is off by default. Each terminal start is previewed and
-  confirmed.
+  access, which is off by default. Once terminal access is granted, terminals
+  start immediately unless the opt-in "Confirm before starting remote
+  terminals" setting is enabled on the host (command-approval transfers always
+  preview before cancelling an active turn).
 - Change host settings (including enabling or disabling the host's login service for future logins) with a signed request; worker host links cannot call `/api/settings`.
 
 Workspace file previews use the policy of the host serving the file. A paired operator can enable previews outside the workspace from a refused preview or change the setting in Host & Fleet. Reads still require a known project and exclude OX credentials, host state and special filesystem nodes.

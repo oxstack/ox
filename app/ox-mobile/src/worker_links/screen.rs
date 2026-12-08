@@ -7,7 +7,9 @@ use gpui::{
     AppContext as _, Context, IntoElement, ParentElement as _, Render, Styled as _, Task, Window,
     div, prelude::FluentBuilder as _, px, rgb,
 };
-use gpui_component::{ActiveTheme as _, Disableable as _, button::ButtonVariants as _};
+use gpui_component::{
+    ActiveTheme as _, Disableable as _, Selectable as _, button::ButtonVariants as _,
+};
 use ox_desk_core::modes::Level;
 use ox_host_web::client::{self, PairedClient};
 use serde_json::json;
@@ -17,6 +19,7 @@ pub(crate) struct WorkerLinks {
     client: PairedClient,
     inventory: Option<Inventory>,
     pending: Option<GrantEdit>,
+    invitation: Option<String>,
     busy: bool,
     error: Option<&'static str>,
     notice: Option<&'static str>,
@@ -29,6 +32,7 @@ impl WorkerLinks {
             client,
             inventory: None,
             pending: None,
+            invitation: None,
             busy: false,
             error: None,
             notice: None,
@@ -96,6 +100,66 @@ impl WorkerLinks {
         {
             self.change_link(LinkEdit::Remove(link), window, cx);
         }
+    }
+
+    fn revoke_incoming(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.inventory.as_ref().is_some_and(|inventory| {
+            inventory
+                .incoming
+                .iter()
+                .any(|row| row.id.as_deref() == Some(id.as_str()))
+        }) {
+            self.change_link(LinkEdit::RevokeIncoming(id), window, cx);
+        }
+    }
+
+    fn invite_worker_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.error = None;
+        self.notice = None;
+        self.invitation = None;
+        let client = self.client.clone();
+        let task = cx.background_spawn(async move {
+            let runtime = client::runtime().map_err(|_| LOAD_FAILED)?;
+            runtime.block_on(async {
+                let reply = client
+                    .settings(json!({"action": "invite_worker_host"}))
+                    .await
+                    .map_err(|_| "Could not create a worker host invitation.")?;
+                reply["url"]
+                    .as_str()
+                    .filter(|url| !url.trim().is_empty())
+                    .map(str::to_owned)
+                    .ok_or("Host did not return a worker invitation link.")
+            })
+        });
+        self._request = Some(cx.spawn_in(window, async move |view, cx| {
+            let result = task.await;
+            let _ = view.update_in(cx, |view, _, cx| {
+                view.busy = false;
+                match result {
+                    Ok(url) => {
+                        let copied = crate::turn_review::write_clipboard(&url);
+                        #[cfg(target_os = "android")]
+                        if copied {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(url.clone()));
+                        }
+                        view.invitation = Some(url);
+                        view.notice = Some(if copied {
+                            "Worker host invitation copied to clipboard."
+                        } else {
+                            "Worker host invitation created."
+                        });
+                    }
+                    Err(error) => view.error = Some(error),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
     }
 
     fn change_link(&mut self, edit: LinkEdit, window: &mut Window, cx: &mut Context<Self>) {
@@ -179,8 +243,13 @@ impl WorkerLinks {
                     Ok(inventory) => {
                         if applied && reviewed.verified(&inventory) {
                             view.notice = Some(match (reviewed.kind, reviewed.enabled()) {
+                                (GrantKind::Launch, true) => "Worker launches are allowed for this link.",
+                                (GrantKind::Launch, false) => "Worker launches are disabled for this link.",
+                                (GrantKind::Ceiling(_), _) => "Permission ceiling updated for this link.",
                                 (GrantKind::Memory, true) => "Memory sync is allowed for this link.",
                                 (GrantKind::Memory, false) => "Memory sync is disabled for this link.",
+                                (GrantKind::Moves, true) => "Session moves are allowed for this link.",
+                                (GrantKind::Moves, false) => "Session moves are disabled for this link.",
                                 (GrantKind::Routines, true) => "Routine access is allowed for this link.",
                                 (GrantKind::Routines, false) => "Routine access is disabled for this link.",
                             });
@@ -324,7 +393,49 @@ fn incoming(
     } else {
         card
     };
-    for kind in [GrantKind::Memory, GrantKind::Routines] {
+    // Permission ceiling choices.
+    let mut ceiling_row = div().flex().flex_wrap().gap_2();
+    let mut has_ceiling_controls = false;
+    for (level_index, level) in Level::ALL.into_iter().enumerate() {
+        let Some(edit) = link
+            .grant_edit(GrantKind::Ceiling(level))
+            .filter(|edit| inventory.matches(edit))
+        else {
+            continue;
+        };
+        has_ceiling_controls = true;
+        let selected = grant.ceiling == level;
+        ceiling_row = ceiling_row.child(
+            button(("worker-ceiling", index * 8 + level_index), level.name())
+                .selected(selected)
+                .disabled(view.busy)
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    if !selected {
+                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                        view.save_grant(&edit, window, cx);
+                    }
+                })),
+        );
+    }
+    if has_ceiling_controls {
+        card = card
+            .child(arcade::eyebrow(
+                palette,
+                Tone::Accent,
+                "PERMISSION CEILING",
+                cx,
+            ))
+            .child(ceiling_row);
+    }
+    for kind in [
+        GrantKind::Launch,
+        GrantKind::Memory,
+        GrantKind::Moves,
+        GrantKind::Routines,
+    ] {
+        if kind == GrantKind::Moves && !inventory.supports_session_moves {
+            continue;
+        }
         if kind == GrantKind::Routines && !inventory.supports_routine_access {
             continue;
         }
@@ -333,6 +444,16 @@ fn incoming(
         };
         let enabling = edit.enabled();
         let (id, action, detail) = match (kind, enabling) {
+            (GrantKind::Launch, true) => (
+                "save-worker-launch",
+                "Allow worker launches",
+                "Let this linked host start background workers on this machine within its permission ceiling.",
+            ),
+            (GrantKind::Launch, false) => (
+                "save-worker-launch",
+                "Disable worker launches",
+                "Stop this linked host from launching new workers here.",
+            ),
             (GrantKind::Memory, true) => (
                 "save-memory-sync",
                 "Allow memory sync",
@@ -342,6 +463,16 @@ fn incoming(
                 "save-memory-sync",
                 "Disable memory sync",
                 "This link will stop authorizing new memory sync requests. Copies already exchanged stay on their hosts.",
+            ),
+            (GrantKind::Moves, true) => (
+                "save-session-moves",
+                "Allow session moves",
+                "Let this linked host move conversations onto this machine.",
+            ),
+            (GrantKind::Moves, false) => (
+                "save-session-moves",
+                "Disable session moves",
+                "Stop accepting conversation moves from this linked host.",
             ),
             (GrantKind::Routines, true) => (
                 "save-routine-access",
@@ -353,6 +484,7 @@ fn incoming(
                 "Disable routine access",
                 "This link will stop authorizing new routine requests.",
             ),
+            (GrantKind::Ceiling(_), _) => unreachable!(),
         };
         let pending = view.pending.as_ref() == Some(&edit);
         card = card
@@ -373,6 +505,19 @@ fn incoming(
                     })),
             );
     }
+    if let Some(revoke_id) = link.id.clone().filter(|id| !id.trim().is_empty()) {
+        card = card.child(
+            button(("revoke-incoming-worker", index), "Revoke incoming link")
+                .danger()
+                .w_full()
+                .disabled(view.busy)
+                .accessibility_label(format!("Revoke incoming worker link {}", link.label))
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    arcade::haptics::trigger(arcade::haptics::Haptic::Warning);
+                    view.revoke_incoming(revoke_id.clone(), window, cx);
+                })),
+        );
+    }
     card
 }
 
@@ -383,7 +528,7 @@ impl Render for WorkerLinks {
             .child(
                 arcade::card(palette)
                     .child(div().text_sm().text_color(rgb(palette.muted)).child(
-                        "Copy the link from ox host pair --worker-host on the receiving host.",
+                        "Pair this host with another OX host by clipboard invitation, or create a worker invitation for another host to link here.",
                     ))
                     .child(
                         button("add-worker-link", "Pair from clipboard")
@@ -393,7 +538,39 @@ impl Render for WorkerLinks {
                                 arcade::haptics::trigger(arcade::haptics::Haptic::Light);
                                 view.add_link(window, cx);
                             })),
-                    ),
+                    )
+                    .child(
+                        button("invite-worker-host", "Create worker host invitation")
+                            .w_full()
+                            .disabled(self.busy)
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                view.invite_worker_host(window, cx);
+                            })),
+                    )
+                    .when_some(self.invitation.clone(), |card, url| {
+                        let copy = url.clone();
+                        card.child(arcade::mono_well(palette, cx).child(url))
+                            .child(
+                                button("copy-worker-invitation", "Copy invitation link")
+                                    .w_full()
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        let copied = crate::turn_review::write_clipboard(&copy);
+                                        #[cfg(target_os = "android")]
+                                        if copied {
+                                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                                copy.clone(),
+                                            ));
+                                        }
+                                        view.notice = Some(if copied {
+                                            "Worker host invitation copied to clipboard."
+                                        } else {
+                                            "Could not copy invitation."
+                                        });
+                                        cx.notify();
+                                    })),
+                            )
+                    }),
             )
             .child(
                 button(

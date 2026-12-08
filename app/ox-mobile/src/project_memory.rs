@@ -19,6 +19,14 @@ pub(crate) enum Request {
         expected_seq: u64,
         text: String,
     },
+    #[serde(rename = "pin_project_memory")]
+    Pin {
+        project: PathBuf,
+        id: String,
+        pin: bool,
+    },
+    #[serde(rename = "forget_project_memory")]
+    Forget { project: PathBuf, id: String },
 }
 
 /// The current project memory projection, with a write outcome for an edit.
@@ -33,6 +41,7 @@ pub(crate) struct Entries {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum EditStatus {
     Saved,
+    Deleted,
     Stale,
     Unavailable,
 }
@@ -81,12 +90,7 @@ impl Entry {
 
     pub(crate) fn edit_target(&self) -> Option<EditTarget> {
         let revision = self.edit.as_ref()?;
-        if revision.id.is_empty()
-            || self.scope != "project"
-            || self.kind != "preference"
-            || self.sensitivity != "private"
-            || !self.saved_here
-        {
+        if revision.id.is_empty() {
             return None;
         }
         Some(EditTarget {

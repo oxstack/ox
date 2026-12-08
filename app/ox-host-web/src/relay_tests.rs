@@ -422,7 +422,7 @@ fn a_vouch_names_the_host_its_devices_and_its_linked_hosts() {
         &dir.path().join("remote.json"),
         &serde_json::json!({"devices": {
             "phone": device("phone", now, Some(&phone)),
-            // Unused for longer than a pairing lasts: forgotten, not vouched for.
+            // Unused for longer than the default 30-day pairing expiry: forgotten, not vouched for.
             "old": device("old", now - 31 * 24 * 3600, Some(&quiet)),
             // Paired by an older release: no key known yet.
             "older": device("older", now, None),

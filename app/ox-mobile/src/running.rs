@@ -203,6 +203,60 @@ fn end(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mobile>, target: 
     cx.notify();
 }
 
+/// End all threads of a process (multi-thread Codex or force-ending a busy
+/// session), using `ForceEndSession` when `force` is true.
+fn end_process(
+    app: &mut Mobile,
+    window: &mut Window,
+    cx: &mut Context<Mobile>,
+    targets: Vec<Target>,
+    force: bool,
+) {
+    let Some(client) = app
+        .client
+        .clone()
+        .filter(|_| !app.running.busy && !app.running.ending && !targets.is_empty())
+    else {
+        return;
+    };
+    let shown = targets.len();
+    app.running.ending = true;
+    app.running.note = None;
+    app.clear_error();
+    let origin = app.origin.clone();
+    let host_generation = app.running.host_generation;
+    let generation = app.running.generation;
+    let sent = targets.clone();
+    let task = cx.background_spawn(async move { remote::end_targets(client, sent, force) });
+    app.running.end_request = Some(cx.spawn_in(window, async move |view, cx| {
+        let attempt = task.await;
+        let _ = view.update_in(cx, |app, window, cx| {
+            if app.origin != origin || app.running.host_generation != host_generation {
+                return;
+            }
+            app.running.ending = false;
+            if app.running.generation != generation {
+                if std::mem::take(&mut app.running.refresh_after_end) {
+                    refresh(app, window, cx);
+                }
+                return;
+            }
+            let note = session_end::bulk_note(shown, &targets, &attempt);
+            match attempt.processes {
+                Some(processes) => app.running.set_processes(processes),
+                None => refresh(app, window, cx),
+            }
+            if note.failed {
+                app.failure(std::io::Error::other(note.text), cx);
+            } else {
+                app.running.note = Some(note.text);
+            }
+            cx.notify();
+        });
+    }));
+    cx.notify();
+}
+
 /// End every idle session the displayed list offered.
 ///
 /// One tap is the whole intent: the control says how many sessions it covers
@@ -490,19 +544,57 @@ fn card(
                 .text_color(rgb(palette.muted))
                 .child(facts.join(" · ")),
         );
-    let Some(target) = Target::idle(process) else {
-        return card;
-    };
     let host_generation = app.running.host_generation;
-    card.child(
-        button(("end-session", index), "End")
+    if let Some(target) = Target::idle(process) {
+        return card.child(
+            button(("end-session", index), "End")
+                .danger()
+                .disabled(app.running.ending || app.running.busy)
+                .on_click(window.listener_for(entity, move |app, _, window, cx| {
+                    arcade::haptics::trigger(arcade::haptics::Haptic::Warning);
+                    if app.running.host_generation == host_generation {
+                        end(app, window, cx, target.clone());
+                    }
+                })),
+        );
+    }
+    let idle_multi = Target::idle_threads(process);
+    if !idle_multi.is_empty() {
+        let count = idle_multi.len();
+        return card.child(
+            button(
+                ("end-multi-session", index),
+                format!("End {count} sessions"),
+            )
             .danger()
             .disabled(app.running.ending || app.running.busy)
             .on_click(window.listener_for(entity, move |app, _, window, cx| {
                 arcade::haptics::trigger(arcade::haptics::Haptic::Warning);
                 if app.running.host_generation == host_generation {
-                    end(app, window, cx, target.clone());
+                    end_process(app, window, cx, idle_multi.clone(), false);
                 }
             })),
-    )
+        );
+    }
+    let active_targets = Target::all_for_process(process);
+    if !active_targets.is_empty() && process.running {
+        let count = active_targets.len();
+        let label = if count > 1 {
+            format!("Force end {count} sessions")
+        } else {
+            "Force end".to_owned()
+        };
+        return card.child(
+            button(("force-end-session", index), label)
+                .danger()
+                .disabled(app.running.ending || app.running.busy)
+                .on_click(window.listener_for(entity, move |app, _, window, cx| {
+                    arcade::haptics::trigger(arcade::haptics::Haptic::Warning);
+                    if app.running.host_generation == host_generation {
+                        end_process(app, window, cx, active_targets.clone(), true);
+                    }
+                })),
+        );
+    }
+    card
 }

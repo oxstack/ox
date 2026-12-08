@@ -15,9 +15,9 @@ pub const MAX_FRAME_BYTES: usize = 32768;
 /// client's reply, so the client drops its prompt.
 pub const CLIPBOARD_ANSWER_TIME: std::time::Duration = std::time::Duration::from_secs(30);
 pub const MIN_ROWS: u16 = 8;
-pub const MAX_ROWS: u16 = 100;
+pub const MAX_ROWS: u16 = 200;
 pub const MIN_COLS: u16 = 20;
-pub const MAX_COLS: u16 = 240;
+pub const MAX_COLS: u16 = 400;
 
 mod viewport_wire;
 pub(crate) use viewport_wire::{MAX_OUTPUT_BYTES, WireViewport};
@@ -41,6 +41,10 @@ pub(crate) struct Offers {
     pub capabilities: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub theme: Option<ClientTheme>,
+    /// Client handles immediate `Control::Running` without an intervening
+    /// `Control::Review` on launch presets when host confirmation is off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub immediate_start: bool,
 }
 
 impl Offers {
@@ -52,6 +56,7 @@ impl Offers {
     pub fn with_theme(theme: Option<ClientTheme>) -> Self {
         Self {
             theme,
+            immediate_start: true,
             versions: TERMINAL_PROTOCOLS
                 .iter()
                 .map(|protocol| protocol.version)
@@ -101,6 +106,14 @@ pub struct Viewport {
 
 pub fn size_allowed(rows: u16, cols: u16) -> bool {
     (MIN_ROWS..=MAX_ROWS).contains(&rows) && (MIN_COLS..=MAX_COLS).contains(&cols)
+}
+
+/// Clamp a requested terminal size into the supported host viewport bounds.
+pub fn clamp_size(rows: u16, cols: u16) -> (u16, u16) {
+    (
+        rows.clamp(MIN_ROWS, MAX_ROWS),
+        cols.clamp(MIN_COLS, MAX_COLS),
+    )
 }
 
 pub fn hyperlink_url(candidate: &str) -> Option<String> {
@@ -1025,7 +1038,14 @@ Paste code here if prompted > ";
         };
         assert_eq!(
             serde_json::to_value(request).unwrap(),
-            json!({"protocols": {"versions": [2], "capabilities": ["binary-viewport-rich-delta"]}, "preset": "shell"})
+            json!({
+                "protocols": {
+                    "versions": [2],
+                    "capabilities": ["binary-viewport-rich-delta"],
+                    "immediate_start": true
+                },
+                "preset": "shell"
+            })
         );
     }
 

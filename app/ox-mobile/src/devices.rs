@@ -68,6 +68,13 @@ impl Reply {
     fn this(&self, device: &Device) -> bool {
         self.this.as_deref() == Some(device.id.as_str())
     }
+
+    pub(crate) fn this_has_terminal(&self) -> bool {
+        self.devices
+            .iter()
+            .find(|device| self.this(device))
+            .is_some_and(|device| device.terminal)
+    }
 }
 
 struct Rename {
@@ -108,11 +115,31 @@ enum Action {
     Load,
     OpenWindow,
     CloseWindow,
-    Rename { id: String, label: String },
-    DismissLegacy { id: String },
-    Revoke { id: String, label: String },
-    Approve { id: String, label: String },
-    Deny { id: String, label: String },
+    Rename {
+        id: String,
+        label: String,
+    },
+    DismissLegacy {
+        id: String,
+    },
+    Revoke {
+        id: String,
+        label: String,
+    },
+    TerminalGrant {
+        device_id: String,
+        allow: bool,
+        label: String,
+    },
+    Approve {
+        id: String,
+        label: String,
+        terminal: bool,
+    },
+    Deny {
+        id: String,
+        label: String,
+    },
 }
 
 async fn load(client: PairedClient) -> io::Result<Reply> {
@@ -177,9 +204,29 @@ async fn apply(client: PairedClient, action: Action) -> io::Result<(Reply, Optio
             format!("Revoked {label}."),
             json!({"action": "revoke_device", "id": id}),
         ),
-        Action::Approve { id, label } => (
-            format!("Approved {label}. It can finish pairing now."),
-            json!({"action": "approve_pending", "id": id}),
+        Action::TerminalGrant {
+            device_id,
+            allow,
+            label,
+        } => (
+            if allow {
+                format!("Allowed terminal access for {label}.")
+            } else {
+                format!("Disabled terminal access for {label}.")
+            },
+            json!({"action": "terminal_grant", "device_id": device_id, "allow": allow}),
+        ),
+        Action::Approve {
+            id,
+            label,
+            terminal,
+        } => (
+            if terminal {
+                format!("Approved {label} with terminal access. It can finish pairing now.")
+            } else {
+                format!("Approved {label}. It can finish pairing now.")
+            },
+            json!({"action": "approve_pending", "id": id, "terminal": terminal}),
         ),
         Action::Deny { id, label } => (
             format!("Declined {label}."),
@@ -412,6 +459,7 @@ pub(crate) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
             ))
         })
         .when_some(snapshot, |view, reply| {
+            let this_has_terminal = reply.this_has_terminal();
             view.when(!reply.legacy_tailscale.is_empty(), |view| {
                 view.child(section("Legacy Tailscale pairings", cx))
                     .child(arcade::banner(
@@ -452,11 +500,9 @@ pub(crate) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
             .child(invitation::controls(app, cx))
             .when(!reply.pending.is_empty(), |view| {
                 view.child(section("Waiting to pair", cx)).children(
-                    reply
-                        .pending
-                        .iter()
-                        .enumerate()
-                        .map(|(index, waiting)| pending_row(index, waiting, busy, cx)),
+                    reply.pending.iter().enumerate().map(|(index, waiting)| {
+                        pending_row(index, waiting, this_has_terminal, busy, cx)
+                    }),
                 )
             })
             .child(section("Paired devices", cx))
@@ -471,7 +517,7 @@ pub(crate) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
             })
             .children(reply.devices.iter().enumerate().map(|(index, device)| {
                 let this = reply.this(device);
-                device_row(index, device, this, busy, cx)
+                device_row(index, device, this, this_has_terminal, busy, cx)
             }))
         });
     scroll("paired-devices").child(content)
@@ -481,7 +527,13 @@ fn section(title: &'static str, cx: &mut Context<Mobile>) -> gpui::Div {
     arcade::section_rule(Palette::get(cx), title.to_uppercase(), cx)
 }
 
-fn pending_row(index: usize, waiting: &Pending, busy: bool, cx: &mut Context<Mobile>) -> gpui::Div {
+fn pending_row(
+    index: usize,
+    waiting: &Pending,
+    this_has_terminal: bool,
+    busy: bool,
+    cx: &mut Context<Mobile>,
+) -> gpui::Div {
     let p = Palette::get(cx);
     let id = waiting.id.clone();
     let label = waiting.label.clone();
@@ -530,9 +582,12 @@ fn pending_row(index: usize, waiting: &Pending, busy: bool, cx: &mut Context<Mob
         .child(div().text_xs().text_color(rgb(p.muted)).child(detail))
         .when(!waiting.approved, |row| {
             let approved = id.clone();
+            let approved_terminal = id.clone();
             let declined = id.clone();
             let approve_label = label.clone();
+            let approve_terminal_label = label.clone();
             let deny_label = label.clone();
+            let can_grant_terminal = this_has_terminal && waiting.class != DeviceClass::Host;
             row.child(
                 div()
                     .flex()
@@ -553,10 +608,31 @@ fn pending_row(index: usize, waiting: &Pending, busy: bool, cx: &mut Context<Mob
                                     Action::Approve {
                                         id: approved.clone(),
                                         label: approve_label.clone(),
+                                        terminal: false,
                                     },
                                 );
                             })),
                     )
+                    .when(can_grant_terminal, |buttons| {
+                        buttons.child(
+                            button(("approve-pending-terminal", index), "Approve + terminal")
+                                .h(px(arcade::PRIMARY_HEIGHT))
+                                .disabled(busy)
+                                .on_click(cx.listener(move |app, _, window, cx| {
+                                    arcade::haptics::trigger(arcade::haptics::Haptic::Success);
+                                    perform(
+                                        app,
+                                        window,
+                                        cx,
+                                        Action::Approve {
+                                            id: approved_terminal.clone(),
+                                            label: approve_terminal_label.clone(),
+                                            terminal: true,
+                                        },
+                                    );
+                                })),
+                        )
+                    })
                     .child(
                         button(("deny-pending", index), "Decline")
                             .danger()
@@ -626,6 +702,7 @@ fn device_row(
     index: usize,
     device: &Device,
     this: bool,
+    this_has_terminal: bool,
     busy: bool,
     cx: &mut Context<Mobile>,
 ) -> gpui::Div {
@@ -661,6 +738,10 @@ fn device_row(
             )
         });
     let revoke = id.clone();
+    let grant_id = id.clone();
+    let grant_label = label.clone();
+    let allow_terminal = !device.terminal;
+    let can_toggle_terminal = this_has_terminal && device.class != DeviceClass::Host;
     let default_name = label.clone();
     card.child(
         div()
@@ -687,6 +768,36 @@ fn device_row(
                         cx.notify();
                     })),
             )
+            .when(can_toggle_terminal, |row| {
+                row.child(
+                    button(
+                        ("terminal-grant-device", index),
+                        if allow_terminal {
+                            "Allow terminal"
+                        } else {
+                            "Disable terminal"
+                        },
+                    )
+                    .disabled(busy)
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        arcade::haptics::trigger(if allow_terminal {
+                            arcade::haptics::Haptic::Success
+                        } else {
+                            arcade::haptics::Haptic::Warning
+                        });
+                        perform(
+                            app,
+                            window,
+                            cx,
+                            Action::TerminalGrant {
+                                device_id: grant_id.clone(),
+                                allow: allow_terminal,
+                                label: grant_label.clone(),
+                            },
+                        );
+                    })),
+                )
+            })
             .when(!this, |row| {
                 row.child(
                     button(("revoke-device", index), "Revoke")

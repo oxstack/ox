@@ -93,7 +93,7 @@ pub fn pair_cli(paths: &Paths, args: &[String]) -> Result<(), String> {
                 "On your phone, or in Add host on OX Desktop, enter this address to ask to pair: {origin}"
             );
             println!(
-                "A request waits for you here: approve it in OX Desktop or on a paired phone, or run `ox host pending` and `ox host approve <id>`."
+                "A request waits for you here: approve it in OX Desktop or on a paired phone, or run `ox host pending` and `ox host approve <id> [--terminal]`."
             );
             println!("Anyone who has this address may ask. Nothing pairs until you approve it.");
         }
@@ -193,10 +193,76 @@ pub fn pending(paths: &Paths) -> Result<(), String> {
     Ok(())
 }
 
-pub fn approve(paths: &Paths, id: &str) -> Result<(), String> {
-    access::run(paths, Operation::ApprovePending { id: id.to_owned() })
-        .map_err(|e| e.to_string())?;
-    println!("Accepted. The device collects its credential within a minute.");
+pub fn approve(paths: &Paths, id: &str, terminal: bool) -> Result<(), String> {
+    access::run(
+        paths,
+        Operation::ApprovePending {
+            id: id.to_owned(),
+            terminal,
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    if terminal {
+        println!(
+            "Accepted with terminal access. The device collects its credential within a minute."
+        );
+    } else {
+        println!("Accepted. The device collects its credential within a minute.");
+    }
+    Ok(())
+}
+
+pub fn confirm_terminal(paths: &Paths, enabled: Option<bool>) -> Result<(), String> {
+    let reply = match enabled {
+        Some(enabled) => access::run(paths, Operation::ConfirmTerminalStart(enabled))?.host,
+        None => access::status(paths)?,
+    };
+    println!(
+        "Confirm before starting remote terminals: {}",
+        if reply.confirm_terminal_start {
+            "on"
+        } else {
+            "off"
+        }
+    );
+    Ok(())
+}
+
+pub fn pairing_expiry(paths: &Paths, args: &[String]) -> Result<(), String> {
+    const EXPIRY_USAGE: &str = "Usage: ox host pairing-expiry [30d|never]";
+    let setting = match args
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        ["-h" | "--help"] => {
+            println!("{EXPIRY_USAGE}");
+            return Ok(());
+        }
+        [] => None,
+        [raw] if raw.eq_ignore_ascii_case("never") => Some(None),
+        [raw] => {
+            let trimmed = raw
+                .strip_suffix('d')
+                .or_else(|| raw.strip_suffix('D'))
+                .unwrap_or(raw);
+            let days: u32 = trimmed.parse().map_err(|_| EXPIRY_USAGE.to_owned())?;
+            if !(1..=3650).contains(&days) {
+                return Err("Pairing expiry must be between 1 and 3650 days, or never.".into());
+            }
+            Some(Some(days))
+        }
+        _ => return Err(EXPIRY_USAGE.into()),
+    };
+    let reply = match setting {
+        Some(days) => access::run(paths, Operation::PairingExpiry(days))?.host,
+        None => access::status(paths)?,
+    };
+    match reply.pairing_expiry_days {
+        Some(days) => println!("Operator pairing inactivity expiry: {days} days"),
+        None => println!("Operator pairing inactivity expiry: never"),
+    }
     Ok(())
 }
 

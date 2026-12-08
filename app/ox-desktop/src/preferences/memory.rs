@@ -3,6 +3,11 @@ use super::forms;
 use crate::{
     appearance::{Palette, Step},
     kit::{button, col, row, small},
+    platform::{
+        HostLink,
+        hosts::SavedHost,
+        remote::{self, MemoryAction},
+    },
 };
 use gpui::{prelude::FluentBuilder, *};
 use gpui_component::input::{Input, InputState};
@@ -10,6 +15,7 @@ use ox_memory::{Kind, MemoryEntry, MemoryStore, NewMemory, Scope, Sensitivity};
 use std::path::PathBuf;
 
 pub(super) struct Library {
+    link: HostLink,
     project: PathBuf,
     entries: Vec<MemoryEntry>,
     host: String,
@@ -29,43 +35,71 @@ enum Change {
 }
 
 impl Change {
-    fn apply(self, project: PathBuf) -> Result<(String, Vec<MemoryEntry>), ox_memory::MemoryError> {
-        let store = MemoryStore::open_default()?;
+    fn apply(
+        self,
+        remote: Option<SavedHost>,
+        project: PathBuf,
+    ) -> Result<(String, Vec<MemoryEntry>), String> {
+        if let Some(host) = remote {
+            let action = match self {
+                Self::Reload => MemoryAction::Reload,
+                Self::Add(text) => MemoryAction::Add(text),
+                Self::Edit { previous, text } => MemoryAction::Edit { previous, text },
+                Self::Pin(entry) => MemoryAction::Pin(entry),
+                Self::Forget(id) => MemoryAction::Forget(id),
+            };
+            return remote::memory(&host, &project, action);
+        }
+        let store = MemoryStore::open_default().map_err(|e| e.to_string())?;
         let host = ox_memory::default_host_id();
         match self {
             Self::Reload => {}
             Self::Add(text) => {
-                store.upsert(NewMemory {
-                    id: None,
-                    scope: Scope::Project(ox_memory::canonical_project_id(&project)),
-                    kind: Kind::Preference,
-                    sensitivity: Sensitivity::Private,
-                    text,
-                    tags: Vec::new(),
-                    pin: false,
-                    source_host: host.clone(),
-                })?;
+                store
+                    .upsert(NewMemory {
+                        id: None,
+                        scope: Scope::Project(ox_memory::canonical_project_id(&project)),
+                        kind: Kind::Preference,
+                        sensitivity: Sensitivity::Private,
+                        text,
+                        tags: Vec::new(),
+                        pin: false,
+                        source_host: host.clone(),
+                    })
+                    .map_err(|e| e.to_string())?;
             }
             Self::Edit { previous, text } => {
-                store.edit_text(&previous.id, previous.seq, &text, &host)?;
+                store
+                    .edit_text(&previous.id, previous.seq, &text, &host)
+                    .map_err(|e| e.to_string())?;
             }
             Self::Pin(entry) => {
-                store.set_pin(&entry.id, !entry.pin, &host)?;
+                store
+                    .set_pin(&entry.id, !entry.pin, &host)
+                    .map_err(|e| e.to_string())?;
             }
             Self::Forget(id) => {
-                store.forget(&id, &host)?;
+                store.forget(&id, &host).map_err(|e| e.to_string())?;
             }
         }
-        let entries = store.list_for_project(&project, &host, Sensitivity::LocalOnly)?;
+        let entries = store
+            .list_for_project(&project, &host, Sensitivity::LocalOnly)
+            .map_err(|e| e.to_string())?;
         Ok((host, entries))
     }
 }
 
 impl Library {
-    pub(super) fn new(project: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(super) fn new(
+        project: PathBuf,
+        link: HostLink,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let filter = forms::input("", "Find a saved memory", window, cx);
         cx.observe(&filter, |_, _, cx| cx.notify()).detach();
         let mut this = Self {
+            link,
             project,
             entries: Vec::new(),
             host: String::new(),
@@ -92,11 +126,12 @@ impl Library {
         self.error = None;
         let reset = matches!(&change, Change::Add(_) | Change::Edit { .. });
         let project = self.project.clone();
+        let remote = self.link.remote().cloned();
         cx.notify();
         cx.spawn_in(window, async move |view, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { change.apply(project) })
+                .spawn(async move { change.apply(remote, project) })
                 .await;
             let _ = view.update_in(cx, |s, window, cx| {
                 s.loading = false;
@@ -124,7 +159,7 @@ impl Library {
                         }
                         s.entries = entries;
                     }
-                    Err(error) => s.error = Some(error.to_string()),
+                    Err(error) => s.error = Some(error),
                 }
                 cx.notify();
             });
@@ -140,6 +175,10 @@ impl Render for Library {
             || self.project.display().to_string(),
             |name| name.to_string_lossy().into_owned(),
         );
+        let host_label = self
+            .link
+            .remote()
+            .map_or_else(|| "this computer".to_owned(), |h| h.name.clone());
         let editing = self.editing.is_some();
         let needle = self.filter.read(cx).value().trim().to_lowercase();
         let mut view = col().gap_3()
@@ -147,7 +186,7 @@ impl Render for Library {
                 .child(div().text_size(p.text(Step::Title)).child("OX Memory"))
                 .child(button(p, "memory-reload", "Refresh", false, !self.loading,
                     cx.listener(|s, _, window, cx| s.change(Change::Reload, window, cx)))))
-            .child(small(p, format!("{} and shared memories on this computer", project)))
+            .child(small(p, format!("{} and shared memories on {}", project, host_label)))
             .child(small(p, "Pin a note to make it eligible for new sessions. Agents can recall other saved memories as needed."))
             .child(div().mt_1().child(if editing { "Edit memory" } else { "Add a project preference" }))
             .child(Input::new(&self.text).disabled(self.loading))

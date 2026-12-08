@@ -314,6 +314,91 @@ impl MemoryStore {
         })
     }
 
+    /// Edit any active entry visible to this project or host (global, project, or host).
+    pub fn edit_for_project(
+        &self,
+        project: &str,
+        id: &str,
+        expected_seq: u64,
+        text: &str,
+        host: &str,
+    ) -> Result<EditOutcome, MemoryError> {
+        self.edit_text_matching(id, expected_seq, text, host, |entry| {
+            !entry.deleted && entry.scope.applies_to(Some(project), Some(host))
+        })
+    }
+
+    /// Edit any active entry on the host without silently overwriting a newer revision.
+    pub fn edit_entry(
+        &self,
+        id: &str,
+        expected_seq: u64,
+        text: &str,
+        source_host: &str,
+    ) -> Result<EditOutcome, MemoryError> {
+        self.edit_text_matching(id, expected_seq, text, source_host, |entry| !entry.deleted)
+    }
+
+    /// Pin or unpin an active entry visible to this project or host.
+    pub fn set_pin_for_project(
+        &self,
+        project: &str,
+        id: &str,
+        pin: bool,
+        host: &str,
+    ) -> Result<MemoryEntry, MemoryError> {
+        let id = id.trim();
+        let _lock = self.lock_exclusive()?;
+        let mut file = self.read_unlocked()?;
+        let now = now_ms();
+        let seq = file.alloc_seq();
+        let entry = file
+            .entries
+            .iter_mut()
+            .find(|e| e.id == id && !e.deleted && e.scope.applies_to(Some(project), Some(host)))
+            .ok_or_else(|| {
+                MemoryError::NotFound(format!("No active memory found with id '{id}'."))
+            })?;
+        entry.pin = pin;
+        entry.updated_at_ms = now.max(entry.updated_at_ms.saturating_add(1));
+        entry.source_host = host.to_string();
+        entry.seq = seq;
+        let saved = entry.clone();
+        self.write_unlocked(&file)?;
+        Ok(saved)
+    }
+
+    /// Tombstone-delete an active entry visible to this project or host.
+    pub fn forget_for_project(
+        &self,
+        project: &str,
+        id: &str,
+        host: &str,
+    ) -> Result<MemoryEntry, MemoryError> {
+        let id = id.trim();
+        let _lock = self.lock_exclusive()?;
+        let mut file = self.read_unlocked()?;
+        let now = now_ms();
+        let seq = file.alloc_seq();
+        let entry = file
+            .entries
+            .iter_mut()
+            .find(|e| e.id == id && !e.deleted && e.scope.applies_to(Some(project), Some(host)))
+            .ok_or_else(|| {
+                MemoryError::NotFound(format!("No active memory found with id '{id}'."))
+            })?;
+        entry.deleted = true;
+        entry.pin = false;
+        entry.text.clear();
+        entry.tags.clear();
+        entry.updated_at_ms = now.max(entry.updated_at_ms.saturating_add(1));
+        entry.source_host = host.to_string();
+        entry.seq = seq;
+        let saved = entry.clone();
+        self.write_unlocked(&file)?;
+        Ok(saved)
+    }
+
     fn edit_text_matching(
         &self,
         id: &str,

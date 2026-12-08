@@ -224,9 +224,10 @@ impl Gate {
             (Phase::Closed, _) => Phase::Closed,
             (_, Event::Exit { .. } | Event::Error { .. }) => Phase::Closed,
             (Phase::AwaitingReview | Phase::OpeningShell, Event::Review { .. }) => Phase::Reviewed,
-            (Phase::Starting | Phase::OpeningShell, Event::Running { running: true }) => {
-                Phase::Running
-            }
+            (
+                Phase::Starting | Phase::OpeningShell | Phase::AwaitingReview,
+                Event::Running { running: true },
+            ) => Phase::Running,
             _ => self.phase,
         };
     }
@@ -401,6 +402,18 @@ mod tests {
         assert!(matches!(operator.try_next().unwrap(), Event::Unknown(_)));
         assert!(operator.run().is_err());
         assert!(frames.try_recv().is_err());
+    }
+
+    #[test]
+    fn review_operator_accepts_immediate_running_when_confirmation_is_off() {
+        let (operator, host, frames) = fixture();
+        host.send(Event::Running { running: true }).unwrap();
+        assert!(matches!(
+            operator.try_next().unwrap(),
+            Event::Running { running: true }
+        ));
+        operator.keys("ls\r").unwrap();
+        assert!(matches!(frames.try_recv().unwrap(), Input::Keys { .. }));
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Read-only directory navigation for the paired operator's new-session picker.
+//! Directory navigation and workspace helpers for the paired operator's new-session picker.
 use super::{App, DENY, ErrCode};
 use crate::bridge;
 use axum::{Json, http::StatusCode};
@@ -10,6 +10,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
+    process::{Command, Stdio},
     time::Duration,
 };
 use tokio::io::BufReader;
@@ -20,6 +21,17 @@ pub(super) enum ProjectAction {
     BrowseFolders {
         path: Option<PathBuf>,
         after: Option<String>,
+        #[serde(default)]
+        show_hidden: bool,
+    },
+    CreateFolder {
+        parent: PathBuf,
+        name: String,
+    },
+    CreateWorktree {
+        repo: PathBuf,
+        path: PathBuf,
+        branch: String,
     },
     ChooseProject {
         path: PathBuf,
@@ -33,7 +45,25 @@ fn folder(path: Option<PathBuf>) -> Result<PathBuf, ErrCode> {
         .filter(|p| p.is_dir())
         .ok_or(StatusCode::BAD_REQUEST)
 }
-fn listing(path: &Path, after: Option<String>) -> Result<Value, ErrCode> {
+fn valid_entry_name(name: &str) -> bool {
+    let name = name.trim();
+    !name.is_empty()
+        && name.len() <= 255
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.chars().any(char::is_control)
+}
+fn valid_branch_name(branch: &str) -> bool {
+    let branch = branch.trim();
+    !branch.is_empty()
+        && branch.len() <= 200
+        && !branch.starts_with('-')
+        && !branch.contains("..")
+        && !branch.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+fn listing(path: &Path, after: Option<String>, show_hidden: bool) -> Result<Value, ErrCode> {
     // Keep only the smallest page of names beyond the cursor, even in huge directories.
     let mut names = std::collections::BTreeSet::new();
     for item in std::fs::read_dir(path)
@@ -43,7 +73,9 @@ fn listing(path: &Path, after: Option<String>) -> Result<Value, ErrCode> {
         let Ok(name) = item.file_name().into_string() else {
             continue;
         };
-        if after.as_ref().is_some_and(|last| name <= *last) || name.starts_with('.') {
+        if after.as_ref().is_some_and(|last| name <= *last)
+            || (!show_hidden && name.starts_with('.'))
+        {
             continue;
         }
         if item
@@ -70,58 +102,123 @@ pub(super) async fn apply(
 ) -> Result<Json<Value>, ErrCode> {
     let active = app.state.clone();
     let id = id.to_owned();
-    let path = match &action {
-        ProjectAction::BrowseFolders { path, .. } => path.clone(),
-        ProjectAction::ChooseProject { path, .. } => Some(path.clone()),
-    };
-    let after = match &action {
-        ProjectAction::BrowseFolders { after, .. } => Some(after.clone()),
-        _ => None,
-    };
-    let (dir, rows) = tokio::task::spawn_blocking(move || {
-        let dir = folder(path)?;
-        let rows = after.map(|cursor| listing(&dir, cursor)).transpose()?;
-        Ok::<_, ErrCode>((dir, rows))
-    })
-    .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
-    if !active.lock().unwrap().alive(&id) {
-        return Err(DENY);
-    }
-    if let Some(rows) = rows {
-        return Ok(Json(rows));
-    }
-    let ProjectAction::ChooseProject { route, .. } = action else {
-        return Err(StatusCode::BAD_REQUEST);
-    };
-    // Desktop can open a project before sign-in and configure its first route there.
-    // The session host checks the selected route when starting a runtime.
-    let class = active.lock().unwrap().device_class(&id).ok_or(DENY)?;
-    if class == crate::admin::DeviceClass::Phone {
-        let hello = tokio::time::timeout(Duration::from_secs(5), async {
-            let mut conn = bridge::connect(&app.host).await?;
-            bridge::write(&mut conn, &Client::Hello { version: VERSION }).await?;
-            let bytes = bridge::line(&mut BufReader::new(conn), &mut Vec::new()).await?;
-            Ok::<_, std::io::Error>(serde_json::from_slice::<Server>(&bytes)?)
-        })
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        if !matches!(hello, Server::Hello { routes, .. } if routes.contains(&route)) {
-            return Err(DENY);
+    match action {
+        ProjectAction::BrowseFolders {
+            path,
+            after,
+            show_hidden,
+        } => {
+            let rows = tokio::task::spawn_blocking(move || {
+                let dir = folder(path)?;
+                listing(&dir, after, show_hidden)
+            })
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
+            if !active.lock().unwrap().alive(&id) {
+                return Err(DENY);
+            }
+            Ok(Json(rows))
+        }
+        ProjectAction::CreateFolder { parent, name } => {
+            if !valid_entry_name(&name) {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            let created = tokio::task::spawn_blocking(move || {
+                let dir = folder(Some(parent))?;
+                let target = dir.join(name.trim());
+                std::fs::create_dir(&target).map_err(|e| match e.kind() {
+                    std::io::ErrorKind::AlreadyExists => StatusCode::CONFLICT,
+                    std::io::ErrorKind::PermissionDenied => StatusCode::FORBIDDEN,
+                    _ => StatusCode::BAD_REQUEST,
+                })?;
+                let canonical = target.canonicalize().map_err(|_| StatusCode::BAD_REQUEST)?;
+                Ok::<_, ErrCode>(json!({"path": canonical, "parent": dir}))
+            })
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
+            if !active.lock().unwrap().alive(&id) {
+                return Err(DENY);
+            }
+            Ok(Json(created))
+        }
+        ProjectAction::CreateWorktree { repo, path, branch } => {
+            if !path.is_absolute() || !valid_branch_name(&branch) {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            let created = tokio::task::spawn_blocking(move || {
+                let repo = folder(Some(repo))?;
+                let Some(parent) = path.parent() else {
+                    return Err(StatusCode::BAD_REQUEST);
+                };
+                let Some(leaf) = path.file_name().and_then(|n| n.to_str()) else {
+                    return Err(StatusCode::BAD_REQUEST);
+                };
+                if !valid_entry_name(leaf) {
+                    return Err(StatusCode::BAD_REQUEST);
+                }
+                let parent = folder(Some(parent.to_path_buf()))?;
+                let target = parent.join(leaf);
+                if target.exists() {
+                    return Err(StatusCode::CONFLICT);
+                }
+                let output = Command::new("git")
+                    .current_dir(&repo)
+                    .args(["worktree", "add", "-b", branch.trim()])
+                    .arg(&target)
+                    .stdin(Stdio::null())
+                    .output()
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                if !output.status.success() {
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    return Ok::<_, ErrCode>(json!({
+                        "error": super::remote_settings::safe_error(&stderr)
+                    }));
+                }
+                let canonical = target.canonicalize().map_err(|_| StatusCode::BAD_REQUEST)?;
+                Ok::<_, ErrCode>(json!({"path": canonical, "branch": branch.trim()}))
+            })
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
+            if !active.lock().unwrap().alive(&id) {
+                return Err(DENY);
+            }
+            Ok(Json(created))
+        }
+        ProjectAction::ChooseProject { path, route } => {
+            let dir = tokio::task::spawn_blocking(move || folder(Some(path)))
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
+            if !active.lock().unwrap().alive(&id) {
+                return Err(DENY);
+            }
+            // Desktop can open a project before sign-in and configure its first route there.
+            // The session host checks the selected route when starting a runtime.
+            let class = active.lock().unwrap().device_class(&id).ok_or(DENY)?;
+            if class == crate::admin::DeviceClass::Phone {
+                let hello = tokio::time::timeout(Duration::from_secs(5), async {
+                    let mut conn = bridge::connect(&app.host).await?;
+                    bridge::write(&mut conn, &Client::Hello { version: VERSION }).await?;
+                    let bytes = bridge::line(&mut BufReader::new(conn), &mut Vec::new()).await?;
+                    Ok::<_, std::io::Error>(serde_json::from_slice::<Server>(&bytes)?)
+                })
+                .await
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+                if !matches!(
+                    hello,
+                    Server::Hello { routes, .. } if routes.contains(&route) || route.is_api()
+                ) {
+                    return Err(DENY);
+                }
+            }
+            if !active.lock().unwrap().alive(&id) {
+                return Err(DENY);
+            }
+            app.discovered.lock().unwrap().insert(Scope {
+                project: dir.clone(),
+                route,
+            });
+            Ok(Json(json!({"project":dir})))
         }
     }
-    if !active.lock().unwrap().alive(&id) {
-        return Err(DENY);
-    }
-    let mut known = app.discovered.lock().unwrap();
-    let scope = Scope {
-        project: dir.clone(),
-        route,
-    };
-    if !known.contains(&scope) && known.len() >= 8192 {
-        return Err(StatusCode::TOO_MANY_REQUESTS);
-    }
-    known.insert(scope);
-    Ok(Json(json!({"project":dir})))
 }

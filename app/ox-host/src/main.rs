@@ -197,7 +197,7 @@ const USAGE: &str = "Usage: ox-host COMMAND [--socket PATH] [--state-dir PATH] [
   iroh [on|off]             show, start or stop remote access by this host's own key
   relay [use ox|public | set URL [--gate ORIGIN] [--token-stdin] | off]
                             show or choose the iroh relay: OX (Helsinki), public, or your own
-  update [setting]          install when idle or set automatic, download, manual, stable or dev
+  update [setting]          install now or when idle, or set automatic, download, manual, stable or dev
   name [NAME]               show or set the name shown to clients
   policy [set POLICY]       show or set the starting mode for this host
   labels [set LABEL…]       show or replace placement labels
@@ -205,6 +205,9 @@ const USAGE: &str = "Usage: ox-host COMMAND [--socket PATH] [--state-dir PATH] [
   rename <device> <name>    change the label shown for a paired device
   dismiss-pairing <id>      remove an entry for a dropped Tailscale pairing
   terminal <device> on|off  change a paired device’s terminal grant
+  confirm-terminal [on|off] show or require command review before starting paired remote terminals
+  pairing-expiry [30d|never]
+                            show or set inactivity expiry for paired operator devices (default 30d)
   routine-access <device> on|off
                             grant or revoke routine access for a linked host
   memory-sync [<device> on|off]
@@ -212,7 +215,8 @@ const USAGE: &str = "Usage: ox-host COMMAND [--socket PATH] [--state-dir PATH] [
   moves <device> on|off     change whether a worker link may move sessions to this host
   revoke <device-id>        disconnect a paired device
   pending                   list devices waiting to pair through a window
-  approve <request-id>      accept one of them, registering the device
+  approve <request-id> [--terminal]
+                            accept one of them, registering the device (--terminal adds terminal access)
   deny <request-id>         refuse it
   doctor [--errors N]       check the host, remote access by its key, paired devices and stock clients
   uninstall [--purge]       remove the login service; --purge also deletes OX host state
@@ -313,6 +317,19 @@ fn entry() -> io::Result<()> {
         (Some("terminal"), [id, setting]) if matches!(setting.as_str(), "on" | "off") => {
             pairing::terminal(&paths, id, setting == "on").map_err(io::Error::other)
         }
+        (Some("confirm-terminal"), [flag]) if matches!(flag.as_str(), "-h" | "--help") => {
+            println!("Usage: ox host confirm-terminal [on|off]");
+            Ok(())
+        }
+        (Some("confirm-terminal"), []) => {
+            pairing::confirm_terminal(&paths, None).map_err(io::Error::other)
+        }
+        (Some("confirm-terminal"), [setting]) if matches!(setting.as_str(), "on" | "off") => {
+            pairing::confirm_terminal(&paths, Some(setting == "on")).map_err(io::Error::other)
+        }
+        (Some("pairing-expiry"), rest) => {
+            pairing::pairing_expiry(&paths, rest).map_err(io::Error::other)
+        }
         (Some("rename"), [flag]) if matches!(flag.as_str(), "-h" | "--help") => {
             println!("Usage: ox host rename <device> <name>");
             Ok(())
@@ -334,10 +351,16 @@ fn entry() -> io::Result<()> {
         (Some("revoke"), [id]) => pairing::revoke(&paths, id).map_err(io::Error::other),
         (Some("pending"), []) => pairing::pending(&paths).map_err(io::Error::other),
         (Some("approve"), [flag]) if matches!(flag.as_str(), "-h" | "--help") => {
-            println!("Usage: ox host approve <request-id>");
+            println!("Usage: ox host approve <request-id> [--terminal]");
             Ok(())
         }
-        (Some("approve"), [id]) => pairing::approve(&paths, id).map_err(io::Error::other),
+        (Some("approve"), [id]) => pairing::approve(&paths, id, false).map_err(io::Error::other),
+        (Some("approve"), [id, flag]) if flag == "--terminal" => {
+            pairing::approve(&paths, id, true).map_err(io::Error::other)
+        }
+        (Some("approve"), [flag, id]) if flag == "--terminal" => {
+            pairing::approve(&paths, id, true).map_err(io::Error::other)
+        }
         (Some("deny"), [id]) => pairing::deny(&paths, id).map_err(io::Error::other),
         (Some("doctor"), rest) => doctor::run(&paths, rest),
         (Some("memory-sync"), []) => {

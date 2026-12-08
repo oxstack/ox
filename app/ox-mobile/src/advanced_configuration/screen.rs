@@ -161,9 +161,8 @@ impl AdvancedConfiguration {
                     // return a revision. The gateway reports that case using
                     // its fixed, sanitized reload message.
                     let message = error.to_string();
-                    if work == Work::Save
-                        && message
-                            == "Settings changed on the laptop. Reload and review your edits."
+                    let lower = message.to_lowercase();
+                    if work == Work::Save && (lower.contains("changed") || lower.contains("reload"))
                     {
                         view.conflict();
                     } else {

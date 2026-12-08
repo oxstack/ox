@@ -568,6 +568,8 @@ pub(crate) struct Mobile {
     /// conversation opens (`new_thread_route::draft_plan`).
     carry_draft: Option<crate::new_thread_route::DraftMove>,
     folders: Option<Folders>,
+    show_hidden_folders: bool,
+    new_folder: Option<(Entity<InputState>, Subscription)>,
     pub(crate) details: host_details::Details,
     /// The exact conversation the Usage screen was opened for. The screen
     /// reads the live store; this identity keeps a selection change, route
@@ -1092,6 +1094,8 @@ impl Mobile {
             route_back: None,
             carry_draft: None,
             folders: None,
+            show_hidden_folders: false,
+            new_folder: None,
             details,
             usage_open: None,
             session_details_open: None,
@@ -3169,6 +3173,7 @@ impl Mobile {
         self.tool_page = None;
         self.project = None;
         self.folders = None;
+        self.new_folder = None;
         self.browsing_unavailable = false;
         self.directory = Directory::default();
         self.projects_refresh = ProjectsRefresh::Idle;
@@ -3493,7 +3498,10 @@ impl Mobile {
         self.busy = true;
         self.error = None;
         let append = after.is_some();
-        let task = cx.background_spawn(async move { remote::folders(client, path, after) });
+        let show_hidden = self.show_hidden_folders;
+        let task = cx.background_spawn(async move {
+            remote::folders_with_hidden(client, path, after, show_hidden)
+        });
         self.request = Some(cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |app, _window, cx| {
@@ -3521,6 +3529,48 @@ impl Mobile {
                     all(target_os = "android", feature = "android-fcm")
                 ))]
                 app.pump_tap(_window, cx);
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn create_remote_folder(
+        &mut self,
+        parent: PathBuf,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self.client.clone().filter(|_| !self.busy) else {
+            return;
+        };
+        let trimmed = name.trim().to_owned();
+        if trimmed.is_empty() {
+            self.error = Some("Enter a folder name.".into());
+            cx.notify();
+            return;
+        }
+        self.busy = true;
+        self.error = None;
+        let task =
+            cx.background_spawn(async move { remote::create_folder(client, parent, trimmed) });
+        self.request = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                app.busy = false;
+                if app.screen == Screen::Folders {
+                    match result {
+                        Ok(created) => {
+                            if app.new_folder.take().is_some() {
+                                gpui_mobile::hide_keyboard();
+                            }
+                            app.browse(Some(created), None, window, cx);
+                            return;
+                        }
+                        Err(error) => app.failure(error, cx),
+                    }
+                }
                 cx.notify();
             });
         }));
@@ -8278,6 +8328,89 @@ impl Mobile {
                             .on_click(cx.listener(move |app, _, window, cx| {
                                 app.browse(Some(parent.clone()), None, window, cx);
                             })),
+                    )
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(
+                            button(
+                                "toggle-hidden-folders",
+                                if self.show_hidden_folders {
+                                    "Hide dotfiles"
+                                } else {
+                                    "Show dotfiles"
+                                },
+                            )
+                            .disabled(busy)
+                            .on_click(cx.listener({
+                                let path = here.clone();
+                                move |app, _, window, cx| {
+                                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                    app.show_hidden_folders = !app.show_hidden_folders;
+                                    app.browse(Some(path.clone()), None, window, cx);
+                                }
+                            })),
+                        )
+                        .child(
+                            button("new-folder-open", "New folder")
+                                .disabled(busy)
+                                .on_click(cx.listener(|app, _, window, cx| {
+                                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                    if app.new_folder.is_none() {
+                                        let input = cx.new(|cx| {
+                                            InputState::new(window, cx).placeholder("Folder name")
+                                        });
+                                        let focus = input.read(cx).focus_handle(cx);
+                                        let sub =
+                                            cx.subscribe_in(&input, window, |_, _, event, _, _| {
+                                                keyboard(event);
+                                            });
+                                        app.new_folder = Some((input, sub));
+                                        window.on_next_frame(move |window, cx| {
+                                            focus.focus(window, cx)
+                                        });
+                                        cx.notify();
+                                    }
+                                })),
+                        ),
+                )
+                .when_some(self.new_folder.as_ref(), |card, (input, _)| {
+                    let input = input.clone();
+                    let parent = here.clone();
+                    let focus = input.read(cx).focus_handle(cx);
+                    card.child(keyboard_on_tap(
+                        Input::new(&input)
+                            .min_h(px(arcade::TOUCH_TARGET))
+                            .disabled(busy),
+                        focus,
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                button("create-folder-confirm", "Create folder")
+                                    .flex_1()
+                                    .disabled(busy)
+                                    .on_click(cx.listener(move |app, _, window, cx| {
+                                        let name = input.read(cx).value().to_string();
+                                        app.create_remote_folder(parent.clone(), name, window, cx);
+                                    })),
+                            )
+                            .child(
+                                button("create-folder-cancel", "Cancel")
+                                    .disabled(busy)
+                                    .on_click(cx.listener(|app, _, _, cx| {
+                                        if app.new_folder.take().is_some() {
+                                            gpui_mobile::hide_keyboard();
+                                        }
+                                        cx.notify();
+                                    })),
+                            ),
                     )
                 })
                 .child(self.folder_actions(here, cx)),

@@ -9,6 +9,7 @@ use gpui::{
 };
 use gpui_component::{
     Disableable as _,
+    button::ButtonVariants as _,
     input::{InputEvent, Textarea, TextareaState},
 };
 use ox_desk_core::host_protocol::Scope;
@@ -21,6 +22,8 @@ enum Pending {
     Read,
     Add,
     Edit,
+    Pin,
+    Forget,
 }
 
 struct Draft {
@@ -238,6 +241,8 @@ impl Mobile {
             project_memory::Request::Read { project } => (Pending::Read, project),
             project_memory::Request::Add { project, .. } => (Pending::Add, project),
             project_memory::Request::Edit { project, .. } => (Pending::Edit, project),
+            project_memory::Request::Pin { project, .. } => (Pending::Pin, project),
+            project_memory::Request::Forget { project, .. } => (Pending::Forget, project),
         };
         if *project != scope.project {
             return;
@@ -283,7 +288,10 @@ impl Mobile {
                         state.entries = Some(reply.entries);
                         match (pending, reply.status) {
                             (Pending::Read, None) => {}
-                            (Pending::Add, None) | (Pending::Edit, Some(EditStatus::Saved)) => {
+                            (Pending::Add, None)
+                            | (Pending::Edit, Some(EditStatus::Saved))
+                            | (Pending::Pin, Some(EditStatus::Saved))
+                            | (Pending::Forget, Some(EditStatus::Deleted)) => {
                                 state.draft = None;
                                 state.saved = true;
                             }
@@ -595,24 +603,83 @@ impl Mobile {
                             .edit_target()
                             .filter(|target| !duplicates.contains(target.revision.id.as_str()))
                         {
+                            let pin_id = target.revision.id.clone();
+                            let next_pin = !entry.pinned;
+                            let forget_id = target.revision.id.clone();
+                            let project = state.scope.as_ref().map(|s| s.project.clone());
+                            let project_for_pin = project.clone();
                             row = row.child(
-                                div().flex().justify_end().child(
-                                    button(("edit-memory-note", index), "Edit")
-                                        .accessibility_label("Edit project note")
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .justify_end()
+                                    .gap_2()
+                                    .child(
+                                        button(("edit-memory-note", index), "Edit")
+                                            .accessibility_label("Edit memory note")
+                                            .disabled(busy || state.draft.is_some())
+                                            .on_click(cx.listener(move |app, _, window, cx| {
+                                                if app.memory_view_current(generation) {
+                                                    arcade::haptics::trigger(
+                                                        arcade::haptics::Haptic::Light,
+                                                    );
+                                                    app.open_memory_draft(
+                                                        Some(target.clone()),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }
+                                            })),
+                                    )
+                                    .child(
+                                        button(
+                                            ("pin-memory-note", index),
+                                            if entry.pinned { "Unpin" } else { "Pin" },
+                                        )
                                         .disabled(busy || state.draft.is_some())
-                                        .on_click(cx.listener(move |app, _, window, cx| {
-                                            if app.memory_view_current(generation) {
-                                                arcade::haptics::trigger(
-                                                    arcade::haptics::Haptic::Light,
-                                                );
-                                                app.open_memory_draft(
-                                                    Some(target.clone()),
-                                                    window,
-                                                    cx,
-                                                );
-                                            }
-                                        })),
-                                ),
+                                        .on_click(
+                                            cx.listener(move |app, _, window, cx| {
+                                                if app.memory_view_current(generation)
+                                                    && let Some(project) = project_for_pin.clone()
+                                                {
+                                                    arcade::haptics::trigger(
+                                                        arcade::haptics::Haptic::Light,
+                                                    );
+                                                    app.request_project_memory(
+                                                        project_memory::Request::Pin {
+                                                            project,
+                                                            id: pin_id.clone(),
+                                                            pin: next_pin,
+                                                        },
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        button(("forget-memory-note", index), "Forget")
+                                            .danger()
+                                            .disabled(busy || state.draft.is_some())
+                                            .on_click(cx.listener(move |app, _, window, cx| {
+                                                if app.memory_view_current(generation)
+                                                    && let Some(project) = project.clone()
+                                                {
+                                                    arcade::haptics::trigger(
+                                                        arcade::haptics::Haptic::Warning,
+                                                    );
+                                                    app.request_project_memory(
+                                                        project_memory::Request::Forget {
+                                                            project,
+                                                            id: forget_id.clone(),
+                                                        },
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }
+                                            })),
+                                    ),
                             );
                         }
                         row

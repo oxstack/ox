@@ -198,6 +198,10 @@ impl Panel {
                             }
                             Event::Running { running } => {
                                 s.running = running;
+                                if running {
+                                    s.preview = None;
+                                    s.cancels_turn = false;
+                                }
                                 s.status.clear();
                                 s.report_focus(
                                     s.focus.is_focused(window) && window.is_window_active(),

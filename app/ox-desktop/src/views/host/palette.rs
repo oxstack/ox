@@ -428,26 +428,25 @@ fn settings_targets(remote: bool, new_threads: bool) -> Vec<(String, Target)> {
         "Settings · Advanced configuration".into(),
         Target::SettingsPage(Page::Advanced),
     ));
-    if !remote {
-        targets.extend([
-            (
-                "Settings · Remote access".into(),
-                Target::SettingsPage(Page::Remote),
-            ),
-            (
-                "Settings · Appearance & input".into(),
-                Target::SettingsPage(Page::Behavior),
-            ),
-            (
-                "Settings · Sessions".into(),
-                Target::SettingsPage(Page::Sessions),
-            ),
-            (
-                "Settings · Memory".into(),
-                Target::SettingsPage(Page::Memory),
-            ),
-        ]);
-    }
+    let _ = remote;
+    targets.extend([
+        (
+            "Settings · Remote access".into(),
+            Target::SettingsPage(Page::Remote),
+        ),
+        (
+            "Settings · Appearance & input".into(),
+            Target::SettingsPage(Page::Behavior),
+        ),
+        (
+            "Settings · Sessions".into(),
+            Target::SettingsPage(Page::Sessions),
+        ),
+        (
+            "Settings · Memory".into(),
+            Target::SettingsPage(Page::Memory),
+        ),
+    ]);
     targets
 }
 #[derive(Default, PartialEq)]
