@@ -12536,6 +12536,9 @@ impl Mobile {
                 } else {
                     base.h(px(arcade::PRIMARY_HEIGHT))
                 };
+                let answering = self
+                    .store()
+                    .is_some_and(|store| store.answering_ask(&ask.id));
                 column()
                     .when_some(decision.detail.as_ref(), |choice, detail| {
                         choice.child(
@@ -12548,9 +12551,12 @@ impl Mobile {
                     .child(
                         decision_btn
                             .accessibility_label(label)
-                            .disabled(review.is_none())
+                            .disabled(review.is_none() || answering)
                             .on_click(cx.listener(move |app, _, window, cx| {
                                 if let Some(review) = &review
+                                    && !app
+                                        .store()
+                                        .is_some_and(|store| store.answering_ask(&review.id))
                                     && app.review_is_current(review, cx)
                                 {
                                     arcade::haptics::trigger(haptic);
@@ -12610,6 +12616,9 @@ impl Mobile {
                 },
             ));
             let questions = ask.questions.clone();
+            let answering = self
+                .store()
+                .is_some_and(|store| store.answering_ask(&ask.id));
             // Pinned below the scrolling detail so the keyboard never hides it.
             answers_footer = Some(
                 arcade::primary_keycap(
@@ -12626,8 +12635,14 @@ impl Mobile {
                     .w_full(),
                     palette,
                 )
-                .disabled(!ready)
+                .disabled(!ready || answering)
                 .on_click(cx.listener(move |app, _, window, cx| {
+                    if app
+                        .store()
+                        .is_some_and(|store| store.answering_ask(&form_review.id))
+                    {
+                        return;
+                    }
                     if !app.review_is_current(&form_review, cx) {
                         return;
                     }

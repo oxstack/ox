@@ -423,6 +423,7 @@ impl Engine {
         match answer {
             crate::yolo::Answer::Decline => {
                 self.asking.remove(&job);
+                self.launch_warnings.remove(&job);
                 self.ledger.change(|d| {
                     d.asking.retain(|o| o.job_id != job);
                     d.record_outcome(Outcome {
@@ -1300,6 +1301,7 @@ impl Engine {
         let Some(a) = self.asking.remove(&job_id) else {
             return Ok(None);
         };
+        self.launch_warnings.remove(&job_id);
         let origin = a.origin.clone();
         self.ledger.change(|d| {
             d.asking.retain(|o| o.job_id != job_id);

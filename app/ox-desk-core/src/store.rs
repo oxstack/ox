@@ -465,6 +465,9 @@ impl Store {
         if self.remote().is_some() {
             return self.forward(crate::actions::Action::AnswerAsk(id.clone(), index));
         }
+        if self.is_opencode() {
+            return self.opencode_dispatch(crate::actions::Action::AnswerAsk(id.clone(), index));
+        }
         let pos =
             self.asks.iter().position(|a| &a.id == id).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::NotFound, "Request already resolved")
@@ -503,6 +506,24 @@ impl Store {
             .iter()
             .position(|ask| &ask.id == id)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Request already resolved"))?;
+        if self.is_opencode() {
+            let ask = &self.asks[pos];
+            if ask.questions.is_empty() || ask.questions.len() != values.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Choose an answer for every question",
+                ));
+            }
+            let structured = values
+                .iter()
+                .zip(&ask.questions)
+                .map(|(value, question)| crate::asks::structured_answer(value, question))
+                .collect();
+            return self.opencode_dispatch(crate::actions::Action::AnswerOpenCodeQuestions(
+                id.clone(),
+                structured,
+            ));
+        }
         if self.asks[pos].reply_as_message {
             return self.reply_to_async_question(pos, values);
         }
