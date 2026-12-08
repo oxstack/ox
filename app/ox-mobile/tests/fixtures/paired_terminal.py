@@ -122,15 +122,36 @@ class Simulator:
         except AssertionError as error:
             raise AssertionError(f"{label}: {error}") from error
 
-    def screenshot(self, name):
+    def screenshot(self, name, *, required=True, attempts=2, timeout=45):
         png = self.artifacts / f"{name}.png"
         if self.ios:
-            subprocess.run([*self.simctl, "io", self.args.device, "screenshot", "--display=1", png],
-                           check=True, timeout=20)
-        else:
-            with png.open("wb") as screenshot:
-                subprocess.run([*self.adb, "exec-out", "screencap", "-p"],
-                               stdout=screenshot, check=True, timeout=15)
+            # CoreSimulator can hang taking a screenshot on busy CI runners even after
+            # the app recorded its checkpoint (see app/ox-mobile/check-ios-launch.sh).
+            last_error = None
+            for attempt in range(1, attempts + 1):
+                try:
+                    subprocess.run(
+                        [*self.simctl, "io", self.args.device, "screenshot", "--display=1", png],
+                        check=True,
+                        timeout=timeout,
+                    )
+                    with png.open("rb") as screenshot:
+                        assert screenshot.read(8) == b"\x89PNG\r\n\x1a\n", f"Invalid screenshot {png}"
+                    return
+                except (OSError, AssertionError, subprocess.SubprocessError) as error:
+                    png.unlink(missing_ok=True)
+                    last_error = error
+                    print(
+                        f"::warning::iOS screenshot for {name}, attempt {attempt}: {error}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+            if required and last_error is not None:
+                raise last_error
+            return
+        with png.open("wb") as screenshot:
+            subprocess.run([*self.adb, "exec-out", "screencap", "-p"],
+                           stdout=screenshot, check=True, timeout=15)
         with png.open("rb") as screenshot:
             assert screenshot.read(8) == b"\x89PNG\r\n\x1a\n", f"Invalid screenshot {png}"
 
@@ -149,7 +170,7 @@ class Simulator:
         try:
             if not self.ios:
                 self.stderr.write_text(self.log())
-            self.screenshot("final")
+            self.screenshot("final", required=False, attempts=1, timeout=20)
         except (OSError, AssertionError, subprocess.SubprocessError) as error:
             print(f"Could not collect final app diagnostics: {error}", file=sys.stderr)
 
@@ -185,11 +206,11 @@ def check_preview(args, artifacts, root, env, state, origin, port, container=Non
     try:
         screen.checkpoint("preview image")
         assert configured(), "Enable did not persist on the paired host"
-        wait(lambda: preview_png.visible(screen), seconds=15)
+        wait(lambda: preview_png.visible(screen), seconds=60)
         screen.input(0)  # Now open Settings and tap the host switch off.
         screen.checkpoint("preview disabled")
         assert not configured(), "Settings Off did not persist on the paired host"
-        screen.screenshot("disabled")
+        screen.screenshot("disabled", required=False)
         print("PASS signed phone opened and displayed the outside PNG, then disabled the paired host setting.")
     finally:
         screen.diagnostics()
@@ -246,7 +267,10 @@ def run(args):
             for index, (label, name) in enumerate([("READY", "ready"), ("INPUT OK", "input-ok")]):
                 grid = simulator.checkpoint(label)
                 (artifacts / f"{name}.json").write_text(json.dumps(grid, indent=2) + "\n")
-                simulator.screenshot(name)
+                # Bound pre-input diagnostic captures well inside terminal_smoke.py's 60s
+                # expect() deadline (2 x 15s = 30s max) so a stalled screenshot cannot
+                # starve simulator.input(index).
+                simulator.screenshot(name, required=False, attempts=2, timeout=15)
                 check_grid(grid, label)
                 simulator.input(index)
             simulator.checkpoint("exit")
