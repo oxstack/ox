@@ -315,15 +315,31 @@ impl RouteRuntime {
         Ok(turn.receipt())
     }
 
+    /// Fetch a history page, stepping down `limit` if a page with huge tool outputs
+    /// exceeds `MAX_WIRE_BYTES` so large sessions stay openable instead of failing.
+    fn history_adaptive(
+        &self,
+        owner: &Owner,
+        native: &super::Session,
+        mut limit: usize,
+        before: Option<&str>,
+    ) -> Result<super::HistoryPage> {
+        loop {
+            match self.hosted.adapter.history(owner, native, limit, before) {
+                Err(Error::ResponseTooLarge) if limit > 1 => {
+                    limit = (limit / 2).max(1);
+                }
+                result => return result,
+            }
+        }
+    }
+
     /// Call after a live event or a lost stream. History and pending asks
     /// replace the host snapshot rather than replaying volatile native deltas.
     pub fn read(&mut self, owner: &Owner, id: Uuid) -> Result<Snapshot> {
         self.check_owner(owner)?;
         let native = self.open(id)?.native.clone();
-        let page = self
-            .hosted
-            .adapter
-            .history(owner, &native, RECENT_MESSAGES, None)?;
+        let page = self.history_adaptive(owner, &native, RECENT_MESSAGES, None)?;
         let idle = self.hosted.adapter.is_idle(owner, &native)?;
         let mut record = self.record(id)?.clone();
         let asks = if let Some(turn) = record
@@ -359,7 +375,7 @@ impl RouteRuntime {
     ) -> Result<TranscriptPage> {
         self.check_owner(owner)?;
         let native = self.open(id)?.native.clone();
-        let page = self.hosted.adapter.history(owner, &native, limit, before)?;
+        let page = self.history_adaptive(owner, &native, limit, before)?;
         Ok(TranscriptPage {
             transcript: projection::timeline(&page),
             before: page.before,

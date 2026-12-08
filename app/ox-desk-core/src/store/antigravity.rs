@@ -1,4 +1,5 @@
 //! Antigravity sessions on the official, user-installed ACP subprocess.
+mod history;
 mod wire;
 
 use super::{Connection, Profile, Store, ThreadRow, catalog::now_secs};
@@ -41,6 +42,7 @@ pub struct Project {
     index: PathBuf,
     deliver: Arc<dyn Fn(LinkEvent) + Send + Sync>,
     sessions: HashMap<i64, Session>,
+    history_loads: HashMap<String, u64>,
     permissions: HashMap<RequestId, (i64, RequestId)>,
     image_capability: Option<bool>,
     image_results: HashMap<String, (u64, Vec<ImageResult>)>,
@@ -48,15 +50,44 @@ pub struct Project {
 }
 
 #[derive(Debug)]
-pub struct Event {
-    generation: i64,
-    event: pipe::Event,
+pub struct Event(EventKind);
+
+#[derive(Debug)]
+enum EventKind {
+    Pipe {
+        generation: i64,
+        event: pipe::Event,
+    },
+    Tail {
+        generation: i64,
+        owner: String,
+        result: Result<Option<history::Page>, String>,
+    },
+    Older {
+        owner: String,
+        load: u64,
+        result: Result<history::Page, String>,
+    },
 }
 
 impl Event {
     pub(crate) fn unblocks(&self) -> bool {
-        !matches!(self.event, pipe::Event::Update(_))
+        !matches!(
+            self.0,
+            EventKind::Pipe {
+                event: pipe::Event::Update(_),
+                ..
+            }
+        )
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LocalHistory {
+    Unavailable,
+    Pending,
+    Loaded,
+    NeedsLoad,
 }
 
 struct Session {
@@ -72,7 +103,10 @@ struct Session {
     system_prompt_append: bool,
     system_prompt_sent: bool,
     session_fork: bool,
+    session_resume: bool,
     load_session: bool,
+    local_history: LocalHistory,
+    acp_opened: bool,
     image_input: bool,
     opening_image_request: Option<String>,
     prompts: BTreeMap<i64, SentPrompt>,
@@ -305,6 +339,7 @@ impl Store {
                 index,
                 deliver: Arc::new(deliver),
                 sessions: HashMap::new(),
+                history_loads: HashMap::new(),
                 permissions: HashMap::new(),
                 image_capability: None,
                 image_results: HashMap::new(),
@@ -512,12 +547,18 @@ impl Store {
         let managed_keys =
             crate::ports::ox::managed_credential_env_keys(&self.agy().ox, &self.agy().path)
                 .map_err(io::Error::other)?;
+        let deliver_tail = Arc::clone(&deliver);
         let link = pipe::Link::spawn(
             &self.agy().path,
             &self.profile.project,
             start_mode == Some(Access::Yolo),
             &managed_keys,
-            move |event| deliver(LinkEvent::Antigravity(Event { generation, event })),
+            move |event| {
+                deliver(LinkEvent::Antigravity(Event(EventKind::Pipe {
+                    generation,
+                    event,
+                })))
+            },
         )?;
         let (session_instructions, session_attachment) =
             self.first_turn_session_instructions(worker_gateway.is_some());
@@ -528,6 +569,27 @@ impl Store {
         };
         let (owner, turn_floor) =
             saved.map_or((None, 0), |saved| (Some(saved.row.id), saved.turn_floor));
+        let local_history = if let Some(owner_id) = owner.as_ref()
+            && let Some(native) = native_id(owner_id)
+            && history::has_transcript(native)
+        {
+            let owner_id = owner_id.clone();
+            let native = native.to_owned();
+            std::thread::Builder::new()
+                .name("ox-agy-history".into())
+                .spawn(move || {
+                    let result = history::read_tail(&native).map_err(|err| err.to_string());
+                    deliver_tail(LinkEvent::Antigravity(Event(EventKind::Tail {
+                        generation,
+                        owner: owner_id,
+                        result,
+                    })));
+                })
+                .ok()
+                .map_or(LocalHistory::Unavailable, |_| LocalHistory::Pending)
+        } else {
+            LocalHistory::Unavailable
+        };
         let mut session = Session {
             link,
             worker_gateway,
@@ -544,7 +606,10 @@ impl Store {
             system_prompt_append: false,
             system_prompt_sent: false,
             session_fork: false,
+            session_resume: false,
             load_session: false,
+            local_history,
+            acp_opened: false,
             image_input: false,
             opening_image_request: None,
             prompts: BTreeMap::new(),
@@ -843,6 +908,35 @@ impl Store {
         Ok(())
     }
 
+    pub(super) fn antigravity_load_older(&mut self, id: &str, cursor: &str) -> io::Result<()> {
+        let Some((source, offset)) = history::parse_cursor(cursor) else {
+            if let Some(t) = self.transcripts.get_mut(id) {
+                t.cursor = None;
+                self.changed.transcript(id);
+            }
+            return Ok(());
+        };
+        self.seq += 1;
+        let load = self.seq as u64;
+        self.agy_mut().history_loads.insert(id.into(), load);
+        self.mark_loading(id);
+        let deliver = Arc::clone(&self.agy().deliver);
+        let owner = id.to_owned();
+        let source = source.to_owned();
+        std::thread::Builder::new()
+            .name("ox-agy-history".into())
+            .spawn(move || {
+                let result = history::read_older(&source, offset).map_err(|err| err.to_string());
+                deliver(LinkEvent::Antigravity(Event(EventKind::Older {
+                    owner,
+                    load,
+                    result,
+                })));
+            })?;
+        self.changed.transcript(id);
+        Ok(())
+    }
+
     pub(super) fn antigravity_end(&mut self, id: &str) -> io::Result<()> {
         let generation = self
             .agy_generation(id)
@@ -961,14 +1055,14 @@ impl Store {
         };
         let session = &self.agy().sessions[&generation];
         if session.start_mode == Some(Access::Yolo) {
-            return if session.load_session {
+            return if session.load_session || session.session_resume {
                 choices.to_vec()
             } else {
                 vec![]
             };
         }
         let mut offered = session.options.available_access();
-        if session.load_session && !offered.contains(&Access::Yolo) {
+        if (session.load_session || session.session_resume) && !offered.contains(&Access::Yolo) {
             offered.push(Access::Yolo);
         }
         offered
@@ -998,7 +1092,7 @@ impl Store {
         }
         let session = &self.agy().sessions[&generation];
         if access == Access::Yolo || session.start_mode == Some(Access::Yolo) {
-            if !session.load_session {
+            if !session.load_session && !session.session_resume {
                 return Err(io::Error::other(
                     "This Antigravity CLI cannot reopen the session in another mode.",
                 ));
@@ -1181,39 +1275,123 @@ impl Store {
         self.changed.mark(Changed::THREADS);
     }
 
-    pub(super) fn antigravity_event(
-        &mut self,
-        Event { generation, event }: Event,
-    ) -> io::Result<()> {
-        if !self.agy().sessions.contains_key(&generation) {
-            return Ok(());
-        }
-        match event {
-            pipe::Event::Closed(reason) => self.antigravity_failed(generation, reason),
-            pipe::Event::Reply { id, result } => {
-                let session = self
-                    .agy_mut()
-                    .sessions
-                    .get_mut(&generation)
-                    .expect("active session");
-                if let Some(prompt) = session.prompts.remove(&id) {
-                    self.antigravity_finish(generation, id, prompt, result);
+    pub(super) fn antigravity_event(&mut self, event: Event) -> io::Result<()> {
+        match event.0 {
+            EventKind::Older {
+                owner,
+                load,
+                result,
+            } => {
+                if self.agy().history_loads.get(&owner) != Some(&load) {
                     return Ok(());
                 }
-                if session.pending.as_ref().is_none_or(|p| p.0 != id) {
+                self.agy_mut().history_loads.remove(&owner);
+                let Some(t) = self.transcripts.get_mut(&owner) else {
+                    return Ok(());
+                };
+                match result {
+                    Ok(page) => {
+                        t.prepend_history_page(page.items);
+                        t.cursor = page.cursor;
+                        t.loading = false;
+                        t.error = None;
+                    }
+                    Err(err) => {
+                        t.loading = false;
+                        t.error = Some(err);
+                    }
+                }
+                self.changed.transcript(&owner);
+                Ok(())
+            }
+            EventKind::Tail {
+                generation,
+                owner,
+                result,
+            } => {
+                let Some(session) = self.agy().sessions.get(&generation) else {
+                    return Ok(());
+                };
+                if session.owner.as_deref() != Some(owner.as_str())
+                    || session.local_history != LocalHistory::Pending
+                {
                     return Ok(());
                 }
-                let (_, pending, _) = session.pending.take().expect("matched request");
-                if let Err(e) = self.antigravity_reply(generation, pending, result) {
-                    self.antigravity_failed(generation, e.to_string());
+                match result {
+                    Ok(Some(page)) => {
+                        self.agy_mut().history_loads.remove(&owner);
+                        let acp_opened = self.agy().sessions[&generation].acp_opened;
+                        let t = self.transcripts.entry(owner.clone()).or_default();
+                        let previous = t.len();
+                        *t = Transcript::default();
+                        t.prepend_history_page(page.items);
+                        t.host_history_replaced(previous);
+                        t.cursor = page.cursor;
+                        t.usage = page.usage;
+                        t.loading = !acp_opened;
+                        t.error = None;
+                        self.agy_mut()
+                            .sessions
+                            .get_mut(&generation)
+                            .expect("active session")
+                            .local_history = LocalHistory::Loaded;
+                        self.changed.transcript(&owner);
+                        if acp_opened && let Err(e) = self.antigravity_after_open(generation) {
+                            self.antigravity_failed(generation, e.to_string());
+                        }
+                    }
+                    Ok(None) | Err(_) => {
+                        let session = self
+                            .agy_mut()
+                            .sessions
+                            .get_mut(&generation)
+                            .expect("active session");
+                        let acp_opened = session.acp_opened;
+                        let open_in_flight = matches!(session.pending, Some((_, Pending::Open, _)));
+                        session.local_history = if open_in_flight {
+                            LocalHistory::NeedsLoad
+                        } else {
+                            LocalHistory::Unavailable
+                        };
+                        if acp_opened && let Err(e) = self.antigravity_fallback_load(generation) {
+                            self.antigravity_failed(generation, e.to_string());
+                        }
+                    }
                 }
+                Ok(())
             }
-            pipe::Event::Update(params) => self.antigravity_update(generation, params),
-            pipe::Event::Permission { id, params } => {
-                self.antigravity_permission(generation, id, params)?
+            EventKind::Pipe { generation, event } => {
+                if !self.agy().sessions.contains_key(&generation) {
+                    return Ok(());
+                }
+                match event {
+                    pipe::Event::Closed(reason) => self.antigravity_failed(generation, reason),
+                    pipe::Event::Reply { id, result } => {
+                        let session = self
+                            .agy_mut()
+                            .sessions
+                            .get_mut(&generation)
+                            .expect("active session");
+                        if let Some(prompt) = session.prompts.remove(&id) {
+                            self.antigravity_finish(generation, id, prompt, result);
+                            return Ok(());
+                        }
+                        if session.pending.as_ref().is_none_or(|p| p.0 != id) {
+                            return Ok(());
+                        }
+                        let (_, pending, _) = session.pending.take().expect("matched request");
+                        if let Err(e) = self.antigravity_reply(generation, pending, result) {
+                            self.antigravity_failed(generation, e.to_string());
+                        }
+                    }
+                    pipe::Event::Update(params) => self.antigravity_update(generation, params),
+                    pipe::Event::Permission { id, params } => {
+                        self.antigravity_permission(generation, id, params)?
+                    }
+                }
+                Ok(())
             }
         }
-        Ok(())
     }
 
     fn antigravity_reply(
@@ -1247,6 +1425,8 @@ impl Store {
                 let load_session = agent_caps["loadSession"] == true;
                 let session_fork = agent_caps["sessionCapabilities"]["fork"].is_object()
                     || agent_caps["session_capabilities"]["fork"].is_object();
+                let session_resume = agent_caps["sessionCapabilities"]["resume"].is_object()
+                    || agent_caps["session_capabilities"]["resume"].is_object();
                 let owner = get_owner(self);
                 let resumed_images = owner.as_ref().is_some_and(|id| {
                     self.resume_sends.contains(id) && !self.draft_images(Some(id)).is_empty()
@@ -1260,6 +1440,7 @@ impl Store {
                 session.embedded_context = caps["embeddedContext"] == true;
                 session.system_prompt_append = system_prompt_append;
                 session.session_fork = session_fork;
+                session.session_resume = session_resume;
                 session.load_session = load_session;
                 session.image_input = images;
                 if !images
@@ -1301,21 +1482,35 @@ impl Store {
                     params["sessionId"] = json!(source);
                     "session/fork"
                 } else if let Some(id) = id.as_deref() {
-                    if !load_session {
-                        return Err(io::Error::other(
-                            "This Antigravity CLI cannot load saved sessions. Update agy and retry.",
-                        ));
-                    }
+                    let use_resume = session_resume
+                        && matches!(
+                            self.agy().sessions[&generation].local_history,
+                            LocalHistory::Pending | LocalHistory::Loaded
+                        );
                     params["sessionId"] = json!(native_id(id));
-                    // session/load streams history before it replies. Reset the old view once
-                    // the agent has confirmed it supports replay, so it cannot append duplicates.
-                    if let Some(t) = self.transcripts.get_mut(id) {
-                        let previous = t.len();
-                        *t = Transcript::default();
-                        t.loading = true;
-                        t.host_history_replaced(previous);
+                    if use_resume {
+                        "session/resume"
+                    } else {
+                        if !load_session {
+                            return Err(io::Error::other(
+                                "This Antigravity CLI cannot load saved sessions. Update agy and retry.",
+                            ));
+                        }
+                        self.agy_mut()
+                            .sessions
+                            .get_mut(&generation)
+                            .expect("active session")
+                            .local_history = LocalHistory::Unavailable;
+                        // session/load streams history before it replies. Reset the old view once
+                        // the agent has confirmed it supports replay, so it cannot append duplicates.
+                        if let Some(t) = self.transcripts.get_mut(id) {
+                            let previous = t.len();
+                            *t = Transcript::default();
+                            t.loading = true;
+                            t.host_history_replaced(previous);
+                        }
+                        "session/load"
                     }
-                    "session/load"
                 } else {
                     "session/new"
                 };
@@ -1342,25 +1537,13 @@ impl Store {
                         .credential
                         .bind_session(session.owner.as_deref().expect("open session"));
                 }
-                if let Some(mode) = session.start_mode
-                    && mode != Access::Yolo
-                    && session.options.access() != Some(mode)
-                {
-                    let native = session
-                        .owner
-                        .as_deref()
-                        .and_then(native_id)
-                        .expect("known session");
-                    let (method, params) = session.options.set_access(native, mode)
-                        .ok_or_else(|| io::Error::other("Antigravity does not offer the requested starting mode. Update agy and retry."))?;
-                    return self.antigravity_request(
-                        generation,
-                        Pending::StartMode(mode),
-                        method,
-                        params,
-                    );
+                session.acp_opened = true;
+                match session.local_history {
+                    LocalHistory::Pending => return Ok(()),
+                    LocalHistory::NeedsLoad => return self.antigravity_fallback_load(generation),
+                    LocalHistory::Unavailable | LocalHistory::Loaded => {}
                 }
-                self.antigravity_apply_start_options_or_ready(generation)?;
+                self.antigravity_after_open(generation)?;
             }
             Pending::Mode(access) | Pending::StartMode(access) => {
                 let session = self
@@ -1440,6 +1623,69 @@ impl Store {
         }
         self.changed.mark(Changed::THREADS);
         Ok(())
+    }
+
+    fn antigravity_after_open(&mut self, generation: i64) -> io::Result<()> {
+        let session = self
+            .agy_mut()
+            .sessions
+            .get_mut(&generation)
+            .expect("active session");
+        if let Some(mode) = session.start_mode
+            && mode != Access::Yolo
+            && session.options.access() != Some(mode)
+        {
+            let native = session
+                .owner
+                .as_deref()
+                .and_then(native_id)
+                .expect("known session");
+            let (method, params) = session.options.set_access(native, mode).ok_or_else(|| {
+                io::Error::other(
+                    "Antigravity does not offer the requested starting mode. Update agy and retry.",
+                )
+            })?;
+            return self.antigravity_request(generation, Pending::StartMode(mode), method, params);
+        }
+        self.antigravity_apply_start_options_or_ready(generation)
+    }
+
+    fn antigravity_fallback_load(&mut self, generation: i64) -> io::Result<()> {
+        let (owner, load_session, servers) = {
+            let session = self
+                .agy_mut()
+                .sessions
+                .get_mut(&generation)
+                .expect("active session");
+            session.local_history = LocalHistory::Unavailable;
+            session.acp_opened = false;
+            (
+                session.owner.clone().expect("open session"),
+                session.load_session,
+                session
+                    .worker_gateway
+                    .iter()
+                    .map(|gateway| gateway.config.clone())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        if !load_session {
+            return Err(io::Error::other(
+                "This Antigravity CLI cannot load saved sessions. Update agy and retry.",
+            ));
+        }
+        if let Some(t) = self.transcripts.get_mut(&owner) {
+            let previous = t.len();
+            *t = Transcript::default();
+            t.loading = true;
+            t.host_history_replaced(previous);
+        }
+        let params = json!({
+            "cwd": self.profile.project,
+            "mcpServers": servers,
+            "sessionId": native_id(&owner),
+        });
+        self.antigravity_request(generation, Pending::Open, "session/load", params)
     }
 
     fn antigravity_apply_start_options_or_ready(&mut self, generation: i64) -> io::Result<()> {
@@ -1704,8 +1950,12 @@ impl Store {
         else {
             return;
         };
-        let replay = matches!(session.pending, Some((_, Pending::Open, _)))
-            || session.first_prompt.is_some();
+        let opening = matches!(session.pending, Some((_, Pending::Open, _)));
+        if let Some((_, Pending::Open, deadline)) = &mut session.pending {
+            // Large session/load replays stay alive as long as chunks keep streaming.
+            *deadline = Instant::now() + CONTROL_TIMEOUT;
+        }
+        let replay = opening || session.first_prompt.is_some();
         match update {
             wire::Update::Options(value) => {
                 session.options.apply(&value);
@@ -1756,7 +2006,11 @@ impl Store {
                     && (replay || t.active_turn().is_some())
                 {
                     stream.observe(t, update, replay);
-                    self.changed.transcript(&id);
+                    // Buffer session/load replay chunks until Pending::Open completes
+                    // so host projection does not re-serialize O(M^2) frames mid-load.
+                    if !opening {
+                        self.changed.transcript(&id);
+                    }
                     true
                 } else {
                     false

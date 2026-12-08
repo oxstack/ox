@@ -1,7 +1,7 @@
 //! Data displayed by a transcript, independent of the CLI that produced it.
 use serde::Deserialize;
 
-#[derive(Clone, Debug, Deserialize, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, serde::Serialize)]
 pub struct Content {
     pub text: Option<String>,
     pub path: Option<String>,
@@ -18,7 +18,7 @@ fn patch_text<'de, D: serde::Deserializer<'de>>(d: D) -> Result<std::sync::Arc<s
     String::deserialize(d).map(Into::into)
 }
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Item {
     UserMessage {
         content: Vec<Content>,

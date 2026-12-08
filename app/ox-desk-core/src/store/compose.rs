@@ -928,6 +928,8 @@ impl Store {
         t.loading = false;
         t.active_turn = None;
         t.error = None;
+        t.clear_cursors();
+        t.before_resume.clear();
         self.ended_threads.insert(id.into());
         // A Read, Resume or History still in flight must not reopen the thread when its
         // reply lands after the End: a sibling keeps this scope's runtime up, so nothing

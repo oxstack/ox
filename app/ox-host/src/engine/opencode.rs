@@ -159,10 +159,14 @@ impl Worker<'_> {
         let owner = &self.owner;
         match cmd {
             Command::Select(id) => {
-                self.refresh(id.parse().map_err(|_| Error::UnknownSession)?, false)?
+                let id = id.parse().map_err(|_| Error::UnknownSession)?;
+                if !self.cached.contains_key(&id) || self.active.contains(&id) {
+                    self.refresh(id, false)?;
+                }
             }
             Command::LoadOlder(id) => {
-                self.refresh(id.parse().map_err(|_| Error::UnknownSession)?, true)?
+                let id = id.parse().map_err(|_| Error::UnknownSession)?;
+                self.load_older(id)?;
             }
             Command::Reserve(title, access) => {
                 let id = Uuid::new_v4();
@@ -333,6 +337,35 @@ impl Worker<'_> {
             },
         );
         Ok(disconnected)
+    }
+
+    /// Page older OpenCode messages directly from the cached cursor without
+    /// re-fetching the newest 50 messages, status, and pending asks.
+    fn load_older(&mut self, id: Uuid) -> Result<(), Error> {
+        let Some(cached) = self.cached.get(&id) else {
+            return self.refresh(id, true);
+        };
+        let Some(cursor) = cached.before.clone() else {
+            return Ok(());
+        };
+        let page = self.runtime.history(&self.owner, id, 50, Some(&cursor))?;
+        let cached = self.cached.get_mut(&id).expect("cached session");
+        if !page.transcript.items.is_empty() {
+            cached.timeline.items.splice(..0, page.transcript.items);
+        }
+        cached.before = page.before;
+        cached.timeline.detail["older"] = serde_json::json!(cached.before.is_some());
+        let sequence = self
+            .runtime
+            .receipt(&self.owner, id)?
+            .map(|receipt| receipt.sequence);
+        (self.deliver)(Event::Snapshot {
+            session: Box::new(cached.session.clone()),
+            transcript: cached.timeline.clone(),
+            asks: cached.asks.clone(),
+            sequence,
+        });
+        Ok(())
     }
 
     fn refresh(&mut self, id: Uuid, older: bool) -> Result<(), Error> {

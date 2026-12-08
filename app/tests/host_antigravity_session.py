@@ -242,7 +242,7 @@ def switch_yolo(root, host, helper, log):
     install_fixture(root, "agy", "antigravity-acp.py")
     route = scope(root, "antigravity")
     marker = root / "expect-yolo"
-    with session_host(root / "bin/ox-host", root, env, log), closing(Client(env["OX_HOST_SOCKET"])) as phone:
+    with session_host(root / "bin/ox-host", root, env, log), closing(Client(env["OX_HOST_SOCKET"], version=4)) as phone:
         ready(phone, route)
         phone.act(route, "start", {"send_text": [None, "Start permission mode test"]})
         session = response(phone, "start", {"opened"})["thread"]
@@ -298,7 +298,7 @@ def steer(root, host, helper, log):
     env = setup(root, host, helper)
     install_fixture(root, "agy", "antigravity-acp.py")
     route = scope(root, "antigravity")
-    with session_host(root / "bin/ox-host", root, env, log), closing(Client(env["OX_HOST_SOCKET"])) as phone:
+    with session_host(root / "bin/ox-host", root, env, log), closing(Client(env["OX_HOST_SOCKET"], version=4)) as phone:
         phone.send(type="surface", surface="phone")
         ready(phone, route)
         phone.act(route, "start", {"send_images": [None, "Start the steering test", [UPLOAD]]})
@@ -691,6 +691,87 @@ for line in sys.stdin:
     print("PASS: inconclusive Claude startup fails over before sending to the pinned Antigravity backup")
 
 
+def tail_pagination_and_resume(root, host, helper, log):
+    env = setup(root, host, helper)
+    app_data = root / "antigravity-data"
+    env["ANTIGRAVITY_APP_DATA_DIR"] = str(app_data)
+    install_fixture(root, "agy", "antigravity-acp.py")
+    route = scope(root, "antigravity")
+    frames_path = root / "agy.jsonl"
+    with session_host(root / "bin/ox-host", root, env, log), closing(Client(env["OX_HOST_SOCKET"], version=4)) as phone:
+        ready(phone, route)
+        phone.act(route, "start", {"send_text": [None, "Start permission mode test"]})
+        session = response(phone, "start", {"opened"})["thread"]
+        finished(phone, session)
+        phone.act(route, "end", {"end_session": session})
+        response(phone, "end", {"ack"})
+
+        native = session.removeprefix("antigravity:")
+        log_path = app_data / "brain" / native / ".system_generated" / "logs" / "transcript.jsonl"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        padding = "p" * (180 * 1024)
+        records = []
+        for turn in range(4):
+            base = turn * 2
+            records.append({
+                "step_index": base,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "content": f"<USER_REQUEST>\nTurn {turn} question\n</USER_REQUEST>",
+            })
+            records.append({
+                "step_index": base + 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": f"Turn {turn} answer {padding}",
+            })
+        log_path.write_text("\n".join(json.dumps(r) for r in records) + "\n")
+
+        frames_path.write_text("")
+        phone.act(route, "reopen", {"select_thread": session})
+        response(phone, "reopen", {"ack"})
+        phone.until(lambda f: (t := timeline_detail(f, session)) and t.get("ready") and not t.get("loading"))
+        state = snapshot(phone, route)
+        timeline = state["transcripts"][session]
+        assert timeline["detail"]["older"] is True, timeline["detail"]
+        initial_users = texts(timeline, "user")
+        assert "Turn 3 question" in initial_users and "Turn 0 question" not in initial_users, initial_users
+
+        # Page backward until the beginning of the conversation, verifying Change::Earlier.
+        saw_earlier = False
+        for step in range(4):
+            phone.act(route, f"older-{step}", {"load_older": session})
+            response(phone, f"older-{step}", {"ack"})
+            delta = phone.until(lambda f: any(
+                c.get("kind") == "earlier" and c.get("thread") == session
+                for c in f.get("changes", [])
+            ))
+            assert not any(c.get("kind") == "transcript" for c in delta.get("changes", [])), delta
+            saw_earlier = True
+            state = snapshot(phone, route)
+            if not state["transcripts"][session]["detail"]["older"]:
+                break
+        assert saw_earlier
+        full = state["transcripts"][session]
+        assert full["detail"]["older"] is False, full["detail"]
+        assert texts(full, "user") == [f"Turn {i} question" for i in range(4)], texts(full, "user")
+
+        # Live follow-up prompt still works cleanly after session/resume.
+        phone.act(route, "follow-up", {"send_text": [session, "Start with system prompt"]})
+        response(phone, "follow-up", {"ack"})
+        finished(phone, session)
+        after = snapshot(phone, route)["transcripts"][session]
+        assert texts(after, "user")[-1] == "Start with system prompt", texts(after, "user")
+        assert texts(after, "assistant")[-1] == "YOLO fixture response", texts(after, "assistant")
+
+    reopen_frames = [json.loads(line) for line in frames_path.read_text().splitlines() if line.strip()]
+    reopen_methods = [frame["method"] for frame in reopen_frames if "method" in frame]
+    assert "session/resume" in reopen_methods and "session/load" not in reopen_methods, reopen_methods
+    print("PASS: Antigravity reopens tail-first via transcript.jsonl + session/resume and pages older turns with Change::Earlier")
+
+
 def check(test, *paths):
     with tempfile.TemporaryDirectory(prefix="ox-host-agy-", dir="/tmp") as tmp:
         root = Path(tmp).resolve()
@@ -712,6 +793,7 @@ if __name__ == "__main__":
         raise SystemExit("Usage: host_antigravity_session.py OX_HOST OX [LINUX_AGY]")
     paths = [Path(value).resolve(strict=True) for value in sys.argv[1:]]
     check(run, *paths[:2])
+    check(tail_pagination_and_resume, *paths[:2])
     check(worker_launch, *paths[:2])
     check(antigravity_worker_and_system_prompt, *paths[:2])
     check(routine_claude_failover_to_antigravity_backup, *paths[:2])

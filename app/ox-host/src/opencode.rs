@@ -47,6 +47,7 @@ pub enum Error {
     OwnerMismatch,
     InvalidInput(&'static str),
     InvalidResponse(&'static str),
+    ResponseTooLarge,
     NativeStatus {
         operation: &'static str,
         status: StatusCode,
@@ -71,6 +72,9 @@ impl fmt::Display for Error {
                 out.write_str("OpenCode session belongs to another host, project, or billing route")
             }
             Self::InvalidInput(detail) | Self::InvalidResponse(detail) => out.write_str(detail),
+            Self::ResponseTooLarge => {
+                out.write_str("OpenCode JSON response exceeds the host transport limit")
+            }
             Self::NativeStatus { operation, status } => {
                 write!(out, "OpenCode could not {operation} (HTTP {status})")
             }
@@ -921,9 +925,7 @@ fn read_json<T: DeserializeOwned>(response: Response, operation: &'static str) -
         .take((MAX_WIRE_BYTES + 1) as u64)
         .read_to_end(&mut body)?;
     if body.len() > MAX_WIRE_BYTES {
-        return Err(Error::InvalidResponse(
-            "OpenCode JSON response exceeds the host transport limit",
-        ));
+        return Err(Error::ResponseTooLarge);
     }
     serde_json::from_slice(&body).map_err(|_| Error::IncompatibleReply(operation))
 }

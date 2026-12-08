@@ -72,6 +72,7 @@ struct Pending {
     access: Option<String>,
     sending: Option<Option<String>>,
     submitted: Option<String>,
+    loading_older: Option<String>,
     /// The worker or peer notice this send delivers, acknowledged when it finishes.
     notice: Option<u64>,
     /// The memory brief a new session's first turn carries.
@@ -386,6 +387,7 @@ impl Store {
             access: None,
             sending: None,
             submitted,
+            loading_older: None,
             notice: None,
             attachment: None,
         };
@@ -410,7 +412,17 @@ impl Store {
                 }
                 Action::OpenCatalogRow(row) => Command::Select(row.id),
                 Action::SelectThread(id) => Command::Select(id),
-                Action::LoadOlder(id) => Command::LoadOlder(id),
+                Action::LoadOlder(id) => {
+                    if self.catalog.get(&id).is_some()
+                        && self
+                            .transcript(&id)
+                            .is_some_and(|t| t.loading || !t.has_older())
+                    {
+                        return Ok(());
+                    }
+                    pending.loading_older = Some(id.clone());
+                    Command::LoadOlder(id)
+                }
                 Action::Stop(id) => {
                     let sequence =
                         self.opencode().sequences.get(&id).copied().ok_or_else(|| {
@@ -521,6 +533,10 @@ impl Store {
             pending.notice = self.worker_notice_id();
             self.opencode_send_changed(owner.as_deref());
         }
+        if let Some(id) = &pending.loading_older {
+            self.mark_loading(id);
+            self.changed.transcript(id);
+        }
         if let Some(id) = &pending.access {
             self.changed.transcript(id);
         }
@@ -603,6 +619,13 @@ impl Store {
                     self.opencode_mut().closing.remove(&key);
                     self.complete_move_writer_release(&id, result.map(|_| ()));
                 } else if let Some(pending) = self.opencode_mut().pending.remove(&key) {
+                    if let Some(id) = &pending.loading_older
+                        && let Some(t) = self.transcripts.get_mut(id)
+                        && t.loading
+                    {
+                        t.loading = false;
+                        self.changed.transcript(id);
+                    }
                     if let Some(id) = &pending.access {
                         self.changed.transcript(id);
                         if key.starts_with(HOST_KEY)
@@ -934,39 +957,68 @@ impl Store {
                     .iter()
                     .zip(&timeline.items)
                     .all(|(a, b)| a.id == b.id && a.turn == b.turn);
-            let old_len = t.len();
-            if !same_order {
-                *t = Transcript::default();
-                self.changed.replace_transcript(&id);
-            }
-            for (index, item) in timeline.items.iter().enumerate() {
-                if !same_order || old.items.get(index) != Some(item) {
-                    let mut update = item.clone();
-                    // A moved session's first turn carried the conversation it
-                    // continues, which the moved history above it already shows.
-                    if moved
-                        && update.role == "user"
-                        && let Some((_, request)) = crate::handoff::split_claude_turn(&update.text)
-                    {
-                        let request = request.to_owned();
-                        update.detail = json!(crate::transcript::item::Item::UserMessage {
-                            content: vec![crate::transcript::item::Content {
-                                text: Some(request.clone()),
-                                path: None,
-                            }],
-                        });
-                        update.text = request;
-                    }
-                    let key = crate::transcript::ItemKey {
-                        turn: update.turn.clone(),
-                        item: update.id.clone(),
-                    };
-                    update.revision = t.entry(&key).map_or(1, |old| old.revision + 1);
-                    replica::apply_item(t, update)?;
+            let prepended =
+                if !same_order && !old.items.is_empty() && timeline.items.len() > old.items.len() {
+                    let added = timeline.items.len() - old.items.len();
+                    timeline.items[added..]
+                        .iter()
+                        .zip(&old.items)
+                        .all(|(a, b)| a.id == b.id && a.turn == b.turn)
+                        .then_some(added)
+                } else {
+                    None
+                };
+            let prepare = |item: &crate::host_protocol::TimelineItem, t: &Transcript| {
+                let mut update = item.clone();
+                // A moved session's first turn carried the conversation it
+                // continues, which the moved history above it already shows.
+                if moved
+                    && update.role == "user"
+                    && let Some((_, request)) = crate::handoff::split_claude_turn(&update.text)
+                {
+                    let request = request.to_owned();
+                    update.detail = json!(crate::transcript::item::Item::UserMessage {
+                        content: vec![crate::transcript::item::Content {
+                            text: Some(request.clone()),
+                            path: None,
+                        }],
+                    });
+                    update.text = request;
                 }
-            }
-            if !same_order {
-                t.host_history_replaced(old_len);
+                let key = crate::transcript::ItemKey {
+                    turn: update.turn.clone(),
+                    item: update.id.clone(),
+                };
+                update.revision = t.entry(&key).map_or(1, |old| old.revision + 1);
+                update
+            };
+            if let Some(added) = prepended {
+                let earlier: Vec<_> = timeline.items[..added]
+                    .iter()
+                    .map(|item| prepare(item, t))
+                    .collect();
+                replica::prepend_items(t, earlier)?;
+                for (index, item) in timeline.items[added..].iter().enumerate() {
+                    if old.items.get(index) != Some(item) {
+                        let update = prepare(item, t);
+                        replica::apply_item(t, update)?;
+                    }
+                }
+            } else {
+                let old_len = t.len();
+                if !same_order {
+                    *t = Transcript::default();
+                    self.changed.replace_transcript(&id);
+                }
+                for (index, item) in timeline.items.iter().enumerate() {
+                    if !same_order || old.items.get(index) != Some(item) {
+                        let update = prepare(item, t);
+                        replica::apply_item(t, update)?;
+                    }
+                }
+                if !same_order {
+                    t.host_history_replaced(old_len);
+                }
             }
             replica::apply_meta(t, timeline.detail.clone());
             t.last_result = last_result;
@@ -1604,5 +1656,110 @@ mod tests {
             Some("OpenCode reported a turn failure.")
         );
         assert_eq!(store.host_snapshot(&scope).sessions[0].status, "failed");
+    }
+
+    #[test]
+    fn load_older_emits_incremental_earlier_changes_and_guards_duplicates() {
+        let (mut store, scope, commands) = fixture();
+        let make_item = |turn: &str, id: &str, text: &str| TimelineItem {
+            turn: turn.into(),
+            id: id.into(),
+            role: "assistant".into(),
+            text: text.into(),
+            detail: json!({"update": false}),
+            revision: 1,
+        };
+        let snapshot = |items: Vec<TimelineItem>, older: bool| Event::Snapshot {
+            session: Box::new(SessionView {
+                id: "thread".into(),
+                title: "Session".into(),
+                status: "idle".into(),
+                parent: None,
+                updated_at: 1,
+                capabilities: vec![],
+                detail: json!({"owned": true}),
+            }),
+            transcript: Timeline {
+                items,
+                detail: json!({"active": null, "ready": true, "loading": false, "older": older}),
+                ..Timeline::default()
+            },
+            asks: vec![],
+            sequence: None,
+        };
+
+        // Initial tail snapshot (newest page)
+        let t3 = make_item("t3", "m3", "newest");
+        store
+            .opencode_event(snapshot(vec![t3.clone()], true))
+            .unwrap();
+        let _ = std::mem::take(&mut store.changed);
+        let mut projected = store.host_snapshot(&scope);
+
+        // Dispatch LoadOlder twice while in flight; only one Command::LoadOlder should queue.
+        store
+            .dispatch_opencode("k1", Action::LoadOlder("thread".into()))
+            .unwrap();
+        assert!(store.transcript("thread").unwrap().is_loading());
+        store
+            .dispatch_opencode("k2", Action::LoadOlder("thread".into()))
+            .unwrap();
+        assert!(
+            matches!(commands.try_recv(), Ok((k, Command::LoadOlder(id))) if k == "k1" && id == "thread")
+        );
+        assert!(
+            commands.try_recv().is_err(),
+            "duplicate LoadOlder must be suppressed while loading"
+        );
+
+        // Page 1 arrives: must project as Change::Earlier, NOT Change::Transcript, and increment prepended.
+        let t2 = make_item("t2", "m2", "middle");
+        store
+            .opencode_event(snapshot(vec![t2.clone(), t3.clone()], true))
+            .unwrap();
+        store
+            .opencode_event(Event::Finished {
+                key: "k1".into(),
+                result: Ok(None),
+            })
+            .unwrap();
+        let changed = std::mem::take(&mut store.changed);
+        let changes = store.host_project(&scope, &changed, &mut projected);
+        assert!(
+            changes.iter().any(|c| matches!(c, crate::host_protocol::Change::Earlier { thread, items } if thread == "thread" && items.len() == 1 && items[0].id == "m2")),
+            "expected Change::Earlier for page 1, got: {changes:?}"
+        );
+        assert!(
+            !changes
+                .iter()
+                .any(|c| matches!(c, crate::host_protocol::Change::Transcript { .. })),
+            "must not emit full Change::Transcript on LoadOlder"
+        );
+        let prepended_1 = store.transcript("thread").unwrap().prepended();
+        assert_eq!(prepended_1, 1);
+
+        // Page 2 arrives: prepended must increase monotonically so scroll anchoring never jumps.
+        store
+            .dispatch_opencode("k3", Action::LoadOlder("thread".into()))
+            .unwrap();
+        assert!(matches!(commands.try_recv(), Ok((k, Command::LoadOlder(_))) if k == "k3"));
+        let t1 = make_item("t1", "m1", "oldest");
+        store
+            .opencode_event(snapshot(vec![t1, t2, t3], false))
+            .unwrap();
+        store
+            .opencode_event(Event::Finished {
+                key: "k3".into(),
+                result: Ok(None),
+            })
+            .unwrap();
+        let changed = std::mem::take(&mut store.changed);
+        let changes = store.host_project(&scope, &changed, &mut projected);
+        assert!(
+            changes.iter().any(|c| matches!(c, crate::host_protocol::Change::Earlier { thread, items } if thread == "thread" && items.len() == 1 && items[0].id == "m1")),
+            "expected Change::Earlier for page 2, got: {changes:?}"
+        );
+        assert_eq!(store.transcript("thread").unwrap().prepended(), 2);
+        assert!(!store.transcript("thread").unwrap().has_older());
     }
 }

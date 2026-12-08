@@ -154,6 +154,7 @@ impl Transcript {
             order: self.order.clone(),
             entries: self.entries.clone(),
             front: self.front,
+            cursor: self.cursor.clone(),
             ready: true,
             verified: true,
             items: std::sync::Mutex::new(log),
@@ -336,6 +337,10 @@ impl Transcript {
         Ok(())
     }
 
+    pub(crate) fn clear_cursors(&mut self) {
+        self.cursors.clear();
+    }
+
     pub(crate) fn add_history(&mut self, mut page: TurnPage) -> io::Result<()> {
         if self.guardian_review {
             for row in page.data.iter_mut().flat_map(|turn| &mut turn.items) {
@@ -463,6 +468,71 @@ impl Transcript {
                 io::ErrorKind::InvalidData,
                 "Codex repeated a history cursor",
             ));
+        }
+        Ok(())
+    }
+
+    /// Merge a fresh newest-first tail page into a natively-held live thread
+    /// without discarding older pages the user already paged in. Falls back to
+    /// replacing the transcript only if the new tail no longer overlaps any
+    /// loaded turn and older pages still exist behind it (avoiding a silent gap).
+    pub(crate) fn merge_native_tail(&mut self, mut page: TurnPage) -> io::Result<()> {
+        if self.guardian_review {
+            for row in page.data.iter_mut().flat_map(|turn| &mut turn.items) {
+                crate::codex::guardian::format_decision(&mut row.item);
+            }
+        }
+        let overlaps = page.data.iter().any(|turn| {
+            self.entries.keys().any(|key| key.turn == turn.id)
+                || self.reviews.get(&turn.id).is_some()
+        });
+        if !overlaps && !self.entries.is_empty() && page.next_cursor.is_some() {
+            let guardian = self.guardian_review;
+            let native_live = self.native_live;
+            let native_next = self.native_next;
+            let read_updated = self.read_updated;
+            let loaded_updated = self.loaded_updated;
+            let old_len = self.len();
+            *self = Self::default();
+            self.guardian_review = guardian;
+            self.native_live = native_live;
+            self.native_next = native_next;
+            self.read_updated = read_updated;
+            self.loaded_updated = loaded_updated;
+            self.verified = true;
+            self.add_history(page)?;
+            self.host_history_replaced(old_len);
+            return Ok(());
+        }
+        self.loading = false;
+        self.ready = true;
+        self.error = None;
+        self.active_turn = page
+            .data
+            .iter()
+            .find(|t| t.status == "inProgress")
+            .map(|t| t.id.clone());
+        for turn in page.data.into_iter().rev() {
+            self.reviews.turn(&turn.id, false);
+            for row in turn.items {
+                if row.item.is_blank_reasoning() {
+                    continue;
+                }
+                let key = ItemKey {
+                    turn: turn.id.clone(),
+                    item: row.id.clone(),
+                };
+                if self
+                    .entries
+                    .get(&key)
+                    .is_some_and(|old| old.item == row.item)
+                {
+                    continue;
+                }
+                // Treat each polled item as an authoritative snapshot so changed
+                // content in an inProgress turn replaces the prior entry in place.
+                self.observe_item(turn.id.clone(), row.id, row.item, true, None);
+            }
         }
         Ok(())
     }
@@ -1185,6 +1255,95 @@ mod tests {
             } if command == "cargo test"
                 && status == "completed"
                 && aggregated_output.as_deref() == Some("ok\n")
+        ));
+    }
+
+    #[test]
+    fn merge_native_tail_preserves_older_pages_and_updates_tail_incrementally() {
+        use crate::codex::{
+            history::{Turn, TurnPage},
+            items::ThreadItem,
+        };
+        let msg = |id: &str, text: &str| ThreadItem {
+            id: id.into(),
+            item: Item::AgentMessage {
+                text: text.into(),
+                is_update: false,
+            },
+            questions: vec![],
+        };
+        let mut t = Transcript::default();
+        t.add_history(TurnPage {
+            data: vec![Turn {
+                id: "t2".into(),
+                status: "inProgress".into(),
+                items: vec![msg("m2", "working")],
+            }],
+            next_cursor: Some("c1".into()),
+        })
+        .unwrap();
+        // User scrolls up and pages in t1.
+        t.add_history(TurnPage {
+            data: vec![Turn {
+                id: "t1".into(),
+                status: "completed".into(),
+                items: vec![msg("m1", "earlier")],
+            }],
+            next_cursor: Some("c0".into()),
+        })
+        .unwrap();
+        assert_eq!(t.prepended(), 1);
+        assert_eq!(t.older_cursor(), Some("c0"));
+
+        // Native live refresh arrives while t2 is still inProgress with updated text.
+        t.merge_native_tail(TurnPage {
+            data: vec![Turn {
+                id: "t2".into(),
+                status: "inProgress".into(),
+                items: vec![msg("m2", "working harder")],
+            }],
+            next_cursor: Some("c1".into()),
+        })
+        .unwrap();
+        assert_eq!(t.active_turn(), Some("t2"));
+        assert!(matches!(
+            &t.entry(&ItemKey { turn: "t2".into(), item: "m2".into() }).unwrap().item,
+            Item::AgentMessage { text, .. } if text == "working harder"
+        ));
+
+        // Next refresh completes t2 and appends brand-new t3.
+        t.merge_native_tail(TurnPage {
+            data: vec![
+                Turn {
+                    id: "t3".into(),
+                    status: "completed".into(),
+                    items: vec![msg("m3", "newest")],
+                },
+                Turn {
+                    id: "t2".into(),
+                    status: "completed".into(),
+                    items: vec![msg("m2", "done")],
+                },
+            ],
+            next_cursor: Some("c1".into()),
+        })
+        .unwrap();
+
+        assert_eq!(t.len(), 3);
+        assert_eq!(t.prepended(), 1);
+        assert_eq!(t.older_cursor(), Some("c0"));
+        assert!(t.active_turn().is_none());
+        assert!(matches!(
+            &t.entry(&ItemKey { turn: "t1".into(), item: "m1".into() }).unwrap().item,
+            Item::AgentMessage { text, .. } if text == "earlier"
+        ));
+        assert!(matches!(
+            &t.entry(&ItemKey { turn: "t2".into(), item: "m2".into() }).unwrap().item,
+            Item::AgentMessage { text, .. } if text == "done"
+        ));
+        assert!(matches!(
+            &t.entry(&ItemKey { turn: "t3".into(), item: "m3".into() }).unwrap().item,
+            Item::AgentMessage { text, .. } if text == "newest"
         ));
     }
 }

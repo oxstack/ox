@@ -2,9 +2,11 @@
 # Platform terminal handoff forwards the environment. It never opens Codex files.
 [legacy_wire]
 
-# Stock Claude Code has no catalog/history RPC. Read its project session JSONL
-# only to list or replay conversations; resume and fork must use stock Claude.
+# Stock Claude Code has no catalog/history RPC, and Antigravity's ACP `session/load`
+# replays full history without pagination. Read their local JSONL transcripts only
+# in read-only mode; live sessions, resume, and fork must use the official CLI/ACP.
 [stock_read_only]
 "claude/catalog.rs" = "selected Claude profiles: projects/<project>/<session UUID>.jsonl"
 "claude/catalog/history.rs" = "selected session and its linked subagent journals"
 "claude/catalog/sidecars.rs" = "subagent metadata linking journal files to agent tool calls"
+"store/antigravity/history.rs" = "documented Antigravity transcript.jsonl for tail-first pagination"

@@ -443,7 +443,7 @@ fn content_text(content: &Value) -> Option<&str> {
     }
 }
 
-fn checklist(items: &Value, field: &str) -> Option<String> {
+pub(super) fn checklist(items: &Value, field: &str) -> Option<String> {
     Some(
         items
             .as_array()?
@@ -639,12 +639,28 @@ fn file_change(part: &Value, locations: &Value) -> Option<FileChange> {
         return None;
     }
     let path = part["path"].as_str()?;
+    let old = part["oldText"].as_str();
+    let new = part["newText"].as_str()?;
+    let line = locations
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|location| old.is_some() && location["path"] == path)
+        .find_map(|location| location["line"].as_u64())
+        .unwrap_or(1);
+    diff_change(path, old, new, line)
+}
+
+pub(super) fn diff_change(
+    path: &str,
+    old: Option<&str>,
+    new: &str,
+    line: u64,
+) -> Option<FileChange> {
     // Keep provider-controlled filenames from impersonating patch headers.
     if path.is_empty() || path.contains(['\n', '\r', '\t', '\0']) {
         return None;
     }
-    let old = part["oldText"].as_str();
-    let new = part["newText"].as_str()?;
     if old == Some(new) {
         return None;
     }
@@ -667,14 +683,7 @@ fn file_change(part: &Value, locations: &Value) -> Option<FileChange> {
     let new_end = new_lines.len() - after;
     let old_count = old_end - before;
     let new_count = new_end - before;
-    let line = locations
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|location| old.is_some() && location["path"] == path)
-        .find_map(|location| location["line"].as_u64())
-        .unwrap_or(1)
-        .max(1);
+    let line = line.max(1);
     let hunk_start = |count| {
         line.saturating_add(before as u64)
             .saturating_sub(u64::from(count == 0))

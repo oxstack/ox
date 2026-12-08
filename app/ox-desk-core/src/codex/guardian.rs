@@ -11,11 +11,14 @@ use crate::transcript::item::{Content, Item};
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     fs::File,
-    io::{self, BufReader},
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
     path::Path,
 };
+
+const TAIL_BYTES: u64 = 512 * 1024;
+const SCAN_BUF: usize = 8 * 1024;
 
 pub(crate) const CURSOR_PREFIX: &str = "ox:guardian:before:";
 
@@ -219,41 +222,77 @@ impl Message {
     }
 }
 
-pub(super) fn journal_page(thread: &Value, before: Option<&str>) -> io::Result<TurnPage> {
-    let id = thread["id"]
-        .as_str()
-        .ok_or_else(|| io::Error::other("Guardian thread ID is unavailable"))?;
-    let path = thread["path"]
-        .as_str()
-        .map(Path::new)
-        .filter(|p| p.is_absolute())
-        .ok_or_else(|| io::Error::other("Codex did not provide the Guardian rollout path"))?;
-    if !path.metadata()?.is_file() {
-        return Err(io::Error::other("Guardian rollout is not a file"));
+enum GuardianEvent {
+    TaskStarted(String),
+    ItemCompleted { turn_id: String, item: ThreadItem },
+    TaskComplete(String),
+    TurnAborted(String),
+}
+
+impl GuardianEvent {
+    fn turn_id(&self) -> &str {
+        match self {
+            Self::TaskStarted(id)
+            | Self::ItemCompleted { turn_id: id, .. }
+            | Self::TaskComplete(id)
+            | Self::TurnAborted(id) => id,
+        }
     }
-    let file = File::open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(io::Error::other("Guardian rollout is not a file"));
+}
+
+/// Find a clean `\n` line boundary strictly before `end` and at or after `floor`,
+/// stepping back by at least `window` bytes (doubling if a single line is wider).
+fn chunk_start(file: &mut File, floor: u64, end: u64, window: u64) -> io::Result<u64> {
+    if end.saturating_sub(floor) <= window {
+        return Ok(floor);
     }
-    let mut json = serde_json::Deserializer::from_reader(BufReader::new(file));
-    let header = Record::<Header>::deserialize(&mut json)?;
-    if header.kind != "session_meta"
-        || header.payload.id != id
-        || !guardian_source(
-            &header.payload.source,
-            header.payload.thread_source.as_deref(),
-        )
-    {
-        return Err(io::Error::other(
-            "Guardian rollout identity does not match the requested thread",
-        ));
+    let mut span = window.max(1);
+    let mut scanned_to = end;
+    let mut buf = [0u8; SCAN_BUF];
+    loop {
+        let probe = end.saturating_sub(span).max(floor);
+        if probe <= floor {
+            return Ok(floor);
+        }
+        file.seek(SeekFrom::Start(probe))?;
+        let mut pos = probe;
+        let limit = scanned_to;
+        while pos < limit {
+            let want = ((limit - pos) as usize).min(buf.len());
+            let read = file.read(&mut buf[..want])?;
+            if read == 0 {
+                break;
+            }
+            if let Some(nl) = buf[..read].iter().position(|byte| *byte == b'\n') {
+                let candidate = pos + nl as u64 + 1;
+                if candidate < end {
+                    return Ok(candidate);
+                }
+            }
+            pos += read as u64;
+        }
+        scanned_to = probe;
+        span = span.saturating_mul(2);
     }
-    let mut recent: VecDeque<Turn> = VecDeque::new();
-    let mut found = before.is_none();
+}
+
+fn parse_guardian_range(
+    file: &mut File,
+    id: &str,
+    start: u64,
+    end: u64,
+    allow_eof: bool,
+) -> io::Result<Vec<GuardianEvent>> {
+    if start >= end {
+        return Ok(Vec::new());
+    }
+    file.seek(SeekFrom::Start(start))?;
+    let json = serde_json::Deserializer::from_reader(BufReader::new(file.take(end - start)));
+    let mut events = Vec::new();
     for record in json.into_iter::<Record<Payload>>() {
         let record = match record {
             Ok(record) => record,
-            Err(error) if error.is_eof() => break, // The writer can still be finishing its last record.
+            Err(error) if allow_eof && error.is_eof() => break, // The writer can still be finishing its last record.
             Err(error) => return Err(error.into()),
         };
         if record.kind != "event_msg" {
@@ -270,20 +309,129 @@ pub(super) fn journal_page(thread: &Value, before: Option<&str>) -> io::Result<T
                         && attribution.turn_id.as_deref() == Some(&turn_id)
                 }) =>
             {
+                events.push(GuardianEvent::TaskStarted(turn_id));
+            }
+            Some("item_completed") if event.thread_id.as_deref() == Some(id) => {
+                if let Some(item) = event.item.and_then(Message::into_item) {
+                    events.push(GuardianEvent::ItemCompleted { turn_id, item });
+                }
+            }
+            Some("task_complete") => {
+                events.push(GuardianEvent::TaskComplete(turn_id));
+            }
+            Some("turn_aborted") => {
+                events.push(GuardianEvent::TurnAborted(turn_id));
+            }
+            _ => (),
+        }
+    }
+    Ok(events)
+}
+
+fn has_enough_turns(events: &[GuardianEvent], before: Option<&str>) -> bool {
+    let mut turns = HashSet::new();
+    let cutoff = match before {
+        None => events.len(),
+        Some(target) => {
+            let Some(pos) = events.iter().position(|e| {
+                matches!(
+                    e,
+                    GuardianEvent::TaskStarted(_) | GuardianEvent::ItemCompleted { .. }
+                ) && e.turn_id() == target
+            }) else {
+                return false;
+            };
+            pos
+        }
+    };
+    for event in &events[..cutoff] {
+        if matches!(
+            event,
+            GuardianEvent::TaskStarted(_) | GuardianEvent::ItemCompleted { .. }
+        ) {
+            turns.insert(event.turn_id());
+            if turns.len() > HISTORY_LIMIT {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub(super) fn journal_page(thread: &Value, before: Option<&str>) -> io::Result<TurnPage> {
+    let id = thread["id"]
+        .as_str()
+        .ok_or_else(|| io::Error::other("Guardian thread ID is unavailable"))?;
+    let path = thread["path"]
+        .as_str()
+        .map(Path::new)
+        .filter(|p| p.is_absolute())
+        .ok_or_else(|| io::Error::other("Codex did not provide the Guardian rollout path"))?;
+    if !path.metadata()?.is_file() {
+        return Err(io::Error::other("Guardian rollout is not a file"));
+    }
+    let mut file = File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::other("Guardian rollout is not a file"));
+    }
+    let file_len = meta.len();
+    let header_end = {
+        let mut reader = BufReader::new(&mut file);
+        let mut line = Vec::new();
+        let read = reader.read_until(b'\n', &mut line)?;
+        if read == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "Guardian rollout header is missing",
+            ));
+        }
+        let header: Record<Header> = serde_json::from_slice(&line)?;
+        if header.kind != "session_meta"
+            || header.payload.id != id
+            || !guardian_source(
+                &header.payload.source,
+                header.payload.thread_source.as_deref(),
+            )
+        {
+            return Err(io::Error::other(
+                "Guardian rollout identity does not match the requested thread",
+            ));
+        }
+        read as u64
+    };
+    // Read backward from EOF in bounded chunks until we have enough Guardian
+    // turns for this page (plus one extra to prove `more`), avoiding scanning
+    // multi-megabyte inherited prompt/reasoning prefixes.
+    let mut cur_end = file_len;
+    let mut collected: Vec<GuardianEvent> = Vec::new();
+    while cur_end > header_end {
+        let raw_start = chunk_start(&mut file, header_end, cur_end, TAIL_BYTES)?;
+        let allow_eof = cur_end == file_len;
+        let mut batch = parse_guardian_range(&mut file, id, raw_start, cur_end, allow_eof)?;
+        batch.append(&mut collected);
+        collected = batch;
+        cur_end = raw_start;
+        if has_enough_turns(&collected, before) {
+            break;
+        }
+    }
+    let mut recent: VecDeque<Turn> = VecDeque::new();
+    let mut found = before.is_none();
+    for event in collected {
+        match event {
+            GuardianEvent::TaskStarted(turn_id) => {
                 if Some(turn_id.as_str()) == before {
                     found = true;
                     break;
                 }
                 journal_turn(&mut recent, turn_id);
             }
-            Some("item_completed") if event.thread_id.as_deref() == Some(id) => {
+            GuardianEvent::ItemCompleted { turn_id, item } => {
                 if Some(turn_id.as_str()) == before {
                     found = true;
                     break;
                 }
-                let Some(item) = event.item.and_then(Message::into_item) else {
-                    continue;
-                };
                 let turn = journal_turn(&mut recent, turn_id);
                 if let Some(old) = turn.items.iter_mut().find(|old| old.id == item.id) {
                     *old = item;
@@ -291,17 +439,16 @@ pub(super) fn journal_page(thread: &Value, before: Option<&str>) -> io::Result<T
                     turn.items.push(item);
                 }
             }
-            Some("task_complete") => {
+            GuardianEvent::TaskComplete(turn_id) => {
                 if let Some(turn) = recent.iter_mut().rev().find(|turn| turn.id == turn_id) {
                     turn.status = "completed".into();
                 }
             }
-            Some("turn_aborted") => {
+            GuardianEvent::TurnAborted(turn_id) => {
                 if let Some(turn) = recent.iter_mut().rev().find(|turn| turn.id == turn_id) {
                     turn.status = "interrupted".into();
                 }
             }
-            _ => (),
         }
     }
     if !found {
@@ -502,5 +649,46 @@ mod tests {
         transcript.active_turn = None;
         transcript.ready = false;
         assert!(!transcript.empty_guardian_history());
+    }
+
+    #[test]
+    fn tail_chunking_reads_recent_pages_without_scanning_earlier_megabytes() {
+        let mut file = NamedTempFile::new().unwrap();
+        writeln!(file, "{}", header("review")).unwrap();
+        // Put >1 MiB of non-Guardian payload well before the newest HISTORY_LIMIT+2 turns,
+        // including an unparseable line deep in the earlier chunk to prove the initial
+        // tail page never scans past the newest window.
+        writeln!(file, "{{not-json-but-before-tail-window").unwrap();
+        for _ in 0..4 {
+            writeln!(
+                file,
+                "{}",
+                json!({"type":"response_item","payload":{"type":"reasoning","encrypted_content":"z".repeat(300 * 1024)}})
+            )
+            .unwrap();
+        }
+        for n in 0..HISTORY_LIMIT + 2 {
+            let turn = format!("t{n}");
+            writeln!(
+                file,
+                "{}",
+                event(
+                    "review",
+                    &turn,
+                    json!({"type":"UserMessage","id":"q","content":[{"type":"text","text":format!("Q {n}")}]}),
+                )
+            )
+            .unwrap();
+            writeln!(
+                file,
+                "{}",
+                json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":turn}})
+            )
+            .unwrap();
+        }
+        let page = read(&file, None, json!([]));
+        assert_eq!(page.data.len(), HISTORY_LIMIT);
+        assert_eq!(page.data[0].id, format!("t{}", HISTORY_LIMIT + 1));
+        assert_eq!(page.next_cursor.as_deref(), Some("ox:guardian:before:t2"));
     }
 }
