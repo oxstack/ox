@@ -738,6 +738,8 @@ pub enum Server {
     },
     IdleUpdate {
         ready: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        busy: Option<String>,
     },
     Opened {
         id: String,

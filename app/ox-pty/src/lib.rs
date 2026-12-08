@@ -10,7 +10,11 @@ use std::{
     },
     path::PathBuf,
     process::{Child, Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 mod ghostty;
@@ -203,10 +207,79 @@ struct Display {
     observe_echo: bool,
 }
 
+struct ForegroundProbe {
+    leader: libc::pid_t,
+    master: File,
+}
+
+struct TerminalActivity {
+    interactive_shell: bool,
+    started: Instant,
+    last_io_ms: AtomicU64,
+    exited: AtomicBool,
+    foreground: Mutex<Option<ForegroundProbe>>,
+}
+
+impl TerminalActivity {
+    fn new(interactive_shell: bool) -> Self {
+        Self {
+            interactive_shell,
+            started: Instant::now(),
+            last_io_ms: AtomicU64::new(0),
+            exited: AtomicBool::new(false),
+            foreground: Mutex::new(None),
+        }
+    }
+
+    fn touch(&self) {
+        let now = self.started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        self.last_io_ms.store(now, Ordering::Relaxed);
+    }
+
+    fn is_busy(&self, idle_grace: Duration) -> bool {
+        if self.exited.load(Ordering::Acquire) {
+            return false;
+        }
+        if !self.interactive_shell {
+            return true;
+        }
+        let guard = self.foreground.lock().unwrap();
+        let Some(probe) = guard.as_ref() else {
+            return true;
+        };
+        let fg = unsafe { libc::tcgetpgrp(probe.master.as_raw_fd()) };
+        if fg > 0 && fg != probe.leader {
+            return true;
+        }
+        drop(guard);
+        let now = self.started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        let last = self.last_io_ms.load(Ordering::Relaxed);
+        now.saturating_sub(last) < idle_grace.as_millis().min(u64::MAX as u128) as u64
+    }
+}
+
+struct ClearForeground<'a>(&'a TerminalActivity);
+impl Drop for ClearForeground<'_> {
+    fn drop(&mut self) {
+        *self.0.foreground.lock().unwrap() = None;
+    }
+}
+
+#[derive(Clone)]
+pub struct TerminalProbe(Arc<TerminalActivity>);
+
+impl TerminalProbe {
+    /// Whether this terminal is actively running work rather than an idle shell prompt.
+    pub fn is_busy(&self, idle_grace: Duration) -> bool {
+        self.0.is_busy(idle_grace)
+    }
+}
+
 pub struct Terminal {
     input: flume::Sender<Vec<u8>>,
     wake: UnixStream,
     display: Arc<Mutex<Display>>,
+    activity: Arc<TerminalActivity>,
 }
 
 impl Terminal {
@@ -289,6 +362,7 @@ impl Terminal {
             }),
             captured_line: None,
         }));
+        let activity = Arc::new(TerminalActivity::new(interactive_shell));
         let terminal = Self {
             input,
             wake,
@@ -296,6 +370,7 @@ impl Terminal {
                 size,
                 observe_echo: false,
             })),
+            activity: Arc::clone(&activity),
         };
         let (worker_screen, desired) = (Arc::clone(&screen), Arc::clone(&terminal.display));
         std::thread::Builder::new()
@@ -320,13 +395,26 @@ impl Terminal {
                         &desired,
                         &worker_screen,
                         &changed,
+                        &activity,
                     );
                     result.map_err(|e| e.to_string())
                 });
+                activity.exited.store(true, Ordering::Release);
+                *activity.foreground.lock().unwrap() = None;
                 worker_screen.lock().unwrap().outcome = Some(result);
                 let _ = changed.try_send(());
             })?;
         Ok((terminal, screen, updates))
+    }
+
+    /// Whether this terminal is actively running work rather than an idle shell prompt.
+    pub fn is_busy(&self, idle_grace: Duration) -> bool {
+        self.activity.is_busy(idle_grace)
+    }
+
+    /// Lightweight probe that checks terminal activity without keeping PTY input open.
+    pub fn activity_probe(&self) -> TerminalProbe {
+        TerminalProbe(Arc::clone(&self.activity))
     }
 
     pub fn send(&self, data: Vec<u8>) -> bool {
@@ -463,6 +551,7 @@ fn spawn(
     Ok((master, process.spawn()?))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn supervise(
     master: &mut File,
     child: &mut Child,
@@ -471,8 +560,16 @@ fn supervise(
     desired: &Mutex<Display>,
     screen: &Mutex<Screen>,
     changed: &flume::Sender<()>,
+    activity: &TerminalActivity,
 ) -> io::Result<Option<i32>> {
     let leader = child.id() as libc::pid_t;
+    if let Ok(probe_master) = master.try_clone() {
+        *activity.foreground.lock().unwrap() = Some(ForegroundProbe {
+            leader,
+            master: probe_master,
+        });
+    }
+    let clear_foreground = ClearForeground(activity);
     let result = std::thread::scope(|scope| -> io::Result<bool> {
         let (exit, watched) = UnixStream::pair()?;
         let waiter = std::thread::Builder::new()
@@ -508,7 +605,9 @@ fn supervise(
             desired,
             screen,
             changed,
+            activity,
         );
+        drop(clear_foreground);
         terminate(leader, master.as_raw_fd());
         waiter
             .join()
@@ -572,6 +671,7 @@ fn terminate(leader: libc::pid_t, master: RawFd) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pump(
     master: &mut File,
     wake: &mut UnixStream,
@@ -580,6 +680,7 @@ fn pump(
     desired: &Mutex<Display>,
     screen: &Mutex<Screen>,
     changed: &flume::Sender<()>,
+    activity: &TerminalActivity,
 ) -> io::Result<bool> {
     let mut pending = VecDeque::<u8>::new();
     let mut buffer = [0; 16384];
@@ -653,6 +754,7 @@ fn pump(
             match master.write(pending.as_slices().0) {
                 Ok(n) => {
                     pending.drain(..n);
+                    activity.touch();
                 }
                 Err(e)
                     if e.kind() == io::ErrorKind::WouldBlock
@@ -666,6 +768,7 @@ fn pump(
         if fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
             match master.read(&mut buffer) {
                 Ok(n) if n > 0 => {
+                    activity.touch();
                     {
                         let mut view = screen.lock().unwrap();
                         view.process(&buffer[..n]);

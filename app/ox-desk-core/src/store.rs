@@ -687,6 +687,7 @@ impl Store {
             | Pending::GuardianHistory(id)
             | Pending::ReadFullHistory(id)
             | Pending::ResumeFullHistory(id) => {
+                self.held_yolo_resumes.remove(&id);
                 let transcript = self.transcripts.entry(id).or_default();
                 transcript.loading = false;
                 transcript.before_resume.clear();
@@ -800,6 +801,11 @@ impl Store {
                 };
                 self.asks.clear();
                 self.listing = false;
+                self.resume_sends.clear();
+                self.resume_senders.clear();
+                self.resume_commands.clear();
+                self.held_yolo_resumes.clear();
+                self.clear_sent_drafts();
                 for row in &mut self.catalog.rows {
                     row.status = None;
                 }

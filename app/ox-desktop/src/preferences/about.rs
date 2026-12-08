@@ -103,7 +103,9 @@ impl About {
                 "ox-update-check",
                 action,
                 false,
-                enabled && matches!(&self.companion, Ok(v) if v == VERSION),
+                enabled
+                    && (matches!(&self.companion, Ok(v) if v == VERSION)
+                        || (crate::updates::supported(cx) && crate::updates::can_act(cx))),
                 cx.listener(|s, _, _, cx| s.check(cx)),
             )))
             .when(crate::updates::can_schedule(cx), |section| {

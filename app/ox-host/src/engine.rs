@@ -242,8 +242,16 @@ struct ReadArgs {
     after: Option<String>,
     limit: usize,
 }
+fn count_label(count: usize, singular: &str, plural: &str) -> String {
+    if count == 1 {
+        format!("1 {singular}")
+    } else {
+        format!("{count} {plural}")
+    }
+}
+
 struct ClientState {
-    update_lease: Option<tokio::sync::RwLockWriteGuard<'static, ()>>,
+    update_lease: Option<ox_host_web::host_updates::TerminalUpdateLease>,
     peer: Peer,
     version: Option<u32>,
     prepared: Option<crate::runtime::Prepared>,
@@ -575,6 +583,7 @@ impl Engine {
         self.drive_move_transfers()?;
         // Mailbox messages served in a row while a timer was already overdue.
         let mut overdue_streak = 0u32;
+        let mut was_engine_idle = self.idle_blockers_without_terminals().is_none();
         loop {
             if let Some(at) = self.draining {
                 let running = self.running_turns();
@@ -700,7 +709,13 @@ impl Engine {
                     self.advance_flows()?;
                 }
                 Some(Message::Replace(binary, _reservation)) => {
-                    crate::handover::record(&self.state_dir, "upgrade", self.running_turns())?;
+                    let running = self.running_turns();
+                    crate::handover::record(&self.state_dir, "upgrade", running)?;
+                    if running == 0 {
+                        crate::transport::flush_outputs(
+                            self.clients.values().map(|client| &client.peer),
+                        );
+                    }
                     self.replacement = Some(binary);
                     break;
                 }
@@ -869,6 +884,11 @@ impl Engine {
                     self.reply(id, *frame)?;
                 }
             }
+            let now_engine_idle = self.idle_blockers_without_terminals().is_none();
+            if now_engine_idle && !was_engine_idle {
+                ox_host_web::host_updates::notify_idle_hint();
+            }
+            was_engine_idle = now_engine_idle;
         }
         self.running.clear();
         Ok(())
@@ -925,28 +945,8 @@ impl Engine {
         match message {
             Client::ReserveIdleUpdate => {
                 self.refresh_mode_policy()?;
-                let ready = self.draining.is_none()
-                    && !self.update_reserved()
-                    && self.running_turns() == 0
-                    && self.asking.is_empty()
-                    && self.mode_requests.is_empty()
-                    && self.running.values().all(|live| {
-                        !live.store.has_pending_turn()
-                            && live.store.asks().is_empty()
-                            && live.opening.is_none()
-                            && live.terminal.is_none()
-                    });
-                let lease = ready
-                    .then(|| ox_host_web::host_updates::TERMINALS.try_write().ok())
-                    .flatten();
-                let ready = lease.is_some();
-                if let Some(lease) = lease {
-                    self.clients
-                        .get_mut(&id)
-                        .expect("connected client")
-                        .update_lease = Some(lease);
-                }
-                self.reply(id, Server::IdleUpdate { ready })
+                let (ready, busy) = self.reserve_idle_update(id);
+                self.reply(id, Server::IdleUpdate { ready, busy })
             }
             Client::Hello { version } => {
                 if client.version.is_some() {
@@ -3285,6 +3285,85 @@ impl Engine {
         self.clients
             .values()
             .any(|client| client.update_lease.is_some())
+    }
+
+    fn idle_blockers_without_terminals(&self) -> Option<String> {
+        if self.draining.is_some() || self.update_reserved() {
+            return Some("another update is in progress".into());
+        }
+        let connected = |live: &Live| {
+            !matches!(
+                live.store.state(),
+                Connection::Closed(_) | Connection::SignInRequired
+            )
+        };
+        let turns = self.running_turns();
+        let pending_sends: usize = self
+            .running
+            .values()
+            .filter(|live| connected(live))
+            .map(|live| {
+                usize::from(
+                    live.store.has_pending_turn()
+                        || live.opening.is_some()
+                        || live.terminal.is_some(),
+                )
+            })
+            .sum();
+        let approvals: usize = self.asking.len()
+            + self.mode_requests.len()
+            + self
+                .running
+                .values()
+                .filter(|live| connected(live))
+                .map(|live| live.store.asks().len())
+                .sum::<usize>();
+        let mut parts = Vec::new();
+        if turns > 0 {
+            parts.push(count_label(turns, "running turn", "running turns"));
+        }
+        if pending_sends > 0 {
+            parts.push(count_label(pending_sends, "pending send", "pending sends"));
+        }
+        if approvals > 0 {
+            parts.push(count_label(
+                approvals,
+                "pending approval",
+                "pending approvals",
+            ));
+        }
+        (!parts.is_empty()).then(|| parts.join(", "))
+    }
+
+    fn reserve_idle_update(&mut self, id: u64) -> (bool, Option<String>) {
+        if let Some(mut busy) = self.idle_blockers_without_terminals() {
+            let terminals = ox_host_web::host_updates::TERMINALS.active_count();
+            if terminals > 0 && busy != "another update is in progress" {
+                busy.push_str(", ");
+                busy.push_str(&count_label(
+                    terminals,
+                    "active terminal",
+                    "active terminals",
+                ));
+            }
+            return (false, Some(busy));
+        }
+        match ox_host_web::host_updates::TERMINALS.try_reserve() {
+            Ok(lease) => {
+                self.clients
+                    .get_mut(&id)
+                    .expect("connected client")
+                    .update_lease = Some(lease);
+                (true, None)
+            }
+            Err(ox_host_web::host_updates::TerminalReserveError::AlreadyReserved) => {
+                (false, Some("another update is in progress".into()))
+            }
+            Err(ox_host_web::host_updates::TerminalReserveError::Busy(count)) => (
+                false,
+                Some(count_label(count, "active terminal", "active terminals")),
+            ),
+        }
     }
 
     fn scope_projects(&self) -> std::collections::BTreeSet<PathBuf> {
@@ -14584,6 +14663,84 @@ for line in sys.stdin:
             }
         }
         assert!(saw_dir && saw_scratch);
+
+        mailbox.send(Message::Stop).unwrap();
+        host.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn reserve_idle_update_reports_exact_blockers_and_allows_idle_host() {
+        const WAIT: Duration = Duration::from_secs(10);
+        let dir = tempfile::tempdir().unwrap();
+        let config = RuntimeConfig {
+            ox: "/usr/bin/false".into(),
+            path: "/nonexistent".into(),
+            desktop: dir.path().join("desktop"),
+        };
+        let (mailbox, rx) = std::sync::mpsc::sync_channel(32);
+        let mut engine = Engine::open(config, dir.path(), mailbox.clone()).unwrap();
+        let (peer1, frames1) = crate::transport::test_peer();
+        let (peer2, frames2) = crate::transport::test_peer();
+        mailbox.send(Message::Connect(1, peer1)).unwrap();
+        mailbox.send(Message::Connect(2, peer2)).unwrap();
+        let host = std::thread::spawn(move || engine.serve(rx));
+        let ask = |client_id: u64,
+                   frames: &std::sync::mpsc::Receiver<std::sync::Arc<[u8]>>,
+                   req: Client| {
+            mailbox
+                .send(Message::Request(client_id, Box::new(req)))
+                .unwrap();
+            serde_json::from_slice::<Server>(&frames.recv_timeout(WAIT).expect("reply")).unwrap()
+        };
+        assert!(matches!(
+            ask(
+                1,
+                &frames1,
+                Client::Hello {
+                    version: wire::VERSION
+                }
+            ),
+            Server::Hello { .. }
+        ));
+        assert!(matches!(
+            ask(
+                2,
+                &frames2,
+                Client::Hello {
+                    version: wire::VERSION
+                }
+            ),
+            Server::Hello { .. }
+        ));
+
+        // Idle host accepts the reservation with no busy detail.
+        assert!(matches!(
+            ask(1, &frames1, Client::ReserveIdleUpdate),
+            Server::IdleUpdate {
+                ready: true,
+                busy: None
+            }
+        ));
+        // Second client gets the exact reason while the first holds the reservation.
+        match ask(2, &frames2, Client::ReserveIdleUpdate) {
+            Server::IdleUpdate {
+                ready: false,
+                busy: Some(reason),
+            } => assert!(
+                reason.contains("another update"),
+                "unexpected busy reason: {reason}"
+            ),
+            other => panic!("expected busy IdleUpdate, got {other:?}"),
+        }
+        // Disconnecting client 1 releases the reservation immediately.
+        mailbox.send(Message::Disconnect(1)).unwrap();
+        assert!(matches!(
+            ask(2, &frames2, Client::ReserveIdleUpdate),
+            Server::IdleUpdate {
+                ready: true,
+                busy: None
+            }
+        ));
 
         mailbox.send(Message::Stop).unwrap();
         host.join().unwrap().unwrap();

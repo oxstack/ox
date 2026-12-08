@@ -105,9 +105,133 @@ mod wire_tests {
 }
 
 // Terminal sessions live in the web service, outside the agent engine's turn count.
-// The shared lease serializes starting a PTY with reserving an idle host for update.
+// The shared gate serializes starting a PTY with reserving an idle host for update,
+// and lets idle interactive shells yield to updates while active commands still wait.
 #[cfg(all(feature = "server", not(any(target_os = "ios", target_os = "android"))))]
-pub static TERMINALS: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+pub static TERMINALS: TerminalGate = TerminalGate::new();
+
+#[cfg(all(feature = "server", not(any(target_os = "ios", target_os = "android"))))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TerminalReserveError {
+    AlreadyReserved,
+    Busy(usize),
+}
+
+#[cfg(all(feature = "server", not(any(target_os = "ios", target_os = "android"))))]
+pub struct TerminalGate {
+    state: std::sync::Mutex<TerminalGateState>,
+}
+
+#[cfg(all(feature = "server", not(any(target_os = "ios", target_os = "android"))))]
+struct TerminalGateState {
+    reserved: bool,
+    starting: usize,
+    next_id: u64,
+    live: std::collections::BTreeMap<u64, std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
+}
+
+#[cfg(all(feature = "server", not(any(target_os = "ios", target_os = "android"))))]
+impl TerminalGate {
+    pub const fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new(TerminalGateState {
+                reserved: false,
+                starting: 0,
+                next_id: 1,
+                live: std::collections::BTreeMap::new(),
+            }),
+        }
+    }
+
+    pub fn enter_starting(&'static self) -> Option<TerminalActivityGuard> {
+        let mut s = self.state.lock().unwrap();
+        if s.reserved {
+            return None;
+        }
+        s.starting += 1;
+        Some(TerminalActivityGuard {
+            gate: self,
+            live_id: None,
+        })
+    }
+
+    pub fn try_reserve(&'static self) -> Result<TerminalUpdateLease, TerminalReserveError> {
+        let mut s = self.state.lock().unwrap();
+        if s.reserved {
+            return Err(TerminalReserveError::AlreadyReserved);
+        }
+        let active = s.starting + s.live.values().filter(|is_busy| is_busy()).count();
+        if active > 0 {
+            return Err(TerminalReserveError::Busy(active));
+        }
+        s.reserved = true;
+        Ok(TerminalUpdateLease { gate: self })
+    }
+
+    pub fn active_count(&self) -> usize {
+        let s = self.state.lock().unwrap();
+        s.starting + s.live.values().filter(|is_busy| is_busy()).count()
+    }
+}
+
+#[cfg(all(feature = "server", not(any(target_os = "ios", target_os = "android"))))]
+impl Default for TerminalGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(all(feature = "server", not(any(target_os = "ios", target_os = "android"))))]
+pub struct TerminalActivityGuard {
+    gate: &'static TerminalGate,
+    live_id: Option<u64>,
+}
+
+#[cfg(all(feature = "server", not(any(target_os = "ios", target_os = "android"))))]
+impl TerminalActivityGuard {
+    pub fn attach(&mut self, is_busy: std::sync::Arc<dyn Fn() -> bool + Send + Sync>) {
+        if self.live_id.is_some() {
+            return;
+        }
+        let mut s = self.gate.state.lock().unwrap();
+        s.starting = s.starting.saturating_sub(1);
+        let id = s.next_id;
+        s.next_id = s.next_id.wrapping_add(1).max(1);
+        s.live.insert(id, is_busy);
+        self.live_id = Some(id);
+    }
+}
+
+#[cfg(all(feature = "server", not(any(target_os = "ios", target_os = "android"))))]
+impl Drop for TerminalActivityGuard {
+    fn drop(&mut self) {
+        {
+            let mut s = self.gate.state.lock().unwrap();
+            if let Some(id) = self.live_id.take() {
+                s.live.remove(&id);
+            } else {
+                s.starting = s.starting.saturating_sub(1);
+            }
+        }
+        notify_idle_hint();
+    }
+}
+
+#[cfg(all(feature = "server", not(any(target_os = "ios", target_os = "android"))))]
+pub struct TerminalUpdateLease {
+    gate: &'static TerminalGate,
+}
+
+#[cfg(all(feature = "server", not(any(target_os = "ios", target_os = "android"))))]
+impl Drop for TerminalUpdateLease {
+    fn drop(&mut self) {
+        {
+            let mut s = self.gate.state.lock().unwrap();
+            s.reserved = false;
+        }
+        notify_idle_hint();
+    }
+}
 
 #[cfg(all(feature = "server", not(any(target_os = "ios", target_os = "android"))))]
 pub use controller::*;
@@ -126,6 +250,8 @@ mod controller {
         immediate: bool,
         message: String,
         revision: u64,
+        waiting_for_idle: bool,
+        idle_tick: u64,
     }
     pub struct Controller {
         path: PathBuf,
@@ -176,6 +302,8 @@ mod controller {
                     immediate: false,
                     revision: 0,
                     message: message.into(),
+                    waiting_for_idle: false,
+                    idle_tick: 0,
                 }),
                 wake: Condvar::new(),
             })
@@ -255,6 +383,32 @@ mod controller {
                     .unwrap(),
             );
         }
+        pub fn wait_idle(&self, rev: u64, delay: Duration) {
+            let mut s = self.state.lock().unwrap();
+            if s.revision != rev {
+                return;
+            }
+            s.waiting_for_idle = true;
+            let tick = s.idle_tick;
+            let (mut s, _) = self
+                .wake
+                .wait_timeout_while(s, delay, |s| s.revision == rev && s.idle_tick == tick)
+                .unwrap();
+            s.waiting_for_idle = false;
+        }
+        pub fn notify_idle(&self) {
+            let mut s = self.state.lock().unwrap();
+            if s.waiting_for_idle {
+                s.idle_tick = s.idle_tick.wrapping_add(1);
+                self.wake.notify_all();
+            }
+        }
+        pub fn is_current(&self, rev: u64) -> bool {
+            self.state.lock().unwrap().revision == rev
+        }
+        pub fn complete(&self, rev: u64, message: &str) -> io::Result<bool> {
+            self.finish(rev, message, || Ok(())).map(|r| r.is_some())
+        }
         pub fn message(&self, rev: u64, message: String) {
             let mut s = self.state.lock().unwrap();
             if s.revision == rev {
@@ -291,6 +445,11 @@ mod controller {
             .get()
             .ok_or_else(|| io::Error::other("Host update service is starting"))?
             .command(command)
+    }
+    pub fn notify_idle_hint() {
+        if let Some(controller) = UPDATES.get() {
+            controller.notify_idle();
+        }
     }
 }
 
@@ -396,5 +555,69 @@ mod recovery_tests {
                 .channel,
             Channel::Dev
         );
+    }
+
+    #[test]
+    fn terminal_gate_allows_idle_shells_blocks_active_terminals_and_serializes_reservation() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        static GATE: TerminalGate = TerminalGate::new();
+
+        let mut term = GATE.enter_starting().expect("not reserved yet");
+        assert_eq!(
+            GATE.try_reserve().err(),
+            Some(TerminalReserveError::Busy(1))
+        );
+
+        let busy = Arc::new(AtomicBool::new(true));
+        let flag = Arc::clone(&busy);
+        term.attach(Arc::new(move || flag.load(Ordering::Relaxed)));
+        assert_eq!(
+            GATE.try_reserve().err(),
+            Some(TerminalReserveError::Busy(1))
+        );
+
+        // An idle interactive shell does not block reserving an update.
+        busy.store(false, Ordering::Relaxed);
+        let lease = GATE.try_reserve().expect("idle shell yields to update");
+        assert!(
+            GATE.enter_starting().is_none(),
+            "reserved host refuses new terminals"
+        );
+        assert_eq!(
+            GATE.try_reserve().err(),
+            Some(TerminalReserveError::AlreadyReserved)
+        );
+
+        drop(lease);
+        drop(term);
+        assert!(GATE.enter_starting().is_some());
+    }
+
+    #[test]
+    fn controller_idle_wait_wakes_immediately_on_idle_hint() {
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let controller = Arc::new(Controller::open(dir, Some(dir), "1.0.0").unwrap());
+        let (rev, _) = controller.current();
+
+        let waiter = Arc::clone(&controller);
+        let start = Instant::now();
+        let handle = std::thread::spawn(move || {
+            waiter.wait_idle(rev, Duration::from_secs(10));
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        controller.notify_idle();
+        handle.join().unwrap();
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "wait_idle should wake immediately on notify_idle"
+        );
+        assert_eq!(controller.current().0, rev, "idle hint keeps revision");
     }
 }

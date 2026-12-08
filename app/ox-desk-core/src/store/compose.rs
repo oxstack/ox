@@ -383,6 +383,14 @@ impl Store {
             .any(|d| !d.text.is_empty() || !d.images.is_empty())
             || self.has_pending_turn()
     }
+    pub fn has_unsent_images(&self) -> bool {
+        self.drafts.values().any(|d| !d.images.is_empty())
+    }
+    pub(super) fn clear_sent_drafts(&mut self) {
+        for draft in self.drafts.values_mut() {
+            draft.sent = None;
+        }
+    }
     /// Includes the interval between accepting a send and receiving turn/started.
     pub fn has_pending_turn(&self) -> bool {
         self.opencode_pending_turn()
@@ -2837,5 +2845,35 @@ mod tests {
         let turn2 = store.sender_context().unwrap();
         assert!(turn2.contains("OX Desktop"));
         assert!(!turn2.contains("Use Claude subscription for confidential work."));
+    }
+
+    #[test]
+    fn closed_connection_clears_stale_pending_turn_and_resume_sends() {
+        let mut store = ready();
+        store.resume_sends.insert("t1".into());
+        store.held_yolo_resumes.insert("t1".into(), true);
+        store.edit(Some("t1"), "draft text".into());
+        store.drafts.get_mut(&Some("t1".into())).unwrap().sent =
+            Some(SentInput::Draft("draft text".into(), Vec::new()));
+        assert!(store.has_pending_turn());
+
+        store.apply(crate::links::LinkEvent::Closed {
+            reason: "eof".into(),
+            stderr_tail: Vec::new(),
+        });
+        assert!(
+            !store.has_pending_turn(),
+            "a closed connection must not leave has_pending_turn stuck"
+        );
+        assert!(store.resume_sends.is_empty());
+        assert!(store.held_yolo_resumes.is_empty());
+    }
+
+    #[test]
+    fn has_unsent_images_distinguishes_text_drafts_from_image_attachments() {
+        let mut store = ready();
+        store.edit(None, "unsent text draft".into());
+        assert!(store.has_composer_input());
+        assert!(!store.has_unsent_images());
     }
 }

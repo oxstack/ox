@@ -205,7 +205,7 @@ impl Registry {
         session: Session,
         events: flume::Receiver<()>,
         lease: Option<Lease>,
-        activity: tokio::sync::RwLockReadGuard<'static, ()>,
+        activity: crate::host_updates::TerminalActivityGuard,
     ) -> Arc<Session> {
         let session = Arc::new(session);
         if let Some(info) = &session.info {

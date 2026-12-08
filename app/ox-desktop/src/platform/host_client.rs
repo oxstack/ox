@@ -529,9 +529,14 @@ pub(crate) enum IdleReservation {
     Stopped(ox_host_service::HostLock),
 }
 
+pub(crate) enum IdleProbe {
+    Reserved(IdleReservation),
+    Busy(Option<String>),
+}
+
 /// Probe the package lock first so normal agent requests continue throughout a
 /// background download. The installer rechecks it before committing the switch.
-pub(crate) fn reserve_idle_update(store: &std::path::Path) -> io::Result<Option<IdleReservation>> {
+pub(crate) fn reserve_idle_update(store: &std::path::Path) -> io::Result<IdleProbe> {
     let lock = std::fs::File::options()
         .create(true)
         .truncate(false)
@@ -540,12 +545,19 @@ pub(crate) fn reserve_idle_update(store: &std::path::Path) -> io::Result<Option<
         .open(store.join("update.lock"))?;
     match lock.try_lock() {
         Ok(()) => {}
-        Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            return Ok(IdleProbe::Busy(Some(
+                "another update is in progress".into(),
+            )));
+        }
         Err(std::fs::TryLockError::Error(e)) => return Err(e),
     }
     let paths = Paths::discover()?;
     if !is_running(&paths)? {
-        return Ok(ox_host_service::reserve_stopped_host(&paths)?.map(IdleReservation::Stopped));
+        return Ok(match ox_host_service::reserve_stopped_host(&paths)? {
+            Some(lock) => IdleProbe::Reserved(IdleReservation::Stopped(lock)),
+            None => IdleProbe::Busy(Some("session host is starting or stopping".into())),
+        });
     }
     let (mut input, mut socket, caps, _) = open_handshake(&paths)?;
     if !caps
@@ -560,7 +572,10 @@ pub(crate) fn reserve_idle_update(store: &std::path::Path) -> io::Result<Option<
     socket.set_read_timeout(Some(Duration::from_secs(15)))?;
     write_frame(&mut socket, &Client::ReserveIdleUpdate)?;
     match read_frame(&mut input)? {
-        Server::IdleUpdate { ready } => Ok(ready.then_some(IdleReservation::Running(socket))),
+        Server::IdleUpdate { ready: true, .. } => {
+            Ok(IdleProbe::Reserved(IdleReservation::Running(socket)))
+        }
+        Server::IdleUpdate { ready: false, busy } => Ok(IdleProbe::Busy(busy)),
         Server::Error { message, .. } => Err(io::Error::other(message)),
         _ => Err(io::Error::other(
             "The session host could not confirm whether agents are idle.",

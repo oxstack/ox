@@ -297,11 +297,6 @@ async fn serve(app: App, grant: Grant, mut ws: Transport, request: Request) {
     {
         return;
     }
-    let Ok(activity) = crate::host_updates::TERMINALS.try_read() else {
-        ws.send_error("The host is restarting to update. Reopen the terminal after it reconnects.")
-            .await;
-        return;
-    };
     if !matches!(request.preset, Preset::ReviewedApproval)
         && (request.ask.is_some() || request.token.is_some())
     {
@@ -314,6 +309,11 @@ async fn serve(app: App, grant: Grant, mut ws: Transport, request: Request) {
         manage(&app, &grant, &mut ws, request, &mut revoked).await;
         return;
     }
+    let Some(mut activity) = crate::host_updates::TERMINALS.enter_starting() else {
+        ws.send_error("The host is restarting to update. Reopen the terminal after it reconnects.")
+            .await;
+        return;
+    };
     if request.session.is_some() && !matches!(request.preset, Preset::ShellFrom) {
         return;
     }
@@ -618,6 +618,10 @@ async fn serve(app: App, grant: Grant, mut ws: Transport, request: Request) {
     if let Some(lease) = &mut lease {
         lease.process(screen.clone(), events.clone());
     }
+    let probe = pty.activity_probe();
+    activity.attach(std::sync::Arc::new(move || {
+        probe.is_busy(std::time::Duration::from_secs(15))
+    }));
     let session = app.terminals.publish(
         Session::new(info, pty, screen, active_effects),
         events,
