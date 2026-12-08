@@ -83,6 +83,7 @@ enum Pending {
     Read(String),
     Resume(String),
     History(String),
+    NativeTail(String),
     ReadFullHistory(String),
     GuardianHistory(String),
     ResumeFullHistory(String),
@@ -94,6 +95,7 @@ impl Pending {
             Self::Read(thread)
             | Self::Resume(thread)
             | Self::History(thread)
+            | Self::NativeTail(thread)
             | Self::GuardianHistory(thread)
             | Self::ReadFullHistory(thread)
             | Self::ResumeFullHistory(thread) => thread == id,
@@ -684,6 +686,7 @@ impl Store {
             Pending::Read(id)
             | Pending::Resume(id)
             | Pending::History(id)
+            | Pending::NativeTail(id)
             | Pending::GuardianHistory(id)
             | Pending::ReadFullHistory(id)
             | Pending::ResumeFullHistory(id) => {
@@ -726,6 +729,7 @@ impl Store {
             | Pending::Read(id)
             | Pending::Resume(id)
             | Pending::History(id)
+            | Pending::NativeTail(id)
             | Pending::GuardianHistory(id)
             | Pending::ReadFullHistory(id)
             | Pending::ResumeFullHistory(id) => self.changed.transcript(id),
@@ -927,6 +931,9 @@ impl Store {
                     }
                     (Pending::History(id), Reply::Turns(page)) => {
                         self.stock_history_page(&id, page)?
+                    }
+                    (Pending::NativeTail(id), Reply::Turns(page)) => {
+                        self.native_tail_page(&id, page)?
                     }
                     (Pending::GuardianHistory(id), Reply::Read(read, Some(page)))
                         if read.guardian =>

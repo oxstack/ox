@@ -15,12 +15,12 @@ from host_fixture import session_host
 
 
 class Client:
-    def __init__(self, path):
+    def __init__(self, path, version=1):
         self.conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.conn.settimeout(25)
         self.conn.connect(path)
         self.input = self.conn.makefile("rb")
-        self.send(type="hello", version=1)
+        self.send(type="hello", version=version)
         self.until(lambda f: f["type"] == "hello")
 
     def close(self):

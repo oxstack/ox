@@ -130,7 +130,7 @@ for line in sys.stdin:
     key = frame.get("id")
     method = frame.get("method")
     params = frame.get("params", {})
-    if method in ("session/new", "session/load", "session/fork"):
+    if method in ("session/new", "session/load", "session/resume", "session/fork"):
         [worker_gateway] = params["mcpServers"]
         assert worker_gateway["name"] == "ox_workers"
         assert {entry["name"] for entry in worker_gateway["env"]} == {
@@ -172,6 +172,11 @@ for line in sys.stdin:
         chunk("user", saved_prompt.read_text(), "user-original")
         chunk("agent", FIRST_REPLY, "agent-original")
         reply(key, configOptions=config_options(), models=legacy_models())
+    elif method == "session/resume":
+        assert params["sessionId"] == SESSION, params["sessionId"]
+        mode = "accept-edits"
+        model = "fixture-gemini-b"
+        reply(key, sessionId=SESSION, configOptions=config_options(), models=legacy_models())
     elif method == "session/set_config_option":
         assert params["sessionId"] == active_session, params
         if params["configId"] == "mode":

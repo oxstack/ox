@@ -1257,7 +1257,7 @@ fn delta_target(target: AppendTarget) -> DeltaTarget {
     }
 }
 /// Put a page of earlier items, oldest first, in front of what the thread holds.
-fn prepend_items(t: &mut Transcript, items: Vec<TimelineItem>) -> io::Result<()> {
+pub(super) fn prepend_items(t: &mut Transcript, items: Vec<TimelineItem>) -> io::Result<()> {
     // Newest first, so each lands in front of the one after it.
     for item in items.into_iter().rev() {
         let (key, item, output, revision) = timeline_item(item)?;

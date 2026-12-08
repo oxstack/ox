@@ -211,6 +211,9 @@ impl Store {
         let Some(cursor) = t.cursor.clone() else {
             return Ok(());
         };
+        if self.is_antigravity() {
+            return self.antigravity_load_older(id, &cursor);
+        }
         if self.is_session_scoped() {
             return self.claude_load_older(id, &cursor);
         }
@@ -367,7 +370,7 @@ impl Store {
         }
         let fallback = match &pending {
             Pending::Resume(id) => self.request_resume(id, true),
-            Pending::History(id) => self.request(
+            Pending::History(id) | Pending::NativeTail(id) => self.request(
                 Call::ReadFullHistory(id.clone()),
                 Pending::ReadFullHistory(id.clone()),
             ),
@@ -478,15 +481,15 @@ impl Store {
     pub(super) fn native_locked(&mut self, id: String) {
         let now = std::time::Instant::now();
         let t = self.transcripts.entry(id.clone()).or_default();
-        let fresh = !t.native_live || !t.ready || t.loaded_updated != t.read_updated;
+        let initial = !t.native_live || !t.ready;
+        let updated = t.loaded_updated != t.read_updated;
         let was = t.native_live;
         t.native_live = true;
         t.native_next = Some(now + std::time::Duration::from_secs(4));
         t.error = None;
         t.loading = false;
         t.verified = true;
-        if fresh {
-            // The journal moved: replace the shown history rather than splice into it.
+        if initial {
             let seen = t.read_updated;
             let next = t.native_next;
             let guardian = t.guardian_review;
@@ -500,11 +503,45 @@ impl Store {
             if let Err(err) = self.request_history(&id, None) {
                 self.transcripts.entry(id.clone()).or_default().error = Some(err.to_string());
             }
+        } else if updated {
+            // Merge the fresh tail non-destructively so older paged history and
+            // scroll position survive live polling updates.
+            t.loaded_updated = t.read_updated;
+            if let Err(err) = self.request(
+                Call::History {
+                    thread: id.clone(),
+                    cursor: None,
+                },
+                Pending::NativeTail(id.clone()),
+            ) {
+                self.transcripts.entry(id.clone()).or_default().error = Some(err.to_string());
+            }
         }
         if !was {
             self.changed.mark(super::Changed::THREADS);
         }
         self.changed.transcript(&id);
+    }
+
+    pub(super) fn native_tail_page(&mut self, id: &str, page: TurnPage) -> io::Result<()> {
+        if page.data.is_empty()
+            && page.next_cursor.is_none()
+            && self
+                .transcript(id)
+                .is_some_and(Transcript::is_guardian_review)
+        {
+            return self.request_guardian_history(id, None);
+        }
+        self.history_preview(id, &page);
+        let result = self
+            .transcripts
+            .entry(id.into())
+            .or_default()
+            .merge_native_tail(page);
+        if let Err(err) = result {
+            self.failed(Pending::NativeTail(id.into()), err.to_string());
+        }
+        Ok(())
     }
 
     /// Fixture for host tests: the selected thread is held by another Codex client, its
