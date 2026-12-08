@@ -701,6 +701,10 @@ async fn recover_paste(session: &Session, pty: &Terminal) -> bool {
     let Some(bytes) = recovery else {
         return true;
     };
+    let Some(_input_lease) = crate::host_updates::TERMINALS.try_begin_input() else {
+        *session.interrupted_paste.lock().unwrap() = Some(bytes);
+        return false;
+    };
     if matches!(
         timeout(PASTE_IDLE, pty.send_input_async(bytes.clone())).await,
         Ok(true)
@@ -718,6 +722,7 @@ async fn send_unprompted(session: &Session, bytes: Vec<u8>) {
     let pty = session.pty.lock().unwrap().clone();
     if let Some(pty) = pty
         && recover_paste(session, &pty).await
+        && let Some(_input_lease) = crate::host_updates::TERMINALS.try_begin_input()
     {
         let _ = timeout(PASTE_IDLE, pty.send_input_async(bytes)).await;
     }
@@ -933,6 +938,14 @@ async fn attach(
                             viewport_changed = true;
                         }
                         if !allowed(app, grant) { break; }
+                        let Some(_input_lease) = crate::host_updates::TERMINALS.try_begin_input()
+                        else {
+                            ws.send_error(
+                                "The host is restarting to update. Reopen the terminal after it reconnects.",
+                            )
+                            .await;
+                            break;
+                        };
                         let revoked_access = async {
                             while allowed(app, grant) && revoked.changed().await.is_ok() {}
                         };

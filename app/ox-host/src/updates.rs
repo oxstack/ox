@@ -193,43 +193,52 @@ fn check(
                 }
             }
         };
-        if !controller.is_current(rev) {
-            break;
-        }
-        // Run package verification/selection outside the controller mutex so
-        // status/cancel/update_now requests stay responsive.
-        if let Some(candidate) = &pending {
-            let out = Command::new(&cli)
-                .args([
-                    "update",
-                    "--try-select-host-update",
-                    &candidate.version,
-                    &candidate.digest,
-                ])
-                .stdin(Stdio::null())
-                .output()?;
-            if !out.status.success() {
-                drop(reservation);
-                return Err(failure(&out));
+        // Serialize the actual package switch with operator preference/cancel changes
+        // while Command::Status continues serving lock-free snapshots.
+        let result = controller.finish(rev, "Restarting on the selected release", || {
+            if let Some(candidate) = &pending {
+                let out = Command::new(&cli)
+                    .args([
+                        "update",
+                        "--try-select-host-update",
+                        &candidate.version,
+                        &candidate.digest,
+                    ])
+                    .stdin(Stdio::null())
+                    .output()?;
+                if !out.status.success() {
+                    return Err(failure(&out));
+                }
+                if out.stdout == b"busy\n" {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
             }
-            if out.stdout == b"busy\n" {
+            Ok(())
+        });
+        match result {
+            Ok(Some(())) => {
+                let _ = ox_host_service::refresh_update_service();
+                tx.send(Message::Replace(active, reservation))
+                    .map_err(|_| io::Error::other("Host stopped"))?;
+                return Ok(CheckOutcome::Replaced);
+            }
+            Ok(None) => {
+                drop(reservation);
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 drop(reservation);
                 controller.message(
                     rev,
                     format!("Waiting for another update before installing {version}"),
                 );
                 controller.wait_idle(rev, IDLE_POLL_BASE);
-                continue;
+            }
+            Err(e) => {
+                drop(reservation);
+                return Err(e);
             }
         }
-        if !controller.complete(rev, "Restarting on the selected release")? {
-            drop(reservation);
-            break;
-        }
-        let _ = ox_host_service::refresh_update_service();
-        tx.send(Message::Replace(active, reservation))
-            .map_err(|_| io::Error::other("Host stopped"))?;
-        return Ok(CheckOutcome::Replaced);
     }
     Ok(CheckOutcome::Done)
 }

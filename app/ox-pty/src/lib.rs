@@ -427,6 +427,7 @@ impl Terminal {
     }
 
     fn queue_input(&self, data: Vec<u8>) -> bool {
+        self.activity.touch();
         if self.input.try_send(data).is_err() {
             return false;
         }
@@ -435,6 +436,7 @@ impl Terminal {
     }
     /// Wait for space in the PTY input queue without blocking the caller's executor.
     pub async fn send_input_async(&self, data: Vec<u8>) -> bool {
+        self.activity.touch();
         if self.input.send_async(data).await.is_err() {
             return false;
         }
