@@ -641,6 +641,22 @@ fn interactive_shell_becomes_idle_after_grace_while_non_shell_stays_busy() {
         assert!(Instant::now() < deadline, "shell I/O did not mark busy");
         std::thread::sleep(Duration::from_millis(20));
     }
+    // A quiet background job keeps the shell busy even after the I/O grace window passes.
+    assert!(shell.send(b"sleep 1.2 &\n".to_vec()));
+    std::thread::sleep(Duration::from_millis(450));
+    assert!(
+        probe.is_busy(Duration::from_millis(150)),
+        "quiet background job must keep shell busy past idle grace"
+    );
+    // Once the background job finishes and the shell settles, it becomes idle again.
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while probe.is_busy(Duration::from_millis(200)) {
+        assert!(
+            Instant::now() < deadline,
+            "shell did not return to idle after background job exited"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
     drop(shell);
 
     // Non-shell commands remain busy until they exit.

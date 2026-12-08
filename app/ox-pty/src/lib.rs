@@ -248,10 +248,14 @@ impl TerminalActivity {
             return true;
         };
         let fg = unsafe { libc::tcgetpgrp(probe.master.as_raw_fd()) };
-        if fg > 0 && fg != probe.leader {
+        let leader = probe.leader;
+        if fg > 0 && fg != leader {
             return true;
         }
         drop(guard);
+        if has_session_children(leader) {
+            return true;
+        }
         let now = self.started.elapsed().as_millis().min(u64::MAX as u128) as u64;
         let last = self.last_io_ms.load(Ordering::Relaxed);
         now.saturating_sub(last) < idle_grace.as_millis().min(u64::MAX as u128) as u64
@@ -649,6 +653,46 @@ fn session_candidates() -> Vec<libc::pid_t> {
     };
     pids.truncate(n.max(0) as usize);
     pids
+}
+
+#[cfg(target_os = "linux")]
+fn is_zombie(pid: libc::pid_t) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|stat| {
+            stat.rsplit_once(')')
+                .map(|(_, rest)| rest.trim_start().starts_with('Z'))
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "macos")]
+fn is_zombie(pid: libc::pid_t) -> bool {
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    let n = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&mut info as *mut libc::proc_bsdinfo).cast(),
+            size,
+        )
+    };
+    n == size && info.pbi_status == libc::SZOMB
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn is_zombie(_pid: libc::pid_t) -> bool {
+    false
+}
+
+/// Whether any live process other than the shell leader belongs to this PTY session,
+/// including quiet background jobs (`sleep 60 &`) whose foreground group returned to the shell.
+fn has_session_children(leader: libc::pid_t) -> bool {
+    session_candidates().into_iter().any(|pid| {
+        pid > 0 && pid != leader && unsafe { libc::getsid(pid) } == leader && !is_zombie(pid)
+    })
 }
 
 fn terminate(leader: libc::pid_t, master: RawFd) {

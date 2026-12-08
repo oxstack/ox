@@ -217,7 +217,6 @@ fn check(
         });
         match result {
             Ok(Some(())) => {
-                let _ = ox_host_service::refresh_update_service();
                 tx.send(Message::Replace(active, reservation))
                     .map_err(|_| io::Error::other("Host stopped"))?;
                 return Ok(CheckOutcome::Replaced);
