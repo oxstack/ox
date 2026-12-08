@@ -568,6 +568,7 @@ impl Host {
         let Some(notice) = notice else {
             return Some(line.into_any_element());
         };
+        let sentence = notice.sentence.clone();
         Some(
             col()
                 .child(line)
@@ -578,8 +579,8 @@ impl Host {
                         &notice,
                         None,
                         cx.listener(|s, _, _, cx| s.repair_projects(cx)),
-                        cx.listener(|s, _, _, cx| {
-                            s.discovery.repair.dismiss();
+                        cx.listener(move |s, _, _, cx| {
+                            s.discovery.repair.dismiss_notice(sentence.clone());
                             cx.notify();
                         }),
                     ),

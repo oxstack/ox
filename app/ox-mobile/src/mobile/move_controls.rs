@@ -174,11 +174,18 @@ impl Mobile {
                     cx,
                 ));
             } else if let Some(message) = state.feedback.as_deref() {
-                view = view.child(arcade::banner(
+                view = view.child(arcade::banner_dismiss(
                     p,
                     Tone::Muted,
                     "MOVE STATUS",
                     message.to_owned(),
+                    "dismiss-move-status",
+                    cx.listener(|app, _, _, cx| {
+                        if let Some(state) = app.move_control.as_mut() {
+                            state.feedback = None;
+                        }
+                        cx.notify();
+                    }),
                     cx,
                 ));
             }

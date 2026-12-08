@@ -135,7 +135,19 @@ impl Workbench {
                     &[][..]
                 }
                 Some(Err(error)) => {
-                    panel = panel.child(small(p, error.clone()));
+                    panel = panel.child(crate::kit::banner_tone_dismiss(
+                        p,
+                        "session-move-error",
+                        "session-move-error-dismiss",
+                        p.error,
+                        error.clone(),
+                        cx.listener(|s, _, _, cx| {
+                            if let Some(picker) = s.move_picker.as_mut() {
+                                picker.choices = Some(Ok(Vec::new()));
+                            }
+                            cx.notify();
+                        }),
+                    ));
                     &[][..]
                 }
                 Some(Ok(targets)) if targets.is_empty() => {

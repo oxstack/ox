@@ -194,6 +194,11 @@ impl SessionActions {
     fn problem(&self) -> Option<&str> {
         self.open.as_ref()?.problem.as_deref()
     }
+    fn clear_problem(&mut self) {
+        if let Some(open) = self.open.as_mut() {
+            open.problem = None;
+        }
+    }
     fn reject_rename(&mut self, problem: impl Into<String>) {
         if let Some(open) = self.open.as_mut() {
             open.problem = Some(problem.into());
@@ -546,11 +551,16 @@ impl Mobile {
                     }
                 }
                 if let Some(problem) = self.session_actions.problem() {
-                    card = card.child(arcade::banner(
+                    card = card.child(arcade::banner_dismiss(
                         p,
                         Tone::Error,
                         "RENAME ERROR",
                         problem.to_owned(),
+                        "dismiss-session-rename-error",
+                        cx.listener(|app, _, _, cx| {
+                            app.session_actions.clear_problem();
+                            cx.notify();
+                        }),
                         cx,
                     ));
                 }

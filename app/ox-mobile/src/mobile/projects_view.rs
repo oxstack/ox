@@ -1709,12 +1709,17 @@ impl Mobile {
         let palette = Palette::get(cx);
         let health = &self.projects_ui.health;
         let mut view = div().flex().flex_col().flex_shrink_0().gap_2();
-        if let Some(error) = &health.error {
-            view = view.child(arcade::banner(
+        if let Some(error) = health.shown_error() {
+            view = view.child(arcade::banner_dismiss(
                 palette,
                 Tone::Error,
                 "PROJECTS FILE",
-                error.clone(),
+                error.to_owned(),
+                "dismiss-projects-file-error",
+                window.listener_for(entity, |app, _, _, cx| {
+                    app.projects_ui.health.dismiss_error();
+                    cx.notify();
+                }),
                 cx,
             ));
             if self.directory.support.repair {
@@ -1753,14 +1758,15 @@ impl Mobile {
                             .text_color(rgb(palette.fg))
                             .child(line.clone())
                     }))
-                    .child(
-                        row().child(button("repair-notes-dismiss", "Dismiss").on_click(
+                    .child(row().child(
+                        button("repair-notes-dismiss", "Dismiss").ghost().on_click(
                             window.listener_for(entity, |app, _, _, cx| {
+                                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
                                 app.projects_ui.health.dismiss();
                                 cx.notify();
                             }),
-                        )),
-                    ),
+                        ),
+                    )),
             );
         }
         view
@@ -2046,11 +2052,16 @@ impl Mobile {
         let palette = Palette::get(cx);
         match &self.projects_ui.history_state {
             History::Loading => note("Loading activity…", palette).into_any_element(),
-            History::Failed(message) => arcade::banner(
+            History::Failed(message) => arcade::banner_dismiss(
                 palette,
                 Tone::Warning,
                 "ACTIVITY",
                 format!("Thread history did not load. {message}"),
+                "dismiss-activity-history-error",
+                window.listener_for(entity, |app, _, _, cx| {
+                    app.projects_ui.history_state = History::Idle;
+                    cx.notify();
+                }),
                 cx,
             )
             .into_any_element(),

@@ -827,7 +827,17 @@ impl Render for Editor {
             panel = panel.child(self.worker_rules(p, cx));
         }
         if let Some(error) = &self.error {
-            panel = panel.child(div().text_color(rgb(p.error)).child(error.clone()));
+            panel = panel.child(crate::kit::banner_tone_dismiss(
+                p,
+                "project-editor-error",
+                "project-editor-error-dismiss",
+                p.error,
+                error.clone(),
+                cx.listener(|s, _, _, cx| {
+                    s.error = None;
+                    cx.notify();
+                }),
+            ));
         }
         let mut actions = row().flex_wrap().gap_2().pt_2().child(button(
             p,

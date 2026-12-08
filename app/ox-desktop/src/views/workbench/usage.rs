@@ -189,7 +189,7 @@ impl Workbench {
             panel = panel.child(small(p, "Waiting for token usage."));
         }
         if store.profile().route == Route::CODEX_SUBSCRIPTION {
-            let view = view.clone();
+            let refresh_view = view.clone();
             panel = panel.child(
                 row()
                     .justify_between()
@@ -210,7 +210,7 @@ impl Workbench {
                         false,
                         !store.usage.loading,
                         move |_, _, cx| {
-                            let _ = view.update(cx, |s, cx| {
+                            let _ = refresh_view.update(cx, |s, cx| {
                                 s.action(cx, ox_desk_core::actions::Action::ReadAccountLimits)
                             });
                         },
@@ -244,7 +244,22 @@ impl Workbench {
             if store.usage.loading {
                 panel = panel.child(small(p, "Reading limits…"));
             } else if let Some(err) = &store.usage.error {
-                panel = panel.child(small(p, err.clone()));
+                let dismiss_view = view.clone();
+                panel = panel.child(crate::kit::banner_tone_dismiss(
+                    p,
+                    "usage-error",
+                    "usage-error-dismiss",
+                    p.error,
+                    err.clone(),
+                    move |_, _, cx| {
+                        let _ = dismiss_view.update(cx, |s, cx| {
+                            if let Some(store) = s.store.as_mut() {
+                                store.usage.error = None;
+                            }
+                            cx.notify();
+                        });
+                    },
+                ));
             } else if store
                 .usage
                 .limits

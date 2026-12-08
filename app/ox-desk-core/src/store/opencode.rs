@@ -107,6 +107,9 @@ pub struct Project {
     releasing: HashMap<String, String>,
     /// The draft the next send was made from, cleared only once stock accepts it.
     next_submitted: Option<String>,
+    /// The `(last_finished, error)` pair already dismissed on a session, so later
+    /// snapshots of the same failed turn do not restore its error banner or failed badge.
+    dismissed_errors: HashMap<String, (Option<String>, String)>,
 }
 
 /// Prefixes the key of an action the host dispatched for itself: a worker launch, a
@@ -135,6 +138,7 @@ impl Store {
                 reserving: HashMap::new(),
                 releasing: HashMap::new(),
                 next_submitted: None,
+                dismissed_errors: HashMap::new(),
             })),
         )
     }
@@ -648,7 +652,8 @@ impl Store {
                         .tx
                         .try_send((format!("{HOST_KEY}reread"), Command::Select(id.clone())));
                     self.notice = Some(format!("OpenCode could not end the session: {error}"));
-                    self.changed.mark(Changed::THREADS | Changed::CONNECTION);
+                    self.changed
+                        .mark(Changed::THREADS | Changed::CONNECTION | Changed::NOTICE);
                 }
             }
             Event::StreamText {
@@ -774,8 +779,71 @@ impl Store {
         Ok(())
     }
 
-    fn opencode_row(&mut self, session: SessionView) {
+    pub(in crate::store) fn opencode_dismiss_error(&mut self, id: &str, dismissed: Option<String>) {
+        let turn = self
+            .transcripts
+            .get(id)
+            .and_then(|t| t.last_finished.clone())
+            .or_else(|| {
+                self.opencode().timelines.get(id).and_then(|timeline| {
+                    timeline.detail["last_finished"].as_str().map(str::to_owned)
+                })
+            })
+            .or_else(|| {
+                self.opencode()
+                    .sessions
+                    .get(id)
+                    .and_then(SessionView::last_result)
+                    .map(|result| result.turn)
+            });
+        let error = dismissed.or_else(|| {
+            self.opencode()
+                .timelines
+                .get(id)
+                .and_then(|timeline| timeline.detail["error"].as_str().map(str::to_owned))
+        });
+        if let Some(error) = error {
+            self.opencode_mut()
+                .dismissed_errors
+                .insert(id.to_owned(), (turn, error));
+        } else if self
+            .opencode()
+            .sessions
+            .get(id)
+            .is_some_and(|session| session.status == "failed")
+        {
+            self.opencode_mut()
+                .dismissed_errors
+                .insert(id.to_owned(), (turn, String::new()));
+        }
+        if let Some(timeline) = self.opencode_mut().timelines.get_mut(id)
+            && timeline.detail.get("error").is_some_and(|v| !v.is_null())
+        {
+            timeline.detail["error"] = Value::Null;
+        }
+        if let Some(session) = self.opencode_mut().sessions.get_mut(id)
+            && session.status == "failed"
+        {
+            session.status = "idle".into();
+            self.catalog_revision += 1;
+            self.changed.mark(Changed::THREADS);
+        }
+    }
+
+    fn opencode_row(&mut self, mut session: SessionView) {
         let id = session.id.clone();
+        if session.status == "running" {
+            self.opencode_mut().dismissed_errors.remove(&id);
+        } else if session.status == "failed"
+            && let Some((dismissed_turn, _)) = self.opencode().dismissed_errors.get(&id).cloned()
+        {
+            let incoming_turn = session.last_result().map(|result| result.turn);
+            if incoming_turn == dismissed_turn {
+                session.status = "idle".into();
+            } else {
+                self.opencode_mut().dismissed_errors.remove(&id);
+            }
+        }
         if self.opencode().sessions.get(&id) == Some(&session) {
             return;
         }
@@ -805,11 +873,35 @@ impl Store {
 
     fn opencode_snapshot(
         &mut self,
-        session: SessionView,
-        timeline: Timeline,
+        mut session: SessionView,
+        mut timeline: Timeline,
         asks: Vec<AskView>,
     ) -> io::Result<()> {
         let id = session.id.clone();
+        if timeline.detail["active"].is_string() {
+            self.opencode_mut().dismissed_errors.remove(&id);
+        } else if let Some((dismissed_turn, dismissed_error)) =
+            self.opencode().dismissed_errors.get(&id).cloned()
+        {
+            let incoming_turn = timeline.detail["last_finished"]
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| session.last_result().map(|result| result.turn));
+            let incoming_error = timeline.detail["error"].as_str().map(str::to_owned);
+            let same_error = incoming_turn == dismissed_turn
+                && (dismissed_error.is_empty()
+                    || incoming_error.as_deref() == Some(dismissed_error.as_str()));
+            if same_error {
+                if timeline.detail.get("error").is_some_and(|v| !v.is_null()) {
+                    timeline.detail["error"] = Value::Null;
+                }
+                if session.status == "failed" {
+                    session.status = "idle".into();
+                }
+            } else if incoming_error.is_some() || incoming_turn != dismissed_turn {
+                self.opencode_mut().dismissed_errors.remove(&id);
+            }
+        }
         if !timeline.detail["active"].is_string()
             && let Some(parts) = self.opencode_mut().volatile.remove(&id)
         {
@@ -1421,5 +1513,96 @@ mod tests {
                 .unwrap();
             assert_eq!(store.take_worker_notice_receipts(), [expected]);
         }
+    }
+
+    #[test]
+    fn dismissing_an_opencode_error_clears_failed_status_until_the_next_failure() {
+        let (mut store, scope, _commands) = fixture();
+        let failed = |turn: &str, message: &str| {
+            let session = SessionView {
+                id: "thread".into(),
+                title: "Session".into(),
+                status: "failed".into(),
+                parent: None,
+                updated_at: 1,
+                capabilities: vec![],
+                detail: json!({
+                    "owned": true,
+                    "last_result": {
+                        "turn": turn,
+                        "completed_at": 1,
+                        "outcome": "failed"
+                    }
+                }),
+            };
+            let transcript = Timeline {
+                items: vec![],
+                detail: json!({
+                    "active": null,
+                    "last_finished": turn,
+                    "error": message,
+                    "ready": true
+                }),
+                ..Timeline::default()
+            };
+            Event::Snapshot {
+                session: Box::new(session),
+                transcript,
+                asks: vec![],
+                sequence: None,
+            }
+        };
+
+        store
+            .opencode_event(failed("turn-1", "OpenCode reported a turn failure."))
+            .unwrap();
+        assert_eq!(
+            store.transcript("thread").unwrap().error(),
+            Some("OpenCode reported a turn failure.")
+        );
+        assert_eq!(store.host_snapshot(&scope).sessions[0].status, "failed");
+
+        store
+            .dispatch(Action::DismissError("thread".into()))
+            .unwrap();
+        assert_eq!(store.transcript("thread").unwrap().error(), None);
+        assert_eq!(store.host_snapshot(&scope).sessions[0].status, "idle");
+
+        // Repeated snapshots and list refreshes for the same failed turn stay dismissed.
+        store
+            .opencode_event(failed("turn-1", "OpenCode reported a turn failure."))
+            .unwrap();
+        assert_eq!(store.transcript("thread").unwrap().error(), None);
+        assert_eq!(store.host_snapshot(&scope).sessions[0].status, "idle");
+
+        store
+            .opencode_event(Event::Ready(vec![SessionView {
+                id: "thread".into(),
+                title: "Session".into(),
+                status: "failed".into(),
+                parent: None,
+                updated_at: 1,
+                capabilities: vec![],
+                detail: json!({
+                    "owned": true,
+                    "last_result": {
+                        "turn": "turn-1",
+                        "completed_at": 1,
+                        "outcome": "failed"
+                    }
+                }),
+            }]))
+            .unwrap();
+        assert_eq!(store.host_snapshot(&scope).sessions[0].status, "idle");
+
+        // A later failed turn shows again.
+        store
+            .opencode_event(failed("turn-2", "OpenCode reported a turn failure."))
+            .unwrap();
+        assert_eq!(
+            store.transcript("thread").unwrap().error(),
+            Some("OpenCode reported a turn failure.")
+        );
+        assert_eq!(store.host_snapshot(&scope).sessions[0].status, "failed");
     }
 }

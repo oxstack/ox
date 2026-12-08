@@ -203,17 +203,28 @@ impl Mobile {
                     .child("Get a notification when this host needs you or a session ends."),
             )
             .when(needs_banner, |card| {
-                card.child(arcade::banner(
-                    p,
-                    pill_tone,
-                    if alerts.error.is_some() {
-                        "ALERT ERROR"
-                    } else {
-                        "IOS PERMISSION"
-                    },
-                    status_text,
-                    cx,
-                ))
+                if alerts.error.is_some() {
+                    card.child(arcade::banner_dismiss(
+                        p,
+                        pill_tone,
+                        "ALERT ERROR",
+                        status_text,
+                        "dismiss-ios-alert-error",
+                        cx.listener(|app, _, _, cx| {
+                            app.notifications.error = None;
+                            cx.notify();
+                        }),
+                        cx,
+                    ))
+                } else {
+                    card.child(arcade::banner(
+                        p,
+                        pill_tone,
+                        "IOS PERMISSION",
+                        status_text,
+                        cx,
+                    ))
+                }
             })
             .when(!needs_banner, |card| {
                 card.child(div().text_sm().text_color(rgb(p.fg)).child(status_text))
@@ -346,7 +357,18 @@ impl Mobile {
                             ),
                     )
                     .when_some(error, |card, error| {
-                        card.child(div().text_xs().text_color(rgb(p.error)).child(error))
+                        card.child(arcade::banner_dismiss(
+                            p,
+                            Tone::Error,
+                            "ALERT ERROR",
+                            error,
+                            "dismiss-ios-approval-actions-error",
+                            cx.listener(|app, _, _, cx| {
+                                app.notifications.approval_actions_error = None;
+                                cx.notify();
+                            }),
+                            cx,
+                        ))
                     })
             })
     }

@@ -731,11 +731,16 @@ impl Providers {
                 form.child(self.model_reasoning_levels(editor, fields_disabled, cx))
             })
             .when_some(error, |form, message| {
-                form.child(arcade::banner(
+                form.child(arcade::banner_dismiss(
                     Palette::get(cx),
                     Tone::Error,
                     "MODEL SETTINGS",
                     message.text.clone(),
+                    "dismiss-model-settings-error",
+                    cx.listener(|this, _, _, cx| {
+                        this.message = None;
+                        cx.notify();
+                    }),
                     cx,
                 ))
             })
@@ -1072,7 +1077,7 @@ impl Render for Providers {
             );
         }
         view = view.when_some(message, |view, message| {
-            view.child(arcade::banner(
+            view.child(arcade::banner_dismiss(
                 palette,
                 if message.success {
                     Tone::Success
@@ -1085,6 +1090,11 @@ impl Render for Providers {
                     "PROVIDER ERROR"
                 },
                 message.text.clone(),
+                "dismiss-providers-message",
+                cx.listener(|this, _, _, cx| {
+                    this.message = None;
+                    cx.notify();
+                }),
                 cx,
             ))
         });
@@ -1297,7 +1307,9 @@ fn card(provider: &ProviderView, view: &Providers, cx: &mut Context<Providers>) 
         .when_some(
             test.and_then(|test| test.result.as_ref()),
             |card, result| {
-                card.child(arcade::banner(
+                let dismiss_id =
+                    SharedString::from(format!("dismiss-provider-test-{}", provider.id));
+                card.child(arcade::banner_dismiss(
                     palette,
                     if result.success {
                         Tone::Success
@@ -1310,6 +1322,17 @@ fn card(provider: &ProviderView, view: &Providers, cx: &mut Context<Providers>) 
                         "TEST FAILED"
                     },
                     result.text.clone(),
+                    dismiss_id,
+                    cx.listener(|this, _, _, cx| {
+                        if this
+                            .connection_test
+                            .as_ref()
+                            .is_some_and(|test| test.result.is_some())
+                        {
+                            this.connection_test = None;
+                            cx.notify();
+                        }
+                    }),
                     cx,
                 ))
             },

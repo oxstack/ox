@@ -546,11 +546,16 @@ pub(super) fn controls(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoEleme
         ));
     }
     if let Some(error) = state.behavior_error.clone() {
-        agents_card = agents_card.child(arcade::banner(
+        agents_card = agents_card.child(arcade::banner_dismiss(
             palette,
             Tone::Error,
             "DEFAULTS ERROR",
             error,
+            "dismiss-host-defaults-error",
+            cx.listener(|app, _, _, cx| {
+                app.details.policy.behavior_error = None;
+                cx.notify();
+            }),
             cx,
         ));
     }
@@ -577,20 +582,30 @@ pub(super) fn controls(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoEleme
                 ))
             })
             .when(state.saved, |view| {
-                view.child(arcade::banner(
+                view.child(arcade::banner_dismiss(
                     palette,
                     Tone::Success,
                     "SAVED",
                     "Saved on the host.",
+                    "dismiss-host-policy-saved",
+                    cx.listener(|app, _, _, cx| {
+                        app.details.policy.saved = false;
+                        cx.notify();
+                    }),
                     cx,
                 ))
             })
             .when_some(state.error.clone(), |view, error| {
-                view.child(arcade::banner(
+                view.child(arcade::banner_dismiss(
                     palette,
                     Tone::Error,
                     "POLICY ERROR",
                     error,
+                    "dismiss-host-policy-error",
+                    cx.listener(|app, _, _, cx| {
+                        app.details.policy.error = None;
+                        cx.notify();
+                    }),
                     cx,
                 ))
             })

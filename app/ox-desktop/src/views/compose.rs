@@ -571,6 +571,7 @@ impl Workbench {
                     self.image_work.contains_key(&selected),
                     can_attach,
                     self.mention_index,
+                    self.dismissed_mention_error.as_deref(),
                     cx,
                 )),
                 &gpui::ElementId::from("composer"),

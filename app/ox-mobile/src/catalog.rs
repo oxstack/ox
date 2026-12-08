@@ -102,6 +102,7 @@ pub(crate) struct Catalog {
     watch: Option<remote::CatalogWatch>,
     startup: Option<Task<()>>,
     pending: Option<PendingOpen>,
+    dismissed_disconnect: Option<String>,
     _search: Subscription,
 }
 
@@ -150,6 +151,7 @@ impl Catalog {
             watch: None,
             startup: None,
             pending: None,
+            dismissed_disconnect: None,
             _search: subscription,
         }
     }
@@ -509,6 +511,7 @@ impl Catalog {
     ) {
         self.stop();
         self.state = State::Loading;
+        self.dismissed_disconnect = None;
         self.clear_search(window, cx);
         let token = self.token;
         let executor = cx.background_executor().clone();
@@ -530,6 +533,7 @@ impl Catalog {
         let _ = self.watch.take();
         self.pending = None;
         self.state = State::Loading;
+        self.dismissed_disconnect = None;
         self.data_revision = self.data_revision.wrapping_add(1);
         self.sessions.clear();
         self.archived.clear();
@@ -654,6 +658,7 @@ impl Catalog {
         self.approval_count = self.count_approvals();
         if matches!(self.state, State::Loading) {
             self.state = State::Ready;
+            self.dismissed_disconnect = None;
         }
         cx.notify();
     }
@@ -947,13 +952,21 @@ impl Catalog {
                 ));
             }
             State::Disconnected(message) => {
-                view = view.child(arcade::banner(
-                    palette,
-                    Tone::Error,
-                    "DISCONNECTED",
-                    format!("Active sessions are not updating. {message}"),
-                    cx,
-                ));
+                if self.dismissed_disconnect.as_deref() != Some(message.as_str()) {
+                    let dismissed = message.clone();
+                    view = view.child(arcade::banner_dismiss(
+                        palette,
+                        Tone::Error,
+                        "DISCONNECTED",
+                        format!("Active sessions are not updating. {message}"),
+                        "dismiss-catalog-disconnected",
+                        window.listener_for(entity, move |app, _, _, cx| {
+                            app.catalog.dismissed_disconnect = Some(dismissed.clone());
+                            cx.notify();
+                        }),
+                        cx,
+                    ));
+                }
             }
             State::Ready => {
                 let rows = &self.display_rows;

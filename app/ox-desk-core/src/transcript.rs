@@ -321,6 +321,9 @@ impl Transcript {
     pub fn error(&self) -> Option<&str> {
         self.error.as_deref()
     }
+    pub fn command_notice(&self) -> Option<&str> {
+        self.command_notice.as_deref()
+    }
     /// A full read can also contain new activity still on the wire. A load-older
     /// request only owns the turns before its previous page's exclusive boundary.
     pub(crate) fn trim_full_history_to_cursor(&self, page: &mut TurnPage) -> io::Result<()> {

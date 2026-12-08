@@ -113,6 +113,8 @@ pub struct Running {
     ending: bool,
     /// A failed refresh or poll. Cleared by the next successful refresh.
     error: Option<String>,
+    /// A poll error the user already dismissed, so background polling does not restore it.
+    dismissed_error: Option<String>,
     /// The last End that failed. Kept until dismissed or until the next End.
     end_error: Option<String>,
     /// A busy row whose End is waiting for the user to confirm.
@@ -484,6 +486,7 @@ impl Render for Running {
         });
 
         let header_view = view.clone();
+        let error_dismiss_view = view.clone();
         let dismiss_view = view.clone();
         if !self.open || (count == 0 && self.end_error.is_none()) {
             return div().id("running-panel");
@@ -523,8 +526,30 @@ impl Render for Running {
                 self.error
                     .clone()
                     .filter(|e| e != HOST_NOT_RUNNING)
-                    .filter(|_| self.loaded),
-                |c, message| c.child(error_line(p, message)),
+                    .filter(|_| self.loaded)
+                    .filter(|e| self.dismissed_error.as_deref() != Some(e.as_str())),
+                |c, message| {
+                    let dismissed = message.clone();
+                    c.child(
+                        row()
+                            .gap_2()
+                            .min_w_0()
+                            .child(div().flex_1().min_w_0().child(error_line(p, message)))
+                            .child(button(
+                                p,
+                                "running-error-dismiss",
+                                "Dismiss",
+                                false,
+                                true,
+                                move |_, _, cx| {
+                                    let _ = error_dismiss_view.update(cx, |s, cx| {
+                                        s.dismissed_error = Some(dismissed.clone());
+                                        cx.notify();
+                                    });
+                                },
+                            )),
+                    )
+                },
             )
             .when_some(self.end_error.clone(), |c, message| {
                 c.child(

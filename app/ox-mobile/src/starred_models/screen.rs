@@ -224,11 +224,16 @@ impl Render for StarredModels {
         let loaded = self.draft.as_ref();
         let can_edit = !busy && loaded.is_some_and(|draft| draft.revision.is_some());
         let status = self.notice.as_ref().map(|(success, text)| {
-            arcade::banner(
+            arcade::banner_dismiss(
                 palette,
                 if *success { Tone::Success } else { Tone::Error },
                 if *success { "SAVED" } else { "ERROR" },
                 text.clone(),
+                "dismiss-starred-models-notice",
+                cx.listener(|view, _, _, cx| {
+                    view.notice = None;
+                    cx.notify();
+                }),
                 cx,
             )
         });

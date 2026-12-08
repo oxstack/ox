@@ -170,7 +170,17 @@ impl Render for Library {
                         cx.notify();
                     })))))
             .when_some(self.error.clone(), |view, error| {
-                view.child(div().text_color(rgb(p.error)).child(error))
+                view.child(crate::kit::banner_tone_dismiss(
+                    p,
+                    "memory-error",
+                    "memory-error-dismiss",
+                    p.error,
+                    error,
+                    cx.listener(|s, _, _, cx| {
+                        s.error = None;
+                        cx.notify();
+                    }),
+                ))
             })
             .when(!self.entries.is_empty(), |view| view.child(Input::new(&self.filter)));
         let mut matches = 0_usize;

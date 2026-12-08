@@ -425,7 +425,7 @@ impl Render for ProviderKeys {
                     ),
             )
             .when_some(self.message.as_ref(), |view, message| {
-                view.child(arcade::banner(
+                view.child(arcade::banner_dismiss(
                     palette,
                     if message.success {
                         Tone::Success
@@ -438,6 +438,11 @@ impl Render for ProviderKeys {
                         "KEY ERROR"
                     },
                     message.text.clone(),
+                    "dismiss-provider-keys-message",
+                    cx.listener(|this, _, _, cx| {
+                        this.message = None;
+                        cx.notify();
+                    }),
                     cx,
                 ))
             })

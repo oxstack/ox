@@ -309,8 +309,8 @@ pub fn small(p: Palette, label: impl Into<SharedString>) -> gpui::Div {
         .child(label.into())
 }
 /// A banner in a caller-chosen semantic colour, with no dismiss control. Use
-/// it for a condition the view cannot clear (a closed connection); use
-/// [`banner`] when the user can dismiss the notice.
+/// it for active in-progress states; use [`banner_tone_dismiss`] when the user
+/// can dismiss the notice.
 pub fn banner_tone(
     p: Palette,
     id: &'static str,
@@ -319,6 +319,7 @@ pub fn banner_tone(
 ) -> gpui::Stateful<gpui::Div> {
     row()
         .id(id)
+        .flex_shrink_0()
         .gap(px(SPACE_S))
         .p(px(SPACE_S))
         .border_1()
@@ -370,19 +371,6 @@ pub fn copy_message(p: Palette, id: &'static str, key: String, message: &str) ->
     .tooltip("Copy request")
 }
 
-/// Error text and its paired recovery actions. Copy keeps the original text.
-pub fn error_banner<T: 'static>(
-    p: Palette,
-    (id, copy_label): (&'static str, &'static str),
-    message: &str,
-    source: (&str, Option<std::path::PathBuf>),
-    send: impl Fn(&mut T, ox_desk_core::error_report::ErrorReport, &mut Window, &mut gpui::Context<T>)
-    + 'static,
-    cx: &mut gpui::Context<T>,
-) -> gpui::Stateful<gpui::Div> {
-    error_card(p, (id, copy_label), message, source, send, None, cx)
-}
-
 /// An error banner the user can put away once read. Dismiss sits with Copy and Send to
 /// agent; the caller clears the error, and the next one shows again.
 #[allow(clippy::too_many_arguments)]
@@ -398,27 +386,6 @@ pub fn error_banner_dismiss<T: 'static>(
     cx: &mut gpui::Context<T>,
 ) -> gpui::Stateful<gpui::Div> {
     let dismiss = toolbar_button(p, dismiss_id, "Dismiss", true, dismiss);
-    error_card(
-        p,
-        (id, copy_label),
-        message,
-        source,
-        send,
-        Some(dismiss),
-        cx,
-    )
-}
-
-fn error_card<T: 'static>(
-    p: Palette,
-    (id, copy_label): (&'static str, &'static str),
-    message: &str,
-    source: (&str, Option<std::path::PathBuf>),
-    send: impl Fn(&mut T, ox_desk_core::error_report::ErrorReport, &mut Window, &mut gpui::Context<T>)
-    + 'static,
-    dismiss: Option<Button>,
-    cx: &mut gpui::Context<T>,
-) -> gpui::Stateful<gpui::Div> {
     col()
         .id(id)
         .gap(px(SPACE_XS))
@@ -437,7 +404,7 @@ fn error_card<T: 'static>(
         )
         .child(
             diagnostic_actions(p, ("error-actions", copy_label), message, source, send, cx)
-                .children(dismiss),
+                .child(dismiss),
         )
 }
 

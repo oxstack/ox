@@ -366,11 +366,16 @@ impl Mobile {
         };
         let mut header = column();
         if let Some(error) = &state.error {
-            header = header.child(arcade::banner(
+            header = header.child(arcade::banner_dismiss(
                 palette,
                 Tone::Warning,
                 "ROUTINES",
                 error.clone(),
+                "dismiss-routines-error",
+                cx.listener(|app, _, _, cx| {
+                    app.routines.error = None;
+                    cx.notify();
+                }),
                 cx,
             ));
         }
@@ -384,7 +389,18 @@ impl Mobile {
             ));
         }
         if let Some(notice) = state.notice {
-            header = header.child(arcade::status_pill(palette, Tone::Success, notice, cx));
+            header = header.child(arcade::banner_dismiss(
+                palette,
+                Tone::Success,
+                "ROUTINES",
+                notice,
+                "dismiss-routines-notice",
+                cx.listener(|app, _, _, cx| {
+                    app.routines.notice = None;
+                    cx.notify();
+                }),
+                cx,
+            ));
         }
         // Keep the editor and history on screen while their requests are in flight.
         if state.request.is_some() {

@@ -393,7 +393,23 @@ impl Remote {
             ));
         }
         if let Some(error) = &status.error {
-            section = section.child(Self::note(p, format!("The gate did not answer: {error}")));
+            section = section.child(crate::kit::banner_tone_dismiss(
+                p,
+                "relay-status-error",
+                "relay-status-error-dismiss",
+                p.error,
+                format!("The gate did not answer: {error}"),
+                cx.listener(|s, _, _, cx| {
+                    if let Some(relay) = s
+                        .report
+                        .as_mut()
+                        .and_then(|report| report.access.host.relay.as_mut())
+                    {
+                        relay.error = None;
+                    }
+                    cx.notify();
+                }),
+            ));
         }
         section
     }

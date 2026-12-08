@@ -101,11 +101,16 @@ pub(crate) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
         .child(arcade::section_rule(palette, "THIS PHONE", cx))
         .child(card(overview.as_ref(), error.is_some(), busy, reach, cx))
         .when_some(error, |view, error| {
-            view.child(arcade::banner(
+            view.child(arcade::banner_dismiss(
                 palette,
                 Tone::Error,
                 "UNREACHABLE",
                 error,
+                "dismiss-host-connection-error",
+                cx.listener(|app, _, _, cx| {
+                    app.host_connection.error = None;
+                    cx.notify();
+                }),
                 cx,
             ))
         })

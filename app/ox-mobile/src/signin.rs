@@ -502,6 +502,10 @@ impl Mobile {
         self.account.error.as_deref()
     }
 
+    pub(super) fn clear_account_error(&mut self) {
+        self.account.error = None;
+    }
+
     fn grant_command(&self) -> String {
         match self
             .terminal
@@ -878,11 +882,18 @@ impl Mobile {
                         })),
                 );
             if let Some(error) = &login.code_error {
-                card = card.child(arcade::banner(
+                card = card.child(arcade::banner_dismiss(
                     palette,
                     Tone::Error,
                     "CODE ERROR",
                     error.clone(),
+                    "dismiss-login-code-error",
+                    cx.listener(|app, _, _, cx| {
+                        if let Some(login) = app.login.as_mut() {
+                            login.code_error = None;
+                        }
+                        cx.notify();
+                    }),
                     cx,
                 ));
             }

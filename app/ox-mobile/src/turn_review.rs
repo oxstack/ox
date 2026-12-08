@@ -122,6 +122,11 @@ impl State {
         self.copy_feedback == Some(CopyFeedback::Copied(kind))
     }
 
+    #[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
+    pub(crate) fn clear_copy_feedback(&mut self) {
+        self.copy_feedback = None;
+    }
+
     pub(crate) fn copy_failed(&self) -> bool {
         self.copy_feedback == Some(CopyFeedback::Failed)
     }

@@ -227,11 +227,16 @@ impl Render for AdvancedConfiguration {
         let p = Palette::get(cx);
         let busy = self.pending.is_some();
         let status = self.notice.as_ref().map(|(success, text)| {
-            arcade::banner(
+            arcade::banner_dismiss(
                 p,
                 if *success { Tone::Success } else { Tone::Error },
                 if *success { "SAVED" } else { "CONFIG ERROR" },
                 text.clone(),
+                "dismiss-advanced-config-notice",
+                cx.listener(|view, _, _, cx| {
+                    view.notice = None;
+                    cx.notify();
+                }),
                 cx,
             )
         });

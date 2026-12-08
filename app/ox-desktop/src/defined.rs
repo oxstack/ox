@@ -295,6 +295,9 @@ pub(crate) struct Repair {
     pub notes: Vec<String>,
     /// The host's refusal, or why it could not be asked.
     pub error: Option<String>,
+    /// The unreadable-file sentence the user already dismissed, so it stays hidden
+    /// until the host reports a different error.
+    pub dismissed_sentence: Option<String>,
 }
 impl Repair {
     /// Whether a request may go out now; marks it as sent.
@@ -317,6 +320,12 @@ impl Repair {
         self.notes.clear();
         self.error = None;
     }
+    pub(crate) fn dismiss_notice(&mut self, sentence: Option<String>) {
+        self.dismiss();
+        if sentence.is_some() {
+            self.dismissed_sentence = sentence;
+        }
+    }
 }
 
 /// The supporting copy beside the repair action.
@@ -335,18 +344,22 @@ pub(crate) struct Notice {
 }
 impl Notice {
     pub(crate) fn dismissable(&self) -> bool {
-        !self.notes.is_empty() || self.error.is_some()
+        self.sentence.is_some() || !self.notes.is_empty() || self.error.is_some()
     }
 }
 pub(crate) fn notice(defined: &Defined, repair: &Repair) -> Option<Notice> {
+    let sentence = defined
+        .error
+        .clone()
+        .filter(|error| repair.dismissed_sentence.as_deref() != Some(error.as_str()));
     let notice = Notice {
-        sentence: defined.error.clone(),
-        offer_repair: defined.error.is_some() && defined.repair,
+        offer_repair: sentence.is_some() && defined.repair,
+        sentence,
         busy: repair.busy,
         notes: repair.notes.clone(),
         error: repair.error.clone(),
     };
-    (notice.sentence.is_some() || notice.dismissable()).then_some(notice)
+    notice.dismissable().then_some(notice)
 }
 
 /// What each open host window last learned about its defined projects, by host id (None
@@ -993,7 +1006,7 @@ mod tests {
         };
         let mut repair = Repair::default();
         let shown = notice(&broken, &repair).unwrap();
-        assert!(shown.offer_repair && !shown.busy && !shown.dismissable());
+        assert!(shown.offer_repair && !shown.busy && shown.dismissable());
         assert!(repair.start());
         assert!(notice(&broken, &repair).unwrap().busy);
         repair.finish(Ok(vec![
@@ -1010,6 +1023,16 @@ mod tests {
         assert_eq!(after.notes, ["Kept the old file as projects.json.broken."]);
         repair.dismiss();
         assert_eq!(notice(&fixed, &repair), None);
+        // Dismissing the unreadable-file sentence hides that error until a different one arrives.
+        let mut dismissed_repair = Repair::default();
+        dismissed_repair.dismiss_notice(broken.error.clone());
+        assert_eq!(notice(&broken, &dismissed_repair), None);
+        let other = Defined {
+            error: Some("projects.json has a different parse error.".into()),
+            repair: true,
+            ..Default::default()
+        };
+        assert!(notice(&other, &dismissed_repair).is_some());
         // A host without the capability shows its sentence and no action.
         let old = Defined {
             error: broken.error.clone(),

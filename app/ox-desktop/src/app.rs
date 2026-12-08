@@ -516,7 +516,17 @@ impl Render for Workspace {
                 view = view.child(banner);
             }
             if let Some(error) = &self.error {
-                view = view.child(kit::small(p, error.clone()));
+                view = view.child(kit::banner_tone_dismiss(
+                    p,
+                    "workspace-error",
+                    "workspace-error-dismiss",
+                    p.error,
+                    error.clone(),
+                    cx.listener(|s, _, _, cx| {
+                        s.error = None;
+                        cx.notify();
+                    }),
+                ));
             }
             if self.chooser.is_some() {
                 view = view.child(self.project_chooser(cx));

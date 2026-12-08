@@ -227,16 +227,28 @@ impl Render for Picker {
             panel = panel.child(small(p, "Loading…"));
         }
         if let Some(e) = &self.error {
-            panel = panel.child(small(p, e.clone())).child(button(
-                p,
-                "retry-folders",
-                "Retry",
-                false,
-                !self.busy,
-                cx.listener(|s, _, _, cx| {
-                    s.browse(s.listing.as_ref().map(|p| p.path.clone()), false, cx)
-                }),
-            ));
+            panel = panel
+                .child(crate::kit::banner_tone_dismiss(
+                    p,
+                    "remote-project-error",
+                    "remote-project-error-dismiss",
+                    p.error,
+                    e.clone(),
+                    cx.listener(|s, _, _, cx| {
+                        s.error = None;
+                        cx.notify();
+                    }),
+                ))
+                .child(button(
+                    p,
+                    "retry-folders",
+                    "Retry",
+                    false,
+                    !self.busy,
+                    cx.listener(|s, _, _, cx| {
+                        s.browse(s.listing.as_ref().map(|p| p.path.clone()), false, cx)
+                    }),
+                ));
         }
         col()
             .size_full()

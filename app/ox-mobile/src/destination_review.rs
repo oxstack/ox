@@ -175,11 +175,16 @@ pub(crate) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
         ));
     }
     if let Some(refusal) = app.move_destinations.refusal() {
-        view = view.child(crate::arcade::banner(
+        view = view.child(crate::arcade::banner_dismiss(
             palette,
             crate::arcade::Tone::Error,
             "REFUSED",
             refusal.to_owned(),
+            "dismiss-move-refusal",
+            cx.listener(|app, _, _, cx| {
+                app.move_destinations.clear_refusal();
+                cx.notify();
+            }),
             cx,
         ));
     }
@@ -234,21 +239,31 @@ pub(crate) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
         }
         None => {}
         Some(Err(error)) => {
-            view = view.child(crate::arcade::banner(
+            view = view.child(crate::arcade::banner_dismiss(
                 palette,
                 crate::arcade::Tone::Error,
                 "ERROR",
                 error.clone(),
+                "dismiss-move-destinations-error",
+                cx.listener(|app, _, _, cx| {
+                    app.move_destinations.clear_error();
+                    cx.notify();
+                }),
                 cx,
             ));
         }
         Some(Ok(inventory)) => {
             if let Some(warning) = inventory.warning.clone() {
-                view = view.child(crate::arcade::banner(
+                view = view.child(crate::arcade::banner_dismiss(
                     palette,
                     crate::arcade::Tone::Warning,
                     "NOTICE",
                     warning,
+                    "dismiss-move-destinations-warning",
+                    cx.listener(|app, _, _, cx| {
+                        app.move_destinations.clear_warning();
+                        cx.notify();
+                    }),
                     cx,
                 ));
             } else if let Some(message) = move_destinations::guidance(&inventory.destinations) {

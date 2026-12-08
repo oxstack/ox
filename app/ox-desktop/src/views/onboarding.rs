@@ -336,7 +336,17 @@ impl Workbench {
         if let Some(message) = self.launch_error.as_ref().filter(|s| {
             !s.contains("older than the required") && !s.starts_with("Configure an OX API provider")
         }) {
-            panel = panel.child(small(p, message.clone()));
+            panel = panel.child(crate::kit::banner_tone_dismiss(
+                p,
+                "onboarding-launch-error",
+                "onboarding-launch-error-dismiss",
+                p.error,
+                message.clone(),
+                cx.listener(|s, _, _, cx| {
+                    s.launch_error = None;
+                    cx.notify();
+                }),
+            ));
         }
         col()
             .size_full()

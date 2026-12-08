@@ -389,7 +389,18 @@ pub(crate) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
             .on_click(cx.listener(|app, _, window, cx| refresh(app, window, cx))),
         )
         .when_some(app.devices.notice.clone(), |view, notice| {
-            view.child(arcade::banner(p, Tone::Accent, "DEVICES", notice, cx))
+            view.child(arcade::banner_dismiss(
+                p,
+                Tone::Accent,
+                "DEVICES",
+                notice,
+                "dismiss-devices-notice",
+                cx.listener(|app, _, _, cx| {
+                    app.devices.notice = None;
+                    cx.notify();
+                }),
+                cx,
+            ))
         })
         .when(snapshot.is_none() && !busy, |view| {
             view.child(arcade::banner(

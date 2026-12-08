@@ -28,6 +28,7 @@ pub(super) struct LinkedForm {
     permission: Level,
     mode: WorkerMode,
     hardware_open: bool,
+    partial_dismissed: bool,
     _load: Option<Task<()>>,
 }
 
@@ -40,6 +41,7 @@ impl Default for LinkedForm {
             permission: Level::Read,
             mode: WorkerMode::Session,
             hardware_open: false,
+            partial_dismissed: false,
             _load: None,
         }
     }
@@ -290,11 +292,23 @@ impl Mobile {
                 .on_click(cx.listener(|app, _, window, cx| app.load_linked_placement(window, cx))),
         );
         if let Some(Err(error)) = &linked.review.result {
-            return view.child(arcade::banner(
+            return view.child(arcade::banner_dismiss(
                 p,
                 Tone::Error,
                 "LINKED HOSTS",
                 error.clone(),
+                "dismiss-linked-hosts-error",
+                cx.listener(|app, _, _, cx| {
+                    if let Some(linked) = app
+                        .worker_form
+                        .as_mut()
+                        .and_then(|form| form.linked.as_mut())
+                        && matches!(linked.review.result, Some(Err(_)))
+                    {
+                        linked.review.result = None;
+                    }
+                    cx.notify();
+                }),
                 cx,
             ));
         }
@@ -314,12 +328,23 @@ impl Mobile {
                     .child(format!("Current host · {reading}")),
             );
         }
-        if inventory.incomplete {
-            view = view.child(arcade::banner(
+        if inventory.incomplete && !linked.partial_dismissed {
+            view = view.child(arcade::banner_dismiss(
                 p,
                 Tone::Warning,
                 "PARTIAL CHECK",
                 "Some linked hosts could not be checked.",
+                "dismiss-linked-hosts-partial",
+                cx.listener(|app, _, _, cx| {
+                    if let Some(linked) = app
+                        .worker_form
+                        .as_mut()
+                        .and_then(|form| form.linked.as_mut())
+                    {
+                        linked.partial_dismissed = true;
+                    }
+                    cx.notify();
+                }),
                 cx,
             ));
         }

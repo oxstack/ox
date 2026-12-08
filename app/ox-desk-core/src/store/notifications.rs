@@ -524,6 +524,7 @@ impl Store {
                     t.ready = false;
                     t.active_turn = None;
                     t.error = Some("Codex closed this thread. Select it to reconnect.".into());
+                    self.changed.transcript(&id);
                 }
                 self.changed.mark(Changed::THREADS | Changed::ASK);
             }
