@@ -1008,6 +1008,39 @@ impl App {
             .collect()
     }
 
+    /// The reasoning effort levels OX's catalog knows for each launchable alias.
+    fn model_efforts(&self) -> Vec<(String, settings_protocol::ModelEfforts)> {
+        let launchable: std::collections::BTreeSet<&str> = self
+            .launch_models()
+            .into_iter()
+            .map(|(alias, _)| alias)
+            .collect();
+        self.visible_models()
+            .filter_map(|entry| {
+                let alias = entry["slug"].as_str()?;
+                if !launchable.contains(alias) {
+                    return None;
+                }
+                let efforts: Vec<String> = entry["supported_reasoning_levels"]
+                    .as_array()?
+                    .iter()
+                    .filter_map(|level| level["effort"].as_str().map(str::to_owned))
+                    .collect();
+                if efforts.is_empty() {
+                    return None;
+                }
+                let default = entry["default_reasoning_level"]
+                    .as_str()
+                    .filter(|level| efforts.iter().any(|candidate| candidate == level))
+                    .map(str::to_owned);
+                Some((
+                    alias.to_owned(),
+                    settings_protocol::ModelEfforts { efforts, default },
+                ))
+            })
+            .collect()
+    }
+
     fn launch_models(&self) -> Vec<(&str, &str)> {
         let Mode::Codeox {
             vendors, routes, ..

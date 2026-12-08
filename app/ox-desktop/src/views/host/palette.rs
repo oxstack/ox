@@ -922,6 +922,7 @@ impl Host {
         }
         if let Some(store) = &active.store
             && store.selected().is_some()
+            && store.can_edit_thread_metadata()
         {
             add(
                 "Rename thread".into(),
@@ -936,10 +937,9 @@ impl Host {
         }
         if let Some(store) = &active.store
             && store.state() == &Connection::Ready
-            && active.route.runtime != ox_desk_core::runtime::Runtime::Antigravity
             && !store.selected().is_some_and(|id| store.in_terminal(id))
         {
-            for (cmd, hint) in store.command_caps(store.selected()).choices() {
+            for (cmd, hint) in palette_command_choices(store) {
                 let text = if query.split_whitespace().next() == Some(cmd.as_str()) {
                     query
                 } else {
@@ -1824,6 +1824,15 @@ impl Host {
     }
 }
 
+fn palette_command_choices(store: &ox_desk_core::store::Store) -> Vec<(String, String)> {
+    store
+        .command_caps(store.selected())
+        .choices()
+        .into_iter()
+        .filter(|(cmd, _)| store.parse_command(store.selected(), cmd).is_some())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{EMPTY_SECTION_CAP, Item, Section, Target, grouped};
@@ -1978,5 +1987,54 @@ mod tests {
             rows.iter().find(|item| item.selectable()).unwrap().section,
             Section::NeedsYou
         );
+    }
+
+    #[test]
+    fn palette_command_choices_match_antigravity_and_opencode_capabilities() {
+        use ox_desk_core::{
+            runtime::Runtime,
+            store::{Profile, Store},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let agy = Store::open_antigravity(
+            Profile {
+                project: dir.path().to_path_buf(),
+                route: Runtime::Antigravity.route(None),
+                provider: "antigravity".into(),
+            },
+            std::ffi::OsString::new(),
+            std::path::PathBuf::new(),
+            dir.path().join("agy.json"),
+            |_| {},
+        )
+        .unwrap();
+        let agy_cmds: Vec<String> = super::palette_command_choices(&agy)
+            .into_iter()
+            .map(|(c, _)| c)
+            .collect();
+        for expected in ["/new", "/clear", "/resume", "/status", "/terminal"] {
+            assert!(
+                agy_cmds.iter().any(|c| c == expected),
+                "Antigravity palette missing {expected}: {agy_cmds:?}"
+            );
+        }
+        assert!(!agy.can_edit_thread_metadata());
+
+        let (tx, _rx) = std::sync::mpsc::sync_channel(4);
+        let oc = Store::open_opencode(
+            Profile {
+                project: dir.path().to_path_buf(),
+                route: Runtime::OpenCode.route(Some("openrouter/fast".into())),
+                provider: ox_desk_core::store::opencode::PROVIDER.into(),
+            },
+            tx,
+        );
+        let oc_cmds: Vec<String> = super::palette_command_choices(&oc)
+            .into_iter()
+            .map(|(c, _)| c)
+            .collect();
+        assert_eq!(oc_cmds, ["/new", "/clear", "/resume", "/status"]);
+        assert!(!oc_cmds.iter().any(|c| c == "/terminal"));
+        assert!(!oc.can_edit_thread_metadata());
     }
 }

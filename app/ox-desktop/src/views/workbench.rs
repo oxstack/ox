@@ -10,11 +10,10 @@ use ox_desk_core::actions::Action as DeskAction;
 use ox_desk_core::{
     inbox::Inbox,
     links::LinkEvent,
-    runtime::Runtime,
     store::{Connection, Route, Store},
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     io::ErrorKind,
     path::PathBuf,
     time::{Duration, Instant},
@@ -30,6 +29,74 @@ mod usage;
 mod worker;
 
 const STABLE_CONNECTION: Duration = Duration::from_secs(10);
+pub(super) const MAX_CACHED_TRANSCRIPT_VIEWS: usize = 12;
+pub(super) const MAX_IDLE_EDITORS: usize = 16;
+
+/// Record `key` as most-recently-used in `order` (front = newest, back = oldest).
+pub(super) fn touch_lru<K: PartialEq>(order: &mut VecDeque<K>, key: K) {
+    if order.front() == Some(&key) {
+        return;
+    }
+    if let Some(pos) = order.iter().position(|existing| existing == &key) {
+        order.remove(pos);
+    }
+    order.push_front(key);
+}
+
+/// Choose transcript view IDs to evict:
+/// - always keep `active`
+/// - immediately evict any non-active archived thread
+/// - evict oldest non-active threads until at most `max_inactive` remain
+pub(super) fn transcript_evictions(
+    order: &mut VecDeque<String>,
+    active: &str,
+    archived: &std::collections::HashSet<String>,
+    max_inactive: usize,
+) -> Vec<String> {
+    let mut evicted = Vec::new();
+    let mut kept_inactive = 0usize;
+    let mut next = VecDeque::with_capacity(order.len());
+    while let Some(id) = order.pop_front() {
+        if id == active {
+            next.push_back(id);
+        } else if archived.contains(&id) {
+            evicted.push(id);
+        } else if kept_inactive < max_inactive {
+            kept_inactive += 1;
+            next.push_back(id);
+        } else {
+            evicted.push(id);
+        }
+    }
+    *order = next;
+    evicted
+}
+
+/// Choose idle editor keys to evict:
+/// - always keep `active` and any key for which `keep(&key)` returns true (non-empty draft / focused)
+/// - evict oldest evictable keys until at most `max_idle` evictable entries remain
+pub(super) fn editor_evictions(
+    order: &mut VecDeque<Option<String>>,
+    active: &Option<String>,
+    max_idle: usize,
+    mut keep: impl FnMut(&Option<String>) -> bool,
+) -> Vec<Option<String>> {
+    let mut evicted = Vec::new();
+    let mut kept_idle = 0usize;
+    let mut next = VecDeque::with_capacity(order.len());
+    while let Some(key) = order.pop_front() {
+        if &key == active || keep(&key) {
+            next.push_back(key);
+        } else if kept_idle < max_idle {
+            kept_idle += 1;
+            next.push_back(key);
+        } else {
+            evicted.push(key);
+        }
+    }
+    *order = next;
+    evicted
+}
 const RETRY_DELAYS: [Duration; 3] = [
     Duration::from_secs(1),
     Duration::from_secs(3),
@@ -348,6 +415,8 @@ pub struct Workbench {
     waiting_frame: Option<flume::Sender<()>>,
     pub(super) focus_editor_for: Option<Option<String>>,
     pub(super) editors: HashMap<Option<String>, Entity<gpui_component::input::TextareaState>>,
+    pub(super) editor_order: VecDeque<Option<String>>,
+    pub(super) file_size_cache: HashMap<PathBuf, Option<u64>>,
     pub(super) approval_focus: FocusHandle,
     visible_request: Option<ox_desk_core::runtime::RequestId>,
     pub(super) focused_ask: Option<ox_desk_core::runtime::RequestId>,
@@ -363,6 +432,7 @@ pub struct Workbench {
     finale_watch: Option<Subscription>,
     runner_play: Option<Subscription>,
     pub(super) transcript_views: HashMap<String, super::transcript::TranscriptView>,
+    pub(super) transcript_view_order: VecDeque<String>,
     _pump: Task<()>,
 }
 
@@ -583,8 +653,11 @@ impl Workbench {
             mascot_frame: 0,
             focus_editor_for: None,
             editors: HashMap::new(),
+            editor_order: VecDeque::new(),
+            file_size_cache: HashMap::new(),
             answer_fields: HashMap::new(),
             transcript_views: HashMap::new(),
+            transcript_view_order: VecDeque::new(),
             _pump: pump,
         }
     }
@@ -629,6 +702,17 @@ impl Workbench {
                                 s.answer_fields.clear();
                                 s.focused_ask = None;
                                 s.transcript_views.clear();
+                                s.transcript_view_order.clear();
+                                let selected_id = store.selected().map(str::to_owned);
+                                let pending_id =
+                                    s.pending_selection.as_ref().map(|(row, _)| row.id.clone());
+                                s.editors.retain(|key, _| {
+                                    key.as_deref() == selected_id.as_deref()
+                                        || (pending_id.is_some() && *key == pending_id)
+                                        || !store.draft(key.as_deref()).is_empty()
+                                        || !store.draft_images(key.as_deref()).is_empty()
+                                });
+                                s.editor_order.retain(|key| s.editors.contains_key(key));
                             }
                             if s.store.is_none()
                                 && let Some(saved) = &s.saved_drafts
@@ -803,6 +887,23 @@ impl Workbench {
                 if let Some(view) = self.transcript_views.get_mut(id) {
                     view.invalidate_messages();
                 }
+            }
+            let selected_now = store.selected().map(str::to_owned);
+            let archived_ids: Vec<String> = self
+                .transcript_views
+                .keys()
+                .filter(|id| {
+                    selected_now.as_deref() != Some(id.as_str())
+                        && store.archived_threads().contains(id.as_str())
+                })
+                .cloned()
+                .collect();
+            for id in archived_ids {
+                if let Some(mut view) = self.transcript_views.remove(&id) {
+                    view.invalidate_messages();
+                }
+                self.transcript_view_order
+                    .retain(|existing| existing != &id);
             }
             if (store.profile().route == Route::CODEX_SUBSCRIPTION
                 || store.profile().route.runtime == ox_desk_core::runtime::Runtime::Antigravity)
@@ -1595,7 +1696,7 @@ impl Workbench {
             .store
             .as_ref()
             .and_then(Store::selected)
-            .filter(|_| self.link.remote().is_none() && self.route.runtime != Runtime::OpenCode)
+            .filter(|_| self.link.remote().is_none())
             .map(str::to_owned);
         let has_tools = phone_thread.is_some()
             || review_toggle.is_some()

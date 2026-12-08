@@ -40,8 +40,7 @@ pub(crate) fn current_model<'a>(options: &'a Options, schema: &'a Capabilities) 
 /// There is deliberately no synthetic `Default` effort: the host protocol has
 /// no effort equivalent of `Speed(None)`, so the phone must not invent one.
 pub(crate) fn efforts(caps: &Capabilities, model: &str, options: &Options) -> Vec<Row> {
-    caps.models
-        .get(model)
+    caps.model_info(model)
         .into_iter()
         .flat_map(|info| &info.efforts)
         .map(|effort| Row {
@@ -93,8 +92,7 @@ pub(crate) fn speeds(caps: &Capabilities, model: &str, options: &Options) -> Vec
 pub(crate) fn advertised(caps: &Capabilities, model: &str, choice: &Choice) -> bool {
     match choice {
         Choice::Effort(id) => caps
-            .models
-            .get(model)
+            .model_info(model)
             .is_some_and(|info| info.efforts.iter().any(|e| e.reasoning_effort == *id)),
         Choice::Speed(None) => caps.speed,
         Choice::Speed(Some(id)) => {
@@ -274,5 +272,60 @@ mod tests {
             current_model(&options("thread", None, None), &caps),
             "thread"
         );
+    }
+
+    #[test]
+    fn efforts_and_advertised_support_claude_resolved_default_and_antigravity() {
+        let mut models = HashMap::new();
+        models.insert(
+            "default".into(),
+            ModelInfo {
+                label: "Opus 5.5 (default)".into(),
+                efforts: vec![effort("low", "Low"), effort("high", "High")],
+                resolved: Some("claude-opus-5-5".into()),
+                is_default: true,
+                ..ModelInfo::default()
+            },
+        );
+        let claude_caps = Capabilities {
+            provider: "claude-subscription".into(),
+            model: "default".into(),
+            models: Arc::new(models),
+            ..Capabilities::default()
+        };
+        let resolved_opts = options("claude-opus-5-5", Some("high"), None);
+        let rows = efforts(&claude_caps, "claude-opus-5-5", &resolved_opts);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].label, "low");
+        assert!(!rows[0].selected);
+        assert_eq!(rows[1].label, "high");
+        assert!(rows[1].selected);
+        assert!(advertised(
+            &claude_caps,
+            "claude-opus-5-5",
+            &Choice::Effort("low".into())
+        ));
+        assert!(!advertised(
+            &claude_caps,
+            "claude-opus-5-5",
+            &Choice::Effort("max".into())
+        ));
+
+        let agy_caps = capabilities(
+            false,
+            "gemini-4-neon",
+            vec![effort("low", "Low"), effort("xhigh", "Extra high")],
+            vec![],
+        );
+        let agy_opts = options("gemini-4-neon", Some("xhigh"), None);
+        let agy_rows = efforts(&agy_caps, "gemini-4-neon", &agy_opts);
+        assert_eq!(agy_rows.len(), 2);
+        assert!(agy_rows[1].selected);
+        assert!(speeds(&agy_caps, "gemini-4-neon", &agy_opts).is_empty());
+        assert!(advertised(
+            &agy_caps,
+            "gemini-4-neon",
+            &Choice::Effort("xhigh".into())
+        ));
     }
 }

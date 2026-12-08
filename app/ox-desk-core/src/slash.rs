@@ -68,6 +68,17 @@ pub struct Tier {
 }
 
 impl Capabilities {
+    /// Look up a model's metadata by its advertised key, falling back to a model entry
+    /// whose `resolved` model id matches (for example when Claude Code's symbolic `default`
+    /// resolves to the active model id).
+    pub fn model_info(&self, model: &str) -> Option<&crate::store::routes_thread::ModelInfo> {
+        self.models.get(model).or_else(|| {
+            self.models
+                .values()
+                .find(|info| info.resolved.as_deref() == Some(model))
+        })
+    }
+
     /// Claude can report the concrete model while the picker offers its
     /// symbolic `default` choice.
     pub fn is_current_model(&self, current: &str, id: &str) -> bool {
@@ -224,16 +235,25 @@ impl Capabilities {
 
     pub fn choices(&self) -> Vec<(String, String)> {
         if self.provider == crate::store::antigravity::PROVIDER {
-            let mut rows: Vec<(String, String)> = self
-                .session_commands
-                .as_ref()
-                .map(|commands| {
-                    commands
-                        .iter()
-                        .map(|(cmd, hint)| (cmd.clone(), hint.clone()))
-                        .collect()
-                })
-                .unwrap_or_default();
+            let mut rows: Vec<(String, String)> = vec![
+                ("/new".into(), "Start a new session".into()),
+                (
+                    "/clear".into(),
+                    "Start a new session with empty context".into(),
+                ),
+                ("/resume".into(), "Choose a saved session".into()),
+                (
+                    "/status".into(),
+                    "Show this session’s billing route and model".into(),
+                ),
+            ];
+            if let Some(commands) = &self.session_commands {
+                for (cmd, hint) in commands.iter() {
+                    if !rows.iter().any(|(existing, _)| existing == cmd) {
+                        rows.push((cmd.clone(), hint.clone()));
+                    }
+                }
+            }
             if !rows.iter().any(|(cmd, _)| cmd == "/terminal") {
                 rows.push((
                     "/terminal".into(),
@@ -241,6 +261,20 @@ impl Capabilities {
                 ));
             }
             return rows;
+        }
+        if self.provider == crate::store::opencode::PROVIDER {
+            return vec![
+                ("/new".into(), "Start a new session".into()),
+                (
+                    "/clear".into(),
+                    "Start a new session with empty context".into(),
+                ),
+                ("/resume".into(), "Choose a saved session".into()),
+                (
+                    "/status".into(),
+                    "Show this session’s billing route and model".into(),
+                ),
+            ];
         }
         let mut rows = vec![
             ("/new", "Start a new session"),
@@ -778,5 +812,65 @@ mod tests {
                 label: "View or change Claude’s effort".into(),
             }]
         );
+    }
+
+    #[test]
+    fn model_info_prefers_exact_key_and_falls_back_to_resolved_model() {
+        use crate::store::routes_thread::{Effort, ModelInfo};
+        let mut caps = Capabilities::default();
+        let models = Arc::make_mut(&mut caps.models);
+        models.insert(
+            "default".into(),
+            ModelInfo {
+                label: "Default".into(),
+                resolved: Some("claude-opus-5-5".into()),
+                efforts: vec![Effort {
+                    reasoning_effort: "high".into(),
+                    description: "High".into(),
+                }],
+                ..Default::default()
+            },
+        );
+        models.insert(
+            "haiku".into(),
+            ModelInfo {
+                label: "Haiku".into(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(caps.model_info("default").map(|m| m.efforts.len()), Some(1));
+        assert_eq!(
+            caps.model_info("claude-opus-5-5").map(|m| m.efforts.len()),
+            Some(1),
+            "resolved model id must fall back to the symbolic default entry"
+        );
+        assert_eq!(caps.model_info("haiku").map(|m| m.efforts.len()), Some(0));
+        assert!(caps.model_info("unknown").is_none());
+    }
+
+    #[test]
+    fn choices_cover_antigravity_and_opencode_without_dead_terminal() {
+        let agy = Capabilities {
+            provider: crate::store::antigravity::PROVIDER.into(),
+            session_commands: Some(Arc::new([("/plan".into(), "Create a plan".into())].into())),
+            ..Default::default()
+        };
+        let agy_choices = agy.choices();
+        let agy_cmds: Vec<&str> = agy_choices.iter().map(|(c, _)| c.as_str()).collect();
+        for expected in ["/new", "/clear", "/resume", "/status", "/plan", "/terminal"] {
+            assert!(
+                agy_cmds.contains(&expected),
+                "Antigravity choices missing {expected}: {agy_cmds:?}"
+            );
+        }
+
+        let oc = Capabilities {
+            provider: crate::store::opencode::PROVIDER.into(),
+            ..Default::default()
+        };
+        let oc_choices = oc.choices();
+        let oc_cmds: Vec<&str> = oc_choices.iter().map(|(c, _)| c.as_str()).collect();
+        assert_eq!(oc_cmds, ["/new", "/clear", "/resume", "/status"]);
+        assert!(!oc_cmds.contains(&"/terminal"));
     }
 }

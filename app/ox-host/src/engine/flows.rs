@@ -244,14 +244,66 @@ impl Engine {
             .workers
             .in_scope(scope)
             .filter_map(|(id, entry)| {
-                let models = if entry.origin.runtime == ox_desk_core::runtime::Runtime::Antigravity
-                {
-                    live.store.antigravity_answering_models(id)
-                } else {
-                    live.store.claude_answering_models(id)
+                let models: Vec<String> = match entry.origin.runtime {
+                    ox_desk_core::runtime::Runtime::Antigravity => {
+                        live.store.antigravity_answering_models(id).to_vec()
+                    }
+                    ox_desk_core::runtime::Runtime::Claude => {
+                        live.store.claude_answering_models(id).to_vec()
+                    }
+                    ox_desk_core::runtime::Runtime::Codex => {
+                        // `thread/start` sets `transcript.model` before inference begins; wait
+                        // for actual model output before recording `actual_model`.
+                        let has_answer = live.state.transcripts.get(id).is_some_and(|t| {
+                            t.items.iter().any(|item| {
+                                matches!(
+                                    item.role.as_str(),
+                                    "assistant" | "thinking" | "plan" | "tool"
+                                )
+                            })
+                        });
+                        if has_answer {
+                            live.store
+                                .transcript(id)
+                                .and_then(|t| t.model())
+                                .filter(|model| !model.is_empty())
+                                .map(|model| vec![model.to_owned()])
+                                .unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        }
+                    }
+                    ox_desk_core::runtime::Runtime::OpenCode => {
+                        let timeline = live.state.transcripts.get(id);
+                        let has_answer = timeline.is_some_and(|t| {
+                            !t.detail["last_finished"].is_null()
+                                || t.items.iter().any(|item| item.role == "assistant")
+                        });
+                        if has_answer {
+                            timeline
+                                .and_then(|t| t.detail["model"].as_str())
+                                .filter(|model| !model.is_empty())
+                                .or_else(|| {
+                                    live.store
+                                        .transcript(id)
+                                        .and_then(|t| t.model())
+                                        .filter(|model| !model.is_empty())
+                                })
+                                .or(match &entry.origin.route.billing {
+                                    ox_desk_core::runtime::Billing::Api(alias) => {
+                                        Some(alias.as_str())
+                                    }
+                                    ox_desk_core::runtime::Billing::Subscription => None,
+                                })
+                                .map(|model| vec![model.to_owned()])
+                                .unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        }
+                    }
                 };
-                (!models.is_empty() && !entry.marks.has_models(models))
-                    .then(|| (id.to_owned(), models.to_vec()))
+                (!models.is_empty() && !entry.marks.has_models(&models))
+                    .then(|| (id.to_owned(), models))
             })
             .collect();
         for (id, models) in &answered {

@@ -185,6 +185,28 @@ async fn handle(home: &Path, request: Request) -> Result<Value, RelayError> {
                     .collect::<std::collections::BTreeMap<_, _>>()
             ))
         }
+        Request::ModelEfforts => {
+            let Some(config) = CodeoxConfig::load_optional(&home.join(REGISTRY))? else {
+                return Ok(json!({}));
+            };
+            let keys = SavedKeys::for_config(home, &config)?;
+            let app = App::codeox(
+                config,
+                BundledModels::default(),
+                &crate::random_token()?,
+                upstream_client()?,
+                MAX_REQUEST_BYTES,
+                &|name| keys.get(name),
+                None,
+                crate::Catalog::Shared,
+            )
+            .await?;
+            Ok(json!(
+                app.model_efforts()
+                    .into_iter()
+                    .collect::<std::collections::BTreeMap<_, _>>()
+            ))
+        }
         Request::Save { id, revision, text } => {
             let _lock = setup::lock_config(home)?;
             if id == legacy::ID {

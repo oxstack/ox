@@ -52,10 +52,7 @@ impl Tool {
                 };
                 Item::FileChange {
                     status: if staged { "staged" } else { status }.into(),
-                    changes: vec![FileChange {
-                        path,
-                        diff: patch.into(),
-                    }],
+                    changes: vec![FileChange::new(path, patch)],
                 }
             }
             "Task" | "Agent" => Item::AgentOperation {

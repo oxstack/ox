@@ -2033,8 +2033,8 @@ struct DoctorReport {
     provider_count: usize,
     /// The command that resolves the first error that has a known remedy.
     next: Option<String>,
-    /// Stock clients found on PATH: (codex, claude).
-    clients: (bool, bool),
+    /// Stock clients found on PATH: (codex, claude, agy, opencode).
+    clients: (bool, bool, bool, bool),
     /// First configured provider key, used for the live-probe suggestion.
     first_provider: Option<String>,
 }
@@ -2047,7 +2047,7 @@ impl DoctorReport {
             diagnostics: Vec::new(),
             provider_count: 0,
             next: None,
-            clients: (false, false),
+            clients: (false, false, false, false),
             first_provider: None,
         }
     }
@@ -2173,12 +2173,16 @@ impl DoctorReport {
             };
         }
         match self.clients {
-            (false, false) => format!(
-                "{}   (installs Codex; ox needs Codex or Claude Code)",
+            (true, _, _, _) => self.launch_step("ox codex"),
+            (false, true, _, _) => self.launch_step("ox claude"),
+            (false, false, _, true) => self.launch_step("ox opencode"),
+            (false, false, true, false) => {
+                "ox desktop   (or sign in with ox login antigravity)".to_owned()
+            }
+            (false, false, false, false) => format!(
+                "{}   (installs Codex; ox needs Codex, Claude Code, Antigravity, or OpenCode)",
                 crate::ui::install_command("codex")
             ),
-            (true, _) => self.launch_step("ox codex"),
-            (false, true) => self.launch_step("ox claude"),
         }
     }
 
@@ -2530,10 +2534,17 @@ fn doctor_codex_catalog(report: &mut DoctorReport, home: &Path) {
 
 fn doctor_clients(report: &mut DoctorReport) {
     let path = std::env::var_os("PATH");
-    let mut found = [false, false];
-    for (index, client) in ["codex", "claude"].into_iter().enumerate() {
+    doctor_clients_with_path(report, path.as_deref());
+}
+
+fn doctor_clients_with_path(report: &mut DoctorReport, path: Option<&std::ffi::OsStr>) {
+    let mut found = [false; 4];
+    for (index, client) in ["codex", "claude", "agy", "opencode"]
+        .into_iter()
+        .enumerate()
+    {
         let scope = Some("clients".to_owned());
-        let all = find_all_on_path(client, path.as_deref());
+        let all = find_all_on_path(client, path);
         match all.first() {
             Some(location) => {
                 found[index] = true;
@@ -2563,7 +2574,7 @@ fn doctor_clients(report: &mut DoctorReport) {
             ),
         }
     }
-    report.clients = (found[0], found[1]);
+    report.clients = (found[0], found[1], found[2], found[3]);
 }
 
 fn doctor_saved_keys(report: &mut DoctorReport, home: &Path) {
@@ -3578,4 +3589,43 @@ fn write_doctor_usage(output: &mut dyn Write) -> Result<(), RelayError> {
         "Exit status: 0 healthy, 1 problems found, 2 usage error."
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod doctor_client_tests {
+    use super::*;
+
+    #[test]
+    fn doctor_clients_recognizes_antigravity_only_and_opencode_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let agy_bin = dir.path().join("agy-bin");
+        fs::create_dir(&agy_bin).unwrap();
+        fs::write(agy_bin.join("agy"), "#!/bin/sh\necho agy\n").unwrap();
+
+        let mut report = DoctorReport::new(dir.path());
+        doctor_clients_with_path(&mut report, Some(agy_bin.as_os_str()));
+        assert_eq!(report.clients, (false, false, true, false));
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.level == Level::Pass && d.message.starts_with("agy found at"))
+        );
+        assert!(report.next_step().contains("ox login antigravity"));
+
+        let oc_bin = dir.path().join("oc-bin");
+        fs::create_dir(&oc_bin).unwrap();
+        fs::write(oc_bin.join("opencode"), "#!/bin/sh\necho opencode\n").unwrap();
+
+        let mut report = DoctorReport::new(dir.path());
+        doctor_clients_with_path(&mut report, Some(oc_bin.as_os_str()));
+        assert_eq!(report.clients, (false, false, false, true));
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.level == Level::Pass && d.message.starts_with("opencode found at"))
+        );
+        assert_eq!(report.next_step(), "ox opencode");
+    }
 }

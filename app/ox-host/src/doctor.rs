@@ -372,20 +372,31 @@ pub(crate) fn codex_update(bin: &std::path::Path) -> &'static str {
 fn stock_clients(report: &mut Report, path: &[PathBuf]) {
     let mut found = 0;
     for (client, binary, install) in [
-        ("codex", "codex", "npm install -g @openai/codex@latest"),
-        ("claude", "claude", "claude update"),
+        (
+            "codex",
+            "codex",
+            Some("npm install -g @openai/codex@latest"),
+        ),
+        ("claude", "claude", Some("claude update")),
+        ("antigravity", "agy", None),
+        (
+            "opencode",
+            "opencode",
+            Some("npm install -g opencode-ai@latest"),
+        ),
     ] {
-        let floor = floor(client).unwrap_or_default();
+        let floor = floor(client);
         let Some(bin) = path.iter().map(|p| p.join(binary)).find(|p| p.is_file()) else {
-            report.add(
-                Level::Warn,
-                format!("{binary}: not found on PATH (tested baseline {floor})"),
-            );
+            let message = match &floor {
+                Some(floor) => format!("{binary}: not found on PATH (tested baseline {floor})"),
+                None => format!("{binary}: not found on PATH"),
+            };
+            report.add(Level::Warn, message);
             continue;
         };
         found += 1;
         let install = if client == "codex" {
-            codex_update(&bin)
+            Some(codex_update(&bin))
         } else {
             install
         };
@@ -396,24 +407,28 @@ fn stock_clients(report: &mut Report, path: &[PathBuf]) {
             .ok()
             .filter(|o| o.status.success())
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned());
-        match version {
-            None => report.add(
+        match (version, floor) {
+            (None, _) => report.add(
                 Level::Fail,
                 format!("{binary}: {} does not run", bin.display()),
             ),
-            Some(v) if below(&v, &floor) => report.add(
-                Level::Warn,
-                format!(
-                    "{binary}: {v} is older than OX's tested baseline {floor}. Update: {install}"
-                ),
-            ),
-            Some(v) => report.info(format!("{binary}: {v} (floor {floor})")),
+            (Some(v), Some(floor)) if below(&v, &floor) => {
+                let suffix = install
+                    .map(|cmd| format!(" Update: {cmd}"))
+                    .unwrap_or_default();
+                report.add(
+                    Level::Warn,
+                    format!("{binary}: {v} is older than OX's tested baseline {floor}.{suffix}"),
+                );
+            }
+            (Some(v), Some(floor)) => report.info(format!("{binary}: {v} (floor {floor})")),
+            (Some(v), None) => report.info(format!("{binary}: {v}")),
         }
     }
     if found == 0 {
         report.add(
             Level::Fail,
-            "stock clients: neither Codex nor Claude Code is installed",
+            "stock clients: none of Codex, Claude Code, Antigravity, or OpenCode is installed",
         );
     }
 }
@@ -593,6 +608,33 @@ mod tests {
         let mut report = Report::default();
         stock_clients(&mut report, &[]);
         assert_eq!(report.failures(), 1);
+    }
+
+    #[test]
+    fn stock_clients_passes_with_antigravity_only_or_opencode_only() {
+        for (binary, version) in [("agy", "agy 0.1.0"), ("opencode", "opencode 2.0.0")] {
+            let dir = tempfile::tempdir().unwrap();
+            let bin = dir.path().join("bin");
+            std::fs::create_dir(&bin).unwrap();
+            crate::executable::write(&bin.join(binary), &format!("#!/bin/sh\necho '{version}'\n"));
+            let mut report = Report::default();
+            stock_clients(&mut report, &[bin]);
+            assert_eq!(
+                report.failures(),
+                0,
+                "{binary}-only host should not fail stock clients: {:?}",
+                report.lines
+            );
+            assert!(
+                report
+                    .lines
+                    .iter()
+                    .any(|(level, text)| *level == Level::Ok
+                        && text == &format!("{binary}: {version}")),
+                "expected diagnostic version for {binary}: {:?}",
+                report.lines
+            );
+        }
     }
 
     #[test]

@@ -749,15 +749,25 @@ impl Store {
         (!model.is_empty()).then_some(model)
     }
 
-    pub(super) fn antigravity_submit(&mut self, owner: Option<&str>) -> io::Result<()> {
+    pub(super) fn antigravity_submit(
+        &mut self,
+        owner: Option<&str>,
+        command: Option<&str>,
+    ) -> io::Result<()> {
         if !self.can_send(owner) {
             return Err(io::Error::other(
                 "Wait for the Antigravity session to be ready.",
             ));
         }
-        let input = PromptInput {
-            text: self.draft(owner).to_owned(),
-            images: self.draft_images(owner).to_vec(),
+        let input = match command {
+            Some(text) => PromptInput {
+                text: text.to_owned(),
+                images: Vec::new(),
+            },
+            None => PromptInput {
+                text: self.draft(owner).to_owned(),
+                images: self.draft_images(owner).to_vec(),
+            },
         };
         if input.text.trim().is_empty() && input.images.is_empty() {
             return Err(io::Error::other("Enter a message or attach an image."));
@@ -765,23 +775,31 @@ impl Store {
         if let Some(id) = owner {
             let generation = self.agy_generation(id).expect("ready session");
             self.antigravity_prompt(generation, input, self.sender_context(), None)?;
-            self.restored_drafts.remove(id);
+            if command.is_none() {
+                self.restored_drafts.remove(id);
+            }
         } else {
-            let start_model = self
-                .next_options
-                .take()
-                .map(|options| options.model)
+            let next_options = self.next_options.take();
+            let start_model = next_options
+                .as_ref()
+                .map(|options| options.model.clone())
                 .filter(|model| !model.is_empty());
+            let start_effort = next_options
+                .and_then(|options| options.effort)
+                .filter(|effort| !effort.is_empty());
             self.antigravity_spawn(SpawnOptions {
                 first_prompt: Some(input),
                 start_mode: self.next_access(),
                 start_model,
+                start_effort,
                 ..SpawnOptions::default()
             })?;
             self.next_preset = None;
         }
-        self.drafts
-            .insert(owner.map(str::to_owned), Default::default());
+        if command.is_none() {
+            self.drafts
+                .insert(owner.map(str::to_owned), Default::default());
+        }
         Ok(())
     }
 
@@ -1029,7 +1047,10 @@ impl Store {
     pub(super) fn antigravity_caps(&self, id: Option<&str>) -> Capabilities {
         id.and_then(|id| self.agy_generation(id))
             .map(|generation| self.agy().sessions[&generation].options.capabilities())
-            .unwrap_or_default()
+            .unwrap_or_else(|| Capabilities {
+                provider: PROVIDER.into(),
+                ..Capabilities::default()
+            })
     }
 
     pub(super) fn antigravity_access(&self, id: Option<&str>) -> Option<Access> {
@@ -1128,21 +1149,41 @@ impl Store {
         choice: super::routes_thread::Choice,
     ) -> io::Result<()> {
         let Some(id) = owner else {
-            if let super::routes_thread::Choice::Model(model) = choice {
-                if !crate::claude_models::valid_model(&model) {
+            match choice {
+                super::routes_thread::Choice::Model(model) => {
+                    if !crate::claude_models::valid_model(&model) {
+                        return Err(io::Error::other(
+                            "Provide a valid Antigravity model ID such as gemini-4-neon or gemini-4-neon-high.",
+                        ));
+                    }
+                    let effort = self.next_options.as_ref().and_then(|o| o.effort.clone());
+                    self.next_options = Some(super::routes_thread::Options {
+                        model,
+                        effort,
+                        ..super::routes_thread::Options::default()
+                    });
+                    return Ok(());
+                }
+                super::routes_thread::Choice::Effort(effort) => {
+                    if effort.trim().is_empty()
+                        || effort.len() > 64
+                        || effort.chars().any(|c| c.is_whitespace() || c.is_control())
+                    {
+                        return Err(io::Error::other(
+                            "Provide a valid Antigravity thinking level.",
+                        ));
+                    }
+                    let mut next = self.next_options.clone().unwrap_or_default();
+                    next.effort = Some(effort);
+                    self.next_options = Some(next);
+                    return Ok(());
+                }
+                super::routes_thread::Choice::Speed(_) => {
                     return Err(io::Error::other(
-                        "Provide a valid Antigravity model ID such as gemini-4-neon or gemini-4-neon-high.",
+                        "Antigravity does not advertise speed tiers.",
                     ));
                 }
-                self.next_options = Some(super::routes_thread::Options {
-                    model,
-                    ..super::routes_thread::Options::default()
-                });
-                return Ok(());
             }
-            return Err(io::Error::other(
-                "Choose an advertised model or effort in an open Antigravity session.",
-            ));
         };
         let generation = self
             .agy_generation(id)
@@ -1254,10 +1295,11 @@ impl Store {
                 self.next_preset = session.start_mode;
             }
             if self.next_options.is_none()
-                && let Some(model) = session.start_model
+                && (session.start_model.is_some() || session.start_effort.is_some())
             {
                 self.next_options = Some(super::routes_thread::Options {
-                    model,
+                    model: session.start_model.unwrap_or_default(),
+                    effort: session.start_effort,
                     ..super::routes_thread::Options::default()
                 });
             }
@@ -2043,7 +2085,7 @@ impl Store {
         let turn = session.stream.turn.to_string();
         self.seq += 1;
         let ask_id = RequestId::Text(format!("antigravity-{}", self.seq));
-        let decisions = p
+        let decisions: Vec<_> = p
             .choices
             .into_iter()
             .map(|option| {
@@ -2057,6 +2099,9 @@ impl Store {
                 decision
             })
             .collect();
+        let lock_screen = p
+            .lock_screen
+            .and_then(|pair| pair.validate(decisions.len(), 0));
         self.asks.push(Ask {
             reply_as_message: false,
             elicit_fields: Vec::new(),
@@ -2069,7 +2114,7 @@ impl Store {
             command: p.command,
             questions: vec![],
             decisions,
-            lock_screen: None,
+            lock_screen,
         });
         self.agy_mut().permissions.insert(ask_id, (generation, id));
         self.changed.mark(Changed::ASK | Changed::THREADS);
@@ -2255,5 +2300,122 @@ mod image_tests {
             prompt[2],
             json!({"type": "image", "mimeType": "image/jpeg", "data": "/9j/"})
         );
+    }
+
+    #[test]
+    fn draft_effort_is_stored_preserved_and_validated() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open_antigravity(
+            Profile {
+                project: dir.path().to_path_buf(),
+                route: crate::runtime::Runtime::Antigravity.route(None),
+                provider: PROVIDER.into(),
+            },
+            OsString::new(),
+            PathBuf::new(),
+            dir.path().join("agy-sessions.json"),
+            |_| {},
+        )
+        .unwrap();
+        assert!(store.options(None).effort.is_none());
+        store
+            .choose(
+                None,
+                super::super::routes_thread::Choice::Effort("high".into()),
+            )
+            .unwrap();
+        assert_eq!(store.options(None).effort.as_deref(), Some("high"));
+
+        // Choosing a draft model preserves the chosen draft effort.
+        store
+            .choose(
+                None,
+                super::super::routes_thread::Choice::Model("gemini-4-neon".into()),
+            )
+            .unwrap();
+        assert_eq!(store.options(None).model, "gemini-4-neon");
+        assert_eq!(store.options(None).effort.as_deref(), Some("high"));
+
+        // Invalid or empty efforts and speed tiers are rejected.
+        assert!(
+            store
+                .choose(
+                    None,
+                    super::super::routes_thread::Choice::Effort("  ".into())
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .choose(None, super::super::routes_thread::Choice::Speed(None))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn antigravity_and_opencode_parse_ox_owned_and_acp_slash_commands() {
+        use crate::slash::{Action as SlashAction, NativeCommand};
+        let dir = tempfile::tempdir().unwrap();
+        let agy = Store::open_antigravity(
+            Profile {
+                project: dir.path().to_path_buf(),
+                route: crate::runtime::Runtime::Antigravity.route(None),
+                provider: PROVIDER.into(),
+            },
+            OsString::new(),
+            PathBuf::new(),
+            dir.path().join("agy-sessions.json"),
+            |_| {},
+        )
+        .unwrap();
+        assert!(agy.has_command_schema());
+        assert_eq!(agy.parse_command(None, "/new"), Some(SlashAction::New));
+        assert_eq!(agy.parse_command(None, "/clear"), Some(SlashAction::New));
+        assert_eq!(
+            agy.parse_command(None, "/resume"),
+            Some(SlashAction::Resume)
+        );
+        assert_eq!(
+            agy.parse_command(None, "/status"),
+            Some(SlashAction::Native(NativeCommand::Status))
+        );
+        assert_eq!(
+            agy.parse_command(None, "/model gemini-4-neon"),
+            Some(SlashAction::Native(NativeCommand::Model(
+                "gemini-4-neon".into()
+            )))
+        );
+        assert_eq!(
+            agy.parse_command(None, "/terminal"),
+            Some(SlashAction::Terminal)
+        );
+        assert_eq!(agy.parse_command(None, "/unadvertised"), None);
+        assert_eq!(agy.command_caps(None).provider, PROVIDER);
+
+        let (tx, _rx) = std::sync::mpsc::sync_channel(4);
+        let oc = Store::open_opencode(
+            Profile {
+                project: dir.path().to_path_buf(),
+                route: crate::runtime::Runtime::OpenCode.route(Some("openrouter/fast".into())),
+                provider: super::super::opencode::PROVIDER.into(),
+            },
+            tx,
+        );
+        assert!(oc.has_command_schema());
+        assert_eq!(oc.parse_command(None, "/new"), Some(SlashAction::New));
+        assert_eq!(oc.parse_command(None, "/clear"), Some(SlashAction::New));
+        assert_eq!(oc.parse_command(None, "/resume"), Some(SlashAction::Resume));
+        assert_eq!(
+            oc.parse_command(None, "/status"),
+            Some(SlashAction::Native(NativeCommand::Status))
+        );
+        assert_eq!(oc.parse_command(None, "/terminal"), None);
+        assert_eq!(oc.parse_command(None, "/model other"), None);
+        assert_eq!(oc.parse_command(None, "/unknown"), None);
+        assert_eq!(
+            oc.command_caps(None).provider,
+            super::super::opencode::PROVIDER
+        );
+        assert_eq!(oc.command_caps(None).model, "openrouter/fast");
     }
 }

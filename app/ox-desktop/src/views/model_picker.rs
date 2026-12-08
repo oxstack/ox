@@ -498,6 +498,10 @@ impl ModelPicker {
         self
     }
 
+    pub(super) fn host_opencode_available(&self) -> bool {
+        self.host_opencode == Some(true)
+    }
+
     /// Offer "Hand off" on rows that need a new session.
     pub(super) fn with_handoff(mut self) -> Self {
         self.handoff = true;

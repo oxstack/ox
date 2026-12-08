@@ -4,7 +4,7 @@ use ox_desk_core::{
     links::{LinkEvent, codex},
     ports::ox,
     runtime::{Billing, Route, Runtime},
-    settings_protocol::{ClaudeProfiles, Request},
+    settings_protocol::{ClaudeProfiles, ModelEfforts, Request},
     store::{
         Profile, Store,
         claude::{API_PROVIDER, Launcher, SUBSCRIPTION_PROVIDER},
@@ -29,6 +29,7 @@ const PREPARED_TTL: Duration = Duration::from_secs(5);
 
 pub(crate) struct Prepared {
     alias: Vec<String>,
+    alias_efforts: std::collections::HashMap<String, ModelEfforts>,
     provider: Option<String>,
     pub routes: Vec<Route>,
     pub yolo_grant_projects: Vec<PathBuf>,
@@ -46,6 +47,7 @@ impl Prepared {
 #[derive(Clone)]
 struct CachedSnapshot {
     models: Vec<String>,
+    alias_efforts: HashMap<String, ModelEfforts>,
     api_provider: Option<String>,
     chatgpt_account: bool,
     claude_account: bool,
@@ -64,12 +66,14 @@ struct CatalogCache {
     key: Option<(PathBuf, Option<RouteInputs>)>,
     at: Option<std::time::Instant>,
     models: Vec<String>,
+    efforts: Vec<(String, ModelEfforts)>,
     loading: bool,
 }
 static CATALOG: std::sync::Mutex<CatalogCache> = std::sync::Mutex::new(CatalogCache {
     key: None,
     at: None,
     models: Vec::new(),
+    efforts: Vec::new(),
     loading: false,
 });
 #[derive(Clone)]
@@ -189,8 +193,10 @@ impl RuntimeConfig {
             } else {
                 let fresh = ox::snapshot(&self.ox, &self.path).map_err(io::Error::other)?;
                 let after = read_after();
+                let alias_efforts = ox::model_efforts_from_snapshot(&fresh);
                 let snap = CachedSnapshot {
                     models: fresh.models,
+                    alias_efforts,
                     api_provider: fresh.api_provider,
                     chatgpt_account: fresh.chatgpt_account.is_some(),
                     claude_account: fresh.claude_account,
@@ -208,8 +214,10 @@ impl RuntimeConfig {
         } else {
             let fresh = ox::snapshot(&self.ox, &self.path).map_err(io::Error::other)?;
             let after = read_after();
+            let alias_efforts = ox::model_efforts_from_snapshot(&fresh);
             let snap = CachedSnapshot {
                 models: fresh.models,
+                alias_efforts,
                 api_provider: fresh.api_provider,
                 chatgpt_account: fresh.chatgpt_account.is_some(),
                 claude_account: fresh.claude_account,
@@ -220,7 +228,11 @@ impl RuntimeConfig {
         // Stars only order: the snapshot's static and starred aliases first, then every other
         // catalog alias. Discovery asks the providers, so it runs off the caller's thread and
         // the list fills in once it lands.
-        let models = self.catalog(&s.models, inputs);
+        let (models, discovered_efforts) = self.catalog(&s.models, inputs);
+        let mut alias_efforts = s.alias_efforts;
+        for (alias, efforts) in discovered_efforts {
+            alias_efforts.entry(alias).or_insert(efforts);
+        }
         let antigravity = ox_desk_core::links::antigravity::executable(&self.path).is_some();
         let opencode = self.installed(Runtime::OpenCode);
         let routes = Runtime::routes(&models)
@@ -247,6 +259,7 @@ impl RuntimeConfig {
             .collect();
         Ok(Prepared {
             alias: models,
+            alias_efforts,
             provider: s.api_provider,
             routes,
             yolo_grant_projects: s.yolo_grant_projects,
@@ -256,7 +269,11 @@ impl RuntimeConfig {
     }
     /// `base` followed by the cached discovered catalog; stale or missing entries start a
     /// background refresh (one at a time) and never block the caller.
-    fn catalog(&self, base: &[String], inputs: Option<RouteInputs>) -> Vec<String> {
+    fn catalog(
+        &self,
+        base: &[String],
+        inputs: Option<RouteInputs>,
+    ) -> (Vec<String>, Vec<(String, ModelEfforts)>) {
         const FRESH: std::time::Duration = std::time::Duration::from_secs(120);
         let mut cache = CATALOG.lock().unwrap_or_else(|e| e.into_inner());
         let key = (self.ox.clone(), inputs);
@@ -269,18 +286,28 @@ impl RuntimeConfig {
             std::thread::spawn(move || {
                 let found: Vec<String> =
                     ox::request(&ox, &path, Request::Models).unwrap_or_default();
+                let found_efforts: std::collections::BTreeMap<String, ModelEfforts> =
+                    ox::request(&ox, &path, Request::ModelEfforts).unwrap_or_default();
                 let mut cache = CATALOG.lock().unwrap_or_else(|e| e.into_inner());
                 *cache = CatalogCache {
                     key: Some(key),
                     at: Some(std::time::Instant::now()),
                     models: found,
+                    efforts: found_efforts.into_iter().collect(),
                     loading: false,
                 };
             });
         }
-        ox_desk_core::ports::ox::merge_catalog(
-            base,
-            if usable { cache.models.clone() } else { vec![] },
+        (
+            ox_desk_core::ports::ox::merge_catalog(
+                base,
+                if usable { cache.models.clone() } else { vec![] },
+            ),
+            if usable {
+                cache.efforts.clone()
+            } else {
+                vec![]
+            },
         )
     }
     pub(crate) fn open(
@@ -372,7 +399,9 @@ impl RuntimeConfig {
                 let paths: ClaudeProfiles =
                     ox::request(&self.ox, &self.path, Request::ClaudeProfiles)
                         .map_err(io::Error::other)?;
-                let aliases = settings.expect("Claude preflight").alias;
+                let prepared = settings.expect("Claude preflight");
+                let aliases = prepared.alias;
+                let alias_efforts = prepared.alias_efforts;
                 let provider = if route.is_api() {
                     API_PROVIDER
                 } else {
@@ -394,6 +423,7 @@ impl RuntimeConfig {
                         },
                         index: self.desktop.join("claude-routes.json"),
                         aliases,
+                        alias_efforts,
                     },
                     move |e| deliver(e),
                 )

@@ -1,11 +1,11 @@
 //! The OX helper owns provider storage, configuration locks and credentials.
 use crate::settings_protocol::{
-    Request, VERSION,
+    ModelEfforts, Request, VERSION,
     model::{Cell, Key, Snapshot},
 };
 use serde::de::DeserializeOwned;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     ffi::OsStr,
     io::{Read, Write},
     path::Path,
@@ -23,7 +23,8 @@ fn request_timeout(request: &Request) -> Duration {
         | Request::DiscoverProviderModels { .. }
         | Request::ProbeProvider { .. }
         | Request::TestProvider { .. }
-        | Request::ModelContexts => NETWORK_SETTINGS_TIMEOUT,
+        | Request::ModelContexts
+        | Request::ModelEfforts => NETWORK_SETTINGS_TIMEOUT,
         _ => LOCAL_SETTINGS_TIMEOUT,
     }
 }
@@ -139,6 +140,45 @@ pub(crate) fn process(ox: &Path, path: &OsStr) -> Command {
     let mut cmd = Command::new(ox);
     cmd.env("PATH", path);
     cmd
+}
+
+/// Configured reasoning effort levels per alias from a settings snapshot.
+pub fn model_efforts_from_snapshot(settings: &Snapshot) -> HashMap<String, ModelEfforts> {
+    let mut out = HashMap::new();
+    let Some(registry) = &settings.registry else {
+        return out;
+    };
+    for provider in &registry.providers {
+        for model in &provider.models {
+            let Some(Cell::List(efforts)) = model.get(&Key::ReasoningEfforts) else {
+                continue;
+            };
+            if efforts.is_empty() {
+                continue;
+            }
+            let alias = match model.get(&Key::Alias) {
+                Some(Cell::Text(alias)) if !alias.is_empty() => alias.clone(),
+                _ => match model.get(&Key::Id) {
+                    Some(Cell::Text(id)) if !id.is_empty() => format!("{}/{id}", provider.id),
+                    _ => continue,
+                },
+            };
+            let default = match model.get(&Key::DefaultReasoningEffort) {
+                Some(Cell::Text(level)) if efforts.iter().any(|candidate| candidate == level) => {
+                    Some(level.clone())
+                }
+                _ => None,
+            };
+            out.insert(
+                alias,
+                ModelEfforts {
+                    efforts: efforts.clone(),
+                    default,
+                },
+            );
+        }
+    }
+    out
 }
 
 /// Every credential environment variable name OX manages (saved keys, provider

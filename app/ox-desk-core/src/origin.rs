@@ -444,15 +444,21 @@ impl WorkerStart {
             return Err("Provide an ox model alias of up to 256 bytes.".into());
         }
         if let Some(pinned) = &self.subscription_model {
-            if !matches!(self.runtime, Runtime::Claude | Runtime::Antigravity) {
-                return Err("subscription_model pins a Claude or Antigravity account model. Leave it out to use the ChatGPT subscription with Codex.".into());
+            if !matches!(
+                self.runtime,
+                Runtime::Codex | Runtime::Claude | Runtime::Antigravity
+            ) {
+                return Err(
+                    "subscription_model pins a Codex, Claude, or Antigravity account model. OpenCode runs only on OX API aliases."
+                        .into(),
+                );
             }
             if self.model.is_some() {
                 return Err("Choose either an ox API model alias (billed by its provider) or a subscription_model (billed to the runtime account), not both.".into());
             }
             if !crate::claude_models::valid_model(pinned) {
                 return Err(
-                    "Provide an account model ID such as claude-fable-5-2 or gemini-4-neon-high."
+                    "Provide an account model ID such as gpt-5.4, claude-fable-5-2, or gemini-4-neon-high."
                         .into(),
                 );
             }
@@ -678,6 +684,12 @@ mod tests {
         }));
         assert_eq!(pinned.validate(), Ok(()));
         assert_eq!(pinned.route(), Runtime::Claude.route(None));
+        let codex_pinned = start(serde_json::json!({
+            "parent":"p","runtime":"codex","model":null,"mode":"session","task":"review",
+            "subscription_model":"gpt-5.4"
+        }));
+        assert_eq!(codex_pinned.validate(), Ok(()));
+        assert_eq!(codex_pinned.route(), Runtime::Codex.route(None));
         // Who pays is never ambiguous: an API alias and a subscription model conflict.
         let both = start(serde_json::json!({
             "parent":"p","runtime":"claude","model":"alias","mode":"session","task":"t",

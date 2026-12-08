@@ -118,6 +118,8 @@ pub struct Preferences {
     weather_coordinates: Entity<InputState>,
     local_error: Option<(String, &'static str)>,
     remote_behavior: Option<Result<behavior::Behavior, String>>,
+    missing_sandbox_tools: Option<Vec<&'static str>>,
+    sandbox_probe_task: Option<Task<()>>,
     page: Page,
     /// A page asked for while the first settings load was still running. It is
     /// opened once that load lands, so a palette jump never shows the wrong
@@ -231,6 +233,8 @@ impl Preferences {
             weather_coordinates: forms::input("", "Latitude, longitude", window, cx),
             local_error: None,
             remote_behavior: None,
+            missing_sandbox_tools: None,
+            sandbox_probe_task: None,
             page: Page::Providers,
             pending_page: None,
             section: Section::Connection,
@@ -270,6 +274,7 @@ impl Preferences {
         .detach();
         ui.reload(window, cx);
         ui.load_new_threads(cx);
+        ui.refresh_sandbox_tools(cx);
         ui
     }
     pub fn providers(
@@ -382,6 +387,9 @@ impl Preferences {
             && self.link.remote().is_some()
         {
             self.refresh_remote_behavior(cx);
+        }
+        if page == Page::Sessions {
+            self.refresh_sandbox_tools(cx);
         }
         if page == Page::Favorites {
             self.fetch_models(cx);
