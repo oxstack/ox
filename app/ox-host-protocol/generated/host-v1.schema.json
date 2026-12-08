@@ -4627,6 +4627,12 @@
         },
         {
           "properties": {
+            "busy": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "ready": {
               "type": "boolean"
             },

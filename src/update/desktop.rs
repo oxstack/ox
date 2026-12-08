@@ -551,7 +551,11 @@ pub(super) async fn command(
     args: &[OsString],
 ) -> Result<u8, RelayError> {
     let background = args.len() == 1 && args[0] == "--background";
-    let opportunistic = command == "--try-apply-desktop" || command == "--try-select-host-update";
+    let host_background =
+        command == "--stage-host-update" && args.len() == 2 && args[1] == "--background";
+    let opportunistic = command == "--try-apply-desktop"
+        || command == "--try-select-host-update"
+        || host_background;
     let Some(_lock) = command_lock(store, background, opportunistic)? else {
         return Ok(0);
     };
@@ -561,7 +565,11 @@ pub(super) async fn command(
         return Ok(0);
     }
     if command == "--stage-host-update"
-        && let [track] = args
+        && let Some(track) = match args {
+            [track] => Some(track),
+            [track, flag] if flag == "--background" => Some(track),
+            _ => None,
+        }
     {
         let channel = match track.to_str() {
             Some("stable") => Channel::Stable,
@@ -786,5 +794,23 @@ int main(int argc, char **argv) { printf("%s 2.0.0\n", basename(argv[0])); retur
         symlink(&next, store.join("new-link")).unwrap();
         fs::rename(store.join("new-link"), store.join("current")).unwrap();
         assert!(pending(&store).is_none());
+    }
+
+    #[tokio::test]
+    async fn background_host_stage_yields_immediately_when_update_lock_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().canonicalize().unwrap();
+        let held = store_lock(&store, false).unwrap();
+        let started = std::time::Instant::now();
+        let args = [OsString::from("dev"), OsString::from("--background")];
+        let code = command(&store, std::ffi::OsStr::new("--stage-host-update"), &args)
+            .await
+            .unwrap();
+        assert_eq!(code, 0);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "background host stage must yield immediately instead of blocking on update.lock"
+        );
+        drop(held);
     }
 }

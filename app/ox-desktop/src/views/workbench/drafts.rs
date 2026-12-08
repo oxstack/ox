@@ -7,14 +7,48 @@ use std::io;
 struct OpenPanes(Vec<WeakEntity<Workbench>>);
 impl Global for OpenPanes {}
 
-pub(crate) fn busy(cx: &App) -> bool {
-    cx.try_global::<OpenPanes>().is_some_and(|panes| {
-        panes.0.iter().filter_map(WeakEntity::upgrade).any(|pane| {
-            let pane = pane.read(cx);
-            pane.pending_draft.is_some()
-                || pane.store.as_ref().is_some_and(Store::has_composer_input)
-        })
-    })
+const ACTIVE_TYPING_GRACE: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// Why this desktop window should defer an update restart right now, if at all.
+/// Text drafts are persisted to disk and restored on relaunch, so idle text
+/// drafts never block an update; only unsent image attachments, in-flight sends,
+/// or active typing during an automatic background restart pause it.
+pub(crate) fn block_reason(cx: &App, automatic: bool) -> Option<&'static str> {
+    let panes = cx.try_global::<OpenPanes>()?;
+    let mut unsent_image = false;
+    let mut active_typing = false;
+    for pane in panes.0.iter().filter_map(WeakEntity::upgrade) {
+        let pane = pane.read(cx);
+        if pane.pending_draft.is_some() || pane.store.as_ref().is_some_and(Store::has_pending_turn)
+        {
+            return Some("pending message send");
+        }
+        if pane.store.as_ref().is_some_and(Store::has_unsent_images) {
+            unsent_image = true;
+        }
+        if automatic
+            && pane
+                .last_draft_edit
+                .is_some_and(|at| at.elapsed() < ACTIVE_TYPING_GRACE)
+        {
+            active_typing = true;
+        }
+    }
+    if unsent_image {
+        Some("unsent image attachment")
+    } else if active_typing {
+        Some("active typing in composer")
+    } else {
+        None
+    }
+}
+
+pub(crate) fn save_all(cx: &App) {
+    if let Some(panes) = cx.try_global::<OpenPanes>() {
+        for pane in panes.0.iter().filter_map(WeakEntity::upgrade) {
+            pane.read(cx).save_drafts();
+        }
+    }
 }
 
 pub(super) fn track(cx: &mut Context<Workbench>) {
@@ -76,6 +110,7 @@ impl Saved {
 
 impl Workbench {
     pub(crate) fn schedule_draft_save(&mut self, cx: &mut Context<Self>) {
+        self.last_draft_edit = Some(Instant::now());
         self.draft_save = Some(cx.spawn(async move |pane, cx| {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(350))

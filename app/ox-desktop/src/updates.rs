@@ -5,6 +5,13 @@ use ox_host_service::managed_install::package_store;
 use platform::versions::{self, Candidate};
 use std::{path::PathBuf, time::Duration};
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum WaitDetail {
+    Idle,
+    Busy(String),
+    Retrying(String),
+}
+
 #[derive(Default)]
 enum State {
     #[default]
@@ -12,7 +19,7 @@ enum State {
     Checking,
     Current,
     Ready(Candidate),
-    WaitingForIdle(Candidate, Option<String>),
+    WaitingForIdle(Candidate, WaitDetail),
     IdleCheckFailed(Candidate, String),
     Applying {
         version: String,
@@ -26,6 +33,7 @@ enum State {
 pub struct Updates {
     store: Option<PathBuf>,
     finder_bundle: Option<PathBuf>,
+    local_host_version: Option<String>,
     state: State,
     dismissed: Option<String>,
     manual: bool,
@@ -102,6 +110,64 @@ fn background_enabled(cx: &App) -> bool {
         .background_updates
 }
 
+fn automatic_install_enabled(cx: &App) -> bool {
+    if !background_enabled(cx) {
+        return false;
+    }
+    if finder_install(cx) {
+        return true;
+    }
+    cx.try_global::<Updates>()
+        .and_then(|u| u.store.as_deref())
+        .and_then(|store| {
+            ox_host_web::host_updates::preferences::read(store)
+                .ok()
+                .flatten()
+        })
+        .is_some_and(|prefs| prefs.mode == ox_host_web::host_updates::Mode::Automatic)
+}
+
+/// Called when the local session host reports its version on connect/reconnect.
+/// If the host updated in the background, detect the already-switched release
+/// immediately instead of waiting for the next 30-minute poll.
+pub fn observe_local_host_version(version: &str, cx: &mut App) {
+    if cx.try_global::<Updates>().is_none() {
+        return;
+    }
+    let u = cx.global_mut::<Updates>();
+    let changed = u.local_host_version.as_deref() != Some(version);
+    u.local_host_version = Some(version.to_owned());
+    if changed && version != VERSION && u.store.is_some() {
+        check(false, cx);
+    }
+}
+
+pub fn can_act(cx: &App) -> bool {
+    cx.try_global::<Updates>().is_some_and(|u| {
+        matches!(
+            u.state,
+            State::Ready(_)
+                | State::WaitingForIdle(..)
+                | State::IdleCheckFailed(..)
+                | State::RestartFailed(..)
+        )
+    })
+}
+
+fn restart_desktop(store: &std::path::Path, cx: &mut App) {
+    crate::views::workbench::drafts::save_all(cx);
+    #[cfg(target_os = "macos")]
+    let path = cx
+        .global::<Updates>()
+        .finder_bundle
+        .clone()
+        .unwrap_or_else(|| store.join("current/OX Desktop.app"));
+    #[cfg(not(target_os = "macos"))]
+    let path = ox_host_service::managed_install::active_binary(store, "ox-desktop");
+    cx.set_restart_path(path);
+    cx.restart();
+}
+
 fn check(manual: bool, cx: &mut App) {
     if !manual && !background_enabled(cx) {
         return;
@@ -130,7 +196,7 @@ fn check(manual: bool, cx: &mut App) {
                 Ok(None) => State::Current,
                 Err(e) => State::Failed(e),
             };
-            if !manual && finder_install(cx) && background_enabled(cx) {
+            if !manual && automatic_install_enabled(cx) {
                 wait_for_idle(true, cx);
             }
         });
@@ -148,7 +214,7 @@ pub fn schedule_idle(cx: &mut App) {
 }
 
 fn wait_for_idle(automatic: bool, cx: &mut App) {
-    if automatic && !background_enabled(cx) {
+    if automatic && !automatic_install_enabled(cx) {
         return;
     }
     let candidate = match &cx.global::<Updates>().state {
@@ -157,38 +223,70 @@ fn wait_for_idle(automatic: bool, cx: &mut App) {
     };
     let u = cx.global_mut::<Updates>();
     let Some(store) = u.store.clone() else { return };
-    u.state = State::WaitingForIdle(candidate.clone(), None);
+    u.state = State::WaitingForIdle(candidate.clone(), WaitDetail::Idle);
     u.dismissed = None;
     u.manual = true;
     let task = cx.spawn(async move |cx| {
-        let interval = Duration::from_secs(3);
+        let interval = Duration::from_secs(2);
         let mut delay = interval;
         loop {
             cx.background_executor().timer(delay).await;
-            if automatic && !cx.update(|cx| background_enabled(cx)) {
+            if automatic && !cx.update(|cx| automatic_install_enabled(cx)) {
                 cx.update(cancel_idle);
                 break;
             }
-            if cx.update(|cx| crate::views::workbench::drafts::busy(cx)) {
+            if let Some(reason) =
+                cx.update(|cx| crate::views::workbench::drafts::block_reason(cx, automatic))
+            {
+                let detail = WaitDetail::Busy(reason.into());
+                cx.update(|cx| {
+                    let u = cx.global_mut::<Updates>();
+                    if matches!(&u.state, State::WaitingForIdle(_, prev) if *prev != detail) {
+                        u.state = State::WaitingForIdle(candidate.clone(), detail);
+                    }
+                });
+                delay = interval;
                 continue;
+            }
+            // If the package is already switched and the local host is already on
+            // this version, relaunching Desktop does not restart ox-host or disrupt
+            // any running agents.
+            let host_already_updated = cx.update(|cx| {
+                candidate.digest == "current"
+                    && cx.global::<Updates>().local_host_version.as_deref()
+                        == Some(candidate.version.as_str())
+            });
+            if host_already_updated {
+                cx.update(|cx| {
+                    if automatic && !automatic_install_enabled(cx) {
+                        cancel_idle(cx);
+                    } else {
+                        restart_desktop(&store, cx);
+                    }
+                });
+                break;
             }
             let path = store.clone();
             match cx
                 .background_spawn(async move { platform::reserve_idle_update(&path) })
                 .await
             {
-                Ok(None) => {
-                    if delay != interval {
-                        cx.update(|cx| {
-                            cx.global_mut::<Updates>().state =
-                                State::WaitingForIdle(candidate.clone(), None)
-                        });
-                    }
+                Ok(platform::IdleProbe::Busy(reason)) => {
+                    let detail = match reason {
+                        Some(detail) => WaitDetail::Busy(detail),
+                        None => WaitDetail::Idle,
+                    };
+                    cx.update(|cx| {
+                        let u = cx.global_mut::<Updates>();
+                        if matches!(&u.state, State::WaitingForIdle(_, prev) if *prev != detail) {
+                            u.state = State::WaitingForIdle(candidate.clone(), detail);
+                        }
+                    });
                     delay = interval;
                     continue;
                 }
-                Ok(Some(reservation)) => cx.update(|cx| {
-                    if automatic && !background_enabled(cx) {
+                Ok(platform::IdleProbe::Reserved(reservation)) => cx.update(|cx| {
+                    if automatic && !automatic_install_enabled(cx) {
                         cancel_idle(cx);
                     } else {
                         apply(candidate, Some(reservation), automatic, cx);
@@ -203,10 +301,12 @@ fn wait_for_idle(automatic: bool, cx: &mut App) {
                     ) =>
                 {
                     cx.update(|cx| {
-                        cx.global_mut::<Updates>().state =
-                            State::WaitingForIdle(candidate.clone(), Some(e.to_string()))
+                        cx.global_mut::<Updates>().state = State::WaitingForIdle(
+                            candidate.clone(),
+                            WaitDetail::Retrying(e.to_string()),
+                        )
                     });
-                    delay = (delay * 2).min(Duration::from_secs(60));
+                    delay = (delay * 2).min(Duration::from_secs(15));
                     continue;
                 }
                 Err(e) => cx.update(|cx| {
@@ -245,6 +345,13 @@ fn apply(
         return;
     }
     let Some(store) = u.store.clone() else { return };
+    u.idle_wait = None;
+    let host_already_updated = candidate.digest == "current"
+        && u.local_host_version.as_deref() == Some(candidate.version.as_str());
+    if host_already_updated {
+        restart_desktop(&store, cx);
+        return;
+    }
     let finder = u.finder_bundle.is_some();
     u.state = State::Applying {
         version: candidate.version.clone(),
@@ -273,25 +380,19 @@ fn apply(
             Ok(true) if finder_install(cx) && candidate.version == VERSION => {
                 cx.global_mut::<Updates>().state = State::Current;
             }
-            Ok(true) if automatic && crate::views::workbench::drafts::busy(cx) => {
-                // Activation succeeded while the user was typing. The installed
-                // version is available on the next normal restart.
+            Ok(true)
+                if automatic
+                    && crate::views::workbench::drafts::block_reason(cx, true).is_some() =>
+            {
+                // Activation succeeded while the user was typing or attaching an image.
+                // The installed version is available on the next normal restart.
                 cx.global_mut::<Updates>().state = State::Ready(Candidate {
                     digest: "current".into(),
                     ..candidate
                 });
             }
             Ok(true) => {
-                #[cfg(target_os = "macos")]
-                let path = cx
-                    .global::<Updates>()
-                    .finder_bundle
-                    .clone()
-                    .unwrap_or_else(|| store.join("current/OX Desktop.app"));
-                #[cfg(not(target_os = "macos"))]
-                let path = ox_host_service::managed_install::active_binary(&store, "ox-desktop");
-                cx.set_restart_path(path);
-                cx.restart();
+                restart_desktop(&store, cx);
             }
             Err(e) => {
                 let active = store.join("current").canonicalize().ok();
@@ -345,11 +446,15 @@ pub fn about(cx: &App) -> String {
             "OX {} is downloaded and verified. Restart when you’re ready.",
             c.version
         ),
-        State::WaitingForIdle(_, Some(error)) => {
+        State::WaitingForIdle(_, WaitDetail::Retrying(error)) => {
             format!("Restart is still scheduled. OX will retry the idle check. {error}")
         }
-        State::WaitingForIdle(c, None) => format!(
-            "OX will restart to update to {} when all agents on this host are idle.",
+        State::WaitingForIdle(c, WaitDetail::Busy(detail)) => format!(
+            "Waiting to restart OX to update to {} ({detail}).",
+            c.version
+        ),
+        State::WaitingForIdle(c, WaitDetail::Idle) => format!(
+            "OX will restart to update to {} when this host is idle.",
             c.version
         ),
         State::IdleCheckFailed(_, e) => e.clone(),
@@ -410,7 +515,26 @@ pub fn banner(p: Palette, cx: &App) -> Option<AnyElement> {
                     },
                 ))
             }
-            State::WaitingForIdle(..) => bar.child(about(cx)).child(kit::button(p, "ox-update-cancel-idle", "Cancel scheduled restart", false, true, |_, _, cx| cancel_idle(cx))),
+            State::WaitingForIdle(c, _) => {
+                let c = c.clone();
+                bar.child(about(cx))
+                    .child(kit::button(
+                        p,
+                        "ox-update-restart-now",
+                        "Restart now",
+                        true,
+                        true,
+                        move |_, _, cx| apply(c.clone(), None, false, cx),
+                    ))
+                    .child(kit::button(
+                        p,
+                        "ox-update-cancel-idle",
+                        "Cancel scheduled restart",
+                        false,
+                        true,
+                        |_, _, cx| cancel_idle(cx),
+                    ))
+            }
             State::Applying { .. } => bar.child(about(cx)),
             State::Failed(e) | State::RestartFailed(_, e) if u.manual => bar
                 .child(e.clone())

@@ -606,3 +606,73 @@ fn paste_stream_wraps_once_and_normalizes_across_chunks() {
         }
     }
 }
+
+#[test]
+fn interactive_shell_becomes_idle_after_grace_while_non_shell_stays_busy() {
+    use super::{Terminal, TerminalCommand};
+    use std::time::{Duration, Instant};
+
+    let temp = tempfile::tempdir().unwrap();
+    let (shell, screen, updates) = Terminal::start_shell(
+        temp.path().to_path_buf(),
+        TerminalCommand {
+            program: "/bin/sh".into(),
+            args: vec!["-i".into()],
+        },
+        Box::new(|| Ok(())),
+        (24, 80),
+    )
+    .unwrap();
+    wait(&screen, &updates, |s| s.started());
+    let probe = shell.activity_probe();
+    // Wait until the shell settles past a short grace window with no foreground child.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while probe.is_busy(Duration::from_millis(200)) {
+        assert!(
+            Instant::now() < deadline,
+            "idle interactive shell never became idle"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // Sending input marks it busy again until quiet.
+    assert!(shell.send(b"echo hi\n".to_vec()));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !probe.is_busy(Duration::from_secs(5)) {
+        assert!(Instant::now() < deadline, "shell I/O did not mark busy");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // A quiet background job keeps the shell busy even after the I/O grace window passes.
+    assert!(shell.send(b"sleep 1.2 &\n".to_vec()));
+    std::thread::sleep(Duration::from_millis(450));
+    assert!(
+        probe.is_busy(Duration::from_millis(150)),
+        "quiet background job must keep shell busy past idle grace"
+    );
+    // Once the background job finishes and the shell settles, it becomes idle again.
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while probe.is_busy(Duration::from_millis(200)) {
+        assert!(
+            Instant::now() < deadline,
+            "shell did not return to idle after background job exited"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    drop(shell);
+
+    // Non-shell commands remain busy until they exit.
+    let (non_shell, screen, updates) = Terminal::start(
+        temp.path().to_path_buf(),
+        TerminalCommand {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), "sleep 0.4".into()],
+        },
+        Box::new(|| Ok(())),
+        (24, 80),
+    )
+    .unwrap();
+    wait(&screen, &updates, |s| s.started());
+    let probe = non_shell.activity_probe();
+    assert!(probe.is_busy(Duration::ZERO));
+    wait(&screen, &updates, |s| s.outcome.is_some());
+    assert!(!probe.is_busy(Duration::ZERO));
+}

@@ -16,8 +16,23 @@ use std::{
     process::{Command, Stdio},
     sync::mpsc::SyncSender,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
+
+const IDLE_POLL_BASE: Duration = Duration::from_secs(2);
+const IDLE_POLL_MAX: Duration = Duration::from_secs(5);
+const RECHECK_WHILE_WAITING: Duration = Duration::from_secs(1800);
+
+enum IdleProbe {
+    Reserved(UnixStream),
+    Busy(Option<String>),
+}
+
+enum CheckOutcome {
+    Replaced,
+    Done,
+    RetrySoon,
+}
 
 #[derive(Deserialize)]
 struct Candidate {
@@ -49,8 +64,9 @@ pub fn start(paths: Paths, tx: SyncSender<Message>) -> io::Result<()> {
                 let mut delay = Duration::from_secs(1800);
                 if prefs.scheduled || (prefs.mode != Mode::Manual && background_allowed(&store)) {
                     match check(controller, &store, &paths, rev, prefs, immediate, &tx) {
-                        Ok(true) => break,
-                        Ok(false) => (),
+                        Ok(CheckOutcome::Replaced) => break,
+                        Ok(CheckOutcome::Done) => (),
+                        Ok(CheckOutcome::RetrySoon) => delay = Duration::from_secs(3),
                         Err(e) => {
                             controller.message(rev, format!("Update check failed: {e}"));
                             delay = Duration::from_secs(300);
@@ -69,6 +85,22 @@ fn background_allowed(store: &Path) -> bool {
             || ox_desk_core::desktop_behavior::read().is_ok_and(|s| s.behavior.background_updates))
 }
 
+fn installed_version(binary: &Path) -> Option<String> {
+    let out = Command::new(binary)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(out.stdout).ok()?;
+    text.trim()
+        .strip_prefix("ox-host ")
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned)
+}
+
 fn check(
     controller: &Controller,
     store: &Path,
@@ -77,7 +109,7 @@ fn check(
     prefs: Preferences,
     immediate: bool,
     tx: &SyncSender<Message>,
-) -> io::Result<bool> {
+) -> io::Result<CheckOutcome> {
     controller.message(
         rev,
         format!("Checking the {} channel", prefs.channel.name()),
@@ -89,74 +121,125 @@ fn check(
     let pending: Option<Candidate> = if already_switched {
         None
     } else {
+        let mut args = vec!["update", "--stage-host-update", prefs.channel.name()];
+        if !immediate {
+            args.push("--background");
+        }
         let out = Command::new(&cli)
-            .args(["update", "--stage-host-update", prefs.channel.name()])
+            .args(&args)
             .stdin(Stdio::null())
             .output()?;
         if !out.status.success() {
             return Err(failure(&out));
         }
+        if out.stdout == b"busy\n" {
+            controller.message(rev, "Waiting for another update to finish".into());
+            return Ok(CheckOutcome::RetrySoon);
+        }
         serde_json::from_slice(&out.stdout)?
     };
     if pending.is_none() && !already_switched {
         controller.finish(rev, "Up to date", || Ok(()))?;
-        return Ok(false);
+        return Ok(CheckOutcome::Done);
     }
     let version = pending
         .as_ref()
-        .map_or("installed release", |c| c.version.as_str());
+        .map(|c| c.version.clone())
+        .or_else(|| installed_version(&active))
+        .unwrap_or_else(|| "installed release".into());
     if !prefs.scheduled && prefs.mode != Mode::Automatic {
         controller.message(rev, format!("Ready to install {version}"));
-        return Ok(false);
+        return Ok(CheckOutcome::Done);
     }
     if immediate {
         controller.message(rev, format!("Installing {version} now"));
     } else {
         controller.message(rev, format!("Waiting for idle to install {version}"));
     }
-    let mut retry = Duration::from_secs(3);
-    while controller.current().0 == rev && (prefs.scheduled || background_allowed(store)) {
-        let ready = if immediate {
-            Some(None)
+    let staged_at = Instant::now();
+    let mut retry = IDLE_POLL_BASE;
+    let mut error_retry = IDLE_POLL_BASE;
+    while controller.is_current(rev) && (prefs.scheduled || background_allowed(store)) {
+        if !immediate && staged_at.elapsed() >= RECHECK_WHILE_WAITING {
+            return Ok(CheckOutcome::RetrySoon);
+        }
+        let reservation = if immediate {
+            None
         } else {
-            reserve(paths)?.map(Some)
+            match reserve(paths) {
+                Ok(IdleProbe::Reserved(socket)) => {
+                    error_retry = IDLE_POLL_BASE;
+                    Some(socket)
+                }
+                Ok(IdleProbe::Busy(reason)) => {
+                    error_retry = IDLE_POLL_BASE;
+                    let status = match reason {
+                        Some(detail) => format!("Waiting to install {version} ({detail})"),
+                        None => format!("Waiting for idle to install {version}"),
+                    };
+                    controller.message(rev, status);
+                    controller.wait_idle(rev, retry);
+                    retry = (retry + Duration::from_secs(1)).min(IDLE_POLL_MAX);
+                    continue;
+                }
+                Err(e) => {
+                    controller.message(
+                        rev,
+                        format!("Waiting to install {version} (retrying idle check: {e})"),
+                    );
+                    controller.wait_idle(rev, error_retry);
+                    error_retry = (error_retry * 2).min(Duration::from_secs(15));
+                    continue;
+                }
+            }
         };
-        if let Some(reservation) = ready {
-            let result = controller.finish(rev, "Restarting on the selected release", || {
-                if let Some(candidate) = &pending {
-                    let out = Command::new(&cli)
-                        .args([
-                            "update",
-                            "--try-select-host-update",
-                            &candidate.version,
-                            &candidate.digest,
-                        ])
-                        .stdin(Stdio::null())
-                        .output()?;
-                    if !out.status.success() {
-                        return Err(failure(&out));
-                    }
-                    if out.stdout == b"busy\n" {
-                        return Err(io::ErrorKind::WouldBlock.into());
-                    }
+        // Serialize the actual package switch with operator preference/cancel changes
+        // while Command::Status continues serving lock-free snapshots.
+        let result = controller.finish(rev, "Restarting on the selected release", || {
+            if let Some(candidate) = &pending {
+                let out = Command::new(&cli)
+                    .args([
+                        "update",
+                        "--try-select-host-update",
+                        &candidate.version,
+                        &candidate.digest,
+                    ])
+                    .stdin(Stdio::null())
+                    .output()?;
+                if !out.status.success() {
+                    return Err(failure(&out));
                 }
-                Ok(())
-            });
-            match result {
-                Ok(Some(())) => {
-                    tx.send(Message::Replace(active, reservation))
-                        .map_err(|_| io::Error::other("Host stopped"))?;
-                    return Ok(true);
+                if out.stdout == b"busy\n" {
+                    return Err(io::ErrorKind::WouldBlock.into());
                 }
-                Ok(None) => break,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
-                Err(e) => return Err(e),
+            }
+            Ok(())
+        });
+        match result {
+            Ok(Some(())) => {
+                tx.send(Message::Replace(active, reservation))
+                    .map_err(|_| io::Error::other("Host stopped"))?;
+                return Ok(CheckOutcome::Replaced);
+            }
+            Ok(None) => {
+                drop(reservation);
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                drop(reservation);
+                controller.message(
+                    rev,
+                    format!("Waiting for another update before installing {version}"),
+                );
+                controller.wait_idle(rev, IDLE_POLL_BASE);
+            }
+            Err(e) => {
+                drop(reservation);
+                return Err(e);
             }
         }
-        controller.wait(rev, retry);
-        retry = (retry * 2).min(Duration::from_secs(60));
     }
-    Ok(false)
+    Ok(CheckOutcome::Done)
 }
 fn failure(out: &std::process::Output) -> io::Error {
     let detail = String::from_utf8_lossy(&out.stderr);
@@ -166,7 +249,7 @@ fn failure(out: &std::process::Output) -> io::Error {
         detail.trim().chars().take(500).collect()
     })
 }
-fn reserve(paths: &Paths) -> io::Result<Option<UnixStream>> {
+fn reserve(paths: &Paths) -> io::Result<IdleProbe> {
     let mut socket = UnixStream::connect(&paths.socket)?;
     crate::transport::same_user(&socket)?;
     socket.set_read_timeout(Some(Duration::from_secs(10)))?;
@@ -183,7 +266,8 @@ fn reserve(paths: &Paths) -> io::Result<Option<UnixStream>> {
         return Err(io::Error::other("Host cannot reserve an idle update"));
     }
     match exchange(&mut socket, &Client::ReserveIdleUpdate)? {
-        Server::IdleUpdate { ready } => Ok(ready.then_some(socket)),
+        Server::IdleUpdate { ready: true, .. } => Ok(IdleProbe::Reserved(socket)),
+        Server::IdleUpdate { ready: false, busy } => Ok(IdleProbe::Busy(busy)),
         _ => Err(io::Error::other("Host could not confirm its idle state")),
     }
 }

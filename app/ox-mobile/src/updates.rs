@@ -19,7 +19,18 @@ use ox_host_web::{
     client::{self, PairedClient},
     host_updates::{self, Channel, Command, Mode, Status},
 };
-use std::io;
+use std::{io, time::Duration};
+
+const POLL_INTERVAL: Duration = Duration::from_secs(3);
+
+fn status_in_progress(status: &Status) -> bool {
+    status.scheduled
+        || status.message.starts_with("Checking")
+        || status.message.starts_with("Waiting")
+        || status.message.starts_with("Installing")
+        || status.message.starts_with("Restarting")
+        || status.message.starts_with("Update scheduled")
+}
 
 #[derive(Default)]
 pub(crate) struct Updates {
@@ -32,12 +43,14 @@ pub(crate) struct Updates {
     /// belongs to the previous one is dropped instead of shown.
     generation: u64,
     request: Option<Task<()>>,
+    poll: Option<Task<()>>,
 }
 
 impl Updates {
     /// Stop waiting for a reply. The next load starts from the host again.
     pub(crate) fn cancel(&mut self) {
         self.request = None;
+        self.poll = None;
         self.busy = false;
         self.generation = self.generation.wrapping_add(1);
     }
@@ -59,12 +72,57 @@ pub(crate) fn refresh(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mo
     perform(app, window, cx, Command::Status);
 }
 
+fn schedule_poll(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mobile>) {
+    let Some(client) = app.client.clone() else {
+        app.updates.poll = None;
+        return;
+    };
+    let origin = app.origin.clone();
+    let generation = app.updates.generation;
+    app.updates.poll = Some(cx.spawn_in(window, async move |view, cx| {
+        cx.background_executor().timer(POLL_INTERVAL).await;
+        let result = cx
+            .background_spawn(
+                async move { client::runtime()?.block_on(send(client, Command::Status)) },
+            )
+            .await;
+        let _ = view.update_in(cx, |app, window, cx| {
+            if app.origin != origin || app.updates.generation != generation || app.updates.busy {
+                return;
+            }
+            match result {
+                Ok(status) => {
+                    let keep_polling = status_in_progress(&status);
+                    app.updates.status = Some(status);
+                    app.updates.load_error = None;
+                    if keep_polling {
+                        schedule_poll(app, window, cx);
+                    } else {
+                        app.updates.poll = None;
+                    }
+                    cx.notify();
+                }
+                Err(_) => {
+                    // During an in-place host restart the connection drops briefly;
+                    // keep polling quietly while the host comes back on the new build.
+                    if app.updates.status.as_ref().is_some_and(status_in_progress) {
+                        schedule_poll(app, window, cx);
+                    } else {
+                        app.updates.poll = None;
+                    }
+                }
+            }
+        });
+    }));
+}
+
 /// Send one command to this host. A request already in flight owns the screen
 /// until its reply lands, so a second tap cannot race it.
 fn perform(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mobile>, command: Command) {
     let Some(client) = app.client.clone().filter(|_| !app.updates.busy) else {
         return;
     };
+    app.updates.poll = None;
     app.updates.busy = true;
     app.updates.load_error = None;
     app.clear_error();
@@ -74,7 +132,7 @@ fn perform(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mobile>, comm
         cx.background_spawn(async move { client::runtime()?.block_on(send(client, command)) });
     app.updates.request = Some(cx.spawn_in(window, async move |view, cx| {
         let result = task.await;
-        let _ = view.update_in(cx, |app, _, cx| {
+        let _ = view.update_in(cx, |app, window, cx| {
             // The host was re-paired, or the screen was left, while this
             // request was out. Its answer describes something else now.
             if app.origin != origin || app.updates.generation != generation {
@@ -83,8 +141,12 @@ fn perform(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mobile>, comm
             app.updates.busy = false;
             match result {
                 Ok(status) => {
+                    let keep_polling = status_in_progress(&status);
                     app.updates.status = Some(status);
                     app.updates.load_error = None;
+                    if keep_polling {
+                        schedule_poll(app, window, cx);
+                    }
                 }
                 Err(error) if app.updates.status.is_none() => {
                     app.updates.load_error = Some(error.to_string());

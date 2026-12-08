@@ -109,11 +109,19 @@ impl Inventory {
                                     if let CatalogEvent::Notice(notice) = &event {
                                         notice.show(&s.link, cx);
                                     } else {
-                                        if let (CatalogEvent::Host(info), Some(host)) =
-                                            (&event, s.link.remote())
-                                            && let Some(name) = info.name.as_deref()
-                                        {
-                                            crate::preferences::host_renamed(host, name, cx);
+                                        if let CatalogEvent::Host(info) = &event {
+                                            if let Some(host) = s.link.remote() {
+                                                if let Some(name) = info.name.as_deref() {
+                                                    crate::preferences::host_renamed(
+                                                        host, name, cx,
+                                                    );
+                                                }
+                                            } else {
+                                                crate::updates::observe_local_host_version(
+                                                    &info.version,
+                                                    cx,
+                                                );
+                                            }
                                         }
                                         if let CatalogEvent::Waiting(scope, ids) = &event {
                                             super::notifications::resolved(&s.link, scope, ids, cx);

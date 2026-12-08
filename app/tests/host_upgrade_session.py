@@ -45,9 +45,13 @@ def hello(path):
     return client, frame
 
 
-def reserve_idle(client):
+def reserve_idle_frame(client):
     client.send(type="reserve_idle_update")
-    return client.until(lambda frame: frame["type"] == "idle_update")["ready"]
+    return client.until(lambda frame: frame["type"] == "idle_update")
+
+
+def reserve_idle(client):
+    return reserve_idle_frame(client)["ready"]
 
 
 def finish(client, scope):
@@ -113,7 +117,9 @@ def run(root, host, ox, claude):
                 reservation, caps = hello(socket_path)
                 assert "idle_update" in caps["capabilities"]
                 assert reserve_idle(reservation)
-                assert not reserve_idle(phone), "only one updater can reserve the host"
+                second = reserve_idle_frame(phone)
+                assert not second["ready"], "only one updater can reserve the host"
+                assert "another update" in (second.get("busy") or ""), second
                 phone.act(scope, "still-readable", {"select_thread": thread})
                 assert phone.until(lambda f: f.get("id") == "still-readable")["type"] == "ack"
                 phone.act(scope, "idle-race", {"send_text": [thread, "must not start"]})
@@ -131,7 +137,9 @@ def run(root, host, ox, claude):
                     assert "restarting" in reply["message"] and time.monotonic() < until, reply
                     time.sleep(.025)
                 assert started.wait(90), "the long turn never reached the provider"
-                assert not reserve_idle(phone), "an update must wait for the real agent turn"
+                busy_turn = reserve_idle_frame(phone)
+                assert not busy_turn["ready"], "an update must wait for the real agent turn"
+                assert "1 running turn" in (busy_turn.get("busy") or ""), busy_turn
                 print("PASS: idle restart reserves an empty host, releases on cancel, and waits for active Claude turns")
                 restart = subprocess.Popen(
                     [root / "bin" / "ox-host", "restart", "--timeout", "120"], env=env,
