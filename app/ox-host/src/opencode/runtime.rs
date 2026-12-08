@@ -95,6 +95,7 @@ struct Live {
     tokens: HashMap<String, Uuid>,
     answered: HashSet<String>,
     cancel_tasks: HashSet<String>,
+    usage: projection::SessionUsage,
 }
 
 impl Live {
@@ -104,6 +105,7 @@ impl Live {
             tokens: HashMap::new(),
             answered: HashSet::new(),
             cancel_tasks: HashSet::new(),
+            usage: projection::SessionUsage::default(),
         }
     }
 }
@@ -422,12 +424,14 @@ impl RouteRuntime {
         } else {
             Vec::new()
         };
+        let live = self.sessions.get_mut(&id).ok_or(Error::UnknownSession)?;
         Ok(projection::snapshot(
             id,
             record,
             page,
             idle,
             asks,
+            &mut live.usage,
             self.context_window,
         ))
     }
@@ -442,8 +446,14 @@ impl RouteRuntime {
         self.check_owner(owner)?;
         let native = self.open(id)?.native.clone();
         let page = self.history_adaptive(owner, &native, limit, before)?;
+        let mut transcript = projection::timeline(&page);
+        let live = self.sessions.get_mut(&id).ok_or(Error::UnknownSession)?;
+        live.usage.record_page(&page, before.is_none());
+        if let Some(usage) = live.usage.to_token_usage(self.context_window) {
+            transcript.detail["usage"] = serde_json::json!(usage);
+        }
         Ok(TranscriptPage {
-            transcript: projection::timeline(&page),
+            transcript,
             before: page.before,
         })
     }

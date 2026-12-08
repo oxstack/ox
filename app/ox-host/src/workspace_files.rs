@@ -448,7 +448,17 @@ fn fuzzy_search_with_limits(
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
-        let mut dir_entries: Vec<_> = entries.flatten().collect();
+        let remaining = max_entries.saturating_sub(visited_entries);
+        if remaining == 0 || Instant::now() >= deadline {
+            break;
+        }
+        let mut dir_entries = Vec::new();
+        for entry in entries.flatten() {
+            if dir_entries.len() >= remaining || Instant::now() >= deadline {
+                break;
+            }
+            dir_entries.push(entry);
+        }
         dir_entries.sort_by_key(|entry| entry.file_name());
 
         for entry in dir_entries {
@@ -1346,11 +1356,17 @@ mod tests {
         let paths = fuzzy_search_paths(root.path(), "").unwrap();
         assert_eq!(paths, vec![PathBuf::from("src/inside.txt")]);
 
-        // Entry cap bounds large walks cleanly.
+        // Entry cap bounds large walks cleanly and still returns matches collected within budget.
         for i in 0..40 {
             fs::write(root.path().join(format!("file_{i:02}.rs")), "").unwrap();
         }
-        let capped = fuzzy_search_with_limits(root.path(), "", 10, Duration::from_secs(5)).unwrap();
-        assert!(capped.len() <= 10);
+        let capped =
+            fuzzy_search_with_limits(root.path(), "file_", 10, Duration::from_secs(5)).unwrap();
+        assert!(!capped.is_empty() && capped.len() <= 10);
+
+        // An already-expired deadline stops collecting entries immediately.
+        let timed_out =
+            fuzzy_search_with_limits(root.path(), "file_", 100, Duration::ZERO).unwrap();
+        assert!(timed_out.is_empty());
     }
 }

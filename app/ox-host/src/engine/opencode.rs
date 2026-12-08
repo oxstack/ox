@@ -366,11 +366,14 @@ impl Worker<'_> {
         let Some(cursor) = cached.before.clone() else {
             return Ok(());
         };
-        let page = self.runtime.history(&self.owner, id, 50, Some(&cursor))?;
+        let mut page = self.runtime.history(&self.owner, id, 50, Some(&cursor))?;
         let cached = self.cached.get_mut(&id).expect("cached session");
         if !page.transcript.items.is_empty() {
             cached.timeline.items.splice(..0, page.transcript.items);
             ox_host::opencode::runtime::rebuild_reviews(&mut cached.timeline);
+        }
+        if !page.transcript.detail["usage"].is_null() {
+            cached.timeline.detail["usage"] = page.transcript.detail["usage"].take();
         }
         cached.before = page.before;
         cached.timeline.detail["older"] = serde_json::json!(cached.before.is_some());
@@ -406,6 +409,9 @@ impl Worker<'_> {
             page.transcript.items.append(&mut snapshot.transcript.items);
             snapshot.transcript.items = page.transcript.items;
             ox_host::opencode::runtime::rebuild_reviews(&mut snapshot.transcript);
+            if !page.transcript.detail["usage"].is_null() {
+                snapshot.transcript.detail["usage"] = page.transcript.detail["usage"].take();
+            }
             before = page.before;
         }
         snapshot.transcript.detail["older"] = serde_json::json!(before.is_some());

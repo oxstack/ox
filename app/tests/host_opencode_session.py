@@ -260,7 +260,13 @@ def exercise(root, host, ox, stock, provider, network):
                 paired.open(None)
                 assert any(s["scope"] == route for s in
                            paired.until(lambda f: f["type"] == "snapshot")["scopes"])
-                assert snapshot(paired, route)["capabilities"] == ["start", "access"]
+                assert snapshot(paired, route)["capabilities"] == [
+                    "start",
+                    "access",
+                    "attach_file",
+                    "attach_image",
+                    "mention",
+                ]
             with closing(Client(env["OX_HOST_SOCKET"], 2)) as legacy:
                 assert "local_opencode_available" not in legacy.hello["capabilities"], legacy.hello
                 legacy.open(None)
@@ -278,7 +284,13 @@ def exercise(root, host, ox, stock, provider, network):
             state = state_with(client, route, thread, lambda timeline, _: assistant(timeline, "first"))
             assert not provider.gates["reconnect"].is_set()
             assert state["transcripts"][thread]["detail"]["active"] is not None
-            assert state["capabilities"] == ["start", "access"], state["capabilities"]
+            assert state["capabilities"] == [
+                "start",
+                "access",
+                "attach_file",
+                "attach_image",
+                "mention",
+            ], state["capabilities"]
             row = next(row for row in state["sessions"] if row["id"] == thread)
             assert set(row["capabilities"]) == {"open", "access", "queue_access", "end", "stop", "move_session"}, row
             if idle_switches is not None:

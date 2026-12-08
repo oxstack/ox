@@ -12,7 +12,10 @@ use ox_desk_core::{
     usage::{TokenCounts, TokenUsage},
 };
 use serde_json::{Value, json};
-use std::{collections::HashSet, path::PathBuf};
+use std::{
+    collections::{BTreeMap, HashSet},
+    path::PathBuf,
+};
 use uuid::Uuid;
 
 fn latest_assistant<'a>(page: &'a HistoryPage, user: &str) -> Option<&'a HistoryEntry> {
@@ -79,6 +82,7 @@ pub(super) fn snapshot(
     page: HistoryPage,
     idle: bool,
     asks: Vec<AskView>,
+    usage: &mut SessionUsage,
     context_window: Option<u64>,
 ) -> Snapshot {
     let receipt = record.turn.as_ref().map(Turn::receipt);
@@ -87,7 +91,8 @@ pub(super) fn snapshot(
         .as_ref()
         .filter(|turn| turn.phase.outcome().is_none());
     let mut transcript = timeline(&page);
-    if let Some(usage) = extract_usage(&page, context_window) {
+    usage.record_page(&page, true);
+    if let Some(usage) = usage.to_token_usage(context_window) {
         transcript.detail["usage"] = json!(usage);
     }
     transcript.detail["active"] = json!(active.map(|turn| &turn.native_message));
@@ -153,27 +158,53 @@ pub(super) fn session_view(
     }
 }
 
-fn extract_usage(page: &HistoryPage, context_window: Option<u64>) -> Option<TokenUsage> {
-    let mut total = TokenCounts::default();
-    let mut last: Option<TokenCounts> = None;
-    for entry in &page.entries {
-        if entry.info["role"] != "assistant" {
-            continue;
+/// Deduplicated per-message token usage retained across history pages so session
+/// totals keep earlier messages that scroll past the 50-message recent window.
+#[derive(Clone, Debug, Default)]
+pub(super) struct SessionUsage {
+    by_message: BTreeMap<String, TokenCounts>,
+    last: Option<TokenCounts>,
+}
+
+impl SessionUsage {
+    pub(super) fn record_page(&mut self, page: &HistoryPage, newest_page: bool) {
+        let mut page_last: Option<TokenCounts> = None;
+        for (index, entry) in page.entries.iter().enumerate() {
+            if entry.info["role"] != "assistant" {
+                continue;
+            }
+            let Some(counts) = parse_token_counts(&entry.info["tokens"]) else {
+                continue;
+            };
+            let key = entry.info["id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("anon:{index}"));
+            self.by_message.insert(key, counts.clone());
+            page_last = Some(counts);
         }
-        let Some(counts) = parse_token_counts(&entry.info["tokens"]) else {
-            continue;
-        };
-        total.add_assign(&counts);
-        last = Some(counts);
+        if let Some(last) = page_last
+            && (newest_page || self.last.is_none())
+        {
+            self.last = Some(last);
+        }
     }
-    let last = last?;
-    Some(TokenUsage {
-        total,
-        last,
-        model_context_window: context_window
-            .filter(|&w| w > 0)
-            .and_then(|w| i64::try_from(w).ok()),
-    })
+
+    pub(super) fn to_token_usage(&self, context_window: Option<u64>) -> Option<TokenUsage> {
+        let last = self.last.clone()?;
+        let mut total = TokenCounts::default();
+        for counts in self.by_message.values() {
+            total.add_assign(counts);
+        }
+        Some(TokenUsage {
+            total,
+            last,
+            model_context_window: context_window
+                .filter(|&w| w > 0)
+                .and_then(|w| i64::try_from(w).ok()),
+        })
+    }
 }
 
 fn parse_token_counts(tokens: &Value) -> Option<TokenCounts> {
@@ -734,7 +765,16 @@ mod tests {
             }),
             access: None,
         };
-        let snap = snapshot(Uuid::new_v4(), record, page, true, vec![], None);
+        let mut session_usage = SessionUsage::default();
+        let snap = snapshot(
+            Uuid::new_v4(),
+            record,
+            page,
+            true,
+            vec![],
+            &mut session_usage,
+            None,
+        );
         assert_eq!(snap.transcript.detail["error"], "Upstream quota exhausted");
         assert_eq!(snap.transcript.items.len(), 3);
         assert_eq!(snap.transcript.items[1].role, "thinking");
@@ -859,7 +899,16 @@ mod tests {
             }),
             access: None,
         };
-        let snap = snapshot(Uuid::new_v4(), record, page, true, vec![], Some(200_000));
+        let mut session_usage = SessionUsage::default();
+        let snap = snapshot(
+            Uuid::new_v4(),
+            record,
+            page,
+            true,
+            vec![],
+            &mut session_usage,
+            Some(200_000),
+        );
 
         // 1. TokenUsage with context window
         let usage: TokenUsage = serde_json::from_value(snap.transcript.detail["usage"].clone())
@@ -927,5 +976,63 @@ mod tests {
         assert_eq!(summary.files, 2);
         assert_eq!(summary.added, 2);
         assert_eq!(summary.removed, 2);
+    }
+
+    #[test]
+    fn session_usage_preserves_older_messages_across_tail_rollover_and_load_older() {
+        let assistant_entry = |id: &str, input: u64, output: u64| HistoryEntry {
+            info: json!({
+                "id": id,
+                "sessionID": "ses_1",
+                "role": "assistant",
+                "tokens": { "input": input, "output": output, "reasoning": 0, "cache": { "read": 0, "write": 0 } }
+            }),
+            parts: vec![],
+        };
+
+        let mut usage = SessionUsage::default();
+
+        // Initial recent page has msg_a1 and msg_a2.
+        let page1 = HistoryPage {
+            entries: vec![
+                assistant_entry("msg_a1", 1000, 100),
+                assistant_entry("msg_a2", 2000, 150),
+            ],
+            before: None,
+        };
+        usage.record_page(&page1, true);
+        let u1 = usage.to_token_usage(Some(100_000)).unwrap();
+        assert_eq!(u1.total.total_tokens, 3250);
+        assert_eq!(u1.last.total_tokens, 2150);
+
+        // Next tail page rolls past msg_a1, updates msg_a2 final output, and adds msg_a3.
+        let page2 = HistoryPage {
+            entries: vec![
+                assistant_entry("msg_a2", 2000, 200),
+                assistant_entry("msg_a3", 3000, 300),
+            ],
+            before: Some("cursor_older".into()),
+        };
+        usage.record_page(&page2, true);
+        let u2 = usage.to_token_usage(Some(100_000)).unwrap();
+        // Total retains msg_a1 (1100) + deduplicated msg_a2 (2200) + msg_a3 (3300) = 6600.
+        assert_eq!(u2.total.total_tokens, 6600);
+        assert_eq!(u2.total.input_tokens, 6000);
+        assert_eq!(u2.total.output_tokens, 600);
+        // Context window occupancy (`last`) tracks newest assistant message msg_a3.
+        assert_eq!(u2.last.total_tokens, 3300);
+
+        // Loading an older page merges msg_a0 into total without overwriting `last`.
+        let older_page = HistoryPage {
+            entries: vec![
+                assistant_entry("msg_a0", 500, 50),
+                assistant_entry("msg_a1", 1000, 100),
+            ],
+            before: None,
+        };
+        usage.record_page(&older_page, false);
+        let u3 = usage.to_token_usage(Some(100_000)).unwrap();
+        assert_eq!(u3.total.total_tokens, 7150);
+        assert_eq!(u3.last.total_tokens, 3300);
     }
 }
