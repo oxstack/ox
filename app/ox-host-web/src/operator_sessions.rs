@@ -48,7 +48,10 @@ impl Session {
         self.pty.lock().unwrap().take();
     }
 
-    pub(super) fn refresh(&self) {
+    /// Publishes the screen and its outcome together. Returns whether the
+    /// published viewport carries the outcome, so its subscribers will see
+    /// the exit.
+    pub(super) fn refresh(&self) -> bool {
         let mut screen = self.screen.lock().unwrap();
         let mut viewport = self.viewport.lock().unwrap();
         viewport.outcome.clone_from(&screen.outcome);
@@ -60,7 +63,9 @@ impl Session {
                 viewport.publish(update, echo, captured);
             }
         }
+        let finished = viewport.outcome.is_some();
         self.changed.send_replace(());
+        finished
     }
 
     pub(super) fn viewport(
@@ -213,9 +218,13 @@ impl Registry {
         let active = session.clone();
         tokio::spawn(async move {
             let _activity = activity;
+            // Stop on the outcome this refresh published, not on a second
+            // read of the screen. The PTY thread can record the outcome in
+            // between; the loop would then stop with the outcome unpublished
+            // and never read the wakeup sent after it, so attached clients
+            // would wait for an exit forever.
             while events.recv_async().await.is_ok() {
-                active.refresh();
-                if active.screen.lock().unwrap().outcome.is_some() {
+                if active.refresh() {
                     break;
                 }
             }
@@ -247,5 +256,40 @@ impl Registry {
             .get(id)
             .filter(|session| session.running())
             .cloned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// The publisher stops on what `refresh` returns. An outcome the PTY
+    /// thread recorded after an earlier refresh must still be published, and
+    /// reported, by the next one; otherwise attached clients never get the exit.
+    #[test]
+    fn refresh_publishes_and_reports_an_outcome_recorded_after_the_last_refresh() {
+        let directory = tempfile::tempdir().unwrap();
+        let (pty, screen, events) = Terminal::start(
+            directory.path().into(),
+            ox_pty::TerminalCommand {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), "printf DONE; exit 7".into()],
+            },
+            Box::new(|| Ok(())),
+            (24, 80),
+        )
+        .unwrap();
+        let session = Session::new(None, pty, screen, super::super::effects::Effects::default());
+        while session.screen.lock().unwrap().outcome.is_none() {
+            events.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+        let (mut last, mut sequence) = (None, 0);
+        assert_eq!(session.viewport(&mut last, &mut sequence).1, None);
+        assert!(session.refresh());
+        let (frame, outcome) = session.viewport(&mut last, &mut sequence);
+        assert_eq!(outcome, Some(Ok(Some(7))));
+        assert!(frame.is_some());
+        assert!(session.contains("DONE"));
     }
 }
