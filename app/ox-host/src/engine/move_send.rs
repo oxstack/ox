@@ -857,7 +857,7 @@ mod tests {
                         "name": name,
                         "origin": format!("https://{name}.example"),
                         "key_id": "key-1",
-                        "storage": "PrivateFile"
+                        "storage": "Keychain"
                     })
                 })
                 .collect();
