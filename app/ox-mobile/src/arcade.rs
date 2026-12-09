@@ -762,6 +762,32 @@ mod gpui_impl {
         .flex_shrink_0()
     }
 
+    /// Pixel key face (22x18pt on a 2pt grid) from 11-column rows, leftmost
+    /// column in the high bit. Draws symbols the phone's fonts may lack.
+    pub(crate) fn key_glyph(ink: u32, rows: [u16; 9]) -> impl IntoElement {
+        canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                for (y, line) in rows.iter().enumerate() {
+                    for x in 0..11 {
+                        if line & (1 << (10 - x)) != 0 {
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    bounds.origin + point(px((x * 2) as f32), px((y * 2) as f32)),
+                                    size(px(2.), px(2.)),
+                                ),
+                                rgb(ink),
+                            ));
+                        }
+                    }
+                }
+            },
+        )
+        .w(px(22.))
+        .h(px(18.))
+        .flex_shrink_0()
+    }
+
     /// Arcade section header: short accent dash, uppercase monospaced label, and hairline rule.
     #[allow(dead_code)]
     pub(crate) fn section_rule(p: Palette, title: impl Into<SharedString>, cx: &App) -> Div {
@@ -1110,8 +1136,8 @@ mod gpui_impl {
 #[allow(unused_imports)]
 pub(crate) use gpui_impl::{
     apply_font_size, apply_theme, banner, banner_dismiss, card, cartridge, error_banner_dismiss,
-    eyebrow, flame, keyboard_glyph, marquee, mono_well, ox, primary_keycap, refresh_motion,
-    section_rule, selectable_card, status_pill, tab_icon, tappable_card,
+    eyebrow, flame, key_glyph, keyboard_glyph, marquee, mono_well, ox, primary_keycap,
+    refresh_motion, section_rule, selectable_card, status_pill, tab_icon, tappable_card,
 };
 
 #[cfg(test)]

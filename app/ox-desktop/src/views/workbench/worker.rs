@@ -363,7 +363,7 @@ impl Workbench {
                 .gap_2()
                 .py_1()
                 .cursor_pointer()
-                .child(activity::Scene::Worker.sprite(p, 0))
+                .child(activity::still(activity::Scene::Worker, p, 0))
                 .child(crate::small(p, label))
                 .when_some(first, |line, first| {
                     line.on_click(

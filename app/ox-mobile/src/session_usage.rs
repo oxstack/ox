@@ -299,6 +299,7 @@ mod tests {
             secondary: None,
             limit_name: None,
             limit_id: None,
+            plan_type: None,
         }
     }
 
@@ -403,6 +404,7 @@ mod tests {
                 }),
                 limit_name: None,
                 limit_id: Some("acct_secret_123".into()),
+                plan_type: None,
             },
         )]);
         let snapshot = read(None, &Route::CODEX_SUBSCRIPTION, &limits, now);
@@ -457,6 +459,7 @@ mod tests {
                 secondary: None,
                 limit_name: Some(name.into()),
                 limit_id: Some("codex".into()),
+                plan_type: None,
             },
         )]);
         let snapshot = read(None, &Route::CODEX_SUBSCRIPTION, &limits, 100);

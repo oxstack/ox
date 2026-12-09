@@ -53,6 +53,8 @@ mod drafts;
 mod handoff;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod handoff_history;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod host_card;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod host_connection;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
@@ -117,6 +119,8 @@ mod route_picker;
 mod routine_tools;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod running;
+#[cfg(any(target_os = "android", test))]
+mod screen_insets;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod session_end;
 #[cfg(any(target_os = "ios", target_os = "android", test))]

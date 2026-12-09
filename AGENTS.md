@@ -355,6 +355,9 @@ you call it done.
   throws there and passed every Node test; only the deployed worker showed
   it. The Workers rate limit binding accepted 200 requests a minute against a
   limit of 60, so it is not a limit to rely on.
+- **OX Mobile on Android draws with the fonts gpui-mobile loads** (Roboto,
+  Noto Sans, Droid Sans) and the terminal fonts. None has `⇤`, `↵` or `⌫`,
+  which iOS draws from its own fallback fonts. Use ASCII or a pixel glyph.
 
 ## Secrets
 
@@ -386,6 +389,9 @@ Blocking:
   do, without a setting to turn it off and a named irreversible harm.
 - A default that is stricter than stock Claude Code or Codex.
 - A claim in the description that the diff or a run does not support.
+- A change to what Desktop or Mobile shows without before and after
+  screenshots in the description, unless the description says why they
+  could not be made.
 - A change that duplicates or contradicts something on `main` today: the same
   feature built a second time, or a setting, flag, protocol field or format
   given a different meaning. Review against current `main`, not against the
@@ -403,6 +409,10 @@ that goes wrong.
 ## Before asking for a merge
 
 - Open a pull request ready for review. A draft holds queue admission.
+- A pull request that changes what Desktop or Mobile shows includes before
+  and after screenshots in its description
+  ([how](docs/verification.md#screenshots-for-ui-changes)). Say which
+  screens and platforms were captured and which were not.
 - Codex reviews a ready PR on open and after each push. Resolve findings on
   the current head. Posting `/queue <full-head-sha>` requests an exact-head
   security review if one is missing and waits for both reviews and scoped CI.

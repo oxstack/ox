@@ -118,9 +118,10 @@ When adding or changing any feature, check all six parity pillars:
 The 80s arcade personality is what makes OX memorable and fun—keep it **alive, context-aware, and restrained**:
 
 - **Fixed slots only:** Pixel sprites belong in the marquee (`OX`), list/header cartridges (`7×7`), the live activity strip (`20×11` on an 8 fps stepped clock), empty states, and approval headers. Never float sprites over prose or code.
-- **React to what is actually happening:** Map real tool calls, commands, and lifecycle moments (reading, building, testing, running commands, web search, workers, memory, reviews, shipping/pushing, waiting `INSERT COIN`, and one-shot `Done · HIGH SCORE` / `GAME OVER` / `Stopped` finales) to distinct pixel scenes shared between Desktop and Mobile.
+- **React to what is actually happening:** Map real tool calls, commands, and lifecycle moments (reading, building, testing, running commands, web search, workers, memory, reviews, shipping/pushing, waiting `INSERT COIN`, and one-shot `Done · HIGH SCORE` / `GAME OVER` / `Stopped` finales) to distinct pixel scenes shared between Desktop and Mobile. Each scene has its own set of acts, and a long activity moves to the next act after a while. [Shared stage](../app/ox-desk-core/src/activity.rs)
+- **Alive, never looping back:** Games in the activity strip (Snake, Invaders, Breakout, Pong) and processes (a growing tower, a scrolling shell, a test list) are deterministic simulations from the turn's seed that keep playing. They reset only through a game event such as a crash or a new wave. A change of act or scene is a short sweep, never a cut, and a game left for a tool call resumes where it was. Keep every frame a handful of quads with no per-tick allocation.
 - **Tasteful easter eggs:** Small interactive cameos (tapping the live arcade sprite or marquee) are encouraged as long as they stay self-contained, never block primary interactions, never add layout jitter, and respect Reduce Motion.
-- **Reduce Motion & battery hygiene:** Always honor both the system Reduce Motion setting and OX Mobile's local Reduce Motion toggle (`Palette::motion`), falling back to a crisp still key frame. Pause all timers when the window/app is inactive or backgrounded.
+- **Reduce Motion & battery hygiene:** Always honor both the system Reduce Motion setting and OX Mobile's local Reduce Motion toggle (`Palette::motion`), falling back to a crisp still key frame that depends only on the scene and the turn. Pause all timers when the window/app is inactive or backgrounded.
 
 ---
 
