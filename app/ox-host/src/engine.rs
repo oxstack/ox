@@ -2210,14 +2210,13 @@ impl Engine {
         approval: Option<String>,
     ) -> io::Result<()> {
         self.refresh_mode_policy()?;
-        // A person's explicit model for a new conversation becomes that harness's
-        // start model; workers and routines choose theirs through `dispatch`.
-        let start_model = match &action {
-            Action::ModelOptions(None, ox_desk_core::store::routes_thread::Choice::Model(m)) => {
-                Some(m.clone())
-            }
-            _ => None,
-        };
+        // A person's explicit model for a new conversation, from the picker or a
+        // `/model` command, becomes that harness's start model once it applied;
+        // workers and routines choose theirs through `dispatch`.
+        let start_model = self
+            .running
+            .get(scope)
+            .and_then(|live| live.store.draft_model_choice(&action));
         self.act_with_mode_approval(id, key, scope, action, approval, None)?;
         if let Some(model) = start_model
             && let Some(live) = self.running.get_mut(scope)
@@ -10064,6 +10063,61 @@ mod tests {
                 tokens: HashMap::new(),
                 tracker: Tracker::new(),
                 held_handoff: None,
+            }
+        }
+
+        /// A person's `/model <id>` for a new conversation is saved as the harness's
+        /// start model through every action that carries it, as the picker's choice
+        /// is; `/model default` clears it, and a refused choice saves nothing.
+        #[test]
+        fn a_draft_model_slash_command_is_saved_as_the_start_model() {
+            use ox_desk_core::store::routes_thread::Choice;
+            let root = tempfile::tempdir().unwrap();
+            let (tx, _rx) = std::sync::mpsc::sync_channel(8);
+            let mut engine = Engine::open(config(root.path()), root.path(), tx).unwrap();
+            let scope = Scope {
+                project: root.path().canonicalize().unwrap(),
+                route: Runtime::Antigravity.route(None),
+            };
+            let file = root.path().join(ox_desk_core::start_models::FILE);
+            let saved = || ox_desk_core::start_models::read_at(&file, Runtime::Antigravity);
+            let mut store = Store::open_antigravity(
+                Profile {
+                    project: scope.project.clone(),
+                    route: scope.route.clone(),
+                    provider: "antigravity".into(),
+                },
+                Default::default(),
+                PathBuf::new(),
+                root.path().join("agy-sessions.json"),
+                |_| {},
+            )
+            .unwrap();
+            store.set_start_models_file(Some(file.clone()));
+            engine
+                .running
+                .insert(scope.clone(), live_store(&scope, store));
+            let act = |engine: &mut Engine, path: &str, model: &str| {
+                let command = format!("/model {model}");
+                let action = match path {
+                    "picker" => Action::ModelOptions(None, Choice::Model(model.into())),
+                    "palette" => Action::PaletteCommand(None, command),
+                    "native" => Action::NativeCommand(None, command),
+                    _ => {
+                        let live = engine.running.get_mut(&scope).unwrap();
+                        live.store.edit(None, command);
+                        Action::ExecuteCommand(None)
+                    }
+                };
+                engine.act(0, path, &scope, action, None)
+            };
+            for path in ["picker", "palette", "native", "composer"] {
+                act(&mut engine, path, "gemini-4-neon").unwrap();
+                assert_eq!(saved().as_deref(), Some("gemini-4-neon"), "{path}");
+                assert!(act(&mut engine, path, "-flag").is_err(), "{path}");
+                assert_eq!(saved().as_deref(), Some("gemini-4-neon"), "{path}");
+                act(&mut engine, path, "default").unwrap();
+                assert_eq!(saved(), None, "{path}");
             }
         }
 

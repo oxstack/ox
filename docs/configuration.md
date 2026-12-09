@@ -1218,10 +1218,12 @@ the host, and **Default · <model>** once Claude Code has reported what its
 headless (`-p`) process can resolve it to a different model than an
 interactive terminal does. Pick a named model to run that model instead.
 
-The model you pick for a new conversation is remembered for that harness on
-the host and preselected for the next new conversation. Pick **Default**
-(Claude Code and Antigravity) or the model Codex marks as its default to clear
-it; new conversations then start as the stock client does again. Nothing is
+The model you pick for a new conversation, in the picker or with
+`/model <id>` from the composer or the command palette, is remembered for that
+harness on the host and preselected for the next new conversation. Pick
+**Default** (Claude Code and Antigravity), the model Codex marks as its
+default, or type `/model default` to clear it; new conversations then start as
+the stock client does again. Nothing is
 remembered by default. The host keeps the choices in
 `start_models.json` in the OX Desktop state directory.
 

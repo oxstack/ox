@@ -1678,6 +1678,32 @@ mod tests {
         assert_eq!(crate::start_models::read_at(&file, Runtime::Codex), None);
     }
 
+    /// Codex saves a draft model chosen with the picker or `/model` from the palette,
+    /// a client or the composer; `/model default` names Codex's default and clears it.
+    #[test]
+    fn every_codex_draft_model_path_saves_the_start_model() {
+        crate::store::routes_thread::draft_model_paths::every_path_saves_and_clears_the_start_model(
+            |_| {
+                let mut store = ready();
+                let mut caps = crate::slash::Capabilities::default();
+                for id in ["fixture/default", "fixture/other"] {
+                    caps.add_model(
+                        serde_json::from_value(
+                            serde_json::json!({"id":id,"isDefault":id == "fixture/default"}),
+                        )
+                        .unwrap(),
+                    );
+                }
+                store.install_command_schema(caps).unwrap();
+                store.commands.loading = false;
+                store
+            },
+            crate::runtime::Runtime::Codex,
+            "fixture/other",
+            "fixture/retired",
+        );
+    }
+
     /// A store nobody gave a start-models file, as in every test outside this crate,
     /// neither reads nor writes one: a person's saved models cannot change its results.
     #[test]

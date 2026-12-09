@@ -1792,6 +1792,21 @@ mod tests {
         assert_eq!(s.options(None).model, "default");
         assert_eq!(launch(&mut s), None);
     }
+    /// Claude Code saves a draft model chosen with the picker or `/model` from the
+    /// palette, a client or the composer; `/model default` clears it.
+    #[test]
+    fn every_claude_draft_model_path_saves_the_start_model() {
+        crate::store::routes_thread::draft_model_paths::every_path_saves_and_clears_the_start_model(
+            |_| {
+                let (mut s, _, _) = fixture();
+                s.state = Connection::Ready;
+                s
+            },
+            Runtime::Claude,
+            "opus",
+            "-flag",
+        );
+    }
     /// A paired phone or desktop picks the model for a new conversation before its first
     /// message: the draft advertises model choices, the choice reaches the host as the
     /// draft's (`None`) option, and the host publishes it back as the draft's model.

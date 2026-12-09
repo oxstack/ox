@@ -2444,6 +2444,19 @@ mod image_tests {
         assert_eq!(store.options(None).model, "default");
     }
 
+    /// Before any session reports Antigravity's models, `/model <id>` is how a person
+    /// picks one: from the palette, a client or the composer it is saved like the
+    /// picker's choice, and `/model default` clears it.
+    #[test]
+    fn every_antigravity_draft_model_path_saves_the_start_model() {
+        super::super::routes_thread::draft_model_paths::every_path_saves_and_clears_the_start_model(
+            open_agy,
+            crate::runtime::Runtime::Antigravity,
+            "gemini-4-neon",
+            "-flag",
+        );
+    }
+
     /// Choosing only a thinking level for a new conversation keeps the saved start
     /// model: the first send launches that model at that level, not Antigravity's own.
     #[test]
