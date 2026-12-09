@@ -884,6 +884,8 @@ else:
             // Only the stand-ins: no stock client of the machine running the test.
             path: dir.as_os_str().to_owned(),
             desktop: dir.join("state"),
+            home: None,
+            codex_home: None,
         };
         assert!(
             config.antigravity_usage_command(dir).is_none(),
@@ -923,6 +925,8 @@ else:
             ox: dir.path().join("ox"),
             path: "/usr/bin:/bin".into(),
             desktop: dir.path().join("state"),
+            home: None,
+            codex_home: None,
         };
         let command = config
             .codex_app_server(&Route::CODEX_SUBSCRIPTION, "openai", dir.path())

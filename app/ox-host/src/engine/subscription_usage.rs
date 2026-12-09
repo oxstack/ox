@@ -154,6 +154,8 @@ mod tests {
             // Only the stand-in: no stock client of the machine running the test.
             path: bin.clone().into_os_string(),
             desktop: root.join("desktop"),
+            home: None,
+            codex_home: None,
         };
         let (mailbox, rx) = std::sync::mpsc::sync_channel(64);
         let mut engine = Engine::open(config, &state, mailbox.clone()).unwrap();
