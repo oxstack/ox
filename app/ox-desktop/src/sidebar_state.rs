@@ -13,7 +13,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub const CURRENT_VERSION: u32 = 1;
+/// Version 2 opens files that never chose a grouping on `Recent`.
+pub const CURRENT_VERSION: u32 = 2;
 const MAX_THREAD_RECORDS: usize = 1000;
 
 /// How the sidebar groups non-pinned threads.
@@ -240,9 +241,14 @@ impl SidebarState {
     }
 
     pub fn migrate(&mut self) {
-        if self.version == 0 {
-            self.version = CURRENT_VERSION;
+        // `grouping` is always written, and `Folders` was its default until #529 made
+        // `Recent` the default without migrating saved files. A version 1 file cannot
+        // tell that default from a choice, so it opens on `Recent`. From version 2 on,
+        // the saved grouping is the user's own and is kept.
+        if self.version < 2 {
+            self.grouping = GroupingMode::Timeline;
         }
+        self.version = self.version.max(CURRENT_VERSION);
         self.sections.sort_by_key(|s| (s.order, s.id.clone()));
         let valid_sections: std::collections::HashSet<&str> =
             self.sections.iter().map(|s| s.id.as_str()).collect();
@@ -790,6 +796,38 @@ mod tests {
             serde_json::from_str(r#"{"version":1,"projects":{"/work/ox":{"collapsed":true}}}"#)
                 .unwrap();
         assert!(old.defined.is_empty() && old.is_project_collapsed(&ox));
+    }
+
+    #[test]
+    fn recent_is_the_default_and_a_saved_choice_is_kept() {
+        assert_eq!(SidebarState::default().grouping, GroupingMode::Timeline);
+        let read = |raw: &str| {
+            let mut state: SidebarState = serde_json::from_str(raw).unwrap();
+            state.migrate();
+            state
+        };
+        // Files written before version 2 carry the old `Folders` default.
+        for raw in [
+            r#"{"version":1,"grouping":"folders"}"#,
+            r#"{"version":1,"grouping":"timeline"}"#,
+            r#"{"version":0,"grouping":"folders"}"#,
+        ] {
+            let state = read(raw);
+            assert_eq!(state.grouping, GroupingMode::Timeline, "{raw}");
+            assert_eq!(state.version, CURRENT_VERSION);
+        }
+        // A choice saved by this version survives saving and a restart.
+        let chosen = SidebarState {
+            grouping: GroupingMode::Folders,
+            ..SidebarState::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sidebar.json");
+        SidebarState::save_at(&path, chosen).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(read(&saved).grouping, GroupingMode::Folders);
+        // A file without a grouping opens on the default.
+        assert_eq!(read(r#"{"version":2}"#).grouping, GroupingMode::Timeline);
     }
 
     #[test]
