@@ -150,6 +150,8 @@ pub(crate) enum TabIcon {
     Home,
     Hosts,
     Settings,
+    /// A gear for the conversation's Tools key, distinct from the Settings tab's sliders.
+    Tools,
 }
 
 impl TabIcon {
@@ -178,6 +180,16 @@ impl TabIcon {
                 0b0000110, // ....##.
                 0b1111111, // #######
                 0b0000110, // ....##.
+            ],
+            // Crisp 7x7 arcade gear: four teeth around a hollow hub.
+            Self::Tools => [
+                0b0010100, // ..#.#..
+                0b0111110, // .#####.
+                0b1100011, // ##...##
+                0b0100010, // .#...#.
+                0b1100011, // ##...##
+                0b0111110, // .#####.
+                0b0010100, // ..#.#..
             ],
         }
     }
@@ -1265,7 +1277,12 @@ mod tests {
 
     #[test]
     fn tab_icons_and_pressed_surfaces_stay_legible() {
-        for icon in [TabIcon::Home, TabIcon::Hosts, TabIcon::Settings] {
+        for icon in [
+            TabIcon::Home,
+            TabIcon::Hosts,
+            TabIcon::Settings,
+            TabIcon::Tools,
+        ] {
             let pixels = icon.pixels();
             assert!(pixels.iter().any(|&row| row != 0));
             assert!(pixels.iter().all(|&row| row <= 0b111_1111));

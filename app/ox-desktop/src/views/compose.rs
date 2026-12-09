@@ -341,6 +341,9 @@ impl Workbench {
             )
         } else if key.is_none() {
             format!("Permissions for the next thread: {value}")
+        } else if let Some(m) = mode.filter(|m| m.bypasses_permissions()) {
+            // The chip says only "YOLO"; the harness's own term stays in the hint.
+            format!("Permissions: {value}. {}", m.description())
         } else {
             format!("Permissions: {value}")
         };
