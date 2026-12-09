@@ -654,13 +654,25 @@ def run():
                     name = f"views::workbench::tests::{case}"
                     from host_fixture import session_host
                     env["XDG_STATE_HOME"] = str(base / "state")
-                    with session_host(ox.with_name("ox-host"), base, env):
-                        result = subprocess.run(
-                            [rust_test, "--exact", name, "--ignored", "--nocapture"],
-                            env=env, cwd=project, timeout=60, check=True,
-                            stdout=subprocess.PIPE, text=True,
-                        )
-                    assert f"test {name} ... ok" in result.stdout, result.stdout
+                    # The host writes nothing in a passing run. Keep what it
+                    # wrote, a panic among it, for the case that fails (#528).
+                    host_log = base / f"host-{case}.log"
+                    try:
+                        with host_log.open("w") as log, session_host(
+                            ox.with_name("ox-host"), base, env, log=log
+                        ):
+                            result = subprocess.run(
+                                [rust_test, "--exact", name, "--ignored", "--nocapture"],
+                                env=env, cwd=project, timeout=60, check=True,
+                                stdout=subprocess.PIPE, text=True,
+                            )
+                        assert f"test {name} ... ok" in result.stdout, result.stdout
+                    except BaseException as failure:
+                        if getattr(failure, "stdout", None):
+                            print(failure.stdout, file=sys.stderr)
+                        print(f"ox-host output during {mode} {case}:", file=sys.stderr)
+                        print(host_log.read_text(errors="replace")[-20000:], file=sys.stderr, flush=True)
+                        raise
                 if mode == "native":
                     from stock_boundaries import verify_catalog
                     verify_catalog(ox, project, env)
