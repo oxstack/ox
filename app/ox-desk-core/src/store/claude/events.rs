@@ -818,11 +818,45 @@ impl Store {
                         .selected_model
                         .clone()
                         .unwrap_or_else(|| alias.clone());
+                    let alias_efforts = &self.claude().launcher.alias_efforts;
                     for alias in &self.claude().launcher.aliases {
+                        let (efforts, default_effort) = if let Some(configured) =
+                            alias_efforts.get(alias)
+                        {
+                            (
+                                configured
+                                    .efforts
+                                    .iter()
+                                    .map(|level| crate::store::routes_thread::Effort {
+                                        description: claude_effort_description(level).into(),
+                                        reasoning_effort: level.clone(),
+                                    })
+                                    .collect(),
+                                configured.default.clone(),
+                            )
+                        } else if let Some(native_model) = native.models.iter().find(|m| {
+                            m.value == *alias || m.resolved_model.as_deref() == Some(alias.as_str())
+                        }) {
+                            (
+                                native_model
+                                    .supported_effort_levels
+                                    .iter()
+                                    .map(|level| crate::store::routes_thread::Effort {
+                                        description: claude_effort_description(level).into(),
+                                        reasoning_effort: level.clone(),
+                                    })
+                                    .collect(),
+                                None,
+                            )
+                        } else {
+                            (Vec::new(), None)
+                        };
                         models.insert(
                             alias.clone(),
                             ModelInfo {
                                 label: alias.clone(),
+                                efforts,
+                                default_effort,
                                 ..Default::default()
                             },
                         );
@@ -1019,6 +1053,8 @@ impl Store {
 }
 fn claude_effort_description(level: &str) -> &str {
     match level {
+        "none" => "None",
+        "minimal" => "Minimal",
         "low" => "Low",
         "medium" => "Medium",
         "high" => "High",
@@ -1075,6 +1111,7 @@ mod tests {
             },
             index: PathBuf::new(),
             aliases: vec![],
+            alias_efforts: Default::default(),
         };
         let project = Project {
             launcher: Arc::new(launcher),
@@ -2175,6 +2212,7 @@ mod tests {
             },
             index: root.join("index.json"),
             aliases: vec![],
+            alias_efforts: Default::default(),
         });
         s.state = Connection::Ready;
 
@@ -2222,6 +2260,59 @@ mod tests {
         assert!(
             argv.windows(2).any(|w| w == ["--effort", "xhigh"]),
             "expected --effort xhigh in relaunch argv: {argv:?}"
+        );
+    }
+
+    #[test]
+    fn claude_api_init_populates_efforts_from_launcher_catalog() {
+        let (mut s, a, _b) = fixture();
+        s.profile.route = Runtime::Claude.route(Some("openrouter/model-a".into()));
+        s.profile.provider = super::API_PROVIDER.into();
+        let mut alias_efforts = HashMap::new();
+        alias_efforts.insert(
+            "openrouter/model-a".into(),
+            crate::settings_protocol::ModelEfforts {
+                efforts: vec!["low".into(), "medium".into(), "high".into()],
+                default: Some("medium".into()),
+            },
+        );
+        s.claude_mut().launcher = Arc::new(Launcher {
+            ox: PathBuf::new(),
+            path: Default::default(),
+            profiles: Profiles {
+                subscription: PathBuf::new(),
+                api: PathBuf::new(),
+            },
+            index: PathBuf::new(),
+            aliases: vec!["openrouter/model-a".into(), "openrouter/model-b".into()],
+            alias_efforts,
+        });
+        s.claude_mut().sessions.get_mut(&a).unwrap().initialized = false;
+        let init_reply = wire::Event::ControlReply(wire::ControlReply {
+            request_id: "ox-init".into(),
+            payload: Ok(json!({
+                "claude_code_version": pipe::minimum(),
+                "current_permission_mode": "default",
+                "commands": [],
+                "models": [],
+                "account": {}
+            })),
+        });
+        update(&mut s, &a, 2, Data::Stock(pipe::Event::Frame(init_reply))).unwrap();
+        let caps = s.command_caps(Some(&a));
+        let info = caps.model_info("openrouter/model-a").unwrap();
+        let levels: Vec<&str> = info
+            .efforts
+            .iter()
+            .map(|e| e.reasoning_effort.as_str())
+            .collect();
+        assert_eq!(levels, ["low", "medium", "high"]);
+        assert_eq!(info.default_effort.as_deref(), Some("medium"));
+        assert!(
+            caps.model_info("openrouter/model-b")
+                .unwrap()
+                .efforts
+                .is_empty()
         );
     }
 }

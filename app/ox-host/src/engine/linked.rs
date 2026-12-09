@@ -7,8 +7,14 @@ use std::{fs, io::Write};
 
 pub(super) enum ResultState {
     Preparing,
-    Ready(ox_host_web::worker_result::Report),
-    Retry { error: String, after: Instant },
+    Ready {
+        report: ox_host_web::worker_result::Report,
+        seq: u64,
+    },
+    Retry {
+        error: String,
+        after: Instant,
+    },
 }
 
 pub(super) fn terminal(status: &str) -> bool {
@@ -16,20 +22,76 @@ pub(super) fn terminal(status: &str) -> bool {
 }
 
 impl Engine {
+    pub(super) fn record_worker_result(
+        &mut self,
+        id: u64,
+        result: Result<ox_host_web::worker_result::Report, String>,
+    ) {
+        let state = match result {
+            Ok(report) => {
+                self.worker_result_seq = self.worker_result_seq.saturating_add(1);
+                ResultState::Ready {
+                    report,
+                    seq: self.worker_result_seq,
+                }
+            }
+            Err(error) => ResultState::Retry {
+                error,
+                after: Instant::now() + Duration::from_secs(60),
+            },
+        };
+        self.worker_results.insert(id, state);
+        self.prune_worker_results(MAX_WORKER_RESULTS);
+    }
+
+    pub(super) fn prune_worker_results(&mut self, max_ready: usize) {
+        let mut ready: Vec<(u64, u64)> = self
+            .worker_results
+            .iter()
+            .filter_map(|(&id, state)| match state {
+                ResultState::Ready { seq, .. } => Some((id, *seq)),
+                ResultState::Preparing | ResultState::Retry { .. } => None,
+            })
+            .collect();
+        if ready.len() <= max_ready {
+            return;
+        }
+        ready.sort_by_key(|&(_, seq)| seq);
+        let excess = ready.len() - max_ready;
+        for (id, _) in ready.into_iter().take(excess) {
+            self.worker_results.remove(&id);
+        }
+    }
+
     pub(super) fn recover_worker_results(&mut self) {
         let jobs: Vec<_> = self
             .workers
             .jobs()
             .filter_map(|(_, _, entry)| {
                 let origin = &entry.origin;
+                let link = origin.linked.as_ref()?;
                 let status = self
                     .ledger
                     .data
                     .worker_notices
                     .observed
                     .get(&origin.job_id)?;
-                (origin.linked.is_some() && origin.requested != Level::Read && terminal(status))
-                    .then(|| (origin.clone(), status.clone()))
+                if origin.requested == Level::Read || !terminal(status) {
+                    return None;
+                }
+                let report_path = self
+                    .state_dir
+                    .join("linked-work/jobs")
+                    .join(&link.host)
+                    .join(origin.job_id.to_string())
+                    .join("worker-result/report.json");
+                // A report already written to disk is durable and loaded on demand
+                // when a linked parent asks for status; skip eager re-caching so
+                // evicted terminal entries do not repopulate on every reap tick.
+                if report_path.exists() {
+                    return None;
+                }
+                Some((origin.clone(), status.clone()))
             })
             .collect();
         for (origin, status) in jobs {
@@ -102,6 +164,7 @@ impl Engine {
             Operation::ReleaseResult { commit } => {
                 ox_host_web::worker_result::request_retirement(&job.directory, commit)
                     .map_err(|e| e.to_string())?;
+                self.worker_results.remove(&r.job);
                 Ok(Linked::Reply(json!({"released":true})))
             }
             Operation::Control { call, parent_level } => {
@@ -160,7 +223,11 @@ impl Engine {
                     view
                 };
                 if let Some(status) = view["status"].as_str().filter(|s| terminal(s)) {
-                    if let Some((_, _, entry)) = self.workers.job(r.job) {
+                    if !self.worker_results.contains_key(&r.job)
+                        && let Ok(Some(report)) = ox_host_web::worker_result::report(&job.directory)
+                    {
+                        self.record_worker_result(r.job, Ok(report));
+                    } else if let Some((_, _, entry)) = self.workers.job(r.job) {
                         let origin = entry.origin.clone();
                         self.prepare_worker_result(&origin, status);
                     }
@@ -171,7 +238,7 @@ impl Engine {
                             view["worker_changes_pending"] = true.into();
                             return Ok(Linked::Reply(view));
                         }
-                        Some(ResultState::Ready(report)) => {
+                        Some(ResultState::Ready { report, .. }) => {
                             view["change_result"] = json!(report);
                             if self
                                 .workers

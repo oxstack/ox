@@ -32,7 +32,7 @@ More
   ox codex --model provider/model-id   Skip the picker (same for ox claude)
   ox doctor --live --provider NAME     Send one real test request
   ox provider add [PROVIDER] [opts]    Add a provider from a script
-  ox login chatgpt|claude              Sign in with a ChatGPT or Claude plan
+  ox login chatgpt|claude|antigravity  Sign in with a ChatGPT, Claude, or Google account
   ox serve [--port PORT]               Share one gateway with desktop apps and devices
   ox update [--check]                  Install or check for the newest ox release
   ox help [browser|install|setup|settings|desktop|share|t3|subscriptions|opencode|routine|worker]
@@ -185,6 +185,9 @@ Claude subscription in Claude Code
   ox login claude [status]            Open Claude Code's native sign-in or check its account
   ox claude --model MODEL -p \"Your task\"  Use a Claude model when no API provider is configured
   ox claude --native [args...]         Start Claude Code with its own settings
+
+Google account in Antigravity
+  ox login antigravity                Open Antigravity's native Google sign-in (`agy acp --login`)
 
 Subscription sessions use your usual client profile. The installed clients manage
 sign-in and settings changes there. API sessions started by ox use separate

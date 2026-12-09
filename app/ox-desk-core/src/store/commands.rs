@@ -29,7 +29,10 @@ impl Store {
         if let Some(remote) = self.remote() {
             return remote.schema;
         }
-        self.is_session_scoped() || self.commands.schema.is_some()
+        self.is_session_scoped()
+            || self.is_antigravity()
+            || self.is_opencode()
+            || self.commands.schema.is_some()
     }
     pub fn commands_loading(&self) -> bool {
         self.commands.loading
@@ -176,6 +179,19 @@ impl Store {
             }
         } else if self.is_antigravity() {
             return self.antigravity_caps(id);
+        } else if self.is_opencode() {
+            let mut caps = Capabilities {
+                provider: crate::store::opencode::PROVIDER.into(),
+                ..Capabilities::default()
+            };
+            if let Some(t) = id.and_then(|id| self.transcripts.get(id))
+                && let Some(model) = &t.model
+            {
+                caps.model.clone_from(model);
+            } else if let Billing::Api(alias) = &self.profile.route.billing {
+                caps.model.clone_from(alias);
+            }
+            return caps;
         } else if self.is_session_scoped() {
             return self.claude_caps(id);
         }
@@ -191,16 +207,32 @@ impl Store {
     /// An unknown command on a cold Claude route can be an installed project skill.
     /// Only its submission asks the runtime which commands this session supports.
     pub fn parse_command(&self, id: Option<&str>, text: &str) -> Option<crate::slash::Action> {
-        if !text.trim_start().starts_with('/')
-            || self.profile.route.runtime == crate::runtime::Runtime::OpenCode
-        {
+        if !text.trim_start().starts_with('/') {
             return None;
         }
+        if self.profile.route.runtime == crate::runtime::Runtime::OpenCode {
+            let caps = self.command_caps(id);
+            return match crate::slash::parse(text, &caps) {
+                Some(
+                    action @ (Action::New | Action::Resume | Action::Native(NativeCommand::Status)),
+                ) => Some(action),
+                _ => None,
+            };
+        }
         if self.profile.route.runtime == crate::runtime::Runtime::Antigravity {
-            return text
-                .trim()
-                .eq_ignore_ascii_case("/terminal")
-                .then_some(Action::Terminal);
+            if text.trim().eq_ignore_ascii_case("/terminal") {
+                return Some(Action::Terminal);
+            }
+            let caps = self.command_caps(id);
+            return match crate::slash::parse(text, &caps) {
+                Some(
+                    action @ (Action::New
+                    | Action::Resume
+                    | Action::Native(NativeCommand::Status | NativeCommand::Model(_))
+                    | Action::SessionCommand),
+                ) => Some(action),
+                _ => None,
+            };
         }
         let caps = self.command_caps(id);
         let action = crate::slash::parse(text, &caps)?;
@@ -345,7 +377,11 @@ impl Store {
             }
             Action::SessionCommand => {
                 let command = text.to_owned();
-                self.claude_submit(id, Some(&command))?;
+                if self.is_antigravity() {
+                    self.antigravity_submit(id, Some(&command))?;
+                } else {
+                    self.claude_submit(id, Some(&command))?;
+                }
                 if palette_text.is_none() {
                     self.edit(id, String::new());
                 }
@@ -360,10 +396,15 @@ impl Store {
                 return Ok(Effect::Applied);
             }
             Action::Native(NativeCommand::Status) => {
+                let model = if caps.model.is_empty() {
+                    self.options(id).model
+                } else {
+                    caps.model.clone()
+                };
                 format!(
                     "{} · {} · {} speed · {}",
                     self.thread_route(id).label(),
-                    caps.model,
+                    model,
                     caps.tier.as_deref().unwrap_or("default"),
                     self.profile.project.display()
                 )

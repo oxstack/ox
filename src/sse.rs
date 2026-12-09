@@ -51,15 +51,28 @@ impl SseFramer {
             return Err("the upstream SSE stream is no longer readable".to_owned());
         }
         let mut events = Vec::new();
-        // Complete the line buffered from the previous read, if any.
-        let mut buffer = std::mem::take(&mut self.partial);
-        buffer.extend_from_slice(chunk);
+        // Append in place and scan only the newly appended bytes for newlines,
+        // avoiding O(N^2) buffer copying across multi-chunk partial lines.
+        let scan_start = self.partial.len();
+        self.partial.extend_from_slice(chunk);
         let mut offset = 0;
-        while let Some(index) = buffer[offset..].iter().position(|byte| *byte == b'\n') {
-            let end = offset + index;
-            let line = &buffer[offset..end];
+        let mut search = scan_start;
+        while let Some(rel) = self.partial[search..]
+            .iter()
+            .position(|byte| *byte == b'\n')
+        {
+            let end = search + rel;
+            let result = push_line(
+                &self.partial[offset..end],
+                self.max_event_bytes,
+                &mut self.event,
+                &mut self.data,
+                &mut events,
+            );
             offset = end + 1;
-            if self.push_line(line, &mut events).is_err() {
+            search = offset;
+            if result.is_err() {
+                self.partial.clear();
                 self.poisoned = true;
                 return Err(format!(
                     "the upstream sent an SSE event larger than {} bytes",
@@ -67,15 +80,19 @@ impl SseFramer {
                 ));
             }
         }
-        let rest = &buffer[offset..];
-        if rest.len() > self.max_event_bytes {
+        if offset > 0 {
+            let remaining = self.partial.len() - offset;
+            self.partial.copy_within(offset.., 0);
+            self.partial.truncate(remaining);
+        }
+        if self.partial.len() > self.max_event_bytes {
+            self.partial.clear();
             self.poisoned = true;
             return Err(format!(
                 "the upstream sent an SSE event larger than {} bytes",
                 self.max_event_bytes
             ));
         }
-        self.partial.extend_from_slice(rest);
         Ok(events)
     }
 
@@ -88,66 +105,75 @@ impl SseFramer {
         }
         Ok(())
     }
+}
 
-    fn push_line(&mut self, line: &[u8], events: &mut Vec<SseEvent>) -> Result<(), ()> {
-        let mut line = line;
-        if line.last() == Some(&b'\r') {
-            line = &line[..line.len() - 1];
-        }
-        if line.is_empty() {
-            return self.dispatch(events);
-        }
-        if line[0] == b':' {
-            return Ok(());
-        }
-        let (field, value) = match line.iter().position(|byte| *byte == b':') {
-            Some(index) => {
-                let (field, tail) = line.split_at(index);
-                let mut value = &tail[1..];
-                if value.first() == Some(&b' ') {
-                    value = &value[1..];
-                }
-                (field, value)
-            }
-            None => (line, &b""[..]),
-        };
-        let value = std::str::from_utf8(value).map_err(|_| ())?;
-        match field {
-            b"event" => {
-                if value.len() > self.max_event_bytes {
-                    return Err(());
-                }
-                self.event = Some(value.to_owned());
-            }
-            b"data" => {
-                let prefix = self.data.as_ref().map_or(0, |data| data.len() + 1);
-                if prefix.saturating_add(value.len()) > self.max_event_bytes {
-                    return Err(());
-                }
-                match self.data.as_mut() {
-                    Some(data) => {
-                        data.push('\n');
-                        data.push_str(value);
-                    }
-                    None => self.data = Some(value.to_owned()),
-                }
-            }
-            // `id`, `retry`, comments and unknown fields carry no meaning for
-            // either translated protocol.
-            _ => {}
-        }
-        Ok(())
+fn push_line(
+    mut line: &[u8],
+    max_event_bytes: usize,
+    event: &mut Option<String>,
+    data: &mut Option<String>,
+    events: &mut Vec<SseEvent>,
+) -> Result<(), ()> {
+    if line.last() == Some(&b'\r') {
+        line = &line[..line.len() - 1];
     }
+    if line.is_empty() {
+        return dispatch(event, data, events);
+    }
+    if line[0] == b':' {
+        return Ok(());
+    }
+    let (field, value) = match line.iter().position(|byte| *byte == b':') {
+        Some(index) => {
+            let (field, tail) = line.split_at(index);
+            let mut value = &tail[1..];
+            if value.first() == Some(&b' ') {
+                value = &value[1..];
+            }
+            (field, value)
+        }
+        None => (line, &b""[..]),
+    };
+    let value = std::str::from_utf8(value).map_err(|_| ())?;
+    match field {
+        b"event" => {
+            if value.len() > max_event_bytes {
+                return Err(());
+            }
+            *event = Some(value.to_owned());
+        }
+        b"data" => {
+            let prefix = data.as_ref().map_or(0, |d| d.len() + 1);
+            if prefix.saturating_add(value.len()) > max_event_bytes {
+                return Err(());
+            }
+            match data.as_mut() {
+                Some(existing) => {
+                    existing.push('\n');
+                    existing.push_str(value);
+                }
+                None => *data = Some(value.to_owned()),
+            }
+        }
+        // `id`, `retry`, comments and unknown fields carry no meaning for
+        // either translated protocol.
+        _ => {}
+    }
+    Ok(())
+}
 
-    fn dispatch(&mut self, events: &mut Vec<SseEvent>) -> Result<(), ()> {
-        let event = self.event.take();
-        let Some(data) = self.data.take() else {
-            // A bare blank line is a keepalive, not an event.
-            return Ok(());
-        };
-        events.push(SseEvent { event, data });
-        Ok(())
-    }
+fn dispatch(
+    event: &mut Option<String>,
+    data: &mut Option<String>,
+    events: &mut Vec<SseEvent>,
+) -> Result<(), ()> {
+    let event = event.take();
+    let Some(data) = data.take() else {
+        // A bare blank line is a keepalive, not an event.
+        return Ok(());
+    };
+    events.push(SseEvent { event, data });
+    Ok(())
 }
 
 #[cfg(test)]
@@ -219,5 +245,25 @@ mod tests {
         let mut framer = SseFramer::default();
         framer.feed(b"data: {}\n\n").unwrap();
         framer.finish().unwrap();
+    }
+
+    #[test]
+    fn large_multichunk_partial_line_frames_and_enforces_max_event_bytes() {
+        let mut framer = SseFramer::new(64 * 1024);
+        let payload = "a".repeat(32 * 1024);
+        let wire = format!("event: big\ndata: {payload}\n\ndata: tail\n\n");
+        let mut events = Vec::new();
+        for chunk in wire.as_bytes().chunks(257) {
+            events.extend(framer.feed(chunk).unwrap());
+        }
+        framer.finish().unwrap();
+        assert_eq!(events, [frame(Some("big"), &payload), frame(None, "tail")]);
+
+        // Partial line exceeding max_event_bytes without a newline must fail promptly.
+        let mut bounded = SseFramer::new(1024);
+        assert!(bounded.feed(&vec![b'x'; 512]).unwrap().is_empty());
+        assert!(bounded.feed(&vec![b'x'; 512]).unwrap().is_empty());
+        assert!(bounded.feed(b"x").is_err());
+        assert!(bounded.feed(b"\n\n").is_err());
     }
 }

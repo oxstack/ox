@@ -1267,3 +1267,53 @@ fn claude_workbench_session() {
     );
     a.idle(&fresh);
 }
+
+#[test]
+fn transcript_view_lru_evicts_archived_and_caps_inactive_views() {
+    use std::collections::{HashSet, VecDeque};
+
+    let mut order = VecDeque::new();
+    for i in 0..16 {
+        super::touch_lru(&mut order, format!("t-{i}"));
+    }
+    // Touch t-0 so it becomes active and t-1..t-15 are inactive (newest first: t-15..t-1).
+    super::touch_lru(&mut order, "t-0".to_owned());
+    let archived = HashSet::from(["t-14".to_owned(), "t-0".to_owned()]);
+    let evicted = super::transcript_evictions(
+        &mut order,
+        "t-0",
+        &archived,
+        super::MAX_CACHED_TRANSCRIPT_VIEWS,
+    );
+    // Active t-0 is kept even if archived; archived inactive t-14 is evicted immediately;
+    // oldest inactive t-1, t-2 are evicted so only 12 inactive remain (t-15, t-13..t-3).
+    assert!(order.contains(&"t-0".to_owned()));
+    assert_eq!(order.len(), 1 + super::MAX_CACHED_TRANSCRIPT_VIEWS);
+    assert_eq!(
+        evicted,
+        vec!["t-14".to_owned(), "t-2".to_owned(), "t-1".to_owned()]
+    );
+}
+
+#[test]
+fn editor_lru_preserves_active_and_non_empty_drafts_while_bounding_idle_editors() {
+    use std::collections::VecDeque;
+
+    let mut order = VecDeque::new();
+    for i in 0..20 {
+        super::touch_lru(&mut order, Some(format!("t-{i}")));
+    }
+    super::touch_lru(&mut order, None);
+    let evicted = super::editor_evictions(&mut order, &None, super::MAX_IDLE_EDITORS, |key| {
+        matches!(key.as_deref(), Some("t-0" | "t-1"))
+    });
+    // Active (None) and drafted (t-0, t-1) are always retained; oldest empty editors beyond 16 are evicted.
+    assert!(order.contains(&None));
+    assert!(order.contains(&Some("t-0".to_owned())));
+    assert!(order.contains(&Some("t-1".to_owned())));
+    assert_eq!(
+        evicted,
+        vec![Some("t-3".to_owned()), Some("t-2".to_owned())]
+    );
+    assert_eq!(order.len(), 1 + 2 + super::MAX_IDLE_EDITORS);
+}

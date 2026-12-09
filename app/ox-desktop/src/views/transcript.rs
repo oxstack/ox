@@ -223,7 +223,7 @@ impl Workbench {
             return col().flex_1().min_h_0();
         };
         let count = transcript.len();
-        let view = self.transcript_views.entry(id.clone()).or_insert_with(|| {
+        self.transcript_views.entry(id.clone()).or_insert_with(|| {
             let list = ListState::new(count, ListAlignment::Bottom, px(OVERDRAW));
             list.set_follow_mode(FollowMode::Tail);
             let owner = id.clone();
@@ -275,6 +275,19 @@ impl Workbench {
                 markdown: Default::default(),
             }
         });
+        let archived = store.archived_threads();
+        super::workbench::touch_lru(&mut self.transcript_view_order, id.clone());
+        for evicted in super::workbench::transcript_evictions(
+            &mut self.transcript_view_order,
+            &id,
+            archived,
+            super::workbench::MAX_CACHED_TRANSCRIPT_VIEWS,
+        ) {
+            if let Some(mut old) = self.transcript_views.remove(&evicted) {
+                old.invalidate_messages();
+            }
+        }
+        let view = self.transcript_views.get_mut(&id).unwrap();
         let inserted = transcript.prepended().saturating_sub(view.prepended);
         if inserted > 0 {
             view.list.splice(0..0, inserted);
@@ -288,15 +301,8 @@ impl Workbench {
         }
         // One call per run of neighbouring rows: an opened history marks every
         // row, and the list rebuilds its tree once per call.
-        let mut changed_rows = changed_rows;
-        changed_rows.sort_unstable();
-        let mut rows = changed_rows.into_iter().peekable();
-        while let Some(start) = rows.next() {
-            let mut end = start + 1;
-            while let Some(row) = rows.next_if(|row| *row <= end) {
-                end = end.max(row + 1);
-            }
-            view.list.remeasure_items(start..end);
+        for range in ox_desk_core::transcript::coalesce_ranges(changed_rows, count) {
+            view.list.remeasure_items(range);
         }
         let height = view.list.viewport_bounds().size.height;
         if height > px(0.) {
@@ -799,10 +805,11 @@ impl Workbench {
                             let toggle_all = {
                                 let (id, item) = (owner.clone(), item_key.clone());
                                 cx.listener(move |s, _, _, cx| {
-                                    if let Some(v) = s.transcript_views.get_mut(&id)
-                                        && !v.show_all.remove(&item)
-                                    {
-                                        v.show_all.insert(item.clone());
+                                    if let Some(v) = s.transcript_views.get_mut(&id) {
+                                        if !v.show_all.remove(&item) {
+                                            v.show_all.insert(item.clone());
+                                        }
+                                        v.list.remeasure_items(index..index + 1);
                                     }
                                     cx.notify();
                                 })

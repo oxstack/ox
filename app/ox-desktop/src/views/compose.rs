@@ -42,8 +42,7 @@ fn submit_label(
     term: bool,
     is_command: bool,
     busy: bool,
-    running: bool,
-    antigravity: bool,
+    can_steer: bool,
 ) -> &'static str {
     if discovering {
         "Finding commands…"
@@ -53,7 +52,7 @@ fn submit_label(
         "Run command"
     } else if busy {
         "Sending…"
-    } else if running && !antigravity {
+    } else if can_steer {
         "Steer"
     } else {
         "Send"
@@ -157,6 +156,28 @@ impl Workbench {
             self.file_hover = None;
         }
         let p = Palette::get(cx);
+        let missing_file_sizes: Vec<std::path::PathBuf> = self
+            .store
+            .as_ref()
+            .map(|store| {
+                let key = store.selected();
+                store
+                    .draft_images(key)
+                    .iter()
+                    .filter_map(|img| match img {
+                        ox_desk_core::mentions::ImageInput::File(path)
+                            if !self.file_size_cache.contains_key(path) =>
+                        {
+                            Some(path.clone())
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !missing_file_sizes.is_empty() {
+            self.probe_file_sizes(missing_file_sizes, cx);
+        }
         let Some(store) = &self.store else {
             return col();
         };
@@ -165,12 +186,12 @@ impl Workbench {
         let selected = store.selected().map(str::to_owned);
         let key = selected.as_deref();
         let show_attach = self.can_pick_files(store, key);
-        let antigravity = self.route.runtime == Runtime::Antigravity;
         let draft = store.draft(key);
         let busy = store.sending(key);
         let running = key
             .and_then(|id| store.transcript(id))
             .is_some_and(|t| t.active_turn().is_some());
+        let can_steer = key.is_some_and(|id| store.can_steer(id));
         let enabled = store.can_compose(key)
             && !self.image_work.contains_key(&selected)
             && (native_command(store, key) || attachments_ready(store, key))
@@ -184,57 +205,78 @@ impl Workbench {
             }
             self.enter_sends = enter_sends;
         }
-        let editor = self.editors.entry(selected.clone()).or_insert_with(|| {
-            let owner = selected.clone();
-            let placeholder = if owner
-                .as_deref()
-                .is_some_and(|id| store.origin(id).is_some())
-            {
-                "Send an instruction to this worker…".to_owned()
-            } else {
-                format!("Message {}…", store.profile().route.runtime.name())
-            };
-            let editor = cx.new(|cx| {
-                TextareaState::new(window, cx)
-                    .auto_grow(2, 6)
-                    .submit_on_enter(enter_sends)
-                    .placeholder(placeholder)
-            });
-            cx.subscribe_in(
-                &editor,
-                window,
-                move |s, field, event, window, cx| match event {
-                    InputEvent::Change => {
-                        if let Some(store) = &mut s.store {
-                            let text = field.read(cx).value();
-                            if store.draft(owner.as_deref()) != text.as_ref() {
-                                let _ = store.dispatch(DeskAction::DraftEdit(
-                                    owner.clone(),
-                                    text.to_string(),
-                                ));
-                                s.schedule_draft_save(cx);
-                                cx.notify();
+        let editor = self
+            .editors
+            .entry(selected.clone())
+            .or_insert_with(|| {
+                let owner = selected.clone();
+                let placeholder = if owner
+                    .as_deref()
+                    .is_some_and(|id| store.origin(id).is_some())
+                {
+                    "Send an instruction to this worker…".to_owned()
+                } else {
+                    format!("Message {}…", store.profile().route.runtime.name())
+                };
+                let editor = cx.new(|cx| {
+                    TextareaState::new(window, cx)
+                        .auto_grow(2, 6)
+                        .submit_on_enter(enter_sends)
+                        .placeholder(placeholder)
+                });
+                cx.subscribe_in(
+                    &editor,
+                    window,
+                    move |s, field, event, window, cx| match event {
+                        InputEvent::Change => {
+                            if let Some(store) = &mut s.store {
+                                let text = field.read(cx).value();
+                                if store.draft(owner.as_deref()) != text.as_ref() {
+                                    let _ = store.dispatch(DeskAction::DraftEdit(
+                                        owner.clone(),
+                                        text.to_string(),
+                                    ));
+                                    s.schedule_draft_save(cx);
+                                    cx.notify();
+                                }
                             }
+                            s.search_mention(owner.clone(), field.clone(), cx);
                         }
-                        s.search_mention(owner.clone(), field.clone(), cx);
-                    }
-                    InputEvent::PressEnter { secondary, shift }
-                        if field.update(cx, |input, cx| {
-                            input.marked_text_range(window, cx).is_none()
-                        }) && (*secondary
-                            || (!shift
-                                && cx
-                                    .global::<crate::preferences::behavior::Active>()
-                                    .enter_sends)) =>
-                    {
-                        s.send_input(owner.as_deref(), window, cx)
-                    }
-                    _ => (),
-                },
-            )
-            .detach();
-            editor
-        });
+                        InputEvent::PressEnter { secondary, shift }
+                            if field.update(cx, |input, cx| {
+                                input.marked_text_range(window, cx).is_none()
+                            }) && (*secondary
+                                || (!shift
+                                    && cx
+                                        .global::<crate::preferences::behavior::Active>()
+                                        .enter_sends)) =>
+                        {
+                            s.send_input(owner.as_deref(), window, cx)
+                        }
+                        _ => (),
+                    },
+                )
+                .detach();
+                editor
+            })
+            .clone();
+        super::workbench::touch_lru(&mut self.editor_order, selected.clone());
+        let evicted_editors = super::workbench::editor_evictions(
+            &mut self.editor_order,
+            &selected,
+            super::workbench::MAX_IDLE_EDITORS,
+            |key| {
+                !store.draft(key.as_deref()).is_empty()
+                    || !store.draft_images(key.as_deref()).is_empty()
+                    || self
+                        .editors
+                        .get(key)
+                        .is_some_and(|ed| ed.read(cx).focus_handle(cx).is_focused(window))
+            },
+        );
+        for key in evicted_editors {
+            self.editors.remove(&key);
+        }
         if editor.read(cx).value().as_ref() != draft {
             editor.update(cx, |e, cx| {
                 // The IME owns its temporary preedit until the platform commits it.
@@ -259,7 +301,7 @@ impl Workbench {
                 Some(ox_desk_core::slash::Action::Terminal)
             );
         let enabled = enabled && !discovering;
-        let send = submit_label(discovering, term, is_command, busy, running, antigravity);
+        let send = submit_label(discovering, term, is_command, busy, can_steer);
         let effective = store.applied_access(key);
         let mode = store.displayed_access(key);
         let granted = key
@@ -568,6 +610,7 @@ impl Workbench {
                     editor.clone(),
                     selected.clone(),
                     store,
+                    &self.file_size_cache,
                     self.image_work.contains_key(&selected),
                     can_attach,
                     self.mention_index,
@@ -740,35 +783,21 @@ mod tests {
     #[test]
     fn send_label_stays_steer_for_every_draft_length() {
         for _draft in ["", "keep going", "  ", "a long steer instruction"] {
-            assert_eq!(
-                submit_label(false, false, false, false, true, false),
-                "Steer"
-            );
+            assert_eq!(submit_label(false, false, false, false, true), "Steer");
         }
+        assert_eq!(submit_label(false, false, false, false, false), "Send");
         assert_eq!(
-            submit_label(false, false, false, false, true, true),
-            "Send",
-            "Antigravity keeps its stock send label beside Stop"
-        );
-        assert_eq!(
-            submit_label(false, false, false, false, false, false),
-            "Send"
-        );
-        assert_eq!(
-            submit_label(true, false, false, false, true, false),
+            submit_label(true, false, false, false, true),
             "Finding commands…"
         );
         assert_eq!(
-            submit_label(false, true, true, false, true, false),
+            submit_label(false, true, true, false, true),
             "Open in terminal ↗"
         );
         assert_eq!(
-            submit_label(false, false, true, false, false, false),
+            submit_label(false, false, true, false, false),
             "Run command"
         );
-        assert_eq!(
-            submit_label(false, false, false, true, false, false),
-            "Sending…"
-        );
+        assert_eq!(submit_label(false, false, false, true, false), "Sending…");
     }
 }

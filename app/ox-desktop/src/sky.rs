@@ -333,7 +333,15 @@ fn step_sky(
     Some((sky, next_frame, animating))
 }
 
+/// Return true when the newly computed sky differs from the published state.
+fn should_publish(previous: Option<Sky>, next: Sky) -> bool {
+    previous != Some(next)
+}
+
 /// Recompute the sky; true when something on screen is still moving.
+///
+/// Updates `Current` directly so only `SkyView` observers redraw on 400 ms weather
+/// ticks, without calling `cx.refresh_windows()` on unrelated views.
 fn tick(cx: &mut App) -> bool {
     let visible = any_visible(cx);
     let active = visible && any_active(cx);
@@ -354,11 +362,42 @@ fn tick(cx: &mut App) -> bool {
         return false;
     };
     cx.set_global(Frame(frame));
-    if cx.try_global::<Current>().map(|c| c.0) != Some(sky) {
+    if should_publish(cx.try_global::<Current>().map(|c| c.0), sky) {
         cx.set_global(Current(sky));
-        cx.refresh_windows();
     }
     animating
+}
+
+/// Isolated view for the header horizon strip.
+///
+/// Observes `Current` via `cx.observe_global` so 400 ms weather animation ticks
+/// re-render only this small horizon entity while `Host`, `Workbench`, `Transcript`,
+/// `Review`, `Terminal`, and `Sidebar` stay untouched.
+pub struct SkyView {
+    _sky: Subscription,
+}
+
+impl SkyView {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        Self {
+            _sky: cx.observe_global::<Current>(|_, cx| cx.notify()),
+        }
+    }
+}
+
+impl Render for SkyView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::app::guard(cx, |cx| {
+            let p = Palette::get(cx);
+            let sky = now(cx);
+            horizon(p, &sky).into_any_element()
+        })
+    }
+}
+
+/// Mount an isolated `SkyView` as an out-of-flow background layer filling its `.relative()` parent.
+pub fn horizon_layer(view: &Entity<SkyView>) -> impl IntoElement {
+    div().absolute().inset_0().child(view.clone())
 }
 
 /// Wake the sky clock immediately so refocusing a window resumes weather animation
@@ -512,8 +551,7 @@ pub fn horizon(p: Palette, sky: &Sky) -> impl IntoElement {
     });
     div()
         .id("horizon")
-        .absolute()
-        .inset_0()
+        .size_full()
         .when_some(tooltip, |el, text| {
             el.tooltip(move |window, cx| {
                 gpui_component::tooltip::Tooltip::new(text.clone()).build(window, cx)
@@ -722,8 +760,8 @@ fn paint(p: Palette, sky: Sky, b: Bounds<Pixels>, window: &mut Window) {
 #[cfg(test)]
 mod tests {
     use super::{
-        Condition, Duration, Phase, Sky, moon_phase, next_wait, parse_answer, step_sky, sun_at,
-        sun_times,
+        Condition, Duration, Phase, Sky, moon_phase, next_wait, parse_answer, should_publish,
+        step_sky, sun_at, sun_times,
     };
 
     fn utc(y: i32, m: u32, d: u32, h: u32, min: u32) -> i64 {
@@ -854,5 +892,24 @@ mod tests {
         assert_eq!(next_frame, 11);
         // Hidden windows do not compute or refresh at all.
         assert!(step_sky(false, false, true, rain, next_frame).is_none());
+    }
+
+    #[test]
+    fn sky_publishes_global_only_when_state_actually_changes() {
+        let rain = Sky::at(0, None, 720.0, Some((Condition::Rain, Some(7))));
+        let (first, frame, animating) = step_sky(true, true, true, rain, 0).unwrap();
+        assert!(animating);
+        assert!(should_publish(None, first));
+        assert!(!should_publish(Some(first), first));
+
+        // Next animated frame publishes a new state to SkyView observers.
+        let (second, frame, animating) = step_sky(true, true, true, rain, frame).unwrap();
+        assert!(animating);
+        assert!(should_publish(Some(first), second));
+
+        // Unfocused tick with unchanged clock publishes nothing.
+        let (unfocused, _, animating) = step_sky(true, false, true, rain, frame).unwrap();
+        assert!(!animating);
+        assert!(!should_publish(Some(second), unfocused));
     }
 }

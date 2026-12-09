@@ -64,7 +64,9 @@ pub(super) fn supports_routine(route: &Route) -> bool {
 
 pub(super) fn default_access(route: &Route) -> Access {
     match route.runtime {
-        ox_desk_core::runtime::Runtime::Codex => Access::Workspace,
+        ox_desk_core::runtime::Runtime::Codex | ox_desk_core::runtime::Runtime::OpenCode => {
+            Access::Workspace
+        }
         _ => Access::Default,
     }
 }
@@ -859,5 +861,27 @@ impl Draft {
         } else {
             Some(&mut self.primary)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::default_access;
+    use ox_desk_core::runtime::{Access, Runtime};
+
+    #[test]
+    fn opencode_routines_default_to_workspace_access() {
+        assert_eq!(
+            default_access(&Runtime::OpenCode.route(Some("openrouter/fast".into()))),
+            Access::Workspace
+        );
+        assert_eq!(
+            default_access(&Runtime::Codex.route(None)),
+            Access::Workspace
+        );
+        assert_eq!(
+            default_access(&Runtime::Claude.route(None)),
+            Access::Default
+        );
     }
 }
