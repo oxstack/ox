@@ -18,7 +18,7 @@ permissions:
 jobs:
   status:
     name: Read TestFlight processing, internal and external beta status
-    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feat/testflight-external-groups'
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     environment: apple-release

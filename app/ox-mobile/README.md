@@ -920,7 +920,8 @@ green. Each hour, **Check delivery age** repeats the distribution for the build 
 verifies or the delivered build, so a build that finished processing late or
 hit a temporary failure is still submitted. It also reports the current
 review state. **Check existing TestFlight build** runs the same reads with
-`--dry-run` and lists the writes it would make, without making them.
+`--dry-run` and lists the writes it would make, without making them. With its
+`distribute` input it makes them, which also gives an earlier build to the groups.
 
 External testing needs these App Store Connect settings:
 
