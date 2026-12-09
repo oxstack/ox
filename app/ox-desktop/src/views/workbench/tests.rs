@@ -414,13 +414,37 @@ fn stock_reopen() {
         Access::Workspace,
     ] {
         store.set_access(&id, preset).unwrap();
+        // Each change applies in milliseconds. A wait that ran out once on CI
+        // (#528) said only "Timeout", so a refusal, a thread error or a lost
+        // host connection now fails here with what the replica held.
         let deadline = Instant::now() + Duration::from_secs(6);
         while store.transcript(&id).unwrap().access() != Some(preset)
             || !store.can_change_access(&id)
         {
-            store.apply(
-                rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                    .expect("missing applied permission settings"),
+            let Ok(event) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            else {
+                let thread = store.transcript(&id).unwrap();
+                panic!(
+                    "missing applied permission settings for {preset:?}: access {:?}, can change {}, queued {:?}, active turn {:?}, sending {}, state {:?}",
+                    thread.access(),
+                    store.can_change_access(&id),
+                    store.queued_access(&id),
+                    thread.active_turn(),
+                    store.sending(Some(&id)),
+                    store.state(),
+                );
+            };
+            store.apply(event);
+            assert!(store.notice().is_none(), "{preset:?}: {:?}", store.notice());
+            let thread = store.transcript(&id).unwrap();
+            assert!(thread.error().is_none(), "{preset:?}: {:?}", thread.error());
+            assert!(
+                !matches!(
+                    store.state(),
+                    Connection::Closed(_) | Connection::SignInRequired
+                ),
+                "{preset:?}: {:?}",
+                store.state()
             );
         }
     }
