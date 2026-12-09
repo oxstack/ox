@@ -111,6 +111,58 @@ The **Check delivery age** workflow runs at minute 17 each hour and supports a m
 
 To rehearse the dispatcher without starting production CI, run **Nightly release recovery** manually with **Dry run** enabled. After merge, verify a no-op when all enabled channels are current and inspect the first real recovery's main CI run, publication and delivery markers. Normal manual CI runs still allow an explicit rebuild.
 
+## Screenshots for UI changes
+
+A pull request that changes what OX Desktop or OX Mobile shows puts screenshots of each changed screen in its description: **before** from `main` and **after** from the pull request's head. Say which screens and platforms were captured and which were not, and why. None of these captures use your own screen.
+
+### OX Mobile: from CI
+
+The mobile lane runs on every pull request that changes the phone app or what it reads from the host ([`pr_scope.py`](../app/ci/pr_scope.py)). It photographs real screens on an iOS 27 simulator ([`check-ios-launch.sh`](../app/ox-mobile/check-ios-launch.sh)) and an Android emulator ([`check-android-relaunch.sh`](../app/ox-mobile/check-android-relaunch.sh)), and keeps them as the `mobile-ios-launch` and `mobile-android-debug` artifacts:
+
+| Screen | iOS | Android |
+| --- | --- | --- |
+| Pairing, Settings, approval notice, Find and Project Hub, Sessions and transcript, list alignment (`home`, `empty-home`, `activity`) | `launch`, `settings`, `approval-notice`, `find-navigation`, `sessions-scroll`, `transcript-reader`, `alignment-*` | not captured |
+| Arcade gallery: projects, conversation, permissions, dark, light, largest text ([`gallery.rs`](../app/ox-mobile/src/arcade/gallery.rs)) | `gallery-*` | not captured |
+| Terminal grid | `terminal-grid` | `terminal-grid` |
+| Paired host terminal and file preview ([`paired_terminal.py`](../app/ox-mobile/tests/fixtures/paired_terminal.py)) | `paired-terminal/ready`, `input-ok`, `file-preview/*` | the same names |
+
+Fetch both sides once the pull request's mobile jobs have finished:
+
+```sh
+python3 app/ci/pr_screenshots.py fetch "$(git rev-parse origin/main)" /tmp/shots/before
+python3 app/ci/pr_screenshots.py fetch "$(gh pr view <pr> --json headRefOid --jq .headRefOid)" /tmp/shots/after
+```
+
+`main`'s push run builds only the iPhone app. Its merge queue run of the same commit also has Android, and `fetch` takes each platform from the newest run of the commit that kept it. Artifacts expire, so publish the images you use (below).
+
+When a changed screen has no capture, add a launch mode with fixture data in the same pull request, as `--arcade-gallery=<scene>` does, or a step in `paired_terminal.py`, and capture it in the existing launch check. `main` has no such mode yet, so that screen has no before image: say so and show the nearest screen `main` does capture. On a machine with `/dev/kvm` and the Android SDK, `check-android-relaunch.sh` takes the same Android screenshots locally. Without KVM, use CI.
+
+### OX Desktop: in a private compositor
+
+[`desktop_screenshot.py`](../app/ci/desktop_screenshot.py) runs an `ox-desktop` build in its own headless sway ([`wayland-smoke.sh`](../app/ci/wayland-smoke.sh)), with a fresh HOME, and saves PNGs with `grim`. It needs Linux with `sway`, `grim`, `wtype` and `swaymsg`; `app/ci/linux-deps.sh sway grim wtype` installs them on Ubuntu. Steps click controls by id or label through the desktop's probe socket (`--desk-stats`), click a point, type, and save the output or a single window:
+
+```sh
+python3 app/ci/desktop_screenshot.py <build>/ox-desktop /tmp/shots/desk-before \
+  press:Hosts "press:Pair a host" shot:/tmp/shots/before-pair-host.png
+```
+
+Run `controls` as a step to list the ids the window reports. A window the probe does not report, such as the remote folder picker, takes `click:X,Y` on the 1280x900 output. `--remote-host` starts a disposable host from the `ox-host` beside the desktop, names it "Remote host" and replaces `{PAIRING}` in the steps with its invitation link and `{REMOTE_HOME}` with its home folder. Pairing reaches it by its key, so the machine needs network access.
+
+Build `main` and the pull request's head in two `git worktree` checkouts. A tree from `git archive` keeps commit-time file dates, and with a shared `CARGO_TARGET_DIR` cargo then treats the other checkout's crates as up to date and links them in. Run `touch` on its files first if you use one.
+
+### Put the images in the description
+
+GitHub uploads images only from its web editor. `pr_screenshots.py publish` commits PNGs to the `pr-screenshots` branch under `<pr>/` through the GitHub API, without a checkout, and prints a Markdown table. Name the files `before-<screen>.png` and `after-<screen>.png` to pair them. No workflow runs on a push to that branch.
+
+```sh
+python3 app/ci/pr_screenshots.py publish <pr> /tmp/shots/before-*.png /tmp/shots/after-*.png > /tmp/shots/table.md
+gh pr view <pr> --json body --jq .body > /tmp/shots/body.md
+# Add a "## Screenshots" section with the table and the list of screens not captured.
+gh pr edit <pr> --body-file /tmp/shots/body.md
+```
+
+The images load from `https://github.com/oxstack/ox/blob/pr-screenshots/<pr>/<file>.png?raw=true`.
+
 ## Live smoke checks
 
 The Linux ARM64 build returned a short, exact reply through both gateway
