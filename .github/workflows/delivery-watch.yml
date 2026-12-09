@@ -33,6 +33,10 @@ jobs:
           APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
           APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
           APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+          # Set: a build verified here, or the delivered one, goes to these
+          # external groups and its Beta App Review state is reported. The
+          # report never fails this job or holds the delivery position.
+          TESTFLIGHT_EXTERNAL_GROUPS: ${{ vars.TESTFLIGHT_EXTERNAL_GROUPS }}
         run: |
           set -euo pipefail
           umask 077

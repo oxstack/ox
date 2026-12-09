@@ -896,6 +896,56 @@ for tag updates and rejection handling. Once Apple reports `VALID`, select the
 build in an internal TestFlight group and add your App Store Connect user as
 a tester. [App Store Connect build states](https://developer.apple.com/documentation/appstoreconnectapi/get-v1-builds)
 
+### External TestFlight groups
+
+Set the repository or `apple-release` environment variable
+`TESTFLIGHT_EXTERNAL_GROUPS` to the exact names of external beta groups,
+separated by commas, for example `External-GitHub-dev`. Leave it unset or empty
+for internal testing only. Names cannot contain commas.
+
+Once Apple reports `VALID` and What to Test is set, the release job runs
+`distribute-testflight.py`. It finds each group by exact name among the app's
+beta groups and refuses an internal group, a missing name or a duplicate name.
+It adds the build to each group it is not in yet, then submits the build for
+Beta App Review when its `externalBuildState` is `READY_FOR_BETA_SUBMISSION`
+and no submission exists. Testers get an approved build only when its
+automatic notification (`autoNotifyEnabled`) is on, or after someone presses
+**Notify Testers**. The script turns automatic notification on before
+approval. For a build that was already approved with it off, the script
+notifies testers once and then turns the setting on, so a later run does not
+notify them again. Every step reads first, so a repeated run only reports.
+The run summary records each group's result, the review submission and the
+external state, such as `WAITING_FOR_BETA_REVIEW`, `IN_BETA_REVIEW`,
+`BETA_APPROVED`, `IN_BETA_TESTING` or `BETA_REJECTED`.
+
+External review does not affect delivery. The TestFlight delivery position
+still advances on `VALID`, as it does for internal testers. A rejection or a
+failed distribution adds a warning or an error to the run, and the job stays
+green. Each hour, **Check delivery age** repeats the distribution for the build it
+verifies or the delivered build, so a build that finished processing late or
+hit a temporary failure is still submitted. It also reports the current
+review state. **Check existing TestFlight build** runs the same reads with
+`--dry-run` and lists the writes it would make, without making them. With its
+`distribute` input it makes them, which also gives an earlier build to the groups.
+
+External testing needs these App Store Connect settings:
+
+- The App Store Connect API key needs the App Manager or Admin role to add builds
+  to groups and submit them for review.
+- Complete the app's Test Information once in App Store Connect: beta app
+  description, feedback email, and review contact. Without it, Apple returns
+  HTTP 409 for the submission, and the run reports that status.
+- Export compliance: `build-testflight.sh` writes
+  `ITSAppUsesNonExemptEncryption=false` to `Info.plist`, so each build answers
+  the question when it is uploaded. If Apple reports `MISSING_EXPORT_COMPLIANCE`,
+  the script makes no changes. It reports whether the build gave no answer or
+  declared encryption that needs an approved declaration.
+
+[Add external testers](https://developer.apple.com/help/app-store-connect/test-a-beta-version/invite-external-testers/) ·
+[Add builds to a beta group](https://developer.apple.com/documentation/appstoreconnectapi/post-v1-betagroups-_id_-relationships-builds) ·
+[Submit for Beta App Review](https://developer.apple.com/documentation/appstoreconnectapi/post-v1-betaappreviewsubmissions) ·
+[External beta states](https://developer.apple.com/documentation/appstoreconnectapi/externalbetastate)
+
 For the internal Live Activity pilot, register the extension App ID
 `dev.ox.mobile.LiveActivityWidget` and create an App Store Connect provisioning profile
 using the same team and distribution certificate as the app. Store the

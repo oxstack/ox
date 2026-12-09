@@ -255,7 +255,7 @@ alerts on.
 ### The release pipeline
 
 - The signing certificate and the App Store Connect key are in the
-  `apple-release` environment. CLI signing, desktop signing, mobile signing/upload and the read-only TestFlight status workflow enter it.
+  `apple-release` environment. CLI signing, desktop signing, mobile signing/upload, the read-only TestFlight status workflow and the hourly delivery recheck enter it. With `TESTFLIGHT_EXTERNAL_GROUPS` set, the upload job and the recheck also add the build to those external beta groups and submit it for Beta App Review. They run only repository scripts and the Python standard library.
 - Which branches and tags may enter that environment, and who may create `v*`
   tags, are repository settings.
 - Merging by itself uses `AUTO_QUEUE_TOKEN`, a token of the maintainer. Only

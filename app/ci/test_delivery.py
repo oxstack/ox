@@ -284,6 +284,98 @@ class DeliveryPositions(unittest.TestCase):
                     rejected.assert_not_called()
                 self.assertEqual(receipt.read_text(), f"verified_sha={self.shared}\n" if state == "VALID" else "")
 
+    def external_recheck(self, pending, delivered, processing_state, distribution, groups="External-GitHub-dev"):
+        """Run the TestFlight recheck with fakes; return (status, output file, subprocess.run calls, log)."""
+        receipt = self.checkout / "external-outputs"
+        receipt.write_text("")
+        summary = self.checkout / "external-summary"
+        summary.write_text("")
+        env = {"GITHUB_OUTPUT": str(receipt), "GITHUB_STEP_SUMMARY": str(summary), "APPLE_KEY_FILE": "fixture",
+               "APPLE_API_KEY_ID": "id", "APPLE_API_ISSUER_ID": "issuer", "TESTFLIGHT_EXTERNAL_GROUPS": groups}
+        archive = io.BytesIO()
+        with ZipFile(archive, "w") as zipped:
+            zipped.writestr("build-number.txt", "20.1")
+
+        def receipts(repo, channel, position, head):
+            return delivered if position == f"{self.initial}^1" else pending
+
+        def run(args, **kwargs):
+            if args[1].endswith("check-testflight-processing.py"):
+                return subprocess.CompletedProcess(args, 0, json.dumps({"state": processing_state}))
+            return distribution(args)
+
+        log = io.StringIO()
+        with (patch.dict(os.environ, env), patch.object(delivery, "remote_position", return_value=self.initial),
+              patch.object(delivery, "submissions", side_effect=receipts),
+              patch.object(subprocess, "check_output", return_value=archive.getvalue()),
+              patch.object(subprocess, "run", side_effect=run) as calls, contextlib.redirect_stdout(log)):
+            status = delivery.recheck("o/r", self.docs, "testflight")
+        return status, receipt.read_text(), [c.args[0] for c in calls.call_args_list], log.getvalue(), summary.read_text()
+
+    def test_a_build_verified_by_the_recheck_goes_to_the_external_groups(self):
+        def distributed(args):
+            return subprocess.CompletedProcess(args, 0, json.dumps({"state": "WAITING_FOR_BETA_REVIEW"}), "")
+        status, output, calls, log, summary = self.external_recheck(
+            [(self.shared, 1, 101)], [], "VALID", distributed)
+        self.assertEqual((status, output), (0, f"verified_sha={self.shared}\n"))
+        self.assertEqual(calls[1][1:], ["app/ox-mobile/distribute-testflight.py", "--json", "20.1",
+                                        "fixture", "id", "issuer", "External-GitHub-dev"])
+        self.assertIn(f"TestFlight external beta for build 20.1 at {self.shared}: WAITING_FOR_BETA_REVIEW", log)
+        self.assertIn("WAITING_FOR_BETA_REVIEW", summary)
+
+    def test_external_review_is_reported_for_the_delivered_build_and_never_gates(self):
+        for code, state, note in ((0, "IN_BETA_REVIEW", ""), (2, "BETA_REJECTED", "::warning::"),
+                                  (1, "UNAVAILABLE", "::warning::")):
+            with self.subTest(state=state):
+                def distributed(args):
+                    return subprocess.CompletedProcess(args, code, json.dumps({"state": state}), "while x.")
+                # Nothing pending: the delivered commit's own receipt is followed.
+                status, output, calls, log, _ = self.external_recheck(
+                    [], [(self.initial, 1, 100), (self.cli, 2, 99)], "VALID", distributed)
+                self.assertEqual((status, output), (0, ""))
+                self.assertEqual(len(calls), 1)
+                self.assertIn(f"{note}TestFlight external beta for build 20.1 at {self.initial}: {state}", log)
+
+    def test_a_pending_build_is_not_distributed_and_an_unset_variable_changes_nothing(self):
+        def distributed(args):
+            self.fail("distribution must not run")
+        status, output, calls, _, _ = self.external_recheck(
+            [(self.shared, 1, 101)], [], "VALID", distributed, groups=" ")
+        self.assertEqual((status, output, len(calls)), (0, f"verified_sha={self.shared}\n", 1))
+        # A pending build stays with processing; the delivered one is followed instead.
+        seen = []
+        def follow(args):
+            seen.append(args)
+            return subprocess.CompletedProcess(args, 0, json.dumps({"state": "BETA_APPROVED"}), "")
+        status, output, _, log, _ = self.external_recheck(
+            [(self.shared, 1, 101)], [(self.initial, 1, 100)], "PROCESSING", follow)
+        self.assertEqual((status, output), (0, ""))
+        self.assertEqual(len(seen), 1)
+        self.assertIn(f"at {self.initial}: BETA_APPROVED", log)
+
+    def test_the_delivered_build_range_includes_the_delivered_commit(self):
+        run = {"id": 1, "head_branch": "main", "head_sha": self.shared, "repository_id": 9, "head_repository_id": 9}
+        archive = io.BytesIO()
+        with ZipFile(archive, "w") as zipped:
+            zipped.writestr("build-number.txt", "30.1")
+        check_output = subprocess.check_output
+        def read(cmd, **kwargs):
+            if cmd[0] != "gh":
+                return check_output(cmd, **kwargs)
+            if any("/actions/artifacts?" in arg for arg in cmd):
+                return json.dumps({"id": 101, "workflow_run": run})
+            if any("/actions/runs/1" in arg for arg in cmd):
+                return json.dumps({**run, "event": "push", "path": ".github/workflows/ci.yml", "head_repository": {"full_name": "o/r"}})
+            if any("/statuses?" in arg for arg in cmd):
+                return ""
+            if any("/actions/artifacts/101/zip" in arg for arg in cmd):
+                return archive.getvalue()
+            self.fail(f"Unexpected gh call {cmd}")
+        with patch.object(subprocess, "check_output", side_effect=read):
+            self.assertEqual(delivery.delivered_testflight_build("o/r", self.shared, self.docs), "30.1")
+            self.assertIsNone(delivery.delivered_testflight_build("o/r", self.cli, self.docs))
+            self.assertIsNone(delivery.delivered_testflight_build("o/r", "", self.docs))
+
     def test_android_recheck_advances_only_for_the_exact_track_build(self):
         receipt = self.checkout / "android-outputs"
         env = {"GITHUB_OUTPUT": str(receipt), "GOOGLE_PLAY_SERVICE_ACCOUNT_FILE": "fixture.json"}

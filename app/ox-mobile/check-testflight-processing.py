@@ -112,12 +112,12 @@ def _sign_token(key, key_id, issuer, lifetime, scope):
     return (unsigned + b"." + base64url(raw_signature(der))).decode("ascii")
 
 
-def get(route, query, bearer):
+def get(route, query, bearer, limit=2):
     # A fixed HTTPS origin and no redirect following keep the bearer token
     # out of other requests, command arguments, and workflow logs.
     connection = http.client.HTTPSConnection(API_HOST, timeout=8)
     try:
-        target = route + "?" + urllib.parse.urlencode(query | {"limit": "2"})
+        target = route + "?" + urllib.parse.urlencode(query | {"limit": str(limit)})
         connection.request(
             "GET", target,
             headers={"Authorization": f"Bearer {bearer}", "Accept": "application/json"},
@@ -137,7 +137,10 @@ def get(route, query, bearer):
 
 
 def send(method, route, body, bearer):
-    """POST or PATCH one JSON:API document; return the reply's `data`."""
+    """POST or PATCH one JSON:API document; return the reply's `data`.
+
+    A relationship change answers 204 with no document; that returns None.
+    """
     connection = http.client.HTTPSConnection(API_HOST, timeout=8)
     try:
         connection.request(
@@ -149,8 +152,10 @@ def send(method, route, body, bearer):
             },
         )
         response = connection.getresponse()
-        if response.status not in (200, 201):
+        if response.status not in (200, 201, 204):
             raise LookupResponseError(response.status)
+        if response.status == 204:
+            return None
         reply = response.read(MAX_REPLY + 1)
         if len(reply) > MAX_REPLY:
             raise ValueError("App Store Connect reply is too large")
