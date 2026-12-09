@@ -1565,42 +1565,44 @@ mod tests {
         assert!(store.end_session(&id).is_err());
     }
 
-    thread_local! {
-        static SAVED_MODEL: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
-    }
-    fn saved_model(_: crate::runtime::Runtime) -> Option<String> {
-        SAVED_MODEL.with(|m| m.borrow().clone())
-    }
-    fn save_model(_: crate::runtime::Runtime, model: Option<&str>) -> io::Result<()> {
-        SAVED_MODEL.with(|m| *m.borrow_mut() = model.map(str::to_owned));
-        Ok(())
-    }
-
     /// Codex opens a new thread with `thread/start`'s model: the draft's choice, else
     /// the saved start model while Codex still lists it, else none (Codex's own default).
+    /// A worker, handoff or routine launch never takes the saved model.
     #[test]
     fn a_new_codex_thread_starts_on_the_model_chosen_before_its_first_message() {
-        let started_with = |choose: Option<&str>, saved: Option<&str>| {
+        use crate::runtime::Runtime;
+        use crate::store::routes_thread::Choice;
+        #[derive(Clone, Copy, Default)]
+        struct Draft<'a> {
+            choose: Option<&'a str>,
+            effort: Option<&'a str>,
+            saved: Option<&'a str>,
+            automated: bool,
+        }
+        let started_with = |draft: Draft| {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join(crate::start_models::FILE);
+            crate::start_models::write_at(&file, Runtime::Codex, draft.saved).unwrap();
             let mut store = ready();
-            store.set_start_model(saved_model, save_model);
-            SAVED_MODEL.with(|m| *m.borrow_mut() = saved.map(str::to_owned));
+            store.set_start_models_file(Some(file));
             let mut caps = crate::slash::Capabilities::default();
             for model in [
-                serde_json::json!({"id":"fixture/default","isDefault":true}),
-                serde_json::json!({"id":"fixture/other","defaultReasoningEffort":"high"}),
+                serde_json::json!({"id":"fixture/default","isDefault":true,
+                    "supportedReasoningEfforts":[{"reasoningEffort":"medium"}]}),
+                serde_json::json!({"id":"fixture/other","defaultReasoningEffort":"high",
+                    "supportedReasoningEfforts":[{"reasoningEffort":"high"},{"reasoningEffort":"low"}]}),
             ] {
                 caps.add_model(serde_json::from_value(model).unwrap());
             }
             store.install_command_schema(caps).unwrap();
             store.commands.loading = false;
-            if let Some(model) = choose {
-                store
-                    .choose(
-                        None,
-                        crate::store::routes_thread::Choice::Model(model.into()),
-                    )
-                    .unwrap();
+            if let Some(model) = draft.choose {
+                store.choose(None, Choice::Model(model.into())).unwrap();
             }
+            if let Some(effort) = draft.effort {
+                store.choose(None, Choice::Effort(effort.into())).unwrap();
+            }
+            store.set_automated_launch(draft.automated);
             let shown = store.options(None).model;
             store.edit(None, "hello".into());
             store.submit(None).unwrap();
@@ -1610,32 +1612,62 @@ mod tests {
             });
             (shown, launched.expect("a new thread was requested"))
         };
-        let (shown, launched) = started_with(None, None);
+        let (shown, launched) = started_with(Draft::default());
         assert_eq!(shown, "fixture/default");
         assert_eq!(
             launched, None,
             "nothing chosen launches Codex's own default"
         );
 
-        let (shown, launched) = started_with(Some("fixture/other"), None);
+        let (shown, launched) = started_with(Draft {
+            choose: Some("fixture/other"),
+            ..Draft::default()
+        });
         assert_eq!(shown, "fixture/other");
         let launched = launched.unwrap();
         assert_eq!(launched.model, "fixture/other");
         assert_eq!(launched.effort.as_deref(), Some("high"));
 
-        let (shown, launched) = started_with(None, Some("fixture/other"));
+        let saved = Draft {
+            saved: Some("fixture/other"),
+            ..Draft::default()
+        };
+        let (shown, launched) = started_with(saved);
         assert_eq!(shown, "fixture/other");
         assert_eq!(launched.unwrap().model, "fixture/other");
 
+        // Choosing only an effort keeps the saved model it applies to.
+        let (shown, launched) = started_with(Draft {
+            effort: Some("low"),
+            ..saved
+        });
+        assert_eq!(shown, "fixture/other");
+        let launched = launched.unwrap();
+        assert_eq!(launched.model, "fixture/other");
+        assert_eq!(launched.effort.as_deref(), Some("low"));
+
+        // A worker, handoff or routine launched without a model of its own starts as
+        // stock Codex does, whatever the person saved for their own conversations.
+        let (_, launched) = started_with(Draft {
+            automated: true,
+            ..saved
+        });
+        assert_eq!(launched, None);
+
         // A saved model Codex no longer lists is not launched.
-        let (shown, launched) = started_with(None, Some("fixture/retired"));
+        let (shown, launched) = started_with(Draft {
+            saved: Some("fixture/retired"),
+            ..Draft::default()
+        });
         assert_eq!(shown, "fixture/default");
         assert_eq!(launched, None);
 
         // Choosing the model Codex marks as its default clears the saved one.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(crate::start_models::FILE);
+        crate::start_models::write_at(&file, Runtime::Codex, Some("fixture/other")).unwrap();
         let mut store = ready();
-        store.set_start_model(saved_model, save_model);
-        SAVED_MODEL.with(|m| *m.borrow_mut() = Some("fixture/other".into()));
+        store.set_start_models_file(Some(file.clone()));
         let mut caps = crate::slash::Capabilities::default();
         caps.add_model(
             serde_json::from_value(serde_json::json!({"id":"fixture/default","isDefault":true}))
@@ -1643,7 +1675,28 @@ mod tests {
         );
         store.install_command_schema(caps).unwrap();
         store.remember_start_model("fixture/default").unwrap();
-        assert_eq!(saved_model(crate::runtime::Runtime::Codex), None);
+        assert_eq!(crate::start_models::read_at(&file, Runtime::Codex), None);
+    }
+
+    /// A store nobody gave a start-models file, as in every test outside this crate,
+    /// neither reads nor writes one: a person's saved models cannot change its results.
+    #[test]
+    fn a_store_without_a_start_models_file_keeps_no_saved_model() {
+        let mut store = ready();
+        let mut caps = crate::slash::Capabilities::default();
+        for id in ["fixture/default", "fixture/other"] {
+            caps.add_model(
+                serde_json::from_value(
+                    serde_json::json!({"id":id,"isDefault":id == "fixture/default"}),
+                )
+                .unwrap(),
+            );
+        }
+        store.install_command_schema(caps).unwrap();
+        assert_eq!(store.start_models, None);
+        store.remember_start_model("fixture/other").unwrap();
+        assert_eq!(store.draft_launch_options(), None);
+        assert_eq!(store.options(None).model, "fixture/default");
     }
 
     #[test]

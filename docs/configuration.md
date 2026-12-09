@@ -1232,10 +1232,12 @@ remembered by default. The host keeps the choices in
 | Antigravity | **Default**, then the models the newest open Antigravity session reported. Antigravity lists models only inside a session, so before one has run only **Default** and `/model <id>` are available. Applied when the session starts, before the first prompt. | Yes |
 | OpenCode | The model is the route (`opencode:ALIAS`): choose another OpenCode route before the first message. | The host's default route for new threads, above |
 
-A model a worker or routine was asked to use is never remembered. Claude Code
-and Antigravity workers started without a model run on the stock default. A
-Codex worker started without a model starts on the remembered model, as it
-already starts on a model chosen in the open new-conversation draft.
+The remembered model is only for the new conversations you start. A model a
+worker or routine was asked to use is never remembered, and workers, handoffs
+and routines started without a model never take the remembered one. They keep
+their own model rules: Claude Code and Antigravity run the stock default, and a
+Codex worker follows a model chosen in the open new-conversation draft, else
+Codex's own default.
 
 ### Continue a session in another runtime, route or model
 

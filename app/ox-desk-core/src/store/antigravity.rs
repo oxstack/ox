@@ -1212,7 +1212,9 @@ impl Store {
                             "Provide a valid Antigravity thinking level.",
                         ));
                     }
-                    let mut next = self.next_options.clone().unwrap_or_default();
+                    // Start from what the draft would launch, so a saved start model
+                    // stays the model this thinking level applies to.
+                    let mut next = self.draft_launch_options().unwrap_or_default();
                     next.effort = Some(effort);
                     self.next_options = Some(next);
                     return Ok(());
@@ -2391,35 +2393,30 @@ mod image_tests {
         );
     }
 
-    thread_local! {
-        static SAVED_MODEL: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
-    }
-    fn saved_model(_: crate::runtime::Runtime) -> Option<String> {
-        SAVED_MODEL.with(|m| m.borrow().clone())
-    }
-    fn save_model(_: crate::runtime::Runtime, model: Option<&str>) -> io::Result<()> {
-        SAVED_MODEL.with(|m| *m.borrow_mut() = model.map(str::to_owned));
-        Ok(())
+    fn open_agy(dir: &std::path::Path) -> Store {
+        Store::open_antigravity(
+            Profile {
+                project: dir.to_path_buf(),
+                route: crate::runtime::Runtime::Antigravity.route(None),
+                provider: PROVIDER.into(),
+            },
+            OsString::new(),
+            PathBuf::new(),
+            dir.join("agy-sessions.json"),
+            |_| {},
+        )
+        .unwrap()
     }
 
     /// Antigravity starts a new session on the draft's model, else on the saved start
     /// model, else on its own default; the draft names no model until one is chosen.
     #[test]
     fn a_new_antigravity_session_starts_on_the_chosen_or_saved_model() {
+        use crate::runtime::Runtime;
         let dir = tempfile::tempdir().unwrap();
-        let mut store = Store::open_antigravity(
-            Profile {
-                project: dir.path().to_path_buf(),
-                route: crate::runtime::Runtime::Antigravity.route(None),
-                provider: PROVIDER.into(),
-            },
-            OsString::new(),
-            PathBuf::new(),
-            dir.path().join("agy-sessions.json"),
-            |_| {},
-        )
-        .unwrap();
-        store.set_start_model(saved_model, save_model);
+        let file = dir.path().join(crate::start_models::FILE);
+        let mut store = open_agy(dir.path());
+        store.set_start_models_file(Some(file.clone()));
         assert_eq!(store.options(None).model, "default");
         assert_eq!(store.command_caps(None).model_display("default"), "Default");
         assert_eq!(store.draft_launch_options(), None);
@@ -2440,8 +2437,50 @@ mod image_tests {
         assert_eq!(store.options(None).model, "gemini-4-neon-high");
         store.next_options = None;
         store.remember_start_model("default").unwrap();
-        assert_eq!(saved_model(crate::runtime::Runtime::Antigravity), None);
+        assert_eq!(
+            crate::start_models::read_at(&file, Runtime::Antigravity),
+            None
+        );
         assert_eq!(store.options(None).model, "default");
+    }
+
+    /// Choosing only a thinking level for a new conversation keeps the saved start
+    /// model: the first send launches that model at that level, not Antigravity's own.
+    #[test]
+    fn an_antigravity_draft_effort_choice_keeps_the_saved_start_model() {
+        use crate::runtime::Runtime;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(crate::start_models::FILE);
+        crate::start_models::write_at(&file, Runtime::Antigravity, Some("gemini-4-neon")).unwrap();
+        let mut store = open_agy(dir.path());
+        store.set_start_models_file(Some(file));
+        store
+            .choose(
+                None,
+                super::super::routes_thread::Choice::Effort("high".into()),
+            )
+            .unwrap();
+        let launch = store.draft_launch_options().expect("draft options");
+        assert_eq!(launch.model, "gemini-4-neon");
+        assert_eq!(launch.effort.as_deref(), Some("high"));
+        assert_eq!(store.options(None).model, "gemini-4-neon");
+    }
+
+    /// A worker, handoff or routine launched without a model of its own starts on
+    /// Antigravity's own default, never on the person's saved start model.
+    #[test]
+    fn an_automated_antigravity_launch_ignores_the_saved_start_model() {
+        use crate::runtime::Runtime;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(crate::start_models::FILE);
+        crate::start_models::write_at(&file, Runtime::Antigravity, Some("gemini-4-neon")).unwrap();
+        let mut store = open_agy(dir.path());
+        store.set_start_models_file(Some(file));
+        assert!(store.draft_launch_options().is_some());
+        let previous = store.set_automated_launch(true);
+        assert_eq!(store.draft_launch_options(), None);
+        store.set_automated_launch(previous);
+        assert!(store.draft_launch_options().is_some());
     }
 
     /// OpenCode's model is its API route: a new conversation picks it by choosing the
@@ -2459,14 +2498,16 @@ mod image_tests {
             },
             tx,
         );
-        SAVED_MODEL.with(|m| *m.borrow_mut() = Some("openrouter/other".into()));
-        oc.set_start_model(saved_model, save_model);
+        let file = dir.path().join(crate::start_models::FILE);
+        let saved = r#"{"opencode":"openrouter/other"}"#;
+        std::fs::write(&file, saved).unwrap();
+        oc.set_start_models_file(Some(file.clone()));
         assert_eq!(oc.options(None).model, "openrouter/fast");
         assert_eq!(oc.draft_launch_options(), None);
         oc.remember_start_model("openrouter/slow").unwrap();
         assert_eq!(
-            saved_model(crate::runtime::Runtime::OpenCode).as_deref(),
-            Some("openrouter/other"),
+            std::fs::read_to_string(&file).unwrap(),
+            saved,
             "OpenCode saves nothing"
         );
         assert_eq!(oc.options(None).model, "openrouter/fast");

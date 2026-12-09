@@ -7,39 +7,27 @@
 //! message, and removes it again when the user picks the harness's own default
 //! (Claude Code's `default` row, or the model the runtime marks as its default).
 //!
+//! The host keeps the file in its Desktop state directory and hands its path to
+//! each store (`Store::set_start_models_file`). A store without one, as in tests
+//! and other embedders, keeps nothing and never reads a person's saved models.
+//!
 //! OpenCode has no entry: its model is the API route itself, and the project's
 //! default route for new threads already remembers that choice.
 use crate::runtime::Runtime;
-use std::{
-    collections::BTreeMap,
-    io,
-    path::{Path, PathBuf},
-};
+use std::{collections::BTreeMap, io, path::Path};
 
 type Saved = BTreeMap<Runtime, String>;
 
-pub fn path() -> io::Result<PathBuf> {
-    crate::desktop_behavior::directory()
-        .map(|p| p.join("start_models.json"))
-        .ok_or_else(|| io::Error::other("Desktop state directory unavailable"))
-}
+/// The file's name in the Desktop state directory.
+pub const FILE: &str = "start_models.json";
 
 /// Whether this harness takes a saved start model.
 pub fn applies(runtime: Runtime) -> bool {
     runtime != Runtime::OpenCode
 }
 
-/// The saved start model for `runtime`, if the user chose one.
-pub fn read(runtime: Runtime) -> Option<String> {
-    read_at(&path().ok()?, runtime)
-}
-
-/// Save (`Some`) or clear (`None`) the start model for `runtime`.
-pub fn write(runtime: Runtime, model: Option<&str>) -> io::Result<()> {
-    write_at(&path()?, runtime, model)
-}
-
-pub(crate) fn read_at(path: &Path, runtime: Runtime) -> Option<String> {
+/// The saved start model for `runtime` in `path`, if the user chose one.
+pub fn read_at(path: &Path, runtime: Runtime) -> Option<String> {
     if !applies(runtime) {
         return None;
     }
@@ -51,7 +39,8 @@ pub(crate) fn read_at(path: &Path, runtime: Runtime) -> Option<String> {
         .filter(|m| !m.is_empty())
 }
 
-pub(crate) fn write_at(path: &Path, runtime: Runtime, model: Option<&str>) -> io::Result<()> {
+/// Save (`Some`) or clear (`None`) the start model for `runtime` in `path`.
+pub fn write_at(path: &Path, runtime: Runtime, model: Option<&str>) -> io::Result<()> {
     if !applies(runtime) {
         return Ok(());
     }

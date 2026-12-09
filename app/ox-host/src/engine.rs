@@ -4990,7 +4990,17 @@ fn catalog_snapshot(state: &ScopeState) -> ScopeState {
 
 /// Move a policy-approved launch forward once its runtime can accept it.
 /// Returns an error to report to the launcher.
+///
+/// Workers and handoffs run on the model they were given, else on their runtime's
+/// own default: the saved start model is for the new conversations a person starts.
 fn advance_launch(live: &mut Live) -> Option<String> {
+    let previous = live.store.set_automated_launch(true);
+    let result = advance_launch_now(live);
+    live.store.set_automated_launch(previous);
+    result
+}
+
+fn advance_launch_now(live: &mut Live) -> Option<String> {
     let l = live.launching.as_mut()?;
     if live.store.state() != &Connection::Ready {
         return None;

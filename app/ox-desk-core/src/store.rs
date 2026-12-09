@@ -178,10 +178,14 @@ pub struct Store {
     /// The mode a new session starts in when nobody chose one: the saved
     /// "New sessions start in" setting, read when the session starts.
     start_mode: fn(crate::runtime::Runtime) -> Option<crate::runtime::Access>,
-    /// The model a new session starts on when nobody chose one for it: the
-    /// harness's saved start model (`crate::start_models`), read when it starts.
-    start_model: fn(crate::runtime::Runtime) -> Option<String>,
-    save_start_model: fn(crate::runtime::Runtime, Option<&str>) -> io::Result<()>,
+    /// The file holding each harness's saved start model (`crate::start_models`),
+    /// read when a new session starts. `None`, the default, saves nothing and starts
+    /// new sessions as the stock client does: only the host points it at the Desktop
+    /// state directory, so tests and other embedders never see a person's file.
+    start_models: Option<PathBuf>,
+    /// Set while the host launches a worker, handoff or routine. Those keep their own
+    /// model rules and never take the saved start model meant for a person's drafts.
+    automated_launch: bool,
     next_preset: Option<crate::codex::access::Access>,
     host_start: Option<crate::modes::Level>,
     review_yolo_resumes: bool,
@@ -310,17 +314,8 @@ impl Store {
             held_yolo_resumes: HashMap::new(),
             worker_ceilings: HashMap::new(),
             start_mode: crate::desktop_behavior::start_mode,
-            // Unit tests never read or write the user's own saved start models.
-            start_model: if cfg!(test) {
-                |_| None
-            } else {
-                crate::start_models::read
-            },
-            save_start_model: if cfg!(test) {
-                |_, _| Ok(())
-            } else {
-                crate::start_models::write
-            },
+            start_models: None,
+            automated_launch: false,
             selection: 0,
             drafts: HashMap::new(),
             changed: Changed::default(),

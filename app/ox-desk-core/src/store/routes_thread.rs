@@ -130,14 +130,16 @@ impl Store {
             }),
         }
     }
-    /// Replace where new sessions read and save their start model, for tests and embedders.
-    pub fn set_start_model(
-        &mut self,
-        read: fn(crate::runtime::Runtime) -> Option<String>,
-        save: fn(crate::runtime::Runtime, Option<&str>) -> io::Result<()>,
-    ) {
-        self.start_model = read;
-        self.save_start_model = save;
+    /// Read and save this harness's start model in `file` (`crate::start_models`).
+    /// `None`, the default, keeps nothing: new sessions start as the stock client does.
+    pub fn set_start_models_file(&mut self, file: Option<std::path::PathBuf>) {
+        self.start_models = file;
+    }
+    /// Mark the launches that follow as automated (workers, handoffs, routines) or not,
+    /// returning the previous mark. An automated launch without a model of its own
+    /// never takes the saved start model, which belongs to a person's new conversations.
+    pub fn set_automated_launch(&mut self, automated: bool) -> bool {
+        std::mem::replace(&mut self.automated_launch, automated)
     }
     /// What the next new session launches with: the draft's own choice, else the
     /// harness's saved start model. `None` launches it as its stock client would.
@@ -149,13 +151,14 @@ impl Store {
     /// The saved start model of this harness, while this route can still launch it.
     fn saved_start_options(&self) -> Option<Options> {
         let runtime = self.profile.route.runtime;
-        if self.remote().is_some()
+        if self.automated_launch
+            || self.remote().is_some()
             || self.profile.route.is_api()
             || !crate::start_models::applies(runtime)
         {
             return None;
         }
-        let model = (self.start_model)(runtime)?;
+        let model = crate::start_models::read_at(self.start_models.as_deref()?, runtime)?;
         let caps = self.command_caps(None);
         let info = caps.models.get(&model);
         match runtime {
@@ -189,6 +192,9 @@ impl Store {
     /// session again starts the way its stock client does.
     pub fn remember_start_model(&mut self, model: &str) -> io::Result<()> {
         let runtime = self.profile.route.runtime;
+        let Some(file) = self.start_models.clone() else {
+            return Ok(());
+        };
         if self.remote().is_some()
             || self.profile.route.is_api()
             || !crate::start_models::applies(runtime)
@@ -201,7 +207,7 @@ impl Store {
                 .models
                 .get(model)
                 .is_some_and(|m| m.is_default);
-        (self.save_start_model)(runtime, (!stock).then_some(model))
+        crate::start_models::write_at(&file, runtime, (!stock).then_some(model))
     }
     pub fn same_model_route(&self, model: &str) -> bool {
         match &self.profile.route.billing {
