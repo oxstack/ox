@@ -1,6 +1,7 @@
 use super::{Mobile, Screen, button, remote};
 use crate::{
     arcade::{self, Palette, Tone},
+    host_card::{CardAction, card_actions},
     host_status::{ActivityCounts, resource_summary},
 };
 use gpui::{
@@ -26,7 +27,7 @@ use std::{
 #[derive(Clone)]
 pub(super) enum Destination {
     Home,
-    Activity,
+    Terminal,
     Approvals,
     Routines(Option<(String, String)>),
 }
@@ -213,38 +214,52 @@ impl Mobile {
     ) {
         match destination {
             Destination::Home => self.navigate(Screen::Projects, window, cx),
-            Destination::Activity | Destination::Approvals => {
+            Destination::Terminal => {
+                if let Some(client) = self.client.clone() {
+                    self.show_host_terminal(client, Screen::Hosts, window, cx);
+                }
+            }
+            Destination::Approvals => {
                 self.open_catalog(window, cx);
                 if self.screen == Screen::Catalog {
                     self.catalog_back = Screen::Hosts;
-                    if matches!(destination, Destination::Approvals) {
-                        self.catalog.show_needs_approval(window, cx);
-                    }
+                    self.catalog.show_needs_approval(window, cx);
                 }
             }
             Destination::Routines(run) => self.open_routine_run(run, true, window, cx),
         }
     }
 
-    pub(super) fn fleet_routines_action(
+    /// The buttons on a saved host's card. Activity stays on that host's
+    /// Home, under ACTIVITY › Browse.
+    pub(super) fn fleet_host_actions(
         &self,
         pairing: &str,
         index: usize,
+        open: bool,
         cx: &mut Context<Self>,
-    ) -> Option<impl gpui::IntoElement> {
+    ) -> Vec<impl gpui::IntoElement> {
         let current = self.pairing.as_deref() == Some(pairing);
-        let supported = (current && self.directory.routines)
+        let routines = (current && self.directory.routines)
             || self.fleet.hosts.get(pairing).is_some_and(|reading| {
                 reading.reachable == Some(true) && reading.details.routines.is_some()
             });
-        let pairing = pairing.to_owned();
-        supported.then(|| {
-            button(("fleet-routines", index), "Routines")
-                .disabled(self.busy)
-                .on_click(cx.listener(move |app, _, window, cx| {
-                    app.open_paired_host(pairing.clone(), Destination::Routines(None), window, cx)
-                }))
-        })
+        card_actions(open, routines)
+            .into_iter()
+            .map(|action| {
+                let pairing = pairing.to_owned();
+                let (id, destination) = match action {
+                    CardAction::Home | CardAction::Switch => ("host", Destination::Home),
+                    CardAction::Terminal => ("host-terminal", Destination::Terminal),
+                    CardAction::Routines => ("fleet-routines", Destination::Routines(None)),
+                };
+                button((id, index), action.label())
+                    .disabled(self.busy)
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        app.open_paired_host(pairing.clone(), destination.clone(), window, cx)
+                    }))
+            })
+            .collect()
     }
 
     pub(super) fn watch_fleet(&mut self, window: &mut Window, cx: &mut Context<Self>) {

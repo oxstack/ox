@@ -3373,10 +3373,6 @@ impl Mobile {
     /// Open one saved pairing. Its local reference selects the credential, so
     /// two hosts can never be confused for one another even if they share a
     /// display name.
-    fn choose_host(&mut self, pairing: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_paired_host(pairing, fleet::Destination::Home, window, cx);
-    }
-
     fn open_paired_host(
         &mut self,
         pairing: String,
@@ -4967,9 +4963,20 @@ impl Mobile {
         else {
             return;
         };
+        self.show_host_terminal(client, self.screen, window, cx);
+    }
+
+    /// Resume or start the open host's own terminal; Back returns to `back`.
+    fn show_host_terminal(
+        &mut self,
+        client: PairedClient,
+        back: Screen,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let host = self.origin.clone();
         self.host_terminal = Some(cx.new(|cx| Terminal::new_host(client, host, window, cx)));
-        self.host_terminal_back = self.screen;
+        self.host_terminal_back = back;
         self.navigate(Screen::Terminal, window, cx);
     }
 
@@ -8699,7 +8706,6 @@ impl Mobile {
                 }
                 let current = self.pairing.as_deref() == Some(host.pairing.as_str());
                 let open = current && self.client.is_some();
-                let activity_pairing = pairing.clone();
                 arcade::card(palette)
                     .border_color(rgb(if open {
                         palette.success
@@ -8753,23 +8759,7 @@ impl Mobile {
                             .flex()
                             .flex_wrap()
                             .gap_2()
-                            .child(
-                                button(("host", index), if open { "Open Home" } else { "Switch to host" })
-                                    .disabled(self.busy)
-                                    .on_click(cx.listener(move |app, _, window, cx| {
-                                        app.choose_host(pairing.clone(), window, cx);
-                                    })),
-                            )
-                            .child(
-                                button(("host-activity", index), "Activity")
-                                    .disabled(self.busy)
-                                    .on_click(cx.listener(move |app, _, window, cx| {
-                                        app.open_paired_host(
-                                            activity_pairing.clone(), fleet::Destination::Activity, window, cx,
-                                        );
-                                    })),
-                            )
-                            .children(self.fleet_routines_action(&host.pairing, index, cx)),
+                            .children(self.fleet_host_actions(&host.pairing, index, open, cx)),
                     )
             }))
             .children(self.fleet_current_host_actions(cx))
