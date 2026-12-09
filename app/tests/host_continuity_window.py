@@ -223,7 +223,7 @@ def live_session(window, provider, env, root, harness):
                               for c in s["layout"]),
                 f"desktop permission chip {label!r}")
         wait(lambda: seen_stop("yolo"), 30)
-        chip("YOLO · bypass permissions")
+        chip("YOLO")
         wait(lambda: seen_stop("yolo-approved"), 30)
         wait(lambda: approval_written(marker), 30)
         window.wait(lambda s:s["selected_thread"]==thread and not s["visible_turn"] and not s["selected_requests"], "confirmed YOLO allowed native tool")

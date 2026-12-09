@@ -242,7 +242,14 @@ mod gpui_gallery {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child("Ship OX Arcade mobile design"),
                             )
-                            .child(button("gal-tools", "Tools")),
+                            .child(
+                                gpui_component::button::Button::new("gal-tools")
+                                    .h(px(arcade::TOUCH_TARGET))
+                                    .min_w(px(arcade::TOUCH_TARGET))
+                                    .ghost()
+                                    .accessibility_label("Tools")
+                                    .child(arcade::tab_icon(p, arcade::TabIcon::Tools, false)),
+                            ),
                     )
                     .child(
                         div()

@@ -260,7 +260,7 @@ def run(gui, codex, claude, root, failure_image=None):
                 assert not vendor.errors, vendor.errors
                 print("One project retained its Codex and Claude sessions. Enter, live Claude steering and background approval reached stock.", flush=True)
                 # The permission chip (id access-preset) names the mode: "Ask before edits" is
-                # Claude's Default. Its menu item reads "YOLO · bypass permissions".
+                # Claude's Default. Its bypass-permissions menu item reads "YOLO", as for every harness.
                 w.press("access-preset")
                 w.word("YOLO", click=True, bottom=True)
                 deadline = time.monotonic() + 10

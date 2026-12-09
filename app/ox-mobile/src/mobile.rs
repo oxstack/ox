@@ -12466,25 +12466,30 @@ impl Mobile {
         });
         let worker_eyebrow = current_role.eyebrow();
         let back_to_lead_disabled = self.busy || self.catalog.pending().is_some();
+        // A square gear key, as tall as the model and permission chips, keeps
+        // "<harness> · <model>  [YOLO]  ⚙" on one line on a normal phone.
         let tools_button = has_tools.then(|| {
-            button(
-                "conversation-tools",
-                if tools_open { "Close" } else { "Tools" },
-            )
-            .ghost()
-            .selected(tools_open)
-            .on_click(cx.listener(|app, _, window, cx| {
-                window.blur(cx);
-                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                app.conversation_tools_open = !app.conversation_tools_open;
-                if app.conversation_tools_open {
-                    app.session_actions.close();
-                    app.access_picker.close();
-                    app.file_preview.close();
-                    app.file_preview_task = None;
-                }
-                cx.notify();
-            }))
+            Button::new("conversation-tools")
+                .h(px(arcade::TOUCH_TARGET))
+                .min_h(px(arcade::TOUCH_TARGET))
+                .min_w(px(arcade::TOUCH_TARGET))
+                .flex_shrink_0()
+                .child(arcade::tab_icon(palette, TabIcon::Tools, tools_open))
+                .accessibility_label("Tools")
+                .ghost()
+                .selected(tools_open)
+                .on_click(cx.listener(|app, _, window, cx| {
+                    window.blur(cx);
+                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                    app.conversation_tools_open = !app.conversation_tools_open;
+                    if app.conversation_tools_open {
+                        app.session_actions.close();
+                        app.access_picker.close();
+                        app.file_preview.close();
+                        app.file_preview_task = None;
+                    }
+                    cx.notify();
+                }))
         });
         #[cfg(all(target_os = "ios", target_abi = "sim"))]
         let tools_button =
