@@ -170,6 +170,7 @@ def remote_host(stack, desktop, root, folders):
     from iroh_fixture import admin, admin_socket, invite, key_on, wait
 
     home = root / "home"
+    home.mkdir(parents=True, exist_ok=True)
     for folder in folders:
         (home / folder).mkdir(parents=True, exist_ok=True)
     env = dict(HOME=str(home), CODEX_HOME=str(home / ".codex"), PATH=os.defpath,
