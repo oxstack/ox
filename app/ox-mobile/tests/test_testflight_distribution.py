@@ -31,7 +31,8 @@ class FakeAppStoreConnect:
     """Holds one app, one build and its beta groups; records every call."""
 
     def __init__(self, *, groups=None, members=(), external="READY_FOR_BETA_SUBMISSION",
-                 review=None, encryption=False, processing_state="VALID"):
+                 review=None, encryption=False, processing_state="VALID", automatic=True,
+                 approve_on_submit=False):
         self.groups = groups if groups is not None else [
             ("group-external", "External-GitHub-dev", False),
             ("group-team", "Team", True),
@@ -44,6 +45,8 @@ class FakeAppStoreConnect:
         self.reads = []
         self.writes = []
         self.submit_status = None
+        self.automatic = automatic
+        self.approve_on_submit = approve_on_submit
 
     def get(self, route, query, bearer, limit=2):
         # Each read carries a token scoped to exactly that route and query.
@@ -67,9 +70,10 @@ class FakeAppStoreConnect:
                     for gid, name, internal in self.groups][:limit]
         if route == "/v1/buildBetaDetails":
             self.assertion(query == {"filter[build]": "fixture-build",
-                                     "fields[buildBetaDetails]": "externalBuildState"}, "beta query")
-            return [{"type": "buildBetaDetails", "id": "fixture-build",
-                     "attributes": {"externalBuildState": self.external}}]
+                                     "fields[buildBetaDetails]": "externalBuildState,autoNotifyEnabled"},
+                           "beta query")
+            return [{"type": "buildBetaDetails", "id": "fixture-detail",
+                     "attributes": {"externalBuildState": self.external, "autoNotifyEnabled": self.automatic}}]
         if route == "/v1/betaAppReviewSubmissions":
             self.assertion(query == {"filter[build]": "fixture-build",
                                      "fields[betaAppReviewSubmissions]": "betaReviewState"}, "review query")
@@ -88,9 +92,22 @@ class FakeAppStoreConnect:
         if (method, route) == ("POST", "/v1/betaAppReviewSubmissions"):
             if self.submit_status is not None:
                 raise processing.LookupResponseError(self.submit_status)
-            self.review = "WAITING_FOR_REVIEW"
-            self.external = "WAITING_FOR_BETA_REVIEW"
+            if self.approve_on_submit:
+                # A later build of an approved version can pass review at once.
+                # Approved with automatic notification on, it goes to testers.
+                self.review = "APPROVED"
+                self.external = "IN_BETA_TESTING" if self.automatic else "BETA_APPROVED"
+            else:
+                self.review = "WAITING_FOR_REVIEW"
+                self.external = "WAITING_FOR_BETA_REVIEW"
             return {"type": "betaAppReviewSubmissions", "id": "fixture-review"}
+        if (method, route) == ("PATCH", "/v1/buildBetaDetails/fixture-detail"):
+            self.automatic = body["data"]["attributes"]["autoNotifyEnabled"]
+            return body["data"]
+        if (method, route) == ("POST", "/v1/buildBetaNotifications"):
+            self.assertion(self.external == "BETA_APPROVED", "notified before approval")
+            self.external = "IN_BETA_TESTING"
+            return {"type": "buildBetaNotifications", "id": "fixture-notification"}
         raise AssertionError(f"Unexpected write {method} {route}")
 
     @staticmethod
@@ -119,6 +136,13 @@ SUBMIT = ("POST", "/v1/betaAppReviewSubmissions", {"data": {
     "type": "betaAppReviewSubmissions",
     "relationships": {"build": {"data": {"type": "builds", "id": "fixture-build"}}},
 }})
+AUTOMATIC = ("PATCH", "/v1/buildBetaDetails/fixture-detail", {"data": {
+    "type": "buildBetaDetails", "id": "fixture-detail", "attributes": {"autoNotifyEnabled": True},
+}})
+NOTIFY = ("POST", "/v1/buildBetaNotifications", {"data": {
+    "type": "buildBetaNotifications",
+    "relationships": {"build": {"data": {"type": "builds", "id": "fixture-build"}}},
+}})
 
 
 class GroupNameTests(unittest.TestCase):
@@ -138,7 +162,8 @@ class DistributionTests(unittest.TestCase):
         fake = FakeAppStoreConnect()
         result = run(fake)
         self.assertEqual(result, {"number": "200.2", "state": "WAITING_FOR_BETA_REVIEW",
-                                  "groups": {"External-GitHub-dev": "added"}, "review": "submitted"})
+                                  "groups": {"External-GitHub-dev": "added"}, "review": "submitted",
+                                  "testers": "automatic"})
         self.assertEqual(fake.writes, [GROUP_ADD, SUBMIT])
         # All groups are listed in one page and matched by exact name.
         self.assertIn(("/v1/betaGroups", {"filter[app]": "fixture-app", "fields[betaGroups]": "name,isInternalGroup"},
@@ -148,18 +173,73 @@ class DistributionTests(unittest.TestCase):
         fake = FakeAppStoreConnect()
         self.assertEqual(run(fake, dry_run=True), {"number": "200.2", "state": "READY_FOR_BETA_SUBMISSION",
                                                    "groups": {"External-GitHub-dev": "would add"},
-                                                   "review": "would submit"})
+                                                   "review": "would submit", "testers": "automatic"})
         self.assertEqual(fake.writes, [])
         self.assertEqual([read[0] for read in fake.reads], [
             "/v1/apps", "/v1/builds", "/v1/buildBetaDetails", "/v1/betaGroups", "/v1/builds",
             "/v1/betaAppReviewSubmissions",
         ])
 
+    def test_automatic_notification_is_turned_on_before_review(self):
+        fake = FakeAppStoreConnect(automatic=False)
+        result = run(fake)
+        self.assertEqual((result["state"], result["testers"]),
+                         ("WAITING_FOR_BETA_REVIEW", "turned on automatic notification"))
+        self.assertEqual(fake.writes, [GROUP_ADD, AUTOMATIC, SUBMIT])
+        # Approval then reaches testers without another run.
+        fake.writes.clear()
+        fake.external = "IN_BETA_TESTING"
+        self.assertEqual(run(fake)["testers"], "automatic")
+        self.assertEqual(fake.writes, [])
+
+    def test_an_immediate_approval_goes_to_testers(self):
+        fake = FakeAppStoreConnect(automatic=False, approve_on_submit=True)
+        result = run(fake)
+        self.assertEqual((result["state"], result["review"]), ("IN_BETA_TESTING", "submitted"))
+        self.assertEqual(fake.writes, [GROUP_ADD, AUTOMATIC, SUBMIT])
+
+    def test_a_build_approved_with_notification_off_is_notified_once(self):
+        # Build 3124.1 was in this state after its first real distribution.
+        fake = FakeAppStoreConnect(members={"group-external"}, external="BETA_APPROVED",
+                                   review="APPROVED", automatic=False)
+        self.assertEqual(run(fake, dry_run=True)["testers"], "would notify testers")
+        self.assertEqual(fake.writes, [])
+        result = run(fake)
+        self.assertEqual((result["state"], result["testers"]), ("IN_BETA_TESTING", "notified"))
+        self.assertEqual(fake.writes, [NOTIFY, AUTOMATIC])
+        fake.writes.clear()
+        # Even if Apple left the state at BETA_APPROVED, the setting marks it done.
+        fake.external = "BETA_APPROVED"
+        self.assertEqual(run(fake)["testers"], "automatic")
+        self.assertEqual(fake.writes, [])
+
+    def test_a_dry_run_reports_the_notification_change(self):
+        fake = FakeAppStoreConnect(automatic=False)
+        self.assertEqual(run(fake, dry_run=True)["testers"], "would turn on automatic notification")
+        self.assertEqual(fake.writes, [])
+
+    def test_a_failed_notification_reports_its_status(self):
+        fake = FakeAppStoreConnect(members={"group-external"}, external="BETA_APPROVED", automatic=False)
+        original = fake.send
+
+        def refuse(method, route, body, bearer):
+            if route == "/v1/buildBetaNotifications":
+                raise processing.LookupResponseError(409)
+            return original(method, route, body, bearer)
+
+        fake.send = refuse
+        with self.assertRaises(processing.VerificationError) as caught:
+            run(fake)
+        self.assertEqual(str(caught.exception), "notifying external testers (HTTP 409)")
+        # The setting stays off, so the next run tries again.
+        self.assertFalse(fake.automatic)
+
     def test_a_repeated_run_writes_nothing(self):
         fake = FakeAppStoreConnect(members={"group-external"}, external="WAITING_FOR_BETA_REVIEW",
                                    review="WAITING_FOR_REVIEW")
         self.assertEqual(run(fake), {"number": "200.2", "state": "WAITING_FOR_BETA_REVIEW",
-                                     "groups": {"External-GitHub-dev": "already added"}, "review": "not needed"})
+                                     "groups": {"External-GitHub-dev": "already added"}, "review": "not needed",
+                                     "testers": "automatic"})
         self.assertEqual(fake.writes, [])
 
     def test_an_existing_submission_is_not_sent_again(self):
@@ -291,11 +371,12 @@ class MainTests(unittest.TestCase):
 
     def test_reports_groups_review_and_state(self):
         result = {"number": "200.2", "state": "WAITING_FOR_BETA_REVIEW",
-                  "groups": {"External-GitHub-dev": "added"}, "review": "submitted"}
+                  "groups": {"External-GitHub-dev": "added"}, "review": "submitted", "testers": "automatic"}
         status, output, _, _ = self.main(*ARGS, "External-GitHub-dev", result=result)
         self.assertEqual(status, 0)
         self.assertEqual(output, "External TestFlight group 'External-GitHub-dev': added.\n"
                                  "Beta App Review submission: submitted.\n"
+                                 "External tester notification: automatic.\n"
                                  "App Store Connect external beta state for OX Mobile build 200.2 is WAITING_FOR_BETA_REVIEW.\n")
 
     def test_rejection_and_failure_have_their_own_status(self):

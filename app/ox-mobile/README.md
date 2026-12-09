@@ -908,7 +908,12 @@ Once Apple reports `VALID` and What to Test is set, the release job runs
 beta groups and refuses an internal group, a missing name or a duplicate name.
 It adds the build to each group it is not in yet, then submits the build for
 Beta App Review when its `externalBuildState` is `READY_FOR_BETA_SUBMISSION`
-and no submission exists. Every step reads first, so a repeated run only reports.
+and no submission exists. Testers get an approved build only when its
+automatic notification (`autoNotifyEnabled`) is on, or after someone presses
+**Notify Testers**. The script turns automatic notification on before
+approval. For a build that was already approved with it off, the script
+notifies testers once and then turns the setting on, so a later run does not
+notify them again. Every step reads first, so a repeated run only reports.
 The run summary records each group's result, the review submission and the
 external state, such as `WAITING_FOR_BETA_REVIEW`, `IN_BETA_REVIEW`,
 `BETA_APPROVED`, `IN_BETA_TESTING` or `BETA_REJECTED`.

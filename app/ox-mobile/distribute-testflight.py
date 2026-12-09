@@ -8,7 +8,10 @@ the TESTFLIGHT_EXTERNAL_GROUPS variable, such as "External-GitHub-dev". An
 empty list does nothing. The build must be VALID. Each group is resolved by
 its exact name among the app's beta groups and must be external. The build is added to each group it is not in
 yet, and submitted for Beta App Review when its external state is
-READY_FOR_BETA_SUBMISSION and no submission exists. Every step reads first,
+READY_FOR_BETA_SUBMISSION and no submission exists. Testers hear of the build
+only if its automatic notification is on, or after a manual notification once
+it is approved. The script turns automatic notification on before approval,
+and notifies testers of a build approved with it off. Every step reads first,
 so a repeated run changes nothing that is already done. --dry-run makes every
 read and reports the writes it would make, without making them.
 
@@ -30,6 +33,7 @@ SPEC.loader.exec_module(processing)
 
 GROUP_ROUTE = "/v1/betaGroups"
 REVIEW_ROUTE = "/v1/betaAppReviewSubmissions"
+NOTIFICATION_ROUTE = "/v1/buildBetaNotifications"
 # The largest page Apple serves for beta groups.
 GROUP_PAGE = 200
 MAX_NAME = 100
@@ -47,6 +51,14 @@ EXTERNAL_BETA_STATES = {
     "BETA_REJECTED",
     "BETA_APPROVED",
     "NOT_APPLICABLE",
+}
+# States in which turning automatic notification on still takes effect at approval.
+BEFORE_APPROVAL = {
+    "PROCESSING",
+    "READY_FOR_BETA_SUBMISSION",
+    "IN_EXPORT_COMPLIANCE_REVIEW",
+    "WAITING_FOR_BETA_REVIEW",
+    "IN_BETA_REVIEW",
 }
 REVIEW_STATES = {"WAITING_FOR_REVIEW", "IN_REVIEW", "REJECTED", "APPROVED"}
 TIME_LIMIT = 150
@@ -142,17 +154,43 @@ def add_to_group(application, number, build, group, key, key_id, issuer, dry_run
 
 
 def external_state(build, key, key_id, issuer):
-    query = {"filter[build]": build, "fields[buildBetaDetails]": "externalBuildState"}
+    """Return the external state, the beta detail's ID and its automatic notification."""
+    query = {"filter[build]": build, "fields[buildBetaDetails]": "externalBuildState,autoNotifyEnabled"}
     with processing.verification("signing the external beta read token"):
         bearer = processing.token(key, key_id, issuer, processing.BETA_ROUTE, query)
     with processing.verification("looking up external beta status"):
         rows = processing.get(processing.BETA_ROUTE, query, bearer)
         if len(rows) != 1 or rows[0]["type"] != "buildBetaDetails":
             raise ValueError("Could not identify the build beta detail")
+        detail = rows[0]["id"]
         state = rows[0]["attributes"]["externalBuildState"]
+        automatic = rows[0]["attributes"]["autoNotifyEnabled"]
         if state not in EXTERNAL_BETA_STATES:
             raise ValueError("Unexpected external beta state")
-        return state
+        if not isinstance(automatic, bool):
+            raise ValueError("Unexpected automatic notification setting")
+        if not isinstance(detail, str) or not processing.RESOURCE_ID.fullmatch(detail):
+            raise ValueError("Unexpected App Store Connect beta detail ID")
+        return state, detail, automatic
+
+
+def enable_automatic_notification(detail, key, key_id, issuer):
+    with processing.verification("signing the beta detail update token"):
+        bearer = processing.write_token(key, key_id, issuer)
+    with processing.verification("turning on automatic tester notification"):
+        processing.send("PATCH", f"{processing.BETA_ROUTE}/{detail}", {"data": {
+            "type": "buildBetaDetails", "id": detail, "attributes": {"autoNotifyEnabled": True},
+        }}, bearer)
+
+
+def notify_testers(build, key, key_id, issuer):
+    with processing.verification("signing the tester notification token"):
+        bearer = processing.write_token(key, key_id, issuer)
+    with processing.verification("notifying external testers"):
+        processing.send("POST", NOTIFICATION_ROUTE, {"data": {
+            "type": "buildBetaNotifications",
+            "relationships": {"build": {"data": {"type": "builds", "id": build}}},
+        }}, bearer)
 
 
 def review_submission(build, key, key_id, issuer):
@@ -209,7 +247,7 @@ def distribute(number, names, key, key_id, issuer, dry_run=False):
     with processing.verification("looking up the OX Mobile app"):
         application = processing.app_id(bearer)
     build, encryption = valid_build(application, number, key, key_id, issuer)
-    state = external_state(build, key, key_id, issuer)
+    state, detail, automatic = external_state(build, key, key_id, issuer)
     if state == "MISSING_EXPORT_COMPLIANCE":
         raise processing.VerificationError(missing_compliance(encryption))
     groups = {}
@@ -218,12 +256,32 @@ def distribute(number, names, key, key_id, issuer, dry_run=False):
     review = "not needed"
     if any(outcome == "added" for outcome in groups.values()):
         # Adding a build can move its external state; read it again.
-        state = external_state(build, key, key_id, issuer)
+        state, detail, automatic = external_state(build, key, key_id, issuer)
+    testers = "automatic" if automatic else "not yet"
+    if state in BEFORE_APPROVAL and not automatic:
+        # Without it an approved build reaches no tester until someone
+        # presses Notify Testers in App Store Connect.
+        if dry_run:
+            testers = "would turn on automatic notification"
+        else:
+            enable_automatic_notification(detail, key, key_id, issuer)
+            automatic = True
+            testers = "turned on automatic notification"
     if state == "READY_FOR_BETA_SUBMISSION":
         review = submit_for_review(build, key, key_id, issuer, dry_run)
         if not dry_run:
-            state = external_state(build, key, key_id, issuer)
-    return {"number": number, "state": state, "groups": groups, "review": review}
+            state, detail, automatic = external_state(build, key, key_id, issuer)
+    if state == "BETA_APPROVED" and not automatic:
+        # Approved with notification off: distribute it now. Turning the
+        # setting on afterwards marks it done, so a rerun does not notify twice.
+        if dry_run:
+            testers = "would notify testers"
+        else:
+            notify_testers(build, key, key_id, issuer)
+            enable_automatic_notification(detail, key, key_id, issuer)
+            testers = "notified"
+            state, detail, automatic = external_state(build, key, key_id, issuer)
+    return {"number": number, "state": state, "groups": groups, "review": review, "testers": testers}
 
 
 def timed_out(*_):
@@ -278,6 +336,7 @@ def main():
         for name, outcome in result["groups"].items():
             print(f"External TestFlight group {name!r}: {outcome}.")
         print(f"Beta App Review submission: {result['review']}.")
+        print(f"External tester notification: {result['testers']}.")
         print(f"App Store Connect external beta state for OX Mobile build {number} is {result['state']}.")
     return 2 if result["state"] == "BETA_REJECTED" else 0
 
