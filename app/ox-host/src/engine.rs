@@ -408,6 +408,8 @@ const REAP_EVERY: Duration = Duration::from_secs(60);
 
 pub(crate) struct Engine {
     pub(crate) replacement: Option<PathBuf>,
+    /// The gate an idle update reserves against web terminals. See [`terminal_gate`].
+    terminals: &'static ox_host_web::host_updates::TerminalGate,
     config: RuntimeConfig,
     schema_reader: std::sync::Arc<ox_desk_core::codex::installed::SchemaReader>,
     host_id: uuid::Uuid,
@@ -495,6 +497,23 @@ fn nonce() -> io::Result<String> {
     getrandom::fill(&mut bytes).map_err(io::Error::other)?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
+/// The host process has one engine and one set of web terminals, so the engine
+/// reserves updates on the process-wide gate the terminal service starts against.
+#[cfg(not(test))]
+fn terminal_gate() -> &'static ox_host_web::host_updates::TerminalGate {
+    &ox_host_web::host_updates::TERMINALS
+}
+
+/// Unit tests open many engines at once in one process. On the shared gate, one
+/// test's held update reservation made a sibling's reservation report "another
+/// update is in progress" (#588), so each test engine gets a gate of its own.
+/// Engine tests start no web terminals; the gate's own tests live in
+/// `ox_host_web::host_updates`. The leak is a few bytes per test engine.
+#[cfg(test)]
+fn terminal_gate() -> &'static ox_host_web::host_updates::TerminalGate {
+    Box::leak(Box::new(ox_host_web::host_updates::TerminalGate::new()))
+}
+
 impl Engine {
     pub(crate) fn open(
         config: RuntimeConfig,
@@ -533,6 +552,7 @@ impl Engine {
         );
         let engine = Self {
             replacement: None,
+            terminals: terminal_gate(),
             host_id,
             resources: Default::default(),
             next_resources: Instant::now(),
@@ -3445,7 +3465,7 @@ impl Engine {
             return (false, None);
         }
         if let Some(mut busy) = self.idle_blockers_without_terminals() {
-            let terminals = ox_host_web::host_updates::TERMINALS.active_count();
+            let terminals = self.terminals.active_count();
             if terminals > 0 && busy != "another update is in progress" {
                 busy.push_str(", ");
                 busy.push_str(&count_label(
@@ -3456,7 +3476,7 @@ impl Engine {
             }
             return (false, Some(busy));
         }
-        match ox_host_web::host_updates::TERMINALS.try_reserve() {
+        match self.terminals.try_reserve() {
             Ok(lease) => {
                 let Some(client) = self.clients.get_mut(&id) else {
                     return (false, None);
@@ -15317,6 +15337,46 @@ for line in sys.stdin:
                 .any(|r| r.id == "recovered-only"),
             "recovered row must remain in live state"
         );
+    }
+
+    /// Tests run engines side by side in one process. A reservation held by one
+    /// engine must not make another report "another update is in progress" (#588).
+    #[test]
+    fn test_engines_hold_update_reservations_independently() {
+        let open = |dir: &Path| {
+            let config = RuntimeConfig {
+                ox: "/usr/bin/false".into(),
+                path: "/nonexistent".into(),
+                desktop: dir.join("desktop"),
+                home: None,
+                codex_home: None,
+                stock_clients: None,
+            };
+            let (tx, _rx) = std::sync::mpsc::sync_channel(16);
+            let mut engine = Engine::open(config, dir, tx).unwrap();
+            let (peer, frames) = crate::transport::test_peer();
+            engine.clients.insert(
+                1,
+                ClientState {
+                    update_lease: None,
+                    peer,
+                    version: Some(wire::VERSION),
+                    prepared: None,
+                    subscription: None,
+                    catalog: false,
+                    watch_resources: false,
+                    terminal: false,
+                    surface: None,
+                },
+            );
+            (engine, frames)
+        };
+        let (first_dir, second_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (mut first, _first_frames) = open(first_dir.path());
+        let (mut second, _second_frames) = open(second_dir.path());
+        assert_eq!(first.reserve_idle_update(1), (true, None));
+        assert_eq!(second.reserve_idle_update(1), (true, None));
+        assert!(first.update_reserved() && second.update_reserved());
     }
 
     #[test]
