@@ -107,10 +107,13 @@ fn strip_managed_env(command: &mut Command) {
     }
 }
 
-fn command_with(
+/// The stock CLI in `directory` with a session's environment and no arguments.
+/// `extra_strip` holds the credential names OX manages
+/// (`ports::ox::managed_credential_env_keys`); they are removed before the
+/// stock-client environment options apply.
+fn stock_command(
     path: &OsStr,
-    project: &Path,
-    yolo: bool,
+    directory: &Path,
     options: &crate::stock_options::Options,
     extra_strip: &[String],
 ) -> io::Result<Command> {
@@ -126,11 +129,19 @@ fn command_with(
         command.env_remove(key);
     }
     options.apply_environment(&mut command)?;
-    command
-        .arg("acp")
-        .args(&options.args)
-        .current_dir(project)
-        .env("PATH", path);
+    command.current_dir(directory).env("PATH", path);
+    Ok(command)
+}
+
+fn command_with(
+    path: &OsStr,
+    project: &Path,
+    yolo: bool,
+    options: &crate::stock_options::Options,
+    extra_strip: &[String],
+) -> io::Result<Command> {
+    let mut command = stock_command(path, project, options, extra_strip)?;
+    command.arg("acp").args(&options.args);
     // Antigravity's bypass switch applies to the entire process, independently of its ACP mode.
     if yolo {
         command.arg("--dangerously-skip-permissions");
@@ -139,19 +150,15 @@ fn command_with(
 }
 
 /// The stock CLI with a session's environment, for one of its own headless
-/// commands such as `/usage`. The caller adds the arguments.
-pub fn usage_command(path: &OsStr, directory: &Path) -> io::Result<Command> {
-    let program = executable(path).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            "Install the Google Antigravity CLI (agy) on this host",
-        )
-    })?;
-    let mut command = Command::new(program);
-    strip_managed_env(&mut command);
-    crate::stock_options::Options::load("antigravity")?.apply_environment(&mut command)?;
-    command.current_dir(directory).env("PATH", path);
-    Ok(command)
+/// commands such as `/usage`. `extra_strip` is what a session launch strips
+/// (`ports::ox::managed_credential_env_keys`). The caller adds the arguments.
+pub fn usage_command(
+    path: &OsStr,
+    directory: &Path,
+    extra_strip: &[String],
+) -> io::Result<Command> {
+    let options = crate::stock_options::Options::load("antigravity")?;
+    stock_command(path, directory, &options, extra_strip)
 }
 
 fn command(

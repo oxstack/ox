@@ -180,6 +180,22 @@ impl RuntimeConfig {
             .env_remove("OX_HOST_WORKER_PARENT");
         Ok(command)
     }
+    /// `agy` for its `/usage` command, with the environment a session gets: the
+    /// same scrub as `store::antigravity`'s session launch, including every
+    /// credential name OX manages. `None` when `agy` is not installed; an error
+    /// when those names cannot be read, so the read never runs without them.
+    fn antigravity_usage_command(
+        &self,
+        directory: &std::path::Path,
+    ) -> Option<io::Result<std::process::Command>> {
+        use ox_desk_core::links::antigravity;
+        antigravity::executable(&self.path)?;
+        Some(
+            ox::managed_credential_env_keys(&self.ox, &self.path)
+                .map_err(io::Error::other)
+                .and_then(|keys| antigravity::usage_command(&self.path, directory, &keys)),
+        )
+    }
     /// Read each signed-in subscription's limits through its stock client, launched
     /// the way a session launches it so it uses the same sign-in. Codex is asked only
     /// when OX knows its ChatGPT sign-in; Claude Code has no read outside a session.
@@ -205,9 +221,14 @@ impl RuntimeConfig {
                 )),
             })
         });
-        let agy = ox_desk_core::links::antigravity::usage_command(&self.path, &directory)
-            .ok()
-            .map(|command| std::thread::spawn(move || probe::antigravity(command, TIMEOUT)));
+        let agy = self.antigravity_usage_command(&directory).map(|command| {
+            std::thread::spawn(move || match command {
+                Ok(command) => probe::antigravity(command, TIMEOUT),
+                Err(e) => {
+                    probe::Outcome::Antigravity(Err(format!("Antigravity could not start: {e}")))
+                }
+            })
+        });
         [codex, agy]
             .into_iter()
             .flatten()
@@ -797,5 +818,99 @@ else:
             .prepare_with_inputs(|| Some(inputs_b), || Some(inputs_b))
             .unwrap();
         assert_eq!(std::fs::read_to_string(&counter).unwrap(), "2");
+    }
+
+    /// A settings helper whose snapshot names `credentials` and, as the
+    /// search credential, `search`, the way a user-configured provider does.
+    fn credential_helper(dir: &std::path::Path, credentials: &[&str], search: &str) {
+        use ox_desk_core::settings_protocol::{
+            Credential,
+            model::{Cell, Key, Registry},
+        };
+        let snapshot = Snapshot {
+            version: VERSION,
+            credentials: credentials
+                .iter()
+                .map(|name| Credential {
+                    name: (*name).into(),
+                    scope: "https://api.example.invalid/v1".into(),
+                    saved: false,
+                    environment: true,
+                    configured: true,
+                })
+                .collect(),
+            registry: Some(Registry {
+                providers: Vec::new(),
+                search: [(Key::CredentialEnv, Cell::Text(search.into()))].into(),
+            }),
+            ..Default::default()
+        };
+        // Plain sh with absolute paths: the helper runs with only `dir` on PATH.
+        crate::executable::write(
+            &dir.join("ox"),
+            &format!(
+                "#!/bin/sh\ncase \"$(/bin/cat)\" in *'\"read_rows\"'*) printf '%s\\n' '{}' ;; *) exit 1 ;; esac\n",
+                serde_json::to_string(&snapshot).unwrap(),
+            ),
+        );
+    }
+
+    #[test]
+    fn the_antigravity_usage_read_strips_every_credential_ox_manages() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let config = RuntimeConfig {
+            ox: dir.join("ox"),
+            // Only the stand-ins: no stock client of the machine running the test.
+            path: dir.as_os_str().to_owned(),
+            desktop: dir.join("state"),
+        };
+        assert!(
+            config.antigravity_usage_command(dir).is_none(),
+            "no read without agy"
+        );
+        crate::executable::write(&dir.join("agy"), "#!/bin/sh\nexit 0\n");
+        credential_helper(dir, &["CUSTOM_PROVIDER_SECRET"], "CUSTOM_SEARCH_SECRET");
+
+        let command = config.antigravity_usage_command(dir).unwrap().unwrap();
+        assert_eq!(command.get_program(), dir.join("agy"));
+        let envs: Vec<_> = command.get_envs().collect();
+        for name in [
+            "CUSTOM_PROVIDER_SECRET",
+            "CUSTOM_SEARCH_SECRET",
+            // The fixed names a session launch also removes.
+            "GEMINI_API_KEY",
+            "OX_HOST_HELPER_TOKEN",
+        ] {
+            assert!(
+                envs.contains(&(std::ffi::OsStr::new(name), None)),
+                "{name} reaches agy: {envs:?}"
+            );
+        }
+
+        // Without the names OX manages, the read does not run at all.
+        crate::executable::write(&dir.join("ox"), "#!/bin/sh\nexit 1\n");
+        assert!(config.antigravity_usage_command(dir).unwrap().is_err());
+    }
+
+    /// The Codex read starts `ox codex … app-server` exactly as a session does,
+    /// so the OX launcher removes the configured credential names
+    /// (`native::command` in the `ox` crate) before stock Codex starts.
+    #[test]
+    fn the_codex_usage_read_starts_through_the_ox_launcher_like_a_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = RuntimeConfig {
+            ox: dir.path().join("ox"),
+            path: "/usr/bin:/bin".into(),
+            desktop: dir.path().join("state"),
+        };
+        let command = config
+            .codex_app_server(&Route::CODEX_SUBSCRIPTION, "openai", dir.path())
+            .unwrap();
+        assert_eq!(command.get_program(), config.ox.as_os_str());
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(args.first(), Some(&std::ffi::OsStr::new("codex")));
+        assert!(args.contains(&std::ffi::OsStr::new("--chatgpt")));
+        assert!(args.ends_with(&["app-server", "--listen", "stdio://"].map(std::ffi::OsStr::new)));
     }
 }

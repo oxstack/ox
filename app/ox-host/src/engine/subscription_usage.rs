@@ -137,8 +137,20 @@ mod tests {
                 runs.display()
             ),
         );
+        // The settings helper names the credentials the read must strip; none here.
+        let snapshot = ox_desk_core::settings_protocol::model::Snapshot {
+            version: ox_desk_core::settings_protocol::VERSION,
+            ..Default::default()
+        };
+        crate::executable::write(
+            &bin.join("ox"),
+            &format!(
+                "#!/bin/sh\ncase \"$(/bin/cat)\" in *'\"read_rows\"'*) printf '%s\\n' '{}' ;; *) exit 1 ;; esac\n",
+                serde_json::to_string(&snapshot).unwrap()
+            ),
+        );
         let config = RuntimeConfig {
-            ox: "/usr/bin/false".into(),
+            ox: bin.join("ox"),
             // Only the stand-in: no stock client of the machine running the test.
             path: bin.clone().into_os_string(),
             desktop: root.join("desktop"),
