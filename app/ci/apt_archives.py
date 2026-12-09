@@ -11,11 +11,21 @@ import sys
 import tempfile
 
 
+def _remove_tree(path):
+    try:
+        shutil.rmtree(path)
+    except PermissionError:
+        # A previous `sudo apt-get` leaves `_apt`-owned `partial/` (0700) inside
+        # the archive cache, which an unprivileged `rmtree` cannot open or chmod.
+        subprocess.run(["sudo", "rm", "-rf", "--", str(path)], check=True)
+
+
 def stage(cache, packages):
     # APT can reuse an existing archive by its filename and size. Give it a clean
     # directory and copy in only the files matching the current transaction.
-    with tempfile.TemporaryDirectory(dir=cache.parent) as temp:
-        previous = Path(temp) / "previous"
+    temp = Path(tempfile.mkdtemp(dir=cache.parent))
+    try:
+        previous = temp / "previous"
         if cache.exists() or cache.is_symlink():
             cache.rename(previous)
         cache.mkdir(mode=0o755)
@@ -53,6 +63,8 @@ def stage(cache, packages):
                 continue
             hits += 1
         print(f"Reused {hits} verified APT archives.")
+    finally:
+        _remove_tree(temp)
 
 
 if __name__ == "__main__":

@@ -47,3 +47,38 @@ class LinuxDeps(unittest.TestCase):
         done, calls = self.run_script(failures=1, used=False)
         self.assertNotEqual(done.returncode, 0)
         self.assertEqual(calls, ["update ", "install"])
+
+    def test_cached_retry_cleans_up_unreadable_partial_dir_left_by_first_install(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: subprocess.run(["sh", "-c", f'chmod -R u+rwx "{root}" 2>/dev/null; rm -rf "{root}"'], check=False))
+        calls = root / "calls"
+        archives = root / "ox-package-debs"
+        archives.mkdir()
+        (root / "apt_archives.py").write_text(SCRIPT.with_name("apt_archives.py").read_text())
+        (root / "linux-deps.sh").write_text(SCRIPT.read_text())
+        for name, body in (
+            ("apt-update.sh", f'echo "update $*" >> {calls}\n'),
+            ("sudo", 'if [ "$1" = rm ]; then chmod -R u+rwx "$4" 2>/dev/null || true; fi\nexec "$@"\n'),
+            ("apt-get", f'for arg in "$@"; do\n'
+                        f'  if [ "$arg" = "--print-uris" ]; then exit 0; fi\n'
+                        f'done\n'
+                        f'echo "install" >> {calls}\n'
+                        f'mkdir -p "{archives}/partial"\n'
+                        f'chmod 000 "{archives}/partial"\n'
+                        f'[ "$(grep -c install {calls})" -gt 1 ]\n'),
+        ):
+            (root / name).write_text("#!/bin/sh\n" + body)
+            (root / name).chmod(0o755)
+        index = root / "index"
+        index.mkdir()
+        (index / "used").touch()
+        env = dict(
+            os.environ,
+            PATH=f"{root}:{os.environ['PATH']}",
+            OX_APT_INDEX=str(index),
+            OX_CACHE_PACKAGE_DEBS="1",
+            RUNNER_TEMP=str(root),
+        )
+        done = subprocess.run(["/bin/sh", str(root / "linux-deps.sh"), "sway"], env=env, capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(calls.read_text().splitlines(), ["update ", "install", "update --fresh", "install"])
