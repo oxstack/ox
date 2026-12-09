@@ -1539,14 +1539,25 @@ impl Terminal {
     fn menu(&self, palette: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let running = self.phase == Phase::Running;
         let closable = running;
-        let item = |id: &'static str, label: &'static str| button(id, label).w_full();
-        arcade::card(palette)
-            .id("terminal-menu-panel")
+        let item =
+            |id: &'static str, label: &'static str| button(id, label).w_full().flex_shrink_0();
+        // The terminal body can be shorter than the menu, as on a landscape
+        // phone with the keyboard up. The frame spans the body; the card
+        // stays no taller than it and scrolls, so every action stays reachable.
+        let frame = div()
             .absolute()
             .top(px(4.))
+            .bottom(px(4.))
             .right_0()
             .w(px(260.))
             .max_w_full()
+            .flex()
+            .flex_col();
+        let card = arcade::card(palette)
+            .id("terminal-menu-panel")
+            .max_h_full()
+            .min_h_0()
+            .overflow_y_scroll()
             .gap_1()
             .p(px(8.))
             .border_color(rgb(palette.line_strong))
@@ -1624,7 +1635,8 @@ impl Terminal {
                         cx.notify();
                     },
                 )),
-            )
+            );
+        frame.child(card)
     }
 
     /// Status and menu for a terminal shown inside another screen.
