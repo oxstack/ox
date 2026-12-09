@@ -2005,6 +2005,7 @@ mod tests {
             std::ffi::OsString::new(),
             std::path::PathBuf::new(),
             dir.path().join("agy.json"),
+            None,
             |_| {},
         )
         .unwrap();

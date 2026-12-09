@@ -156,6 +156,7 @@ mod tests {
             desktop: root.join("desktop"),
             home: None,
             codex_home: None,
+            stock_clients: None,
         };
         let (mailbox, rx) = std::sync::mpsc::sync_channel(64);
         let mut engine = Engine::open(config, &state, mailbox.clone()).unwrap();

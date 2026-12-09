@@ -184,6 +184,7 @@ fn stock_claude_receives_stable_facts_and_each_submit_label() {
                 effort: None,
                 permission_mode: Some("default".into()),
                 contract: None,
+                stock_clients: None,
             },
             move |e| {
                 let _ = tx.send(e);

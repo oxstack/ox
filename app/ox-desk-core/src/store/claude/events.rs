@@ -1197,6 +1197,7 @@ mod tests {
             index: PathBuf::new(),
             aliases: vec![],
             alias_efforts: Default::default(),
+            stock_clients: None,
         };
         let project = Project {
             launcher: Arc::new(launcher),
@@ -1284,6 +1285,7 @@ mod tests {
                     contract: None,
                     model: None,
                     effort: None,
+                    stock_clients: None,
                 },
                 move |event| {
                     let _ = sender.send((id.clone(), event));
@@ -2481,6 +2483,7 @@ mod tests {
             index: root.join("index.json"),
             aliases: vec![],
             alias_efforts: Default::default(),
+            stock_clients: None,
         });
         s.state = Connection::Ready;
 
@@ -2667,6 +2670,7 @@ mod tests {
             index: PathBuf::new(),
             aliases: vec!["openrouter/model-a".into(), "openrouter/model-b".into()],
             alias_efforts,
+            stock_clients: None,
         });
         s.claude_mut().sessions.get_mut(&a).unwrap().initialized = false;
         let init_reply = wire::Event::ControlReply(wire::ControlReply {

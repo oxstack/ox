@@ -49,6 +49,7 @@ fn spawn(
             contract: None,
             model: None,
             effort: None,
+            stock_clients: None,
         },
         move |e| {
             let _ = tx.send(e);
@@ -277,6 +278,7 @@ fn recording_store(
             index: project.join("index"),
             aliases: vec![],
             alias_efforts: Default::default(),
+            stock_clients: None,
         },
         move |e| {
             let _ = tx.send(e);

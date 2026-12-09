@@ -124,7 +124,7 @@ fn run(paths: Paths) -> io::Result<()> {
             }
         }
     });
-    updates::start(paths.clone(), tx.clone())?;
+    updates::start(paths.clone(), runtime.desktop.clone(), tx.clone())?;
     lease.listen(tx.clone(), runtime)?;
     let jobs = tx.clone();
     let listener = guard.listener.try_clone()?;

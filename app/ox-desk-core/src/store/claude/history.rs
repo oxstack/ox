@@ -1206,6 +1206,7 @@ mod tests {
             index: PathBuf::new(),
             aliases: vec![],
             alias_efforts: HashMap::new(),
+            stock_clients: None,
         };
         let project = Project {
             launcher: Arc::new(launcher),

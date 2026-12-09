@@ -1,6 +1,11 @@
 //! Operator-owned launch options for stock clients hosted by OX.
 use serde::Deserialize;
-use std::{collections::BTreeMap, fs, io, path::PathBuf, process::Command};
+use std::{
+    collections::BTreeMap,
+    fs, io,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -9,17 +14,26 @@ pub struct Options {
     env: BTreeMap<String, String>,
 }
 
+/// The operator's options file: `$XDG_CONFIG_HOME/ox/stock-clients.json`, else
+/// `~/.config/ox/stock-clients.json`. A host resolves it once from its environment
+/// and gives it to every launch, so a launch built with `None` (as tests do) never
+/// reads the operator's file.
+pub fn file() -> Option<PathBuf> {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".config")))
+        .map(|dir| dir.join("ox/stock-clients.json"))
+}
+
 impl Options {
-    pub fn load(client: &str) -> io::Result<Self> {
-        let Some(dir) = std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".config")))
-        else {
+    /// The options for `client` in `file`. No file, or a file that does not exist,
+    /// means no options.
+    pub fn load(file: Option<&Path>, client: &str) -> io::Result<Self> {
+        let Some(path) = file else {
             return Ok(Self::default());
         };
-        let path = dir.join("ox/stock-clients.json");
-        let bytes = match fs::read(&path) {
+        let bytes = match fs::read(path) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(e) => return Err(e),
@@ -96,5 +110,27 @@ mod tests {
             env: BTreeMap::from([("OX_SECRET".into(), "bad".into())]),
         };
         assert!(reserved.apply_environment(&mut cmd).is_err());
+    }
+
+    #[test]
+    fn load_reads_only_the_given_file() {
+        assert!(Options::load(None, "claude").unwrap().args.is_empty());
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("stock-clients.json");
+        assert!(
+            Options::load(Some(&file), "claude")
+                .unwrap()
+                .args
+                .is_empty()
+        );
+        fs::write(
+            &file,
+            r#"{"claude": {"args": ["--flag"], "env": {"A": "1"}}}"#,
+        )
+        .unwrap();
+        let claude = Options::load(Some(&file), "claude").unwrap();
+        assert_eq!(claude.args, ["--flag"]);
+        assert_eq!(claude.env["A"], "1");
+        assert!(Options::load(Some(&file), "codex").unwrap().args.is_empty());
     }
 }

@@ -152,34 +152,31 @@ fn command_with(
 /// The stock CLI with a session's environment, for one of its own headless
 /// commands such as `/usage`. `extra_strip` is what a session launch strips
 /// (`ports::ox::managed_credential_env_keys`). The caller adds the arguments.
+/// `stock_clients` is the operator's options file (`stock_options::file`).
 pub fn usage_command(
     path: &OsStr,
     directory: &Path,
     extra_strip: &[String],
+    stock_clients: Option<&Path>,
 ) -> io::Result<Command> {
-    let options = crate::stock_options::Options::load("antigravity")?;
+    let options = crate::stock_options::Options::load(stock_clients, "antigravity")?;
     stock_command(path, directory, &options, extra_strip)
 }
 
-fn command(
-    path: &OsStr,
-    project: &Path,
-    yolo: bool,
-    extra_strip: &[String],
-) -> io::Result<Command> {
-    let options = crate::stock_options::Options::load("antigravity")?;
-    command_with(path, project, yolo, &options, extra_strip)
-}
-
 impl Link {
+    /// `stock_clients` is the operator's options file (`stock_options::file`);
+    /// `None` launches `agy` without options.
     pub fn spawn(
         path: &OsStr,
         project: &Path,
         yolo: bool,
         extra_strip: &[String],
+        stock_clients: Option<&Path>,
         deliver: impl Fn(Event) + Send + Sync + 'static,
     ) -> io::Result<Self> {
-        Self::from_command(command(path, project, yolo, extra_strip)?, deliver)
+        let options = crate::stock_options::Options::load(stock_clients, "antigravity")?;
+        let command = command_with(path, project, yolo, &options, extra_strip)?;
+        Self::from_command(command, deliver)
     }
 
     fn from_command(

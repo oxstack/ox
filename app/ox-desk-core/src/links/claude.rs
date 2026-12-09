@@ -35,6 +35,9 @@ pub struct Launch {
     pub model: Option<String>,
     /// Optional initial reasoning effort level, passed as `--effort`.
     pub effort: Option<String>,
+    /// The operator's stock-client options file (`stock_options::file`) that an
+    /// ordinary session applies. `None` applies none.
+    pub stock_clients: Option<PathBuf>,
 }
 #[derive(Clone, Debug)]
 pub enum Session {
@@ -106,7 +109,8 @@ impl Launch {
             }
         }
         if self.contract.is_none() {
-            let options = crate::stock_options::Options::load("claude")?;
+            let options =
+                crate::stock_options::Options::load(self.stock_clients.as_deref(), "claude")?;
             options.forward_environment(&mut cmd)?;
             cmd.args(options.args);
         } else {
@@ -744,6 +748,7 @@ mod tests {
             contract,
             model: None,
             effort: None,
+            stock_clients: None,
         };
         launch
             .command()
@@ -788,6 +793,7 @@ mod tests {
                 contract: None,
                 model: Some("claude-fable-5-2".into()),
                 effort: Some("high".into()),
+                stock_clients: None,
             }
             .command()
             .unwrap()

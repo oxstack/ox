@@ -71,6 +71,7 @@ fn reconciles_stock_sessions_approvals_and_restart() {
             &ox,
             Profile::prepare(&state, owner.clone()).unwrap(),
             &search,
+            None,
         )
         .unwrap()
     };
@@ -81,7 +82,8 @@ fn reconciles_stock_sessions_approvals_and_restart() {
         RouteRuntime::start(
             &ox,
             Profile::prepare(&state, owner.clone()).unwrap(),
-            &search
+            &search,
+            None
         )
         .is_err()
     );

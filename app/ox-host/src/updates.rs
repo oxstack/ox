@@ -12,7 +12,7 @@ use std::{
     env,
     io::{self, BufRead, BufReader, Read, Write},
     os::unix::net::UnixStream,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::mpsc::SyncSender,
     thread,
@@ -40,7 +40,24 @@ struct Candidate {
     digest: String,
 }
 
-pub fn start(paths: Paths, tx: SyncSender<Message>) -> io::Result<()> {
+/// The package store this host runs from, and the Desktop state directory whose
+/// preferences allow background updates.
+struct Install {
+    store: PathBuf,
+    desktop: PathBuf,
+}
+
+impl Install {
+    fn background_allowed(&self) -> bool {
+        env::var_os("OX_NO_BACKGROUND_UPDATE").is_none()
+            && (self.store.join("headless").is_file()
+                || ox_desk_core::desktop_behavior::read_in(&self.desktop)
+                    .is_ok_and(|s| s.behavior.background_updates))
+    }
+}
+
+/// `desktop` is the Desktop state directory (`RuntimeConfig::desktop`).
+pub fn start(paths: Paths, desktop: PathBuf, tx: SyncSender<Message>) -> io::Result<()> {
     let store = env::current_exe().ok().and_then(|p| package_store(&p));
     let controller = Controller::open(
         &paths.state_dir,
@@ -51,6 +68,7 @@ pub fn start(paths: Paths, tx: SyncSender<Message>) -> io::Result<()> {
         .set(controller)
         .map_err(|_| io::Error::other("Update service already initialized"))?;
     let Some(store) = store else { return Ok(()) };
+    let install = Install { store, desktop };
     thread::Builder::new()
         .name("ox-host-updates".into())
         .spawn(move || {
@@ -62,8 +80,8 @@ pub fn start(paths: Paths, tx: SyncSender<Message>) -> io::Result<()> {
             loop {
                 let (rev, prefs, immediate) = controller.current_request();
                 let mut delay = Duration::from_secs(1800);
-                if prefs.scheduled || (prefs.mode != Mode::Manual && background_allowed(&store)) {
-                    match check(controller, &store, &paths, rev, prefs, immediate, &tx) {
+                if prefs.scheduled || (prefs.mode != Mode::Manual && install.background_allowed()) {
+                    match check(controller, &install, &paths, rev, prefs, immediate, &tx) {
                         Ok(CheckOutcome::Replaced) => break,
                         Ok(CheckOutcome::Done) => (),
                         Ok(CheckOutcome::RetrySoon) => delay = Duration::from_secs(3),
@@ -77,12 +95,6 @@ pub fn start(paths: Paths, tx: SyncSender<Message>) -> io::Result<()> {
             }
         })?;
     Ok(())
-}
-
-fn background_allowed(store: &Path) -> bool {
-    env::var_os("OX_NO_BACKGROUND_UPDATE").is_none()
-        && (store.join("headless").is_file()
-            || ox_desk_core::desktop_behavior::read().is_ok_and(|s| s.behavior.background_updates))
 }
 
 fn installed_version(binary: &Path) -> Option<String> {
@@ -103,7 +115,7 @@ fn installed_version(binary: &Path) -> Option<String> {
 
 fn check(
     controller: &Controller,
-    store: &Path,
+    install: &Install,
     paths: &Paths,
     rev: u64,
     prefs: Preferences,
@@ -114,7 +126,7 @@ fn check(
         rev,
         format!("Checking the {} channel", prefs.channel.name()),
     );
-    let active = active_binary(store, "ox-host");
+    let active = active_binary(&install.store, "ox-host");
     let running = env::current_exe()?.canonicalize()?;
     let cli = running.with_file_name("ox");
     let already_switched = active.canonicalize()? != running;
@@ -159,7 +171,7 @@ fn check(
     let staged_at = Instant::now();
     let mut retry = IDLE_POLL_BASE;
     let mut error_retry = IDLE_POLL_BASE;
-    while controller.is_current(rev) && (prefs.scheduled || background_allowed(store)) {
+    while controller.is_current(rev) && (prefs.scheduled || install.background_allowed()) {
         if !immediate && staged_at.elapsed() >= RECHECK_WHILE_WAITING {
             return Ok(CheckOutcome::RetrySoon);
         }

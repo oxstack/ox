@@ -86,6 +86,8 @@ pub(crate) struct RuntimeConfig {
     pub(crate) home: Option<PathBuf>,
     /// Where Codex keeps its configuration, including OX's `codeox.toml`.
     pub(crate) codex_home: Option<PathBuf>,
+    /// The operator's launch options for stock clients (`stock_options::file`).
+    pub(crate) stock_clients: Option<PathBuf>,
 }
 impl RuntimeConfig {
     pub(crate) fn discover() -> io::Result<Self> {
@@ -147,6 +149,7 @@ impl RuntimeConfig {
             desktop: base.join("ox/desktop"),
             home,
             codex_home,
+            stock_clients: ox_desk_core::stock_options::file(),
         })
     }
     pub(crate) fn projects(&self) -> Vec<PathBuf> {
@@ -172,7 +175,8 @@ impl RuntimeConfig {
         project: &std::path::Path,
     ) -> io::Result<std::process::Command> {
         let mut args = ox_desk_core::codex::launch_args(route, provider);
-        let options = ox_desk_core::stock_options::Options::load("codex")?;
+        let options =
+            ox_desk_core::stock_options::Options::load(self.stock_clients.as_deref(), "codex")?;
         // OX consumes the runtime and route first. Keep the app-server subcommand last.
         args.extend_from_slice(&options.args);
         args.extend(["--no-daemon", "app-server", "--listen", "stdio://"].map(String::from));
@@ -203,7 +207,14 @@ impl RuntimeConfig {
         Some(
             ox::managed_credential_env_keys(&self.ox, &self.path)
                 .map_err(io::Error::other)
-                .and_then(|keys| antigravity::usage_command(&self.path, directory, &keys)),
+                .and_then(|keys| {
+                    antigravity::usage_command(
+                        &self.path,
+                        directory,
+                        &keys,
+                        self.stock_clients.as_deref(),
+                    )
+                }),
         )
     }
     /// Read each signed-in subscription's limits through its stock client, launched
@@ -497,6 +508,7 @@ impl RuntimeConfig {
                         index: self.desktop.join("claude-routes.json"),
                         aliases,
                         alias_efforts,
+                        stock_clients: self.stock_clients.clone(),
                     },
                     move |e| deliver(e),
                 )
@@ -523,6 +535,7 @@ impl RuntimeConfig {
                     self.path.clone(),
                     self.ox.clone(),
                     self.desktop.join("antigravity-sessions.json"),
+                    self.stock_clients.clone(),
                     move |e| deliver(e),
                 )
             }
@@ -618,6 +631,7 @@ for line in sys.stdin:
             desktop: dir.join("state"),
             home: None,
             codex_home: None,
+            stock_clients: None,
         }
     }
 
@@ -707,6 +721,7 @@ else: sys.exit("unsupported")
             desktop: dir.join("state"),
             home: None,
             codex_home: None,
+            stock_clients: None,
         }
     }
 
@@ -819,6 +834,7 @@ else:
             desktop: dir.path().join("state"),
             home: None,
             codex_home: None,
+            stock_clients: None,
         };
         let inputs_a: RouteInputs = [Some((1, 2, 3, 4, 5, 6, 7)), None, None, None];
         let inputs_b: RouteInputs = [Some((1, 2, 4, 4, 5, 6, 7)), None, None, None];
@@ -886,6 +902,7 @@ else:
             desktop: dir.join("state"),
             home: None,
             codex_home: None,
+            stock_clients: None,
         };
         assert!(
             config.antigravity_usage_command(dir).is_none(),
@@ -927,6 +944,7 @@ else:
             desktop: dir.path().join("state"),
             home: None,
             codex_home: None,
+            stock_clients: None,
         };
         let command = config
             .codex_app_server(&Route::CODEX_SUBSCRIPTION, "openai", dir.path())
@@ -936,5 +954,50 @@ else:
         assert_eq!(args.first(), Some(&std::ffi::OsStr::new("codex")));
         assert!(args.contains(&std::ffi::OsStr::new("--chatgpt")));
         assert!(args.ends_with(&["app-server", "--listen", "stdio://"].map(std::ffi::OsStr::new)));
+    }
+
+    /// Stock-client options come from the file the configuration names, so a
+    /// configuration without one never applies the operator's own file.
+    #[test]
+    fn a_codex_launch_applies_only_the_configured_stock_client_options() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("stock-clients.json");
+        std::fs::write(
+            &file,
+            r#"{"codex": {"args": ["--operator-flag"], "env": {"OPERATOR_VALUE": "1"}}}"#,
+        )
+        .unwrap();
+        let mut config = RuntimeConfig {
+            ox: dir.path().join("ox"),
+            path: "/usr/bin:/bin".into(),
+            desktop: dir.path().join("state"),
+            home: None,
+            codex_home: None,
+            stock_clients: None,
+        };
+        let launch = |config: &RuntimeConfig| {
+            let command = config
+                .codex_app_server(&Route::CODEX_SUBSCRIPTION, "openai", dir.path())
+                .unwrap();
+            let args: Vec<_> = command
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            let env = command
+                .get_envs()
+                .find(|(k, _)| *k == "OX_HOST_STOCK_ENV")
+                .and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()));
+            (args, env)
+        };
+        let (args, env) = launch(&config);
+        assert!(!args.iter().any(|a| a == "--operator-flag"), "{args:?}");
+        assert_eq!(env, None);
+
+        config.stock_clients = Some(file);
+        let (args, env) = launch(&config);
+        let flag = args.iter().position(|a| a == "--operator-flag");
+        let daemon = args.iter().position(|a| a == "--no-daemon");
+        assert!(flag.is_some() && flag < daemon, "{args:?}");
+        assert_eq!(env.as_deref(), Some(r#"{"OPERATOR_VALUE":"1"}"#));
     }
 }

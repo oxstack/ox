@@ -128,6 +128,7 @@ fn reservation_uses_the_receiving_hosts_route_and_project_directory() {
         desktop: state.clone(),
         home: None,
         codex_home: None,
+        stock_clients: None,
     };
     let actor_mailbox = mailbox.clone();
     let actor_state = state.clone();

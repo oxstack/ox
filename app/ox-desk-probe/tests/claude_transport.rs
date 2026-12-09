@@ -33,6 +33,7 @@ fn scripted_claude_permission_uses_its_captured_session() {
             contract: None,
             model: None,
             effort: None,
+            stock_clients: None,
         },
         move |frame| {
             let _ = tx.send(frame);
