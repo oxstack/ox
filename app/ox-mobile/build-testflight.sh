@@ -81,9 +81,9 @@ metadata.update(
     DTSDKName=f"iphoneos{sdk}",
     DTXcode=f"{major * 100 + minor * 10 + patch:04}",
     DTXcodeBuild=xcode_build.split()[-1],
-    # Internal TestFlight uses standard TLS and device signatures. Apple's
-    # documentation requirement for these algorithms applies to App Store
-    # distribution in France.
+    # TestFlight builds, internal and external, use standard TLS and device
+    # signatures. Apple's documentation requirement for these algorithms
+    # applies to App Store distribution in France.
     ITSAppUsesNonExemptEncryption=False,
     UIDeviceFamily=[1],
     UIRequiredDeviceCapabilities=sorted(set(metadata["UIRequiredDeviceCapabilities"]) | {"arm64"}),

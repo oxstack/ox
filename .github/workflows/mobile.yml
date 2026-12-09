@@ -660,3 +660,33 @@ jobs:
           python3 app/ox-mobile/set-testflight-notes.py "$(cat "$RUNNER_TEMP/build-number.txt")" \
             "$key" "$APPLE_API_KEY_ID" "$APPLE_API_ISSUER_ID" app/ox-mobile/testflight-notes.txt \
             "$(git log -1 --format=%s)" | tee -a "$GITHUB_STEP_SUMMARY"
+      # TESTFLIGHT_EXTERNAL_GROUPS (a repository or apple-release variable,
+      # comma-separated group names) gives the VALID build to those external
+      # groups and submits it for Beta App Review. Unset means internal only.
+      # External review reports here and in the hourly recheck; it never holds
+      # the delivery position, which follows VALID as before.
+      - name: Give the build to external TestFlight groups
+        if: steps.processing.outputs.state == 'VALID' && vars.TESTFLIGHT_EXTERNAL_GROUPS != ''
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          TESTFLIGHT_EXTERNAL_GROUPS: ${{ vars.TESTFLIGHT_EXTERNAL_GROUPS }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          umask 077
+          key="$(mktemp)"
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$APPLE_API_KEY_P8" > "$key"
+          unset APPLE_API_KEY_P8
+          number="$(cat "$RUNNER_TEMP/build-number.txt")"
+          status=0
+          python3 app/ox-mobile/distribute-testflight.py "$number" "$key" "$APPLE_API_KEY_ID" \
+            "$APPLE_API_ISSUER_ID" "$TESTFLIGHT_EXTERNAL_GROUPS" | tee -a "$GITHUB_STEP_SUMMARY" || status=$?
+          case "$status" in
+            0) ;;
+            2) echo "::warning::Beta App Review rejected TestFlight build $number for external testers." ;;
+            *) echo "::error::TestFlight build $number was not given to the external groups; the hourly recheck tries again."; exit 1 ;;
+          esac

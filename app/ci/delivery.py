@@ -8,7 +8,7 @@ import subprocess
 import sys
 import time
 from datetime import datetime
-from zipfile import ZipFile
+from zipfile import BadZipFile, ZipFile
 
 from pr_scope import android_input, changed_paths, delivery_channels
 
@@ -250,11 +250,52 @@ def android_receipt(repo, receipt_id):
     return sha, code, version_name, uploaded_at
 
 
+def delivered_testflight_build(repo, position, head):
+    """Return the build number of the delivered commit's newest receipt, if one is kept."""
+    if not position:
+        return None
+    # `position^1..head` includes the delivered commit itself.
+    receipts = [r for r in submissions(repo, "testflight", f"{position}^1", head) if r[0] == position]
+    return submitted_build_number(repo, receipts[0][2]) if receipts else None
+
+
+def report_external_testflight(number, sha):
+    """Distribute one VALID build to the external groups and report Apple's state.
+
+    External review never decides delivery: the position follows VALID, as
+    for internal testers, and this report cannot fail the recheck.
+    """
+    groups = os.environ.get("TESTFLIGHT_EXTERNAL_GROUPS", "")
+    if not groups.strip():
+        return None
+    args = [sys.executable, "app/ox-mobile/distribute-testflight.py", "--json", number,
+            os.environ["APPLE_KEY_FILE"], os.environ["APPLE_API_KEY_ID"], os.environ["APPLE_API_ISSUER_ID"], groups]
+    check = subprocess.run(args, capture_output=True, text=True)
+    try:
+        state = json.loads(check.stdout).get("state", "UNAVAILABLE")
+    except (json.JSONDecodeError, AttributeError):
+        state = "UNAVAILABLE"
+    line = f"TestFlight external beta for build {number} at {sha}: {state}"
+    if check.returncode == 2 or state == "BETA_REJECTED":
+        print(f"::warning::{line}. Beta App Review rejected it; external testers keep the previous build.")
+    elif check.returncode != 0:
+        print(f"::warning::{line}. {check.stderr.strip()}")
+    else:
+        print(line)
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        with open(summary, "a") as out:
+            print(line, file=out)
+    return state
+
+
 def recheck(repo, head, channel):
     channels = [channel]
     failed = False
     for name in channels:
-        pending = submissions(repo, name, remote_position(name), head)
+        position = remote_position(name)
+        pending = submissions(repo, name, position, head)
+        verified = None
         for sha, _, receipt_id in pending:
             if name == "testflight":
                 number = submitted_build_number(repo, receipt_id)
@@ -267,6 +308,7 @@ def recheck(repo, head, channel):
                 if state == "VALID" and check.returncode == 0:
                     with open(os.environ["GITHUB_OUTPUT"], "a") as out:
                         print(f"verified_sha={sha}", file=out)
+                    verified = (number, sha)
                     break
                 if state in ("INVALID", "FAILED"):
                     failed = True
@@ -294,6 +336,21 @@ def recheck(repo, head, channel):
                 failed = True
                 print(f"::error::Google Play {state} for version code {code} at {sha}")
                 mark_rejected(repo, name, sha, receipt_id, state)
+        if name == "testflight" and os.environ.get("TESTFLIGHT_EXTERNAL_GROUPS", "").strip():
+            # A build that turned VALID here never reached the upload job's
+            # distribution step. Otherwise follow the delivered build until
+            # Beta App Review decides, and submit it if an earlier try failed.
+            try:
+                if verified is None:
+                    number = delivered_testflight_build(repo, position, head)
+                    verified = (number, position) if number else None
+                if verified:
+                    report_external_testflight(*verified)
+                else:
+                    print("TestFlight external beta: no retained receipt for the delivered build")
+            except (subprocess.SubprocessError, OSError, ValueError, KeyError, BadZipFile) as error:
+                # Reporting only: the processing result above stands either way.
+                print(f"::warning::TestFlight external beta could not be checked ({type(error).__name__})")
     return int(failed)
 
 
