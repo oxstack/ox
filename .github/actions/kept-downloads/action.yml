@@ -27,7 +27,15 @@ runs:
         echo "OX_DOWNLOAD_CACHE=${RUNNER_TEMP}/ox-downloads" >> "$GITHUB_ENV"
     # A set is saved under a new key only when it gained a file, so the
     # newest key with this prefix is the current set.
-    - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+    - id: restore
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.plan.outputs.path }}
+        key: ${{ steps.plan.outputs.prefix }}${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: ${{ steps.plan.outputs.prefix }}
+    # A restore that aborts its download reports a miss (#586). Try once more.
+    - if: steps.restore.outputs.cache-matched-key == ''
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ steps.plan.outputs.path }}
         key: ${{ steps.plan.outputs.prefix }}${{ github.run_id }}-${{ github.run_attempt }}
