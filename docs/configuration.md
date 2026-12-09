@@ -1206,6 +1206,37 @@ default is saved in the host's projects file, so it shares the projects'
 revision check and **Repair**, which keeps it when it is a route OX can open
 and otherwise drops it with a note.
 
+### Choose the model before the first message
+
+The composer of a new conversation shows the model its first turn will run on,
+on OX Desktop and on a paired phone. Open it to pick another model before you
+send; the first turn starts on that model. With nothing chosen, the session
+starts the way its stock client starts in a terminal, without a model
+argument. For Claude Code the row reads **Default** before a session has run on
+the host, and **Default · <model>** once Claude Code has reported what its
+`default` resolves to. Stock Claude Code resolves `default` itself, and a
+headless (`-p`) process can resolve it to a different model than an
+interactive terminal does. Pick a named model to run that model instead.
+
+The model you pick for a new conversation is remembered for that harness on
+the host and preselected for the next new conversation. Pick **Default**
+(Claude Code and Antigravity) or the model Codex marks as its default to clear
+it; new conversations then start as the stock client does again. Nothing is
+remembered by default. The host keeps the choices in
+`start_models.json` in the OX Desktop state directory.
+
+| Harness | Before the first message | Remembered default |
+| --- | --- | --- |
+| Claude Code | `default`, `opus`, `sonnet`, `haiku` before a session has run; the list Claude Code reported after. Passed as `--model`. | Yes |
+| Codex | The models Codex lists. Passed to `thread/start`. | Yes, while Codex still lists the model |
+| Antigravity | **Default**, then the models the newest open Antigravity session reported. Antigravity lists models only inside a session, so before one has run only **Default** and `/model <id>` are available. Applied when the session starts, before the first prompt. | Yes |
+| OpenCode | The model is the route (`opencode:ALIAS`): choose another OpenCode route before the first message. | The host's default route for new threads, above |
+
+A model a worker or routine was asked to use is never remembered. Claude Code
+and Antigravity workers started without a model run on the stock default. A
+Codex worker started without a model starts on the remembered model, as it
+already starts on a model chosen in the open new-conversation draft.
+
 ### Continue a session in another runtime, route or model
 
 In OX Desktop, use **Continue in…** in the command palette or type one of these commands in the source session.

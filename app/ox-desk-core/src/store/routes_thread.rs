@@ -123,12 +123,85 @@ impl Store {
                     tier: transcript.and_then(|t| t.tier.clone()),
                 }
             }
-            None => self.next_options.clone().unwrap_or(Options {
+            None => self.draft_launch_options().unwrap_or(Options {
                 model: caps.model,
                 effort: None,
                 tier: caps.tier,
             }),
         }
+    }
+    /// Replace where new sessions read and save their start model, for tests and embedders.
+    pub fn set_start_model(
+        &mut self,
+        read: fn(crate::runtime::Runtime) -> Option<String>,
+        save: fn(crate::runtime::Runtime, Option<&str>) -> io::Result<()>,
+    ) {
+        self.start_model = read;
+        self.save_start_model = save;
+    }
+    /// What the next new session launches with: the draft's own choice, else the
+    /// harness's saved start model. `None` launches it as its stock client would.
+    pub(super) fn draft_launch_options(&self) -> Option<Options> {
+        self.next_options
+            .clone()
+            .or_else(|| self.saved_start_options())
+    }
+    /// The saved start model of this harness, while this route can still launch it.
+    fn saved_start_options(&self) -> Option<Options> {
+        let runtime = self.profile.route.runtime;
+        if self.remote().is_some()
+            || self.profile.route.is_api()
+            || !crate::start_models::applies(runtime)
+        {
+            return None;
+        }
+        let model = (self.start_model)(runtime)?;
+        let caps = self.command_caps(None);
+        let info = caps.models.get(&model);
+        match runtime {
+            // Both pass any model name at launch, as their terminal clients accept.
+            crate::runtime::Runtime::Claude | crate::runtime::Runtime::Antigravity => {
+                if !crate::claude_models::valid_model(&model) {
+                    return None;
+                }
+                Some(Options {
+                    model,
+                    ..Options::default()
+                })
+            }
+            // Codex names its models in its own list. Before that list arrives the
+            // saved name is used as is; once it has arrived it must be listed.
+            crate::runtime::Runtime::Codex => {
+                if !caps.models.is_empty() && info.is_none() {
+                    return None;
+                }
+                Some(Options {
+                    effort: info.and_then(|i| i.default_effort.clone()),
+                    tier: info.and_then(|i| i.default_tier.clone()),
+                    model,
+                })
+            }
+            crate::runtime::Runtime::OpenCode => None,
+        }
+    }
+    /// Save an explicit choice of model for a new conversation as this harness's
+    /// start model. Choosing the harness's own default clears it, so the next new
+    /// session again starts the way its stock client does.
+    pub fn remember_start_model(&mut self, model: &str) -> io::Result<()> {
+        let runtime = self.profile.route.runtime;
+        if self.remote().is_some()
+            || self.profile.route.is_api()
+            || !crate::start_models::applies(runtime)
+        {
+            return Ok(());
+        }
+        let stock = model == "default"
+            || self
+                .command_caps(None)
+                .models
+                .get(model)
+                .is_some_and(|m| m.is_default);
+        (self.save_start_model)(runtime, (!stock).then_some(model))
     }
     pub fn same_model_route(&self, model: &str) -> bool {
         match &self.profile.route.billing {

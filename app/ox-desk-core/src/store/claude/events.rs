@@ -1727,6 +1727,120 @@ mod tests {
             );
         }
     }
+    thread_local! {
+        static SAVED_MODEL: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    }
+    fn saved_model(_: Runtime) -> Option<String> {
+        SAVED_MODEL.with(|m| m.borrow().clone())
+    }
+    fn save_model(_: Runtime, model: Option<&str>) -> io::Result<()> {
+        SAVED_MODEL.with(|m| *m.borrow_mut() = model.map(str::to_owned));
+        Ok(())
+    }
+    /// What the composer shows before the first message is what the first turn runs
+    /// on: a draft choice is passed as `--model`, a saved start model applies when
+    /// nothing was chosen, and Claude Code's `default` launches without `--model`.
+    #[test]
+    fn a_new_session_launches_on_the_model_chosen_before_its_first_message() {
+        let (mut s, _, _) = fixture();
+        s.claude_mut().deliver = Arc::new(|_| ());
+        s.state = Connection::Ready;
+        s.set_start_model(saved_model, save_model);
+        let mut serial = 0x10;
+        let mut launch = |s: &mut Store| {
+            serial += 1;
+            let id = s
+                .spawn_claude(
+                    Session::New(format!("00000000-0000-4000-8000-0000000000{serial:02x}")),
+                    None,
+                    false,
+                )
+                .unwrap();
+            s.claude().sessions[&id].selected_model.clone()
+        };
+        use crate::store::routes_thread::Choice;
+
+        // Nothing chosen, nothing saved: stock, no `--model`.
+        assert_eq!(s.options(None).model, "default");
+        assert_eq!(launch(&mut s), None);
+
+        // A choice before the first message is shown and launched, then belongs to
+        // that session only.
+        s.choose(None, Choice::Model("opus".into())).unwrap();
+        assert_eq!(s.options(None).model, "opus");
+        assert_eq!(launch(&mut s).as_deref(), Some("opus"));
+        assert_eq!(s.options(None).model, "default");
+
+        // A saved start model is shown and launched when the draft has no choice.
+        s.remember_start_model("sonnet").unwrap();
+        assert_eq!(saved_model(Runtime::Claude).as_deref(), Some("sonnet"));
+        assert_eq!(s.options(None).model, "sonnet");
+        assert_eq!(launch(&mut s).as_deref(), Some("sonnet"));
+        assert_eq!(s.options(None).model, "sonnet");
+
+        // Choosing Default for one draft launches stock even with a saved model.
+        s.choose(None, Choice::Model("default".into())).unwrap();
+        assert_eq!(launch(&mut s), None);
+
+        // Saving Default clears the start model: back to stock.
+        s.remember_start_model("default").unwrap();
+        assert_eq!(saved_model(Runtime::Claude), None);
+        assert_eq!(s.options(None).model, "default");
+        assert_eq!(launch(&mut s), None);
+    }
+    /// A paired phone or desktop picks the model for a new conversation before its first
+    /// message: the draft advertises model choices, the choice reaches the host as the
+    /// draft's (`None`) option, and the host publishes it back as the draft's model.
+    #[test]
+    fn a_paired_client_chooses_the_draft_model_before_the_first_message() {
+        use crate::{
+            actions::Action,
+            host_protocol::{Cursor, Scope, Server},
+            links::codex::LinkEvent,
+            store::routes_thread::Choice,
+        };
+        let (mut host, _, _) = fixture();
+        host.state = Connection::Ready;
+        let scope = Scope {
+            project: host.profile.project.clone(),
+            route: host.profile.route.clone(),
+        };
+        let sent: Arc<std::sync::Mutex<Vec<Action>>> = Arc::default();
+        let outbox = sent.clone();
+        let mut replica = Store::remote_client(host.profile.clone(), move |action, _| {
+            outbox.lock().unwrap().push(action);
+            Ok("phone".into())
+        });
+        let sync = |host: &Store, replica: &mut Store, seq| {
+            replica.apply(LinkEvent::Host(Box::new(Server::Snapshot {
+                cursor: Cursor {
+                    epoch: "device".into(),
+                    seq,
+                },
+                scopes: vec![host.host_snapshot(&scope)],
+            })));
+        };
+        sync(&host, &mut replica, 1);
+        assert!(replica.has_owner_capability(None, "model_options"));
+        let caps = replica.command_caps(None);
+        assert!(
+            ["default", "opus", "sonnet", "haiku"]
+                .iter()
+                .all(|m| caps.models.contains_key(*m))
+        );
+        assert_eq!(replica.options(None).model, "default");
+        assert_eq!(caps.model_display("default"), "Default");
+
+        replica
+            .dispatch(Action::ModelOptions(None, Choice::Model("opus".into())))
+            .unwrap();
+        let forwarded = sent.lock().unwrap().pop().expect("forwarded to the host");
+        assert!(matches!(&forwarded, Action::ModelOptions(None, Choice::Model(m)) if m == "opus"));
+        host.dispatch(forwarded).unwrap();
+        sync(&host, &mut replica, 2);
+        assert_eq!(replica.options(None).model, "opus");
+        assert_eq!(replica.command_caps(None).model_display("opus"), "opus");
+    }
     #[test]
     fn a_later_init_after_cd_keeps_the_session_but_a_first_init_elsewhere_does_not() {
         let (mut s, a, b) = fixture();

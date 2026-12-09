@@ -2210,7 +2210,22 @@ impl Engine {
         approval: Option<String>,
     ) -> io::Result<()> {
         self.refresh_mode_policy()?;
-        self.act_with_mode_approval(id, key, scope, action, approval, None)
+        // A person's explicit model for a new conversation becomes that harness's
+        // start model; workers and routines choose theirs through `dispatch`.
+        let start_model = match &action {
+            Action::ModelOptions(None, ox_desk_core::store::routes_thread::Choice::Model(m)) => {
+                Some(m.clone())
+            }
+            _ => None,
+        };
+        self.act_with_mode_approval(id, key, scope, action, approval, None)?;
+        if let Some(model) = start_model
+            && let Some(live) = self.running.get_mut(scope)
+            && let Err(e) = live.store.remember_start_model(&model)
+        {
+            eprintln!("ox host: could not save the start model: {e}");
+        }
+        Ok(())
     }
     fn act_with_mode_approval(
         &mut self,

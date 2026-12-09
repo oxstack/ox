@@ -49,6 +49,12 @@ impl Binding {
     }
 }
 
+impl From<Binding> for crate::conversation_options::Binding {
+    fn from(binding: Binding) -> Self {
+        Self::new(binding.pairing_id, binding.scope, Some(binding.thread))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Snapshot {
     pub(crate) tokens: Option<Tokens>,

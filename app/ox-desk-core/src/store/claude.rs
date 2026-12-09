@@ -913,14 +913,19 @@ impl Store {
         // With no chosen mode, Claude Code starts in its own configured default,
         // as `claude` does in a terminal, and reports that mode on connect.
         let taken_next = match &session {
-            Session::New(_) if contract.is_none() => self.next_options.take(),
+            Session::New(_) if contract.is_none() => {
+                let chosen = self.draft_launch_options();
+                self.next_options = None;
+                chosen
+            }
             _ => None,
         };
         let model = model.or_else(|| match &session {
+            // Claude Code's `default` row is what it runs without `--model`.
             Session::New(_) if contract.is_none() => taken_next
                 .as_ref()
                 .map(|options| options.model.clone())
-                .filter(|m| !m.is_empty()),
+                .filter(|m| !m.is_empty() && m != "default"),
             Session::Resume(_) => self.resume_models.get(&owner).cloned(),
             _ => None,
         });

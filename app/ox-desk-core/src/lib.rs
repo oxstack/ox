@@ -54,6 +54,7 @@ pub mod cartridge;
 pub mod pocket_arcade;
 pub mod sky_clock;
 
+pub mod start_models;
 pub mod state_file;
 
 pub mod helper_identity;
