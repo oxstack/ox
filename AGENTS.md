@@ -351,6 +351,9 @@ you call it done.
   throws there and passed every Node test; only the deployed worker showed
   it. The Workers rate limit binding accepted 200 requests a minute against a
   limit of 60, so it is not a limit to rely on.
+- **OX Mobile on Android draws with the fonts gpui-mobile loads** (Roboto,
+  Noto Sans, Droid Sans) and the terminal fonts. None has `⇤`, `↵` or `⌫`,
+  which iOS draws from its own fallback fonts. Use ASCII or a pixel glyph.
 
 ## Secrets
 
