@@ -299,13 +299,14 @@ std::thread_local! {
     static TEST_TERMINAL_CEILING: std::cell::Cell<Option<Level>> = const { std::cell::Cell::new(None) };
 }
 
-/// Terminal agents start at read and may request a level up to the operator’s saved ceiling.
-pub(crate) fn terminal_ceiling() -> Level {
+/// Terminal agents start at read and may request a level up to the operator’s saved ceiling,
+/// read from the Desktop preferences in `desktop`.
+pub(crate) fn terminal_ceiling(desktop: &std::path::Path) -> Level {
     #[cfg(test)]
     if let Some(level) = TEST_TERMINAL_CEILING.with(std::cell::Cell::get) {
         return level;
     }
-    ox_desk_core::desktop_behavior::read()
+    ox_desk_core::desktop_behavior::read_in(desktop)
         .map_or(Level::Write, |s| s.behavior.terminal_worker_ceiling)
 }
 
@@ -325,22 +326,19 @@ pub(crate) fn with_terminal_ceiling<R>(level: Level, f: impl FnOnce() -> R) -> R
 /// Decide a worker's starting mode before any process starts. Agents and the
 /// operator's `/worker` inherit the source's level by default. Only an operator
 /// can explicitly raise it. Returns the resolved level, preset and decision.
+/// `terminal` is the [`terminal_ceiling`] when the caller is a terminal agent.
 pub(crate) fn grant(
     source: Option<Level>,
-    external: bool,
+    terminal: Option<Level>,
     request: ModeRequest,
     runtime: Runtime,
 ) -> Result<modes::Resolved, String> {
-    if external {
+    if let Some(ceiling) = terminal {
         let request = match request {
             ModeRequest::Inherit => ModeRequest::Level(Level::Read),
             other => other,
         };
-        return modes::resolve(
-            Some(source.unwrap_or_else(terminal_ceiling)),
-            request,
-            runtime,
-        );
+        return modes::resolve(Some(source.unwrap_or(ceiling)), request, runtime);
     }
     modes::resolve(source, request, runtime)
 }
@@ -874,7 +872,7 @@ mod tests {
         assert_eq!(
             level(grant(
                 codex(Access::Workspace),
-                false,
+                None,
                 Inherit,
                 Runtime::Claude
             )),
@@ -883,7 +881,7 @@ mod tests {
         assert_eq!(
             level(grant(
                 claude(Access::AcceptEdits),
-                false,
+                None,
                 Inherit,
                 Runtime::Codex
             )),
@@ -891,19 +889,19 @@ mod tests {
         );
         // Classifier modes inherit freely.
         assert_eq!(
-            level(grant(claude(Access::Auto), false, Inherit, Runtime::Codex)),
+            level(grant(claude(Access::Auto), None, Inherit, Runtime::Codex)),
             Ok((Level::Classifier, Access::AutoReview))
         );
         assert_eq!(
-            level(grant(codex(Access::Yolo), false, Inherit, Runtime::Claude)),
+            level(grant(codex(Access::Yolo), None, Inherit, Runtime::Claude)),
             Ok((Level::Yolo, Access::BypassPermissions))
         );
         // Unverified or foreign presets grant nothing.
         assert_eq!(source_level(None, None), None);
         assert_eq!(codex(Access::Configured), None);
         assert_eq!(codex(Access::AcceptEdits), None);
-        assert!(grant(None, false, Inherit, Runtime::Codex).is_err());
-        assert!(grant(None, false, ModeRequest::Level(Level::Read), Runtime::Codex).is_err());
+        assert!(grant(None, None, Inherit, Runtime::Codex).is_err());
+        assert!(grant(None, None, ModeRequest::Level(Level::Read), Runtime::Codex).is_err());
     }
 
     #[test]
@@ -911,40 +909,53 @@ mod tests {
         let c = Runtime::Codex;
         let src = source_level(Level::of(c, Access::Workspace), None);
         assert_eq!(
-            level(grant(src, false, ModeRequest::Level(Level::Read), c)),
+            level(grant(src, None, ModeRequest::Level(Level::Read), c)),
             Ok((Level::Read, Access::ReadOnly))
         );
         assert_eq!(
-            grant(src, false, ModeRequest::Level(Level::Read), c)
+            grant(src, None, ModeRequest::Level(Level::Read), c)
                 .unwrap()
                 .decision,
             modes::Decision::Lowered
         );
         for above in [Level::Classifier, Level::Yolo] {
-            assert!(grant(src, false, ModeRequest::Level(above), c).is_err());
+            assert!(grant(src, None, ModeRequest::Level(above), c).is_err());
         }
         // Legacy workspace_write: false is read, true is write, never above the source.
         let read = source_level(Level::of(c, Access::ReadOnly), None);
-        assert!(grant(read, false, ModeRequest::legacy(Some(true)), c).is_err());
+        assert!(grant(read, None, ModeRequest::legacy(Some(true)), c).is_err());
         assert_eq!(
-            level(grant(read, false, ModeRequest::legacy(Some(false)), c)),
+            level(grant(read, None, ModeRequest::legacy(Some(false)), c)),
             Ok((Level::Read, Access::ReadOnly))
         );
         assert_eq!(
-            level(grant(src, false, ModeRequest::legacy(Some(true)), c)),
+            level(grant(src, None, ModeRequest::legacy(Some(true)), c)),
             Ok((Level::Write, Access::Workspace))
         );
         // A terminal gateway: read by default, write on request, never more.
         assert_eq!(
-            level(grant(None, true, ModeRequest::Inherit, c)),
+            level(grant(None, Some(Level::Write), ModeRequest::Inherit, c)),
             Ok((Level::Read, Access::ReadOnly))
         );
         assert_eq!(
-            level(grant(None, true, ModeRequest::legacy(Some(true)), c)),
+            level(grant(
+                None,
+                Some(Level::Write),
+                ModeRequest::legacy(Some(true)),
+                c
+            )),
             Ok((Level::Write, Access::Workspace))
         );
-        assert!(grant(None, true, ModeRequest::Level(Level::Yolo), c).is_err());
-        assert!(grant(None, true, ModeRequest::Level(Level::Classifier), c).is_err());
+        assert!(grant(None, Some(Level::Write), ModeRequest::Level(Level::Yolo), c).is_err());
+        assert!(
+            grant(
+                None,
+                Some(Level::Write),
+                ModeRequest::Level(Level::Classifier),
+                c
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -953,11 +964,11 @@ mod tests {
         // A read worker switched to YOLO by its operator still gives its children only read.
         let src = source_level(Level::of(Runtime::Codex, Access::Yolo), Some(&read));
         assert_eq!(src, Some(Level::Read));
-        assert!(grant(src, false, ModeRequest::Level(Level::Write), Runtime::Codex).is_err());
+        assert!(grant(src, None, ModeRequest::Level(Level::Write), Runtime::Codex).is_err());
         let write = worker(Level::Write, Runtime::Codex);
         let src = source_level(Level::of(Runtime::Codex, Access::Workspace), Some(&write));
         assert_eq!(
-            level(grant(src, false, ModeRequest::Inherit, Runtime::Claude)),
+            level(grant(src, None, ModeRequest::Inherit, Runtime::Claude)),
             Ok((Level::Write, Access::AcceptEdits))
         );
         // A write worker lowered to read by its operator passes on read.

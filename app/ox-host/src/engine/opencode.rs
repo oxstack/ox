@@ -84,6 +84,7 @@ pub(super) fn open(
         },
         tx,
     );
+    store.use_preferences_in(config.desktop.clone());
     store.load_titles(&config.desktop.join("titles"));
     Ok(store)
 }

@@ -156,11 +156,29 @@ impl Store {
         &mut self,
         source: fn(crate::runtime::Runtime) -> Option<crate::runtime::Access>,
     ) {
-        self.start_mode = source;
+        self.start_mode = Some(source);
+    }
+    /// Read the saved Desktop preferences from `dir` instead of the Desktop
+    /// state directory named by the process environment. A host passes the
+    /// directory it was configured with.
+    pub fn use_preferences_in(&mut self, dir: std::path::PathBuf) {
+        self.preferences = Some(dir);
+    }
+    /// The saved Desktop preferences this store follows.
+    pub(crate) fn preferences(&self) -> std::io::Result<crate::desktop_behavior::Snapshot> {
+        match &self.preferences {
+            Some(dir) => crate::desktop_behavior::read_in(dir),
+            None => crate::desktop_behavior::read(),
+        }
     }
     /// The start mode for a new session nobody chose a mode for.
     pub(crate) fn start_mode(&self) -> Option<crate::runtime::Access> {
-        (self.start_mode)(self.profile.route.runtime)
+        let runtime = self.profile.route.runtime;
+        match (self.start_mode, &self.preferences) {
+            (Some(source), _) => source(runtime),
+            (None, Some(dir)) => crate::desktop_behavior::start_mode_in(dir, runtime),
+            (None, None) => crate::desktop_behavior::start_mode(runtime),
+        }
     }
     pub fn next_access(&self) -> Option<crate::codex::access::Access> {
         // The host's published next mode is authoritative, even when its

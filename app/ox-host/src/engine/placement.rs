@@ -89,14 +89,19 @@ impl Engine {
                 start.checkout = Some(project.clone());
             }
             let (selector, prefer_parent) = place(&parent_project, &mut start, rules.as_ref())?;
-            let level = level.unwrap_or_else(crate::workers::terminal_ceiling);
+            let terminal = self.terminal_ceiling();
+            let level = level.unwrap_or(terminal);
             let level = max.map_or(level, |m| level.min(m));
             if external
                 && start.mode_request() == ox_desk_core::modes::ModeRequest::Inherit
                 && (selector != "parent" || start.needs.is_some())
             {
-                let resolved =
-                    crate::workers::grant(None, true, start.mode_request(), start.runtime)?;
+                let resolved = crate::workers::grant(
+                    None,
+                    Some(terminal),
+                    start.mode_request(),
+                    start.runtime,
+                )?;
                 start.permission = Some(ox_desk_core::modes::ModeRequest::Level(resolved.level));
             }
             Ok((project, selector, level, prefer_parent))

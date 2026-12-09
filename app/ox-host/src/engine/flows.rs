@@ -576,7 +576,8 @@ impl Engine {
         if start.mode != modes::ModeRequest::Inherit {
             return None;
         }
-        (self.saved_start)(start.runtime)
+        // The operator's saved start mode for new sessions of that runtime.
+        ox_desk_core::desktop_behavior::start_mode_in(&self.config.desktop, start.runtime)
             .filter(|&access| modes::Level::of(start.runtime, access).is_some())
     }
 

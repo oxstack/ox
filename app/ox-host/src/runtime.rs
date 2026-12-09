@@ -80,7 +80,12 @@ static CATALOG: std::sync::Mutex<CatalogCache> = std::sync::Mutex::new(CatalogCa
 pub(crate) struct RuntimeConfig {
     pub ox: PathBuf,
     pub path: OsString,
+    /// The Desktop state directory: shared preferences, workspace and titles.
     pub(crate) desktop: PathBuf,
+    /// The operator's home directory, for `~` in paths a client sends.
+    pub(crate) home: Option<PathBuf>,
+    /// Where Codex keeps its configuration, including OX's `codeox.toml`.
+    pub(crate) codex_home: Option<PathBuf>,
 }
 impl RuntimeConfig {
     pub(crate) fn discover() -> io::Result<Self> {
@@ -124,7 +129,7 @@ impl RuntimeConfig {
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
             .or_else(|| {
-                home.map(|p| {
+                home.as_ref().map(|p| {
                     p.join(if cfg!(target_os = "macos") {
                         "Library/Application Support"
                     } else {
@@ -133,10 +138,15 @@ impl RuntimeConfig {
                 })
             })
             .ok_or_else(|| io::Error::other("No OX state directory"))?;
+        let codex_home = env::var_os("CODEX_HOME")
+            .map(PathBuf::from)
+            .or_else(|| home.as_ref().map(|h| h.join(".codex")));
         Ok(Self {
             ox,
             path: env::join_paths(paths).map_err(io::Error::other)?,
             desktop: base.join("ox/desktop"),
+            home,
+            codex_home,
         })
     }
     pub(crate) fn projects(&self) -> Vec<PathBuf> {
@@ -454,6 +464,7 @@ impl RuntimeConfig {
                 )
             }
         }?;
+        store.use_preferences_in(self.desktop.clone());
         if scope.route.runtime == Runtime::Antigravity {
             store.load_titles(&self.desktop.join("titles"));
             return Ok(store);
@@ -539,6 +550,8 @@ for line in sys.stdin:
             path: std::env::join_paths([dir, std::path::Path::new("/usr/bin"), "/bin".as_ref()])
                 .unwrap(),
             desktop: dir.join("state"),
+            home: None,
+            codex_home: None,
         }
     }
 
@@ -626,6 +639,8 @@ else: sys.exit("unsupported")
             path: std::env::join_paths([dir, std::path::Path::new("/usr/bin"), "/bin".as_ref()])
                 .unwrap(),
             desktop: dir.join("state"),
+            home: None,
+            codex_home: None,
         }
     }
 
@@ -736,6 +751,8 @@ else:
             ])
             .unwrap(),
             desktop: dir.path().join("state"),
+            home: None,
+            codex_home: None,
         };
         let inputs_a: RouteInputs = [Some((1, 2, 3, 4, 5, 6, 7)), None, None, None];
         let inputs_b: RouteInputs = [Some((1, 2, 4, 4, 5, 6, 7)), None, None, None];

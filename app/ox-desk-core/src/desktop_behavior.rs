@@ -126,7 +126,13 @@ fn snapshot(value: Value) -> io::Result<Snapshot> {
 /// the saved setting when it names a preset of that runtime, else `None`
 /// (the runtime's own configured default).
 pub fn start_mode(runtime: Runtime) -> Option<Access> {
-    let behavior = read().ok()?.behavior;
+    chosen_start(read().ok()?.behavior, runtime)
+}
+/// [`start_mode`] from the preferences in the Desktop state directory `dir`.
+pub fn start_mode_in(dir: &Path, runtime: Runtime) -> Option<Access> {
+    chosen_start(read_in(dir).ok()?.behavior, runtime)
+}
+fn chosen_start(behavior: Behavior, runtime: Runtime) -> Option<Access> {
     let chosen = match runtime {
         Runtime::Claude => behavior.claude_start,
         Runtime::Codex => behavior.codex_start,
@@ -140,6 +146,11 @@ pub fn revision(value: Behavior) -> String {
 }
 pub fn read() -> io::Result<Snapshot> {
     snapshot(document(&path()?)?)
+}
+/// The preferences saved in the Desktop state directory `dir`, for a caller
+/// that was given that directory instead of finding it in the environment.
+pub fn read_in(dir: &Path) -> io::Result<Snapshot> {
+    snapshot(document(&dir.join("preferences.json"))?)
 }
 pub fn write(expected: &str, next: Behavior) -> io::Result<Outcome> {
     write_at(&path()?, expected, next)
