@@ -258,8 +258,7 @@ fn older_fill(list: ListState, id: String, cx: &mut Context<Workbench>) -> AnyEl
     let workbench = cx.weak_entity();
     canvas(
         move |_, _, cx| {
-            if list.item_count() > 0
-                && list.viewport_bounds().size.height > px(0.)
+            if list.viewport_bounds().size.height > px(0.)
                 && list.max_offset_for_scrollbar().y <= px(0.)
             {
                 cx.defer(move |cx| {

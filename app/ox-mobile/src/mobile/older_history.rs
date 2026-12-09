@@ -112,12 +112,15 @@ impl Mobile {
     /// Rows that do not fill the screen cannot be scrolled, so no scroll asks
     /// for more. This runs after the list's prepaint has measured the rows it
     /// drew, and only while the last frame's rows fit and a page is available.
+    /// A page with no rows to show (a tail of records the transcript does not
+    /// render) has no list at all, so it loads the earlier page straight away.
     pub(super) fn older_history_fill(&self, owner: &str, cx: &Context<Self>) -> Option<AnyElement> {
         let transcript = self.store()?.transcript(owner)?;
+        let empty = transcript.is_empty();
         if !transcript.has_older()
             || transcript.is_loading()
             || self.older_pages.status(transcript) != OlderStatus::Idle
-            || self.list.max_offset_for_scrollbar().y > px(0.)
+            || (!empty && self.list.max_offset_for_scrollbar().y > px(0.))
         {
             return None;
         }
@@ -126,9 +129,9 @@ impl Mobile {
         Some(
             canvas(
                 move |_, _, cx| {
-                    if list.item_count() > 0
-                        && list.viewport_bounds().size.height > px(0.)
-                        && list.max_offset_for_scrollbar().y <= px(0.)
+                    if empty
+                        || (list.viewport_bounds().size.height > px(0.)
+                            && list.max_offset_for_scrollbar().y <= px(0.))
                     {
                         cx.defer(move |cx| {
                             let _ = mobile.update(cx, |app, cx| {

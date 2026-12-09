@@ -12886,8 +12886,15 @@ impl Mobile {
                     || "READY".to_owned(),
                     |player| format!("READY · PLAYER {player}"),
                 );
+                // A loaded page can have no rows to show and still have
+                // earlier history: load it, and show its progress here.
+                let older_fill = owner.and_then(|id| self.older_history_fill(id, cx));
+                let older_marker = owner.and_then(|id| self.older_history_marker(id, palette, cx));
                 view.child(
                     div()
+                        .relative()
+                        .children(older_fill)
+                        .children(older_marker)
                         .flex()
                         .flex_1()
                         .min_h_0()
