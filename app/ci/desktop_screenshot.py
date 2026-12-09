@@ -194,7 +194,10 @@ def run(desktop, state, project, steps, remote=None):
     stats = state / "probe" / "stats.sock"
     stats.parent.mkdir(mode=0o700, exist_ok=True)
     stats.unlink(missing_ok=True)
-    env = dict(os.environ, HOME=str(home), CODEX_HOME=str(home / ".codex"),
+    # Drop inherited OX_* overrides such as OX_HOST_SOCKET: they take
+    # precedence over HOME and would connect the window to the caller's host.
+    inherited = {k: v for k, v in os.environ.items() if not k.startswith("OX_")}
+    env = dict(inherited, HOME=str(home), CODEX_HOME=str(home / ".codex"),
                CLAUDE_CONFIG_DIR=str(home / ".claude"), XDG_CONFIG_HOME=str(home / "config"),
                XDG_STATE_HOME=str(home / "state"), XDG_DATA_HOME=str(home / "data"),
                XDG_CACHE_HOME=str(home / "cache"), OX_DESK_STATS_SOCKET=str(stats),
