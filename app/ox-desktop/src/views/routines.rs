@@ -1,5 +1,6 @@
 //! Desktop's host-owned routine library and editor.
 mod editor;
+mod tools;
 use crate::{
     appearance::{Palette, Step},
     kit::{button, choice_button, col, danger_button, micro_label, row, small},
@@ -64,6 +65,8 @@ pub(crate) fn open(
                     selected: None,
                     expanded_output: None,
                     draft: None,
+                    emit_form: None,
+                    webhook_form: None,
                     conflict: None,
                     busy: false,
                     request_epoch: 0,
@@ -88,6 +91,8 @@ enum ResultKind {
     Refresh,
     Changed { close_editor: bool },
     Preview(RoutineSchedule),
+    Emit,
+    Webhook(&'static str),
 }
 
 struct Library {
@@ -102,6 +107,8 @@ struct Library {
     selected: Option<String>,
     expanded_output: Option<String>,
     draft: Option<Draft>,
+    emit_form: Option<tools::EmitForm>,
+    webhook_form: Option<tools::WebhookForm>,
     conflict: Option<RoutineDefinition>,
     busy: bool,
     request_epoch: u64,
@@ -132,8 +139,12 @@ impl Library {
             loop {
                 cx.background_executor().timer(Duration::from_secs(8)).await;
                 let Ok(poll) = this.update_in(cx, |s, w, _| {
-                    (w.is_window_active() && !s.busy && s.draft.is_none())
-                        .then(|| (s.target.link.clone(), s.list_request(), s.request_epoch))
+                    (w.is_window_active()
+                        && !s.busy
+                        && s.draft.is_none()
+                        && s.emit_form.is_none()
+                        && s.webhook_form.is_none())
+                    .then(|| (s.target.link.clone(), s.list_request(), s.request_epoch))
                 }) else {
                     return;
                 };
@@ -146,7 +157,12 @@ impl Library {
                     .await;
                 if this
                     .update_in(cx, |s, w, cx| {
-                        if s.request_epoch == epoch && !s.busy && s.draft.is_none() {
+                        if s.request_epoch == epoch
+                            && !s.busy
+                            && s.draft.is_none()
+                            && s.emit_form.is_none()
+                            && s.webhook_form.is_none()
+                        {
                             let online =
                                 listing.as_ref().is_ok_and(|reply| !reply.owner.is_empty());
                             s.owner_online = online;
@@ -186,7 +202,7 @@ impl Library {
         self.notice = None;
         let link = self.target.link.clone();
         let list = self.list_request();
-        let changed = matches!(&kind, ResultKind::Changed { .. });
+        let changed = matches!(&kind, ResultKind::Changed { .. } | ResultKind::Emit);
         let task = cx.background_spawn(async move {
             let reply = link.routine(request)?;
             let listing = if changed && reply.error.is_none() {
@@ -257,6 +273,37 @@ impl Library {
                                     if let Some(draft) = &mut s.draft {
                                         draft.preview = Some((schedule, reply.next));
                                     }
+                                }
+                                ResultKind::Emit => {
+                                    s.emit_form = None;
+                                    s.notice = Some(if reply.runs.is_empty() {
+                                        "Event emitted (no routines matched).".into()
+                                    } else {
+                                        format!(
+                                            "Event emitted · {} run(s) queued.",
+                                            reply.runs.len()
+                                        )
+                                    });
+                                    if let Some(result) = listing {
+                                        match result {
+                                            Ok(list) if list.error.is_none() => {
+                                                s.take_listing(list);
+                                                s.refresh_history(w, cx);
+                                            }
+                                            Ok(list) => {
+                                                s.owner_online = !list.owner.is_empty();
+                                                s.error = list.error;
+                                            }
+                                            Err(error) => {
+                                                s.owner_online = false;
+                                                s.error = Some(error.to_string());
+                                            }
+                                        }
+                                    }
+                                }
+                                ResultKind::Webhook(message) => {
+                                    s.webhook_form = None;
+                                    s.notice = Some(message.into());
                                 }
                             }
                         }
@@ -1098,6 +1145,11 @@ impl Render for Library {
                     s.conflict = None;
                     s.error = None;
                     cx.notify();
+                } else if s.emit_form.is_some() || s.webhook_form.is_some() {
+                    s.emit_form = None;
+                    s.webhook_form = None;
+                    s.error = None;
+                    cx.notify();
                 } else {
                     w.remove_window();
                 }
@@ -1139,6 +1191,12 @@ impl Render for Library {
         if let Some(draft) = &self.draft {
             return screen.child(self.editor(draft, p, cx));
         }
+        if let Some(form) = &self.emit_form {
+            return screen.child(self.render_emit_panel(form, p, cx));
+        }
+        if let Some(form) = &self.webhook_form {
+            return screen.child(self.render_webhook_panel(form, p, cx));
+        }
         let compact = w.viewport_size().width < px(780.);
         screen
             .child(
@@ -1148,6 +1206,22 @@ impl Render for Library {
                     .gap_2()
                     .flex_wrap()
                     .child(small(p, host).flex_1().min_w_0())
+                    .child(button(
+                        p,
+                        "emit-routine-event",
+                        "Emit event",
+                        false,
+                        !self.busy && self.owner_online,
+                        cx.listener(|s, _, w, cx| s.open_emit_form(w, cx)),
+                    ))
+                    .child(button(
+                        p,
+                        "github-webhook-routines",
+                        "GitHub webhook",
+                        false,
+                        !self.busy && self.owner_online,
+                        cx.listener(|s, _, w, cx| s.open_webhook_form(w, cx)),
+                    ))
                     .child(button(
                         p,
                         "refresh-routines",

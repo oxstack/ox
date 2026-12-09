@@ -429,6 +429,12 @@ pub(crate) fn set_new_session(
     }
 }
 
+/// Trim an optional name for `Client::NewWorktree` (`ox/<name>`) and let the host normalize it.
+pub(crate) fn normalize_worktree_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
 fn repository(text: &str) -> Option<String> {
     Some(text.trim().to_owned()).filter(|r| !r.is_empty())
 }
@@ -1399,5 +1405,17 @@ mod tests {
             bad(|d| d.named = vec![("a".into(), "x".into()), (" a".into(), "y".into())])
                 .contains("two placement rules")
         );
+    }
+
+    #[test]
+    fn worktree_name_trims_blank_and_forwards_long_names_to_host() {
+        assert_eq!(normalize_worktree_name(""), None);
+        assert_eq!(normalize_worktree_name("   "), None);
+        assert_eq!(
+            normalize_worktree_name(" feature-login "),
+            Some("feature-login".into())
+        );
+        let long = "x".repeat(200);
+        assert_eq!(normalize_worktree_name(&long), Some(long));
     }
 }

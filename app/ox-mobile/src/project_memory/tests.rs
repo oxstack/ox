@@ -8,10 +8,14 @@ use serde_json::json;
 fn the_screen_sends_only_the_authenticated_projects_read_request() {
     assert_eq!(
         serde_json::to_value(Request::Read {
-            project: PathBuf::from("/srv/checkout"),
+            project: Some(PathBuf::from("/srv/checkout")),
         })
         .unwrap(),
         json!({"action": "read_project_memory", "project": "/srv/checkout"})
+    );
+    assert_eq!(
+        serde_json::to_value(Request::Read { project: None }).unwrap(),
+        json!({"action": "read_project_memory"})
     );
 }
 
@@ -19,8 +23,13 @@ fn the_screen_sends_only_the_authenticated_projects_read_request() {
 fn a_note_uses_the_existing_project_memory_request() {
     assert_eq!(
         serde_json::to_value(Request::Add {
-            project: PathBuf::from("/srv/checkout"),
+            project: Some(PathBuf::from("/srv/checkout")),
             text: "Run the checks in the staging account.".into(),
+            scope: None,
+            kind: None,
+            sensitivity: None,
+            pin: false,
+            tags: Vec::new(),
         })
         .unwrap(),
         json!({
@@ -29,6 +38,40 @@ fn a_note_uses_the_existing_project_memory_request() {
             "text": "Run the checks in the staging account.",
         })
     );
+}
+
+#[test]
+fn a_full_add_request_serializes_scope_kind_sensitivity_pin_and_tags() {
+    assert_eq!(
+        serde_json::to_value(Request::Add {
+            project: None,
+            text: "Use Claude subscription for confidential banking work.".into(),
+            scope: Some(ScopeChoice::Global.as_str().into()),
+            kind: Some(KindChoice::RoutingPolicy.as_str().into()),
+            sensitivity: Some(SensitivityChoice::LocalOnly.as_str().into()),
+            pin: true,
+            tags: parse_tags(" banking , policy , banking "),
+        })
+        .unwrap(),
+        json!({
+            "action": "add_project_memory",
+            "text": "Use Claude subscription for confidential banking work.",
+            "scope": "global",
+            "kind": "routing_policy",
+            "sensitivity": "local_only",
+            "pin": true,
+            "tags": ["banking", "policy"],
+        })
+    );
+    for scope in ScopeChoice::ALL {
+        assert!(!scope.as_str().is_empty() && !scope.label().is_empty());
+    }
+    for kind in KindChoice::ALL {
+        assert!(!kind.as_str().is_empty() && !kind.label().is_empty());
+    }
+    for sensitivity in SensitivityChoice::ALL {
+        assert!(!sensitivity.as_str().is_empty() && !sensitivity.label().is_empty());
+    }
 }
 
 #[test]
@@ -87,6 +130,7 @@ fn the_detail_line_labels_the_projection_like_the_browser_and_adds_kind() {
     let entry = Entry {
         text: "Use the sandbox account".into(),
         scope: "project".into(),
+        scope_value: Some("github.com/oxstack/ox".into()),
         kind: "preference".into(),
         sensitivity: "private".into(),
         pinned: true,
@@ -98,27 +142,66 @@ fn the_detail_line_labels_the_projection_like_the_browser_and_adds_kind() {
         "This project · preference · private · Pinned · Saved on this host"
     );
     assert_eq!(
+        entry.detail_for(true),
+        "Project · github.com/oxstack/ox · preference · private · Pinned · Saved on this host"
+    );
+    assert!(entry.matches_query(""));
+    assert!(entry.matches_query("sandbox"));
+    assert!(entry.matches_query("oxstack/ox"));
+    assert!(entry.matches_query("pinned"));
+    assert!(entry.matches_query("preference"));
+    assert!(!entry.matches_query("nonexistent"));
+    assert_eq!(
         Entry {
             scope: "global".into(),
+            scope_value: None,
             pinned: false,
             saved_here: false,
             ..entry.clone()
         }
-        .detail(),
+        .detail_for(true),
         "All projects · preference · private"
     );
+    let host_entry = Entry {
+        scope: "host".into(),
+        scope_value: Some("studio-mac".into()),
+        ..entry.clone()
+    };
     assert_eq!(
-        Entry {
-            scope: "host".into(),
-            ..entry.clone()
-        }
-        .detail(),
+        host_entry.detail(),
         "This host · preference · private · Pinned · Saved on this host"
+    );
+    assert_eq!(
+        host_entry.detail_for(true),
+        "Host · studio-mac · preference · private · Pinned · Saved on this host"
+    );
+    // Deserializing the host's all-scopes projection preserves scope_value.
+    let decoded: Entries = serde_json::from_value(json!({
+        "entries": [{
+            "text": "Keep deploys blue-green",
+            "scope": "project",
+            "scope_value": "github.com/acme/api",
+            "kind": "fact",
+            "sensitivity": "private",
+            "pinned": false,
+            "saved_here": true,
+        }]
+    }))
+    .unwrap();
+    assert_eq!(
+        decoded.entries[0].scope_value.as_deref(),
+        Some("github.com/acme/api")
+    );
+    assert!(
+        decoded.entries[0]
+            .detail_for(true)
+            .starts_with("Project · github.com/acme/api · ")
     );
     // A scope name a later host adds is shown as the host wrote it.
     assert_eq!(
         Entry {
             scope: "workspace".into(),
+            scope_value: None,
             sensitivity: "public".into(),
             pinned: false,
             saved_here: false,
@@ -159,7 +242,7 @@ fn edit_sends_the_exact_project_id_revision_and_draft() {
     assert_eq!(target.text, "Host note");
     assert_eq!(
         serde_json::to_value(Request::Edit {
-            project: "/srv/checkout".into(),
+            project: Some("/srv/checkout".into()),
             id: target.revision.id,
             expected_seq: target.revision.seq,
             text: "Edited\nproject note".into(),
@@ -200,7 +283,7 @@ fn old_replies_and_ambiguous_rows_have_no_edit_target_while_all_host_entries_do(
 fn pin_and_forget_serialize_the_host_memory_actions() {
     assert_eq!(
         serde_json::to_value(Request::Pin {
-            project: "/srv/checkout".into(),
+            project: Some("/srv/checkout".into()),
             id: "note-1".into(),
             pin: true,
         })
@@ -209,11 +292,20 @@ fn pin_and_forget_serialize_the_host_memory_actions() {
     );
     assert_eq!(
         serde_json::to_value(Request::Forget {
-            project: "/srv/checkout".into(),
+            project: Some("/srv/checkout".into()),
             id: "note-1".into(),
         })
         .unwrap(),
         json!({"action": "forget_project_memory", "project": "/srv/checkout", "id": "note-1"})
+    );
+    assert_eq!(
+        serde_json::to_value(Request::Pin {
+            project: None,
+            id: "note-1".into(),
+            pin: false,
+        })
+        .unwrap(),
+        json!({"action": "pin_project_memory", "id": "note-1", "pin": false})
     );
 }
 

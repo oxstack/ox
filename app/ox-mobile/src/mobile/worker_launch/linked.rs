@@ -565,6 +565,7 @@ impl Mobile {
                         ))
                     }),
             )
+            .child(self.worker_options_card(form, &choice.route, cx))
             .child(
                 arcade::card(p)
                     .border_color(rgb(p.accent))

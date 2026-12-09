@@ -173,9 +173,33 @@ pub fn run_remote(host: &SavedHost, op: Operation) -> Result<Report, String> {
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoryScopeChoice {
+    Project,
+    Global,
+    Host,
+}
+
+impl MemoryScopeChoice {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Project => "project",
+            Self::Global => "global",
+            Self::Host => "host",
+        }
+    }
+}
+
 pub enum MemoryAction {
     Reload,
-    Add(String),
+    Add {
+        text: String,
+        scope: MemoryScopeChoice,
+        kind: ox_memory::Kind,
+        sensitivity: ox_memory::Sensitivity,
+        pin: bool,
+        tags: Vec<String>,
+    },
     Edit {
         previous: ox_memory::MemoryEntry,
         text: String,
@@ -228,40 +252,52 @@ struct RemoteMemoryEdit {
 
 pub fn memory(
     host: &SavedHost,
-    project: &std::path::Path,
+    project: Option<&std::path::Path>,
     action: MemoryAction,
 ) -> Result<(String, Vec<ox_memory::MemoryEntry>), String> {
     use ox_memory::{Kind, MemoryEntry, Scope, Sensitivity};
 
-    let body = match action {
+    let mut body = match action {
         MemoryAction::Reload => json!({
             "action": "read_project_memory",
-            "project": project,
         }),
-        MemoryAction::Add(text) => json!({
+        MemoryAction::Add {
+            text,
+            scope,
+            kind,
+            sensitivity,
+            pin,
+            tags,
+        } => json!({
             "action": "add_project_memory",
-            "project": project,
             "text": text,
+            "scope": scope.as_str(),
+            "kind": kind.as_str(),
+            "sensitivity": sensitivity.as_str(),
+            "pin": pin,
+            "tags": tags,
         }),
         MemoryAction::Edit { previous, text } => json!({
             "action": "edit_project_memory",
-            "project": project,
             "id": previous.id,
             "expected_seq": previous.seq,
             "text": text,
         }),
         MemoryAction::Pin(entry) => json!({
             "action": "pin_project_memory",
-            "project": project,
             "id": entry.id,
             "pin": !entry.pin,
         }),
         MemoryAction::Forget(id) => json!({
             "action": "forget_project_memory",
-            "project": project,
             "id": id,
         }),
     };
+    if let Some(project) = project
+        && let Some(map) = body.as_object_mut()
+    {
+        map.insert("project".into(), json!(project));
+    }
     let raw = host.settings(body).map_err(|e| e.to_string())?;
     let reply: RemoteMemoryReply = serde_json::from_value(raw).map_err(|e| e.to_string())?;
     if let Some(error) = reply.error {

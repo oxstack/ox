@@ -756,6 +756,31 @@ fn kind(class: DeviceClass) -> &'static str {
         DeviceClass::Host => "Worker host",
     }
 }
+/// Preset choices for operator pairing inactivity expiry.
+const PAIRING_EXPIRY_PRESETS: [(Option<u32>, &str); 3] = [
+    (Some(30), "30 days"),
+    (Some(90), "90 days"),
+    (None, "Never"),
+];
+
+fn pairing_expiry_summary(days: Option<u32>) -> String {
+    match days {
+        Some(days)
+            if !PAIRING_EXPIRY_PRESETS
+                .iter()
+                .any(|(preset, _)| *preset == Some(days)) =>
+        {
+            format!(
+                "Currently {days} days. Unused phone and desktop pairings expire after inactivity; worker host links are unaffected."
+            )
+        }
+        Some(days) => format!(
+            "Unused phone and desktop pairings expire after {days} days of inactivity. Worker host links are unaffected."
+        ),
+        None => "Phone and desktop pairings stay active until you revoke them.".into(),
+    }
+}
+
 /// What an invitation lets its holder become, in words.
 fn granted(grants: Grants) -> String {
     let mut parts = Vec::new();
@@ -1013,6 +1038,38 @@ impl Render for Remote {
                 view = view.child(self.pending(p, index, pending, cx));
             }
         }
+        let expiry_days = host.pairing_expiry_days;
+        let mut expiry_row = div()
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .items_center()
+            .child("Pairing inactivity expiry");
+        for (index, (preset, label)) in PAIRING_EXPIRY_PRESETS.into_iter().enumerate() {
+            expiry_row = expiry_row.child(crate::kit::choice_button(
+                p,
+                ("remote-pairing-expiry", index),
+                label,
+                expiry_days == preset,
+                !self.busy,
+                cx.listener(move |s, _, _, cx| {
+                    if s.report
+                        .as_ref()
+                        .is_some_and(|r| r.access.host.pairing_expiry_days != preset)
+                    {
+                        s.submit(Operation::PairingExpiry(preset), cx);
+                    }
+                }),
+            ));
+        }
+        view = view.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(expiry_row)
+                .child(Self::note(p, pairing_expiry_summary(expiry_days))),
+        );
         if !host.devices.is_empty() {
             view = view.child(Self::section(p, "Paired devices"));
         }
@@ -1038,5 +1095,12 @@ mod tests {
             }),
             "This invitation adds a device with terminal access and a worker host."
         );
+    }
+
+    #[::core::prelude::v1::test]
+    fn pairing_expiry_summary_describes_preset_custom_and_never() {
+        assert!(pairing_expiry_summary(Some(30)).contains("30 days"));
+        assert!(pairing_expiry_summary(Some(14)).contains("Currently 14 days"));
+        assert!(pairing_expiry_summary(None).contains("until you revoke them"));
     }
 }

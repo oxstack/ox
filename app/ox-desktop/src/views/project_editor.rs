@@ -93,6 +93,8 @@ struct Editor {
     creating: bool,
     /// The repository's worktrees, and what each holds.
     worktrees: Vec<ox_desk_core::host_protocol::WorktreeInfo>,
+    /// Optional name for creating a new worktree (`ox/<name>`).
+    worktree_name: Entity<InputState>,
     /// Why the listing failed; cleared by the next successful listing.
     worktrees_error: Option<String>,
     /// Why the last removal failed; kept until the next removal, so the reload
@@ -108,6 +110,12 @@ struct Editor {
     busy: bool,
     error: Option<String>,
     saved: Saved,
+}
+
+/// Trim an optional worktree name and delegate slug normalization and truncation to the host.
+fn normalize_worktree_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
 fn level_label(level: Level) -> &'static str {
@@ -198,6 +206,7 @@ impl Editor {
             busy: false,
             error: None,
             worktrees: Vec::new(),
+            worktree_name: field("", "Optional name (creates ox/<name>)", w, cx),
             worktrees_error: None,
             worktree_action_error: None,
             confirming: None,
@@ -236,6 +245,39 @@ impl Editor {
             });
         })
         .detach();
+    }
+
+    fn create_worktree(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(source) = self.source() else {
+            return;
+        };
+        if self.busy {
+            return;
+        }
+        let raw = self.worktree_name.read(cx).value().to_string();
+        let name = normalize_worktree_name(&raw);
+        self.busy = true;
+        self.confirming = None;
+        self.worktree_action_error = None;
+        let link = self.target.link.clone();
+        let task = cx.background_spawn(async move { link.new_worktree(&source, name.as_deref()) });
+        cx.spawn_in(w, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |s, w, cx| {
+                s.busy = false;
+                match result {
+                    Ok(_) => {
+                        s.worktree_name
+                            .update(cx, |input, cx| input.set_value("", w, cx));
+                    }
+                    Err(e) => s.worktree_action_error = Some(e.to_string()),
+                }
+                s.reload_worktrees(w, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     fn remove_worktree(
@@ -689,14 +731,27 @@ impl Render for Editor {
                     "A worktree starts from HEAD on a branch ox/… under .worktrees/. Uncommitted changes are not copied into it.",
                 ));
             let linked: Vec<_> = self.worktrees.iter().filter(|w| !w.main).cloned().collect();
+            panel = panel
+                .child(crate::preferences::layout::section(p, "Worktrees"))
+                .child(
+                    row()
+                        .gap_2()
+                        .items_center()
+                        .child(div().flex_1().min_w_0().child(input(&self.worktree_name)))
+                        .child(button(
+                            p,
+                            "worktree-create",
+                            "New worktree",
+                            false,
+                            !self.busy && self.source().is_some(),
+                            cx.listener(|s, _, w, cx| s.create_worktree(w, cx)),
+                        )),
+                );
             if let Some(error) = &self.worktree_action_error {
                 panel = panel.child(div().text_color(rgb(p.error)).child(error.clone()));
             }
             if let Some(error) = &self.worktrees_error {
                 panel = panel.child(div().text_color(rgb(p.error)).child(error.clone()));
-            }
-            if !linked.is_empty() {
-                panel = panel.child(crate::preferences::layout::section(p, "Worktrees"));
             }
             for worktree in linked {
                 let name = worktree
@@ -963,4 +1018,21 @@ pub(crate) fn repair_notice(
         ));
     }
     col
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_worktree_name;
+
+    #[::core::prelude::v1::test]
+    fn worktree_name_trims_blank_and_forwards_long_names_to_host() {
+        assert_eq!(normalize_worktree_name(""), None);
+        assert_eq!(normalize_worktree_name("   "), None);
+        assert_eq!(
+            normalize_worktree_name(" fix-auth "),
+            Some("fix-auth".into())
+        );
+        let long = "a".repeat(200);
+        assert_eq!(normalize_worktree_name(&long), Some(long));
+    }
 }

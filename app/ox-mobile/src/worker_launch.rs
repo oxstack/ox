@@ -10,7 +10,68 @@ use ox_desk_core::{
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
+use std::path::PathBuf;
 use uuid::Uuid;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LaunchOptions {
+    pub checkout: Option<PathBuf>,
+    pub max_minutes: Option<u32>,
+    pub subscription_model: Option<String>,
+}
+
+pub(crate) fn supports_subscription_model(route: &Route) -> bool {
+    route.billing == Billing::Subscription
+        && matches!(route.runtime, Runtime::Claude | Runtime::Antigravity)
+}
+
+impl LaunchOptions {
+    pub(crate) fn parse(
+        checkout: &str,
+        max_minutes: &str,
+        subscription_model: &str,
+        route: &Route,
+    ) -> Result<Self, String> {
+        let checkout = checkout.trim();
+        let checkout = (!checkout.is_empty()).then(|| PathBuf::from(checkout));
+        let max_minutes = max_minutes.trim();
+        let max_minutes = if max_minutes.is_empty() {
+            None
+        } else {
+            let parsed = max_minutes
+                .parse::<u32>()
+                .ok()
+                .filter(|&minutes| (1..=7 * 24 * 60).contains(&minutes))
+                .ok_or_else(|| "Time limit must be between 1 and 10080 minutes.".to_owned())?;
+            Some(parsed)
+        };
+        let subscription_model = subscription_model.trim();
+        let subscription_model =
+            if subscription_model.is_empty() || !supports_subscription_model(route) {
+                None
+            } else {
+                Some(subscription_model.to_owned())
+            };
+        Ok(Self {
+            checkout,
+            max_minutes,
+            subscription_model,
+        })
+    }
+
+    pub(crate) fn apply(&self, start: &mut WorkerStart) -> Result<(), String> {
+        start.checkout.clone_from(&self.checkout);
+        start.max_minutes = self.max_minutes;
+        start.subscription_model = if start.model.is_none()
+            && matches!(start.runtime, Runtime::Claude | Runtime::Antigravity)
+        {
+            self.subscription_model.clone()
+        } else {
+            None
+        };
+        start.validate()
+    }
+}
 
 pub(crate) fn routes(configured: &[Route]) -> impl Iterator<Item = &Route> {
     configured
@@ -42,6 +103,7 @@ pub(crate) fn initial_placement<'a>(
         .or(linked.then_some(Placement::Linked))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn start(
     parent: &str,
     route: &Route,
@@ -51,10 +113,33 @@ pub(crate) fn start(
     permission: ModeRequest,
     yolo_confirmed: bool,
 ) -> Result<WorkerStart, String> {
+    start_with_options(
+        parent,
+        route,
+        configured,
+        task,
+        mode,
+        permission,
+        yolo_confirmed,
+        &LaunchOptions::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn start_with_options(
+    parent: &str,
+    route: &Route,
+    configured: &[Route],
+    task: &str,
+    mode: WorkerMode,
+    permission: ModeRequest,
+    yolo_confirmed: bool,
+    options: &LaunchOptions,
+) -> Result<WorkerStart, String> {
     if !routes(configured).any(|offered| offered == route) {
         return Err("Choose a worker route offered by this host.".into());
     }
-    build(
+    let mut start = build(
         "parent".into(),
         None,
         parent,
@@ -63,7 +148,9 @@ pub(crate) fn start(
         mode,
         permission,
         yolo_confirmed,
-    )
+    )?;
+    options.apply(&mut start)?;
+    Ok(start)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -485,12 +572,30 @@ impl Review {
         Some((self.request?, self.result.as_ref()?.as_ref().ok()?))
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn start(
         &self,
         choice: &Choice,
         parent: &str,
         task: &str,
         hardware_supported: bool,
+    ) -> Result<WorkerStart, String> {
+        self.start_with_options(
+            choice,
+            parent,
+            task,
+            hardware_supported,
+            &LaunchOptions::default(),
+        )
+    }
+
+    pub(crate) fn start_with_options(
+        &self,
+        choice: &Choice,
+        parent: &str,
+        task: &str,
+        hardware_supported: bool,
+        options: &LaunchOptions,
     ) -> Result<WorkerStart, String> {
         if self.needs.is_some() && !hardware_supported {
             return Err("Update the source host to launch with hardware requirements.".into());
@@ -528,8 +633,8 @@ impl Review {
         if let Target::Placement(rule) = &choice.target {
             start.host = None;
             start.placement = Some(rule.clone());
-            start.validate()?;
         }
+        options.apply(&mut start)?;
         Ok(start)
     }
 }
@@ -1344,5 +1449,79 @@ mod tests {
             json!({"job_id":4,"status":"running","worker_host":{"id":LINK}}),
         );
         assert_eq!(reply("request", host, &frame), Some(Reply::Unknown));
+    }
+
+    #[test]
+    fn launch_options_validate_checkout_time_limit_and_subscription_model() {
+        let claude = Runtime::Claude.route(None);
+        let codex = Route::CODEX_SUBSCRIPTION;
+        let api = Runtime::Claude.route(Some("openrouter/sonnet".into()));
+        let configured = [claude.clone(), codex.clone(), api.clone()];
+
+        let opts = LaunchOptions::parse(
+            " /srv/repo/.worktrees/fix ",
+            "120",
+            "claude-sonnet-4-6",
+            &claude,
+        )
+        .unwrap();
+        let started = start_with_options(
+            "parent",
+            &claude,
+            &configured,
+            "Run checks",
+            WorkerMode::Session,
+            ModeRequest::Inherit,
+            false,
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(
+            started.checkout.as_deref(),
+            Some(std::path::Path::new("/srv/repo/.worktrees/fix"))
+        );
+        assert_eq!(started.max_minutes, Some(120));
+        assert_eq!(
+            started.subscription_model.as_deref(),
+            Some("claude-sonnet-4-6")
+        );
+
+        for bad in ["0", "10081", "-1", "ten"] {
+            assert!(LaunchOptions::parse("", bad, "", &claude).is_err());
+        }
+        assert_eq!(
+            LaunchOptions::parse("", "10080", "", &claude)
+                .unwrap()
+                .max_minutes,
+            Some(10080)
+        );
+        // Codex and API-billed routes drop subscription_model cleanly.
+        assert_eq!(
+            LaunchOptions::parse("", "45", "claude-sonnet-4-6", &codex)
+                .unwrap()
+                .subscription_model,
+            None
+        );
+        assert_eq!(
+            LaunchOptions::parse("", "45", "claude-sonnet-4-6", &api)
+                .unwrap()
+                .subscription_model,
+            None
+        );
+        // Invalid subscription model ID fails validation on start.
+        let bad_model = LaunchOptions::parse("", "", "bad model!", &claude).unwrap();
+        assert!(
+            start_with_options(
+                "parent",
+                &claude,
+                &configured,
+                "Run checks",
+                WorkerMode::Session,
+                ModeRequest::Inherit,
+                false,
+                &bad_model,
+            )
+            .is_err()
+        );
     }
 }

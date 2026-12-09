@@ -15,7 +15,9 @@ use serde_json::json;
 use std::{io, time::Duration};
 
 mod editor;
+mod tools;
 use editor::Draft;
+use tools::{EmitForm, WebhookForm};
 
 #[derive(Default, PartialEq, Eq)]
 enum Page {
@@ -29,6 +31,8 @@ enum Page {
     Edit {
         routine: Option<String>,
     },
+    Emit,
+    Webhook,
 }
 
 enum Outcome {
@@ -40,6 +44,9 @@ enum Outcome {
     Recover,
     Cancel,
     Preview,
+    Emit,
+    WebhookConfigure,
+    WebhookDisable,
 }
 
 #[derive(Default)]
@@ -52,6 +59,8 @@ pub(super) struct Routines {
     owner_unavailable: bool,
     detail: Option<RoutineResponse>,
     draft: Option<Draft>,
+    emit_form: Option<EmitForm>,
+    webhook_form: Option<WebhookForm>,
     preview: Vec<i64>,
     preview_for: Option<RoutineSchedule>,
     error: Option<String>,
@@ -68,6 +77,8 @@ impl Routines {
             Page::Run { .. } => "Routine run",
             Page::Edit { routine: None } => "New routine",
             Page::Edit { .. } => "Edit routine",
+            Page::Emit => "Emit event",
+            Page::Webhook => "GitHub webhook",
         }
     }
 
@@ -121,6 +132,8 @@ impl Mobile {
         self.routines.project = project;
         self.routines.page = Page::List;
         self.routines.draft = None;
+        self.routines.emit_form = None;
+        self.routines.webhook_form = None;
         self.navigate(Screen::Routines, window, cx);
         self.refresh_routines(window, cx);
     }
@@ -156,11 +169,13 @@ impl Mobile {
         self.routines.error = None;
         self.routines.notice = None;
         self.routines.draft = None;
+        self.routines.emit_form = None;
+        self.routines.webhook_form = None;
         match &self.routines.page {
             Page::List => {
                 self.navigate(self.routines.destination(), window, cx);
             }
-            Page::Routine(_) | Page::Edit { routine: None } => {
+            Page::Routine(_) | Page::Edit { routine: None } | Page::Emit | Page::Webhook => {
                 self.routines.page = Page::List;
                 self.refresh_routines(window, cx);
             }
@@ -192,7 +207,7 @@ impl Mobile {
                 window,
                 cx,
             ),
-            Page::Edit { .. } => {}
+            Page::Edit { .. } | Page::Emit | Page::Webhook => {}
         }
     }
 
@@ -274,6 +289,24 @@ impl Mobile {
             }
             Outcome::Preview => {
                 state.preview = reply.next;
+            }
+            Outcome::Emit => {
+                if succeeded {
+                    state.emit_form = None;
+                    state.page = Page::List;
+                    self.refresh_routines(window, cx);
+                    self.routines.notice = Some("Event emitted on the host");
+                }
+            }
+            Outcome::WebhookConfigure | Outcome::WebhookDisable => {
+                if succeeded {
+                    state.notice = Some(match outcome {
+                        Outcome::WebhookConfigure => "GitHub webhook configured",
+                        _ => "GitHub webhook disabled",
+                    });
+                    state.webhook_form = None;
+                    state.page = Page::List;
+                }
             }
             Outcome::Save => {
                 if succeeded {
@@ -363,6 +396,8 @@ impl Mobile {
             Page::Routine(id) => self.routine_detail(id, palette, cx),
             Page::Run { routine, run } => self.routine_run(routine, run, palette, cx),
             Page::Edit { .. } => self.routine_editor(palette, cx),
+            Page::Emit => self.routine_emit_screen(palette, cx),
+            Page::Webhook => self.routine_webhook_screen(palette, cx),
         };
         let mut header = column();
         if let Some(error) = &state.error {
@@ -412,6 +447,8 @@ impl Mobile {
             Page::Routine(_) => "routine-detail-scroll",
             Page::Run { .. } => "routine-run-scroll",
             Page::Edit { .. } => "routine-editor-scroll",
+            Page::Emit => "routine-emit-scroll",
+            Page::Webhook => "routine-webhook-scroll",
         };
         scroll(id).child(header).child(body)
     }
@@ -452,6 +489,20 @@ impl Mobile {
                                 .disabled(busy || reply.is_none())
                                 .on_click(cx.listener(|app, _, window, cx| {
                                     app.edit_routine(None, window, cx);
+                                })),
+                        )
+                        .child(
+                            button("emit-routine-event", "Emit event")
+                                .disabled(busy || reply.is_none())
+                                .on_click(cx.listener(|app, _, window, cx| {
+                                    app.open_routine_emit(window, cx);
+                                })),
+                        )
+                        .child(
+                            button("github-webhook-routines", "GitHub webhook")
+                                .disabled(busy || reply.is_none())
+                                .on_click(cx.listener(|app, _, window, cx| {
+                                    app.open_routine_webhook(window, cx);
                                 })),
                         )
                         .child(

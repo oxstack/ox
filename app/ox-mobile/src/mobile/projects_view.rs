@@ -209,6 +209,7 @@ pub(super) struct ProjectsUi {
     /// The open project's worktrees, and a removal awaiting confirmation.
     worktrees: Vec<ox_desk_core::host_protocol::WorktreeInfo>,
     worktrees_for: Option<String>,
+    worktree_name: Option<Field>,
     /// Why the listing failed; cleared by the next successful listing.
     worktree_error: Option<String>,
     /// Why the last removal failed; kept until the next removal, so the reload
@@ -620,6 +621,50 @@ impl Mobile {
         request.detach();
     }
 
+    fn create_worktree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone().filter(|_| !self.busy) else {
+            return;
+        };
+        let Some(project) = self.projects_ui.open.clone() else {
+            return;
+        };
+        let Some(source) = self
+            .find_project(&project)
+            .and_then(|p| p.folders.first().cloned())
+        else {
+            return;
+        };
+        let raw = self
+            .projects_ui
+            .worktree_name
+            .as_ref()
+            .map(|field| field.text(cx))
+            .unwrap_or_default();
+        let name = defined::normalize_worktree_name(&raw);
+        self.projects_ui.confirming_worktree = None;
+        self.projects_ui.worktree_action_error = None;
+        self.busy = true;
+        window.blur(cx);
+        let task = cx.background_spawn(async move { remote::new_worktree(client, source, name) });
+        self.request = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                app.busy = false;
+                match result {
+                    Ok(_) => {
+                        if let Some(field) = app.projects_ui.worktree_name.as_ref() {
+                            field.set(String::new(), window, cx);
+                        }
+                    }
+                    Err(error) => app.projects_ui.worktree_action_error = Some(error.to_string()),
+                }
+                app.load_worktrees(project.clone(), window, cx);
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
     fn remove_worktree(
         &mut self,
         path: PathBuf,
@@ -671,12 +716,21 @@ impl Mobile {
             .filter(|w| !w.main)
             .cloned()
             .collect();
-        if linked.is_empty() && self.projects_ui.worktree_error.is_none() {
-            return None;
-        }
         let busy = self.busy;
+        let has_source = !project.folders.is_empty();
         let mut card =
             arcade::card(palette).child(arcade::eyebrow(palette, Tone::Muted, "WORKTREES", cx));
+        if let Some(field) = self.projects_ui.worktree_name.as_ref() {
+            card = card.child(field.view(cx)).child(
+                button("worktree-create", "New worktree")
+                    .w_full()
+                    .disabled(busy || !has_source)
+                    .on_click(cx.listener(|app, _, window, cx| {
+                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                        app.create_worktree(window, cx);
+                    })),
+            );
+        }
         if let Some(error) = &self.projects_ui.worktree_action_error {
             card = card.child(note(error.clone(), palette));
         }
@@ -781,7 +835,6 @@ impl Mobile {
             "The branch stays, so commits remain. Uncommitted and ignored files need Remove anyway.",
             palette,
         ));
-        let _ = project;
         Some(card)
     }
 
@@ -843,6 +896,12 @@ impl Mobile {
         };
         self.projects_ui.detail = Some(detail);
         self.projects_ui.rules = Some(rules);
+        self.projects_ui.worktree_name = Some(Field::new(
+            "Optional name (creates ox/<name>)",
+            "",
+            window,
+            cx,
+        ));
     }
 
     fn open_new_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2314,7 +2373,7 @@ impl Mobile {
         self.busy = true;
         self.error = None;
         let from = self.screen;
-        let task = cx.background_spawn(async move { remote::new_worktree(client, source) });
+        let task = cx.background_spawn(async move { remote::new_worktree(client, source, None) });
         self.request = Some(cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |app, window, cx| {

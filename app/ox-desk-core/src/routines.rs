@@ -272,3 +272,170 @@ pub struct RoutineAttempt {
     pub actual_model: Option<String>,
     pub reason: Option<String>,
 }
+
+/// Build a typed manual `RoutineRequest::Emit` from operator form fields.
+pub fn manual_event(
+    source: &str,
+    name: &str,
+    event_id: &str,
+    fallback_id: &str,
+    project: Option<String>,
+    payload_raw: &str,
+) -> Result<RoutineRequest, String> {
+    let source = source.trim();
+    if source.is_empty() {
+        return Err("Enter an event source.".into());
+    }
+    if source == "github" {
+        return Err("GitHub events require a verified workspace webhook delivery.".into());
+    }
+    if source == "ox.worker" {
+        return Err("OX publishes worker events from its own worker ledger.".into());
+    }
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("Enter an event name.".into());
+    }
+    let id = event_id.trim();
+    let id = if id.is_empty() {
+        fallback_id.to_owned()
+    } else {
+        id.to_owned()
+    };
+    let payload_trimmed = payload_raw.trim();
+    let payload: Value = if payload_trimmed.is_empty() {
+        serde_json::json!({})
+    } else {
+        serde_json::from_str(payload_trimmed)
+            .map_err(|_| "Payload must be valid JSON.".to_owned())?
+    };
+    Ok(RoutineRequest::Emit {
+        event: RoutineEvent {
+            source: source.to_owned(),
+            name: name.to_owned(),
+            id,
+            project,
+            payload,
+        },
+    })
+}
+
+/// Build a typed `RoutineRequest::GithubWebhook` configure request from operator form fields.
+pub fn github_webhook_configure(
+    project: Option<&str>,
+    repository: &str,
+    secret: &str,
+) -> Result<RoutineRequest, String> {
+    let project = project
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| "Choose a registered project for the GitHub webhook.".to_owned())?;
+    let repository = repository.trim();
+    let Some((owner, repo)) = repository.split_once('/') else {
+        return Err("Enter the GitHub repository as OWNER/REPO.".into());
+    };
+    if ![owner, repo].into_iter().all(|part| {
+        !part.is_empty()
+            && part
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+    }) {
+        return Err("Enter the GitHub repository as OWNER/REPO.".into());
+    }
+    if secret.is_empty() {
+        return Err("Enter the webhook signing secret.".into());
+    }
+    Ok(RoutineRequest::GithubWebhook {
+        request: GithubWebhookRequest::Configure {
+            project: project.to_owned(),
+            repository: repository.to_owned(),
+            secret: GithubWebhookSecret(secret.to_owned()),
+        },
+    })
+}
+
+/// Build a typed `RoutineRequest::GithubWebhook` disable request for a registered project.
+pub fn github_webhook_disable(project: Option<&str>) -> Result<RoutineRequest, String> {
+    let project = project
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| "Choose a registered project to disable its GitHub webhook.".to_owned())?;
+    Ok(RoutineRequest::GithubWebhook {
+        request: GithubWebhookRequest::Disable {
+            project: project.to_owned(),
+        },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manual_event_validates_source_name_and_json_payload() {
+        let req = manual_event(
+            " workspace-monitor ",
+            " memory.high ",
+            "",
+            "manual-123",
+            Some("proj-1".into()),
+            r#"{"used_mib": 4096}"#,
+        )
+        .unwrap();
+        match req {
+            RoutineRequest::Emit { event } => {
+                assert_eq!(event.source, "workspace-monitor");
+                assert_eq!(event.name, "memory.high");
+                assert_eq!(event.id, "manual-123");
+                assert_eq!(event.project.as_deref(), Some("proj-1"));
+                assert_eq!(event.payload, serde_json::json!({"used_mib": 4096}));
+            }
+            other => panic!("unexpected request: {other:?}"),
+        }
+
+        let blank_payload = manual_event("ci", "done", "evt-1", "fallback", None, "  ").unwrap();
+        match blank_payload {
+            RoutineRequest::Emit { event } => {
+                assert_eq!(event.id, "evt-1");
+                assert_eq!(event.payload, serde_json::json!({}));
+            }
+            other => panic!("unexpected request: {other:?}"),
+        }
+
+        assert!(manual_event("", "done", "", "f", None, "").is_err());
+        assert!(manual_event("github", "check_run", "", "f", None, "").is_err());
+        assert!(manual_event("ox.worker", "done", "", "f", None, "").is_err());
+        assert!(manual_event("ci", "", "", "f", None, "").is_err());
+        assert!(manual_event("ci", "done", "", "f", None, "{bad").is_err());
+    }
+
+    #[test]
+    fn github_webhook_builders_validate_project_repo_and_secret() {
+        let req = github_webhook_configure(Some("proj-1"), "oxstack/ox", "top-secret").unwrap();
+        assert_eq!(
+            req,
+            RoutineRequest::GithubWebhook {
+                request: GithubWebhookRequest::Configure {
+                    project: "proj-1".into(),
+                    repository: "oxstack/ox".into(),
+                    secret: GithubWebhookSecret("top-secret".into()),
+                }
+            }
+        );
+        assert!(github_webhook_configure(None, "oxstack/ox", "s").is_err());
+        assert!(github_webhook_configure(Some("proj-1"), "invalid", "s").is_err());
+        assert!(github_webhook_configure(Some("proj-1"), "owner/bad repo", "s").is_err());
+        assert!(github_webhook_configure(Some("proj-1"), "oxstack/ox", "").is_err());
+
+        let disable = github_webhook_disable(Some("proj-1")).unwrap();
+        assert_eq!(
+            disable,
+            RoutineRequest::GithubWebhook {
+                request: GithubWebhookRequest::Disable {
+                    project: "proj-1".into(),
+                }
+            }
+        );
+        assert!(github_webhook_disable(None).is_err());
+    }
+}

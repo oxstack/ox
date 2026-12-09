@@ -2,11 +2,11 @@
 use super::forms;
 use crate::{
     appearance::{Palette, Step},
-    kit::{button, col, row, small},
+    kit::{button, choice_button, col, danger_button, row, small},
     platform::{
         HostLink,
         hosts::SavedHost,
-        remote::{self, MemoryAction},
+        remote::{self, MemoryAction, MemoryScopeChoice},
     },
 };
 use gpui::{prelude::FluentBuilder, *};
@@ -17,9 +17,15 @@ use std::path::PathBuf;
 pub(super) struct Library {
     link: HostLink,
     project: PathBuf,
+    all_scopes: bool,
     entries: Vec<MemoryEntry>,
     host: String,
     text: Entity<InputState>,
+    tags: Entity<InputState>,
+    scope: MemoryScopeChoice,
+    kind: Kind,
+    sensitivity: Sensitivity,
+    pin: bool,
     filter: Entity<InputState>,
     editing: Option<MemoryEntry>,
     loading: bool,
@@ -28,10 +34,77 @@ pub(super) struct Library {
 
 enum Change {
     Reload,
-    Add(String),
-    Edit { previous: MemoryEntry, text: String },
+    Add {
+        text: String,
+        scope: MemoryScopeChoice,
+        kind: Kind,
+        sensitivity: Sensitivity,
+        pin: bool,
+        tags: Vec<String>,
+    },
+    Edit {
+        previous: MemoryEntry,
+        text: String,
+    },
     Pin(MemoryEntry),
     Forget(String),
+}
+
+pub(crate) fn parse_tags(raw: &str) -> Vec<String> {
+    let mut tags = Vec::new();
+    for part in raw.split(',') {
+        let tag = part.trim();
+        if !tag.is_empty() && !tags.iter().any(|existing: &String| existing == tag) {
+            tags.push(tag.to_owned());
+        }
+    }
+    tags
+}
+
+fn kind_label(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Preference => "Preference",
+        Kind::Fact => "Fact",
+        Kind::RoutingPolicy => "Routing policy",
+    }
+}
+
+fn sensitivity_label(sensitivity: Sensitivity) -> &'static str {
+    match sensitivity {
+        Sensitivity::Private => "Private",
+        Sensitivity::Public => "Public",
+        Sensitivity::LocalOnly => "Local only",
+    }
+}
+
+fn scope_choice_label(scope: MemoryScopeChoice) -> &'static str {
+    match scope {
+        MemoryScopeChoice::Project => "Project",
+        MemoryScopeChoice::Global => "Global",
+        MemoryScopeChoice::Host => "Host",
+    }
+}
+
+fn entry_matches_query(entry: &MemoryEntry, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let scope_text = match &entry.scope {
+        Scope::Global => "all projects global",
+        Scope::Project(_) => "this project",
+        Scope::Host(_) => "this host",
+    };
+    entry.text.to_lowercase().contains(needle)
+        || entry
+            .tags
+            .iter()
+            .any(|tag| tag.to_lowercase().contains(needle))
+        || kind_label(entry.kind).to_lowercase().contains(needle)
+        || entry.kind.as_str().contains(needle)
+        || sensitivity_label(entry.sensitivity)
+            .to_lowercase()
+            .contains(needle)
+        || scope_text.contains(needle)
 }
 
 impl Change {
@@ -39,31 +112,77 @@ impl Change {
         self,
         remote: Option<SavedHost>,
         project: PathBuf,
+        all_scopes: bool,
     ) -> Result<(String, Vec<MemoryEntry>), String> {
         if let Some(host) = remote {
+            let reload_all_after_add = all_scopes
+                && matches!(
+                    &self,
+                    Self::Add {
+                        scope: MemoryScopeChoice::Project,
+                        ..
+                    }
+                );
+            let request_project = if all_scopes && !reload_all_after_add {
+                None
+            } else {
+                Some(project.as_path())
+            };
             let action = match self {
                 Self::Reload => MemoryAction::Reload,
-                Self::Add(text) => MemoryAction::Add(text),
+                Self::Add {
+                    text,
+                    scope,
+                    kind,
+                    sensitivity,
+                    pin,
+                    tags,
+                } => MemoryAction::Add {
+                    text,
+                    scope,
+                    kind,
+                    sensitivity,
+                    pin,
+                    tags,
+                },
                 Self::Edit { previous, text } => MemoryAction::Edit { previous, text },
                 Self::Pin(entry) => MemoryAction::Pin(entry),
                 Self::Forget(id) => MemoryAction::Forget(id),
             };
-            return remote::memory(&host, &project, action);
+            let result = remote::memory(&host, request_project, action)?;
+            if reload_all_after_add {
+                return remote::memory(&host, None, MemoryAction::Reload);
+            }
+            return Ok(result);
         }
         let store = MemoryStore::open_default().map_err(|e| e.to_string())?;
         let host = ox_memory::default_host_id();
         match self {
             Self::Reload => {}
-            Self::Add(text) => {
+            Self::Add {
+                text,
+                scope,
+                kind,
+                sensitivity,
+                pin,
+                tags,
+            } => {
+                let target_scope = match scope {
+                    MemoryScopeChoice::Project => {
+                        Scope::Project(ox_memory::canonical_project_id(&project))
+                    }
+                    MemoryScopeChoice::Global => Scope::Global,
+                    MemoryScopeChoice::Host => Scope::Host(host.clone()),
+                };
                 store
                     .upsert(NewMemory {
                         id: None,
-                        scope: Scope::Project(ox_memory::canonical_project_id(&project)),
-                        kind: Kind::Preference,
-                        sensitivity: Sensitivity::Private,
+                        scope: target_scope,
+                        kind,
+                        sensitivity,
                         text,
-                        tags: Vec::new(),
-                        pin: false,
+                        tags,
+                        pin,
                         source_host: host.clone(),
                     })
                     .map_err(|e| e.to_string())?;
@@ -82,9 +201,15 @@ impl Change {
                 store.forget(&id, &host).map_err(|e| e.to_string())?;
             }
         }
-        let entries = store
-            .list_for_project(&project, &host, Sensitivity::LocalOnly)
-            .map_err(|e| e.to_string())?;
+        let entries = if all_scopes {
+            store
+                .list(None, None, Sensitivity::LocalOnly)
+                .map_err(|e| e.to_string())?
+        } else {
+            store
+                .list_for_project(&project, &host, Sensitivity::LocalOnly)
+                .map_err(|e| e.to_string())?
+        };
         Ok((host, entries))
     }
 }
@@ -96,11 +221,12 @@ impl Library {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let filter = forms::input("", "Find a saved memory", window, cx);
+        let filter = forms::input("", "Find a saved memory by text, tag, or kind", window, cx);
         cx.observe(&filter, |_, _, cx| cx.notify()).detach();
         let mut this = Self {
             link,
             project,
+            all_scopes: false,
             entries: Vec::new(),
             host: String::new(),
             text: forms::input(
@@ -109,6 +235,11 @@ impl Library {
                 window,
                 cx,
             ),
+            tags: forms::input("", "Tags, comma-separated (optional)", window, cx),
+            scope: MemoryScopeChoice::Project,
+            kind: Kind::Preference,
+            sensitivity: Sensitivity::Private,
+            pin: false,
             filter,
             editing: None,
             loading: false,
@@ -118,20 +249,30 @@ impl Library {
         this
     }
 
+    fn set_all_scopes(&mut self, all_scopes: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.all_scopes == all_scopes || self.loading {
+            return;
+        }
+        self.all_scopes = all_scopes;
+        self.change(Change::Reload, window, cx);
+    }
+
     fn change(&mut self, change: Change, window: &mut Window, cx: &mut Context<Self>) {
         if self.loading {
             return;
         }
         self.loading = true;
         self.error = None;
-        let reset = matches!(&change, Change::Add(_) | Change::Edit { .. });
+        let reset = matches!(&change, Change::Add { .. } | Change::Edit { .. });
+        let added = matches!(&change, Change::Add { .. });
         let project = self.project.clone();
+        let all_scopes = self.all_scopes;
         let remote = self.link.remote().cloned();
         cx.notify();
         cx.spawn_in(window, async move |view, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { change.apply(remote, project) })
+                .spawn(async move { change.apply(remote, project, all_scopes) })
                 .await;
             let _ = view.update_in(cx, |s, window, cx| {
                 s.loading = false;
@@ -142,6 +283,11 @@ impl Library {
                             s.editing = None;
                             s.text
                                 .update(cx, |input, cx| input.set_value("", window, cx));
+                            if added {
+                                s.tags
+                                    .update(cx, |input, cx| input.set_value("", window, cx));
+                                s.pin = false;
+                            }
                         } else if let Some(editing) = &s.editing {
                             match entries.iter().find(|entry| entry.id == editing.id) {
                                 Some(latest) if latest.seq != editing.seq => {
@@ -181,33 +327,209 @@ impl Render for Library {
             .map_or_else(|| "this computer".to_owned(), |h| h.name.clone());
         let editing = self.editing.is_some();
         let needle = self.filter.read(cx).value().trim().to_lowercase();
-        let mut view = col().gap_3()
-            .child(row().flex_wrap().justify_between().items_center()
-                .child(div().text_size(p.text(Step::Title)).child("OX Memory"))
-                .child(button(p, "memory-reload", "Refresh", false, !self.loading,
-                    cx.listener(|s, _, window, cx| s.change(Change::Reload, window, cx)))))
-            .child(small(p, format!("{} and shared memories on {}", project, host_label)))
-            .child(small(p, "Pin a note to make it eligible for new sessions. Agents can recall other saved memories as needed."))
-            .child(div().mt_1().child(if editing { "Edit memory" } else { "Add a project preference" }))
-            .child(Input::new(&self.text).disabled(self.loading))
-            .child(row().gap_2()
-                .child(button(p, "memory-save", if editing { "Save changes" } else { "Save for this project" },
-                    true, !self.loading, cx.listener(|s, _, window, cx| {
-                        let text = s.text.read(cx).value().trim().to_owned();
-                        if text.is_empty() {
-                            s.error = Some("Enter a preference to save.".into());
-                            cx.notify();
-                            return;
-                        }
-                        let change = s.editing.clone().map_or_else(|| Change::Add(text.clone()), |previous| Change::Edit { previous, text: text.clone() });
-                        s.change(change, window, cx);
-                    })))
-                .when(editing, |r| r.child(button(p, "memory-cancel", "Cancel", false, !self.loading,
-                    cx.listener(|s, _, window, cx| {
-                        s.editing = None;
-                        s.text.update(cx, |input, cx| input.set_value("", window, cx));
+        let scope_controls = row()
+            .flex_wrap()
+            .gap_2()
+            .child(choice_button(
+                p,
+                "memory-view-project",
+                "Current project",
+                !self.all_scopes,
+                !self.loading,
+                cx.listener(|s, _, window, cx| s.set_all_scopes(false, window, cx)),
+            ))
+            .child(choice_button(
+                p,
+                "memory-view-all",
+                "All scopes",
+                self.all_scopes,
+                !self.loading,
+                cx.listener(|s, _, window, cx| s.set_all_scopes(true, window, cx)),
+            ));
+        let mut view = col()
+            .gap_3()
+            .child(
+                row()
+                    .flex_wrap()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .child(div().text_size(p.text(Step::Title)).child("OX Memory"))
+                    .child(
+                        row()
+                            .flex_wrap()
+                            .gap_2()
+                            .items_center()
+                            .child(scope_controls)
+                            .child(button(
+                                p,
+                                "memory-reload",
+                                "Refresh",
+                                false,
+                                !self.loading,
+                                cx.listener(|s, _, window, cx| {
+                                    s.change(Change::Reload, window, cx)
+                                }),
+                            )),
+                    ),
+            )
+            .child(small(
+                p,
+                if self.all_scopes {
+                    format!("All global, host, and project memories on {host_label}")
+                } else {
+                    format!("{project} and shared memories on {host_label}")
+                },
+            ))
+            .child(small(
+                p,
+                "Pin a note to make it eligible for new sessions. Agents can recall other saved memories as needed.",
+            ))
+            .child(div().mt_1().child(if editing {
+                "Edit memory"
+            } else {
+                "Add memory"
+            }))
+            .child(Input::new(&self.text).disabled(self.loading));
+
+        if !editing {
+            let mut scope_row = row().flex_wrap().gap_2();
+            for (index, option) in [
+                MemoryScopeChoice::Project,
+                MemoryScopeChoice::Global,
+                MemoryScopeChoice::Host,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                scope_row = scope_row.child(choice_button(
+                    p,
+                    ("memory-scope", index),
+                    scope_choice_label(option),
+                    self.scope == option,
+                    !self.loading,
+                    cx.listener(move |s, _, _, cx| {
+                        s.scope = option;
                         cx.notify();
-                    })))))
+                    }),
+                ));
+            }
+            let mut kind_row = row().flex_wrap().gap_2();
+            for (index, option) in [Kind::Preference, Kind::Fact, Kind::RoutingPolicy]
+                .into_iter()
+                .enumerate()
+            {
+                kind_row = kind_row.child(choice_button(
+                    p,
+                    ("memory-kind", index),
+                    kind_label(option),
+                    self.kind == option,
+                    !self.loading,
+                    cx.listener(move |s, _, _, cx| {
+                        s.kind = option;
+                        cx.notify();
+                    }),
+                ));
+            }
+            let mut sensitivity_row = row().flex_wrap().gap_2();
+            for (index, option) in [
+                Sensitivity::Private,
+                Sensitivity::Public,
+                Sensitivity::LocalOnly,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                sensitivity_row = sensitivity_row.child(choice_button(
+                    p,
+                    ("memory-sensitivity", index),
+                    sensitivity_label(option),
+                    self.sensitivity == option,
+                    !self.loading,
+                    cx.listener(move |s, _, _, cx| {
+                        s.sensitivity = option;
+                        cx.notify();
+                    }),
+                ));
+            }
+            let pin_toggle = row().flex_wrap().gap_2().child(choice_button(
+                p,
+                "memory-add-pin",
+                if self.pin {
+                    "Pinned for new sessions"
+                } else {
+                    "Pin for new sessions"
+                },
+                self.pin,
+                !self.loading,
+                cx.listener(|s, _, _, cx| {
+                    s.pin = !s.pin;
+                    cx.notify();
+                }),
+            ));
+            view = view
+                .child(super::layout::field(p, "Scope", scope_row))
+                .child(super::layout::field(p, "Kind", kind_row))
+                .child(super::layout::field(p, "Sensitivity", sensitivity_row))
+                .child(super::layout::field(p, "Session start", pin_toggle))
+                .child(super::layout::field(
+                    p,
+                    "Tags",
+                    Input::new(&self.tags).disabled(self.loading),
+                ));
+        }
+
+        view = view
+            .child(
+                row()
+                    .gap_2()
+                    .child(button(
+                        p,
+                        "memory-save",
+                        if editing {
+                            "Save changes"
+                        } else {
+                            "Save memory"
+                        },
+                        true,
+                        !self.loading,
+                        cx.listener(|s, _, window, cx| {
+                            let text = s.text.read(cx).value().trim().to_owned();
+                            if text.is_empty() {
+                                s.error = Some("Enter a memory note to save.".into());
+                                cx.notify();
+                                return;
+                            }
+                            let change = match s.editing.clone() {
+                                Some(previous) => Change::Edit { previous, text },
+                                None => Change::Add {
+                                    text,
+                                    scope: s.scope,
+                                    kind: s.kind,
+                                    sensitivity: s.sensitivity,
+                                    pin: s.pin,
+                                    tags: parse_tags(&s.tags.read(cx).value()),
+                                },
+                            };
+                            s.change(change, window, cx);
+                        }),
+                    ))
+                    .when(editing, |r| {
+                        r.child(button(
+                            p,
+                            "memory-cancel",
+                            "Cancel",
+                            false,
+                            !self.loading,
+                            cx.listener(|s, _, window, cx| {
+                                s.editing = None;
+                                s.text
+                                    .update(cx, |input, cx| input.set_value("", window, cx));
+                                cx.notify();
+                            }),
+                        ))
+                    }),
+            )
             .when_some(self.error.clone(), |view, error| {
                 view.child(crate::kit::banner_tone_dismiss(
                     p,
@@ -221,10 +543,13 @@ impl Render for Library {
                     }),
                 ))
             })
-            .when(!self.entries.is_empty(), |view| view.child(Input::new(&self.filter)));
+            .when(!self.entries.is_empty(), |view| {
+                view.child(Input::new(&self.filter))
+            });
+
         let mut matches = 0_usize;
         for entry in &self.entries {
-            if !needle.is_empty() && !entry.text.to_lowercase().contains(&needle) {
+            if !entry_matches_query(entry, &needle) {
                 continue;
             }
             matches += 1;
@@ -232,16 +557,21 @@ impl Render for Library {
             let edit = entry.clone();
             let pin = entry.clone();
             let scope = match &entry.scope {
-                Scope::Global => "All projects",
-                Scope::Project(_) => "This project",
-                Scope::Host(_) => "This host",
+                Scope::Global => "All projects".to_owned(),
+                Scope::Project(id) if self.all_scopes && !id.is_empty() => {
+                    format!("Project · {id}")
+                }
+                Scope::Project(_) => "This project".to_owned(),
+                Scope::Host(name) if self.all_scopes && !name.is_empty() => {
+                    format!("Host · {name}")
+                }
+                Scope::Host(_) => "This host".to_owned(),
             };
-            let sensitivity = match entry.sensitivity {
-                Sensitivity::Public => "Public",
-                Sensitivity::Private => "Private",
-                Sensitivity::LocalOnly => "Local only",
-            };
+            let kind = kind_label(entry.kind);
+            let sensitivity = sensitivity_label(entry.sensitivity);
             let pinned = if entry.pin { " · Pinned" } else { "" };
+            let tags_line =
+                (!entry.tags.is_empty()).then(|| format!("Tags: {}", entry.tags.join(", ")));
             let source = if self.host == entry.source_host {
                 "Last saved on this computer".into()
             } else {
@@ -255,7 +585,11 @@ impl Render for Library {
                     .border_1()
                     .border_color(rgb(p.line))
                     .child(div().child(entry.text.clone()))
-                    .child(small(p, format!("{scope} · {sensitivity}{pinned}")))
+                    .child(small(
+                        p,
+                        format!("{scope} · {kind} · {sensitivity}{pinned}"),
+                    ))
+                    .when_some(tags_line, |card, tags_line| card.child(small(p, tags_line)))
                     .child(small(p, source))
                     .child(
                         row()
@@ -286,11 +620,10 @@ impl Render for Library {
                                     s.change(Change::Pin(pin.clone()), window, cx)
                                 }),
                             ))
-                            .child(button(
+                            .child(danger_button(
                                 p,
                                 ("memory-forget", matches),
                                 "Forget",
-                                false,
                                 !self.loading,
                                 cx.listener(move |s, _, window, cx| {
                                     s.change(Change::Forget(remove_id.clone()), window, cx);
@@ -305,12 +638,55 @@ impl Render for Library {
             view = view.child(small(
                 p,
                 if needle.is_empty() {
-                    "No saved memories for this project yet."
+                    if self.all_scopes {
+                        "No saved memories on this host yet."
+                    } else {
+                        "No saved memories for this project yet."
+                    }
                 } else {
                     "No matching memories."
                 },
             ));
         }
         view
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn parse_tags_trims_skips_empties_and_deduplicates() {
+        assert_eq!(
+            parse_tags(" banking, , sandbox , banking, ci "),
+            vec!["banking", "sandbox", "ci"]
+        );
+        assert!(parse_tags(" , , ").is_empty());
+    }
+
+    #[::core::prelude::v1::test]
+    fn filter_matches_text_tags_kind_and_scope() {
+        let entry = MemoryEntry {
+            id: "mem-1".into(),
+            scope: Scope::Global,
+            kind: Kind::RoutingPolicy,
+            sensitivity: Sensitivity::LocalOnly,
+            text: "Use Claude subscription for banking work.".into(),
+            tags: vec!["finance".into(), "policy".into()],
+            pin: true,
+            created_at_ms: 1,
+            updated_at_ms: 2,
+            source_host: "host-a".into(),
+            seq: 1,
+            deleted: false,
+        };
+        assert!(entry_matches_query(&entry, ""));
+        assert!(entry_matches_query(&entry, "banking"));
+        assert!(entry_matches_query(&entry, "finance"));
+        assert!(entry_matches_query(&entry, "routing policy"));
+        assert!(entry_matches_query(&entry, "local only"));
+        assert!(entry_matches_query(&entry, "global"));
+        assert!(!entry_matches_query(&entry, "unrelated"));
     }
 }

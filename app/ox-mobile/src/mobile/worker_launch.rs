@@ -5,19 +5,20 @@ use super::{
 };
 use crate::{
     arcade::{self, Palette, Tone},
-    keyboard_on_tap,
+    keyboard_on_tap, remote,
     session_usage::Binding,
     worker_launch,
 };
 use gpui::{
     AppContext as _, Context, Entity, Focusable as _, IntoElement, ParentElement as _, Styled as _,
-    Subscription, Window, div, prelude::FluentBuilder as _, rgb,
+    Subscription, Window, div, prelude::FluentBuilder as _, px, rgb,
 };
 use gpui_component::{
     Disableable as _, Selectable as _,
-    input::{Textarea, TextareaState},
+    input::{Input, InputState, Textarea, TextareaState},
 };
 use ox_desk_core::{
+    host_protocol::WorktreeInfo,
     links::LinkEvent,
     modes::{Level, ModeRequest},
     origin::WorkerMode,
@@ -44,6 +45,13 @@ pub(super) struct WorkerForm {
     local_route: Option<Route>,
     task: Entity<TextareaState>,
     _input: Subscription,
+    checkout: Entity<InputState>,
+    _checkout_input: Subscription,
+    worktrees: Vec<WorktreeInfo>,
+    max_minutes: Entity<InputState>,
+    _max_minutes_input: Subscription,
+    subscription_model: Entity<InputState>,
+    _subscription_model_input: Subscription,
     mode: WorkerMode,
     permission: ModeRequest,
     linked: Option<linked::LinkedForm>,
@@ -111,17 +119,69 @@ impl Mobile {
                 super::keyboard(event);
                 cx.notify();
             });
+            let checkout = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("Current project folder (or pick a worktree)")
+            });
+            let checkout_input = cx.subscribe_in(&checkout, window, |_, _, event, _, cx| {
+                super::keyboard(event);
+                cx.notify();
+            });
+            let max_minutes = cx.new(|cx| {
+                InputState::new(window, cx).placeholder("Time limit in minutes (1–10080)")
+            });
+            let max_minutes_input = cx.subscribe_in(&max_minutes, window, |_, _, event, _, cx| {
+                super::keyboard(event);
+                cx.notify();
+            });
+            let subscription_model = cx.new(|cx| {
+                InputState::new(window, cx).placeholder("Account model ID (e.g. claude-sonnet-4-6)")
+            });
+            let subscription_model_input =
+                cx.subscribe_in(&subscription_model, window, |_, _, event, _, cx| {
+                    super::keyboard(event);
+                    cx.notify();
+                });
+            let worktrees_binding = binding.clone();
             self.worker_form = Some(WorkerForm {
                 binding,
                 local_route: route,
                 task,
                 _input: input,
+                checkout,
+                _checkout_input: checkout_input,
+                worktrees: Vec::new(),
+                max_minutes,
+                _max_minutes_input: max_minutes_input,
+                subscription_model,
+                _subscription_model_input: subscription_model_input,
                 mode: WorkerMode::Session,
                 permission: ModeRequest::Inherit,
                 linked,
                 submission: None,
                 error: None,
             });
+            if self.directory.support.worktrees
+                && let Some((client, scope)) = self.client.clone().zip(self.scope.clone())
+            {
+                let task =
+                    cx.background_spawn(async move { remote::worktrees(client, scope.project) });
+                cx.spawn_in(window, async move |view, cx| {
+                    if let Ok(worktrees) = task.await {
+                        let _ = view.update_in(cx, |app, _, cx| {
+                            if let Some(form) = app
+                                .worker_form
+                                .as_mut()
+                                .filter(|form| form.binding == worktrees_binding)
+                            {
+                                form.worktrees = worktrees;
+                                cx.notify();
+                            }
+                        });
+                    }
+                })
+                .detach();
+            }
         } else if let Some(form) = self.worker_form.as_mut()
             && form.submission.is_none()
         {
@@ -218,6 +278,9 @@ impl Mobile {
             return;
         }
         let task = form.task.read(cx).value();
+        let checkout = form.checkout.read(cx).value().to_string();
+        let max_minutes = form.max_minutes.read(cx).value().to_string();
+        let subscription_model = form.subscription_model.read(cx).value().to_string();
         let parent_is_yolo = self.store().is_some_and(|store| {
             store.applied_ceiling(Some(form.binding.thread())) == Some(Level::Yolo)
                 || store
@@ -231,25 +294,43 @@ impl Mobile {
                 };
                 let yolo_confirmed = form.permission == ModeRequest::Level(Level::Yolo)
                     || (form.permission == ModeRequest::Inherit && parent_is_yolo);
-                worker_launch::start(
-                    form.binding.thread(),
+                worker_launch::LaunchOptions::parse(
+                    &checkout,
+                    &max_minutes,
+                    &subscription_model,
                     route,
-                    &self.directory.routes,
-                    task.as_ref(),
-                    form.mode,
-                    form.permission,
-                    yolo_confirmed,
                 )
+                .and_then(|options| {
+                    worker_launch::start_with_options(
+                        form.binding.thread(),
+                        route,
+                        &self.directory.routes,
+                        task.as_ref(),
+                        form.mode,
+                        form.permission,
+                        yolo_confirmed,
+                        &options,
+                    )
+                })
             }
             (Some(linked), Some(choice))
                 if self.supports_linked_placement() && linked.choice().as_ref() == Some(choice) =>
             {
-                linked.review.start(
-                    choice,
-                    form.binding.thread(),
-                    task.as_ref(),
-                    self.supports_worker_hardware(),
+                worker_launch::LaunchOptions::parse(
+                    &checkout,
+                    &max_minutes,
+                    &subscription_model,
+                    &choice.route,
                 )
+                .and_then(|options| {
+                    linked.review.start_with_options(
+                        choice,
+                        form.binding.thread(),
+                        task.as_ref(),
+                        self.supports_worker_hardware(),
+                        &options,
+                    )
+                })
             }
             _ => return,
         };
@@ -527,6 +608,7 @@ impl Mobile {
                     ))
                 }),
         )
+        .child(self.worker_options_card(form, route, cx))
         .child(
             arcade::primary_keycap(button("submit-worker", "Start worker"), p)
                 .disabled(
@@ -536,6 +618,97 @@ impl Mobile {
                 )
                 .on_click(cx.listener(|app, _, window, cx| app.submit_worker(None, window, cx))),
         )
+    }
+
+    pub(super) fn worker_options_card(
+        &self,
+        form: &WorkerForm,
+        route: &Route,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let p = Palette::get(cx);
+        let current_checkout = form.checkout.read(cx).value().trim().to_owned();
+        let mut card = arcade::card(p)
+            .child(arcade::eyebrow(p, Tone::Muted, "OPTIONS (OPTIONAL)", cx))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(p.muted))
+                    .child("Checkout / worktree"),
+            );
+        if form.linked.is_none() && !form.worktrees.is_empty() {
+            let mut chips = div().flex().flex_wrap().gap_2().child(
+                button("worker-checkout-default", "Current folder")
+                    .selected(current_checkout.is_empty())
+                    .toggled(current_checkout.is_empty())
+                    .on_click(cx.listener(|app, _, window, cx| {
+                        if let Some(form) = app.editable_worker_form() {
+                            form.checkout
+                                .update(cx, |input, cx| input.set_value("", window, cx));
+                            cx.notify();
+                        }
+                    })),
+            );
+            for (index, worktree) in form.worktrees.iter().enumerate() {
+                let path_str = worktree.path.display().to_string();
+                let name = worktree
+                    .path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path_str.clone());
+                let label = match &worktree.branch {
+                    Some(branch) => format!("{name} · {branch}"),
+                    None => name,
+                };
+                let selected = current_checkout == path_str;
+                let value = path_str;
+                chips = chips.child(
+                    button(("worker-checkout-worktree", index), label)
+                        .selected(selected)
+                        .toggled(selected)
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            if let Some(form) = app.editable_worker_form() {
+                                form.checkout.update(cx, |input, cx| {
+                                    input.set_value(value.clone(), window, cx)
+                                });
+                                cx.notify();
+                            }
+                        })),
+                );
+            }
+            card = card.child(chips);
+        }
+        card = card
+            .child(keyboard_on_tap(
+                Input::new(&form.checkout).min_h(px(arcade::TOUCH_TARGET)),
+                form.checkout.read(cx).focus_handle(cx),
+            ))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(p.muted))
+                    .child("Time limit (minutes, 1 to 10080)"),
+            )
+            .child(keyboard_on_tap(
+                Input::new(&form.max_minutes).min_h(px(arcade::TOUCH_TARGET)),
+                form.max_minutes.read(cx).focus_handle(cx),
+            ));
+        if worker_launch::supports_subscription_model(route) {
+            card = card
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(p.muted))
+                        .child("Subscription model (optional)"),
+                )
+                .child(keyboard_on_tap(
+                    Input::new(&form.subscription_model).min_h(px(arcade::TOUCH_TARGET)),
+                    form.subscription_model.read(cx).focus_handle(cx),
+                ));
+        }
+        column()
+            .child(arcade::section_rule(p, "OPTIONS", cx))
+            .child(card)
     }
 }
 
