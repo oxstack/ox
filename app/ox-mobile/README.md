@@ -932,14 +932,19 @@ environment either way. `AppAttest.m` and `src/relay_vouch.rs` are the client;
 ## Open a terminal
 
 Tap **Host terminal** to start the host’s configured shell or resume a
-running terminal. **Project terminal** opens it in the project. Tap
-**Keyboard** to type directly into the running program. The extra key row
-contains sticky Ctrl and Alt modifiers, navigation keys, and common shell
-symbols. The app asks before pasting multiple lines when bracketed paste is
-off. **Back** detaches and **Close terminal** ends the process.
+running terminal. **Project terminal** opens it in the project. The terminal fills the
+screen; the header shows the connection state and a **⋯** menu with
+**Paste**, **Copy selection**, **Display options** and **Close terminal**.
+One scrolling key row sits above the keyboard, or at the bottom while it is
+hidden: esc, tab, shift-tab, sticky ctrl and alt, ^C, return, backspace,
+arrows, common shell symbols and paste. The keyboard key at its end shows or
+hides the system keyboard. **•••** swaps the keyboard for a key panel with
+control keys, home/end/page keys, more symbols and F1–F12; **ABC** brings the
+keyboard back. The app asks before pasting multiple lines when bracketed
+paste is off. **Back** detaches and **Close terminal** ends the process.
 
-Touch and hold terminal text, drag to extend the selection, then tap
-**Copy selection**. Pinch to zoom or change the font in **Display options**.
+Touch and hold terminal text, drag to extend the selection, then choose
+**Copy selection** in the menu. Pinch to zoom or change the font in **Display options**.
 Use **Find** to search the host’s scrollback. When the shell emits prompt
 marks, use **Previous prompt**, **Next prompt**, or select part of a command’s
 output and tap **Copy command output**. **New shell here** opens another

@@ -6675,7 +6675,7 @@ impl Render for Mobile {
             Screen::Terminal => self
                 .host_terminal
                 .as_ref()
-                .map_or("Terminal", |terminal| terminal.read(cx).title()),
+                .map_or("Terminal", |terminal| terminal.read(cx).header_title()),
             Screen::WorkerLaunch => "Start worker",
             Screen::Handoff => "Continue in…",
             Screen::MoveDestinations => "Move destinations",
@@ -6835,6 +6835,17 @@ impl Render for Mobile {
                             .child(label),
                     )
             });
+        // The terminal's connection state and menu sit in the header, so the
+        // terminal screen keeps the rest of the height.
+        let terminal_controls = self
+            .host_terminal
+            .clone()
+            .filter(|_| self.screen == Screen::Terminal)
+            .map(|terminal| {
+                terminal.update(cx, |terminal, cx| {
+                    terminal.header_controls(cx).into_any_element()
+                })
+            });
         let back_locked = self.navigation_locked;
         let show_header_settings = self.screen == Screen::Projects && self.client.is_none();
         let header = div()
@@ -6846,7 +6857,10 @@ impl Render for Mobile {
             .when_some(back, |header, back| {
                 header.child(
                     button("back", "Back")
-                        .when(self.screen == Screen::Conversation, |back| back.ghost())
+                        .when(
+                            matches!(self.screen, Screen::Conversation | Screen::Terminal),
+                            |back| back.ghost(),
+                        )
                         // A switch or pairing request is already in flight; its
                         // reply owns this screen, so Back waits for it.
                         .disabled(back_locked)
@@ -6883,6 +6897,7 @@ impl Render for Mobile {
             })
             .children(inline_title)
             .children(conversation_state)
+            .children(terminal_controls)
             .when(show_header_settings, |header| {
                 let settings =
                     button("settings", "Settings").on_click(cx.listener(|app, _, window, cx| {
@@ -7089,10 +7104,16 @@ impl Render for Mobile {
             .is_none()
             .then(|| self.bottom_nav_bar(palette, insets, cx))
             .flatten();
-        let body_bottom = if bottom_bar.is_some() || done_bar.is_some() {
-            padding
+        // The terminal fills the screen edge to edge, less a hairline margin.
+        let body_padding = if self.screen == Screen::Terminal {
+            px(4.)
         } else {
-            insets.bottom + padding
+            padding
+        };
+        let body_bottom = if bottom_bar.is_some() || done_bar.is_some() {
+            body_padding
+        } else {
+            insets.bottom + body_padding
         };
         div()
             .flex()
@@ -7111,10 +7132,10 @@ impl Render for Mobile {
                     .relative()
                     .flex_1()
                     .min_h_0()
-                    .pt(padding)
-                    .pr(insets.right + padding)
+                    .pt(body_padding)
+                    .pr(insets.right + body_padding)
                     .pb(body_bottom)
-                    .pl(insets.left + padding)
+                    .pl(insets.left + body_padding)
                     .when_some(tap_notice, |root, notice| {
                         root.child(arcade::banner_dismiss(
                             palette,

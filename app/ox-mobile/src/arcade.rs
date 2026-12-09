@@ -183,6 +183,24 @@ impl TabIcon {
     }
 }
 
+/// 11x10 pixel keyboard glyph for show/hide keyboard key caps. The hide
+/// variant adds a down chevron under the keys, as the system symbol does.
+#[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
+pub(crate) const fn keyboard_pixels(hide: bool) -> [u16; 10] {
+    [
+        0b11111111111, // ###########
+        0b10000000001, // #.........#
+        0b10101010101, // #.#.#.#.#.#
+        0b10000000001, // #.........#
+        0b10111111101, // #.#######.#
+        0b10000000001, // #.........#
+        0b11111111111, // ###########
+        0,
+        if hide { 0b00011111000 } else { 0 }, // ...#####...
+        if hide { 0b00000100000 } else { 0 }, // .....#.....
+    ]
+}
+
 /// Pressed touch-down surface for tappable arcade cards.
 #[allow(dead_code)]
 pub(crate) const fn pressed_card_bg(p: Palette) -> u32 {
@@ -718,6 +736,32 @@ mod gpui_impl {
         .flex_shrink_0()
     }
 
+    /// Pixel keyboard glyph (22x20pt on a 2pt grid) for keyboard key caps.
+    pub(crate) fn keyboard_glyph(ink: u32, hide: bool) -> impl IntoElement {
+        let pattern = keyboard_pixels(hide);
+        canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                for (y, line) in pattern.iter().enumerate() {
+                    for x in 0..11 {
+                        if line & (1 << (10 - x)) != 0 {
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    bounds.origin + point(px((x * 2) as f32), px((y * 2) as f32)),
+                                    size(px(2.), px(2.)),
+                                ),
+                                rgb(ink),
+                            ));
+                        }
+                    }
+                }
+            },
+        )
+        .w(px(22.))
+        .h(px(20.))
+        .flex_shrink_0()
+    }
+
     /// Arcade section header: short accent dash, uppercase monospaced label, and hairline rule.
     #[allow(dead_code)]
     pub(crate) fn section_rule(p: Palette, title: impl Into<SharedString>, cx: &App) -> Div {
@@ -1066,13 +1110,23 @@ mod gpui_impl {
 #[allow(unused_imports)]
 pub(crate) use gpui_impl::{
     apply_font_size, apply_theme, banner, banner_dismiss, card, cartridge, error_banner_dismiss,
-    eyebrow, flame, marquee, mono_well, ox, primary_keycap, refresh_motion, section_rule,
-    selectable_card, status_pill, tab_icon, tappable_card,
+    eyebrow, flame, keyboard_glyph, marquee, mono_well, ox, primary_keycap, refresh_motion,
+    section_rule, selectable_card, status_pill, tab_icon, tappable_card,
 };
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keyboard_glyph_fits_its_grid_and_hide_adds_the_chevron() {
+        let show = keyboard_pixels(false);
+        let hide = keyboard_pixels(true);
+        assert!(show.iter().chain(&hide).all(|row| *row < 1 << 11));
+        assert_eq!(show[..8], hide[..8]);
+        assert!(show[8..].iter().all(|row| *row == 0));
+        assert!(hide[8..].iter().all(|row| *row != 0));
+    }
 
     #[test]
     fn house_palettes_pass_wcag_aa_contrast_on_every_text_role() {

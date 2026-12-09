@@ -11,7 +11,7 @@ use gpui::{
     prelude::FluentBuilder, px, relative, rgb, size,
 };
 use gpui_component::{
-    ActiveTheme as _, Disableable as _,
+    ActiveTheme as _, Disableable as _, Selectable as _,
     button::{Button, ButtonVariants as _},
 };
 use ox_desk_core::host_protocol::Scope;
@@ -71,14 +71,13 @@ fn clear_keyboard_focus(focus: &FocusHandle) {
     });
 }
 
-const TERMINAL_KEYS: [(&str, &str, &str, &str); 6] = [
-    ("terminal-tab", "Tab", "Tab", "tab"),
-    ("terminal-escape", "Esc", "Escape", "escape"),
-    ("terminal-up", "↑", "Up arrow", "up"),
-    ("terminal-down", "↓", "Down arrow", "down"),
-    ("terminal-left", "←", "Left arrow", "left"),
-    ("terminal-right", "→", "Right arrow", "right"),
-];
+#[path = "../../common/terminal_keys.rs"]
+mod soft_keys;
+
+use soft_keys::{Action, SoftKey};
+
+/// Used for the key panel until the system keyboard has reported its height.
+const DEFAULT_PANEL_HEIGHT: f32 = 260.;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -110,7 +109,12 @@ pub(crate) struct Terminal {
     context: String,
     focus: FocusHandle,
     copied_command: Option<Review>,
-    show_extended_keys: bool,
+    /// The extended key panel takes the system keyboard's place.
+    key_panel: bool,
+    /// The last height of the system keyboard, for the key panel.
+    keyboard_height: Option<Pixels>,
+    keyboard_was_visible: bool,
+    menu_open: bool,
     sticky_control: bool,
     sticky_alt: bool,
     pending_paste: Option<(String, bool)>,
@@ -222,7 +226,10 @@ impl Terminal {
             context,
             focus,
             copied_command,
-            show_extended_keys: false,
+            key_panel: false,
+            keyboard_height: None,
+            keyboard_was_visible: false,
+            menu_open: false,
             sticky_control: false,
             sticky_alt: false,
             pending_paste: None,
@@ -334,6 +341,12 @@ impl Terminal {
         }
     }
 
+    /// The full-screen terminal shows its state and menu in the screen header.
+    /// A reviewed approval runs inside the conversation and keeps its own.
+    fn in_header(&self) -> bool {
+        !matches!(self.request, OpenTerminal::ReviewedApproval { .. })
+    }
+
     pub(crate) fn title(&self) -> &'static str {
         match self.request {
             OpenTerminal::NativeSession { .. } => "Session terminal",
@@ -375,7 +388,8 @@ impl Terminal {
         self.review = None;
         self.grid = None;
         self.grid_sequence = 0;
-        self.show_extended_keys = false;
+        self.key_panel = false;
+        self.menu_open = false;
         self.sticky_control = false;
         self.sticky_alt = false;
         self.pending_paste = None;
@@ -905,69 +919,30 @@ impl Terminal {
         cx.notify();
     }
 
+    /// Find, font, prompt jumps and zoom, opened from the terminal menu.
     fn display_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let can_copy = self
-            .grid
-            .as_ref()
-            .is_some_and(|grid| self.display.selected_text(grid).is_some());
+        let can_copy = self.can_copy();
         div()
+            .id("terminal-display-controls")
             .flex()
             .flex_col()
+            .flex_shrink_0()
             .gap_1()
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_1()
-                    .child(
-                        button(
-                            "terminal-display-options",
-                            if self.show_display_controls {
-                                "Close display options"
-                            } else {
-                                "Display options"
-                            },
-                        )
-                        .on_click(cx.listener(
-                            |terminal, _, window, cx| {
-                                terminal.show_display_controls = !terminal.show_display_controls;
-                                if !terminal.show_display_controls {
-                                    let editing = terminal.display.search_open()
-                                        || terminal.display.font_field().is_some();
-                                    if terminal.display.search_open() {
-                                        terminal.display.toggle_search(window, cx);
-                                    }
-                                    if terminal.display.font_field().is_some() {
-                                        terminal.display.toggle_font_field(window, cx);
-                                    }
-                                    if editing {
-                                        crate::mobile::Mobile::dismiss_keyboard(window, cx);
-                                    }
-                                }
-                                cx.notify();
-                            },
-                        )),
-                    )
-                    .child(
-                        button(
-                            "terminal-copy-selection",
-                            if self.copy_feedback.is_some() {
-                                "Copied ✓"
-                            } else {
-                                "Copy selection"
-                            },
-                        )
-                        .min_w(px(130.))
-                        .disabled(!can_copy)
-                        .on_click(cx.listener(|terminal, _, _, cx| terminal.copy_selection(cx))),
-                    ),
-            )
+            .max_h(relative(0.4))
+            .overflow_y_scroll()
             .when(self.show_display_controls, |view| {
                 view.child(
                     div()
                         .flex()
                         .flex_wrap()
                         .gap_1()
+                        .child(
+                            button("terminal-display-done", "Done")
+                                .accessibility_label("Close display options")
+                                .on_click(cx.listener(|terminal, _, window, cx| {
+                                    terminal.close_display_controls(window, cx);
+                                })),
+                        )
                         .child(
                             button(
                                 "terminal-find",
@@ -1110,6 +1085,27 @@ impl Terminal {
             })
     }
 
+    fn can_copy(&self) -> bool {
+        self.grid
+            .as_ref()
+            .is_some_and(|grid| self.display.selected_text(grid).is_some())
+    }
+
+    fn close_display_controls(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_display_controls = false;
+        let editing = self.display.search_open() || self.display.font_field().is_some();
+        if self.display.search_open() {
+            self.display.toggle_search(window, cx);
+        }
+        if self.display.font_field().is_some() {
+            self.display.toggle_font_field(window, cx);
+        }
+        if editing {
+            crate::mobile::Mobile::dismiss_keyboard(window, cx);
+        }
+        cx.notify();
+    }
+
     fn send_keys(&mut self, keys: &str) -> bool {
         self.send_input(|operator| operator.keys(keys))
     }
@@ -1232,17 +1228,135 @@ impl Terminal {
             )
     }
 
-    fn keyboard_controls(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The system keyboard's height above the bottom safe area, while it is up.
+    fn system_keyboard_height(window: &Window) -> Option<Pixels> {
         #[cfg(target_os = "ios")]
-        let keyboard_visible = gpui_mobile::keyboard_height() > 0.0;
+        {
+            let _ = window;
+            let height = gpui_mobile::keyboard_height();
+            (height > 0.).then(|| px(height))
+        }
         #[cfg(target_os = "android")]
-        let keyboard_visible = crate::android_ime::visible();
+        {
+            let bottom = crate::android_ime::bottom_px();
+            (bottom > 0).then(|| {
+                let keyboard = px(bottom as f32 / window.scale_factor());
+                (keyboard - window.insets().effective().bottom).max(px(0.))
+            })
+        }
+    }
+
+    /// Follow the system keyboard: remember its height for the key panel, and
+    /// give it the panel's place when it comes back up.
+    fn observe_keyboard(&mut self, window: &Window) -> bool {
+        let height = Self::system_keyboard_height(window);
+        if let Some(height) = height {
+            self.keyboard_height = Some(height);
+            if self.key_panel && !self.keyboard_was_visible {
+                self.key_panel = false;
+            }
+        }
+        self.keyboard_was_visible = height.is_some();
+        height.is_some()
+    }
+
+    fn panel_height(&self, window: &Window) -> Pixels {
+        let most = f32::from(window.viewport_size().height) * 0.5;
+        let height = self
+            .keyboard_height
+            .map_or(DEFAULT_PANEL_HEIGHT, f32::from)
+            .clamp(180., most.max(180.));
+        px(height)
+    }
+
+    fn show_system_keyboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.key_panel = false;
+        self.focus_keyboard(window, cx);
+        gpui_mobile::show_keyboard();
+        cx.notify();
+    }
+
+    /// Swap the system keyboard for the key panel, or back. The terminal keeps
+    /// focus, so a hardware keyboard still types into it.
+    fn toggle_key_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+        if self.key_panel {
+            self.show_system_keyboard(window, cx);
+            return;
+        }
+        self.key_panel = true;
+        self.focus_keyboard(window, cx);
+        gpui_mobile::hide_keyboard();
+        cx.notify();
+    }
+
+    fn toggle_keyboard(&mut self, keyboard_up: bool, window: &mut Window, cx: &mut Context<Self>) {
+        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+        if keyboard_up || self.key_panel {
+            self.key_panel = false;
+            crate::mobile::Mobile::dismiss_keyboard(window, cx);
+            cx.notify();
+        } else {
+            self.show_system_keyboard(window, cx);
+        }
+    }
+
+    fn soft_key(&mut self, action: Action, cx: &mut Context<Self>) {
+        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+        match action {
+            Action::Key(key) => self.send_key(TerminalKey {
+                name: key.name.into(),
+                shift: key.shift,
+                control: key.control,
+                ..Default::default()
+            }),
+            Action::Text(text) => self.commit_text(text, cx),
+            Action::StickyControl => self.sticky_control = !self.sticky_control,
+            Action::StickyAlt => self.sticky_alt = !self.sticky_alt,
+            Action::Paste => self.paste_clipboard(cx),
+        }
+        cx.notify();
+    }
+
+    fn soft_key_button(
+        &self,
+        key: &'static SoftKey,
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        let (selected, accessible) = match key.action {
+            Action::StickyControl if self.sticky_control => (true, "Control on for next key"),
+            Action::StickyControl => (false, "Control off"),
+            Action::StickyAlt if self.sticky_alt => (true, "Alt on for next key"),
+            Action::StickyAlt => (false, "Alt off"),
+            _ => (false, key.accessible),
+        };
+        keycap(key.id, palette, cx)
+            .label(key.label)
+            .selected(selected)
+            .when(selected, |key| key.border_color(rgb(palette.accent)))
+            .accessibility_label(accessible)
+            .on_click(cx.listener(move |terminal, _, _, cx| terminal.soft_key(key.action, cx)))
+    }
+
+    /// One scrolling row of soft keys right above the system keyboard, or at
+    /// the bottom while it is hidden, with the keyboard keys pinned at its end.
+    fn accessory_row(
+        &self,
+        keyboard_up: bool,
+        palette: Palette,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let input_focus = self.focus.clone();
         let input_target = cx.entity();
-        let dismiss = keyboard_visible && self.focus.is_focused(window);
+        let dismiss = keyboard_up && self.focus.is_focused(window);
         div()
+            .relative()
             .flex()
+            .flex_shrink_0()
             .items_center()
+            .gap_1()
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(Self::key))
             .child(
@@ -1260,22 +1374,281 @@ impl Terminal {
                 .size_full(),
             )
             .child(
-                button(
-                    "terminal-keyboard",
-                    if dismiss { "Hide keyboard" } else { "Keyboard" },
-                )
-                .ghost()
-                .on_click(cx.listener(move |terminal, _, window, cx| {
-                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                    if dismiss {
-                        crate::mobile::Mobile::dismiss_keyboard(window, cx);
-                    } else {
-                        terminal.focus_keyboard(window, cx);
-                        gpui_mobile::show_keyboard();
-                    }
-                    cx.notify();
-                })),
+                div()
+                    .id("terminal-accessory")
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .overflow_x_scroll()
+                    .children(
+                        soft_keys::ACCESSORY
+                            .iter()
+                            .map(|key| self.soft_key_button(key, palette, cx)),
+                    ),
             )
+            .child(
+                keycap("terminal-more-keys", palette, cx)
+                    .label(if self.key_panel { "ABC" } else { "•••" })
+                    .accessibility_label(if self.key_panel {
+                        "Show system keyboard"
+                    } else {
+                        "More keys"
+                    })
+                    .on_click(cx.listener(|terminal, _, window, cx| {
+                        terminal.toggle_key_panel(window, cx);
+                    })),
+            )
+            .child(
+                keycap("terminal-keyboard", palette, cx)
+                    .child(arcade::keyboard_glyph(
+                        palette.fg,
+                        dismiss || self.key_panel,
+                    ))
+                    .accessibility_label(if dismiss || self.key_panel {
+                        "Hide keyboard"
+                    } else {
+                        "Show keyboard"
+                    })
+                    .on_click(cx.listener(move |terminal, _, window, cx| {
+                        terminal.toggle_keyboard(dismiss, window, cx);
+                    })),
+            )
+    }
+
+    /// Extended keys in the system keyboard's place, at the keyboard's height.
+    fn key_panel_view(
+        &self,
+        palette: Palette,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .id("terminal-key-panel")
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .gap_2()
+            .h(self.panel_height(window))
+            .p(px(8.))
+            .rounded(px(arcade::CONTROL_RADIUS))
+            .bg(rgb(palette.nav))
+            .border_1()
+            .border_color(rgb(palette.line))
+            .overflow_y_scroll()
+            .child(
+                div().flex().child(
+                    keycap("terminal-key-abc", palette, cx)
+                        .label("ABC")
+                        .accessibility_label("Show system keyboard")
+                        .on_click(cx.listener(|terminal, _, window, cx| {
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                            terminal.show_system_keyboard(window, cx);
+                        })),
+                ),
+            )
+            .children(soft_keys::PANEL.iter().map(|(section, keys)| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_shrink_0()
+                    .gap_1()
+                    .child(arcade::eyebrow(palette, Tone::Muted, *section, cx))
+                    .child(
+                        div().flex().flex_wrap().gap_1().children(
+                            keys.iter()
+                                .map(|key| self.soft_key_button(key, palette, cx)),
+                        ),
+                    )
+            }))
+    }
+
+    fn phase_label(&self) -> (&'static str, Tone) {
+        match self.phase {
+            Phase::Choosing => ("CHOOSE", Tone::Muted),
+            Phase::Connecting => ("CONNECTING", Tone::Accent),
+            Phase::Review => ("REVIEW", Tone::Warning),
+            Phase::Starting => ("STARTING", Tone::Accent),
+            Phase::Running => ("LIVE", Tone::Success),
+            Phase::Exited(_) => ("EXITED", Tone::Muted),
+            Phase::Failed => ("FAILED", Tone::Error),
+            Phase::Closed => ("CLOSED", Tone::Error),
+        }
+    }
+
+    /// The program's title, or what this terminal was opened for.
+    pub(crate) fn header_title(&self) -> &str {
+        self.program_title
+            .as_deref()
+            .filter(|title| !title.is_empty())
+            .unwrap_or(self.title())
+    }
+
+    /// The connection state and the terminal menu, for the screen header.
+    pub(crate) fn header_controls(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::get(cx);
+        let (label, tone) = self.phase_label();
+        let (status, _) = self.status();
+        div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap_1()
+            .child(
+                div()
+                    .id("terminal-connection")
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .role(gpui::Role::Status)
+                    .aria_label(status)
+                    .child(
+                        div()
+                            .size(px(8.))
+                            .rounded_full()
+                            .bg(rgb(tone.color(palette))),
+                    )
+                    .child(
+                        div()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(rgb(tone.color(palette)))
+                            .child(label),
+                    ),
+            )
+            .child(
+                button("terminal-menu", "⋯")
+                    .ghost()
+                    .min_w(px(arcade::TOUCH_TARGET))
+                    .selected(self.menu_open)
+                    .accessibility_label(if self.menu_open {
+                        "Close terminal menu"
+                    } else {
+                        "Terminal menu"
+                    })
+                    .on_click(cx.listener(|terminal, _, _, cx| {
+                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                        terminal.menu_open = !terminal.menu_open;
+                        cx.notify();
+                    })),
+            )
+    }
+
+    /// Paste, copy, display options and closing: actions, not keys.
+    fn menu(&self, palette: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let running = self.phase == Phase::Running;
+        let closable = running;
+        let item = |id: &'static str, label: &'static str| button(id, label).w_full();
+        arcade::card(palette)
+            .id("terminal-menu-panel")
+            .absolute()
+            .top(px(4.))
+            .right_0()
+            .w(px(260.))
+            .max_w_full()
+            .gap_1()
+            .p(px(8.))
+            .border_color(rgb(palette.line_strong))
+            .occlude()
+            .when(running, |menu| {
+                menu.child(item("terminal-menu-paste", "Paste").on_click(cx.listener(
+                    |terminal, _, _, cx| {
+                        terminal.menu_open = false;
+                        terminal.paste_clipboard(cx);
+                        cx.notify();
+                    },
+                )))
+            })
+            .when(self.grid.is_some(), |menu| {
+                menu.child(
+                    item(
+                        "terminal-copy-selection",
+                        if self.copy_feedback.is_some() {
+                            "Copied ✓"
+                        } else {
+                            "Copy selection"
+                        },
+                    )
+                    .disabled(!self.can_copy())
+                    // The menu stays open to show "Copied ✓".
+                    .on_click(cx.listener(|terminal, _, _, cx| terminal.copy_selection(cx))),
+                )
+                .child(
+                    item(
+                        "terminal-display-options",
+                        if self.show_display_controls {
+                            "Close display options"
+                        } else {
+                            "Display options"
+                        },
+                    )
+                    .on_click(cx.listener(|terminal, _, window, cx| {
+                        terminal.menu_open = false;
+                        if terminal.show_display_controls {
+                            terminal.close_display_controls(window, cx);
+                        } else {
+                            terminal.show_display_controls = true;
+                            cx.notify();
+                        }
+                    })),
+                )
+            })
+            .when(running && self.allow_clipboard_reads, |menu| {
+                menu.child(
+                    item("terminal-revoke-clipboard", "Ask before clipboard reads").on_click(
+                        cx.listener(|terminal, _, _, cx| {
+                            terminal.allow_clipboard_reads = false;
+                            terminal.menu_open = false;
+                            cx.notify();
+                        }),
+                    ),
+                )
+            })
+            .when(closable, |menu| {
+                menu.child(
+                    item("terminal-disconnect", "Close terminal")
+                        .danger()
+                        .accessibility_label("End the terminal process")
+                        .on_click(cx.listener(|terminal, _, window, cx| {
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Warning);
+                            terminal.menu_open = false;
+                            terminal.close(window, cx);
+                        })),
+                )
+            })
+            .child(
+                item("terminal-menu-close", "Close menu").on_click(cx.listener(
+                    |terminal, _, _, cx| {
+                        terminal.menu_open = false;
+                        cx.notify();
+                    },
+                )),
+            )
+    }
+
+    /// Status and menu for a terminal shown inside another screen.
+    fn inline_toolbar(&mut self, palette: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_xs()
+                    .text_color(rgb(palette.muted))
+                    .child(SharedString::from(
+                        self.program_title
+                            .clone()
+                            .unwrap_or_else(|| self.context.clone()),
+                    )),
+            )
+            .child(self.header_controls(cx))
     }
 
     fn review_card(&self, review: Review, cx: &mut Context<Self>) -> gpui::Div {
@@ -1309,6 +1682,18 @@ impl Drop for Terminal {
         crate::android_ime::clear_terminal_pinch(&self.focus);
         clear_keyboard_focus(&self.focus);
     }
+}
+
+/// A small terminal key cap with a crisp bottom bevel.
+fn keycap(id: &'static str, palette: Palette, cx: &gpui::App) -> Button {
+    Button::new(id)
+        .min_h(px(arcade::TOUCH_TARGET))
+        .min_w(px(40.))
+        .px(px(8.))
+        .flex_shrink_0()
+        .font_family(cx.theme().mono_font_family.clone())
+        .border_b(px(2.))
+        .border_color(rgb(palette.line_strong))
 }
 
 fn button(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>) -> Button {
@@ -1468,6 +1853,7 @@ impl Render for Terminal {
                 }
             }
         }
+        let keyboard_up = self.observe_keyboard(window);
         let (status, danger) = self.status();
         let running = self.phase == Phase::Running;
         let ended = matches!(self.phase, Phase::Exited(_) | Phase::Failed | Phase::Closed);
@@ -1475,29 +1861,37 @@ impl Render for Terminal {
         let active = !ended && self.phase != Phase::Choosing;
         let review = self.review.clone().filter(|_| self.phase == Phase::Review);
         let reviewing = review.is_some();
+        let in_header = self.in_header();
         div()
+            .relative()
             .flex()
             .flex_col()
             .flex_1()
             .min_h_0()
-            .gap_2()
-            .when(!reviewing, |view| {
+            .gap_1()
+            .when(!in_header && !reviewing, |view| {
+                view.child(self.inline_toolbar(palette, cx))
+            })
+            // While the terminal runs, the header dot carries its state and
+            // the screen gets the space.
+            .when(!running && !reviewing, |view| {
                 view.child(
-                    arcade::card(palette)
-                        .gap_2()
-                        .when(running, |card| card.flex_row().items_center())
-                        .child(
-                            div()
-                                .when(running, |context| context.flex_1())
-                                .min_w_0()
-                                .truncate()
-                                .font_family(cx.theme().mono_font_family.clone())
-                                .text_xs()
-                                .text_color(rgb(palette.muted))
-                                .child(
-                                    self.program_title.as_ref().unwrap_or(&self.context).clone(),
-                                ),
-                        )
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_shrink_0()
+                        .gap_1()
+                        .when(in_header, |status| {
+                            status.child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_xs()
+                                    .text_color(rgb(palette.muted))
+                                    .child(self.context.clone()),
+                            )
+                        })
                         .child(
                             div()
                                 .id("terminal-status")
@@ -1505,17 +1899,7 @@ impl Render for Terminal {
                                 .role(gpui::Role::Status)
                                 .text_color(rgb(if danger { palette.error } else { palette.muted }))
                                 .child(status),
-                        )
-                        .when(running, |card| {
-                            card.child(
-                                button("terminal-paste", "Paste")
-                                    .min_h(px(arcade::TOUCH_TARGET))
-                                    .flex_shrink_0()
-                                    .on_click(cx.listener(|terminal, _, _, cx| {
-                                        terminal.paste_clipboard(cx);
-                                    })),
-                            )
-                        }),
+                        ),
                 )
             })
             .when(self.phase == Phase::Choosing, |view| {
@@ -1580,14 +1964,6 @@ impl Render for Terminal {
                         ),
                 )
             })
-            .when(running && self.allow_clipboard_reads, |view| {
-                view.child(button("terminal-revoke-clipboard", "Ask before clipboard reads").on_click(
-                    cx.listener(|s, _, _, cx| {
-                        s.allow_clipboard_reads = false;
-                        cx.notify();
-                    }),
-                ))
-            })
             .when(running && self.pending_paste.is_some(), |view| {
                 view.child(
                     arcade::card(palette)
@@ -1630,6 +2006,9 @@ impl Render for Terminal {
                         .overflow_y_scroll(),
                 )
             })
+            .when(self.grid.is_some() && self.show_display_controls, |view| {
+                view.child(self.display_controls(cx))
+            })
             .when(!reviewing && self.phase != Phase::Choosing, |view| {
                 view.child(self.screen(palette, window, cx))
                     .when_some(
@@ -1641,219 +2020,76 @@ impl Render for Terminal {
                         },
                     )
                     .when(running, |view| {
-                        view.child(self.keyboard_controls(window, cx))
+                        view.child(self.accessory_row(keyboard_up, palette, window, cx))
+                            .when(self.key_panel, |view| {
+                                view.child(self.key_panel_view(palette, window, cx))
+                            })
                     })
             })
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .when(self.grid.is_some(), |view| {
-                        view.child(self.display_controls(cx))
-                    })
-                    .when(running, |view| {
-                        view.child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .gap_1()
-                                .children(TERMINAL_KEYS.map(|(id, label, accessible, keys)| {
-                                    button(id, label)
-                                        .min_w(px(arcade::TOUCH_TARGET))
-                                        .accessibility_label(accessible)
-                                        .on_click(cx.listener(move |terminal, _, _, cx| {
-                                            arcade::haptics::trigger(
-                                                arcade::haptics::Haptic::Light,
-                                            );
-                                            terminal.send_key(TerminalKey {
-                                                name: keys.into(),
-                                                ..Default::default()
-                                            });
-                                            cx.notify();
-                                        }))
-                                }))
-                                .child(
+            .when(!running, |view| {
+                view.child(
+                    div()
+                        .id("terminal-controls")
+                        .flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .flex_wrap()
+                        .gap_2()
+                        .when(reviewing, |row| {
+                            row.child(
+                                arcade::primary_keycap(
                                     button(
-                                        "terminal-control",
-                                        if self.sticky_control {
-                                            "Ctrl ✓"
+                                        "terminal-run",
+                                        if self
+                                            .review
+                                            .as_ref()
+                                            .is_some_and(|review| review.cancels_turn)
+                                        {
+                                            "Cancel turn and run"
                                         } else {
-                                            "Ctrl"
+                                            "Run"
                                         },
-                                    )
-                                    .min_w(px(arcade::TOUCH_TARGET))
-                                    .accessibility_label(if self.sticky_control {
-                                        "Control on for next key"
+                                    ),
+                                    palette,
+                                )
+                                .on_click(cx.listener(|terminal, _, _, cx| {
+                                    arcade::haptics::trigger(arcade::haptics::Haptic::Medium);
+                                    terminal.run(cx);
+                                })),
+                            )
+                        })
+                        .when(active, |row| {
+                            row.child(
+                                button(
+                                    "terminal-disconnect",
+                                    if self.phase == Phase::Starting {
+                                        "Close terminal"
                                     } else {
-                                        "Control off"
-                                    })
-                                    .on_click(cx.listener(
-                                        |terminal, _, _, cx| {
-                                            terminal.sticky_control = !terminal.sticky_control;
-                                            cx.notify();
-                                        },
-                                    )),
+                                        "Cancel"
+                                    },
                                 )
-                                .child(
-                                    button(
-                                        "terminal-alt",
-                                        if self.sticky_alt { "Alt ✓" } else { "Alt" },
-                                    )
-                                    .min_w(px(arcade::TOUCH_TARGET))
-                                    .accessibility_label(if self.sticky_alt {
-                                        "Alt on for next key"
-                                    } else {
-                                        "Alt off"
-                                    })
-                                    .on_click(cx.listener(
-                                        |terminal, _, _, cx| {
-                                            terminal.sticky_alt = !terminal.sticky_alt;
-                                            cx.notify();
-                                        },
-                                    )),
+                                .accessibility_label("End the terminal process")
+                                .on_click(cx.listener(|terminal, _, window, cx| {
+                                    arcade::haptics::trigger(arcade::haptics::Haptic::Warning);
+                                    terminal.close(window, cx);
+                                })),
+                            )
+                        })
+                        .when(reconnect, |row| {
+                            row.child(
+                                arcade::primary_keycap(
+                                    button("terminal-reconnect", "Reconnect"),
+                                    palette,
                                 )
-                                .child(
-                                    button(
-                                        "terminal-more-keys",
-                                        if self.show_extended_keys {
-                                            "Fewer keys"
-                                        } else {
-                                            "More keys"
-                                        },
-                                    )
-                                    .on_click(cx.listener(
-                                        |terminal, _, _, cx| {
-                                            terminal.show_extended_keys =
-                                                !terminal.show_extended_keys;
-                                            cx.notify();
-                                        },
-                                    )),
-                                )
-                                .flex_shrink_0(),
-                        )
-                    })
-                    .when(running && self.show_extended_keys, |view| {
-                        view.child(
-                            div().flex().flex_wrap().gap_1().children(
-                                [
-                                    ("home", "Home"),
-                                    ("end", "End"),
-                                    ("pageup", "PgUp"),
-                                    ("pagedown", "PgDn"),
-                                    ("insert", "Ins"),
-                                    ("delete", "Del"),
-                                    ("f1", "F1"),
-                                    ("f2", "F2"),
-                                    ("f3", "F3"),
-                                    ("f4", "F4"),
-                                    ("f5", "F5"),
-                                    ("f6", "F6"),
-                                    ("f7", "F7"),
-                                    ("f8", "F8"),
-                                    ("f9", "F9"),
-                                    ("f10", "F10"),
-                                    ("f11", "F11"),
-                                    ("f12", "F12"),
-                                ]
-                                .map(|(key, label)| {
-                                    button(SharedString::from(format!("terminal-key-{key}")), label)
-                                        .min_w(px(arcade::TOUCH_TARGET))
-                                        .on_click(cx.listener(move |terminal, _, _, cx| {
-                                            terminal.send_key(TerminalKey {
-                                                name: key.into(),
-                                                ..Default::default()
-                                            });
-                                            cx.notify();
-                                        }))
-                                }),
-                            ),
-                        )
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .flex_wrap()
-                            .gap(px(2.))
-                            .when(reviewing, |row| {
-                                row.child(
-                                    arcade::primary_keycap(
-                                        button("terminal-run", if self.review.as_ref().is_some_and(|review| review.cancels_turn) { "Cancel turn and run" } else { "Run" }),
-                                        palette,
-                                    )
-                                        .on_click(cx.listener(|terminal, _, _, cx| {
-                                            arcade::haptics::trigger(
-                                                arcade::haptics::Haptic::Medium,
-                                            );
-                                            terminal.run(cx);
-                                        })),
-                                )
-                            })
-                            .when(running, |row| {
-                                row.child(
-                                    button("terminal-interrupt", "Ctrl+C")
-                                        .danger()
-                                        .accessibility_label("Interrupt, Control C")
-                                        .on_click(cx.listener(|terminal, _, _, cx| {
-                                            arcade::haptics::trigger(
-                                                arcade::haptics::Haptic::Warning,
-                                            );
-                                            terminal.send_input(|operator| {
-                                                operator.key(TerminalKey {
-                                                    name: "c".into(),
-                                                    control: true,
-                                                    ..Default::default()
-                                                })
-                                            });
-                                            cx.notify();
-                                        })),
-                                )
-                            })
-                            .when(active, |row| {
-                                row.child(
-                                    button(
-                                        "terminal-disconnect",
-                                        if running || self.phase == Phase::Starting {
-                                            "Close terminal"
-                                        } else {
-                                            "Cancel"
-                                        },
-                                    )
-                                    .accessibility_label("End the terminal process")
-                                    .on_click(cx.listener(
-                                        |terminal, _, window, cx| {
-                                            arcade::haptics::trigger(
-                                                arcade::haptics::Haptic::Warning,
-                                            );
-                                            terminal.close(window, cx);
-                                        },
-                                    )),
-                                )
-                            })
-                            .when(reconnect, |row| {
-                                row.child(
-                                    arcade::primary_keycap(
-                                        button("terminal-reconnect", "Reconnect"),
-                                        palette,
-                                    )
-                                    .accessibility_label("Reconnect to the host terminal")
-                                    .on_click(cx.listener(
-                                        |terminal, _, window, cx| {
-                                            arcade::haptics::trigger(
-                                                arcade::haptics::Haptic::Medium,
-                                            );
-                                            terminal.reconnect(window, cx);
-                                        },
-                                    )),
-                                )
-                            })
-                            .flex_shrink_0(),
-                    )
-                    .max_h(relative(0.60))
-                    .id("terminal-controls")
-                    .overflow_y_scroll()
-                    .flex_shrink_0(),
-            )
+                                .accessibility_label("Reconnect to the host terminal")
+                                .on_click(cx.listener(|terminal, _, window, cx| {
+                                    arcade::haptics::trigger(arcade::haptics::Haptic::Medium);
+                                    terminal.reconnect(window, cx);
+                                })),
+                            )
+                        }),
+                )
+            })
+            .when(self.menu_open, |view| view.child(self.menu(palette, cx)))
     }
 }
