@@ -184,7 +184,8 @@ impl Capabilities {
                 .map_or_else(|| readable_model(id), resolved),
         }
     }
-    /// `model_name` plus " (default)" when this is the runtime's default model.
+    /// `model_name`, marked when it is the runtime's default: Claude Code's symbolic
+    /// `default` reads "Default · <resolved model>", any other default "<name> (default)".
     pub fn model_display(&self, id: &str) -> String {
         let id = if id.is_empty() {
             self.model.as_str()
@@ -192,14 +193,22 @@ impl Capabilities {
             id
         };
         let name = self.model_name(id);
-        let default = self.models.get(id).is_some_and(|m| m.is_default)
-            || id == "default"
+        // Claude Code's symbolic `default` row runs whatever the stock process
+        // resolves it to: say so, and name that model only when it reported one.
+        let symbolic = id == "default"
             || self
                 .models
                 .get("default")
                 .and_then(|d| d.resolved.as_deref())
                 .is_some_and(|target| target == id);
-        if default && name != "default" {
+        if symbolic {
+            return if name == "default" {
+                "Default".to_owned()
+            } else {
+                format!("Default · {name}")
+            };
+        }
+        if self.models.get(id).is_some_and(|m| m.is_default) {
             format!("{name} (default)")
         } else {
             name
@@ -605,10 +614,10 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert_eq!(caps.model_display("default"), "Opus 5.5 (default)");
+        assert_eq!(caps.model_display("default"), "Default · Opus 5.5");
         assert_eq!(
             caps.model_display("claude-opus-5-5-20261101"),
-            "Opus 5.5 (default)"
+            "Default · Opus 5.5"
         );
         assert_eq!(caps.model_display("sonnet"), "Sonnet 5");
         assert!(caps.is_current_model("default", "default"));
@@ -622,7 +631,7 @@ mod tests {
         let mut unresolved = Capabilities::default();
         std::sync::Arc::make_mut(&mut unresolved.models)
             .insert("default".into(), ModelInfo::default());
-        assert_eq!(unresolved.model_display("default"), "default");
+        assert_eq!(unresolved.model_display("default"), "Default");
         assert!(!unresolved.is_current_model("claude-opus-5-5-20261101", "default"));
     }
 

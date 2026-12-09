@@ -234,6 +234,11 @@ impl Store {
         self.remote()
             .is_some_and(|remote| remote.can(id, capability))
     }
+    /// A thread's advertised capability, or for the new-conversation draft
+    /// (`None`) the scope's.
+    pub fn has_owner_capability(&self, owner: Option<&str>, capability: &str) -> bool {
+        self.replica_composer_capability(owner, capability)
+    }
     /// Whether the active turn on `id` accepts a steer message.
     /// Remote stores follow the host's advertised `"steer"` capability directly.
     pub fn can_steer(&self, id: &str) -> bool {

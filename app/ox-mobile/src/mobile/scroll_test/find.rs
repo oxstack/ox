@@ -126,7 +126,7 @@ impl Mobile {
         self.client = Some(ox_host_web::client::PairedClient::new(origin, &credential).unwrap());
         let binding = self.find_binding().unwrap();
         assert!(model_picker::entry(self, cx).is_some());
-        self.model_open = Some(binding.clone());
+        self.model_open = Some(binding.clone().into());
         self.navigate(Screen::Model, window, cx);
         self.navigate(Screen::Routes, window, cx);
         self.handle_edge_back(window, cx);

@@ -454,6 +454,9 @@ impl RuntimeConfig {
                 )
             }
         }?;
+        // Kept beside the other Desktop state, so a configuration with a temporary
+        // state directory never reads or changes a person's saved start models.
+        store.set_start_models_file(Some(self.desktop.join(ox_desk_core::start_models::FILE)));
         if scope.route.runtime == Runtime::Antigravity {
             store.load_titles(&self.desktop.join("titles"));
             return Ok(store);
