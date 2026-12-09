@@ -134,22 +134,21 @@ fn read_codex(command: Command, timeout: Duration) -> Result<CodexRead, String> 
 const SIGNED_OUT: &str = "Sign in to Antigravity: run `agy` on the host.";
 
 /// Run the stock Antigravity CLI's own `/usage` command and read its JSON.
-/// `command` is `agy` with the session's environment and no arguments.
+/// `check` and `read` are each `agy` with the session's environment and no
+/// arguments; this adds them.
 ///
 /// A signed-out `agy -p` starts Google's sign-in: it opens a browser and waits
 /// for an authorization code that nobody can paste. So the read first asks
-/// `agy acp`, which answers "Authentication required" instead of signing in,
-/// and runs `/usage` only when that does not say signed out. Both processes run
-/// without a way to open a browser, and the `/usage` run is stopped as soon as
-/// it starts a sign-in anyway.
-pub fn antigravity(command: Command, timeout: Duration) -> Outcome {
+/// `agy acp` (`check`), which answers "Authentication required" instead of
+/// signing in, and runs `/usage` only when that does not say signed out. Both
+/// processes run without a way to open a browser, and the `/usage` run is
+/// stopped as soon as it starts a sign-in anyway.
+pub fn antigravity(mut check: Command, mut read: Command, timeout: Duration) -> Outcome {
     let deadline = Instant::now() + timeout;
     let openers = quiet_openers();
     let openers = openers.as_ref().map(|dir| dir.path());
-    let mut check = copy(&command);
     check.args(["acp", "--log-file", "/dev/null"]);
     no_browser(&mut check, openers);
-    let mut read = command;
     read.args(["-p", "/usage", "--output-format", "json"])
         .args(["--log-file", "/dev/null"]);
     no_browser(&mut read, openers);
@@ -159,22 +158,6 @@ pub fn antigravity(command: Command, timeout: Duration) -> Outcome {
             .and_then(|()| run(read, deadline))
             .and_then(|out| overview::antigravity_windows(&out)),
     )
-}
-
-/// The same program, arguments, environment changes and directory.
-fn copy(command: &Command) -> Command {
-    let mut copy = Command::new(command.get_program());
-    copy.args(command.get_args());
-    for (key, value) in command.get_envs() {
-        match value {
-            Some(value) => copy.env(key, value),
-            None => copy.env_remove(key),
-        };
-    }
-    if let Some(directory) = command.get_current_dir() {
-        copy.current_dir(directory);
-    }
-    copy
 }
 
 /// Leave `command` no way to open a browser: every opener a CLI looks up on
@@ -498,6 +481,19 @@ assert sys.argv[1:] == ['-p', '/usage', '--output-format', 'json', '--log-file',
         ))
     }
 
+    /// Read with two starts of `command`, as the host passes two `agy`s.
+    fn agy_twice(command: Command, timeout: Duration) -> Outcome {
+        let mut check = Command::new(command.get_program());
+        check.args(command.get_args());
+        for (key, value) in command.get_envs() {
+            match value {
+                Some(value) => check.env(key, value),
+                None => check.env_remove(key),
+            };
+        }
+        antigravity(check, command, timeout)
+    }
+
     const PRINT_FIXTURE: &str = "print(open(os.environ['FIXTURE']).read())";
     const FIXTURE: &str = concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -506,7 +502,7 @@ assert sys.argv[1:] == ['-p', '/usage', '--output-format', 'json', '--log-file',
 
     fn read_agy(command: Command, timeout: Duration) -> Result<usize, String> {
         let mut book = ReportedLimits::default();
-        book.apply(antigravity(command, timeout));
+        book.apply(agy_twice(command, timeout));
         let agy = &book.overview(&["agy"]).accounts[0];
         match &agy.problem {
             Some(problem) => Err(problem.clone()),
@@ -616,7 +612,7 @@ assert sys.argv[1:] == ['-p', '/usage', '--output-format', 'json', '--log-file',
     #[test]
     fn a_stuck_antigravity_check_times_out() {
         let command = python("import time; time.sleep(30)");
-        let Outcome::Antigravity(result) = antigravity(command, Duration::from_millis(300)) else {
+        let Outcome::Antigravity(result) = agy_twice(command, Duration::from_millis(300)) else {
             panic!()
         };
         assert!(result.unwrap_err().contains("in time"));
@@ -625,7 +621,7 @@ assert sys.argv[1:] == ['-p', '/usage', '--output-format', 'json', '--log-file',
     #[test]
     fn a_stuck_antigravity_read_times_out() {
         let command = fake_agy(SIGNED_IN, "import time; time.sleep(30)");
-        let Outcome::Antigravity(result) = antigravity(command, Duration::from_secs(3)) else {
+        let Outcome::Antigravity(result) = agy_twice(command, Duration::from_secs(3)) else {
             panic!()
         };
         assert!(
@@ -652,7 +648,7 @@ assert sys.argv[1:] == ['-p', '/usage', '--output-format', 'json', '--log-file',
         command.env("PID", &pid_file);
         let timeout = Duration::from_secs(5);
         let started = Instant::now();
-        let Outcome::Antigravity(result) = antigravity(command, timeout) else {
+        let Outcome::Antigravity(result) = agy_twice(command, timeout) else {
             panic!()
         };
         let took = started.elapsed();

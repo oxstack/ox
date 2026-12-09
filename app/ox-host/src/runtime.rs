@@ -194,26 +194,30 @@ impl RuntimeConfig {
             .env_remove("OX_HOST_WORKER_PARENT");
         Ok(command)
     }
-    /// `agy` for its `/usage` command, with the environment a session gets: the
-    /// same scrub as `store::antigravity`'s session launch, including every
-    /// credential name OX manages. `None` when `agy` is not installed; an error
-    /// when those names cannot be read, so the read never runs without them.
+    /// `agy` for the usage read, twice: for its sign-in check and for its
+    /// `/usage` command. Each has the environment a session gets: the same scrub
+    /// as `store::antigravity`'s session launch, including every credential name
+    /// OX manages. `None` when `agy` is not installed; an error when those names
+    /// cannot be read, so the read never runs without them.
     fn antigravity_usage_command(
         &self,
         directory: &std::path::Path,
-    ) -> Option<io::Result<std::process::Command>> {
+    ) -> Option<io::Result<[std::process::Command; 2]>> {
         use ox_desk_core::links::antigravity;
         antigravity::executable(&self.path)?;
         Some(
             ox::managed_credential_env_keys(&self.ox, &self.path)
                 .map_err(io::Error::other)
                 .and_then(|keys| {
-                    antigravity::usage_command(
-                        &self.path,
-                        directory,
-                        &keys,
-                        self.stock_clients.as_deref(),
-                    )
+                    let command = || {
+                        antigravity::usage_command(
+                            &self.path,
+                            directory,
+                            &keys,
+                            self.stock_clients.as_deref(),
+                        )
+                    };
+                    Ok([command()?, command()?])
                 }),
         )
     }
@@ -244,7 +248,7 @@ impl RuntimeConfig {
         });
         let agy = self.antigravity_usage_command(&directory).map(|command| {
             std::thread::spawn(move || match command {
-                Ok(command) => probe::antigravity(command, TIMEOUT),
+                Ok([check, read]) => probe::antigravity(check, read, TIMEOUT),
                 Err(e) => {
                     probe::Outcome::Antigravity(Err(format!("Antigravity could not start: {e}")))
                 }
@@ -911,20 +915,22 @@ else:
         crate::executable::write(&dir.join("agy"), "#!/bin/sh\nexit 0\n");
         credential_helper(dir, &["CUSTOM_PROVIDER_SECRET"], "CUSTOM_SEARCH_SECRET");
 
-        let command = config.antigravity_usage_command(dir).unwrap().unwrap();
-        assert_eq!(command.get_program(), dir.join("agy"));
-        let envs: Vec<_> = command.get_envs().collect();
-        for name in [
-            "CUSTOM_PROVIDER_SECRET",
-            "CUSTOM_SEARCH_SECRET",
-            // The fixed names a session launch also removes.
-            "GEMINI_API_KEY",
-            "OX_HOST_HELPER_TOKEN",
-        ] {
-            assert!(
-                envs.contains(&(std::ffi::OsStr::new(name), None)),
-                "{name} reaches agy: {envs:?}"
-            );
+        // Both the sign-in check and the /usage run.
+        for command in config.antigravity_usage_command(dir).unwrap().unwrap() {
+            assert_eq!(command.get_program(), dir.join("agy"));
+            let envs: Vec<_> = command.get_envs().collect();
+            for name in [
+                "CUSTOM_PROVIDER_SECRET",
+                "CUSTOM_SEARCH_SECRET",
+                // The fixed names a session launch also removes.
+                "GEMINI_API_KEY",
+                "OX_HOST_HELPER_TOKEN",
+            ] {
+                assert!(
+                    envs.contains(&(std::ffi::OsStr::new(name), None)),
+                    "{name} reaches agy: {envs:?}"
+                );
+            }
         }
 
         // Without the names OX manages, the read does not run at all.
