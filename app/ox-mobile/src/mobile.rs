@@ -3657,12 +3657,12 @@ impl Mobile {
         let Some(client) = self.client.clone().filter(|_| !self.busy) else {
             return;
         };
-        let trimmed = name.trim().to_owned();
-        if trimmed.is_empty() {
-            self.error = Some("Enter a folder name.".into());
+        if let Some(why) = ox_desk_core::host_protocol::folder_name_error(&name) {
+            self.error = Some(why.into());
             cx.notify();
             return;
         }
+        let trimmed = name.trim().to_owned();
         self.busy = true;
         self.error = None;
         let task =
@@ -8809,6 +8809,7 @@ impl Mobile {
         };
         let here = folders.path.clone();
         let busy = self.busy;
+        let can_create = self.directory.support.create_folder;
         view.child(
             arcade::card(palette)
                 .child(arcade::eyebrow(palette, Tone::Accent, "CURRENT FOLDER", cx))
@@ -8847,65 +8848,79 @@ impl Mobile {
                                 }
                             })),
                         )
-                        .child(
-                            button("new-folder-open", "New folder")
-                                .disabled(busy)
-                                .on_click(cx.listener(|app, _, window, cx| {
-                                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                                    if app.new_folder.is_none() {
-                                        let input = cx.new(|cx| {
-                                            InputState::new(window, cx).placeholder("Folder name")
-                                        });
-                                        let focus = input.read(cx).focus_handle(cx);
-                                        let sub =
-                                            cx.subscribe_in(&input, window, |_, _, event, _, _| {
-                                                keyboard(event);
-                                            });
-                                        app.new_folder = Some((input, sub));
-                                        window.on_next_frame(move |window, cx| {
-                                            focus.focus(window, cx)
-                                        });
-                                        cx.notify();
-                                    }
-                                })),
-                        ),
-                )
-                .when_some(self.new_folder.as_ref(), |card, (input, _)| {
-                    let input = input.clone();
-                    let parent = here.clone();
-                    let focus = input.read(cx).focus_handle(cx);
-                    card.child(keyboard_on_tap(
-                        Input::new(&input)
-                            .min_h(px(arcade::TOUCH_TARGET))
-                            .disabled(busy),
-                        focus,
-                    ))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .child(
-                                button("create-folder-confirm", "Create folder")
-                                    .flex_1()
+                        .when(can_create, |row| {
+                            row.child(
+                                button("new-folder-open", "New folder")
                                     .disabled(busy)
-                                    .on_click(cx.listener(move |app, _, window, cx| {
-                                        let name = input.read(cx).value().to_string();
-                                        app.create_remote_folder(parent.clone(), name, window, cx);
+                                    .on_click(cx.listener(|app, _, window, cx| {
+                                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                        if app.new_folder.is_none() {
+                                            let input = cx.new(|cx| {
+                                                InputState::new(window, cx)
+                                                    .placeholder("Folder name")
+                                            });
+                                            let focus = input.read(cx).focus_handle(cx);
+                                            let sub = cx.subscribe_in(
+                                                &input,
+                                                window,
+                                                |_, _, event, _, _| {
+                                                    keyboard(event);
+                                                },
+                                            );
+                                            app.new_folder = Some((input, sub));
+                                            window.on_next_frame(move |window, cx| {
+                                                focus.focus(window, cx)
+                                            });
+                                            cx.notify();
+                                        }
                                     })),
                             )
-                            .child(
-                                button("create-folder-cancel", "Cancel")
-                                    .disabled(busy)
-                                    .on_click(cx.listener(|app, _, _, cx| {
-                                        if app.new_folder.take().is_some() {
-                                            gpui_mobile::hide_keyboard();
-                                        }
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                })
+                        }),
+                )
+                .when_some(
+                    self.new_folder.as_ref().filter(|_| can_create),
+                    |card, (input, _)| {
+                        let input = input.clone();
+                        let parent = here.clone();
+                        let focus = input.read(cx).focus_handle(cx);
+                        card.child(keyboard_on_tap(
+                            Input::new(&input)
+                                .min_h(px(arcade::TOUCH_TARGET))
+                                .disabled(busy),
+                            focus,
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(
+                                    button("create-folder-confirm", "Create folder")
+                                        .flex_1()
+                                        .disabled(busy)
+                                        .on_click(cx.listener(move |app, _, window, cx| {
+                                            let name = input.read(cx).value().to_string();
+                                            app.create_remote_folder(
+                                                parent.clone(),
+                                                name,
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    button("create-folder-cancel", "Cancel")
+                                        .disabled(busy)
+                                        .on_click(cx.listener(|app, _, _, cx| {
+                                            if app.new_folder.take().is_some() {
+                                                gpui_mobile::hide_keyboard();
+                                            }
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                    },
+                )
                 .child(self.folder_actions(here, cx)),
         )
         .child(arcade::section_rule(palette, "SUBFOLDERS", cx))

@@ -45,16 +45,6 @@ fn folder(path: Option<PathBuf>) -> Result<PathBuf, ErrCode> {
         .filter(|p| p.is_dir())
         .ok_or(StatusCode::BAD_REQUEST)
 }
-fn valid_entry_name(name: &str) -> bool {
-    let name = name.trim();
-    !name.is_empty()
-        && name.len() <= 255
-        && name != "."
-        && name != ".."
-        && !name.contains('/')
-        && !name.contains('\\')
-        && !name.chars().any(char::is_control)
-}
 fn valid_branch_name(branch: &str) -> bool {
     let branch = branch.trim();
     !branch.is_empty()
@@ -95,6 +85,41 @@ fn listing(path: &Path, after: Option<String>, show_hidden: bool) -> Result<Valu
     Ok(json!({"path":path,"parent":path.parent(),"folders":names,"more":more}))
 }
 
+/// Make one new folder named `name` directly inside the existing folder `parent`
+/// (`host_protocol::CREATE_FOLDER`). Only the last component is created, never a
+/// missing parent. A refusal is `{"error"}` with a sentence the client shows.
+fn create_folder(parent: &Path, name: &str) -> Value {
+    if let Some(why) = ox_desk_core::host_protocol::folder_name_error(name) {
+        return json!({"error": why});
+    }
+    let name = name.trim();
+    let Ok(dir) = folder(Some(parent.to_path_buf())) else {
+        return json!({
+            "error": format!("{} is not a folder on this host.", parent.display())
+        });
+    };
+    let target = dir.join(name);
+    if let Err(error) = std::fs::create_dir(&target) {
+        let error = match error.kind() {
+            std::io::ErrorKind::AlreadyExists => {
+                format!("{name} already exists in {}.", dir.display())
+            }
+            std::io::ErrorKind::PermissionDenied => {
+                format!("The host may not create folders in {}.", dir.display())
+            }
+            _ => format!(
+                "The host could not create {name}: {}",
+                super::remote_settings::safe_error(&error.to_string())
+            ),
+        };
+        return json!({"error": error});
+    }
+    match target.canonicalize() {
+        Ok(path) => json!({"path": path, "parent": dir}),
+        Err(_) => json!({"error": format!("The host could not open the new folder {name}.")}),
+    }
+}
+
 pub(super) async fn apply(
     app: &App,
     id: &str,
@@ -120,22 +145,9 @@ pub(super) async fn apply(
             Ok(Json(rows))
         }
         ProjectAction::CreateFolder { parent, name } => {
-            if !valid_entry_name(&name) {
-                return Err(StatusCode::BAD_REQUEST);
-            }
-            let created = tokio::task::spawn_blocking(move || {
-                let dir = folder(Some(parent))?;
-                let target = dir.join(name.trim());
-                std::fs::create_dir(&target).map_err(|e| match e.kind() {
-                    std::io::ErrorKind::AlreadyExists => StatusCode::CONFLICT,
-                    std::io::ErrorKind::PermissionDenied => StatusCode::FORBIDDEN,
-                    _ => StatusCode::BAD_REQUEST,
-                })?;
-                let canonical = target.canonicalize().map_err(|_| StatusCode::BAD_REQUEST)?;
-                Ok::<_, ErrCode>(json!({"path": canonical, "parent": dir}))
-            })
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
+            let created = tokio::task::spawn_blocking(move || create_folder(&parent, &name))
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
             if !active.lock().unwrap().alive(&id) {
                 return Err(DENY);
             }
@@ -153,7 +165,7 @@ pub(super) async fn apply(
                 let Some(leaf) = path.file_name().and_then(|n| n.to_str()) else {
                     return Err(StatusCode::BAD_REQUEST);
                 };
-                if !valid_entry_name(leaf) {
+                if ox_desk_core::host_protocol::folder_name_error(leaf).is_some() {
                     return Err(StatusCode::BAD_REQUEST);
                 }
                 let parent = folder(Some(parent.to_path_buf()))?;

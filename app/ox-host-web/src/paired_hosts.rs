@@ -161,6 +161,18 @@ impl SavedHost {
             .map(PathBuf::from)
             .ok_or_else(|| io::Error::other("Host did not return created folder path"))
     }
+    /// What the host's session protocol advertises in its `Hello`, such as
+    /// `host_protocol::CREATE_FOLDER`. One short-lived session.
+    pub fn capabilities(&self) -> io::Result<Vec<String>> {
+        let mut socket = client::runtime()?.block_on(self.client()?.session())?;
+        socket.set_read_timeout(Some(Duration::from_secs(15)))?;
+        ox_desk_core::host_protocol::write_frame(&mut socket, &Client::Hello { version: VERSION })?;
+        match ox_desk_core::host_protocol::read_frame(&mut BufReader::new(socket))? {
+            Server::Hello { capabilities, .. } => Ok(capabilities),
+            Server::Error { message, .. } => Err(io::Error::other(message)),
+            _ => Err(io::Error::other("The host did not answer its handshake.")),
+        }
+    }
     pub fn revoke(&self) -> io::Result<()> {
         client::runtime()?.block_on(self.client()?.revoke_self())?;
         self.forget()
