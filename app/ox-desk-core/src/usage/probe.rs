@@ -172,34 +172,50 @@ fn quiet_opener(_: &mut Command) -> Option<()> {
 }
 
 /// The standard output of a command that must finish within `timeout`.
+///
+/// One deadline covers both reading the output to its end and the exit: a
+/// launcher can exit while a process it started still holds the output open.
+/// The command runs in a process group of its own, and at the deadline the
+/// whole group is killed. The direct child is reaped only after that, so its
+/// process ID, which names the group, cannot be reused in between.
 fn run(mut command: Command, timeout: Duration) -> Result<Vec<u8>, String> {
+    use std::os::unix::process::CommandExt;
+    let deadline = Instant::now() + timeout;
     let mut child = command
+        .process_group(0)
         .spawn()
         .map_err(|e| format!("Antigravity could not start: {e}"))?;
     let mut stdout = child.stdout.take().expect("piped stdout");
-    let reader = thread::spawn(move || {
+    let (send, read) = mpsc::channel();
+    thread::spawn(move || {
         let mut out = Vec::new();
         let _ = stdout.by_ref().take(4 << 20).read_to_end(&mut out);
-        out
+        let _ = send.send(out);
     });
-    let deadline = Instant::now() + timeout;
+    let late = |child: &mut std::process::Child| {
+        unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+        let _ = child.wait();
+        Err(
+            "Antigravity did not report its usage in time. If it needs a sign-in, run `agy` on the host."
+                .to_owned(),
+        )
+    };
+    let out = match read.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(out) => out,
+        Err(mpsc::RecvTimeoutError::Timeout) => return late(&mut child),
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+            let _ = child.wait();
+            return Err("Antigravity's output could not be read.".into());
+        }
+    };
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(100)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(
-                    "Antigravity did not report its usage in time. If it needs a sign-in, run `agy` on the host."
-                        .into(),
-                );
-            }
+            Ok(Some(_)) => return Ok(out),
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+            _ => return late(&mut child),
         }
     }
-    reader
-        .join()
-        .map_err(|_| "Antigravity's output could not be read.".to_owned())
 }
 
 #[cfg(test)]
@@ -316,5 +332,36 @@ sys.stdin.readline()
             panic!()
         };
         assert!(result.unwrap_err().contains("in time"));
+    }
+
+    /// A launcher that exits while a child it started still holds standard
+    /// output must not hold the read past its deadline, and the child goes too.
+    #[test]
+    fn a_read_whose_launcher_leaves_a_child_on_its_output_ends_at_the_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let mut command = python(
+            "import os, subprocess, sys\n\
+             p = subprocess.Popen(['sleep', '60'])\n\
+             open(os.environ['PID'] + '.tmp', 'w').write(str(p.pid))\n\
+             os.rename(os.environ['PID'] + '.tmp', os.environ['PID'])\n\
+             print('{}', flush=True)",
+        );
+        command.env("PID", &pid_file);
+        let timeout = Duration::from_secs(3);
+        let started = Instant::now();
+        let Outcome::Antigravity(result) = antigravity(command, timeout) else {
+            panic!()
+        };
+        let took = started.elapsed();
+        assert!(result.unwrap_err().contains("in time"));
+        // Generous against slow interpreter starts, far below the child's 60 s.
+        assert!(took < timeout + Duration::from_secs(10), "took {took:?}");
+        let pid: i32 = std::fs::read_to_string(&pid_file).unwrap().parse().unwrap();
+        let gone = Instant::now() + Duration::from_secs(10);
+        while unsafe { libc::kill(pid, 0) } == 0 {
+            assert!(Instant::now() < gone, "the child still runs");
+            thread::sleep(Duration::from_millis(50));
+        }
     }
 }

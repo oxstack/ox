@@ -693,7 +693,7 @@ fn usage_account(
             )
             .when_some(window.fraction, |card, fraction| {
                 card.child(
-                    gpui_component::progress::Progress::new(SharedString::from(format!(
+                    gpui_component::progress::Progress::new(gpui::SharedString::from(format!(
                         "fleet-usage-{host}-{index}-{w}"
                     )))
                     .color(rgb(tone))

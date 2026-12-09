@@ -11,6 +11,7 @@ use ox_desk_core::usage::{
 };
 use std::{
     io,
+    sync::mpsc::SyncSender,
     time::{Duration, Instant},
 };
 
@@ -41,10 +42,7 @@ impl Engine {
             reads.running = true;
             reads.last = Some(Instant::now());
             let config = self.config.clone();
-            let tx = self.tx.clone();
-            std::thread::spawn(move || {
-                let _ = tx.send(Message::SubscriptionUsage(config.read_subscription_usage()));
-            });
+            spawn_read(self.tx.clone(), move || config.read_subscription_usage());
         }
         if self.usage_reads.running {
             self.usage_reads.waiting.push(id);
@@ -74,12 +72,49 @@ impl Engine {
     }
 }
 
+/// Run `read` on a thread of its own. The engine always hears back, even if
+/// the read panics, so the read in progress never stays marked as running.
+fn spawn_read(
+    tx: SyncSender<Message>,
+    read: impl FnOnce() -> Vec<probe::Outcome> + Send + 'static,
+) {
+    struct Report {
+        tx: SyncSender<Message>,
+        outcomes: Vec<probe::Outcome>,
+    }
+    impl Drop for Report {
+        fn drop(&mut self) {
+            let outcomes = std::mem::take(&mut self.outcomes);
+            let _ = self.tx.send(Message::SubscriptionUsage(outcomes));
+        }
+    }
+    std::thread::spawn(move || {
+        let mut report = Report {
+            tx,
+            outcomes: Vec::new(),
+        };
+        report.outcomes = read();
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{ClientState, Engine, Message};
     use crate::runtime::RuntimeConfig;
     use ox_desk_core::host_protocol::{self as wire, Client, Server};
     use std::time::Duration;
+
+    #[test]
+    fn a_read_that_panics_still_reports_so_the_next_read_can_start() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        super::spawn_read(tx, || panic!("the read failed"));
+        let Message::SubscriptionUsage(outcomes) =
+            rx.recv_timeout(Duration::from_secs(20)).unwrap()
+        else {
+            panic!("not a usage report")
+        };
+        assert!(outcomes.is_empty());
+    }
 
     #[test]
     fn a_refresh_reads_the_stock_clients_once_and_answers_with_the_overview() {
