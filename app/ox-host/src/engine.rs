@@ -1035,6 +1035,7 @@ impl Engine {
                     wire::PROJECTS_REPAIR,
                     wire::SCRATCH,
                     wire::WORKTREES,
+                    wire::CREATE_FOLDER,
                     wire::WORKSPACE_FILES,
                     wire::WORKSPACE_FILE_LITERALS,
                     wire::WORKSPACE_FILE_PNG,
@@ -14578,6 +14579,8 @@ for line in sys.stdin:
         };
         assert!(capabilities.iter().any(|c| c == wire::PROJECTS));
         assert!(capabilities.iter().any(|c| c == wire::NEW_THREAD_ROUTE));
+        // The paired settings endpoint in this binary creates folders (`project_picker`).
+        assert!(capabilities.iter().any(|c| c == wire::CREATE_FOLDER));
         let list = |ask: &dyn Fn(Client) -> Server| match ask(Client::Discover {
             id: "list".into(),
             projects: Some(wire::ProjectQuery::List),

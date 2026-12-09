@@ -8,8 +8,8 @@ use crate::session_tree::{self, FoldState, ParentLookup, TreeInput, TreeRow};
 use ox_desk_core::{
     desktop_behavior::WorkerApprovals,
     host_protocol::{
-        NEW_THREAD_ROUTE, PROJECT_WORKER_RULES, PROJECTS, PROJECTS_REPAIR, Project, ProjectEdit,
-        ProjectPlacement, ProjectResults, ProjectWorkers, SCRATCH, Scope, WORKTREES,
+        CREATE_FOLDER, NEW_THREAD_ROUTE, PROJECT_WORKER_RULES, PROJECTS, PROJECTS_REPAIR, Project,
+        ProjectEdit, ProjectPlacement, ProjectResults, ProjectWorkers, SCRATCH, Scope, WORKTREES,
     },
     modes::Level,
     projects,
@@ -81,6 +81,9 @@ pub(crate) struct Support {
     /// The host makes Git worktrees for sessions (`WORKTREES`) and stores where a
     /// project's new sessions start.
     pub worktrees: bool,
+    /// The host makes one new folder inside the folder being browsed
+    /// (`CREATE_FOLDER`). Without it the folder browser offers no "New folder".
+    pub create_folder: bool,
 }
 
 pub(crate) fn support(capabilities: &[String]) -> Support {
@@ -92,6 +95,7 @@ pub(crate) fn support(capabilities: &[String]) -> Support {
         repair: has(PROJECTS) && has(PROJECTS_REPAIR),
         new_thread_route: has(PROJECTS) && has(NEW_THREAD_ROUTE),
         worktrees: has(PROJECTS) && has(WORKTREES),
+        create_folder: has(CREATE_FOLDER),
     }
 }
 
@@ -1042,6 +1046,10 @@ mod tests {
         assert!(support(&caps(&[SCRATCH])).scratch);
         assert!(support(&caps(&[PROJECTS, PROJECTS_REPAIR])).repair);
         assert!(!support(&caps(&[PROJECTS_REPAIR])).repair);
+        // Folder creation belongs to the folder browser, which works without projects.
+        // An older host does not list it, so the phone hides "New folder".
+        assert!(support(&caps(&[CREATE_FOLDER])).create_folder);
+        assert!(!support(&caps(&[PROJECTS, SCRATCH])).create_folder);
     }
 
     #[test]
