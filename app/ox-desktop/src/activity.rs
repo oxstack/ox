@@ -116,11 +116,8 @@ impl Render for Runner {
                     });
                 }));
             }
-            let sprite = if p.motion {
-                sprite(p, self.stage)
-            } else {
-                still(self.scene, p, self.seed)
-            };
+            let motion = p.motion;
+            let sprite = sprite(p, self.stage.shown(self.seed, motion));
             if self.scene == Scene::Fire {
                 return sprite;
             }
@@ -132,7 +129,7 @@ impl Render for Runner {
                 })
                 .child(sprite)
                 .on_click(cx.listener(move |s, _, _, cx| {
-                    let game = s.stage.cartridge();
+                    let game = s.stage.shown(s.seed, motion).cartridge();
                     cx.emit(PlayRequested { game });
                 }))
                 .into_any_element()

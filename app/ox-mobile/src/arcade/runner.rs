@@ -135,11 +135,13 @@ impl Runner {
         cx.notify();
     }
 
-    fn tapped_game(&self) -> CartridgeGame {
+    /// The game a tap opens: the one on screen, so `motion` is the value the frame was drawn
+    /// with.
+    fn tapped_game(&self, motion: bool) -> CartridgeGame {
         if self.lobby {
             return CartridgeGame::OxJump;
         }
-        self.stage.cartridge()
+        self.stage.shown(self.seed, motion).cartridge()
     }
 }
 
@@ -180,10 +182,8 @@ impl Render for Runner {
         }
         let sprite = if self.lobby {
             ox(p, 0, 3.).into_any_element()
-        } else if !motion {
-            sprite_for(p, Stage::still(self.scene, self.seed))
         } else {
-            sprite_for(p, self.stage)
+            sprite_for(p, self.stage.shown(self.seed, motion))
         };
         if self.scene == Scene::Fire {
             return sprite;
@@ -200,7 +200,7 @@ impl Render for Runner {
             .child(sprite)
             .on_click(cx.listener(move |runner, _, _, cx| {
                 super::haptics::trigger(super::haptics::Haptic::Light);
-                let game = runner.tapped_game();
+                let game = runner.tapped_game(motion);
                 cx.emit(PlayRequested { game });
             }))
             .into_any_element()

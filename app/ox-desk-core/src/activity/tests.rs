@@ -545,6 +545,25 @@ fn the_still_frame_for_reduced_motion_depends_only_on_scene_and_seed() {
 }
 
 #[test]
+fn with_motion_reduced_after_a_rotation_a_click_opens_the_game_on_screen() {
+    // Seed 1 thinks with Snake first; let it rotate to another game.
+    let mut stage = Stage::new(Scene::Thinking, 1);
+    let first = stage.cartridge();
+    while stage.cartridge() == first {
+        stage.step();
+    }
+    let still = Stage::still(Scene::Thinking, 1);
+    assert_ne!(stage.cartridge(), still.cartridge());
+    // Reduced motion draws the still frame, and the click opens its game.
+    let shown = stage.shown(1, false);
+    assert_eq!(shown, still);
+    assert_eq!(frame(&shown), frame(&still));
+    assert_eq!(shown.cartridge(), still.cartridge());
+    // With motion the playing stage is both drawn and opened.
+    assert_eq!(stage.shown(1, true), stage);
+}
+
+#[test]
 fn a_stage_is_small_plain_data() {
     fn plain<T: Copy + Send + Sync + 'static>() {}
     plain::<Stage>();

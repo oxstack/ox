@@ -453,6 +453,17 @@ impl Stage {
         stage
     }
 
+    /// The stage a runner shows: this one while it moves, or the still frame of its scene and
+    /// `seed` when motion is reduced. Runners draw it and open its cartridge on a click, so the
+    /// game opened is the game on screen.
+    pub fn shown(&self, seed: u64, motion: bool) -> Self {
+        if motion {
+            *self
+        } else {
+            Self::still(self.scene, seed)
+        }
+    }
+
     pub fn scene(&self) -> Scene {
         self.scene
     }
