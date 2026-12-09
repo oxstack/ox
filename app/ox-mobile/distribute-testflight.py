@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Give a processed OX Mobile build to external TestFlight groups.
 
-Usage: distribute-testflight.py [--json] NUMBER KEY KEY_ID ISSUER GROUPS
+Usage: distribute-testflight.py [--json] [--dry-run] NUMBER KEY KEY_ID ISSUER GROUPS
 
 GROUPS is a comma-separated list of external beta group names, the value of
 the TESTFLIGHT_EXTERNAL_GROUPS variable, such as "External-GitHub-dev". An
@@ -9,7 +9,8 @@ empty list does nothing. The build must be VALID. Each group is resolved by
 its exact name among the app's beta groups and must be external. The build is added to each group it is not in
 yet, and submitted for Beta App Review when its external state is
 READY_FOR_BETA_SUBMISSION and no submission exists. Every step reads first,
-so a repeated run changes nothing that is already done.
+so a repeated run changes nothing that is already done. --dry-run makes every
+read and reports the writes it would make, without making them.
 
 Exit status: 0 when the build is distributed or waiting on Apple, 2 when Beta
 App Review rejected it, 1 when distribution could not be completed.
@@ -115,7 +116,7 @@ def external_groups(application, names, key, key_id, issuer):
     return resolved
 
 
-def add_to_group(application, number, build, group, key, key_id, issuer):
+def add_to_group(application, number, build, group, key, key_id, issuer, dry_run=False):
     query = {
         "filter[app]": application,
         "filter[version]": number,
@@ -128,6 +129,8 @@ def add_to_group(application, number, build, group, key, key_id, issuer):
         rows = processing.get(processing.BUILD_ROUTE, query, bearer)
         if any(row["id"] == build for row in rows):
             return "already added"
+    if dry_run:
+        return "would add"
     with processing.verification("signing the group update token"):
         bearer = processing.write_token(key, key_id, issuer)
     with processing.verification("adding the build to the group"):
@@ -167,9 +170,11 @@ def review_submission(build, key, key_id, issuer):
         return state
 
 
-def submit_for_review(build, key, key_id, issuer):
+def submit_for_review(build, key, key_id, issuer, dry_run=False):
     if review_submission(build, key, key_id, issuer) is not None:
         return "already submitted"
+    if dry_run:
+        return "would submit"
     with processing.verification("signing the review submission token"):
         bearer = processing.write_token(key, key_id, issuer)
     try:
@@ -198,7 +203,7 @@ def missing_compliance(encryption):
     return "checking export compliance (App Store Connect still lists it as missing)"
 
 
-def distribute(number, names, key, key_id, issuer):
+def distribute(number, names, key, key_id, issuer, dry_run=False):
     with processing.verification("signing the read-only API token"):
         bearer = processing.token(key, key_id, issuer, processing.APP_ROUTE, processing.APP_QUERY)
     with processing.verification("looking up the OX Mobile app"):
@@ -209,14 +214,15 @@ def distribute(number, names, key, key_id, issuer):
         raise processing.VerificationError(missing_compliance(encryption))
     groups = {}
     for group, name in external_groups(application, names, key, key_id, issuer):
-        groups[name] = add_to_group(application, number, build, group, key, key_id, issuer)
+        groups[name] = add_to_group(application, number, build, group, key, key_id, issuer, dry_run)
     review = "not needed"
     if any(outcome == "added" for outcome in groups.values()):
         # Adding a build can move its external state; read it again.
         state = external_state(build, key, key_id, issuer)
     if state == "READY_FOR_BETA_SUBMISSION":
-        review = submit_for_review(build, key, key_id, issuer)
-        state = external_state(build, key, key_id, issuer)
+        review = submit_for_review(build, key, key_id, issuer, dry_run)
+        if not dry_run:
+            state = external_state(build, key, key_id, issuer)
     return {"number": number, "state": state, "groups": groups, "review": review}
 
 
@@ -228,6 +234,9 @@ def main():
     args = sys.argv[1:]
     machine = args[:1] == ["--json"]
     if machine:
+        args = args[1:]
+    dry_run = args[:1] == ["--dry-run"]
+    if dry_run:
         args = args[1:]
     if len(args) != 5:
         print(__doc__.strip().splitlines()[2])
@@ -250,7 +259,7 @@ def main():
     signal.signal(signal.SIGALRM, timed_out)
     signal.alarm(TIME_LIMIT)
     try:
-        result = distribute(number, names, key, key_id, issuer)
+        result = distribute(number, names, key, key_id, issuer, dry_run)
     except processing.VerificationError as error:
         if machine:
             print(json.dumps({"number": number, "state": "UNAVAILABLE"}))

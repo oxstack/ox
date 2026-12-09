@@ -919,7 +919,8 @@ failed distribution adds a warning or an error to the run, and the job stays
 green. Each hour, **Check delivery age** repeats the distribution for the build it
 verifies or the delivered build, so a build that finished processing late or
 hit a temporary failure is still submitted. It also reports the current
-review state.
+review state. **Check existing TestFlight build** runs the same reads with
+`--dry-run` and lists the writes it would make, without making them.
 
 External testing needs these App Store Connect settings:
 

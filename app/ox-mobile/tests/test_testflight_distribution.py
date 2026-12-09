@@ -107,10 +107,10 @@ class FakeAppStoreConnect:
         )
 
 
-def run(fake, names=("External-GitHub-dev",)):
+def run(fake, names=("External-GitHub-dev",), dry_run=False):
     token, write, get, send = fake.patches()
     with token, write, get, send:
-        return distribution.distribute(ARGS[0], list(names), *ARGS[1:])
+        return distribution.distribute(ARGS[0], list(names), *ARGS[1:], dry_run)
 
 
 GROUP_ADD = ("POST", "/v1/betaGroups/group-external/relationships/builds",
@@ -143,6 +143,17 @@ class DistributionTests(unittest.TestCase):
         # All groups are listed in one page and matched by exact name.
         self.assertIn(("/v1/betaGroups", {"filter[app]": "fixture-app", "fields[betaGroups]": "name,isInternalGroup"},
                        distribution.GROUP_PAGE), fake.reads)
+
+    def test_a_dry_run_makes_every_read_and_no_write(self):
+        fake = FakeAppStoreConnect()
+        self.assertEqual(run(fake, dry_run=True), {"number": "200.2", "state": "READY_FOR_BETA_SUBMISSION",
+                                                   "groups": {"External-GitHub-dev": "would add"},
+                                                   "review": "would submit"})
+        self.assertEqual(fake.writes, [])
+        self.assertEqual([read[0] for read in fake.reads], [
+            "/v1/apps", "/v1/builds", "/v1/buildBetaDetails", "/v1/betaGroups", "/v1/builds",
+            "/v1/betaAppReviewSubmissions",
+        ])
 
     def test_a_repeated_run_writes_nothing(self):
         fake = FakeAppStoreConnect(members={"group-external"}, external="WAITING_FOR_BETA_REVIEW",
@@ -297,6 +308,12 @@ class MainTests(unittest.TestCase):
         self.assertEqual((status, json.loads(output)["state"]), (1, "UNAVAILABLE"))
         self.assertEqual(errors, "OX Mobile build 200.2 could not be given to external testers "
                                  "while resolving groups (no beta group is named 'X').\n")
+
+    def test_dry_run_flag_reaches_the_distribution(self):
+        result = {"number": "200.2", "state": "READY_FOR_BETA_SUBMISSION", "groups": {}, "review": "would submit"}
+        status, _, _, distribute = self.main("--json", "--dry-run", *ARGS, "External-GitHub-dev", result=result)
+        self.assertEqual(status, 0)
+        distribute.assert_called_once_with("200.2", ["External-GitHub-dev"], "key", "id", "issuer", True)
 
     def test_rejects_bad_input_before_any_request(self):
         for args in (("20", "key", "id", "issuer", "Beta"), (*ARGS, "Bad\tName"), ARGS):
