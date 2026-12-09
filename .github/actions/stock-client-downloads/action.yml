@@ -12,7 +12,7 @@ outputs:
     value: ${{ steps.plan.outputs.key }}
   cache-hit:
     description: Whether today's downloads were restored.
-    value: ${{ steps.restore.outputs.cache-hit }}
+    value: ${{ steps.restore.outputs.cache-hit == 'true' || steps.retry.outputs.cache-hit == 'true' }}
 runs:
   using: composite
   steps:
@@ -35,10 +35,20 @@ runs:
         path: ${{ steps.plan.outputs.path }}
         key: ${{ steps.plan.outputs.key }}
         restore-keys: ${{ steps.plan.outputs.previous }}
-    - if: steps.restore.outputs.cache-matched-key != ''
+    # A restore that finds the cache and then aborts the download reports a
+    # miss (#586), so the job would install everything from the registry.
+    # Try once more; a real miss costs one more lookup.
+    - id: retry
+      if: steps.restore.outputs.cache-matched-key == ''
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.plan.outputs.path }}
+        key: ${{ steps.plan.outputs.key }}
+        restore-keys: ${{ steps.plan.outputs.previous }}
+    - if: steps.restore.outputs.cache-matched-key || steps.retry.outputs.cache-matched-key
       shell: bash
       env:
-        MATCHED: ${{ steps.restore.outputs.cache-matched-key }}
+        MATCHED: ${{ steps.restore.outputs.cache-matched-key || steps.retry.outputs.cache-matched-key }}
       run: |
         echo "OX_NPM_OFFLINE_FIRST=1" >> "$GITHUB_ENV"
         echo "Stock clients install from ${MATCHED} before asking the registry."

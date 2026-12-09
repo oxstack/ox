@@ -57,6 +57,16 @@ class WorkflowPathTests(unittest.TestCase):
         self.assertTrue(any(path.startswith("app/ci/macos-") for path in desktop))
         self.assertIn(".github/actions/stock-client-downloads", desktop)
 
+    def test_every_saved_download_restore_is_tried_twice(self):
+        # actions/cache/restore reports an aborted download as a miss (#586).
+        for action in ROOT.glob(".github/actions/**/action.yml"):
+            text = action.read_text(encoding="utf-8")
+            if "actions/cache/restore@" not in text:
+                continue
+            with self.subTest(action=str(action.relative_to(ROOT))):
+                self.assertEqual(text.count("uses: actions/cache/restore@"), 2)
+                self.assertIn("steps.restore.outputs.cache-matched-key == ''", text)
+
     def test_finds_a_stale_path(self):
         self.assertEqual(
             list(referenced_paths("        run: desktop/ci/x.sh && app/ci/y.sh  # app/ci/ignored.sh\n")),
