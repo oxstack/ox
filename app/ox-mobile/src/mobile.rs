@@ -105,6 +105,7 @@ mod fleet;
 mod host_push;
 mod linked_worker;
 mod memory_view;
+mod older_history;
 mod projects_view;
 mod route_selector;
 mod routines;
@@ -659,6 +660,10 @@ pub(crate) struct Mobile {
     list_owner: Option<String>,
     list_len: usize,
     list_prepended: usize,
+    /// The earlier page this thread asked for, and whether the reader is near
+    /// the top where its progress shows.
+    older_pages: ox_desk_core::transcript::older::OlderPages,
+    older_near_top: bool,
     markdown_cache: RefCell<MarkdownCache<Entity<TextViewState>>>,
     find_input: Entity<InputState>,
     find_owner: Option<crate::session_usage::Binding>,
@@ -914,6 +919,7 @@ impl Mobile {
         subscriptions.extend(details.subscriptions(window, cx));
         let list = ListState::new(0, ListAlignment::Bottom, px(350.));
         list.set_follow_mode(gpui::FollowMode::Tail);
+        Self::watch_older_history(&list, cx);
         let qr_events = {
             let events = qr::events();
             cx.spawn_in(window, async move |this, cx| {
@@ -1182,6 +1188,8 @@ impl Mobile {
             list_owner: None,
             list_len: 0,
             list_prepended: 0,
+            older_pages: Default::default(),
+            older_near_top: false,
             markdown_cache: RefCell::new(MarkdownCache::default()),
             find_input,
             find_owner: None,
@@ -3306,6 +3314,7 @@ impl Mobile {
         self.list_owner = None;
         self.list_len = 0;
         self.list_prepended = 0;
+        self.observe_older_history(None, true);
         #[cfg(target_os = "android")]
         self.composer
             .update(cx, |input, cx| input.set_value("", window, cx));
@@ -4750,7 +4759,10 @@ impl Mobile {
             .map_or((0, 0), |transcript| {
                 (transcript.len(), transcript.prepended())
             });
-        if owner != self.list_owner || len < self.list_len || prepended < self.list_prepended {
+        let reset =
+            owner != self.list_owner || len < self.list_len || prepended < self.list_prepended;
+        self.observe_older_history(owner.as_deref(), reset);
+        if reset {
             self.file_patch = None;
             self.open_command = None;
             self.tool_page = None;
@@ -12410,12 +12422,6 @@ impl Mobile {
             let range = input.selected_range();
             self.suggestion_rows(&input.value(), range.is_empty().then_some(range.start))
         };
-        let older = owner
-            .filter(|_| {
-                transcript
-                    .is_some_and(|transcript| transcript.has_older() && !transcript.is_loading())
-            })
-            .map(str::to_owned);
         let weak = cx.weak_entity();
         let live_activity = self.live_activity_control(cx);
         // Only the opened thread's signed detail projection is read, and only the
@@ -12858,15 +12864,6 @@ impl Mobile {
                     ))
                 },
             )
-            .when_some(older, |view, thread| {
-                view.child(
-                    button("older", "Load older messages")
-                        .ghost()
-                        .on_click(cx.listener(move |app, _, window, cx| {
-                            app.action(Action::LoadOlder(thread.clone()), window, cx);
-                        })),
-                )
-            })
             .when_some(
                 guardian.and_then(Transcript::guardian_history_notice),
                 |view, status| {
@@ -12889,8 +12886,15 @@ impl Mobile {
                     || "READY".to_owned(),
                     |player| format!("READY · PLAYER {player}"),
                 );
+                // A loaded page can have no rows to show and still have
+                // earlier history: load it, and show its progress here.
+                let older_fill = owner.and_then(|id| self.older_history_fill(id, cx));
+                let older_marker = owner.and_then(|id| self.older_history_marker(id, palette, cx));
                 view.child(
                     div()
+                        .relative()
+                        .children(older_fill)
+                        .children(older_marker)
                         .flex()
                         .flex_1()
                         .min_h_0()
@@ -12935,14 +12939,31 @@ impl Mobile {
                         (window.viewport_size().height * 0.65).max(px(180.))
                     },
                 };
-                view.child(mobile_list(self.list.clone(), move |index, window, cx| {
-                    weak.upgrade().map_or_else(
-                        || div().into_any_element(),
-                        |app| {
-                            app.update(cx, |view, cx| view.message_row(index, layout, window, cx))
-                        },
-                    )
-                }))
+                let older_fill = owner.and_then(|id| self.older_history_fill(id, cx));
+                let older_marker = owner.and_then(|id| self.older_history_marker(id, palette, cx));
+                // The marker floats over the rows so showing it never moves them.
+                view.child(
+                    div()
+                        .relative()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .min_w_0()
+                        .child(mobile_list(self.list.clone(), move |index, window, cx| {
+                            weak.upgrade().map_or_else(
+                                || div().into_any_element(),
+                                |app| {
+                                    app.update(cx, |view, cx| {
+                                        view.message_row(index, layout, window, cx)
+                                    })
+                                },
+                            )
+                        }))
+                        .children(older_fill)
+                        .children(older_marker),
+                )
             })
             .when_some(
                 self.inline_command_terminal(window, cx),

@@ -145,6 +145,8 @@ A project row opens a hub with its repository identity, host, mapped folders, se
 
 Use one native proportional family for headings, labels, timestamps and conversation prose, with mono for code and paths. Titles, rows, tool summaries, decisions and the composer share a reading edge. Use the same edges for Settings headings, filter, live disclosure summaries, fields, errors and save feedback. Keep the desktop reading column bounded; on phones allow native wrapping, large type, safe areas, 44 pt targets and 48 pt decisions. Pin decision controls outside long command details. Keep host-owned and device-owned preferences visibly scoped.
 
+A conversation opens at its newest message. Earlier history loads by itself when the reader scrolls within about a screen of the top, one page per request, without moving the message being read. Load more without scrolling only to fill a screen that the first page leaves short. Show nothing at the top, apart from a small floating pill while a page loads or a compact retry if it failed. Desktop and Mobile share this behavior. [Paging rules](../app/ox-desk-core/src/transcript/older.rs)
+
 The marquee, host selection and small activity sprites carry the cabinet finish through shared semantic tokens. Games remain Easter eggs. Honor house Dark/Light, live Omarchy System colors and native phone appearance/motion. Keep platform code in charge of clipboard, IME, accessibility and real window/phone navigation. [Paired workbench plan and mockups](design/desktop/arcade-redesign.md)
 
 ### Leads and workers in session lists

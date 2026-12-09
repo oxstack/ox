@@ -15,6 +15,7 @@ use gpui_component::{ActiveTheme, menu::ContextMenuExt};
 use ox_desk_core::actions::Action as DeskAction;
 use ox_desk_core::host_protocol::{Scope, SessionResult};
 use ox_desk_core::store::Connection;
+use ox_desk_core::transcript::older::{self, OlderPages, OlderStatus};
 use ox_desk_core::{
     transcript::item::{Item, reasoning_parts},
     transcript::{ItemKey, Row},
@@ -59,6 +60,10 @@ pub(super) struct TranscriptView {
     reported_result: Option<String>,
     document_height: Pixels,
     markdown: std::collections::VecDeque<CachedMessage>,
+    /// The earlier page this view asked for, and whether the reader is near
+    /// the top where its progress shows.
+    older: OlderPages,
+    near_top: bool,
 }
 
 pub(super) struct ResultViewed {
@@ -203,7 +208,104 @@ fn glide_to_end(list: ListState, motion: bool, cx: &mut Context<Workbench>) {
     .detach();
 }
 
+/// A small pill over the top of the transcript while the reader is there:
+/// progress while an earlier page loads, a compact retry if it failed.
+fn older_marker(
+    p: Palette,
+    id: &str,
+    status: OlderStatus,
+    cx: &mut Context<Workbench>,
+) -> Option<Div> {
+    let pill = crate::row()
+        .items_center()
+        .gap_1()
+        .px_3()
+        .rounded_full()
+        .bg(rgb(p.raised))
+        .border_1()
+        .border_color(rgb(p.line_strong));
+    let pill = match status {
+        OlderStatus::Idle => return None,
+        OlderStatus::Loading => pill.py_1().child(small(p, "Loading earlier messages…")),
+        OlderStatus::Failed => {
+            let id = id.to_owned();
+            pill.pr_0()
+                .child(small(p, "Earlier messages did not load"))
+                .child(crate::kit::toolbar_button(
+                    p,
+                    "older-retry",
+                    "Retry",
+                    true,
+                    cx.listener(move |s, _, _, cx| s.load_older(&id, true, cx)),
+                ))
+        }
+    };
+    Some(
+        div()
+            .absolute()
+            .top_2()
+            .left_0()
+            .right_0()
+            .flex()
+            .justify_center()
+            .child(pill),
+    )
+}
+
+/// Rows that do not fill the viewport cannot be scrolled, so no scroll asks for
+/// more. Check after the list's prepaint has measured the rows it drew.
+fn older_fill(list: ListState, id: String, cx: &mut Context<Workbench>) -> AnyElement {
+    let workbench = cx.weak_entity();
+    canvas(
+        move |_, _, cx| {
+            if list.viewport_bounds().size.height > px(0.)
+                && list.max_offset_for_scrollbar().y <= px(0.)
+            {
+                cx.defer(move |cx| {
+                    let _ = workbench.update(cx, |s, cx| {
+                        if let Some(view) = s.transcript_views.get_mut(&id) {
+                            view.near_top = true;
+                        }
+                        s.load_older(&id, false, cx);
+                    });
+                });
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .size_0()
+    .into_any_element()
+}
+
 impl Workbench {
+    /// Request the page before `id`'s loaded rows, once. `retry` is the
+    /// user's click after a failure.
+    fn load_older(&mut self, id: &str, retry: bool, cx: &mut Context<Self>) {
+        let (Some(store), Some(view)) = (self.store.as_ref(), self.transcript_views.get_mut(id))
+        else {
+            return;
+        };
+        let Some(transcript) = store.transcript(id) else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        let send = if retry {
+            view.older.retry(transcript, now)
+        } else {
+            view.older.request(transcript, now)
+        };
+        if !send {
+            return;
+        }
+        self.action(cx, DeskAction::LoadOlder(id.to_owned()));
+        if self.launch_error.is_some()
+            && let Some(view) = self.transcript_views.get_mut(id)
+        {
+            view.older.send_failed();
+        }
+    }
+
     pub(super) fn reveal_latest_result(&self, id: &str) {
         if let Some(view) = self.transcript_views.get(id) {
             view.list.scroll_to_end();
@@ -234,29 +336,48 @@ impl Workbench {
                     view.following = event.is_following_tail;
                     cx.notify();
                 }
+                // Within a screen's rows of the top: measure pixels and load
+                // the earlier page once the list is free.
+                let rows_visible = event.visible_range.len();
+                let close = event.visible_range.start <= rows_visible.max(1);
+                if !close
+                    && let Some(view) = s.transcript_views.get_mut(&owner)
+                    && view.near_top
+                {
+                    view.near_top = false;
+                    cx.notify();
+                }
                 // The list is still borrowed here: measure the distance once it is free.
                 let workbench = cx.weak_entity();
                 let watched = owner.clone();
                 cx.defer(move |cx| {
                     let _ = workbench.update(cx, |s, cx| {
-                        if let Some(view) = s.transcript_views.get_mut(&watched) {
-                            let far = is_far(&view.list);
-                            if far != view.far {
-                                view.far = far;
-                                cx.notify();
-                            }
+                        let Some(view) = s.transcript_views.get_mut(&watched) else {
+                            return;
+                        };
+                        let far = is_far(&view.list);
+                        if far != view.far {
+                            view.far = far;
+                            cx.notify();
+                        }
+                        if !close {
+                            return;
+                        }
+                        let near = older::near_top(
+                            view.list.logical_scroll_top().item_ix,
+                            rows_visible,
+                            f32::from(-view.list.scroll_px_offset_for_scrollbar().y),
+                            f32::from(view.list.viewport_bounds().size.height),
+                        );
+                        if near != view.near_top {
+                            view.near_top = near;
+                            cx.notify();
+                        }
+                        if near {
+                            s.load_older(&watched, false, cx);
                         }
                     });
                 });
-                if event.visible_range.start <= 2
-                    && !event.is_following_tail
-                    && s.store
-                        .as_ref()
-                        .and_then(|store| store.transcript(&owner))
-                        .is_some_and(|t| t.has_older() && !t.is_loading())
-                {
-                    s.action(cx, DeskAction::LoadOlder(owner.clone()));
-                }
             }));
             TranscriptView {
                 list,
@@ -273,6 +394,8 @@ impl Workbench {
                 reported_result: None,
                 document_height: px(360.),
                 markdown: Default::default(),
+                older: OlderPages::default(),
+                near_top: false,
             }
         });
         let archived = store.archived_threads();
@@ -288,10 +411,23 @@ impl Workbench {
             }
         }
         let view = self.transcript_views.get_mut(&id).unwrap();
+        // Splicing before the scroll anchor moves the anchor with its row, so
+        // a prepended page leaves the reader's place where it was.
         let inserted = transcript.prepended().saturating_sub(view.prepended);
         if inserted > 0 {
             view.list.splice(0..0, inserted);
         }
+        view.older.observe(transcript);
+        let older_status = view.older.status(transcript);
+        let older_marker = view
+            .near_top
+            .then(|| older_marker(p, &id, older_status, cx))
+            .flatten();
+        let older_fill = (transcript.has_older()
+            && !transcript.is_loading()
+            && older_status == OlderStatus::Idle
+            && view.list.max_offset_for_scrollbar().y <= px(0.))
+        .then(|| older_fill(view.list.clone(), id.clone(), cx));
         view.prepended = transcript.prepended();
         let previous = view.list.item_count();
         if count > previous {
@@ -371,27 +507,21 @@ impl Workbench {
             .min_h_0()
             .children(banner)
             .children(find_bar)
-            .when(transcript.is_loading() && review_notice.is_none(), |d| {
-                d.child(
-                    crate::row()
-                        .gap_2()
-                        .when_some(self.runner.clone(), |r, ox| r.child(ox))
-                        .child(small(p, "Loading history…")),
-                )
-            })
+            .when(
+                transcript.is_loading()
+                    && review_notice.is_none()
+                    && older_status != OlderStatus::Loading,
+                |d| {
+                    d.child(
+                        crate::row()
+                            .gap_2()
+                            .when_some(self.runner.clone(), |r, ox| r.child(ox))
+                            .child(small(p, "Loading history…")),
+                    )
+                },
+            )
             .when_some(review_notice, |d, notice| {
                 d.child(col().p_3().child(small(p, notice)))
-            })
-            .when(transcript.has_older() && !transcript.is_loading(), |d| {
-                let id = id.clone();
-                d.child(button(
-                    p,
-                    "older-turns",
-                    "Earlier messages",
-                    false,
-                    true,
-                    cx.listener(move |s, _, _, cx| s.action(cx, DeskAction::LoadOlder(id.clone()))),
-                ))
             })
             .child(
                 div()
@@ -407,6 +537,9 @@ impl Workbench {
                         )
                         .size_full(),
                     )
+                    // Both float over the rows, so showing them never moves them.
+                    .children(older_fill)
+                    .children(older_marker)
                     .when(far, |d| {
                         d.child(jump_to_latest(p, jump_state, unseen, motion, cx))
                     })
@@ -1138,6 +1271,27 @@ mod tests {
         store::{Profile, Store},
     };
     use serde_json::json;
+
+    /// Desktop and Mobile keep the reader's place across a prepended page by
+    /// splicing the new rows in at the start: the list's scroll anchor moves
+    /// with the row it was on.
+    #[test]
+    fn a_prepended_page_keeps_the_row_being_read() {
+        use gpui::{ListAlignment, ListOffset, ListState, px};
+        let list = ListState::new(30, ListAlignment::Bottom, px(350.));
+        list.scroll_to(ListOffset {
+            item_ix: 3,
+            offset_in_item: px(12.),
+        });
+        list.splice(0..0, 20);
+        assert_eq!(list.item_count(), 50);
+        let top = list.logical_scroll_top();
+        assert_eq!((top.item_ix, top.offset_in_item), (23, px(12.)));
+        // Rows appended at the end leave it alone.
+        list.splice(50..50, 2);
+        let top = list.logical_scroll_top();
+        assert_eq!((top.item_ix, top.offset_in_item), (23, px(12.)));
+    }
 
     #[test]
     fn only_a_handoff_targets_first_user_message_is_folded() {

@@ -1,5 +1,6 @@
 //! A transcript is owned by its thread even when a different thread is selected.
 pub mod item;
+pub mod older;
 pub mod review;
 use crate::codex::history::TurnPage;
 use crate::host_protocol::{AppendTarget, SessionOutcome, SessionResult};
