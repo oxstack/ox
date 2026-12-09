@@ -86,6 +86,11 @@ pub(crate) fn report(message: &str) {
 pub(crate) struct Smoke {
     terminal: Option<Entity<Terminal>>,
     stage: u8,
+    /// The software keyboard's inset, as `Mobile` follows it.
+    #[cfg(target_os = "android")]
+    keyboard_px: i32,
+    #[cfg(target_os = "android")]
+    _keyboard: Task<()>,
     _pairing: Task<()>,
     _input: Task<()>,
 }
@@ -93,9 +98,32 @@ pub(crate) struct Smoke {
 impl Smoke {
     pub(crate) fn new(config: Config, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let executor = cx.background_executor().clone();
+        // Lay the terminal out against the status bar, navigation bar and
+        // keyboard as the app's terminal screen does, so the screenshots show
+        // what a user sees.
+        #[cfg(target_os = "android")]
+        let (keyboard_px, changes) = crate::android_ime::watch();
+        #[cfg(target_os = "android")]
+        crate::android_ime::install();
         Self {
             terminal: None,
             stage: 0,
+            #[cfg(target_os = "android")]
+            keyboard_px,
+            #[cfg(target_os = "android")]
+            _keyboard: cx.spawn_in(window, async move |this, cx| {
+                while let Ok(bottom) = changes.recv_async().await {
+                    if this
+                        .update(cx, |smoke, cx| {
+                            smoke.keyboard_px = bottom;
+                            cx.notify();
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }),
             _pairing: cx.spawn_in(window, async move |this, cx| {
                 let result = executor.spawn(async move { config.pair() }).await;
                 let _ = this.update_in(cx, |smoke, window, cx| match result {
@@ -183,10 +211,20 @@ impl Render for Smoke {
         if let Some(message) = self.checkpoint(cx) {
             window.on_next_frame(move |_, _| report(&message));
         }
+        #[cfg(target_os = "android")]
+        let insets = crate::screen_insets::android(window, self.keyboard_px);
+        #[cfg(target_os = "ios")]
+        let insets = gpui::Edges::<gpui::Pixels>::default();
+        // The terminal screen's hairline margin in `Mobile::render`.
+        let margin = gpui::px(4.);
         div()
             .size_full()
             .flex()
             .flex_col()
+            .pt(insets.top + margin)
+            .pr(insets.right + margin)
+            .pb(insets.bottom + margin)
+            .pl(insets.left + margin)
             .children(self.terminal.clone())
     }
 }

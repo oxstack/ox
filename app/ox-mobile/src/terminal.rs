@@ -1331,12 +1331,15 @@ impl Terminal {
             Action::StickyAlt => (false, "Alt off"),
             _ => (false, key.accessible),
         };
-        keycap(key.id, palette, cx)
-            .label(key.label)
-            .selected(selected)
-            .when(selected, |key| key.border_color(rgb(palette.accent)))
-            .accessibility_label(accessible)
-            .on_click(cx.listener(move |terminal, _, _, cx| terminal.soft_key(key.action, cx)))
+        let cap = keycap(key.id, palette, cx);
+        match key.glyph {
+            Some(glyph) => cap.child(arcade::key_glyph(palette.fg, glyph.pixels())),
+            None => cap.label(key.label),
+        }
+        .selected(selected)
+        .when(selected, |key| key.border_color(rgb(palette.accent)))
+        .accessibility_label(accessible)
+        .on_click(cx.listener(move |terminal, _, _, cx| terminal.soft_key(key.action, cx)))
     }
 
     /// One scrolling row of soft keys right above the system keyboard, or at

@@ -53,10 +53,116 @@ pub(crate) enum Action {
     Paste,
 }
 
+/// A key face drawn in pixels. The fonts the Android app loads have no
+/// `⇤`, `↵` or `⌫`, and the arrows depend on the font a key cap falls back to,
+/// so these keys look the same on every phone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Glyph {
+    BackTab,
+    Return,
+    Backspace,
+    Left,
+    Up,
+    Down,
+    Right,
+}
+
+impl Glyph {
+    /// Columns in each row of [`Glyph::pixels`]; the leftmost is the high bit.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) const WIDTH: usize = 11;
+
+    /// 11x9 pixels, one row per entry.
+    pub(crate) const fn pixels(self) -> [u16; 9] {
+        match self {
+            Self::BackTab => [
+                0b00000000000, // ...........
+                0b10001000000, // #...#......
+                0b10010000000, // #..#.......
+                0b10100000000, // #.#........
+                0b11111111110, // ##########.
+                0b10100000000, // #.#........
+                0b10010000000, // #..#.......
+                0b10001000000, // #...#......
+                0b00000000000, // ...........
+            ],
+            Self::Return => [
+                0b00000000000, // ...........
+                0b00000000001, // ..........#
+                0b00010000001, // ...#......#
+                0b00110000001, // ..##......#
+                0b01111111111, // .##########
+                0b00110000000, // ..##.......
+                0b00010000000, // ...#.......
+                0b00000000000, // ...........
+                0b00000000000, // ...........
+            ],
+            Self::Backspace => [
+                0b00011111111, // ...########
+                0b00100000001, // ..#.......#
+                0b01001000101, // .#..#...#.#
+                0b10000101001, // #....#.#..#
+                0b10000010001, // #.....#...#
+                0b10000101001, // #....#.#..#
+                0b01001000101, // .#..#...#.#
+                0b00100000001, // ..#.......#
+                0b00011111111, // ...########
+            ],
+            Self::Left => [
+                0b00000000000, // ...........
+                0b00001000000, // ....#......
+                0b00010000000, // ...#.......
+                0b00100000000, // ..#........
+                0b01111111110, // .#########.
+                0b00100000000, // ..#........
+                0b00010000000, // ...#.......
+                0b00001000000, // ....#......
+                0b00000000000, // ...........
+            ],
+            Self::Right => [
+                0b00000000000, // ...........
+                0b00000010000, // ......#....
+                0b00000001000, // .......#...
+                0b00000000100, // ........#..
+                0b01111111110, // .#########.
+                0b00000000100, // ........#..
+                0b00000001000, // .......#...
+                0b00000010000, // ......#....
+                0b00000000000, // ...........
+            ],
+            Self::Up => [
+                0b00000100000, // .....#.....
+                0b00001110000, // ....###....
+                0b00010101000, // ...#.#.#...
+                0b00100100100, // ..#..#..#..
+                0b00000100000, // .....#.....
+                0b00000100000, // .....#.....
+                0b00000100000, // .....#.....
+                0b00000100000, // .....#.....
+                0b00000100000, // .....#.....
+            ],
+            Self::Down => [
+                0b00000100000, // .....#.....
+                0b00000100000, // .....#.....
+                0b00000100000, // .....#.....
+                0b00000100000, // .....#.....
+                0b00000100000, // .....#.....
+                0b00100100100, // ..#..#..#..
+                0b00010101000, // ...#.#.#...
+                0b00001110000, // ....###....
+                0b00000100000, // .....#.....
+            ],
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SoftKey {
     pub(crate) id: &'static str,
+    /// Printable ASCII, which every font the phone loads can draw. A key
+    /// with a [`Glyph`] shows the glyph instead.
     pub(crate) label: &'static str,
+    pub(crate) glyph: Option<Glyph>,
     pub(crate) accessible: &'static str,
     pub(crate) action: Action,
 }
@@ -65,6 +171,17 @@ const fn key(id: &'static str, label: &'static str, accessible: &'static str, ke
     SoftKey {
         id,
         label,
+        glyph: None,
+        accessible,
+        action: Action::Key(key),
+    }
+}
+
+const fn drawn(id: &'static str, glyph: Glyph, accessible: &'static str, key: Key) -> SoftKey {
+    SoftKey {
+        id,
+        label: accessible,
+        glyph: Some(glyph),
         accessible,
         action: Action::Key(key),
     }
@@ -74,8 +191,24 @@ const fn text(id: &'static str, label: &'static str, accessible: &'static str) -
     SoftKey {
         id,
         label,
+        glyph: None,
         accessible,
         action: Action::Text(label),
+    }
+}
+
+const fn modifier(
+    id: &'static str,
+    label: &'static str,
+    accessible: &'static str,
+    action: Action,
+) -> SoftKey {
+    SoftKey {
+        id,
+        label,
+        glyph: None,
+        accessible,
+        action,
     }
 }
 
@@ -83,47 +216,57 @@ const fn text(id: &'static str, label: &'static str, accessible: &'static str) -
 pub(crate) const ACCESSORY: &[SoftKey] = &[
     key("terminal-escape", "esc", "Escape", Key::named("escape")),
     key("terminal-tab", "tab", "Tab", Key::named("tab")),
-    key("terminal-back-tab", "⇤", "Shift Tab", Key::shifted("tab")),
-    SoftKey {
-        id: "terminal-control",
-        label: "ctrl",
-        accessible: "Control",
-        action: Action::StickyControl,
-    },
-    SoftKey {
-        id: "terminal-alt",
-        label: "alt",
-        accessible: "Alt",
-        action: Action::StickyAlt,
-    },
+    drawn(
+        "terminal-back-tab",
+        Glyph::BackTab,
+        "Shift Tab",
+        Key::shifted("tab"),
+    ),
+    modifier("terminal-control", "ctrl", "Control", Action::StickyControl),
+    modifier("terminal-alt", "alt", "Alt", Action::StickyAlt),
     key(
         "terminal-interrupt",
         "^C",
         "Interrupt, Control C",
         Key::control("c"),
     ),
-    key("terminal-enter", "↵", "Return", Key::named("enter")),
-    key(
+    drawn(
+        "terminal-enter",
+        Glyph::Return,
+        "Return",
+        Key::named("enter"),
+    ),
+    drawn(
         "terminal-backspace",
-        "⌫",
+        Glyph::Backspace,
         "Backspace",
         Key::named("backspace"),
     ),
-    key("terminal-left", "←", "Left arrow", Key::named("left")),
-    key("terminal-up", "↑", "Up arrow", Key::named("up")),
-    key("terminal-down", "↓", "Down arrow", Key::named("down")),
-    key("terminal-right", "→", "Right arrow", Key::named("right")),
+    drawn(
+        "terminal-left",
+        Glyph::Left,
+        "Left arrow",
+        Key::named("left"),
+    ),
+    drawn("terminal-up", Glyph::Up, "Up arrow", Key::named("up")),
+    drawn(
+        "terminal-down",
+        Glyph::Down,
+        "Down arrow",
+        Key::named("down"),
+    ),
+    drawn(
+        "terminal-right",
+        Glyph::Right,
+        "Right arrow",
+        Key::named("right"),
+    ),
     text("terminal-slash", "/", "Slash"),
     text("terminal-question", "?", "Question mark"),
     text("terminal-pipe", "|", "Vertical bar"),
     text("terminal-tilde", "~", "Tilde"),
     text("terminal-dash", "-", "Hyphen"),
-    SoftKey {
-        id: "terminal-paste",
-        label: "paste",
-        accessible: "Paste",
-        action: Action::Paste,
-    },
+    modifier("terminal-paste", "paste", "Paste", Action::Paste),
 ];
 
 /// The extended key panel, grouped under short section labels.
@@ -162,12 +305,22 @@ pub(crate) const PANEL: &[(&str, &[SoftKey])] = &[
             ),
             key("terminal-key-delete", "del", "Delete", Key::named("delete")),
             key("terminal-key-insert", "ins", "Insert", Key::named("insert")),
-            key("terminal-key-left", "←", "Left arrow", Key::named("left")),
-            key("terminal-key-up", "↑", "Up arrow", Key::named("up")),
-            key("terminal-key-down", "↓", "Down arrow", Key::named("down")),
-            key(
+            drawn(
+                "terminal-key-left",
+                Glyph::Left,
+                "Left arrow",
+                Key::named("left"),
+            ),
+            drawn("terminal-key-up", Glyph::Up, "Up arrow", Key::named("up")),
+            drawn(
+                "terminal-key-down",
+                Glyph::Down,
+                "Down arrow",
+                Key::named("down"),
+            ),
+            drawn(
                 "terminal-key-right",
-                "→",
+                Glyph::Right,
                 "Right arrow",
                 Key::named("right"),
             ),
@@ -245,6 +398,68 @@ mod soft_key_tests {
                 key.id
             );
         }
+    }
+
+    /// Android loads Roboto, Noto Sans, Droid Sans and the terminal fonts; none
+    /// has `⇤`, `↵` or `⌫`. A face that is not ASCII is drawn as a glyph.
+    #[test]
+    fn every_key_face_renders_without_a_symbol_font() {
+        for key in all() {
+            assert!(
+                key.label.chars().all(|c| c.is_ascii_graphic() || c == ' '),
+                "{} label {:?} needs a font the phone may lack",
+                key.id,
+                key.label
+            );
+        }
+        for (id, glyph) in [
+            ("terminal-back-tab", Glyph::BackTab),
+            ("terminal-enter", Glyph::Return),
+            ("terminal-backspace", Glyph::Backspace),
+            ("terminal-left", Glyph::Left),
+            ("terminal-up", Glyph::Up),
+            ("terminal-down", Glyph::Down),
+            ("terminal-right", Glyph::Right),
+            ("terminal-key-left", Glyph::Left),
+            ("terminal-key-up", Glyph::Up),
+            ("terminal-key-down", Glyph::Down),
+            ("terminal-key-right", Glyph::Right),
+        ] {
+            assert_eq!(
+                all().find(|key| key.id == id).and_then(|key| key.glyph),
+                Some(glyph),
+                "{id}"
+            );
+        }
+    }
+
+    #[test]
+    fn glyphs_fit_their_grid_and_differ() {
+        let glyphs = [
+            Glyph::BackTab,
+            Glyph::Return,
+            Glyph::Backspace,
+            Glyph::Left,
+            Glyph::Up,
+            Glyph::Down,
+            Glyph::Right,
+        ];
+        for glyph in glyphs {
+            let pixels = glyph.pixels();
+            assert!(
+                pixels.iter().all(|row| *row < 1 << Glyph::WIDTH),
+                "{glyph:?}"
+            );
+            for other in glyphs.iter().filter(|other| **other != glyph) {
+                assert_ne!(pixels, other.pixels(), "{glyph:?} and {other:?}");
+            }
+        }
+        // The arrows mirror each other, so they read as one set.
+        let flip = |row: u16| row.reverse_bits() >> (16 - Glyph::WIDTH);
+        assert_eq!(Glyph::Left.pixels().map(flip), Glyph::Right.pixels());
+        let mut up = Glyph::Up.pixels();
+        up.reverse();
+        assert_eq!(up, Glyph::Down.pixels());
     }
 
     #[test]

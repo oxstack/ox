@@ -7015,18 +7015,10 @@ impl Render for Mobile {
             body
         };
         #[cfg(target_os = "android")]
-        let insets = {
-            // The host reports the system bars only; keep the content above the
-            // software keyboard as well, which an edge-to-edge window no longer
-            // does by itself.
-            let insets = window.insets().effective();
-            gpui::Edges {
-                bottom: insets
-                    .bottom
-                    .max(px(self.keyboard_px as f32 / window.scale_factor())),
-                ..insets
-            }
-        };
+        // The host reports the system bars only; keep the content above the
+        // software keyboard as well, which an edge-to-edge window no longer
+        // does by itself.
+        let insets = crate::screen_insets::android(window, self.keyboard_px);
         #[cfg(target_os = "ios")]
         let insets = {
             // UIKit already confines the GPUI view to the safe area and keyboard guide.
