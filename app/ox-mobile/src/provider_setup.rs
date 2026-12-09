@@ -12,8 +12,11 @@
 use ox_desk_core::{
     reasoning_levels::REASONING_LEVELS,
     settings_protocol::{
-        self as protocol,
-        model::{Cell, Changes, Edit, Key, ProviderEdit, ProviderRow, RowEdit, Snapshot, Values},
+        self as protocol, endpoint,
+        model::{
+            Cell, Changes, Edit, Key, ProbeResult, ProviderEdit, ProviderRow, RowEdit, Snapshot,
+            Values,
+        },
     },
 };
 use std::net::IpAddr;
@@ -26,6 +29,24 @@ pub(crate) mod provider_edit;
 /// offers them.
 pub(crate) const WIRE_CHOICES: [&str; 3] = ["responses", "chat_completions", "anthropic_messages"];
 
+/// One provider scalar field projected from the host's registry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ProviderField<T> {
+    Editable(Option<T>),
+    Private,
+    Unsupported,
+    OlderHost,
+}
+
+impl<T> ProviderField<T> {
+    pub(crate) fn editable(&self) -> Option<Option<&T>> {
+        match self {
+            Self::Editable(value) => Some(value.as_ref()),
+            Self::Private | Self::Unsupported | Self::OlderHost => None,
+        }
+    }
+}
+
 /// One provider from the host's registry, projected to values the phone may
 /// show. A private cell becomes `None`; its content never leaves the host.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,11 +56,24 @@ pub(crate) struct ProviderView {
     pub base_url: Option<String>,
     pub wire_api: Option<String>,
     pub env_key: Option<String>,
+    pub wire_api_field: ProviderField<String>,
+    pub env_key_field: ProviderField<String>,
+    pub discovery: ProviderField<bool>,
+    pub models_url: ProviderField<String>,
     pub models: Vec<ModelView>,
     pub adapter: Vec<adapter::Field>,
     pub lossless_input_modalities: bool,
     /// At least one value in this provider is retained on the host.
     pub has_private: bool,
+}
+
+impl ProviderView {
+    pub(crate) fn discovery_enabled(&self) -> bool {
+        matches!(
+            self.discovery,
+            ProviderField::Editable(Some(true)) | ProviderField::Editable(None)
+        )
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,6 +84,64 @@ pub(crate) struct ModelView {
     pub context_window: Option<i64>,
     pub input_types: ModelInputTypes,
     pub reasoning_levels: ModelReasoningLevels,
+    pub default_reasoning_effort: ModelDefaultReasoning,
+    pub reasoning_mandatory: ModelReasoningMandatory,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ModelDefaultReasoning {
+    Editable(Option<String>),
+    OlderHost,
+    Private,
+    Custom,
+}
+
+impl ModelDefaultReasoning {
+    fn read(lossless: bool, value: Option<&Cell>) -> Self {
+        match value {
+            Some(Cell::Text(level)) if REASONING_LEVELS.contains(&level.as_str()) => {
+                Self::Editable(Some(level.clone()))
+            }
+            Some(Cell::Private) => Self::Private,
+            Some(_) => Self::Custom,
+            None if lossless => Self::Editable(None),
+            None => Self::OlderHost,
+        }
+    }
+
+    pub(crate) fn editable(&self) -> Option<Option<&str>> {
+        match self {
+            Self::Editable(value) => Some(value.as_deref()),
+            Self::OlderHost | Self::Private | Self::Custom => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ModelReasoningMandatory {
+    Editable(Option<bool>),
+    OlderHost,
+    Private,
+    Custom,
+}
+
+impl ModelReasoningMandatory {
+    fn read(lossless: bool, value: Option<&Cell>) -> Self {
+        match value {
+            Some(Cell::Bool(flag)) => Self::Editable(Some(*flag)),
+            Some(Cell::Private) => Self::Private,
+            Some(_) => Self::Custom,
+            None if lossless => Self::Editable(None),
+            None => Self::OlderHost,
+        }
+    }
+
+    pub(crate) fn editable(self) -> Option<Option<bool>> {
+        match self {
+            Self::Editable(value) => Some(value),
+            Self::OlderHost | Self::Private | Self::Custom => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -193,6 +285,8 @@ pub(crate) struct NewProvider {
     /// One of [`WIRE_CHOICES`]. Empty means the host's default, `responses`.
     pub wire_api: String,
     pub env_key: String,
+    pub discovery: bool,
+    pub models_url: String,
     pub model_id: String,
     pub model_name: String,
     pub context_window: String,
@@ -200,18 +294,20 @@ pub(crate) struct NewProvider {
 
 impl NewProvider {
     pub(crate) fn is_empty(&self) -> bool {
-        [
-            &self.id,
-            &self.name,
-            &self.base_url,
-            &self.wire_api,
-            &self.env_key,
-            &self.model_id,
-            &self.model_name,
-            &self.context_window,
-        ]
-        .into_iter()
-        .all(String::is_empty)
+        !self.discovery
+            && [
+                &self.id,
+                &self.name,
+                &self.base_url,
+                &self.wire_api,
+                &self.env_key,
+                &self.models_url,
+                &self.model_id,
+                &self.model_name,
+                &self.context_window,
+            ]
+            .into_iter()
+            .all(String::is_empty)
     }
 }
 
@@ -221,9 +317,9 @@ pub(crate) struct ProviderPreset {
     pub draft: NewProvider,
 }
 
-/// Prefill only the settings this form can represent. In particular a
-/// catalog URL or adapter override could change where or how OX contacts
-/// a provider, so a template that supplies one does not fit this form.
+/// Prefill only the settings this form can represent. An adapter override could
+/// change how OX talks to a provider, so a template that supplies one does not
+/// fit this form.
 pub(crate) fn presets(snapshot: &Snapshot) -> Vec<ProviderPreset> {
     snapshot
         .presets
@@ -238,6 +334,7 @@ pub(crate) fn presets(snapshot: &Snapshot) -> Vec<ProviderPreset> {
                             | Key::WireApi
                             | Key::CredentialEnv
                             | Key::Discovery
+                            | Key::ModelsUrl
                     )
                 })
             {
@@ -260,9 +357,21 @@ pub(crate) fn presets(snapshot: &Snapshot) -> Vec<ProviderPreset> {
             {
                 return None;
             }
+            let models_url = match row.fields.get(&Key::ModelsUrl) {
+                None => String::new(),
+                Some(Cell::Text(url)) if provider_edit::valid_base_url(url) => {
+                    url.trim().to_owned()
+                }
+                _ => return None,
+            };
             let wire_api = match row.fields.get(&Key::WireApi) {
                 None => "responses",
                 Some(Cell::Text(wire)) if WIRE_CHOICES.contains(&wire.as_str()) => wire,
+                _ => return None,
+            };
+            let discovery = match row.fields.get(&Key::Discovery) {
+                Some(Cell::Bool(flag)) => *flag,
+                None => false,
                 _ => return None,
             };
             let env_key = text(&row.fields, Key::CredentialEnv)
@@ -274,6 +383,8 @@ pub(crate) fn presets(snapshot: &Snapshot) -> Vec<ProviderPreset> {
                 base_url,
                 wire_api: wire_api.to_owned(),
                 env_key,
+                discovery,
+                models_url,
                 ..NewProvider::default()
             };
             if let [model] = row.models.as_slice() {
@@ -346,15 +457,64 @@ fn view(provider: &ProviderRow, snapshot: &Snapshot) -> ProviderView {
                     snapshot.lossless_reasoning_levels,
                     fields.get(&Key::ReasoningEfforts),
                 ),
+                default_reasoning_effort: ModelDefaultReasoning::read(
+                    snapshot.lossless_reasoning_levels,
+                    fields.get(&Key::DefaultReasoningEffort),
+                ),
+                reasoning_mandatory: ModelReasoningMandatory::read(
+                    snapshot.lossless_reasoning_levels,
+                    fields.get(&Key::ReasoningMandatory),
+                ),
             }
         })
         .collect();
+    let lossless = snapshot.lossless_provider_scalars;
+    let wire_api_field = match provider.fields.get(&Key::WireApi) {
+        Some(Cell::Text(wire)) if WIRE_CHOICES.contains(&wire.as_str()) => {
+            ProviderField::Editable(Some(wire.clone()))
+        }
+        Some(Cell::Private) => ProviderField::Private,
+        Some(_) => ProviderField::Unsupported,
+        None if lossless => ProviderField::Editable(None),
+        None => ProviderField::OlderHost,
+    };
+    let env_key_field = match provider.fields.get(&Key::CredentialEnv) {
+        Some(Cell::Text(name))
+            if valid_env_name(name.trim()) && !reserved_env_name(name.trim()) =>
+        {
+            ProviderField::Editable(Some(name.trim().to_owned()))
+        }
+        Some(Cell::Private) => ProviderField::Private,
+        Some(_) => ProviderField::Unsupported,
+        None if lossless => ProviderField::Editable(None),
+        None => ProviderField::OlderHost,
+    };
+    let discovery = match provider.fields.get(&Key::Discovery) {
+        Some(Cell::Bool(flag)) => ProviderField::Editable(Some(*flag)),
+        Some(Cell::Private) => ProviderField::Private,
+        Some(_) => ProviderField::Unsupported,
+        None if lossless => ProviderField::Editable(None),
+        None => ProviderField::OlderHost,
+    };
+    let models_url = match provider.fields.get(&Key::ModelsUrl) {
+        Some(Cell::Text(url)) if provider_edit::valid_base_url(url) => {
+            ProviderField::Editable(Some(url.trim().to_owned()))
+        }
+        Some(Cell::Private) => ProviderField::Private,
+        Some(_) => ProviderField::Unsupported,
+        None if lossless => ProviderField::Editable(None),
+        None => ProviderField::OlderHost,
+    };
     ProviderView {
         id: provider.id.clone(),
         name: text(&provider.fields, Key::Name),
         base_url: text(&provider.fields, Key::BaseUrl),
         wire_api: text(&provider.fields, Key::WireApi),
         env_key: text(&provider.fields, Key::CredentialEnv),
+        wire_api_field,
+        env_key_field,
+        discovery,
+        models_url,
         models,
         adapter: adapter::project(&provider.fields, snapshot.lossless_provider_scalars),
         lossless_input_modalities: snapshot.lossless_input_modalities,
@@ -422,7 +582,24 @@ pub(crate) fn add_provider(
         }
     }
 
-    let model = new_model(&add.model_id, &add.model_name, &add.context_window, None)?;
+    let models_url = add.models_url.trim();
+    if !models_url.is_empty() && !provider_edit::valid_base_url(models_url) {
+        return Err(
+            "Use HTTPS or loopback HTTP for the model catalog URL. Omit credentials, a query string and a fragment."
+                .into(),
+        );
+    }
+
+    let models = if add.discovery && add.model_id.trim().is_empty() {
+        Vec::new()
+    } else {
+        vec![new_model(
+            &add.model_id,
+            &add.model_name,
+            &add.context_window,
+            None,
+        )?]
+    };
 
     let mut fields = Changes::new();
     if !add.name.trim().is_empty() {
@@ -433,9 +610,10 @@ pub(crate) fn add_provider(
     if !env_key.is_empty() {
         fields.insert(Key::CredentialEnv, Some(Cell::Text(env_key.to_owned())));
     }
-    // The phone adds static models only. Leaving discovery on would let the
-    // host contact the endpoint on its own before the user asked for it.
-    fields.insert(Key::Discovery, Some(Cell::Bool(false)));
+    fields.insert(Key::Discovery, Some(Cell::Bool(add.discovery)));
+    if !models_url.is_empty() {
+        fields.insert(Key::ModelsUrl, Some(Cell::Text(models_url.to_owned())));
+    }
 
     let edit = Edit::Providers {
         changes: vec![ProviderEdit {
@@ -444,7 +622,7 @@ pub(crate) fn add_provider(
                 id: Some(id.to_owned()),
                 fields,
             },
-            models: vec![model],
+            models,
         }],
     };
     Ok(protocol::Request::Edit {
@@ -513,6 +691,8 @@ pub(crate) struct StaticModelDraft<'a> {
     pub alias: Option<&'a str>,
     pub reasoning: Option<&'a str>,
     pub clear_reasoning: bool,
+    pub default_reasoning_effort: Option<&'a str>,
+    pub reasoning_mandatory: Option<Option<bool>>,
 }
 
 pub(crate) fn edit_static_model(
@@ -528,6 +708,8 @@ pub(crate) fn edit_static_model(
         alias,
         reasoning,
         clear_reasoning,
+        default_reasoning_effort,
+        reasoning_mandatory,
     } = draft;
     let Some(id) = original.id.as_ref().filter(|id| !id.is_empty()) else {
         return Err("Select a model with a visible ID.".into());
@@ -578,6 +760,34 @@ pub(crate) fn edit_static_model(
                 (!next.is_empty()).then_some(Cell::List(next)),
             );
         }
+    }
+    if let (Some(effort), Some(before)) = (
+        default_reasoning_effort,
+        original.default_reasoning_effort.editable(),
+    ) {
+        let trimmed = effort.trim();
+        let next = if trimmed.is_empty() {
+            None
+        } else if REASONING_LEVELS.contains(&trimmed) {
+            Some(trimmed)
+        } else {
+            return Err(format!(
+                "Choose a default reasoning effort from {}.",
+                REASONING_LEVELS.join(", ")
+            ));
+        };
+        if next != before {
+            fields.insert(
+                Key::DefaultReasoningEffort,
+                next.map(|value| Cell::Text(value.to_owned())),
+            );
+        }
+    }
+    if let (Some(mandatory), Some(before)) =
+        (reasoning_mandatory, original.reasoning_mandatory.editable())
+        && mandatory != before
+    {
+        fields.insert(Key::ReasoningMandatory, mandatory.map(Cell::Bool));
     }
     if fields.is_empty() {
         return Err("Change a model setting before saving.".into());
@@ -711,7 +921,7 @@ fn valid_provider_id(id: &str) -> bool {
 
 /// The host's `env_key` format rule, which also keeps a key value out of the
 /// field by construction.
-fn valid_env_name(name: &str) -> bool {
+pub(crate) fn valid_env_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 128
         && name
@@ -723,7 +933,7 @@ fn valid_env_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
-fn reserved_env_name(name: &str) -> bool {
+pub(crate) fn reserved_env_name(name: &str) -> bool {
     matches!(name, "CODEOX_TOKEN" | "OX_GATEWAY_KEY")
 }
 
@@ -740,6 +950,114 @@ pub(crate) fn test_saved_provider(
     .then(|| protocol::Request::TestProvider {
         id: id.to_owned(),
         revision: rendered_revision.to_owned(),
+    })
+}
+
+/// Probe the on-disk provider associated with the rendered button, asking the
+/// host to check same-origin `/v1` and wire-format variants when the saved
+/// endpoint fails. Falls back to `TestProvider` when `base_url` is private.
+pub(crate) fn probe_saved_provider(
+    id: &str,
+    rendered_revision: &str,
+    current_revision: &str,
+    rows: &[ProviderView],
+) -> Option<protocol::Request> {
+    if rendered_revision.is_empty() || rendered_revision != current_revision {
+        return None;
+    }
+    let row = rows.iter().find(|row| row.id == id)?;
+    if let Some(expected_base_url) = provider_edit::visible_base_url(row) {
+        Some(protocol::Request::ProbeProvider {
+            id: id.to_owned(),
+            revision: rendered_revision.to_owned(),
+            expected_base_url: expected_base_url.to_owned(),
+        })
+    } else {
+        Some(protocol::Request::TestProvider {
+            id: id.to_owned(),
+            revision: rendered_revision.to_owned(),
+        })
+    }
+}
+
+/// Matches Desktop's fallback check for older hosts that do not support `probe_provider`.
+#[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
+pub(crate) fn is_unsupported_probe_error(err: &str) -> bool {
+    err.contains("Unsupported settings operation")
+        || err.contains("Invalid desktop settings request")
+        || err.contains("The OX host did not accept this request")
+        || (err.contains("unknown variant") && err.contains("probe_provider"))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ProbeSummary {
+    Matched { message: String },
+    Detected { message: String, probe: ProbeResult },
+}
+
+pub(crate) fn summarize_probe(probe: ProbeResult, discovery_on: bool) -> ProbeSummary {
+    let count = probe.models.len();
+    let unit = if count == 1 { "model" } else { "models" };
+    if probe.matched_saved {
+        let message = if !discovery_on && count > 0 {
+            format!(
+                "Connection verified. Found {count} {unit}, but model discovery is off. Turn on Discover models to use them automatically."
+            )
+        } else {
+            format!("Connection verified. Discovered {count} {unit}.")
+        };
+        ProbeSummary::Matched { message }
+    } else {
+        let message = format!(
+            "Saved endpoint did not respond, but found {count} {unit} at {} ({}). Tap \"Use detected endpoint\" to apply it.",
+            probe.base_url,
+            endpoint::wire_label(&probe.wire_api),
+        );
+        ProbeSummary::Detected { message, probe }
+    }
+}
+
+/// Build the typed `Edit::Providers` patch applying the host's probe-detected
+/// `base_url` and `wire_api` to the exact rendered provider revision.
+pub(crate) fn apply_probe_fix(
+    id: &str,
+    rendered_revision: &str,
+    current_revision: &str,
+    rows: &[ProviderView],
+    probe: &ProbeResult,
+) -> Option<protocol::Request> {
+    if rendered_revision.is_empty() || rendered_revision != current_revision {
+        return None;
+    }
+    let row = rows.iter().find(|row| row.id == id)?;
+    let next_url = probe.base_url.trim();
+    let next_wire = probe.wire_api.trim();
+    if !provider_edit::valid_base_url(next_url) || !WIRE_CHOICES.contains(&next_wire) {
+        return None;
+    }
+    let mut fields = Changes::new();
+    if row.base_url.as_deref().map(str::trim) != Some(next_url) {
+        fields.insert(Key::BaseUrl, Some(Cell::Text(next_url.to_owned())));
+    }
+    let current_wire = row.wire_api.as_deref().unwrap_or("responses");
+    if current_wire != next_wire {
+        fields.insert(Key::WireApi, Some(Cell::Text(next_wire.to_owned())));
+    }
+    if fields.is_empty() {
+        return None;
+    }
+    Some(protocol::Request::Edit {
+        revision: rendered_revision.to_owned(),
+        edit: Edit::Providers {
+            changes: vec![ProviderEdit {
+                row: RowEdit {
+                    original: Some(id.to_owned()),
+                    id: Some(id.to_owned()),
+                    fields,
+                },
+                models: Vec::new(),
+            }],
+        },
     })
 }
 
@@ -843,8 +1161,10 @@ mod tests {
                 .iter()
                 .map(|p| p.draft.id.as_str())
                 .collect::<Vec<_>>(),
-            ["loopback", "ready"]
+            ["catalog", "loopback", "ready"]
         );
+        assert_eq!(choices[0].draft.models_url, format!("{source}/catalog"));
+        assert!(choices[0].draft.discovery);
     }
 
     #[test]
@@ -877,16 +1197,22 @@ mod tests {
         let choices = presets(&snapshot);
         assert_eq!(choices[0].draft.model_id, "fixture/given");
         assert_eq!(choices[0].draft.env_key, "EXAMPLE_API_KEY");
+        assert!(choices[0].draft.discovery);
         for preset in &choices[1..] {
             assert!(preset.draft.env_key.is_empty());
             assert!(preset.draft.model_id.is_empty());
-            assert!(add_provider("r1", &[], &preset.draft).is_err());
+            // With discovery turned off and no static model, add_provider refuses.
+            let mut static_only = preset.draft.clone();
+            static_only.discovery = false;
+            assert!(add_provider("r1", &[], &static_only).is_err());
+            // With discovery enabled from the preset, a static model is optional.
+            assert!(add_provider("r1", &[], &preset.draft).is_ok());
         }
         let request =
             serde_json::to_value(add_provider("r1", &[], &choices[0].draft).unwrap()).unwrap();
         assert_eq!(
             request["edit"]["changes"][0]["row"]["fields"]["discovery"],
-            json!({"type":"bool", "value":false})
+            json!({"type":"bool", "value":true})
         );
     }
 
@@ -1060,6 +1386,8 @@ mod tests {
                 levels: Vec::new(),
                 explicit: false,
             },
+            default_reasoning_effort: ModelDefaultReasoning::Editable(None),
+            reasoning_mandatory: ModelReasoningMandatory::Editable(None),
         };
         let request = edit_static_model(
             "r1",
@@ -1148,6 +1476,8 @@ mod tests {
                     levels: Vec::new(),
                     explicit: false,
                 },
+                default_reasoning_effort: ModelDefaultReasoning::OlderHost,
+                reasoning_mandatory: ModelReasoningMandatory::OlderHost,
             };
             let request = edit_static_model(
                 "r1",
@@ -1573,6 +1903,8 @@ mod tests {
             base_url: "https://models.example.test/v1".into(),
             wire_api: "anthropic_messages".into(),
             env_key: "MY_ENDPOINT_API_KEY".into(),
+            discovery: false,
+            models_url: String::new(),
             model_id: "model-1".into(),
             model_name: "Model One".into(),
             context_window: "65536".into(),
@@ -1706,5 +2038,179 @@ mod tests {
         let value = serde_json::to_value(add_provider("", &[], &form).unwrap()).unwrap();
         let fields = &value["edit"]["changes"][0]["models"][0]["fields"];
         assert!(fields.get("context_window").is_none());
+    }
+
+    #[test]
+    fn add_provider_supports_discovery_toggle_and_models_url() {
+        let form = NewProvider {
+            id: "openrouter".into(),
+            name: "OpenRouter".into(),
+            base_url: "https://openrouter.ai/api/v1".into(),
+            wire_api: "chat_completions".into(),
+            env_key: "OPENROUTER_API_KEY".into(),
+            discovery: true,
+            models_url: "https://openrouter.ai/api/v1/models".into(),
+            model_id: String::new(),
+            model_name: String::new(),
+            context_window: String::new(),
+        };
+        let value = serde_json::to_value(add_provider("r1", &[], &form).unwrap()).unwrap();
+        let change = &value["edit"]["changes"][0];
+        assert_eq!(
+            change["row"]["fields"]["discovery"],
+            json!({"type": "bool", "value": true})
+        );
+        assert_eq!(
+            change["row"]["fields"]["models_url"],
+            json!({"type": "text", "value": "https://openrouter.ai/api/v1/models"})
+        );
+        assert_eq!(change["models"], json!([]));
+
+        let bad_models_url = NewProvider {
+            models_url: "http://remote.example.test/models".into(),
+            ..form
+        };
+        assert!(add_provider("r1", &[], &bad_models_url).is_err());
+    }
+
+    #[test]
+    fn static_model_default_reasoning_effort_and_mandatory_edit_and_validate() {
+        let mut snap = registry(json!([{
+            "id": "fixture",
+            "fields": {},
+            "models": [{
+                "id": {"type": "text", "value": "r1"},
+                "default_reasoning_effort": {"type": "text", "value": "medium"},
+                "reasoning_mandatory": {"type": "bool", "value": false}
+            }]
+        }]));
+        snap.lossless_reasoning_levels = true;
+        let rows = providers(&snap);
+        let model = &rows[0].models[0];
+        assert_eq!(
+            model.default_reasoning_effort.editable(),
+            Some(Some("medium"))
+        );
+        assert_eq!(model.reasoning_mandatory.editable(), Some(Some(false)));
+
+        let request = edit_static_model(
+            "revision-1",
+            "fixture",
+            model,
+            StaticModelDraft {
+                default_reasoning_effort: Some("high"),
+                reasoning_mandatory: Some(Some(true)),
+                ..StaticModelDraft::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            model_fields(request),
+            json!({
+                "default_reasoning_effort": {"type": "text", "value": "high"},
+                "reasoning_mandatory": {"type": "bool", "value": true}
+            })
+        );
+
+        let cleared = edit_static_model(
+            "revision-1",
+            "fixture",
+            model,
+            StaticModelDraft {
+                default_reasoning_effort: Some(""),
+                reasoning_mandatory: Some(None),
+                ..StaticModelDraft::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            model_fields(cleared),
+            json!({
+                "default_reasoning_effort": Value::Null,
+                "reasoning_mandatory": Value::Null
+            })
+        );
+
+        assert!(
+            edit_static_model(
+                "revision-1",
+                "fixture",
+                model,
+                StaticModelDraft {
+                    default_reasoning_effort: Some("invalid-level"),
+                    ..StaticModelDraft::default()
+                },
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn probe_saved_provider_uses_probe_when_url_visible_and_applies_detected_fix() {
+        let snap = registry(json!([
+            {
+                "id": "visible",
+                "fields": {
+                    "base_url": {"type": "text", "value": "https://api.example.test"},
+                    "wire_api": {"type": "text", "value": "responses"},
+                    "discovery": {"type": "bool", "value": true}
+                },
+                "models": []
+            },
+            {
+                "id": "private",
+                "fields": {"base_url": {"type": "private"}},
+                "models": []
+            }
+        ]));
+        let rows = providers(&snap);
+        assert!(rows[0].discovery_enabled());
+        assert!(!rows[1].discovery_enabled());
+        let probe_req = probe_saved_provider("visible", "revision-1", "revision-1", &rows).unwrap();
+        assert_eq!(
+            serde_json::to_value(probe_req).unwrap(),
+            json!({
+                "action": "probe_provider",
+                "id": "visible",
+                "revision": "revision-1",
+                "expected_base_url": "https://api.example.test"
+            })
+        );
+        let fallback_req =
+            probe_saved_provider("private", "revision-1", "revision-1", &rows).unwrap();
+        assert_eq!(
+            serde_json::to_value(fallback_req).unwrap(),
+            json!({
+                "action": "test_provider",
+                "id": "private",
+                "revision": "revision-1"
+            })
+        );
+
+        let detected = ProbeResult {
+            matched_saved: false,
+            base_url: "https://api.example.test/v1".into(),
+            wire_api: "chat_completions".into(),
+            models: vec!["m1".into(), "m2".into()],
+        };
+        match summarize_probe(detected.clone(), true) {
+            ProbeSummary::Detected { message, probe } => {
+                assert!(message.contains("https://api.example.test/v1"), "{message}");
+                assert!(message.contains("2 models"), "{message}");
+                assert_eq!(probe, detected);
+            }
+            ProbeSummary::Matched { .. } => panic!("expected Detected summary"),
+        }
+
+        let fix = apply_probe_fix("visible", "revision-1", "revision-1", &rows, &detected).unwrap();
+        assert_eq!(
+            serde_json::to_value(fix).unwrap()["edit"]["changes"][0]["row"]["fields"],
+            json!({
+                "base_url": {"type": "text", "value": "https://api.example.test/v1"},
+                "wire_api": {"type": "text", "value": "chat_completions"}
+            })
+        );
+        // Stale revision refuses to apply the probe fix.
+        assert!(apply_probe_fix("visible", "revision-1", "revision-2", &rows, &detected).is_none());
     }
 }

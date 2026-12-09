@@ -360,11 +360,18 @@ impl Access {
                 true
             }
             Client::WatchHandoffReads { .. } | Client::FinishHandoffRead { .. } => {
-                self.ready && self.class == crate::admin::DeviceClass::Desktop
+                self.ready
+                    && matches!(
+                        self.class,
+                        crate::admin::DeviceClass::Desktop | crate::admin::DeviceClass::Phone
+                    )
             }
             Client::ReadHandoffPage { id, scope, .. } => {
                 self.ready
-                    && self.class == crate::admin::DeviceClass::Desktop
+                    && matches!(
+                        self.class,
+                        crate::admin::DeviceClass::Desktop | crate::admin::DeviceClass::Phone
+                    )
                     && !id.is_empty()
                     && id.len() <= 96
                     && self.reachable(app, scope)
@@ -1593,6 +1600,53 @@ mod tests {
                 !a.permit(&app, &missing_token),
                 "refused without token for {class:?}"
             );
+        }
+    }
+
+    #[test]
+    fn handoff_history_frames_are_permitted_for_phone_and_desktop_only() {
+        let (_dir, app) = cold_app();
+        let scope = Scope {
+            project: "/approved".into(),
+            route: Runtime::Codex.route(None),
+        };
+        for (class, expected) in [
+            (crate::admin::DeviceClass::Desktop, true),
+            (crate::admin::DeviceClass::Phone, true),
+            (crate::admin::DeviceClass::Host, false),
+        ] {
+            let mut a = Access {
+                class,
+                ..Access::default()
+            };
+            assert!(a.permit(&app, &Client::Hello { version: VERSION }));
+            let hello = Server::Hello {
+                version: VERSION,
+                projects: vec!["/approved".into()],
+                routes: vec![scope.route.clone()],
+                capabilities: vec![],
+                host: None,
+            };
+            a.host(&app, &serde_json::to_vec(&hello).unwrap()).unwrap();
+            let watch = Client::WatchHandoffReads {
+                proof: "a".repeat(64),
+            };
+            let finish = Client::FinishHandoffRead {
+                token: "tok".into(),
+                result: Ok(serde_json::json!({})),
+            };
+            let read = Client::ReadHandoffPage {
+                id: "history".into(),
+                broker: Some("a".repeat(64)),
+                source_host: "host-a".into(),
+                target_host: "host-b".into(),
+                scope: scope.clone(),
+                transfer: "01900000-0000-7000-8000-000000000001".into(),
+                page: ox_desk_core::host_protocol::HandoffPage::default(),
+            };
+            assert_eq!(a.permit(&app, &watch), expected, "watch for {class:?}");
+            assert_eq!(a.permit(&app, &finish), expected, "finish for {class:?}");
+            assert_eq!(a.permit(&app, &read), expected, "read for {class:?}");
         }
     }
 }

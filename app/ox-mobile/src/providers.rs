@@ -26,10 +26,14 @@ use gpui_component::{
     ActiveTheme as _, Disableable as _, Selectable as _,
     button::{Button, ButtonVariants as _},
     input::{Input, InputState},
+    switch::Switch,
 };
-use ox_desk_core::settings_protocol::{
-    self as protocol,
-    model::{Legacy, Outcome, Snapshot},
+use ox_desk_core::{
+    reasoning_levels::REASONING_LEVELS,
+    settings_protocol::{
+        self as protocol,
+        model::{Legacy, Outcome, ProbeResult, Snapshot},
+    },
 };
 use ox_host_web::client::{self, PairedClient};
 use std::collections::BTreeMap;
@@ -60,6 +64,8 @@ pub(crate) struct Providers {
     name: Entity<InputState>,
     base_url: Entity<InputState>,
     env_key: Entity<InputState>,
+    discovery: bool,
+    models_url: Entity<InputState>,
     model_id: Entity<InputState>,
     model_name: Entity<InputState>,
     context_window: Entity<InputState>,
@@ -85,6 +91,8 @@ struct ModelEditor {
     input_types: Option<InputTypes>,
     reasoning: Option<Entity<InputState>>,
     clear_reasoning: bool,
+    default_reasoning_effort: Option<String>,
+    reasoning_mandatory: Option<Option<bool>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -124,6 +132,9 @@ impl Providers {
         let base_url =
             cx.new(|cx| InputState::new(window, cx).placeholder("https://models.example.test/v1"));
         let env_key = cx.new(|cx| InputState::new(window, cx).placeholder("PROVIDER_API_KEY"));
+        let models_url = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Optional, defaults to provider's /models")
+        });
         let model_id = cx.new(|cx| InputState::new(window, cx).placeholder("upstream model ID"));
         let model_name =
             cx.new(|cx| InputState::new(window, cx).placeholder("Optional display name"));
@@ -134,6 +145,7 @@ impl Providers {
             &name,
             &base_url,
             &env_key,
+            &models_url,
             &model_id,
             &model_name,
             &context_window,
@@ -164,6 +176,8 @@ impl Providers {
             name,
             base_url,
             env_key,
+            discovery: false,
+            models_url,
             model_id,
             model_name,
             context_window,
@@ -234,6 +248,8 @@ impl Providers {
             base_url: self.base_url.read(cx).value().to_string(),
             wire_api: self.wire.unwrap_or_default().to_owned(),
             env_key: self.env_key.read(cx).value().to_string(),
+            discovery: self.discovery,
+            models_url: self.models_url.read(cx).value().to_string(),
             model_id: self.model_id.read(cx).value().to_string(),
             model_name: self.model_name.read(cx).value().to_string(),
             context_window: self.context_window.read(cx).value().to_string(),
@@ -252,11 +268,13 @@ impl Providers {
             return;
         };
         self.wire = Some(wire);
+        self.discovery = draft.discovery;
         for (field, value) in [
             (&self.id, &draft.id),
             (&self.name, &draft.name),
             (&self.base_url, &draft.base_url),
             (&self.env_key, &draft.env_key),
+            (&self.models_url, &draft.models_url),
             (&self.model_id, &draft.model_id),
         ] {
             field.update(cx, |input, cx| input.set_value(value.clone(), window, cx));
@@ -373,6 +391,17 @@ impl Providers {
             }),
             ModelTarget::New(_) => None,
         };
+        let default_reasoning_effort = match &target {
+            ModelTarget::Existing(model) => model
+                .default_reasoning_effort
+                .editable()
+                .map(|value| value.unwrap_or_default().to_owned()),
+            ModelTarget::New(_) => None,
+        };
+        let reasoning_mandatory = match &target {
+            ModelTarget::Existing(model) => model.reasoning_mandatory.editable(),
+            ModelTarget::New(_) => None,
+        };
         let subscriptions = [&name, &context]
             .into_iter()
             .chain(id_input)
@@ -395,6 +424,8 @@ impl Providers {
             input_types,
             reasoning,
             clear_reasoning: false,
+            default_reasoning_effort,
+            reasoning_mandatory,
             _subscriptions: subscriptions,
         });
         self.message = None;
@@ -433,6 +464,8 @@ impl Providers {
                         alias: alias.as_deref(),
                         reasoning: reasoning.as_deref(),
                         clear_reasoning: editor.clear_reasoning,
+                        default_reasoning_effort: editor.default_reasoning_effort.as_deref(),
+                        reasoning_mandatory: editor.reasoning_mandatory,
                     },
                 ),
                 format!(
@@ -591,13 +624,21 @@ impl Providers {
             return;
         }
         let Some(request) =
-            provider_setup::test_saved_provider(id, revision, &self.revision, &self.rows)
+            provider_setup::probe_saved_provider(id, revision, &self.revision, &self.rows)
         else {
             return;
         };
+        let fallback_request =
+            provider_setup::test_saved_provider(id, revision, &self.revision, &self.rows);
+        let discovery_on = self
+            .rows
+            .iter()
+            .find(|row| row.id == id)
+            .is_none_or(ProviderView::discovery_enabled);
 
         let id = id.to_owned();
         let revision = revision.to_owned();
+        let is_probe = matches!(request, protocol::Request::ProbeProvider { .. });
         self.connection_test = Some(ConnectionTest {
             id: id.clone(),
             revision: revision.clone(),
@@ -609,10 +650,46 @@ impl Providers {
         let client = self.client.clone();
         let task = cx.background_spawn(async move {
             let runtime = client::runtime()?;
-            let request = serde_json::to_value(request).map_err(io::Error::other)?;
-            let reply = runtime.block_on(client.settings(request))?;
-            serde_json::from_value::<usize>(reply).map_err(|_| {
+            if is_probe {
+                let body = serde_json::to_value(&request).map_err(io::Error::other)?;
+                match runtime.block_on(client.settings(body)) {
+                    Ok(reply) => {
+                        let probe = serde_json::from_value::<ProbeResult>(reply).map_err(|_| {
+                            io::Error::other(
+                                "The host returned an unsupported provider probe response.",
+                            )
+                        })?;
+                        return Ok(provider_setup::summarize_probe(probe, discovery_on));
+                    }
+                    Err(error)
+                        if provider_setup::is_unsupported_probe_error(&error.to_string()) =>
+                    {
+                        if let Some(fallback) = fallback_request {
+                            let body = serde_json::to_value(fallback).map_err(io::Error::other)?;
+                            let reply = runtime.block_on(client.settings(body))?;
+                            let count = serde_json::from_value::<usize>(reply).map_err(|_| {
+                                io::Error::other(
+                                    "The host returned an unsupported provider test response.",
+                                )
+                            })?;
+                            let unit = if count == 1 { "model" } else { "models" };
+                            return Ok(provider_setup::ProbeSummary::Matched {
+                                message: format!("Connection verified. Discovered {count} {unit}."),
+                            });
+                        }
+                        return Err(error);
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            let body = serde_json::to_value(request).map_err(io::Error::other)?;
+            let reply = runtime.block_on(client.settings(body))?;
+            let count = serde_json::from_value::<usize>(reply).map_err(|_| {
                 io::Error::other("The host returned an unsupported provider test response.")
+            })?;
+            let unit = if count == 1 { "model" } else { "models" };
+            Ok(provider_setup::ProbeSummary::Matched {
+                message: format!("Connection verified. Discovered {count} {unit}."),
             })
         });
         self.request = Some(cx.spawn_in(window, async move |this, cx| {
@@ -625,21 +702,54 @@ impl Providers {
                     .filter(|test| test.id == id && test.revision == revision)
                 {
                     test.result = Some(match result {
-                        Ok(count) => {
-                            let unit = if count == 1 { "model" } else { "models" };
-                            Message::success(format!(
-                                "Connection verified. Discovered {count} {unit}."
-                            ))
+                        Ok(provider_setup::ProbeSummary::Matched { message }) => {
+                            ConnectionOutcome {
+                                message: Message::success(message),
+                                detected: None,
+                            }
                         }
-                        // The signed settings endpoint returns a fixed failure
-                        // message for provider errors and never forwards raw output.
-                        Err(error) => Message::error(error.to_string()),
+                        Ok(provider_setup::ProbeSummary::Detected { message, probe }) => {
+                            ConnectionOutcome {
+                                message: Message::success(message),
+                                detected: Some(probe),
+                            }
+                        }
+                        Err(error) => ConnectionOutcome {
+                            message: Message::error(error.to_string()),
+                            detected: None,
+                        },
                     });
                 }
                 cx.notify();
             });
         }));
         cx.notify();
+    }
+
+    fn apply_detected_endpoint(
+        &mut self,
+        id: &str,
+        revision: &str,
+        probe: ProbeResult,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy || !self.registry_readable {
+            return;
+        }
+        let Some(request) =
+            provider_setup::apply_probe_fix(id, revision, &self.revision, &self.rows, &probe)
+        else {
+            return;
+        };
+        let notice = format!(
+            "Updated {} to {} ({}).",
+            id,
+            probe.base_url,
+            wire_label(&probe.wire_api)
+        );
+        self.connection_test = None;
+        self.save_request(request, notice, SaveKind::ProviderEdit, window, cx);
     }
 
     fn testing_connection(&self) -> bool {
@@ -650,11 +760,13 @@ impl Providers {
 
     fn clear_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.wire = None;
+        self.discovery = false;
         for field in [
             &self.id,
             &self.name,
             &self.base_url,
             &self.env_key,
+            &self.models_url,
             &self.model_id,
             &self.model_name,
             &self.context_window,
@@ -860,43 +972,120 @@ impl Providers {
                 Some("Save the model before setting its reasoning levels."),
             ),
         };
-        let Some(input) = editor.reasoning.as_ref() else {
-            return section.child(hint(
+        let editor_id = editor.name.entity_id();
+        let section = match editor.reasoning.as_ref() {
+            Some(input) => section
+                .child(field("Reasoning levels", input, disabled, cx))
+                .child(hint(
+                    "Comma-separated in the order OX should offer them: none, minimal, low, medium, high, xhigh, max. Leave blank for the provider default.",
+                    cx,
+                ))
+                .when(explicit, |form| {
+                    form.child(
+                        button("use-provider-reasoning-default", "Use provider default")
+                            .w_full()
+                            .disabled(disabled)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if this.busy || !this.registry_readable {
+                                    return;
+                                }
+                                if let Some(editor) = this.model_editor.as_mut()
+                                    && editor.name.entity_id() == editor_id
+                                    && editor.revision == this.revision
+                                {
+                                    let input = editor.reasoning.clone();
+                                    editor.clear_reasoning = true;
+                                    if let Some(input) = input {
+                                        input.update(cx, |input, cx| {
+                                            input.set_value("", window, cx);
+                                        });
+                                    }
+                                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                }),
+            None => section.child(hint(
                 message.unwrap_or("Reasoning levels are configured on the host."),
                 cx,
-            ));
+            )),
         };
-        let editor_id = editor.name.entity_id();
         section
-            .child(field("Reasoning levels", input, disabled, cx))
-            .child(hint(
-                "Comma-separated in the order OX should offer them: none, minimal, low, medium, high, xhigh, max. Leave blank for the provider default.",
-                cx,
-            ))
-            .when(explicit, |form| {
-                form.child(
-                    button("use-provider-reasoning-default", "Use provider default")
-                        .w_full()
-                        .disabled(disabled)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            if this.busy || !this.registry_readable {
-                                return;
-                            }
-                            if let Some(editor) = this.model_editor.as_mut()
-                                && editor.name.entity_id() == editor_id
-                                && editor.revision == this.revision
-                            {
-                                let input = editor.reasoning.clone();
-                                editor.clear_reasoning = true;
-                                if let Some(input) = input {
-                                    input.update(cx, |input, cx| {
-                                        input.set_value("", window, cx);
-                                    });
-                                }
-                                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                                cx.notify();
-                            }
-                        })),
+            .when_some(
+                editor.default_reasoning_effort.as_deref(),
+                |form, selected| {
+                    let choices = std::iter::once(("", "Provider default"))
+                        .chain(REASONING_LEVELS.iter().copied().map(|level| (level, level)));
+                    form.child(arcade::eyebrow(
+                        palette,
+                        Tone::Muted,
+                        "DEFAULT REASONING EFFORT",
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .children(choices.enumerate().map(|(index, (value, caption))| {
+                                let value_owned = value.to_owned();
+                                button(("model-default-reasoning", index), caption)
+                                    .selected(selected == value)
+                                    .disabled(disabled)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if !this.busy
+                                            && this.registry_readable
+                                            && let Some(editor) = this.model_editor.as_mut()
+                                            && editor.name.entity_id() == editor_id
+                                            && editor.revision == this.revision
+                                        {
+                                            arcade::haptics::trigger(
+                                                arcade::haptics::Haptic::Light,
+                                            );
+                                            editor.default_reasoning_effort =
+                                                Some(value_owned.clone());
+                                            cx.notify();
+                                        }
+                                    }))
+                            })),
+                    )
+                },
+            )
+            .when_some(editor.reasoning_mandatory, |form, selected| {
+                form.child(arcade::eyebrow(
+                    palette,
+                    Tone::Muted,
+                    "REASONING IS MANDATORY",
+                    cx,
+                ))
+                .child(
+                    div().flex().flex_wrap().gap_2().children(
+                        [
+                            (None, "Provider default"),
+                            (Some(false), "Off"),
+                            (Some(true), "On"),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, (choice, caption))| {
+                            button(("model-reasoning-mandatory", index), caption)
+                                .selected(selected == choice)
+                                .disabled(disabled)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if !this.busy
+                                        && this.registry_readable
+                                        && let Some(editor) = this.model_editor.as_mut()
+                                        && editor.name.entity_id() == editor_id
+                                        && editor.revision == this.revision
+                                    {
+                                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                        editor.reasoning_mandatory = Some(choice);
+                                        cx.notify();
+                                    }
+                                }))
+                        }),
+                    ),
                 )
             })
     }
@@ -905,7 +1094,7 @@ impl Providers {
         let palette = Palette::get(cx);
         let required = !self.id.read(cx).value().trim().is_empty()
             && !self.base_url.read(cx).value().trim().is_empty()
-            && !self.model_id.read(cx).value().trim().is_empty();
+            && (self.discovery || !self.model_id.read(cx).value().trim().is_empty());
         let has_presets = !self.presets.is_empty();
         let draft_empty = has_presets && self.draft(cx).is_empty();
         let mut protocols = div().flex().flex_wrap().gap_2();
@@ -966,8 +1155,48 @@ impl Providers {
                 "Enter a variable name such as OPENROUTER_API_KEY. The key value stays on the host and is never sent from this screen.",
                 cx,
             ))
-            .child(arcade::section_rule(palette, "STATIC MODEL", cx))
-            .child(field("Upstream model ID (required)", &self.model_id, busy, cx))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .min_h(px(arcade::TOUCH_TARGET))
+                    .child(
+                        Switch::new("add-provider-discovery")
+                            .label("Discover models automatically")
+                            .checked(self.discovery)
+                            .disabled(busy)
+                            .on_change(cx.listener(|this, on: &bool, _, cx| {
+                                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                this.discovery = *on;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(field(
+                "Model catalog URL (optional)",
+                &self.models_url,
+                busy,
+                cx,
+            ))
+            .child(arcade::section_rule(
+                palette,
+                if self.discovery {
+                    "STATIC MODEL (OPTIONAL)"
+                } else {
+                    "STATIC MODEL"
+                },
+                cx,
+            ))
+            .child(field(
+                if self.discovery {
+                    "Upstream model ID (optional)"
+                } else {
+                    "Upstream model ID (required)"
+                },
+                &self.model_id,
+                busy,
+                cx,
+            ))
             .child(field("Model display name", &self.model_name, busy, cx))
             .child(field(
                 "Context window (optional)",
@@ -1006,7 +1235,11 @@ impl Providers {
                 )
             })
             .child(hint(
-                "The host validates this edit. Model discovery stays off, so OX uses only the static model above.",
+                if self.discovery {
+                    "The host validates this edit and discovers models from the endpoint."
+                } else {
+                    "The host validates this edit. Model discovery stays off, so OX uses only the static model above."
+                },
                 cx,
             ))
     }
@@ -1306,22 +1539,24 @@ fn card(provider: &ProviderView, view: &Providers, cx: &mut Context<Providers>) 
     card.child(actions)
         .when_some(
             test.and_then(|test| test.result.as_ref()),
-            |card, result| {
+            |card, outcome| {
                 let dismiss_id =
                     SharedString::from(format!("dismiss-provider-test-{}", provider.id));
+                let detected = outcome.detected.clone();
+                let fix_id = provider.id.clone();
+                let fix_revision = view.revision.clone();
+                let (tone, heading) = if detected.is_some() {
+                    (Tone::Warning, "ENDPOINT DETECTED")
+                } else if outcome.message.success {
+                    (Tone::Success, "CONNECTED")
+                } else {
+                    (Tone::Error, "TEST FAILED")
+                };
                 card.child(arcade::banner_dismiss(
                     palette,
-                    if result.success {
-                        Tone::Success
-                    } else {
-                        Tone::Error
-                    },
-                    if result.success {
-                        "CONNECTED"
-                    } else {
-                        "TEST FAILED"
-                    },
-                    result.text.clone(),
+                    tone,
+                    heading,
+                    outcome.message.text.clone(),
                     dismiss_id,
                     cx.listener(|this, _, _, cx| {
                         if this
@@ -1335,15 +1570,42 @@ fn card(provider: &ProviderView, view: &Providers, cx: &mut Context<Providers>) 
                     }),
                     cx,
                 ))
+                .when_some(detected, |card, probe| {
+                    card.child(
+                        button(
+                            SharedString::from(format!("apply-probe-fix-{fix_id}")),
+                            "Use detected endpoint",
+                        )
+                        .w_full()
+                        .disabled(busy || fix_revision.is_empty())
+                        .on_click(cx.listener(
+                            move |view, _, window, cx| {
+                                arcade::haptics::trigger(arcade::haptics::Haptic::Success);
+                                view.apply_detected_endpoint(
+                                    &fix_id,
+                                    &fix_revision,
+                                    probe.clone(),
+                                    window,
+                                    cx,
+                                );
+                            },
+                        )),
+                    )
+                })
             },
         )
         .child(view.remove_provider_action(provider, cx))
 }
 
+struct ConnectionOutcome {
+    message: Message,
+    detected: Option<ProbeResult>,
+}
+
 struct ConnectionTest {
     id: String,
     revision: String,
-    result: Option<Message>,
+    result: Option<ConnectionOutcome>,
 }
 
 fn model_label(model: &ModelView) -> String {

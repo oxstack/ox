@@ -310,17 +310,13 @@ impl ProviderKeys {
 }
 
 const BRAVE_SCOPE: &str = "https://api.search.brave.com/";
-const DEFAULT_BRAVE_KEY: &str = "BRAVE_SEARCH_API_KEY";
 
 fn credentials(snapshot: &Snapshot) -> Vec<Row> {
     let names = direct_names(snapshot);
-    let brave_key = snapshot.registry.as_ref().and_then(|registry| {
-        (registry.search.get(&Key::Enabled) == Some(&Cell::Bool(true))).then(|| {
-            text(&registry.search, Key::CredentialEnv)
-                .map(str::trim)
-                .unwrap_or(DEFAULT_BRAVE_KEY)
-        })
-    });
+    let brave_key = snapshot
+        .registry
+        .as_ref()
+        .map(|registry| crate::web_search::search_credential_env(&registry.search));
     snapshot
         .credentials
         .iter()

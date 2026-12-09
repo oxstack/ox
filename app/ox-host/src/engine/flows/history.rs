@@ -334,14 +334,19 @@ impl Engine {
         broker: Option<&str>,
     ) -> io::Result<()> {
         if let Replier::Client(client, _) = &reply
-            && !self
-                .clients
-                .get(client)
-                .is_some_and(|c| c.surface == Some(ox_desk_core::surface::Surface::Desktop))
+            && !self.clients.get(client).is_some_and(|c| {
+                matches!(
+                    c.surface,
+                    Some(
+                        ox_desk_core::surface::Surface::Desktop
+                            | ox_desk_core::surface::Surface::Phone
+                    )
+                )
+            })
         {
             return self.answer(
                 reply,
-                Err("Only the paired desktop can relay a handoff read.".into()),
+                Err("Only a paired desktop or phone can relay a handoff read.".into()),
             );
         }
         let grant = self
