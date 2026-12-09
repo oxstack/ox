@@ -43,6 +43,8 @@ pub struct Project {
     path: OsString,
     ox: PathBuf,
     index: PathBuf,
+    /// The operator's stock-client options file, or `None` for none.
+    stock_clients: Option<PathBuf>,
     deliver: Arc<dyn Fn(LinkEvent) + Send + Sync>,
     sessions: HashMap<i64, Session>,
     history_loads: HashMap<String, u64>,
@@ -332,6 +334,7 @@ impl Store {
         path: OsString,
         ox: PathBuf,
         index: PathBuf,
+        stock_clients: Option<PathBuf>,
         deliver: impl Fn(LinkEvent) + Send + Sync + 'static,
     ) -> io::Result<Self> {
         let mut store = Self::with_link(
@@ -340,6 +343,7 @@ impl Store {
                 path,
                 ox,
                 index,
+                stock_clients,
                 deliver: Arc::new(deliver),
                 sessions: HashMap::new(),
                 history_loads: HashMap::new(),
@@ -556,6 +560,7 @@ impl Store {
             &self.profile.project,
             start_mode == Some(Access::Yolo),
             &managed_keys,
+            self.agy().stock_clients.as_deref(),
             move |event| {
                 deliver(LinkEvent::Antigravity(Event(EventKind::Pipe {
                     generation,
@@ -2355,6 +2360,7 @@ mod image_tests {
             OsString::new(),
             PathBuf::new(),
             dir.path().join("agy-sessions.json"),
+            None,
             |_| {},
         )
         .unwrap();
@@ -2403,6 +2409,7 @@ mod image_tests {
             OsString::new(),
             PathBuf::new(),
             dir.join("agy-sessions.json"),
+            None,
             |_| {},
         )
         .unwrap()
@@ -2539,6 +2546,7 @@ mod image_tests {
             OsString::new(),
             PathBuf::new(),
             dir.path().join("agy-sessions.json"),
+            None,
             |_| {},
         )
         .unwrap();

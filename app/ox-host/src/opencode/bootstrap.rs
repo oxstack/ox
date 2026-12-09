@@ -31,7 +31,14 @@ impl Hosted {
         self._process.child.id()
     }
 
-    pub fn start(ox: &Path, profile: Profile, path: &OsStr) -> Result<Self> {
+    /// `stock_clients` is the operator's options file (`stock_options::file`);
+    /// `None` starts OpenCode without options.
+    pub fn start(
+        ox: &Path,
+        profile: Profile,
+        path: &OsStr,
+        stock_clients: Option<&Path>,
+    ) -> Result<Self> {
         if !ox.is_absolute() {
             return Err(Error::InvalidInput(
                 "OpenCode host helper must have an absolute path",
@@ -40,7 +47,7 @@ impl Hosted {
         let (control, peer) = UnixStream::pair()?;
         control.set_write_timeout(Some(Duration::from_secs(5)))?;
         control.set_read_timeout(Some(Duration::from_secs(35)))?;
-        let options = ox_desk_core::stock_options::Options::load("opencode")?;
+        let options = ox_desk_core::stock_options::Options::load(stock_clients, "opencode")?;
         let mut cmd = Command::new(ox);
         cmd.arg(protocol::COMMAND)
             .current_dir(profile.owner().project())

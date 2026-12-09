@@ -1268,6 +1268,7 @@ mod tests {
                 desktop: dir.path().into(),
                 home: None,
                 codex_home: None,
+                stock_clients: None,
             },
             dir.path(),
             tx,

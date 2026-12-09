@@ -50,12 +50,13 @@ pub(super) fn open(
     let profile = Profile::prepare(state, owner.clone()).map_err(io::Error::other)?;
     let ox = config.ox.clone();
     let path = config.path.clone();
+    let stock_clients = config.stock_clients.clone();
     let (tx, rx) = sync_channel(32);
     thread::Builder::new()
         .name("ox-opencode-route".into())
         .spawn(move || {
             let deliver = |event| receive(LinkEvent::OpenCode(event));
-            let runtime = match RouteRuntime::start(&ox, profile, &path) {
+            let runtime = match RouteRuntime::start(&ox, profile, &path, stock_clients.as_deref()) {
                 Ok(runtime) => runtime,
                 Err(error) => {
                     deliver(Event::Closed(format!(

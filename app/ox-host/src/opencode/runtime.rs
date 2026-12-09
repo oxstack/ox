@@ -113,7 +113,13 @@ impl Live {
 const PREVIOUS_ROUTE_EXIT: std::time::Duration = std::time::Duration::from_secs(8);
 
 impl RouteRuntime {
-    pub fn start(ox: &Path, profile: Profile, path: &OsStr) -> Result<Self> {
+    /// `stock_clients` is the operator's options file (`stock_options::file`).
+    pub fn start(
+        ox: &Path,
+        profile: Profile,
+        path: &OsStr,
+        stock_clients: Option<&Path>,
+    ) -> Result<Self> {
         let ledger_path = profile.state_home().join("ox-host-sessions-v1.json");
         let owner = profile.owner().clone();
         let owner_key = owner.profile_key();
@@ -137,7 +143,7 @@ impl RouteRuntime {
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
-        let hosted = Hosted::start(ox, profile, path)?;
+        let hosted = Hosted::start(ox, profile, path, stock_clients)?;
         hosted.adapter.question_requests()?;
         let ledger = Ledger::open(ledger_path, owner_key)?;
         let context_window =

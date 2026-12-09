@@ -5455,6 +5455,7 @@ mod tests {
             desktop: root.path().into(),
             home: None,
             codex_home: None,
+            stock_clients: None,
         };
         let (tx, _rx) = std::sync::mpsc::sync_channel(8);
         let mut engine = Engine::open(config, root.path(), tx).unwrap();
@@ -5535,6 +5536,7 @@ mod tests {
             desktop: root.path().into(),
             home: None,
             codex_home: None,
+            stock_clients: None,
         };
         let (tx, _rx) = std::sync::mpsc::sync_channel(8);
         let mut engine = Engine::open(config, root.path(), tx).unwrap();
@@ -5682,6 +5684,7 @@ mod tests {
             desktop: root.path().into(),
             home: None,
             codex_home: None,
+            stock_clients: None,
         };
         let (tx, _rx) = std::sync::mpsc::sync_channel(8);
         let mut engine = Engine::open(config, root.path(), tx).unwrap();
@@ -5775,6 +5778,7 @@ mod tests {
             desktop: root.path().into(),
             home: None,
             codex_home: None,
+            stock_clients: None,
         };
         let (tx, _rx) = std::sync::mpsc::sync_channel(8);
         let mut engine = Engine::open(config, root.path(), tx).unwrap();
@@ -5797,6 +5801,7 @@ mod tests {
             desktop: root.path().into(),
             home: None,
             codex_home: None,
+            stock_clients: None,
         };
         let (tx, _rx) = std::sync::mpsc::sync_channel(8);
         let mut engine = Engine::open(config, root.path(), tx).unwrap();
@@ -5920,6 +5925,7 @@ mod tests {
             desktop: root.path().into(),
             home: None,
             codex_home: None,
+            stock_clients: None,
         };
         let (tx, _rx) = std::sync::mpsc::sync_channel(8);
         let mut engine = Engine::open(config, root.path(), tx).unwrap();
@@ -6009,6 +6015,7 @@ mod tests {
             desktop: root.path().into(),
             home: None,
             codex_home: None,
+            stock_clients: None,
         };
         let (tx, _rx) = std::sync::mpsc::sync_channel(8);
         let mut engine = Engine::open(config, root.path(), tx).unwrap();
@@ -6125,6 +6132,7 @@ mod tests {
             desktop: root.path().into(),
             home: None,
             codex_home: None,
+            stock_clients: None,
         };
         let (tx, _rx) = std::sync::mpsc::sync_channel(8);
         let mut engine = Engine::open(config, root.path(), tx).unwrap();
@@ -6249,6 +6257,7 @@ mod tests {
             desktop: root.path().into(),
             home: None,
             codex_home: None,
+            stock_clients: None,
         };
         let (tx, _rx) = std::sync::mpsc::sync_channel(8);
         let mut engine = Engine::open(config, root.path(), tx).unwrap();
@@ -6362,6 +6371,7 @@ mod tests {
             desktop: root.path().into(),
             home: None,
             codex_home: None,
+            stock_clients: None,
         };
         let (tx, _rx) = std::sync::mpsc::sync_channel(8);
         let mut engine = Engine::open(config, root.path(), tx).unwrap();
@@ -6544,6 +6554,7 @@ mod tests {
             desktop: root.path().into(),
             home: None,
             codex_home: None,
+            stock_clients: None,
         };
         let (tx, _rx) = std::sync::mpsc::sync_channel(8);
         let mut engine = Engine::open(config, root.path(), tx).unwrap();
@@ -6578,6 +6589,7 @@ mod tests {
                 desktop: root.into(),
                 home: None,
                 codex_home: None,
+                stock_clients: None,
             }
         }
         fn view(scope: &Scope, id: &str, status: &str, access: &str) -> wire::SessionView {
@@ -10145,6 +10157,7 @@ mod tests {
                 Default::default(),
                 PathBuf::new(),
                 root.path().join("agy-sessions.json"),
+                None,
                 |_| {},
             )
             .unwrap();
@@ -10282,6 +10295,7 @@ mod tests {
                     index: root.join("index.json"),
                     aliases: vec![],
                     alias_efforts: Default::default(),
+                    stock_clients: None,
                 },
                 move |event| {
                     let _ = etx.send(event);
@@ -11853,6 +11867,7 @@ for line in sys.stdin:
                 agy_path,
                 ox_stub,
                 root.path().join("agy-index.json"),
+                None,
                 move |event| {
                     let _ = agy_tx.send(event);
                 },
@@ -12885,6 +12900,7 @@ for line in sys.stdin:
                     index: root.path().join("index.json"),
                     aliases: vec![],
                     alias_efforts: Default::default(),
+                    stock_clients: None,
                 },
                 move |event| {
                     let _ = etx.send(event);
@@ -14284,6 +14300,7 @@ for line in sys.stdin:
             desktop: root.join("desktop"),
             home: None,
             codex_home: None,
+            stock_clients: None,
         };
         let (mailbox, rx) = std::sync::mpsc::sync_channel(64);
         let mut engine = Engine::open(config, &state, mailbox.clone()).unwrap();
@@ -14356,6 +14373,7 @@ for line in sys.stdin:
                 desktop: root.join("desktop"),
                 home: None,
                 codex_home: None,
+                stock_clients: None,
             },
             &state,
             mailbox.clone(),
@@ -14441,6 +14459,7 @@ for line in sys.stdin:
             desktop: root.join("desktop"),
             home: None,
             codex_home: None,
+            stock_clients: None,
         };
         let (mailbox, rx) = std::sync::mpsc::sync_channel(64);
         let mut engine = Engine::open(config, &state, mailbox.clone()).unwrap();
@@ -14610,6 +14629,7 @@ for line in sys.stdin:
             desktop: root.join("desktop"),
             home: None,
             codex_home: None,
+            stock_clients: None,
         };
         let start = |state: &Path| {
             let (mailbox, rx) = std::sync::mpsc::sync_channel(64);
@@ -14705,6 +14725,7 @@ for line in sys.stdin:
             desktop: root.join("desktop"),
             home: None,
             codex_home: None,
+            stock_clients: None,
         };
         let (mailbox, rx) = std::sync::mpsc::sync_channel(64);
         let mut engine = Engine::open(config, &state, mailbox.clone()).unwrap();
@@ -14911,6 +14932,7 @@ for line in sys.stdin:
             desktop: root.join("desktop"),
             home: None,
             codex_home: None,
+            stock_clients: None,
         };
         let (mailbox, rx) = std::sync::mpsc::sync_channel(64);
         let mut engine = Engine::open(config, &state, mailbox.clone()).unwrap();
@@ -15050,6 +15072,7 @@ for line in sys.stdin:
             desktop: dir.path().join("desktop"),
             home: None,
             codex_home: None,
+            stock_clients: None,
         };
         let (mailbox, rx) = std::sync::mpsc::sync_channel(32);
         let mut engine = Engine::open(config, dir.path(), mailbox.clone()).unwrap();
@@ -15133,6 +15156,7 @@ for line in sys.stdin:
             desktop: root.path().into(),
             home: None,
             codex_home: None,
+            stock_clients: None,
         };
         let (tx, _rx) = std::sync::mpsc::sync_channel(8);
         let mut engine = Engine::open(config, root.path(), tx).unwrap();
@@ -15311,6 +15335,7 @@ for line in sys.stdin:
             desktop: dir.path().join("desktop"),
             home: None,
             codex_home: None,
+            stock_clients: None,
         };
         let (tx, _rx) = std::sync::mpsc::sync_channel(16);
         let mut engine = Engine::open(config, dir.path(), tx).unwrap();
@@ -15449,6 +15474,7 @@ for line in sys.stdin:
             desktop: dir.path().join("desktop"),
             home: None,
             codex_home: None,
+            stock_clients: None,
         };
         let (tx, _rx) = std::sync::mpsc::sync_channel(16);
         let mut engine = Engine::open(config, dir.path(), tx).unwrap();

@@ -60,6 +60,7 @@ fn spawn(root: &Path, worker: bool) -> (Link, Receiver<Event>) {
             contract: worker.then(|| {
                 ox_desk_core::claude_worker_contract::Contract::with_support(false, false, false)
             }),
+            stock_clients: None,
         },
         move |e| {
             let _ = tx.send(e);

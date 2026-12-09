@@ -2108,6 +2108,7 @@ mod tests {
             desktop: root.join("desktop"),
             home: None,
             codex_home: None,
+            stock_clients: None,
         }
     }
 }

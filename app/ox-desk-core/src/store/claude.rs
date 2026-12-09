@@ -40,6 +40,9 @@ pub struct Launcher {
     pub index: PathBuf,
     pub aliases: Vec<String>,
     pub alias_efforts: HashMap<String, crate::settings_protocol::ModelEfforts>,
+    /// The operator's stock-client options file (`stock_options::file`), or
+    /// `None` for none.
+    pub stock_clients: Option<PathBuf>,
 }
 
 pub struct Project {
@@ -1054,6 +1057,7 @@ impl Store {
                         contract,
                         model,
                         effort,
+                        stock_clients: launcher.stock_clients.clone(),
                     },
                     move |event| output(Data::Stock(event)),
                 )?;

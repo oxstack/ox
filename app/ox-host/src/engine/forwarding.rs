@@ -1126,6 +1126,7 @@ mod tests {
             desktop: project.clone(),
             home: None,
             codex_home: None,
+            stock_clients: None,
         };
         // A project rule that lets parents answer still requires a verified hosted parent.
         std::fs::write(
@@ -1217,6 +1218,7 @@ mod tests {
             desktop: project.clone(),
             home: None,
             codex_home: None,
+            stock_clients: None,
         };
         let (tx, _rx) = std::sync::mpsc::sync_channel(8);
         let mut engine = Engine::open(config.clone(), dir.path(), tx.clone()).unwrap();
