@@ -1,4 +1,6 @@
 //! Provider-reported thread usage and account limit windows.
+pub mod overview;
+pub mod probe;
 pub mod reported;
 use reported::next_sequence;
 use reported::{Observation, Reporter, WorkerReport};
@@ -71,6 +73,9 @@ pub struct Limits {
     pub secondary: Option<LimitWindow>,
     pub limit_name: Option<String>,
     pub limit_id: Option<String>,
+    /// The plan Codex names on the snapshot, such as `promax`. Older Codex omits it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_type: Option<String>,
 }
 impl Limits {
     pub fn windows(&self) -> impl Iterator<Item = &LimitWindow> {
@@ -82,6 +87,10 @@ impl Limits {
 pub struct AccountLimits {
     pub rate_limits: Limits,
     pub rate_limits_by_limit_id: Option<BTreeMap<String, Limits>>,
+    /// Free full resets granted to the account. Older Codex omits it, and a
+    /// malformed value loses only the credits, never the limits.
+    #[serde(default, deserialize_with = "overview::lenient")]
+    pub rate_limit_reset_credits: Option<overview::ResetCreditsSummary>,
 }
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct Usage {
@@ -121,7 +130,12 @@ impl Usage {
         self.worker_report = self.reporter.map(|id| {
             WorkerReport::windows(
                 id,
-                Observation::codex(next_sequence(), false, std::iter::once((&key, &limits))),
+                Observation::codex(
+                    next_sequence(),
+                    false,
+                    std::iter::once((&key, &limits)),
+                    None,
+                ),
             )
         });
         self.updated.insert(key.clone(), self.revision);
@@ -181,6 +195,7 @@ impl Usage {
                 secondary: None,
                 limit_name: Some(limit_name),
                 limit_id: Some(key),
+                plan_type: None,
             },
         );
         true
@@ -188,6 +203,10 @@ impl Usage {
     pub(crate) fn read(&mut self, data: AccountLimits, requested_at: u64, started: u64) {
         self.loading = false;
         self.error = None;
+        let credits = data
+            .rate_limit_reset_credits
+            .as_ref()
+            .map(overview::ResetCredits::from_summary);
         let mut buckets = data.rate_limits_by_limit_id.unwrap_or_default();
         buckets
             .entry(
@@ -197,9 +216,12 @@ impl Usage {
                     .unwrap_or_else(|| "codex".into()),
             )
             .or_insert(data.rate_limits);
-        self.worker_report = self
-            .reporter
-            .map(|id| WorkerReport::windows(id, Observation::codex(started, true, buckets.iter())));
+        self.worker_report = self.reporter.map(|id| {
+            WorkerReport::windows(
+                id,
+                Observation::codex(started, true, buckets.iter(), credits),
+            )
+        });
         self.limits
             .retain(|key, _| self.updated.get(key).is_some_and(|v| *v > requested_at));
         self.updated.retain(|_, v| *v > requested_at);
@@ -238,6 +260,7 @@ mod tests {
                     "extra".into(),
                     bucket("extra", 40),
                 )])),
+                rate_limit_reset_credits: None,
             },
             0,
             next_sequence(),

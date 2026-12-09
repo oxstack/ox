@@ -138,6 +138,22 @@ fn command_with(
     Ok(command)
 }
 
+/// The stock CLI with a session's environment, for one of its own headless
+/// commands such as `/usage`. The caller adds the arguments.
+pub fn usage_command(path: &OsStr, directory: &Path) -> io::Result<Command> {
+    let program = executable(path).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "Install the Google Antigravity CLI (agy) on this host",
+        )
+    })?;
+    let mut command = Command::new(program);
+    strip_managed_env(&mut command);
+    crate::stock_options::Options::load("antigravity")?.apply_environment(&mut command)?;
+    command.current_dir(directory).env("PATH", path);
+    Ok(command)
+}
+
 fn command(
     path: &OsStr,
     project: &Path,

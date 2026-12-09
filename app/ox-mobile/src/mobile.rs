@@ -8727,6 +8727,7 @@ impl Mobile {
                             }),
                     )
                     .children(self.fleet_host_reading(&host.pairing, cx))
+                    .children(self.fleet_host_usage(&host.pairing, index, cx))
                     .child(
                         div()
                             .flex()

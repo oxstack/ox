@@ -130,6 +130,14 @@ pub enum Client {
     },
     /// Reserve a quiescent host until this same-user connection closes.
     ReserveIdleUpdate,
+    /// Ask the stock clients for their subscription limits again when the last read is
+    /// old enough, then answer `HostStatus`. Send only to a host that lists
+    /// `usage::overview::CAPABILITY`; an older host rejects the frame.
+    RefreshSubscriptionUsage {
+        /// A person asked: read again unless the last read was moments ago.
+        #[serde(default)]
+        force: bool,
+    },
     WatchCatalog,
     /// List the execution hosts linked to this host for a project. Answers WorkerReply.
     WorkerHosts {
@@ -357,6 +365,14 @@ pub struct HostInfo {
     )]
     pub subscription_limits:
         std::collections::BTreeMap<String, Vec<crate::usage::reported::ReportedWindow>>,
+    /// Each installed harness's subscription, plan and limit windows, from a host that
+    /// lists `usage::overview::CAPABILITY`. A malformed value reads as absent.
+    #[serde(
+        default,
+        deserialize_with = "crate::usage::overview::lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub subscription_usage: Option<crate::usage::overview::SubscriptionUsage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode_policy: Option<crate::host_policy::HostPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

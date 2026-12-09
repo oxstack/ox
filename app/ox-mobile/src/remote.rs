@@ -1563,6 +1563,41 @@ pub(crate) fn host_resources(
         .and_then(|host| host.resources))
 }
 
+/// The host's subscription usage overview, and whether it came from a host too old
+/// to give more than its bare limit windows. A host that lists the capability reads
+/// its stock clients again first when its last read is old enough (`force`: a person
+/// asked); it bounds how often.
+pub(crate) fn subscription_usage(
+    client: &PairedClient,
+    force: bool,
+) -> io::Result<(ox_desk_core::usage::overview::SubscriptionUsage, bool)> {
+    use ox_desk_core::usage::overview;
+    let mut link = Link::open(client)?;
+    if !link.caps.iter().any(|cap| cap == overview::CAPABILITY) {
+        let limits = link
+            .host_info
+            .map(|host| host.subscription_limits)
+            .unwrap_or_default();
+        return Ok((overview::from_limits(&limits), true));
+    }
+    write_frame(
+        &mut link.socket,
+        &Client::RefreshSubscriptionUsage { force },
+    )?;
+    // A read asks each stock client in turn, which the host bounds at 25 s.
+    link.socket
+        .set_read_timeout(Some(Duration::from_secs(45)))?;
+    loop {
+        match read_frame(&mut link.input)? {
+            Server::HostStatus { host } => {
+                return Ok((host.subscription_usage.unwrap_or_default(), false));
+            }
+            Server::Error { message, .. } => return Err(io::Error::other(message)),
+            _ => {}
+        }
+    }
+}
+
 pub(crate) fn host_connection(client: PairedClient) -> io::Result<ConnectionOverview> {
     Ok(Link::open(&client)?.overview)
 }

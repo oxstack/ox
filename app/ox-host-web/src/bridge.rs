@@ -355,6 +355,8 @@ impl Access {
                 true
             }
             Client::WatchHost if self.ready => true,
+            // Reads limits the host's own stock clients report; the host bounds how often.
+            Client::RefreshSubscriptionUsage { .. } if self.ready => true,
             Client::WatchCatalog if self.ready => {
                 self.selected = None;
                 true

@@ -154,6 +154,66 @@ impl RuntimeConfig {
             .filter(|p| p.is_dir())
             .collect()
     }
+    /// `ox codex … app-server` on stdio, as a session of `route` starts it.
+    fn codex_app_server(
+        &self,
+        route: &Route,
+        provider: &str,
+        project: &std::path::Path,
+    ) -> io::Result<std::process::Command> {
+        let mut args = ox_desk_core::codex::launch_args(route, provider);
+        let options = ox_desk_core::stock_options::Options::load("codex")?;
+        // OX consumes the runtime and route first. Keep the app-server subcommand last.
+        args.extend_from_slice(&options.args);
+        args.extend(["--no-daemon", "app-server", "--listen", "stdio://"].map(String::from));
+        let mut command = std::process::Command::new(&self.ox);
+        options.forward_environment(&mut command)?;
+        command
+            .args(args)
+            .current_dir(project)
+            .env("PATH", &self.path)
+            .env("OX_HOST_WORKER_ROUTE", serde_json::to_string(route)?)
+            .env(
+                "OX_MEMORY_MAX_SENSITIVITY",
+                ox_desk_core::memory::route_sensitivity_ceiling(route).as_str(),
+            )
+            .env_remove("OX_HOST_WORKER_PARENT");
+        Ok(command)
+    }
+    /// Read each signed-in subscription's limits through its stock client, launched
+    /// the way a session launches it so it uses the same sign-in. Codex is asked only
+    /// when OX knows its ChatGPT sign-in; Claude Code has no read outside a session.
+    pub(crate) fn read_subscription_usage(&self) -> Vec<ox_desk_core::usage::probe::Outcome> {
+        use ox_desk_core::usage::probe;
+        const TIMEOUT: Duration = Duration::from_secs(25);
+        let directory = env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|home| home.is_dir())
+            .unwrap_or_else(|| PathBuf::from("/"));
+        let signed_in = || {
+            self.prepare()
+                .is_ok_and(|p| p.routes.contains(&Route::CODEX_SUBSCRIPTION))
+        };
+        let codex = self.installed(Runtime::Codex).then(|| {
+            let command = signed_in()
+                .then(|| self.codex_app_server(&Route::CODEX_SUBSCRIPTION, "openai", &directory));
+            std::thread::spawn(move || match command {
+                Some(Ok(command)) => probe::codex(command, TIMEOUT),
+                Some(Err(e)) => probe::Outcome::Codex(Err(format!("Codex could not start: {e}"))),
+                None => probe::Outcome::Codex(Err(
+                    "Codex is not signed in with ChatGPT. Run `ox login chatgpt`.".into(),
+                )),
+            })
+        });
+        let agy = ox_desk_core::links::antigravity::usage_command(&self.path, &directory)
+            .ok()
+            .map(|command| std::thread::spawn(move || probe::antigravity(command, TIMEOUT)));
+        [codex, agy]
+            .into_iter()
+            .flatten()
+            .filter_map(|read| read.join().ok())
+            .collect()
+    }
     pub(crate) fn installed_runtimes(&self) -> Vec<Runtime> {
         Runtime::ALL
             .into_iter()
@@ -349,28 +409,10 @@ impl RuntimeConfig {
                         io::Error::other("Configure an OX API provider in Settings first.")
                     })?,
                 };
-                let mut args = ox_desk_core::codex::launch_args(&route, &provider);
-                let options = ox_desk_core::stock_options::Options::load("codex")?;
-                // OX consumes the runtime and route first. Keep the app-server subcommand last.
-                args.extend_from_slice(&options.args);
-                args.extend(
-                    ["--no-daemon", "app-server", "--listen", "stdio://"].map(String::from),
-                );
                 let sub = route == Route::CODEX_SUBSCRIPTION;
                 let saw = AtomicBool::new(false);
                 let config = self.clone();
-                let mut command = std::process::Command::new(&self.ox);
-                options.forward_environment(&mut command)?;
-                command
-                    .args(args)
-                    .current_dir(&project)
-                    .env("PATH", &self.path)
-                    .env("OX_HOST_WORKER_ROUTE", serde_json::to_string(&route)?)
-                    .env(
-                        "OX_MEMORY_MAX_SENSITIVITY",
-                        ox_desk_core::memory::route_sensitivity_ceiling(&route).as_str(),
-                    )
-                    .env_remove("OX_HOST_WORKER_PARENT");
+                let command = self.codex_app_server(&route, &provider, &project)?;
                 let link = codex::Link::from_command(command, move |e| {
                     match &e {
                         LinkEvent::Frame(_) => saw.store(true, Ordering::Release),

@@ -141,6 +141,18 @@ apply their own tool permissions and shell sandbox rules. [Claude Desktop web to
 
 The session host advertises `worker_placement` in its hello. Clients use it to request a project's worker hosts, select Auto, pass hardware requirements and apply named project rules. A newer desktop can launch a same-host worker on an older host. An advanced placement request through the gateway reports when the parent host needs an update. The selected receiving host validates the billing route, mode and pinned subscription model before the first inference.
 
+## Subscription usage overview
+
+OX Desktop's sidebar **Usage** popover and the phone's **Hosts** cards list each subscription the host's harnesses are signed in to: the plan, each limit window's share used, and the time to reset. Each number comes from the stock client through its supported interface. OX does not read a credential or call a provider endpoint itself.
+
+| Harness | Source | Gap |
+| --- | --- | --- |
+| Codex | The app-server's `account/rateLimits/read`: windows, `planType` and free reset credits. A live session reports them. When a client asks, the host also starts `ox codex --chatgpt … app-server` the way a session does. | The host only asks Codex when OX knows its ChatGPT sign-in. |
+| Claude Code | `rate_limit_event` frames of a live session and the subscription type from its initialize reply. | Claude Code reports usage outside a session only as `/usage` text. OX does not parse that text. Between sessions the row shows the last report and its age. Plan names omit the Max tier. |
+| Antigravity | `agy -p /usage --output-format json`, run when a client asks. | It names no plan. On Linux the read gives `agy` an `xdg-open` that does nothing, so a signed-out CLI cannot open a browser in the background. On macOS, a signed-out `agy` can open one. |
+
+The host reads the stock clients only when a client asks. It reads at most every 5 minutes, or every 30 seconds after **Refresh**, each read limited to 25 seconds. A failed read keeps the last report and says why it failed. Rows say how old their numbers are, and a window whose reset has passed shows as reset rather than its old share. A host that advertises `subscription_usage` serves the overview in its host info and accepts `RefreshSubscriptionUsage`. An older host serves only its bare `subscription_limits` windows. Clients show those windows without a plan and tell you to update the host. The overview does not include weekly token totals. OX has no harness for xAI Grok.
+
 ## Runtime limits and credentials
 
 - The relay binds only to `127.0.0.1`. Local launches use a new 256-bit token.

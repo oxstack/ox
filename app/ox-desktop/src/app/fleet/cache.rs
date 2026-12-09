@@ -132,6 +132,7 @@ impl Inventory {
             ),
             info: self.info.clone().map(|mut info| {
                 info.subscription_limits.clear();
+                info.subscription_usage = None;
                 info
             }),
             directory: self.directory.clone(),

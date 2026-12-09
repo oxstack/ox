@@ -1003,7 +1003,14 @@ impl Store {
                     .get_mut(owner)
                     .unwrap()
                     .limit_reporter = Some(id);
-                self.usage.worker_report = Some(WorkerReport::select(id));
+                self.usage.worker_report = Some(WorkerReport::select_plan(
+                    id,
+                    native
+                        .account
+                        .subscription_type
+                        .as_deref()
+                        .map(crate::usage::overview::claude_plan_name),
+                ));
             }
             return self.claude_ready(owner);
         }

@@ -10,6 +10,7 @@ pub(crate) mod layout;
 mod navigator;
 mod palette;
 mod shortcuts;
+mod subscriptions;
 use super::model_picker::{self, ModelPicker, ModelPickerEvent};
 use super::running::Running;
 use super::workbench::{CatalogChanged, Workbench};
@@ -249,6 +250,7 @@ pub struct Host {
     error_report_opening: bool,
     /// Set when first-run onboarding opened Providers: models known then; a newly saved one becomes the route.
     provider_onboarding: Option<(EntityId, Vec<String>)>,
+    subscriptions: subscriptions::Subscriptions,
 }
 const MIN_THREAD_WIDTH: f32 = 600.;
 const DIVIDER_WIDTH: f32 = 5.;
@@ -404,8 +406,10 @@ impl Host {
             message,
             error_report_opening: false,
             provider_onboarding: None,
+            subscriptions: Default::default(),
         };
         host.restore_layout(layout, window, cx);
+        host.watch_subscriptions(window, cx);
         cx.subscribe_in(
             &host.running,
             window,
@@ -1087,19 +1091,28 @@ impl Host {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let pane = self.panes[self.active].downgrade();
+        let host = cx.entity().downgrade();
         let usage = gpui_component::popover::Popover::new("sidebar-usage")
             .anchor(Anchor::BottomLeft)
-            .trigger(crate::kit::icon(
-                p,
-                "sidebar-usage-button",
-                gpui_component::IconName::ChartPie,
-                "Usage",
-                true,
-                |_, _, _| {},
-            ))
+            .trigger(self.usage_trigger(p))
             .content(move |_, window, cx| {
-                pane.read_with(cx, |view, _| view.usage_details(p, window, &pane))
-                    .unwrap_or_else(|_| div().into_any_element())
+                let subscriptions = host
+                    .read_with(cx, |view, _| view.subscription_overview(p, host.clone()))
+                    .unwrap_or_else(|_| div().into_any_element());
+                let session = pane
+                    .read_with(cx, |view, _| view.usage_details(p, window, &pane))
+                    .unwrap_or_else(|_| div().into_any_element());
+                crate::kit::col()
+                    .id("usage-popover")
+                    .w(px(320.).min((window.viewport_size().width - px(40.)).max(px(100.))))
+                    .max_h(window.viewport_size().height * 0.8)
+                    .overflow_y_scroll()
+                    .p_2()
+                    .gap_2()
+                    .text_color(rgb(p.fg))
+                    .child(subscriptions)
+                    .child(session)
+                    .into_any_element()
             });
         let running = self.running.clone();
         row()
