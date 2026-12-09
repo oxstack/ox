@@ -735,7 +735,12 @@ impl Engine {
                     store.choose_resume_access(thread, attempt.route.access);
                 }
             } else {
-                draft = Some(store.swap_draft_launch_settings(Some(attempt.route.access), None));
+                // A routine runs on its own model, else on the runtime's default,
+                // never on the start model saved for a person's new conversations.
+                draft = Some((
+                    store.swap_draft_launch_settings(Some(attempt.route.access), None),
+                    store.set_automated_launch(true),
+                ));
                 if !attempt.route.route.is_api()
                     && let Some(model) = &attempt.route.model
                     && let Err(error) = store.dispatch(Action::ModelOptions(
@@ -743,8 +748,9 @@ impl Engine {
                         ox_desk_core::store::routes_thread::Choice::Model(model.clone()),
                     ))
                 {
-                    let (access, options) = draft.expect("temporarily selected draft");
+                    let ((access, options), automated) = draft.expect("temporarily selected draft");
                     store.swap_draft_launch_settings(access, options);
+                    store.set_automated_launch(automated);
                     return self.fail_routine(entry, error.to_string(), true);
                 }
             }
@@ -768,12 +774,10 @@ impl Engine {
                     None,
                 )
             });
-            if let Some((access, options)) = draft {
-                self.running
-                    .get_mut(&scope)
-                    .expect("live scope")
-                    .store
-                    .swap_draft_launch_settings(access, options);
+            if let Some(((access, options), automated)) = draft {
+                let store = &mut self.running.get_mut(&scope).expect("live scope").store;
+                store.swap_draft_launch_settings(access, options);
+                store.set_automated_launch(automated);
             }
             if self.ledger.failed() {
                 return result;

@@ -41,11 +41,13 @@ pub(crate) fn open(
                     listing: None,
                     show_hidden: false,
                     new_folder: None,
+                    can_create: false,
                     busy: false,
                     error: None,
                     on_choose: Some(Box::new(on_choose)),
                 };
                 picker.browse(None, false, cx);
+                picker.learn_capabilities(cx);
                 picker
             });
             cx.new(|cx| Root::new(view, w, cx))
@@ -61,11 +63,28 @@ struct Picker {
     listing: Option<Folders>,
     show_hidden: bool,
     new_folder: Option<Entity<InputState>>,
+    /// The host lists `host_protocol::CREATE_FOLDER`. "New folder" stays hidden
+    /// until it does, so an older host never offers a request it refuses.
+    can_create: bool,
     busy: bool,
     error: Option<String>,
     on_choose: Option<OnChoose>,
 }
 impl Picker {
+    fn learn_capabilities(&mut self, cx: &mut Context<Self>) {
+        let host = self.host.clone();
+        let task = cx.background_spawn(async move { host.capabilities() });
+        cx.spawn(async move |this, cx| {
+            let caps = task.await.unwrap_or_default();
+            let _ = this.update(cx, |s, cx| {
+                s.can_create = caps
+                    .iter()
+                    .any(|c| c == ox_desk_core::host_protocol::CREATE_FOLDER);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
     fn browse(&mut self, path: Option<PathBuf>, more: bool, cx: &mut Context<Self>) {
         if self.busy {
             return;
@@ -133,12 +152,12 @@ impl Picker {
         let Some(parent) = self.listing.as_ref().map(|p| p.path.clone()) else {
             return;
         };
-        let trimmed = name.trim().to_owned();
-        if trimmed.is_empty() {
-            self.error = Some("Enter a folder name.".into());
+        if let Some(why) = ox_desk_core::host_protocol::folder_name_error(&name) {
+            self.error = Some(why.into());
             cx.notify();
             return;
         }
+        let trimmed = name.trim().to_owned();
         self.busy = true;
         self.error = None;
         let host = self.host.clone();
@@ -225,22 +244,22 @@ impl Render for Picker {
                 ));
             }
             let current_path = page.path.clone();
-            actions = actions
-                .child(crate::kit::toolbar_button(
-                    p,
-                    "folder-show-hidden",
-                    if self.show_hidden {
-                        "Hide dotfiles"
-                    } else {
-                        "Show dotfiles"
-                    },
-                    !self.busy,
-                    cx.listener(move |s, _, _, cx| {
-                        s.show_hidden = !s.show_hidden;
-                        s.browse(Some(current_path.clone()), false, cx);
-                    }),
-                ))
-                .child(crate::kit::toolbar_button(
+            actions = actions.child(crate::kit::toolbar_button(
+                p,
+                "folder-show-hidden",
+                if self.show_hidden {
+                    "Hide dotfiles"
+                } else {
+                    "Show dotfiles"
+                },
+                !self.busy,
+                cx.listener(move |s, _, _, cx| {
+                    s.show_hidden = !s.show_hidden;
+                    s.browse(Some(current_path.clone()), false, cx);
+                }),
+            ));
+            if self.can_create {
+                actions = actions.child(crate::kit::toolbar_button(
                     p,
                     "folder-new",
                     "New folder",
@@ -255,6 +274,7 @@ impl Render for Picker {
                         }
                     }),
                 ));
+            }
             panel = panel.child(actions.child(button(
                 p,
                 "open-folder",
@@ -263,7 +283,7 @@ impl Render for Picker {
                 !self.busy,
                 cx.listener(|s, _, w, cx| s.choose(w, cx)),
             )));
-            if let Some(input) = self.new_folder.clone() {
+            if let Some(input) = self.new_folder.clone().filter(|_| self.can_create) {
                 let save_input = input.clone();
                 panel = panel.child(
                     crate::kit::row()

@@ -3030,18 +3030,42 @@ mod lookup_tests {
             reply["path"],
             json!(workspace.join("fresh-project").canonicalize().unwrap())
         );
-        let bad = json!({
-            "action": "create_folder",
-            "parent": workspace,
-            "name": "../escape"
-        })
-        .to_string();
+        // Each refusal is a sentence the phone and desktop show, and creates nothing.
+        let refused = |parent: &std::path::Path, name: &str| {
+            let request =
+                json!({"action": "create_folder", "parent": parent, "name": name}).to_string();
+            let app = app.clone();
+            let signed = signed(&app, &phone_id, &key, &request);
+            let cookie = cookie.clone();
+            async move {
+                let reply = call(app, &cookie, signed).await.unwrap().0;
+                assert!(reply.get("path").is_none(), "{reply}");
+                reply["error"].as_str().unwrap().to_owned()
+            }
+        };
         assert_eq!(
-            call(app.clone(), &cookie, signed(&app, &phone_id, &key, &bad))
-                .await
-                .unwrap_err(),
-            StatusCode::BAD_REQUEST
+            refused(&workspace, "../escape").await,
+            "A folder name cannot contain / or \\."
         );
+        assert_eq!(
+            refused(&workspace, "..").await,
+            "A folder cannot be named . or .."
+        );
+        assert_eq!(refused(&workspace, "  ").await, "Enter a folder name.");
+        assert!(!dir.path().join("escape").exists());
+        assert!(
+            refused(&workspace, "fresh-project")
+                .await
+                .starts_with("fresh-project already exists in ")
+        );
+        // Only the last component is made: a missing parent is not created.
+        let missing = workspace.join("missing");
+        assert!(
+            refused(&missing, "child")
+                .await
+                .ends_with("is not a folder on this host.")
+        );
+        assert!(!missing.exists());
 
         // Phone `choose_project` allows any API route (`route.is_api()`) even if not listed in Hello routes,
         // and `discovered` evicts oldest entries at capacity instead of returning 429.

@@ -478,6 +478,32 @@ pub const WORKSPACE_FILE_PNG: &str = "workspace_file_png";
 /// Hosts that store defined projects and accept `Client::EditProject`.
 pub const PROJECTS: &str = "projects";
 
+/// Hosts whose paired settings endpoint accepts `{"action":"create_folder","parent",
+/// "name"}`: one new subfolder of an existing folder, named by `folder_name_error`'s
+/// rules. The reply is `{"path","parent"}`, or `{"error"}` with a sentence to show.
+/// Clients hide "New folder" on a host without it.
+pub const CREATE_FOLDER: &str = "create_folder";
+
+/// Why `name` cannot name one new folder inside another, or `None` when it can. The
+/// name is trimmed first, as the host trims it. Separators and `.`/`..` are refused
+/// so the folder can only appear directly inside the folder being browsed.
+pub fn folder_name_error(name: &str) -> Option<&'static str> {
+    let name = name.trim();
+    if name.is_empty() {
+        Some("Enter a folder name.")
+    } else if name == "." || name == ".." {
+        Some("A folder cannot be named . or ..")
+    } else if name.contains('/') || name.contains('\\') {
+        Some("A folder name cannot contain / or \\.")
+    } else if name.chars().any(char::is_control) {
+        Some("A folder name cannot contain control characters.")
+    } else if name.len() > 255 {
+        Some("A folder name can be at most 255 bytes long.")
+    } else {
+        None
+    }
+}
+
 /// A project defined on one host: a name, an optional repository and the folders it covers.
 /// A session belongs to the project with the longest folder that contains its working
 /// directory (`crate::projects::owner`).
@@ -1551,6 +1577,43 @@ fn only_the_local_replica_can_read_frames_over_the_remote_limit() {
         read_local_frame(&mut input).unwrap(),
         Server::Ack { id } if id == "next"
     ));
+}
+
+#[cfg(test)]
+mod folder_name_tests {
+    use super::folder_name_error;
+
+    #[test]
+    fn a_folder_name_names_one_folder_directly_inside_the_parent() {
+        for ok in [
+            "fresh",
+            "  my project  ",
+            "v1..2",
+            ".config",
+            "ünïcode 名前",
+        ] {
+            assert_eq!(folder_name_error(ok), None, "{ok:?}");
+        }
+        for (bad, why) in [
+            ("", "Enter a folder name."),
+            ("   ", "Enter a folder name."),
+            (".", "A folder cannot be named . or .."),
+            (" .. ", "A folder cannot be named . or .."),
+            ("../escape", "A folder name cannot contain / or \\."),
+            ("a/b", "A folder name cannot contain / or \\."),
+            ("a\\b", "A folder name cannot contain / or \\."),
+            ("/abs", "A folder name cannot contain / or \\."),
+            (
+                "tab\there",
+                "A folder name cannot contain control characters.",
+            ),
+            ("nul\0", "A folder name cannot contain control characters."),
+        ] {
+            assert_eq!(folder_name_error(bad), Some(why), "{bad:?}");
+        }
+        assert_eq!(folder_name_error(&"a".repeat(255)), None);
+        assert!(folder_name_error(&"a".repeat(256)).is_some());
+    }
 }
 
 #[cfg(test)]

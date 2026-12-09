@@ -676,3 +676,89 @@ fn interactive_shell_becomes_idle_after_grace_while_non_shell_stays_busy() {
     wait(&screen, &updates, |s| s.outcome.is_some());
     assert!(!probe.is_busy(Duration::ZERO));
 }
+
+#[path = "../../common/terminal_keys.rs"]
+#[allow(dead_code)]
+mod soft_keys;
+
+/// Every soft key on the phone terminal writes the bytes a terminal expects.
+/// The phone sends `Key` actions as key events without text, as here.
+#[test]
+fn phone_soft_keys_encode_to_terminal_bytes() {
+    use super::{KeyEvent, ghostty::Engine};
+    use soft_keys::Action;
+
+    let engine = Engine::new((24, 80)).unwrap();
+    let expected = |id: &str| -> Option<&'static [u8]> {
+        Some(match id {
+            "terminal-escape" => b"\x1b",
+            "terminal-tab" => b"\t",
+            "terminal-back-tab" => b"\x1b[Z",
+            "terminal-interrupt" | "terminal-key-ctrl-c" => b"\x03",
+            "terminal-enter" => b"\r",
+            "terminal-backspace" => b"\x7f",
+            "terminal-left" | "terminal-key-left" => b"\x1b[D",
+            "terminal-up" | "terminal-key-up" => b"\x1b[A",
+            "terminal-down" | "terminal-key-down" => b"\x1b[B",
+            "terminal-right" | "terminal-key-right" => b"\x1b[C",
+            "terminal-key-ctrl-d" => b"\x04",
+            "terminal-key-ctrl-z" => b"\x1a",
+            "terminal-key-ctrl-l" => b"\x0c",
+            "terminal-key-ctrl-r" => b"\x12",
+            "terminal-key-ctrl-a" => b"\x01",
+            "terminal-key-ctrl-e" => b"\x05",
+            "terminal-key-ctrl-u" => b"\x15",
+            "terminal-key-ctrl-w" => b"\x17",
+            "terminal-key-ctrl-k" => b"\x0b",
+            "terminal-key-home" => b"\x1b[H",
+            "terminal-key-end" => b"\x1b[F",
+            "terminal-key-pageup" => b"\x1b[5~",
+            "terminal-key-pagedown" => b"\x1b[6~",
+            "terminal-key-delete" => b"\x1b[3~",
+            "terminal-key-insert" => b"\x1b[2~",
+            "terminal-key-f1" => b"\x1bOP",
+            "terminal-key-f2" => b"\x1bOQ",
+            "terminal-key-f3" => b"\x1bOR",
+            "terminal-key-f4" => b"\x1bOS",
+            "terminal-key-f5" => b"\x1b[15~",
+            "terminal-key-f6" => b"\x1b[17~",
+            "terminal-key-f7" => b"\x1b[18~",
+            "terminal-key-f8" => b"\x1b[19~",
+            "terminal-key-f9" => b"\x1b[20~",
+            "terminal-key-f10" => b"\x1b[21~",
+            "terminal-key-f11" => b"\x1b[23~",
+            "terminal-key-f12" => b"\x1b[24~",
+            _ => return None,
+        })
+    };
+    let mut keys = 0;
+    for soft in soft_keys::all() {
+        match soft.action {
+            Action::Key(key) => {
+                keys += 1;
+                let bytes = engine
+                    .encode_key(KeyEvent {
+                        key: key.name,
+                        shift: key.shift,
+                        control: key.control,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                let want = expected(soft.id)
+                    .unwrap_or_else(|| panic!("no expected bytes for {}", soft.id));
+                assert_eq!(bytes, want, "{} ({})", soft.id, soft.accessible);
+            }
+            // Typed text goes to the terminal as written.
+            Action::Text(text) => {
+                assert!(
+                    text.len() == 1 && text.bytes().all(|b| b.is_ascii_graphic()),
+                    "{} types {text:?}",
+                    soft.id
+                );
+                assert_eq!(soft.label, text, "{}", soft.id);
+            }
+            Action::StickyControl | Action::StickyAlt | Action::Paste => {}
+        }
+    }
+    assert!(keys >= 40, "only {keys} soft keys were encoded");
+}

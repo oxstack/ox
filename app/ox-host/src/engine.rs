@@ -1031,6 +1031,7 @@ impl Engine {
                     wire::PROJECTS_REPAIR,
                     wire::SCRATCH,
                     wire::WORKTREES,
+                    wire::CREATE_FOLDER,
                     wire::WORKSPACE_FILES,
                     wire::WORKSPACE_FILE_LITERALS,
                     wire::WORKSPACE_FILE_PNG,
@@ -2202,7 +2203,21 @@ impl Engine {
         approval: Option<String>,
     ) -> io::Result<()> {
         self.refresh_mode_policy()?;
-        self.act_with_mode_approval(id, key, scope, action, approval, None)
+        // A person's explicit model for a new conversation, from the picker or a
+        // `/model` command, becomes that harness's start model once it applied;
+        // workers and routines choose theirs through `dispatch`.
+        let start_model = self
+            .running
+            .get(scope)
+            .and_then(|live| live.store.draft_model_choice(&action));
+        self.act_with_mode_approval(id, key, scope, action, approval, None)?;
+        if let Some(model) = start_model
+            && let Some(live) = self.running.get_mut(scope)
+            && let Err(e) = live.store.remember_start_model(&model)
+        {
+            eprintln!("ox host: could not save the start model: {e}");
+        }
+        Ok(())
     }
     fn act_with_mode_approval(
         &mut self,
@@ -4982,7 +4997,17 @@ fn catalog_snapshot(state: &ScopeState) -> ScopeState {
 
 /// Move a policy-approved launch forward once its runtime can accept it.
 /// Returns an error to report to the launcher.
+///
+/// Workers and handoffs run on the model they were given, else on their runtime's
+/// own default: the saved start model is for the new conversations a person starts.
 fn advance_launch(live: &mut Live) -> Option<String> {
+    let previous = live.store.set_automated_launch(true);
+    let result = advance_launch_now(live);
+    live.store.set_automated_launch(previous);
+    result
+}
+
+fn advance_launch_now(live: &mut Live) -> Option<String> {
     let l = live.launching.as_mut()?;
     if live.store.state() != &Connection::Ready {
         return None;
@@ -10083,6 +10108,61 @@ mod tests {
             }
         }
 
+        /// A person's `/model <id>` for a new conversation is saved as the harness's
+        /// start model through every action that carries it, as the picker's choice
+        /// is; `/model default` clears it, and a refused choice saves nothing.
+        #[test]
+        fn a_draft_model_slash_command_is_saved_as_the_start_model() {
+            use ox_desk_core::store::routes_thread::Choice;
+            let root = tempfile::tempdir().unwrap();
+            let (tx, _rx) = std::sync::mpsc::sync_channel(8);
+            let mut engine = Engine::open(config(root.path()), root.path(), tx).unwrap();
+            let scope = Scope {
+                project: root.path().canonicalize().unwrap(),
+                route: Runtime::Antigravity.route(None),
+            };
+            let file = root.path().join(ox_desk_core::start_models::FILE);
+            let saved = || ox_desk_core::start_models::read_at(&file, Runtime::Antigravity);
+            let mut store = Store::open_antigravity(
+                Profile {
+                    project: scope.project.clone(),
+                    route: scope.route.clone(),
+                    provider: "antigravity".into(),
+                },
+                Default::default(),
+                PathBuf::new(),
+                root.path().join("agy-sessions.json"),
+                |_| {},
+            )
+            .unwrap();
+            store.set_start_models_file(Some(file.clone()));
+            engine
+                .running
+                .insert(scope.clone(), live_store(&scope, store));
+            let act = |engine: &mut Engine, path: &str, model: &str| {
+                let command = format!("/model {model}");
+                let action = match path {
+                    "picker" => Action::ModelOptions(None, Choice::Model(model.into())),
+                    "palette" => Action::PaletteCommand(None, command),
+                    "native" => Action::NativeCommand(None, command),
+                    _ => {
+                        let live = engine.running.get_mut(&scope).unwrap();
+                        live.store.edit(None, command);
+                        Action::ExecuteCommand(None)
+                    }
+                };
+                engine.act(0, path, &scope, action, None)
+            };
+            for path in ["picker", "palette", "native", "composer"] {
+                act(&mut engine, path, "gemini-4-neon").unwrap();
+                assert_eq!(saved().as_deref(), Some("gemini-4-neon"), "{path}");
+                assert!(act(&mut engine, path, "-flag").is_err(), "{path}");
+                assert_eq!(saved().as_deref(), Some("gemini-4-neon"), "{path}");
+                act(&mut engine, path, "default").unwrap();
+                assert_eq!(saved(), None, "{path}");
+            }
+        }
+
         #[test]
         fn live_activity_read_uses_the_existing_projection_without_opening_a_scope() {
             use wire::LiveActivityStatus;
@@ -14642,6 +14722,8 @@ for line in sys.stdin:
         };
         assert!(capabilities.iter().any(|c| c == wire::PROJECTS));
         assert!(capabilities.iter().any(|c| c == wire::NEW_THREAD_ROUTE));
+        // The paired settings endpoint in this binary creates folders (`project_picker`).
+        assert!(capabilities.iter().any(|c| c == wire::CREATE_FOLDER));
         let list = |ask: &dyn Fn(Client) -> Server| match ask(Client::Discover {
             id: "list".into(),
             projects: Some(wire::ProjectQuery::List),

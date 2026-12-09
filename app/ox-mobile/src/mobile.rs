@@ -3657,12 +3657,12 @@ impl Mobile {
         let Some(client) = self.client.clone().filter(|_| !self.busy) else {
             return;
         };
-        let trimmed = name.trim().to_owned();
-        if trimmed.is_empty() {
-            self.error = Some("Enter a folder name.".into());
+        if let Some(why) = ox_desk_core::host_protocol::folder_name_error(&name) {
+            self.error = Some(why.into());
             cx.notify();
             return;
         }
+        let trimmed = name.trim().to_owned();
         self.busy = true;
         self.error = None;
         let task =
@@ -6675,7 +6675,7 @@ impl Render for Mobile {
             Screen::Terminal => self
                 .host_terminal
                 .as_ref()
-                .map_or("Terminal", |terminal| terminal.read(cx).title()),
+                .map_or("Terminal", |terminal| terminal.read(cx).header_title()),
             Screen::WorkerLaunch => "Start worker",
             Screen::Handoff => "Continue in…",
             Screen::MoveDestinations => "Move destinations",
@@ -6835,6 +6835,17 @@ impl Render for Mobile {
                             .child(label),
                     )
             });
+        // The terminal's connection state and menu sit in the header, so the
+        // terminal screen keeps the rest of the height.
+        let terminal_controls = self
+            .host_terminal
+            .clone()
+            .filter(|_| self.screen == Screen::Terminal)
+            .map(|terminal| {
+                terminal.update(cx, |terminal, cx| {
+                    terminal.header_controls(cx).into_any_element()
+                })
+            });
         let back_locked = self.navigation_locked;
         let show_header_settings = self.screen == Screen::Projects && self.client.is_none();
         let header = div()
@@ -6846,7 +6857,10 @@ impl Render for Mobile {
             .when_some(back, |header, back| {
                 header.child(
                     button("back", "Back")
-                        .when(self.screen == Screen::Conversation, |back| back.ghost())
+                        .when(
+                            matches!(self.screen, Screen::Conversation | Screen::Terminal),
+                            |back| back.ghost(),
+                        )
                         // A switch or pairing request is already in flight; its
                         // reply owns this screen, so Back waits for it.
                         .disabled(back_locked)
@@ -6883,6 +6897,7 @@ impl Render for Mobile {
             })
             .children(inline_title)
             .children(conversation_state)
+            .children(terminal_controls)
             .when(show_header_settings, |header| {
                 let settings =
                     button("settings", "Settings").on_click(cx.listener(|app, _, window, cx| {
@@ -7089,10 +7104,16 @@ impl Render for Mobile {
             .is_none()
             .then(|| self.bottom_nav_bar(palette, insets, cx))
             .flatten();
-        let body_bottom = if bottom_bar.is_some() || done_bar.is_some() {
-            padding
+        // The terminal fills the screen edge to edge, less a hairline margin.
+        let body_padding = if self.screen == Screen::Terminal {
+            px(4.)
         } else {
-            insets.bottom + padding
+            padding
+        };
+        let body_bottom = if bottom_bar.is_some() || done_bar.is_some() {
+            body_padding
+        } else {
+            insets.bottom + body_padding
         };
         div()
             .flex()
@@ -7111,10 +7132,10 @@ impl Render for Mobile {
                     .relative()
                     .flex_1()
                     .min_h_0()
-                    .pt(padding)
-                    .pr(insets.right + padding)
+                    .pt(body_padding)
+                    .pr(insets.right + body_padding)
                     .pb(body_bottom)
-                    .pl(insets.left + padding)
+                    .pl(insets.left + body_padding)
                     .when_some(tap_notice, |root, notice| {
                         root.child(arcade::banner_dismiss(
                             palette,
@@ -8809,6 +8830,7 @@ impl Mobile {
         };
         let here = folders.path.clone();
         let busy = self.busy;
+        let can_create = self.directory.support.create_folder;
         view.child(
             arcade::card(palette)
                 .child(arcade::eyebrow(palette, Tone::Accent, "CURRENT FOLDER", cx))
@@ -8847,65 +8869,79 @@ impl Mobile {
                                 }
                             })),
                         )
-                        .child(
-                            button("new-folder-open", "New folder")
-                                .disabled(busy)
-                                .on_click(cx.listener(|app, _, window, cx| {
-                                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                                    if app.new_folder.is_none() {
-                                        let input = cx.new(|cx| {
-                                            InputState::new(window, cx).placeholder("Folder name")
-                                        });
-                                        let focus = input.read(cx).focus_handle(cx);
-                                        let sub =
-                                            cx.subscribe_in(&input, window, |_, _, event, _, _| {
-                                                keyboard(event);
-                                            });
-                                        app.new_folder = Some((input, sub));
-                                        window.on_next_frame(move |window, cx| {
-                                            focus.focus(window, cx)
-                                        });
-                                        cx.notify();
-                                    }
-                                })),
-                        ),
-                )
-                .when_some(self.new_folder.as_ref(), |card, (input, _)| {
-                    let input = input.clone();
-                    let parent = here.clone();
-                    let focus = input.read(cx).focus_handle(cx);
-                    card.child(keyboard_on_tap(
-                        Input::new(&input)
-                            .min_h(px(arcade::TOUCH_TARGET))
-                            .disabled(busy),
-                        focus,
-                    ))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .child(
-                                button("create-folder-confirm", "Create folder")
-                                    .flex_1()
+                        .when(can_create, |row| {
+                            row.child(
+                                button("new-folder-open", "New folder")
                                     .disabled(busy)
-                                    .on_click(cx.listener(move |app, _, window, cx| {
-                                        let name = input.read(cx).value().to_string();
-                                        app.create_remote_folder(parent.clone(), name, window, cx);
+                                    .on_click(cx.listener(|app, _, window, cx| {
+                                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                        if app.new_folder.is_none() {
+                                            let input = cx.new(|cx| {
+                                                InputState::new(window, cx)
+                                                    .placeholder("Folder name")
+                                            });
+                                            let focus = input.read(cx).focus_handle(cx);
+                                            let sub = cx.subscribe_in(
+                                                &input,
+                                                window,
+                                                |_, _, event, _, _| {
+                                                    keyboard(event);
+                                                },
+                                            );
+                                            app.new_folder = Some((input, sub));
+                                            window.on_next_frame(move |window, cx| {
+                                                focus.focus(window, cx)
+                                            });
+                                            cx.notify();
+                                        }
                                     })),
                             )
-                            .child(
-                                button("create-folder-cancel", "Cancel")
-                                    .disabled(busy)
-                                    .on_click(cx.listener(|app, _, _, cx| {
-                                        if app.new_folder.take().is_some() {
-                                            gpui_mobile::hide_keyboard();
-                                        }
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                })
+                        }),
+                )
+                .when_some(
+                    self.new_folder.as_ref().filter(|_| can_create),
+                    |card, (input, _)| {
+                        let input = input.clone();
+                        let parent = here.clone();
+                        let focus = input.read(cx).focus_handle(cx);
+                        card.child(keyboard_on_tap(
+                            Input::new(&input)
+                                .min_h(px(arcade::TOUCH_TARGET))
+                                .disabled(busy),
+                            focus,
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(
+                                    button("create-folder-confirm", "Create folder")
+                                        .flex_1()
+                                        .disabled(busy)
+                                        .on_click(cx.listener(move |app, _, window, cx| {
+                                            let name = input.read(cx).value().to_string();
+                                            app.create_remote_folder(
+                                                parent.clone(),
+                                                name,
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    button("create-folder-cancel", "Cancel")
+                                        .disabled(busy)
+                                        .on_click(cx.listener(|app, _, _, cx| {
+                                            if app.new_folder.take().is_some() {
+                                                gpui_mobile::hide_keyboard();
+                                            }
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                    },
+                )
                 .child(self.folder_actions(here, cx)),
         )
         .child(arcade::section_rule(palette, "SUBFOLDERS", cx))

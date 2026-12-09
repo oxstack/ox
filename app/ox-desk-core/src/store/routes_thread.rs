@@ -123,12 +123,112 @@ impl Store {
                     tier: transcript.and_then(|t| t.tier.clone()),
                 }
             }
-            None => self.next_options.clone().unwrap_or(Options {
+            None => self.draft_launch_options().unwrap_or(Options {
                 model: caps.model,
                 effort: None,
                 tier: caps.tier,
             }),
         }
+    }
+    /// Read and save this harness's start model in `file` (`crate::start_models`).
+    /// `None`, the default, keeps nothing: new sessions start as the stock client does.
+    pub fn set_start_models_file(&mut self, file: Option<std::path::PathBuf>) {
+        self.start_models = file;
+    }
+    /// Mark the launches that follow as automated (workers, handoffs, routines) or not,
+    /// returning the previous mark. An automated launch without a model of its own
+    /// never takes the saved start model, which belongs to a person's new conversations.
+    pub fn set_automated_launch(&mut self, automated: bool) -> bool {
+        std::mem::replace(&mut self.automated_launch, automated)
+    }
+    /// What the next new session launches with: the draft's own choice, else the
+    /// harness's saved start model. `None` launches it as its stock client would.
+    pub(super) fn draft_launch_options(&self) -> Option<Options> {
+        self.next_options
+            .clone()
+            .or_else(|| self.saved_start_options())
+    }
+    /// The saved start model of this harness, while this route can still launch it.
+    fn saved_start_options(&self) -> Option<Options> {
+        let runtime = self.profile.route.runtime;
+        if self.automated_launch
+            || self.remote().is_some()
+            || self.profile.route.is_api()
+            || !crate::start_models::applies(runtime)
+        {
+            return None;
+        }
+        let model = crate::start_models::read_at(self.start_models.as_deref()?, runtime)?;
+        let caps = self.command_caps(None);
+        let info = caps.models.get(&model);
+        match runtime {
+            // Both pass any model name at launch, as their terminal clients accept.
+            crate::runtime::Runtime::Claude | crate::runtime::Runtime::Antigravity => {
+                if !crate::claude_models::valid_model(&model) {
+                    return None;
+                }
+                Some(Options {
+                    model,
+                    ..Options::default()
+                })
+            }
+            // Codex names its models in its own list. Before that list arrives the
+            // saved name is used as is; once it has arrived it must be listed.
+            crate::runtime::Runtime::Codex => {
+                if !caps.models.is_empty() && info.is_none() {
+                    return None;
+                }
+                Some(Options {
+                    effort: info.and_then(|i| i.default_effort.clone()),
+                    tier: info.and_then(|i| i.default_tier.clone()),
+                    model,
+                })
+            }
+            crate::runtime::Runtime::OpenCode => None,
+        }
+    }
+    /// The model a person's `action` explicitly chooses for the new-conversation
+    /// draft: the model picker, or `/model <id>` sent from the composer
+    /// (`ExecuteCommand`), the palette (`PaletteCommand`) or a client's native
+    /// command (`NativeCommand`). Read it before the action runs, since running the
+    /// composer's command clears the draft, and save it with `remember_start_model`
+    /// only once the action succeeded.
+    pub fn draft_model_choice(&self, action: &crate::actions::Action) -> Option<String> {
+        use crate::actions::Action;
+        let command = |text: &str| match self.parse_command(None, text) {
+            Some(crate::slash::Action::Native(crate::slash::NativeCommand::Model(model))) => {
+                Some(model)
+            }
+            _ => None,
+        };
+        match action {
+            Action::ModelOptions(None, Choice::Model(model)) => Some(model.clone()),
+            Action::PaletteCommand(None, text) | Action::NativeCommand(None, text) => command(text),
+            Action::ExecuteCommand(None) => command(self.draft(None)),
+            _ => None,
+        }
+    }
+    /// Save an explicit choice of model for a new conversation as this harness's
+    /// start model. Choosing the harness's own default clears it, so the next new
+    /// session again starts the way its stock client does.
+    pub fn remember_start_model(&mut self, model: &str) -> io::Result<()> {
+        let runtime = self.profile.route.runtime;
+        let Some(file) = self.start_models.clone() else {
+            return Ok(());
+        };
+        if self.remote().is_some()
+            || self.profile.route.is_api()
+            || !crate::start_models::applies(runtime)
+        {
+            return Ok(());
+        }
+        let stock = model == "default"
+            || self
+                .command_caps(None)
+                .models
+                .get(model)
+                .is_some_and(|m| m.is_default);
+        crate::start_models::write_at(&file, runtime, (!stock).then_some(model))
     }
     pub fn same_model_route(&self, model: &str) -> bool {
         match &self.profile.route.billing {
@@ -201,6 +301,15 @@ impl Store {
         let mut next = self.options(owner);
         match choice {
             Choice::Model(id) => {
+                // `/model default` names the model Codex marks as its default.
+                let id = if id == "default" && !caps.models.contains_key(&id) {
+                    caps.models
+                        .iter()
+                        .find(|(_, m)| m.is_default)
+                        .map_or(id, |(default, _)| default.clone())
+                } else {
+                    id
+                };
                 let info = caps
                     .models
                     .get(&id)
@@ -275,6 +384,84 @@ impl Store {
             t.effort = next.effort;
             t.tier = next.tier;
             t.send_options = true;
+        }
+    }
+}
+
+/// Every way a person chooses a new conversation's model, run as the host runs them.
+#[cfg(test)]
+pub(crate) mod draft_model_paths {
+    use super::{Choice, Store};
+    use crate::{actions::Action, runtime::Runtime};
+    use std::path::Path;
+
+    /// What `ox-host`'s `Engine::act` does with a person's action: read the draft
+    /// model choice first, then save it only if the action succeeded.
+    fn act_as_person(store: &mut Store, action: Action) -> std::io::Result<()> {
+        let model = store.draft_model_choice(&action);
+        store.dispatch(action)?;
+        if let Some(model) = model {
+            store.remember_start_model(&model)?;
+        }
+        Ok(())
+    }
+
+    /// The draft's model through `path`: the picker, or `/model <model>` from the
+    /// palette, a client's native command or the composer.
+    fn choose(store: &mut Store, path: &str, model: &str) -> std::io::Result<()> {
+        let command = format!("/model {model}");
+        let action = match path {
+            "picker" => Action::ModelOptions(None, Choice::Model(model.into())),
+            "palette" => Action::PaletteCommand(None, command),
+            "native" => Action::NativeCommand(None, command),
+            "composer" => {
+                store.edit(None, command);
+                Action::ExecuteCommand(None)
+            }
+            _ => unreachable!(),
+        };
+        act_as_person(store, action)
+    }
+
+    /// For every path: a successful choice saves `chosen` as `runtime`'s start model,
+    /// `/model default` (or the picker's Default) clears it again, and a choice the
+    /// harness refuses (`refused`) saves nothing. A command aimed at an open thread is
+    /// never a draft choice.
+    pub(crate) fn every_path_saves_and_clears_the_start_model(
+        mut open: impl FnMut(&Path) -> Store,
+        runtime: Runtime,
+        chosen: &str,
+        refused: &str,
+    ) {
+        for path in ["picker", "palette", "native", "composer"] {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join(crate::start_models::FILE);
+            let saved = || crate::start_models::read_at(&file, runtime);
+            let mut store = open(dir.path());
+            store.set_start_models_file(Some(file.clone()));
+
+            choose(&mut store, path, chosen).unwrap_or_else(|e| panic!("{path}: {e}"));
+            assert_eq!(saved().as_deref(), Some(chosen), "{path} saves");
+            assert_eq!(store.options(None).model, chosen, "{path} applies");
+
+            assert!(choose(&mut store, path, refused).is_err(), "{path} refuses");
+            assert_eq!(saved().as_deref(), Some(chosen), "{path}: refused, kept");
+
+            choose(&mut store, path, "default").unwrap_or_else(|e| panic!("{path}: {e}"));
+            assert_eq!(saved(), None, "{path}: default clears");
+
+            for owned in [
+                Action::PaletteCommand(Some("thread".into()), format!("/model {chosen}")),
+                Action::NativeCommand(Some("thread".into()), format!("/model {chosen}")),
+                Action::ExecuteCommand(Some("thread".into())),
+                Action::ModelOptions(Some("thread".into()), Choice::Model(chosen.into())),
+            ] {
+                assert_eq!(store.draft_model_choice(&owned), None, "{owned:?}");
+            }
+            for other in ["/status", "/new", "hello"] {
+                let action = Action::PaletteCommand(None, other.into());
+                assert_eq!(store.draft_model_choice(&action), None, "{other}");
+            }
         }
     }
 }

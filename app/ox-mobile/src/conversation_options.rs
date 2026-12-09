@@ -7,10 +7,49 @@
 //! effort row exists only for an advertised effort, and speed offers
 //! `Default` only when the host advertises speed support. All of it is tested
 //! on the build machine.
+//!
+//! The same screen serves the new-conversation draft before its first
+//! message: its model is the one the host launches the first turn on.
 use ox_desk_core::{
+    host_protocol::Scope,
     slash::Capabilities,
     store::routes_thread::{Choice, Options},
 };
+
+/// The exact conversation the options screen was opened for: the pairing, the
+/// scope (which carries the route) and the thread, or `None` for the draft of a
+/// new conversation. Any of them changing means the open screen describes
+/// something else.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Binding {
+    pairing_id: String,
+    scope: Scope,
+    thread: Option<String>,
+}
+
+impl Binding {
+    pub(crate) fn new(pairing_id: String, scope: Scope, thread: Option<String>) -> Self {
+        Self {
+            pairing_id,
+            scope,
+            thread,
+        }
+    }
+    /// The open thread, or `None` for the new-conversation draft.
+    pub(crate) fn thread(&self) -> Option<&str> {
+        self.thread.as_deref()
+    }
+    /// Whether the screen still describes what the app shows: the same pairing,
+    /// scope and thread, or still the draft (`owner` is `None`).
+    pub(crate) fn matches(
+        &self,
+        pairing_id: &str,
+        scope: Option<&Scope>,
+        owner: Option<&str>,
+    ) -> bool {
+        self.pairing_id == pairing_id && scope == Some(&self.scope) && owner == self.thread()
+    }
+}
 
 /// One advertised setting row, in the order the host published it.
 #[derive(Clone, Debug)]
@@ -167,6 +206,33 @@ mod tests {
             effort: effort.map(str::to_owned),
             tier: tier.map(str::to_owned),
         }
+    }
+
+    fn scope(route: ox_desk_core::runtime::Route) -> Scope {
+        Scope {
+            project: "/project".into(),
+            route,
+        }
+    }
+
+    #[test]
+    fn a_draft_binding_matches_only_the_draft_of_its_scope() {
+        use ox_desk_core::runtime::Runtime;
+        let claude = scope(Runtime::Claude.route(None));
+        let draft = Binding::new("pair".into(), claude.clone(), None);
+        assert_eq!(draft.thread(), None);
+        assert!(draft.matches("pair", Some(&claude), None));
+        // The first message opened a thread: the screen no longer describes the draft.
+        assert!(!draft.matches("pair", Some(&claude), Some("thread")));
+        // The draft moved to another harness before its first message.
+        let codex = scope(Runtime::Codex.route(None));
+        assert!(!draft.matches("pair", Some(&codex), None));
+        assert!(!draft.matches("other", Some(&claude), None));
+
+        let thread = Binding::new("pair".into(), claude.clone(), Some("thread".into()));
+        assert_eq!(thread.thread(), Some("thread"));
+        assert!(thread.matches("pair", Some(&claude), Some("thread")));
+        assert!(!thread.matches("pair", Some(&claude), None));
     }
 
     #[test]

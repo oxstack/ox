@@ -1727,6 +1727,139 @@ mod tests {
             );
         }
     }
+    /// What the composer shows before the first message is what the first turn runs
+    /// on: a draft choice is passed as `--model`, a saved start model applies when
+    /// nothing was chosen, and Claude Code's `default` launches without `--model`.
+    #[test]
+    fn a_new_session_launches_on_the_model_chosen_before_its_first_message() {
+        let (mut s, _, _) = fixture();
+        s.claude_mut().deliver = Arc::new(|_| ());
+        s.state = Connection::Ready;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(crate::start_models::FILE);
+        s.set_start_models_file(Some(file.clone()));
+        let saved_model = |runtime| crate::start_models::read_at(&file, runtime);
+        let mut serial = 0x10;
+        let mut launch = |s: &mut Store| {
+            serial += 1;
+            let id = s
+                .spawn_claude(
+                    Session::New(format!("00000000-0000-4000-8000-0000000000{serial:02x}")),
+                    None,
+                    false,
+                )
+                .unwrap();
+            s.claude().sessions[&id].selected_model.clone()
+        };
+        use crate::store::routes_thread::Choice;
+
+        // Nothing chosen, nothing saved: stock, no `--model`.
+        assert_eq!(s.options(None).model, "default");
+        assert_eq!(launch(&mut s), None);
+
+        // A choice before the first message is shown and launched, then belongs to
+        // that session only.
+        s.choose(None, Choice::Model("opus".into())).unwrap();
+        assert_eq!(s.options(None).model, "opus");
+        assert_eq!(launch(&mut s).as_deref(), Some("opus"));
+        assert_eq!(s.options(None).model, "default");
+
+        // A saved start model is shown and launched when the draft has no choice.
+        s.remember_start_model("sonnet").unwrap();
+        assert_eq!(saved_model(Runtime::Claude).as_deref(), Some("sonnet"));
+        assert_eq!(s.options(None).model, "sonnet");
+        assert_eq!(launch(&mut s).as_deref(), Some("sonnet"));
+        assert_eq!(s.options(None).model, "sonnet");
+
+        // A worker, handoff or routine the host launches without a model of its own
+        // runs Claude Code's own default, not the person's saved start model.
+        let previous = s.set_automated_launch(true);
+        assert_eq!(launch(&mut s), None);
+        s.stage_claude_worker(None, None, Access::Default).unwrap();
+        let blank = s.claude().worker_blank.clone().expect("worker process");
+        assert_eq!(s.claude().sessions[&blank].selected_model, None);
+        s.drop_claude_worker();
+        s.set_automated_launch(previous);
+        assert_eq!(launch(&mut s).as_deref(), Some("sonnet"));
+
+        // Choosing Default for one draft launches stock even with a saved model.
+        s.choose(None, Choice::Model("default".into())).unwrap();
+        assert_eq!(launch(&mut s), None);
+
+        // Saving Default clears the start model: back to stock.
+        s.remember_start_model("default").unwrap();
+        assert_eq!(saved_model(Runtime::Claude), None);
+        assert_eq!(s.options(None).model, "default");
+        assert_eq!(launch(&mut s), None);
+    }
+    /// Claude Code saves a draft model chosen with the picker or `/model` from the
+    /// palette, a client or the composer; `/model default` clears it.
+    #[test]
+    fn every_claude_draft_model_path_saves_the_start_model() {
+        crate::store::routes_thread::draft_model_paths::every_path_saves_and_clears_the_start_model(
+            |_| {
+                let (mut s, _, _) = fixture();
+                s.state = Connection::Ready;
+                s
+            },
+            Runtime::Claude,
+            "opus",
+            "-flag",
+        );
+    }
+    /// A paired phone or desktop picks the model for a new conversation before its first
+    /// message: the draft advertises model choices, the choice reaches the host as the
+    /// draft's (`None`) option, and the host publishes it back as the draft's model.
+    #[test]
+    fn a_paired_client_chooses_the_draft_model_before_the_first_message() {
+        use crate::{
+            actions::Action,
+            host_protocol::{Cursor, Scope, Server},
+            links::codex::LinkEvent,
+            store::routes_thread::Choice,
+        };
+        let (mut host, _, _) = fixture();
+        host.state = Connection::Ready;
+        let scope = Scope {
+            project: host.profile.project.clone(),
+            route: host.profile.route.clone(),
+        };
+        let sent: Arc<std::sync::Mutex<Vec<Action>>> = Arc::default();
+        let outbox = sent.clone();
+        let mut replica = Store::remote_client(host.profile.clone(), move |action, _| {
+            outbox.lock().unwrap().push(action);
+            Ok("phone".into())
+        });
+        let sync = |host: &Store, replica: &mut Store, seq| {
+            replica.apply(LinkEvent::Host(Box::new(Server::Snapshot {
+                cursor: Cursor {
+                    epoch: "device".into(),
+                    seq,
+                },
+                scopes: vec![host.host_snapshot(&scope)],
+            })));
+        };
+        sync(&host, &mut replica, 1);
+        assert!(replica.has_owner_capability(None, "model_options"));
+        let caps = replica.command_caps(None);
+        assert!(
+            ["default", "opus", "sonnet", "haiku"]
+                .iter()
+                .all(|m| caps.models.contains_key(*m))
+        );
+        assert_eq!(replica.options(None).model, "default");
+        assert_eq!(caps.model_display("default"), "Default");
+
+        replica
+            .dispatch(Action::ModelOptions(None, Choice::Model("opus".into())))
+            .unwrap();
+        let forwarded = sent.lock().unwrap().pop().expect("forwarded to the host");
+        assert!(matches!(&forwarded, Action::ModelOptions(None, Choice::Model(m)) if m == "opus"));
+        host.dispatch(forwarded).unwrap();
+        sync(&host, &mut replica, 2);
+        assert_eq!(replica.options(None).model, "opus");
+        assert_eq!(replica.command_caps(None).model_display("opus"), "opus");
+    }
     #[test]
     fn a_later_init_after_cd_keeps_the_session_but_a_first_init_elsewhere_does_not() {
         let (mut s, a, b) = fixture();
@@ -2232,6 +2365,55 @@ mod tests {
             s.claude().sessions[&a].selected_effort.as_deref(),
             Some("xhigh")
         );
+    }
+
+    /// Choosing only an effort for a new conversation keeps the saved start model it
+    /// applies to: the first turn launches on that model with that effort.
+    #[test]
+    fn a_draft_effort_choice_keeps_the_saved_start_model() {
+        let (mut s, a, _b) = fixture();
+        s.claude_mut().sessions.get_mut(&a).unwrap().initialized = false;
+        let init_reply = wire::Event::ControlReply(wire::ControlReply {
+            request_id: "ox-init".into(),
+            payload: Ok(json!({
+                "claude_code_version": pipe::minimum(),
+                "current_permission_mode": "default",
+                "commands": [],
+                "models": [
+                    {"value": "default", "displayName": "Default",
+                     "supportedEffortLevels": ["medium"]},
+                    {"value": "sonnet", "displayName": "Sonnet",
+                     "supportedEffortLevels": ["low", "high"]}
+                ],
+                "account": {"apiProvider": "firstParty", "subscriptionType": "Claude Max"}
+            })),
+        });
+        update(&mut s, &a, 2, Data::Stock(pipe::Event::Frame(init_reply))).unwrap();
+        s.claude_mut().deliver = Arc::new(|_| ());
+        s.state = Connection::Ready;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(crate::start_models::FILE);
+        crate::start_models::write_at(&file, Runtime::Claude, Some("sonnet")).unwrap();
+        s.set_start_models_file(Some(file));
+        assert_eq!(s.options(None).model, "sonnet");
+
+        s.choose(
+            None,
+            crate::store::routes_thread::Choice::Effort("high".into()),
+        )
+        .unwrap();
+        assert_eq!(s.options(None).model, "sonnet");
+        assert_eq!(s.options(None).effort.as_deref(), Some("high"));
+        let id = s
+            .spawn_claude(
+                Session::New("00000000-0000-4000-8000-0000000000e1".into()),
+                None,
+                false,
+            )
+            .unwrap();
+        let session = &s.claude().sessions[&id];
+        assert_eq!(session.selected_model.as_deref(), Some("sonnet"));
+        assert_eq!(session.selected_effort.as_deref(), Some("high"));
     }
 
     #[test]

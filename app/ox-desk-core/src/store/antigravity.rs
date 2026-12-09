@@ -31,6 +31,9 @@ use wire::{SessionOptions, ToolUpdate};
 
 pub const PROVIDER: &str = "antigravity";
 const PREFIX: &str = "antigravity:";
+/// The draft row that starts a session on Antigravity's own default model.
+const DEFAULT_MODEL: &str = "default";
+use super::routes_thread::ModelInfo;
 const TURN_CONTEXT_URI: &str = "ox://turn-context";
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(90);
 const IMAGE_UNSUPPORTED: &str =
@@ -779,11 +782,12 @@ impl Store {
                 self.restored_drafts.remove(id);
             }
         } else {
-            let next_options = self.next_options.take();
+            let next_options = self.draft_launch_options();
+            self.next_options = None;
             let start_model = next_options
                 .as_ref()
                 .map(|options| options.model.clone())
-                .filter(|model| !model.is_empty());
+                .filter(|model| !model.is_empty() && model != DEFAULT_MODEL);
             let start_effort = next_options
                 .and_then(|options| options.effort)
                 .filter(|effort| !effort.is_empty());
@@ -1047,10 +1051,45 @@ impl Store {
     pub(super) fn antigravity_caps(&self, id: Option<&str>) -> Capabilities {
         id.and_then(|id| self.agy_generation(id))
             .map(|generation| self.agy().sessions[&generation].options.capabilities())
-            .unwrap_or_else(|| Capabilities {
-                provider: PROVIDER.into(),
-                ..Capabilities::default()
+            .unwrap_or_else(|| {
+                let mut caps = Capabilities {
+                    provider: PROVIDER.into(),
+                    ..Capabilities::default()
+                };
+                if id.is_none() {
+                    caps.models = Arc::new(self.antigravity_draft_models());
+                    caps.model = DEFAULT_MODEL.into();
+                }
+                caps
             })
+    }
+
+    /// Antigravity lists its models only inside a session. A new conversation offers
+    /// a `default` row that starts it on Antigravity's own choice, as `agy` does,
+    /// then the models the newest open session reported.
+    fn antigravity_draft_models(&self) -> HashMap<String, ModelInfo> {
+        let mut models: HashMap<String, ModelInfo> = self
+            .agy()
+            .sessions
+            .iter()
+            .map(|(generation, session)| (*generation, session.options.capabilities()))
+            .filter(|(_, caps)| !caps.models.is_empty())
+            .max_by_key(|(generation, _)| *generation)
+            .map(|(_, caps)| (*caps.models).clone())
+            .unwrap_or_default();
+        for info in models.values_mut() {
+            info.rank = info.rank.map(|rank| rank + 1);
+        }
+        models.insert(
+            DEFAULT_MODEL.into(),
+            ModelInfo {
+                label: "Default".into(),
+                rank: Some(0),
+                is_default: true,
+                ..ModelInfo::default()
+            },
+        );
+        models
     }
 
     pub(super) fn antigravity_access(&self, id: Option<&str>) -> Option<Access> {
@@ -1173,7 +1212,9 @@ impl Store {
                             "Provide a valid Antigravity thinking level.",
                         ));
                     }
-                    let mut next = self.next_options.clone().unwrap_or_default();
+                    // Start from what the draft would launch, so a saved start model
+                    // stays the model this thinking level applies to.
+                    let mut next = self.draft_launch_options().unwrap_or_default();
                     next.effort = Some(effort);
                     self.next_options = Some(next);
                     return Ok(());
@@ -2350,6 +2391,139 @@ mod image_tests {
                 .choose(None, super::super::routes_thread::Choice::Speed(None))
                 .is_err()
         );
+    }
+
+    fn open_agy(dir: &std::path::Path) -> Store {
+        Store::open_antigravity(
+            Profile {
+                project: dir.to_path_buf(),
+                route: crate::runtime::Runtime::Antigravity.route(None),
+                provider: PROVIDER.into(),
+            },
+            OsString::new(),
+            PathBuf::new(),
+            dir.join("agy-sessions.json"),
+            |_| {},
+        )
+        .unwrap()
+    }
+
+    /// Antigravity starts a new session on the draft's model, else on the saved start
+    /// model, else on its own default; the draft names no model until one is chosen.
+    #[test]
+    fn a_new_antigravity_session_starts_on_the_chosen_or_saved_model() {
+        use crate::runtime::Runtime;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(crate::start_models::FILE);
+        let mut store = open_agy(dir.path());
+        store.set_start_models_file(Some(file.clone()));
+        assert_eq!(store.options(None).model, "default");
+        assert_eq!(store.command_caps(None).model_display("default"), "Default");
+        assert_eq!(store.draft_launch_options(), None);
+
+        store.remember_start_model("gemini-4-neon").unwrap();
+        assert_eq!(store.options(None).model, "gemini-4-neon");
+        assert_eq!(
+            store.draft_launch_options().map(|o| o.model).as_deref(),
+            Some("gemini-4-neon")
+        );
+        // The draft's own choice wins over the saved model.
+        store
+            .choose(
+                None,
+                super::super::routes_thread::Choice::Model("gemini-4-neon-high".into()),
+            )
+            .unwrap();
+        assert_eq!(store.options(None).model, "gemini-4-neon-high");
+        store.next_options = None;
+        store.remember_start_model("default").unwrap();
+        assert_eq!(
+            crate::start_models::read_at(&file, Runtime::Antigravity),
+            None
+        );
+        assert_eq!(store.options(None).model, "default");
+    }
+
+    /// Before any session reports Antigravity's models, `/model <id>` is how a person
+    /// picks one: from the palette, a client or the composer it is saved like the
+    /// picker's choice, and `/model default` clears it.
+    #[test]
+    fn every_antigravity_draft_model_path_saves_the_start_model() {
+        super::super::routes_thread::draft_model_paths::every_path_saves_and_clears_the_start_model(
+            open_agy,
+            crate::runtime::Runtime::Antigravity,
+            "gemini-4-neon",
+            "-flag",
+        );
+    }
+
+    /// Choosing only a thinking level for a new conversation keeps the saved start
+    /// model: the first send launches that model at that level, not Antigravity's own.
+    #[test]
+    fn an_antigravity_draft_effort_choice_keeps_the_saved_start_model() {
+        use crate::runtime::Runtime;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(crate::start_models::FILE);
+        crate::start_models::write_at(&file, Runtime::Antigravity, Some("gemini-4-neon")).unwrap();
+        let mut store = open_agy(dir.path());
+        store.set_start_models_file(Some(file));
+        store
+            .choose(
+                None,
+                super::super::routes_thread::Choice::Effort("high".into()),
+            )
+            .unwrap();
+        let launch = store.draft_launch_options().expect("draft options");
+        assert_eq!(launch.model, "gemini-4-neon");
+        assert_eq!(launch.effort.as_deref(), Some("high"));
+        assert_eq!(store.options(None).model, "gemini-4-neon");
+    }
+
+    /// A worker, handoff or routine launched without a model of its own starts on
+    /// Antigravity's own default, never on the person's saved start model.
+    #[test]
+    fn an_automated_antigravity_launch_ignores_the_saved_start_model() {
+        use crate::runtime::Runtime;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(crate::start_models::FILE);
+        crate::start_models::write_at(&file, Runtime::Antigravity, Some("gemini-4-neon")).unwrap();
+        let mut store = open_agy(dir.path());
+        store.set_start_models_file(Some(file));
+        assert!(store.draft_launch_options().is_some());
+        let previous = store.set_automated_launch(true);
+        assert_eq!(store.draft_launch_options(), None);
+        store.set_automated_launch(previous);
+        assert!(store.draft_launch_options().is_some());
+    }
+
+    /// OpenCode's model is its API route: a new conversation picks it by choosing the
+    /// route before the first message, and the project's default route for new threads
+    /// remembers it. It takes no saved start model.
+    #[test]
+    fn an_opencode_draft_runs_on_its_route_model_and_saves_no_start_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, _rx) = std::sync::mpsc::sync_channel(4);
+        let mut oc = Store::open_opencode(
+            Profile {
+                project: dir.path().to_path_buf(),
+                route: crate::runtime::Runtime::OpenCode.route(Some("openrouter/fast".into())),
+                provider: super::super::opencode::PROVIDER.into(),
+            },
+            tx,
+        );
+        let file = dir.path().join(crate::start_models::FILE);
+        let saved = r#"{"opencode":"openrouter/other"}"#;
+        std::fs::write(&file, saved).unwrap();
+        oc.set_start_models_file(Some(file.clone()));
+        assert_eq!(oc.options(None).model, "openrouter/fast");
+        assert_eq!(oc.draft_launch_options(), None);
+        oc.remember_start_model("openrouter/slow").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            saved,
+            "OpenCode saves nothing"
+        );
+        assert_eq!(oc.options(None).model, "openrouter/fast");
     }
 
     #[test]

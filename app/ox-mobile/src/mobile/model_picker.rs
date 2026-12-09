@@ -1,4 +1,4 @@
-use super::{Mobile, Screen, button, scroll};
+use super::{Mobile, RoutePick, Screen, button, scroll};
 use crate::{
     arcade::{self, Palette, Tone},
     conversation_options, keyboard_on_tap, route_picker,
@@ -11,19 +11,25 @@ use gpui::{
 use gpui_component::{ActiveTheme as _, Disableable as _, button::Button, input::Input};
 use ox_desk_core::store::{Connection, Store, routes_thread::Choice};
 
-pub(super) use crate::session_usage::Binding;
+pub(super) use crate::conversation_options::Binding;
 
 pub(super) fn store_for<'a>(app: &'a Mobile, binding: &Binding) -> Option<&'a Store> {
     let client = app.client.as_ref()?;
     let store = app.store()?;
+    // A draft is addressed as the draft (`None`) whatever thread the store last showed.
     (binding.matches(client.local_pairing_id(), app.scope.as_ref(), app.owner())
-        && store.selected() == Some(binding.thread())
+        && binding
+            .thread()
+            .is_none_or(|thread| store.selected() == Some(thread))
         && store.state() == &Connection::Ready)
         .then_some(store)
 }
 
-fn editable(store: &Store, thread: &str) -> bool {
-    store.has_capability(thread, "model_options") && !store.changing_options(thread)
+/// Whether the host takes a model choice for this thread, or for the draft of a
+/// new conversation before its first message.
+fn editable(store: &Store, owner: Option<&str>) -> bool {
+    store.has_owner_capability(owner, "model_options")
+        && !owner.is_some_and(|thread| store.changing_options(thread))
 }
 
 fn option_rows(
@@ -104,11 +110,11 @@ fn option_rows(
                     let Some(store) = store_for(app, &binding) else {
                         return;
                     };
-                    let thread = binding.thread();
-                    let schema = store.command_caps(Some(thread));
-                    let options = store.options(Some(thread));
+                    let owner = binding.thread();
+                    let schema = store.command_caps(owner);
+                    let options = store.options(owner);
                     let current = conversation_options::current_model(&options, &schema);
-                    if editable(store, thread)
+                    if editable(store, owner)
                         && current == model.as_str()
                         && conversation_options::advertised(&schema, current, &choice)
                         && !conversation_options::selected(&options, &choice)
@@ -116,7 +122,7 @@ fn option_rows(
                         arcade::haptics::trigger(arcade::haptics::Haptic::Light);
                         app.action(
                             ox_desk_core::actions::Action::ModelOptions(
-                                Some(thread.to_owned()),
+                                owner.map(str::to_owned),
                                 choice.clone(),
                             ),
                             window,
@@ -130,34 +136,41 @@ fn option_rows(
         .collect()
 }
 
+/// The composer's model button, for an open thread and for the draft of a new
+/// conversation alike: what is chosen before the first message is what the
+/// host launches the first turn on.
 pub(super) fn entry(app: &Mobile, cx: &mut Context<Mobile>) -> Option<Button> {
-    let thread = app.owner()?;
+    let owner = app.owner();
     let client = app.client.as_ref()?;
     let scope = app.scope.clone()?;
     let binding = Binding::new(
         client.local_pairing_id().to_owned(),
         scope.clone(),
-        thread.to_owned(),
+        owner.map(str::to_owned),
     );
     let store = store_for(app, &binding)?;
     if app.screen != Screen::Conversation
-        || !store.has_capability(thread, "model_options")
+        || !store.has_owner_capability(owner, "model_options")
         || !store
-            .command_caps(Some(thread))
+            .command_caps(owner)
             .models
             .keys()
             .any(|model| store.same_model_route(model))
     {
         return None;
     }
-    let schema = store.command_caps(Some(thread));
-    let options = store.options(Some(thread));
+    let schema = store.command_caps(owner);
+    let options = store.options(owner);
     let current = conversation_options::current_model(&options, &schema);
     let display = (!current.is_empty()).then(|| schema.model_name(current));
     let label = route_picker::conversation_model_label(&scope.route, display.as_deref());
     Some(
         button("conversation-model", label)
-            .accessibility_label("Choose conversation model")
+            .accessibility_label(if owner.is_some() {
+                "Choose conversation model"
+            } else {
+                "Choose the model for the first message"
+            })
             .on_click(cx.listener(move |app, _, window, cx| {
                 if app.screen == Screen::Conversation && store_for(app, &binding).is_some() {
                     app.model_open = Some(binding.clone());
@@ -183,11 +196,11 @@ pub(super) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
             cx,
         ));
     };
-    let thread = binding.thread();
-    let schema = store.command_caps(Some(thread));
-    let options = store.options(Some(thread));
+    let owner = binding.thread();
+    let schema = store.command_caps(owner);
+    let options = store.options(owner);
     let current = conversation_options::current_model(&options, &schema);
-    let changing = store.changing_options(thread);
+    let changing = owner.is_some_and(|thread| store.changing_options(thread));
     let route = store.profile().route.clone();
     let cartridge = arcade::cartridge_for_route(&route);
     let (route_title, route_subtitle) = route_picker::compact_route_parts(&route);
@@ -216,7 +229,7 @@ pub(super) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
         })
         .collect();
 
-    let can_choose = editable(store, thread);
+    let can_choose = editable(store, owner);
     let effort_rows = conversation_options::efforts(&schema, current, &options);
     let speed_rows = conversation_options::speeds(&schema, current, &options);
     let mut view = view
@@ -280,6 +293,7 @@ pub(super) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
                     )
                 })
                 .when_some(project_for_switch, |card, project| {
+                    let draft = owner.is_none();
                     card.child(
                         button("switch-conversation-route", "Switch harness or route")
                             .w_full()
@@ -287,6 +301,9 @@ pub(super) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
                             .on_click(cx.listener(move |app, _, window, cx| {
                                 app.interrupt_tap();
                                 app.project = Some(project.clone());
+                                if draft && app.owner().is_none() {
+                                    app.route_pick = RoutePick::Draft;
+                                }
                                 app.navigate(Screen::Routes, window, cx);
                             })),
                     )
@@ -400,10 +417,10 @@ pub(super) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
             let Some(store) = store_for(app, &binding) else {
                 return;
             };
-            let thread = binding.thread();
-            let schema = store.command_caps(Some(thread));
-            let options = store.options(Some(thread));
-            if editable(store, thread)
+            let owner = binding.thread();
+            let schema = store.command_caps(owner);
+            let options = store.options(owner);
+            if editable(store, owner)
                 && store.same_model_route(&model)
                 && schema.models.contains_key(&model)
                 && !schema.is_current_model(
@@ -414,7 +431,7 @@ pub(super) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
                 arcade::haptics::trigger(arcade::haptics::Haptic::Light);
                 app.action(
                     ox_desk_core::actions::Action::ModelOptions(
-                        Some(thread.to_owned()),
+                        owner.map(str::to_owned),
                         Choice::Model(model.clone()),
                     ),
                     window,

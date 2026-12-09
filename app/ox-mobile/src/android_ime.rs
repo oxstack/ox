@@ -116,11 +116,15 @@ static INSETS: Mutex<Insets> = Mutex::new(Insets {
 });
 
 pub(crate) fn visible() -> bool {
+    bottom_px() > 0
+}
+
+/// The keyboard inset in physical pixels, including the navigation bar it covers.
+pub(crate) fn bottom_px() -> i32 {
     INSETS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .bottom
-        > 0
 }
 
 /// Subscribe and read the current height together, including after recreation.
