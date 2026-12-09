@@ -896,7 +896,7 @@ impl Mobile {
                                 div()
                                     .text_xs()
                                     .text_color(rgb(palette.muted))
-                                    .child(entry.detail()),
+                                    .child(entry.detail_for(state.all_scopes || !has_project)),
                             );
                         if let Some(target) = entry
                             .edit_target()

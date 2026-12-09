@@ -941,38 +941,6 @@ impl Render for Remote {
                     "Paired devices with terminal access start shells, session terminals, and sign-in terminals immediately unless you turn on command review.",
                 )),
         );
-        let expiry_days = host.pairing_expiry_days;
-        let mut expiry_row = div()
-            .flex()
-            .flex_wrap()
-            .gap_2()
-            .items_center()
-            .child("Pairing inactivity expiry");
-        for (index, (preset, label)) in PAIRING_EXPIRY_PRESETS.into_iter().enumerate() {
-            expiry_row = expiry_row.child(crate::kit::choice_button(
-                p,
-                ("remote-pairing-expiry", index),
-                label,
-                expiry_days == preset,
-                !self.busy,
-                cx.listener(move |s, _, _, cx| {
-                    if s.report
-                        .as_ref()
-                        .is_some_and(|r| r.access.host.pairing_expiry_days != preset)
-                    {
-                        s.submit(Operation::PairingExpiry(preset), cx);
-                    }
-                }),
-            ));
-        }
-        view = view.child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(expiry_row)
-                .child(Self::note(p, pairing_expiry_summary(expiry_days))),
-        );
         // An invitation turns remote access on, so it is offered either way.
         let anchor = self.search_pairing.as_mut().map(|(anchor, scroll)| {
             if std::mem::take(scroll) {
@@ -1070,6 +1038,38 @@ impl Render for Remote {
                 view = view.child(self.pending(p, index, pending, cx));
             }
         }
+        let expiry_days = host.pairing_expiry_days;
+        let mut expiry_row = div()
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .items_center()
+            .child("Pairing inactivity expiry");
+        for (index, (preset, label)) in PAIRING_EXPIRY_PRESETS.into_iter().enumerate() {
+            expiry_row = expiry_row.child(crate::kit::choice_button(
+                p,
+                ("remote-pairing-expiry", index),
+                label,
+                expiry_days == preset,
+                !self.busy,
+                cx.listener(move |s, _, _, cx| {
+                    if s.report
+                        .as_ref()
+                        .is_some_and(|r| r.access.host.pairing_expiry_days != preset)
+                    {
+                        s.submit(Operation::PairingExpiry(preset), cx);
+                    }
+                }),
+            ));
+        }
+        view = view.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(expiry_row)
+                .child(Self::note(p, pairing_expiry_summary(expiry_days))),
+        );
         if !host.devices.is_empty() {
             view = view.child(Self::section(p, "Paired devices"));
         }

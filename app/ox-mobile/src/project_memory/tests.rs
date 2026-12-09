@@ -130,6 +130,7 @@ fn the_detail_line_labels_the_projection_like_the_browser_and_adds_kind() {
     let entry = Entry {
         text: "Use the sandbox account".into(),
         scope: "project".into(),
+        scope_value: Some("github.com/oxstack/ox".into()),
         kind: "preference".into(),
         sensitivity: "private".into(),
         pinned: true,
@@ -140,33 +141,67 @@ fn the_detail_line_labels_the_projection_like_the_browser_and_adds_kind() {
         entry.detail(),
         "This project · preference · private · Pinned · Saved on this host"
     );
+    assert_eq!(
+        entry.detail_for(true),
+        "Project · github.com/oxstack/ox · preference · private · Pinned · Saved on this host"
+    );
     assert!(entry.matches_query(""));
     assert!(entry.matches_query("sandbox"));
+    assert!(entry.matches_query("oxstack/ox"));
     assert!(entry.matches_query("pinned"));
     assert!(entry.matches_query("preference"));
     assert!(!entry.matches_query("nonexistent"));
     assert_eq!(
         Entry {
             scope: "global".into(),
+            scope_value: None,
             pinned: false,
             saved_here: false,
             ..entry.clone()
         }
-        .detail(),
+        .detail_for(true),
         "All projects · preference · private"
     );
+    let host_entry = Entry {
+        scope: "host".into(),
+        scope_value: Some("studio-mac".into()),
+        ..entry.clone()
+    };
     assert_eq!(
-        Entry {
-            scope: "host".into(),
-            ..entry.clone()
-        }
-        .detail(),
+        host_entry.detail(),
         "This host · preference · private · Pinned · Saved on this host"
+    );
+    assert_eq!(
+        host_entry.detail_for(true),
+        "Host · studio-mac · preference · private · Pinned · Saved on this host"
+    );
+    // Deserializing the host's all-scopes projection preserves scope_value.
+    let decoded: Entries = serde_json::from_value(json!({
+        "entries": [{
+            "text": "Keep deploys blue-green",
+            "scope": "project",
+            "scope_value": "github.com/acme/api",
+            "kind": "fact",
+            "sensitivity": "private",
+            "pinned": false,
+            "saved_here": true,
+        }]
+    }))
+    .unwrap();
+    assert_eq!(
+        decoded.entries[0].scope_value.as_deref(),
+        Some("github.com/acme/api")
+    );
+    assert!(
+        decoded.entries[0]
+            .detail_for(true)
+            .starts_with("Project · github.com/acme/api · ")
     );
     // A scope name a later host adds is shown as the host wrote it.
     assert_eq!(
         Entry {
             scope: "workspace".into(),
+            scope_value: None,
             sensitivity: "public".into(),
             pinned: false,
             saved_here: false,

@@ -172,6 +172,8 @@ pub(crate) struct Revision {
 pub(crate) struct Entry {
     pub(crate) text: String,
     pub(crate) scope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) scope_value: Option<String>,
     pub(crate) kind: String,
     pub(crate) sensitivity: String,
     pub(crate) pinned: bool,
@@ -183,15 +185,24 @@ pub(crate) struct Entry {
 impl Entry {
     /// The metadata line the browser settings page shows, plus the kind the
     /// host already includes in the projection.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn detail(&self) -> String {
-        let scope = match self.scope.as_str() {
-            "project" => "This project",
-            "global" => "All projects",
-            "host" => "This host",
-            other => other,
+        self.detail_for(false)
+    }
+
+    /// Formats the metadata line, showing the concrete project or host value when
+    /// viewing all scopes so entries from multiple projects stay distinguishable.
+    pub(crate) fn detail_for(&self, all_scopes: bool) -> String {
+        let scope = match (self.scope.as_str(), self.scope_value.as_deref()) {
+            ("project", Some(id)) if all_scopes && !id.is_empty() => format!("Project · {id}"),
+            ("project", _) => "This project".to_owned(),
+            ("global", _) => "All projects".to_owned(),
+            ("host", Some(name)) if all_scopes && !name.is_empty() => format!("Host · {name}"),
+            ("host", _) => "This host".to_owned(),
+            (other, _) => other.to_owned(),
         };
         [
-            Some(scope),
+            Some(scope.as_str()),
             Some(self.kind.as_str()),
             Some(self.sensitivity.as_str()),
             self.pinned.then_some("Pinned"),
@@ -210,9 +221,13 @@ impl Entry {
         }
         self.text.to_lowercase().contains(&needle)
             || self.scope.to_lowercase().contains(&needle)
+            || self
+                .scope_value
+                .as_deref()
+                .is_some_and(|v| v.to_lowercase().contains(&needle))
             || self.kind.to_lowercase().contains(&needle)
             || self.sensitivity.to_lowercase().contains(&needle)
-            || self.detail().to_lowercase().contains(&needle)
+            || self.detail_for(true).to_lowercase().contains(&needle)
     }
 
     pub(crate) fn edit_target(&self) -> Option<EditTarget> {
