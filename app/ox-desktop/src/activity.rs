@@ -1,43 +1,30 @@
+//! Pixel sprites for the Desktop cabinet. The activity scenes, their acts and the games behind
+//! them are the shared `ox_desk_core::activity` stage, so Desktop and Mobile match; this file
+//! only paints a stage's rectangles and ticks it on a low-rate timer.
 use crate::appearance::Palette;
 use gpui::*;
-use std::time::{Duration, Instant};
+use ox_desk_core::activity::{GRID, Ink, Stage};
+use std::time::Duration;
 
 pub mod cabinet;
-mod scene;
-use scene::Ink;
-pub use scene::Scene;
-pub use scene::cartridge_for_scene;
+pub use ox_desk_core::activity::{Scene, seed};
 
-/// Seconds the app has been up: the slow clock that rotates the thinking sprites.
-fn uptime() -> u64 {
-    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-    START.get_or_init(Instant::now).elapsed().as_secs()
+/// The motionless frame of a scene, for reduced motion and surfaces without a runner. It
+/// depends only on the scene and the turn's seed, so a re-render never changes it.
+pub fn still(scene: Scene, p: Palette, seed: u64) -> AnyElement {
+    sprite(p, Stage::still(scene, seed))
 }
 
-/// The seed that keeps one turn's thinking sprites stable across re-renders.
-pub fn seed(thread: &str, turn: &str) -> u64 {
-    scene::seed(thread, turn)
+/// The game a click on the still sprite of `scene` opens.
+pub fn still_cartridge(scene: Scene, seed: u64) -> ox_desk_core::pocket_arcade::CartridgeGame {
+    Stage::still(scene, seed).cartridge()
 }
 
-impl Scene {
-    pub fn sprite(self, p: Palette, frame: u8) -> AnyElement {
-        self.sprite_for(p, 0, frame)
-    }
-
-    /// The motionless key frame, for reduced motion and surfaces without a runner.
-    pub fn still(self, p: Palette, seed: u64) -> AnyElement {
-        self.sprite_for(p, seed, self.key_frame())
-    }
-
-    fn sprite_for(self, p: Palette, seed: u64, frame: u8) -> AnyElement {
-        match self {
-            Self::Fire => flame(p, frame).into_any_element(),
-            Self::Loading => ox(p, frame, 2.).into_any_element(),
-            _ => {
-                let variant = scene::thinking_variant(seed, uptime());
-                cabinet(p, self, variant, frame, None).into_any_element()
-            }
-        }
+fn sprite(p: Palette, stage: Stage) -> AnyElement {
+    match stage.scene() {
+        Scene::Fire => flame(p, stage.frame()).into_any_element(),
+        Scene::Loading => ox(p, stage.frame(), 2.).into_any_element(),
+        _ => cabinet(p, stage).into_any_element(),
     }
 }
 
@@ -49,11 +36,12 @@ pub struct PlayRequested {
     pub game: ox_desk_core::pocket_arcade::CartridgeGame,
 }
 
-/// Schedule one tick after a rendered frame. A covered surface cannot spin its own timer.
+/// Schedule one tick after a rendered frame. A covered surface cannot spin its own timer, and
+/// an unfocused or hidden window schedules none.
 pub struct Runner {
     pub scene: Scene,
     pub seed: u64,
-    frame: u8,
+    stage: Stage,
     left: Option<u8>,
     tick: Option<Task<()>>,
 }
@@ -66,7 +54,7 @@ impl Runner {
         Self {
             scene,
             seed,
-            frame: 0,
+            stage: Stage::new(scene, seed),
             left: scene.one_shot(),
             tick: None,
         }
@@ -76,10 +64,20 @@ impl Runner {
         Self::new(Scene::Fire, 0)
     }
 
-    fn clicked_game(&self, motion: bool) -> ox_desk_core::pocket_arcade::CartridgeGame {
-        let seconds = if motion { uptime() } else { 0 };
-        let variant = scene::thinking_variant(self.seed, seconds);
-        scene::cartridge_for_scene(self.scene, variant)
+    /// Move to another scene in place: the stage sweeps to it and a game left a moment ago
+    /// resumes where it was. A finale gets a fresh one-shot count.
+    pub fn set_scene(&mut self, scene: Scene, seed: u64, cx: &mut Context<Self>) {
+        if (self.scene, self.seed) == (scene, seed) {
+            return;
+        }
+        self.stage.set_scene(scene, seed);
+        if self.scene != scene || scene.one_shot().is_some() {
+            self.left = scene.one_shot();
+            self.tick = None;
+        }
+        self.scene = scene;
+        self.seed = seed;
+        cx.notify();
     }
 }
 
@@ -90,19 +88,24 @@ impl Render for Runner {
             if self.left == Some(0) {
                 return div().into_any_element();
             }
-            // With motion off only a one-shot still wakes, once, to leave the slot.
+            let seen = window.is_visible();
+            let animate = p.motion && seen && window.is_window_active();
+            // One tick at a time while animating. Otherwise only a finale wakes, once, to
+            // leave the slot; a looping scene schedules nothing until the window is back.
             let frames = match self.left {
-                _ if p.motion => Some(1),
-                Some(left) => Some(u64::from(left)),
-                None => None,
+                _ if animate => Some(1),
+                Some(left) if seen => Some(u64::from(left)),
+                _ => None,
             };
-            if let Some(frames) = frames.filter(|_| self.tick.is_none() && window.is_visible()) {
+            if let Some(frames) = frames.filter(|_| self.tick.is_none()) {
                 let wait = Duration::from_millis(self.scene.tick_ms() * frames);
                 self.tick = Some(cx.spawn(async move |this, cx| {
                     cx.background_executor().timer(wait).await;
                     let _ = this.update(cx, |s, cx| {
-                        s.frame = (s.frame + 1) % 8;
                         s.tick = None;
+                        if frames == 1 {
+                            s.stage.step();
+                        }
                         if let Some(left) = &mut s.left {
                             *left = left.saturating_sub(frames as u8);
                             if *left == 0 {
@@ -113,15 +116,11 @@ impl Render for Runner {
                     });
                 }));
             }
-            let sprite = if !p.motion {
-                self.scene.still(p, self.seed)
-            } else {
-                self.scene.sprite_for(p, self.seed, self.frame)
-            };
+            let motion = p.motion;
+            let sprite = sprite(p, self.stage.shown(self.seed, motion));
             if self.scene == Scene::Fire {
                 return sprite;
             }
-            let motion = p.motion;
             div()
                 .id("arcade-sprite")
                 .cursor_pointer()
@@ -130,7 +129,7 @@ impl Render for Runner {
                 })
                 .child(sprite)
                 .on_click(cx.listener(move |s, _, _, cx| {
-                    let game = s.clicked_game(motion);
+                    let game = s.stage.shown(s.seed, motion).cartridge();
                     cx.emit(PlayRequested { game });
                 }))
                 .into_any_element()
@@ -138,25 +137,12 @@ impl Render for Runner {
     }
 }
 
-// Low-resolution sprites share the terminal palette and one eight-frame clock.
-fn cabinet(
-    p: Palette,
-    scene: Scene,
-    variant: u8,
-    frame: u8,
-    bonus: Option<u8>,
-) -> impl IntoElement {
+/// Paint one frame of a stage: a handful of quads on a 20 by 11 grid of two-pixel cells.
+fn cabinet(p: Palette, stage: Stage) -> impl IntoElement {
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
-            let mut rect = |x: i32, y: i32, w: i32, h: i32, color| {
-                let at = bounds.origin + point(px(x as f32 * 2.), px(y as f32 * 2.));
-                window.paint_quad(fill(
-                    Bounds::new(at, size(px(w as f32 * 2.), px(h as f32 * 2.))),
-                    rgb(color),
-                ));
-            };
-            let mut paint = |x: i32, y: i32, w: i32, h: i32, ink: Ink| {
+            stage.draw(&mut |x: i32, y: i32, w: i32, h: i32, ink: Ink| {
                 let color = match ink {
                     Ink::Fg => p.fg,
                     Ink::Accent => p.accent,
@@ -167,17 +153,16 @@ fn cabinet(
                     Ink::Line => p.line,
                     Ink::Panel => p.panel,
                 };
-                rect(x, y, w, h, color);
-            };
-            if let Some(kind) = bonus {
-                scene::draw_bonus(kind, frame, &mut paint);
-                return;
-            }
-            scene::draw(scene, variant, frame, &mut paint);
+                let at = bounds.origin + point(px(x as f32 * 2.), px(y as f32 * 2.));
+                window.paint_quad(fill(
+                    Bounds::new(at, size(px(w as f32 * 2.), px(h as f32 * 2.))),
+                    rgb(color),
+                ));
+            });
         },
     )
-    .w(px(scene::GRID.0 as f32 * 2.))
-    .h(px(scene::GRID.1 as f32 * 2.))
+    .w(px(GRID.0 as f32 * 2.))
+    .h(px(GRID.1 as f32 * 2.))
     .flex_shrink_0()
 }
 

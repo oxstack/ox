@@ -1,12 +1,13 @@
-//! Animated 8-fps OX Arcade sprite runner for mobile GPUI views.
+//! Animated OX Arcade sprite runner for mobile GPUI views.
 //!
-//! Honors system Reduce Motion (drawing the crisp key frame instead of ticking)
-//! and stops scheduling timers while the window is inactive so backgrounded
-//! apps burn zero battery.
+//! The scene, its acts and the games behind them are the shared `ox_desk_core::activity`
+//! stage, so the phone shows exactly what OX Desktop shows. The runner only paints the
+//! stage's rectangles and ticks it on a low-rate timer: 8 fps, 2 fps while waiting.
 //!
-//! While idle (not tapped), standard pixel animations run untouched. Tapping
-//! the sprite opens the Pocket Cabinet directly into the matching playable
-//! retro game.
+//! Honors system and in-app Reduce Motion (drawing a still frame instead of ticking) and
+//! schedules no timer while the window is inactive, so a backgrounded app burns nothing.
+//!
+//! Tapping the sprite opens the Pocket Cabinet on the game that matches the act on screen.
 
 use super::{Palette, flame, ox, scene};
 use gpui::prelude::FluentBuilder as _;
@@ -17,17 +18,12 @@ use gpui::{
 };
 use ox_desk_core::pocket_arcade::CartridgeGame;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub(crate) use scene::Scene;
+use scene::{Ink, Stage};
 
 static NEXT_RUNNER_ID: AtomicU64 = AtomicU64::new(1);
-
-/// Seconds the app has been up: rotates thinking mini-scenes every 12 seconds.
-fn uptime() -> u64 {
-    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-    START.get_or_init(Instant::now).elapsed().as_secs()
-}
 
 /// Stable turn seed matching desktop's activity strip.
 #[allow(dead_code)]
@@ -35,29 +31,28 @@ pub(crate) fn seed(thread: &str, turn: &str) -> u64 {
     scene::seed(thread, turn)
 }
 
-/// Draw one frame of a scene on the 20x11 pixel grid.
-fn cabinet(p: Palette, scene: Scene, variant: u8, frame: u8) -> impl IntoElement {
+/// Paint one frame of the stage on the 20x11 pixel grid: a few quads, no allocation.
+fn cabinet(p: Palette, stage: Stage) -> impl IntoElement {
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
-            let mut paint = |x: i32, y: i32, w: i32, h: i32, ink: scene::Ink| {
+            stage.draw(&mut |x: i32, y: i32, w: i32, h: i32, ink: Ink| {
                 let color = match ink {
-                    scene::Ink::Fg => p.fg,
-                    scene::Ink::Accent => p.accent,
-                    scene::Ink::OnAccent => p.on_accent,
-                    scene::Ink::Warning => p.warning,
-                    scene::Ink::Success => p.success,
-                    scene::Ink::Error => p.error,
-                    scene::Ink::Line => p.line,
-                    scene::Ink::Panel => p.panel,
+                    Ink::Fg => p.fg,
+                    Ink::Accent => p.accent,
+                    Ink::OnAccent => p.on_accent,
+                    Ink::Warning => p.warning,
+                    Ink::Success => p.success,
+                    Ink::Error => p.error,
+                    Ink::Line => p.line,
+                    Ink::Panel => p.panel,
                 };
                 let at = bounds.origin + point(px(x as f32 * 2.), px(y as f32 * 2.));
                 window.paint_quad(fill(
                     Bounds::new(at, size(px(w as f32 * 2.), px(h as f32 * 2.))),
                     rgb(color),
                 ));
-            };
-            scene::draw(scene, variant, frame, &mut paint);
+            });
         },
     )
     .w(px(scene::GRID.0 as f32 * 2.))
@@ -65,16 +60,11 @@ fn cabinet(p: Palette, scene: Scene, variant: u8, frame: u8) -> impl IntoElement
     .flex_shrink_0()
 }
 
-fn sprite_for(scene: Scene, p: Palette, seed: u64, frame: u8, motion: bool) -> AnyElement {
-    match scene {
-        Scene::Fire => flame(p, frame).into_any_element(),
-        Scene::Loading => ox(p, frame, 2.).into_any_element(),
-        _ => {
-            // A redraw for unrelated content must not rotate the still scene.
-            let seconds = if !motion { 0 } else { uptime() };
-            let variant = scene::thinking_variant(seed, seconds);
-            cabinet(p, scene, variant, frame).into_any_element()
-        }
+fn sprite_for(p: Palette, stage: Stage) -> AnyElement {
+    match stage.scene() {
+        Scene::Fire => flame(p, stage.frame()).into_any_element(),
+        Scene::Loading => ox(p, stage.frame(), 2.).into_any_element(),
+        _ => cabinet(p, stage).into_any_element(),
     }
 }
 
@@ -87,13 +77,14 @@ pub(crate) struct PlayRequested {
     pub(crate) game: CartridgeGame,
 }
 
-/// Animated sprite entity. Standard animations loop gently when not tapped;
-/// tapping launches the Pocket Cabinet with the matching retro cartridge.
+/// Animated sprite entity. The stage keeps playing across scene changes (a sweep moves from
+/// one act to the next, and a game left for a moment resumes); tapping launches the Pocket
+/// Cabinet with the matching retro cartridge.
 pub(crate) struct Runner {
     id: u64,
     pub(crate) scene: Scene,
     pub(crate) seed: u64,
-    frame: u8,
+    stage: Stage,
     left: Option<u8>,
     tick: Option<Task<()>>,
     lobby: bool,
@@ -108,7 +99,7 @@ impl Runner {
             id: NEXT_RUNNER_ID.fetch_add(1, Ordering::Relaxed),
             scene,
             seed,
-            frame: 0,
+            stage: Stage::new(scene, seed),
             left: scene.one_shot(),
             tick: None,
             lobby: false,
@@ -123,17 +114,19 @@ impl Runner {
         }
     }
 
-    /// Update the active scene without recreating the entity or resetting its
-    /// clock unnecessarily.
+    /// Move to another scene without recreating the entity: the stage sweeps to it and a
+    /// game seen recently resumes. A finale gets a fresh one-shot count.
     pub(crate) fn set_scene(&mut self, scene: Scene, seed: u64, cx: &mut Context<Self>) {
         if self.scene == scene && self.seed == seed {
             return;
         }
+        self.stage.set_scene(scene, seed);
+        if self.scene != scene || scene.one_shot().is_some() {
+            self.left = scene.one_shot();
+            self.tick = None;
+        }
         self.scene = scene;
         self.seed = seed;
-        self.frame = 0;
-        self.left = scene.one_shot();
-        self.tick = None;
         cx.notify();
     }
 
@@ -142,13 +135,13 @@ impl Runner {
         cx.notify();
     }
 
+    /// The game a tap opens: the one on screen, so `motion` is the value the frame was drawn
+    /// with.
     fn tapped_game(&self, motion: bool) -> CartridgeGame {
         if self.lobby {
             return CartridgeGame::OxJump;
         }
-        let seconds = if motion { uptime() } else { 0 };
-        let variant = scene::thinking_variant(self.seed, seconds);
-        scene::cartridge_for_scene(self.scene, variant)
+        self.stage.shown(self.seed, motion).cartridge()
     }
 }
 
@@ -161,18 +154,22 @@ impl Render for Runner {
         let motion = p.motion;
         #[cfg(target_os = "ios")]
         let motion = motion && !super::reduce_motion_enabled();
+        let active = window.is_window_active();
+        // Animate one tick at a time; with motion off a finale still leaves its slot once.
         let frames = match self.left {
-            _ if motion && !self.lobby => Some(1),
-            Some(left) => Some(u64::from(left)),
-            None => None,
+            _ if motion && active && !self.lobby => Some(1),
+            Some(left) if active => Some(u64::from(left)),
+            _ => None,
         };
-        if let Some(frames) = frames.filter(|_| self.tick.is_none() && window.is_window_active()) {
+        if let Some(frames) = frames.filter(|_| self.tick.is_none()) {
             let wait = Duration::from_millis(self.scene.tick_ms() * frames);
             self.tick = Some(cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(wait).await;
                 let _ = this.update(cx, |runner, cx| {
-                    runner.frame = (runner.frame + 1) % 8;
                     runner.tick = None;
+                    if frames == 1 {
+                        runner.stage.step();
+                    }
                     if let Some(left) = &mut runner.left {
                         *left = left.saturating_sub(frames as u8);
                         if *left == 0 {
@@ -185,10 +182,8 @@ impl Render for Runner {
         }
         let sprite = if self.lobby {
             ox(p, 0, 3.).into_any_element()
-        } else if !motion {
-            sprite_for(self.scene, p, self.seed, self.scene.key_frame(), false)
         } else {
-            sprite_for(self.scene, p, self.seed, self.frame, true)
+            sprite_for(p, self.stage.shown(self.seed, motion))
         };
         if self.scene == Scene::Fire {
             return sprite;

@@ -1609,26 +1609,23 @@ impl Workbench {
             .map(|row| row.title().to_owned());
         let live = self.activity_scene();
         let seen = self.front && window.is_visible();
-        let animate = p.motion && seen && window.is_window_active();
-        // A finale plays once even with motion off: it is a still that leaves on one timer.
-        if let Some((scene, seed, _)) = live
-            .as_ref()
-            .filter(|(scene, _, _)| animate || (seen && scene.one_shot().is_some()))
-        {
-            if self.runner.as_ref().is_none_or(|r| {
-                let r = r.read(cx);
-                (r.scene, r.seed) != (*scene, *seed)
-            }) {
-                let (scene, seed) = (*scene, *seed);
+        // One runner lives while the slot is on screen and follows the scene in place, so a
+        // game keeps playing across tool calls. It ticks only while motion is on and the
+        // window is focused; with motion off it shows a still, and a finale still leaves on
+        // one timer.
+        if let Some((scene, seed, _)) = live.as_ref().filter(|_| seen) {
+            let (scene, seed) = (*scene, *seed);
+            if let Some(runner) = &self.runner {
+                runner.update(cx, |runner, cx| runner.set_scene(scene, seed, cx));
+            } else {
                 let runner = cx.new(|_| activity::Runner::new(scene, seed));
-                self.finale_watch = scene.one_shot().map(|_| {
-                    cx.subscribe(&runner, |s, _, _: &activity::Finished, cx| {
+                self.finale_watch =
+                    Some(cx.subscribe(&runner, |s, _, _: &activity::Finished, cx| {
                         s.finale = None;
                         s.runner = None;
                         s.runner_play = None;
                         cx.notify();
-                    })
-                });
+                    }));
                 self.runner_play = Some(cx.subscribe(
                     &runner,
                     |_, _, event: &activity::PlayRequested, cx| {
@@ -1649,7 +1646,7 @@ impl Workbench {
                     .as_ref()
                     .map(|r| r.clone().into_any_element())
                     .unwrap_or_else(|| {
-                        let game = activity::cartridge_for_scene(scene, 0);
+                        let game = activity::still_cartridge(scene, seed);
                         div()
                             .id("arcade-sprite-still")
                             .cursor_pointer()
@@ -1657,7 +1654,7 @@ impl Workbench {
                                 gpui_component::tooltip::Tooltip::new("Play Pocket Arcade")
                                     .build(window, cx)
                             })
-                            .child(scene.still(p, seed))
+                            .child(activity::still(scene, p, seed))
                             .on_click(cx.listener(move |_, _, _, cx| {
                                 cx.emit(OpenArcade(game));
                             }))
