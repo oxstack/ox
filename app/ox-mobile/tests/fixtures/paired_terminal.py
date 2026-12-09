@@ -57,9 +57,7 @@ class Simulator:
         self.container = Path(container) if container is not None else None
         if self.ios:
             if self.container is None:
-                self.container = Path(self.command(
-                    self.simctl, "get_app_container", args.device, args.bundle, "data"
-                ).strip())
+                self.container = Path(self.simctl_container(args.device, args.bundle))
             for index in range(2):
                 self.input_file(index).unlink(missing_ok=True)
             self.stderr.write_bytes(b"")
@@ -82,8 +80,26 @@ class Simulator:
             ).strip())
 
     @staticmethod
-    def command(prefix, *args):
-        return subprocess.check_output([*prefix, *args], text=True, timeout=15)
+    def command(prefix, *args, timeout=15):
+        return subprocess.check_output([*prefix, *args], text=True, timeout=timeout)
+
+    def simctl_container(self, device, bundle, *, attempts=2, timeout=30):
+        # CoreSimulator IPC can stall past 15 s on busy macOS CI runners (see #561).
+        last_error = None
+        for attempt in range(1, attempts + 1):
+            try:
+                return self.command(
+                    self.simctl, "get_app_container", device, bundle, "data",
+                    timeout=timeout,
+                ).strip()
+            except subprocess.TimeoutExpired as error:
+                last_error = error
+                print(
+                    f"::warning::iOS get_app_container attempt {attempt}: {error}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        raise last_error
 
     def launch(self, command, status=None):
         # The command includes a one-use pairing code. Avoid echoing argv.
@@ -247,9 +263,11 @@ def run(args):
         process = stack.enter_context(session_host(args.host.resolve(), root, env, host_log))
         state = Path(env["OX_HOST_STATE_DIR"])
         # Wait for the admin listener to answer before enabling iroh; bind()
-        # exposes the socket path before accept() runs.
-        wait(lambda: admin_socket(state).exists() and admin(state, {"type": "status"}, timeout=4),
-             seconds=20)
+        # exposes the socket path before accept() runs. Cold ox-host startup
+        # has been measured at 9-22 s on loaded macOS simulator runners (see
+        # iroh_fixture.key_on), exceeding 20 s on runs 48173778854 and 48179525011.
+        wait(lambda: admin_socket(state).exists() and admin(state, {"type": "status"}, timeout=8),
+             seconds=45)
         origin, address = key_on(state)
         sockets = address.split("@", 1)[1].split(",")
         loopback = next((sock for sock in sockets if sock.startswith("127.0.0.1:")), None)

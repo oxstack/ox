@@ -102,6 +102,7 @@ use ox_host_web::{
 const SIGN_IN_TO_RUNTIME: &str = "Sign in to this runtime on the OX host, then reconnect.";
 
 mod fleet;
+mod host_push;
 mod linked_worker;
 mod memory_view;
 mod projects_view;
@@ -170,6 +171,7 @@ pub(crate) enum Screen {
     InputTest,
     ArcadeGallery,
     ProviderKeys,
+    WebSearch,
 }
 
 /// What the Routes screen chooses a route for.
@@ -224,6 +226,7 @@ enum SessionOpen {
         thread: String,
     },
     Moved(MovedOpen),
+    RemoteHandoff(RemoteHandoffOpen),
     LinkedWorker(Box<linked_worker::Opening>),
     #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
     Tap {
@@ -328,17 +331,44 @@ struct TappedAlert {
     destination: Option<remote::ApprovalPairing>,
 }
 
+#[derive(Clone)]
+struct RemoteHandoffOpen {
+    pairing: String,
+    origin: String,
+    host_id: String,
+    /// `Some(thread)` opens the started conversation directly; `None` subscribes
+    /// to the destination scope on `Screen::Sessions` so a `YoloAsksEveryTime`
+    /// approval can be answered on screen.
+    thread: Option<String>,
+}
+
+/// An in-flight cross-host handoff tracked independently of [`HandoffForm`] so
+/// switching to the destination host and scope to answer a `YoloAsksEveryTime`
+/// approval keeps the waiting `ReceiveRemoteHandoff` request alive.
+struct PendingRemoteHandoff {
+    generation: u64,
+    dest_pairing: String,
+    awaiting_approval: bool,
+    _remote_task: Task<()>,
+    _phase_task: Task<()>,
+}
+
 /// The open "Continue in…" form. Its source binding is fixed when it opens, so
 /// a selection or host change cannot make it act on another conversation.
 struct HandoffForm {
     binding: handoff::Binding,
+    target_host: handoff::TargetHost,
+    remote_destinations: Vec<handoff::RemoteDestination>,
+    discovering_hosts: bool,
     route: Option<Route>,
     mode: ox_desk_core::modes::ModeRequest,
     request_id: Option<String>,
+    remote_phase: handoff::RemotePhase,
     status: Option<String>,
     error: Option<String>,
     /// This attempt finished or its delivery could not be confirmed.
     done: bool,
+    _discover_task: Option<Task<()>>,
 }
 
 /// Key-transfer review and explicit send state.
@@ -475,11 +505,20 @@ pub(crate) struct Mobile {
     #[cfg(target_os = "android")]
     android_mention_query: Option<(Option<String>, String)>,
     provider_keys: Option<Entity<ProviderKeys>>,
+    web_search: Option<Entity<crate::web_search::screen::WebSearch>>,
+    web_search_enabled: Option<bool>,
+    host_push: host_push::HostPush,
     advanced_configuration: Option<Entity<crate::advanced_configuration::AdvancedConfiguration>>,
     key_transfer: KeyTransferState,
     /// Bumped for every paired connection, so a reply for an earlier client
     /// cannot be mistaken for one from the client now on screen.
     pairing_epoch: u64,
+    /// Active history brokers keyed by local pairing reference. Kept alive
+    /// across host switches for hosts with outstanding handoff receipts.
+    handoff_brokers: HashMap<String, remote::HandoffBroker>,
+    _handoff_brokers_sync: Option<Task<()>>,
+    remote_handoff: Option<PendingRemoteHandoff>,
+    remote_handoff_generation: u64,
     move_offer: Option<(MoveSource, Option<remote::MovePairing>)>,
     move_offer_generation: u64,
     move_offer_task: Option<Task<()>>,
@@ -798,6 +837,7 @@ impl Mobile {
                 .placeholder("Message")
         });
         let details = host_details::Details::new(window, cx);
+        let host_push = host_push::HostPush::new(window, cx);
         let route_picker = route_selector::RoutePickerWidget::new(window, cx);
         let model_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search models…"));
         let find_input =
@@ -1030,9 +1070,16 @@ impl Mobile {
             #[cfg(target_os = "android")]
             android_mention_query: None,
             provider_keys: None,
+            web_search: None,
+            web_search_enabled: None,
+            host_push,
             advanced_configuration: None,
             key_transfer: KeyTransferState::default(),
             pairing_epoch: 0,
+            handoff_brokers: HashMap::new(),
+            _handoff_brokers_sync: None,
+            remote_handoff: None,
+            remote_handoff_generation: 0,
             move_offer: None,
             move_offer_generation: 0,
             move_offer_task: None,
@@ -2373,6 +2420,8 @@ impl Mobile {
                         // the legacy file or one validated pairing reference are
                         // touched, so the reset cannot reach another path.
                         app.abandon_host(window, cx);
+                        app._handoff_brokers_sync = None;
+                        app.handoff_brokers.clear();
                         app.inline_terminals.clear();
                         let _ = DraftStorage::reset_all();
                         app.drafts.clear();
@@ -2423,6 +2472,8 @@ impl Mobile {
                 app.busy = false;
                 match result {
                     Ok(true) => {
+                        app._handoff_brokers_sync = None;
+                        app.handoff_brokers.remove(&removed);
                         app.inline_terminals.retain(|key, _| key.pairing != removed);
                         app.damaged_pairing = None;
                         app.open_hosts(window, cx);
@@ -2566,6 +2617,16 @@ impl Mobile {
         }
         if self.screen == Screen::ProviderKeys && screen != Screen::ProviderKeys {
             self.provider_keys = None;
+        }
+        if self.screen == Screen::WebSearch && screen != Screen::WebSearch {
+            if let Some(enabled) = self
+                .web_search
+                .as_ref()
+                .and_then(|screen| screen.read(cx).enabled_state())
+            {
+                self.web_search_enabled = Some(enabled);
+            }
+            self.web_search = None;
         }
         if self.screen == Screen::AdvancedConfiguration && screen != Screen::AdvancedConfiguration {
             self.advanced_configuration = None;
@@ -2727,6 +2788,7 @@ impl Mobile {
             self.interrupt_tap();
             host_details::service::refresh_in_background(self, window, cx);
             self.refresh_preview_access(window, cx);
+            self.refresh_host_push(window, cx);
         }
         if leaving_project_memory && screen == Screen::Conversation {
             self.refresh_conversation(window, cx);
@@ -3043,6 +3105,27 @@ impl Mobile {
         }
     }
 
+    fn sync_handoff_brokers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let existing: BTreeSet<String> = self.handoff_brokers.keys().cloned().collect();
+        let task = cx.background_spawn(async move { remote::sync_handoff_brokers(existing) });
+        self._handoff_brokers_sync = Some(cx.spawn_in(window, async move |this, cx| {
+            let (receipt_hosts, started) = task.await;
+            let _ = this.update_in(cx, |app, _, _| {
+                for (pairing, broker) in started {
+                    app.handoff_brokers.entry(pairing).or_insert(broker);
+                }
+                app.handoff_brokers.retain(|pairing, _| {
+                    receipt_hosts.contains(pairing)
+                        || app.pairing.as_deref() == Some(pairing.as_str())
+                        || app
+                            .remote_handoff
+                            .as_ref()
+                            .is_some_and(|pending| pending.dest_pairing == *pairing)
+                });
+            });
+        }));
+    }
+
     fn adopt_host(
         &mut self,
         pairing: String,
@@ -3053,8 +3136,15 @@ impl Mobile {
         cx: &mut Context<Self>,
     ) {
         // Flush and drop the previous host first, while its drafts still have
-        // their original pairing and credential identity.
+        // their original pairing and credential identity. Preserve an in-flight
+        // cross-host handoff when adopting its destination to answer a
+        // `YoloAsksEveryTime` approval on that scope.
+        let awaiting_handoff = self
+            .remote_handoff
+            .take()
+            .filter(|pending| pending.awaiting_approval && pending.dest_pairing == pairing);
         self.abandon_host(window, cx);
+        self.remote_handoff = awaiting_handoff;
         self.inline_terminals
             .retain(|key, _| key.pairing != pairing || key.credential == identity);
         self.drafts
@@ -3062,9 +3152,13 @@ impl Mobile {
         self.draft_storage = DraftStorage::open(pairing.clone(), identity)
             .ok()
             .map(DraftWriter::new);
+        self.handoff_brokers
+            .entry(pairing.clone())
+            .or_insert_with(|| remote::HandoffBroker::start(client.clone()));
         self.pairing = Some(pairing);
         self.origin = origin;
         self.client = Some(client);
+        self.sync_handoff_brokers(window, cx);
         if self.screen == Screen::Settings {
             self.refresh_preview_access(window, cx);
         }
@@ -3104,6 +3198,7 @@ impl Mobile {
         self.cancel_linked_worker_open();
         self.fleet.pause_home();
         self.pairing_epoch = self.pairing_epoch.wrapping_add(1);
+        self.remote_handoff = None;
         self.temporary_host = false;
         self.clear_move_offer();
         self.key_transfer.reset();
@@ -3178,6 +3273,9 @@ impl Mobile {
         self.details.reset(window, cx);
         self.preview_access.reset();
         self.provider_keys = None;
+        self.web_search = None;
+        self.web_search_enabled = None;
+        self.host_push.reset(window, cx);
         self.providers = None;
         self.handoff = None;
         self.file_patch = None;
@@ -3364,6 +3462,8 @@ impl Mobile {
                 app.busy = false;
                 match result {
                     Ok(()) => {
+                        app._handoff_brokers_sync = None;
+                        app.handoff_brokers.remove(&removed);
                         app.inline_terminals.retain(|key, _| key.pairing != removed);
                         app.drafts.retain(|key, _| key.pairing != removed);
                         app.hosts.retain(|host| host.pairing != removed);
@@ -3647,6 +3747,11 @@ impl Mobile {
             }
             _ => None,
         };
+        let remote_handoff = match &intent {
+            SessionOpen::RemoteHandoff(opening) => Some(opening.clone()),
+            _ => None,
+        };
+        let remote_handoff_task = remote_handoff.clone();
         let worker = match &intent {
             SessionOpen::LinkedWorker(worker) => Some(worker.clone()),
             _ => None,
@@ -3684,6 +3789,19 @@ impl Mobile {
                 remote::subscribe_move(&receipt, &saved)
                     .map(|moved| (moved.session, Some((moved.client, moved.directory))))
                     .map_err(|_| remote::moved_unavailable())
+            } else if let Some(opening) = remote_handoff_task {
+                remote::subscribe_remote_handoff(
+                    &opening.pairing,
+                    &opening.origin,
+                    &opening.host_id,
+                    &subscribing,
+                )
+                .map(|verified| {
+                    (
+                        verified.session,
+                        Some((verified.client, verified.directory)),
+                    )
+                })
             } else if let Some(worker) = worker {
                 worker.subscribe().map(|verified| {
                     (
@@ -3930,8 +4048,8 @@ impl Mobile {
                 } else {
                     (None, target)
                 };
-                let moved_snapshot =
-                    if let (Some(moved), Some((client, directory))) = (moved, target) {
+                let moved_snapshot = match (moved, remote_handoff.as_ref(), target) {
+                    (Some(moved), _, Some((client, directory))) => {
                         let receipt = &moved.source.receipt;
                         if !move_open::same_scope(&receipt.scope, &resolved)
                             || !moved.saved.still_saved(&receipt.origin)
@@ -3953,9 +4071,26 @@ impl Mobile {
                         app.project = Some(resolved.project.clone());
                         app.directory = directory;
                         Some(first)
-                    } else {
-                        None
-                    };
+                    }
+                    (_, Some(opening), Some((client, directory))) => {
+                        let first = incoming.try_recv().ok();
+                        let identity = client.local_pairing_id().to_owned();
+                        app.adopt_host(
+                            opening.pairing.clone(),
+                            opening.origin.clone(),
+                            client,
+                            identity,
+                            window,
+                            cx,
+                        );
+                        app.temporary_host = false;
+                        let _ = crate::credentials::activate(&opening.pairing);
+                        app.project = Some(resolved.project.clone());
+                        app.directory = directory;
+                        first
+                    }
+                    _ => None,
+                };
                 let invitation_snapshot = if invitation.is_some() {
                     let Ok(first) = incoming.try_recv() else {
                         app.open_note = Some(OPEN_SESSION_NOTE.into());
@@ -4207,6 +4342,11 @@ impl Mobile {
                 }));
                 if let Some(moved) = moved {
                     app.open_thread(moved.source.receipt.thread.clone(), window, cx);
+                }
+                if let Some(opening) = remote_handoff
+                    && let Some(thread) = opening.thread
+                {
+                    app.open_thread(thread, window, cx);
                 }
                 if let Some((_, thread)) = invitation {
                     app.open_thread(thread, window, cx);
@@ -5353,33 +5493,79 @@ impl Mobile {
         }
         self.handoff_request
             .update(cx, |input, cx| input.set_value("", window, cx));
+        let source_repo = self
+            .directory
+            .checkouts
+            .iter()
+            .find(|checkout| checkout.path == scope.project)
+            .and_then(|checkout| checkout.repository.clone());
+        let current_pairing = self.pairing.clone();
+        let hosts = self.hosts.clone();
+        let has_other_hosts = hosts
+            .iter()
+            .any(|host| !host.legacy && current_pairing.as_deref() != Some(host.pairing.as_str()));
+        let binding = handoff::Binding {
+            scope: scope.clone(),
+            thread,
+            origin: self.origin.clone(),
+        };
+        let discover_task = if let Some(repo) = source_repo.filter(|_| has_other_hosts) {
+            let expected_binding = binding.clone();
+            let epoch = self.pairing_epoch;
+            let task = cx.background_spawn(async move {
+                remote::discover_handoff_destinations(&repo, current_pairing.as_deref(), &hosts)
+            });
+            Some(cx.spawn_in(window, async move |this, cx| {
+                let destinations = task.await;
+                let _ = this.update_in(cx, |app, _, cx| {
+                    if app.pairing_epoch != epoch {
+                        return;
+                    }
+                    if let Some(form) = app.handoff.as_mut()
+                        && form.binding == expected_binding
+                    {
+                        form.discovering_hosts = false;
+                        form.remote_destinations = destinations;
+                        cx.notify();
+                    }
+                });
+            }))
+        } else {
+            None
+        };
+        let discovering_hosts = discover_task.is_some();
         self.handoff = Some(HandoffForm {
+            target_host: handoff::TargetHost::Current,
+            remote_destinations: Vec::new(),
+            discovering_hosts,
             route: handoff::default_route(&scope, &self.directory.routes),
             mode: ox_desk_core::modes::ModeRequest::Inherit,
-            binding: handoff::Binding {
-                scope,
-                thread,
-                origin: self.origin.clone(),
-            },
+            binding,
             request_id: None,
+            remote_phase: handoff::RemotePhase::Idle,
             status: None,
             error: None,
             done: false,
+            _discover_task: discover_task,
         });
         self.navigate(Screen::Handoff, window, cx);
     }
 
-    /// Send the typed, host-side `StartHandoff`. The source is the thread the
-    /// form opened on and the destination is one exact configured route; the
-    /// operator chooses any supported permission mode including YOLO.
+    /// Send the typed, host-side `StartHandoff` (same host) or cross-host
+    /// `InspectHandoffTarget` → `PrepareRemoteHandoff` → `ReceiveRemoteHandoff`.
     fn start_handoff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(form) = self.handoff.as_ref() else {
             return;
         };
-        if form.request_id.is_some() || form.done {
+        if form.request_id.is_some()
+            || form.remote_phase.in_flight()
+            || self.remote_handoff.is_some()
+            || form.done
+        {
             return;
         }
         let binding = form.binding.clone();
+        let target_host = form.target_host.clone();
         let mode = form.mode;
         let Some(route) = form.route.clone() else {
             if let Some(form) = self.handoff.as_mut() {
@@ -5403,10 +5589,11 @@ impl Mobile {
                     .displayed_access(Some(&binding.thread))
                     .is_some_and(ox_desk_core::runtime::Access::bypasses_permissions)
         });
+        let available_routes = target_host.routes(&self.directory.routes).to_vec();
         let start = match handoff::start(
             &binding,
             &route,
-            &self.directory.routes,
+            &available_routes,
             &request,
             mode,
             source_is_yolo,
@@ -5420,6 +5607,174 @@ impl Mobile {
                 return;
             }
         };
+        if let Some(dest) = target_host.remote().cloned() {
+            let (Some(source_pairing), Some(source_client)) =
+                (self.pairing.clone(), self.client.clone())
+            else {
+                if let Some(form) = self.handoff.as_mut() {
+                    form.error = Some("Reconnect to the host before starting a handoff.".into());
+                }
+                cx.notify();
+                return;
+            };
+            let source_scope = binding.scope.clone();
+            let approval_scope = Scope {
+                project: dest.project.clone(),
+                route: start.route(),
+            };
+            let expected_binding = binding.clone();
+            let phase_binding = binding.clone();
+            self.remote_handoff_generation = self.remote_handoff_generation.wrapping_add(1);
+            let handoff_gen = self.remote_handoff_generation;
+            let dest_pairing = dest.pairing.clone();
+            let dest_for_task = dest.clone();
+            let approval_dest = dest.clone();
+            let (phase_tx, phase_rx) = flume::unbounded();
+            let task = cx.background_spawn(async move {
+                remote::execute_remote_handoff(
+                    source_pairing,
+                    source_client,
+                    source_scope,
+                    start,
+                    dest_for_task,
+                    phase_tx,
+                )
+            });
+            window.blur(cx);
+            let phase_task = cx.spawn_in(window, async move |this, cx| {
+                while let Ok(phase) = phase_rx.recv_async().await {
+                    if this
+                        .update_in(cx, |app, window, cx| {
+                            if !app
+                                .remote_handoff
+                                .as_ref()
+                                .is_some_and(|pending| pending.generation == handoff_gen)
+                            {
+                                return;
+                            }
+                            if let Some(form) =
+                                app.handoff.as_mut().filter(|f| f.binding == phase_binding)
+                                && !form.done
+                            {
+                                form.remote_phase = phase;
+                            }
+                            if phase == handoff::RemotePhase::AwaitingApproval {
+                                let should_open =
+                                    if let Some(pending) = app.remote_handoff.as_mut().filter(|p| {
+                                        p.generation == handoff_gen && !p.awaiting_approval
+                                    }) {
+                                        pending.awaiting_approval = true;
+                                        true
+                                    } else {
+                                        false
+                                    };
+                                if should_open {
+                                    app.connect(
+                                        approval_scope.clone(),
+                                        SessionOpen::RemoteHandoff(RemoteHandoffOpen {
+                                            pairing: approval_dest.pairing.clone(),
+                                            origin: approval_dest.origin.clone(),
+                                            host_id: approval_dest.host_id.clone(),
+                                            thread: None,
+                                        }),
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            }
+                            cx.notify();
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            let remote_task = cx.spawn_in(window, async move |this, cx| {
+                let result = task.await;
+                let _ = this.update_in(cx, |app, window, cx| {
+                    let Some(pending) = app
+                        .remote_handoff
+                        .take_if(|pending| pending.generation == handoff_gen)
+                    else {
+                        return;
+                    };
+                    let was_awaiting_approval = pending.awaiting_approval;
+                    drop(pending);
+                    match result {
+                        Ok((target_scope, session, dest_broker)) => {
+                            app.handoff_brokers
+                                .entry(dest.pairing.clone())
+                                .or_insert(dest_broker);
+                            if let Some(form) = app
+                                .handoff
+                                .as_mut()
+                                .filter(|f| f.binding == expected_binding)
+                            {
+                                form.remote_phase = handoff::RemotePhase::Completed;
+                                form.status = Some(format!(
+                                    "Continued on {} ({}).",
+                                    dest.host_name,
+                                    target_scope.route.label()
+                                ));
+                                form.done = true;
+                            }
+                            app.handoff_request
+                                .update(cx, |input, cx| input.set_value("", window, cx));
+                            if app.pairing.as_deref() == Some(dest.pairing.as_str())
+                                && app.scope.as_ref() == Some(&target_scope)
+                                && app.session.is_some()
+                            {
+                                app.open_thread(session, window, cx);
+                            } else {
+                                if was_awaiting_approval && app.busy {
+                                    app.request = None;
+                                    app.busy = false;
+                                }
+                                app.connect(
+                                    target_scope,
+                                    SessionOpen::RemoteHandoff(RemoteHandoffOpen {
+                                        pairing: dest.pairing.clone(),
+                                        origin: dest.origin.clone(),
+                                        host_id: dest.host_id.clone(),
+                                        thread: Some(session),
+                                    }),
+                                    window,
+                                    cx,
+                                );
+                            }
+                        }
+                        Err(error) => {
+                            if let Some(form) = app
+                                .handoff
+                                .as_mut()
+                                .filter(|f| f.binding == expected_binding)
+                            {
+                                form.remote_phase.on_failed();
+                                form.error = Some(error.to_string());
+                            } else if was_awaiting_approval {
+                                app.failure(error, cx);
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+            self.remote_handoff = Some(PendingRemoteHandoff {
+                generation: handoff_gen,
+                dest_pairing,
+                awaiting_approval: false,
+                _remote_task: remote_task,
+                _phase_task: phase_task,
+            });
+            if let Some(form) = self.handoff.as_mut() {
+                form.remote_phase.begin();
+                form.status = None;
+                form.error = None;
+            }
+            cx.notify();
+            return;
+        }
         let Some(store) = self
             .store()
             .filter(|store| store.state() == &Connection::Ready)
@@ -5504,6 +5859,8 @@ impl Mobile {
                 match result {
                     Ok((next, warning)) => {
                         app.abandon_host(window, cx);
+                        app._handoff_brokers_sync = None;
+                        app.handoff_brokers.remove(&removed);
                         // Only this host's drafts go; the other hosts keep theirs.
                         app.inline_terminals.retain(|key, _| key.pairing != removed);
                         app.drafts.retain(|key, _| key.pairing != removed);
@@ -6341,6 +6698,7 @@ impl Render for Mobile {
                 .gallery_scene
                 .map_or("OX Arcade", arcade::gallery::GalleryScene::title),
             Screen::ProviderKeys => "API keys",
+            Screen::WebSearch => "Web search",
         }
         .to_owned();
         let error_location = format!("Mobile → {title}");
@@ -6621,6 +6979,10 @@ impl Render for Mobile {
             .into_any_element(),
             Screen::ProviderKeys => self
                 .provider_keys
+                .clone()
+                .map_or_else(|| div().into_any_element(), IntoElement::into_any_element),
+            Screen::WebSearch => self
+                .web_search
                 .clone()
                 .map_or_else(|| div().into_any_element(), IntoElement::into_any_element),
         };
@@ -7474,7 +7836,8 @@ impl Mobile {
             | Screen::Claude
             | Screen::Antigravity
             | Screen::Providers
-            | Screen::ProviderKeys => Some(Screen::Settings),
+            | Screen::ProviderKeys
+            | Screen::WebSearch => Some(Screen::Settings),
             Screen::InputTest => Some(self.before_test),
             Screen::ArcadeGallery => match self.gallery_scene {
                 Some(arcade::gallery::GalleryScene::Projects) => None,
@@ -7509,6 +7872,15 @@ impl Mobile {
         };
         self.provider_keys = Some(cx.new(|cx| ProviderKeys::new(client, window, cx)));
         self.navigate(Screen::ProviderKeys, window, cx);
+    }
+
+    fn open_web_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.web_search =
+            Some(cx.new(|cx| crate::web_search::screen::WebSearch::new(client, window, cx)));
+        self.navigate(Screen::WebSearch, window, cx);
     }
 
     #[cfg(target_os = "android")]
@@ -10025,6 +10397,27 @@ impl Mobile {
         } else {
             starred_models
         };
+        let web_search_enabled = !busy && connected;
+        let web_search_subtitle = settings_ui::web_search_summary(self.web_search_enabled);
+        let web_search_pill =
+            (self.web_search_enabled == Some(true)).then_some(("ON", Tone::Success));
+        let web_search = Self::settings_disclosure(
+            "settings-web-search",
+            "Web search",
+            web_search_subtitle,
+            web_search_pill,
+            web_search_enabled,
+            palette,
+            cx,
+        );
+        let web_search = if web_search_enabled {
+            web_search.on_click(cx.listener(|app, _, window, cx| {
+                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                app.open_web_search(window, cx);
+            }))
+        } else {
+            web_search
+        };
         let api_keys_enabled = !busy && connected;
         let api_keys = Self::settings_disclosure(
             "settings-api-keys",
@@ -10313,6 +10706,7 @@ impl Mobile {
             })
             .child(providers)
             .child(starred_models)
+            .child(web_search)
             .child(api_keys)
             .child(key_transfer)
             .child(arcade::section_rule(palette, "WORKSPACE", cx))
@@ -10320,6 +10714,7 @@ impl Mobile {
             .child(app_card)
             .children(android_alert_controls)
             .children(notification_controls)
+            .children(self.host_push_service_controls(cx))
             .child(arcade::section_rule(palette, "ADVANCED", cx))
             .child(security_controls)
             .child(advanced)
@@ -10374,9 +10769,10 @@ impl Mobile {
         let current = form
             .binding
             .is_current(self.scope.as_ref(), self.owner(), &self.origin);
-        let routes: Vec<Route> = handoff::supported_routes(&self.directory.routes)
-            .cloned()
-            .collect();
+        let routes: Vec<Route> =
+            handoff::supported_routes(form.target_host.routes(&self.directory.routes))
+                .cloned()
+                .collect();
         let title = self
             .store()
             .and_then(|store| {
@@ -10392,11 +10788,13 @@ impl Mobile {
             .as_ref()
             .and_then(|target| ox_desk_core::handoff::provider_notice(&source, target));
         let request = self.handoff_request.read(cx).value().trim().to_owned();
-        let locked = form.request_id.is_some() || form.done;
+        let in_flight = form.request_id.is_some() || form.remote_phase.in_flight();
+        let locked = in_flight || form.done;
         let can_start = current
-            && self
-                .store()
-                .is_some_and(|store| store.state() == &Connection::Ready)
+            && (form.target_host.remote().is_some()
+                || self
+                    .store()
+                    .is_some_and(|store| store.state() == &Connection::Ready))
             && !locked
             && form.route.is_some()
             && !routes.is_empty()
@@ -10405,7 +10803,7 @@ impl Mobile {
         let selected: Vec<Route> = form.route.clone().into_iter().collect();
         let on_pick: route_selector::RouteCallback = Rc::new(|app, route, _, cx| {
             if let Some(form) = app.handoff.as_mut() {
-                if form.request_id.is_some() || form.done {
+                if form.request_id.is_some() || form.remote_phase.in_flight() || form.done {
                     return;
                 }
                 if form.route.as_ref() != Some(&route) {
@@ -10422,6 +10820,101 @@ impl Mobile {
             }
             cx.notify();
         });
+        let current_host_label = self
+            .directory
+            .host_name
+            .as_deref()
+            .filter(|name| !name.trim().is_empty())
+            .map(|name| format!("This host ({name})"))
+            .unwrap_or_else(|| "This host".to_owned());
+        let show_host_picker = form.discovering_hosts || !form.remote_destinations.is_empty();
+        let host_picker =
+            show_host_picker.then(|| {
+                let mut choices = div().flex().flex_wrap().gap_2().child(
+                    button("handoff-host-current", current_host_label)
+                        .selected(form.target_host.remote().is_none())
+                        .disabled(locked)
+                        .on_click(cx.listener(|app, _, window, cx| {
+                            let local_routes = app.directory.routes.clone();
+                            let next = if let Some(form) = app.handoff.as_mut()
+                                && form.request_id.is_none()
+                                && !form.remote_phase.in_flight()
+                                && !form.done
+                                && form.target_host.remote().is_some()
+                            {
+                                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                form.target_host = handoff::TargetHost::Current;
+                                let next =
+                                    handoff::default_route(&form.binding.scope, &local_routes);
+                                form.route = next.clone();
+                                form.error = None;
+                                form.status = None;
+                                Some(next)
+                            } else {
+                                None
+                            };
+                            if let Some(next) = next {
+                                app.route_picker.seed(next.as_ref(), window, cx);
+                                cx.notify();
+                            }
+                        })),
+                );
+                for (index, dest) in form.remote_destinations.iter().cloned().enumerate() {
+                    let folder = dest
+                        .project
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("checkout");
+                    let label = format!("{} · {folder}", dest.host_name);
+                    let is_selected = form.target_host.matches_destination(&dest);
+                    choices = choices.child(
+                        button(("handoff-host-remote", index), label)
+                            .selected(is_selected)
+                            .disabled(locked)
+                            .on_click(cx.listener(move |app, _, window, cx| {
+                                let next = if let Some(form) = app.handoff.as_mut()
+                                    && form.request_id.is_none()
+                                    && !form.remote_phase.in_flight()
+                                    && !form.done
+                                    && !form.target_host.matches_destination(&dest)
+                                {
+                                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                    let next =
+                                        handoff::default_route(&form.binding.scope, &dest.routes);
+                                    form.target_host = handoff::TargetHost::Remote(dest.clone());
+                                    form.route = next.clone();
+                                    form.error = None;
+                                    form.status = None;
+                                    Some(next)
+                                } else {
+                                    None
+                                };
+                                if let Some(next) = next {
+                                    app.route_picker.seed(next.as_ref(), window, cx);
+                                    cx.notify();
+                                }
+                            })),
+                    );
+                }
+                let mut card = arcade::card(palette).child(choices);
+                if form.discovering_hosts {
+                    card = card.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(palette.muted))
+                            .child("Checking paired hosts for matching checkouts…"),
+                    );
+                } else if let Some(dest) = form.target_host.remote() {
+                    card = card.child(div().text_xs().text_color(rgb(palette.muted)).child(
+                        format!(
+                            "Starts on {} in {} and switches this phone there.",
+                            dest.host_name,
+                            dest.project.display()
+                        ),
+                    ));
+                }
+                card
+            });
         let target_runtime = form
             .route
             .as_ref()
@@ -10477,6 +10970,10 @@ impl Mobile {
                             .child(format!("{source_title} · {source_sub}")),
                     ),
             )
+            .when_some(host_picker, |view, picker| {
+                view.child(arcade::section_rule(palette, "DESTINATION HOST", cx))
+                    .child(picker)
+            })
             .child(self.route_selector(
                 "handoff",
                 &routes,
@@ -10505,6 +11002,7 @@ impl Mobile {
                                 .on_click(cx.listener(move |app, _, _, cx| {
                                     if let Some(form) = app.handoff.as_mut()
                                         && form.request_id.is_none()
+                                        && !form.remote_phase.in_flight()
                                         && !form.done
                                     {
                                         arcade::haptics::trigger(
@@ -10579,12 +11077,17 @@ impl Mobile {
                 cx,
             ));
         }
-        if form.request_id.is_some() {
+        if in_flight {
+            let waiting_message = form
+                .target_host
+                .remote()
+                .and_then(|dest| form.remote_phase.status_label(&dest.host_name))
+                .unwrap_or_else(|| "Waiting for the host to answer…".to_owned());
             view = view.child(arcade::banner(
                 palette,
                 Tone::Accent,
                 "STARTING",
-                "Waiting for the host to answer…",
+                waiting_message,
                 cx,
             ));
         }
@@ -10608,7 +11111,7 @@ impl Mobile {
             arcade::primary_keycap(
                 button(
                     "start-handoff",
-                    if form.request_id.is_some() {
+                    if in_flight {
                         "Starting…"
                     } else {
                         "Start handoff"

@@ -5,7 +5,23 @@
 //! nothing else: no pairing code, no other or duplicate fragment key, no
 //! query or path, and no credentials. Keeping the check here lets the phone
 //! reject a link before it signs anything.
-use ox_host_web::{client::canonical_origin, phone_link::SessionTarget};
+use ox_desk_core::host_protocol::Scope;
+use ox_host_web::{
+    client::canonical_origin,
+    phone_link::{SessionTarget, session_target, session_url},
+};
+
+/// Build the canonical `iroh://<host-key>/#thread=<target>` link for a paired
+/// session, matching Desktop's "Copy session link". Returns `None` when the
+/// origin is not a canonical `iroh://` host address or the thread id is empty.
+pub(crate) fn format(origin: &str, scope: &Scope, thread: &str) -> Option<String> {
+    if thread.trim().is_empty() || thread.len() > 256 || thread.chars().any(char::is_control) {
+        return None;
+    }
+    let canonical = canonical_origin(origin)?;
+    let target = session_target(scope, thread).ok()?;
+    session_url(&format!("{canonical}/"), &target).ok()
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Link {
@@ -163,5 +179,26 @@ mod tests {
                 "accepted {text} at {index}"
             );
         }
+    }
+
+    #[test]
+    fn formats_canonical_session_link_that_round_trips_through_classify() {
+        let scope = Scope {
+            project: "/fixture/repo".into(),
+            route: Route::CODEX_SUBSCRIPTION,
+        };
+        let url = format(ORIGIN, &scope, "thread-42").expect("canonical session link");
+        assert!(url.starts_with(&format!("{ORIGIN}/#thread=thread-42")));
+        let Paste::Current(parsed) = classify(&url, ORIGIN) else {
+            panic!("formatted link did not classify as Current: {url}");
+        };
+        assert_eq!(parsed.origin, ORIGIN);
+        assert_eq!(parsed.target.thread(), "thread-42");
+
+        // Rejects non-iroh origins and empty or control-character thread ids.
+        assert!(format("https://studio.example.test", &scope, "thread-42").is_none());
+        assert!(format(ORIGIN, &scope, "").is_none());
+        assert!(format(ORIGIN, &scope, "   ").is_none());
+        assert!(format(ORIGIN, &scope, "bad\nthread").is_none());
     }
 }

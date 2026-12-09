@@ -3,11 +3,12 @@
 //! this module holds the wire shapes and the rules, apart from any screen.
 use ox_host_web::{
     client::{self, PairedClient},
-    push_service::{Edit, PushService},
+    push_service::{self, DEFAULT_ORIGIN, Edit, PushService},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::io;
+use url::Url;
 
 #[cfg(any(test, all(target_os = "android", feature = "android-fcm")))]
 pub(crate) mod android;
@@ -254,25 +255,114 @@ pub(crate) fn approval_actions(
 /// The edit that turns the host's push service on and leaves the rest as it
 /// is, or `None` when it is already on.
 fn turn_on(current: PushService) -> Option<Edit> {
-    (!current.enabled).then(|| Edit {
+    set_enabled_edit(current, true)
+}
+
+/// Build an edit turning the host's push service on or off while preserving its
+/// relay origin, or `None` when already in that state.
+pub(crate) fn set_enabled_edit(current: PushService, enabled: bool) -> Option<Edit> {
+    (current.enabled != enabled).then(|| Edit {
         after: PushService {
-            enabled: true,
+            enabled,
             ..current.clone()
         },
         before: current,
     })
 }
 
+/// Validate a custom push relay origin: must be an `https://` origin with no
+/// path, query, fragment, or embedded credentials.
+fn validate_push_origin(input: &str) -> Result<String, String> {
+    const ERR: &str = "Use an HTTPS origin such as https://push.example, with no path.";
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err(ERR.into());
+    }
+    let url = Url::parse(trimmed).map_err(|_| ERR.to_owned())?;
+    if url.scheme() != "https"
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !matches!(url.path(), "" | "/")
+    {
+        return Err(ERR.into());
+    }
+    Ok(url.origin().ascii_serialization())
+}
+
+/// Build an edit switching the host's push relay to a validated custom HTTPS
+/// origin (clearing any previous host credential), or `Ok(None)` if unchanged.
+pub(crate) fn set_origin_edit(
+    current: PushService,
+    origin_input: &str,
+) -> Result<Option<Edit>, String> {
+    let origin = validate_push_origin(origin_input)?;
+    if origin == current.origin && !current.credential {
+        return Ok(None);
+    }
+    Ok(Some(Edit {
+        after: PushService {
+            origin,
+            credential: false,
+            ..current.clone()
+        },
+        before: current,
+    }))
+}
+
+/// Build an edit resetting the host's push relay back to the built-in service,
+/// or `None` when already using the built-in service without a custom credential.
+pub(crate) fn use_built_in_edit(current: PushService) -> Option<Edit> {
+    (current.origin != DEFAULT_ORIGIN || current.credential).then(|| Edit {
+        after: PushService {
+            origin: DEFAULT_ORIGIN.into(),
+            credential: false,
+            ..current.clone()
+        },
+        before: current,
+    })
+}
+
+/// Human-readable description of the host's configured push relay, matching
+/// Desktop `Settings › Hosts`.
+pub(crate) fn push_service_summary(service: &PushService) -> String {
+    format!(
+        "{}{}",
+        service.origin,
+        if service.credential {
+            " (relay with a host credential)"
+        } else if push_service::is_built_in_origin(&service.origin) {
+            " (built in)"
+        } else {
+            ""
+        }
+    )
+}
+
+/// Read the paired host's push service configuration.
+pub(crate) fn read_host_push(client: &PairedClient) -> io::Result<PushService> {
+    let runtime = client::runtime()?;
+    serde_json::from_value(runtime.block_on(client.settings(json!({"action": "push_service"})))?)
+        .map_err(|_| io::Error::other("Update the host to manage its push service."))
+}
+
+/// Apply one signed `push_service` edit on the paired host and return its new state.
+pub(crate) fn edit_host_push(client: &PairedClient, edit: Edit) -> io::Result<PushService> {
+    let runtime = client::runtime()?;
+    serde_json::from_value(
+        runtime.block_on(client.settings(json!({"action": "push_service", "edit": edit})))?,
+    )
+    .map_err(|_| io::Error::other("Update the host to manage its push service."))
+}
+
 /// Turn the paired host's push service on. An older host has no such setting
 /// and answers with an error.
 pub(crate) fn turn_on_host_push(client: &PairedClient) -> io::Result<()> {
-    let runtime = client::runtime()?;
-    let current: PushService = serde_json::from_value(
-        runtime.block_on(client.settings(json!({"action": "push_service"})))?,
-    )
-    .map_err(io::Error::other)?;
+    let current = read_host_push(client)?;
     if let Some(edit) = turn_on(current) {
-        runtime.block_on(client.settings(json!({"action": "push_service", "edit": edit})))?;
+        let _ = edit_host_push(client, edit)?;
     }
     Ok(())
 }
@@ -465,5 +555,82 @@ mod tests {
         assert!(offer_due(true, false));
         assert!(!offer_due(true, true));
         assert!(!offer_due(false, false));
+    }
+
+    #[test]
+    fn turning_host_push_off_and_back_on_preserves_custom_origin() {
+        let custom = PushService {
+            enabled: true,
+            origin: "https://push.custom.example".into(),
+            credential: false,
+        };
+        let off = set_enabled_edit(custom.clone(), false).unwrap();
+        assert_eq!(off.before, custom);
+        assert!(!off.after.enabled);
+        assert_eq!(off.after.origin, "https://push.custom.example");
+        assert!(set_enabled_edit(off.after.clone(), false).is_none());
+
+        let on = set_enabled_edit(off.after.clone(), true).unwrap();
+        assert_eq!(on.after, custom);
+    }
+
+    #[test]
+    fn custom_push_relay_origin_validates_normalizes_and_resets_to_built_in() {
+        let default = PushService::default();
+        assert!(use_built_in_edit(default.clone()).is_none());
+        assert_eq!(
+            push_service_summary(&default),
+            format!("{DEFAULT_ORIGIN} (built in)")
+        );
+
+        let custom = set_origin_edit(default.clone(), " HTTPS://Push.Example:8443/ ")
+            .unwrap()
+            .unwrap();
+        assert_eq!(custom.before, default);
+        assert_eq!(custom.after.origin, "https://push.example:8443");
+        assert!(!custom.after.credential);
+        assert!(custom.after.enabled);
+        assert_eq!(
+            push_service_summary(&custom.after),
+            "https://push.example:8443"
+        );
+
+        // Unchanged origin produces no edit.
+        assert!(
+            set_origin_edit(custom.after.clone(), "https://push.example:8443")
+                .unwrap()
+                .is_none()
+        );
+
+        // Resetting back to built-in produces an edit clearing custom origin & credential.
+        let with_cred = PushService {
+            enabled: true,
+            origin: "https://relay.example".into(),
+            credential: true,
+        };
+        assert_eq!(
+            push_service_summary(&with_cred),
+            "https://relay.example (relay with a host credential)"
+        );
+        let reset = use_built_in_edit(with_cred).unwrap();
+        assert_eq!(reset.after.origin, DEFAULT_ORIGIN);
+        assert!(!reset.after.credential);
+
+        // Invalid origins are refused.
+        for bad in [
+            "",
+            "   ",
+            "http://push.example",
+            "https://push.example/v1",
+            "https://push.example/?token=1",
+            "https://push.example/#frag",
+            "https://user:pass@push.example",
+            "not-a-url",
+        ] {
+            assert!(
+                set_origin_edit(default.clone(), bad).is_err(),
+                "must reject {bad}"
+            );
+        }
     }
 }

@@ -4,9 +4,10 @@ use crate::{
 };
 use flume::Receiver;
 use ox_desk_core::{
+    handoff::{HandoffStart, HandoffTransfer},
     host_protocol::{
-        Change, Client, ProcessView, Project, ProjectEdit, ProjectQuery, Scope, ScopeState, Server,
-        SessionView, VERSION, WorkspaceFile, read_frame, write_frame,
+        Change, Client, ProcessView, Project, ProjectCheckout, ProjectEdit, ProjectQuery, Scope,
+        ScopeState, Server, SessionView, VERSION, WorkspaceFile, read_frame, write_frame,
     },
     links::LinkEvent,
     live_catalog::{LiveCatalogEvent, decode_delta, decode_snapshot},
@@ -24,6 +25,10 @@ use std::{
     net::Shutdown,
     os::unix::net::UnixStream,
     path::PathBuf,
+    sync::{
+        Arc, LazyLock, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -123,6 +128,9 @@ pub(crate) fn hosts() -> io::Result<Vec<PairedHost>> {
 pub(crate) fn remove_tailscale(pairing: &str) -> io::Result<()> {
     crate::credentials::remove_tailscale(pairing)?;
     let _ = crate::drafts::DraftStorage::clear_pairing(pairing);
+    if let Ok(dir) = crate::storage::directory() {
+        crate::handoff_history::prune_for_pairing(&dir, pairing);
+    }
     Ok(())
 }
 
@@ -243,7 +251,11 @@ pub(crate) fn moved_unavailable() -> io::Error {
 /// Explicitly discard pairing data this build cannot read. Only the Pair
 /// screen calls this, after a decode failure.
 pub(crate) fn reset() -> io::Result<bool> {
-    crate::credentials::reset()
+    let removed = crate::credentials::reset()?;
+    if removed && let Ok(dir) = crate::storage::directory() {
+        crate::handoff_history::clear_all(&dir);
+    }
+    Ok(removed)
 }
 
 /// Remove the exact active pairing whose local credential is damaged.
@@ -251,6 +263,9 @@ pub(crate) fn discard_damaged(damaged: DamagedPairing) -> io::Result<bool> {
     let removed = crate::credentials::discard_damaged(&damaged.pairing, &damaged.identity)?;
     if removed {
         let _ = crate::drafts::DraftStorage::clear_pairing(&damaged.pairing);
+        if let Ok(dir) = crate::storage::directory() {
+            crate::handoff_history::prune_for_pairing(&dir, &damaged.pairing);
+        }
         #[cfg(target_os = "ios")]
         let _ = crate::push::settings::clear_intent(&damaged.identity);
         #[cfg(all(target_os = "android", feature = "android-fcm"))]
@@ -316,6 +331,9 @@ pub(crate) fn remove(
 ) -> io::Result<(Option<String>, Option<String>)> {
     let revoked = client::runtime().and_then(|runtime| runtime.block_on(client.revoke_self()));
     let next = crate::credentials::remove(&pairing)?;
+    if let Ok(dir) = crate::storage::directory() {
+        crate::handoff_history::prune_for_pairing(&dir, &pairing);
+    }
     // Clear only this pairing's alert preference after durable removal.
     #[cfg(target_os = "ios")]
     let _ = crate::push::settings::clear_intent(client.local_pairing_id());
@@ -345,6 +363,7 @@ pub(crate) fn operator(
 #[derive(Clone, Default)]
 pub(crate) struct Directory {
     pub projects: Vec<PathBuf>,
+    pub checkouts: Vec<ProjectCheckout>,
     pub routes: Vec<Route>,
     /// The host's own signed name, when it sent one. The phone shows this
     /// instead of an address.
@@ -372,6 +391,8 @@ pub(crate) struct SignInStatus {
     pub account: Option<String>,
     /// Whether the host has a saved Claude account.
     pub claude: bool,
+    /// Whether Brave Search is enabled on this host, from the same `ReadRows` snapshot.
+    pub web_search_enabled: Option<bool>,
     /// Why the snapshot could not be read, once the device facts were known.
     pub account_error: Option<String>,
     pub terminal: bool,
@@ -383,12 +404,14 @@ pub(crate) struct SignInStatus {
 pub(crate) struct Accounts {
     pub chatgpt: Option<String>,
     pub claude: bool,
+    pub web_search_enabled: Option<bool>,
 }
 
 fn accounts(rows: &serde_json::Value) -> Accounts {
     Accounts {
         chatgpt: rows["chatgpt_account"].as_str().map(str::to_owned),
         claude: rows["claude_account"].as_bool().unwrap_or(false),
+        web_search_enabled: crate::web_search::enabled_from_rows(rows),
     }
 }
 
@@ -412,6 +435,7 @@ pub(crate) fn sign_in_status(client: PairedClient) -> io::Result<SignInStatus> {
                 Accounts {
                     chatgpt: None,
                     claude: false,
+                    web_search_enabled: None,
                 },
                 Some(error.to_string()),
             ),
@@ -419,6 +443,7 @@ pub(crate) fn sign_in_status(client: PairedClient) -> io::Result<SignInStatus> {
         Ok(SignInStatus {
             account: saved.chatgpt,
             claude: saved.claude,
+            web_search_enabled: saved.web_search_enabled,
             account_error,
             terminal,
             device,
@@ -535,9 +560,10 @@ pub(crate) fn directory(client: PairedClient) -> io::Result<Directory> {
                     Some(directory) => Ok(Directory {
                         projects: directory
                             .checkouts
-                            .into_iter()
-                            .map(|entry| entry.path)
+                            .iter()
+                            .map(|entry| entry.path.clone())
                             .collect(),
+                        checkouts: directory.checkouts,
                         routes: directory.routes,
                         host_name: link.directory.host_name.clone(),
                         support: link.directory.support,
@@ -1045,6 +1071,7 @@ impl Link {
                         support,
                         routines,
                         projects,
+                        checkouts: Vec::new(),
                         routes,
                         host_name: host.as_ref().and_then(|host| host.name.clone()),
                         defined: None,
@@ -1534,4 +1561,635 @@ pub(crate) fn host_resources(
 
 pub(crate) fn host_connection(client: PairedClient) -> io::Result<ConnectionOverview> {
     Ok(Link::open(&client)?.overview)
+}
+
+/// Discover other paired hosts that advertise `remote_handoff` and hold a
+/// checkout matching `source_repository`.
+pub(crate) fn discover_handoff_destinations(
+    source_repository: &str,
+    current_pairing: Option<&str>,
+    hosts: &[PairedHost],
+) -> Vec<crate::handoff::RemoteDestination> {
+    let mut matches = Vec::new();
+    for host in hosts {
+        if host.legacy || current_pairing == Some(host.pairing.as_str()) {
+            continue;
+        }
+        let Ok(client) = paired_read_client(&host.pairing) else {
+            continue;
+        };
+        let Ok(mut link) = Link::open(&client) else {
+            continue;
+        };
+        if !link.caps.iter().any(|cap| cap == "remote_handoff")
+            || !link.caps.iter().any(|cap| cap == "project_directory")
+        {
+            continue;
+        }
+        let Some(host_id) = link.host_id.clone() else {
+            continue;
+        };
+        let host_name = link
+            .directory
+            .host_name
+            .clone()
+            .or_else(|| host.name.clone())
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| host.origin.clone());
+        let Ok(id) = request_id("mobile-handoff-dir") else {
+            continue;
+        };
+        if write_frame(
+            &mut link.socket,
+            &Client::Discover {
+                id: id.clone(),
+                projects: Some(ProjectQuery::List),
+            },
+        )
+        .is_err()
+        {
+            continue;
+        }
+        let dir = loop {
+            match read_frame(&mut link.input) {
+                Ok(Server::DiscoveredEnd {
+                    id: got, directory, ..
+                }) if got == id => break directory,
+                Ok(Server::Error { .. }) | Err(_) => break None,
+                Ok(_) => {}
+            }
+        };
+        let Some(dir) = dir else {
+            continue;
+        };
+        for checkout in dir
+            .checkouts
+            .into_iter()
+            .filter(|c| c.repository.as_deref() == Some(source_repository))
+        {
+            matches.push(crate::handoff::RemoteDestination {
+                pairing: host.pairing.clone(),
+                origin: host.origin.clone(),
+                host_id: host_id.clone(),
+                host_name: host_name.clone(),
+                project: checkout.path,
+                repository: source_repository.to_owned(),
+                routes: dir.routes.clone(),
+            });
+        }
+    }
+    matches.sort_by(|a, b| {
+        (&a.host_name, &a.host_id, &a.project).cmp(&(&b.host_name, &b.host_id, &b.project))
+    });
+    matches
+}
+
+/// Background watch that registers this phone as the history broker on a
+/// paired host (`Client::WatchHandoffReads`) and answers
+/// `Server::RelayHandoffRead` frames by fetching omitted source pages from the
+/// originating paired host.
+///
+/// Dropping this handle stops the watcher and shuts down its active socket.
+pub(crate) struct HandoffBroker {
+    stopped: Arc<AtomicBool>,
+    socket: Arc<Mutex<Option<UnixStream>>>,
+}
+
+impl HandoffBroker {
+    pub(crate) fn start(client: PairedClient) -> Self {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let socket: Arc<Mutex<Option<UnixStream>>> = Arc::new(Mutex::new(None));
+        let thread_stopped = Arc::clone(&stopped);
+        let thread_socket = Arc::clone(&socket);
+        let _ = thread::Builder::new()
+            .name("ox-mobile-handoff-broker".into())
+            .spawn(move || run_handoff_broker(client, thread_stopped, thread_socket));
+        Self { stopped, socket }
+    }
+}
+
+/// Read persisted handoff receipts on disk and start history brokers for any
+/// recipient pairings not yet present in `existing`.
+pub(crate) fn sync_handoff_brokers(
+    existing: std::collections::BTreeSet<String>,
+) -> (
+    std::collections::BTreeSet<String>,
+    Vec<(String, HandoffBroker)>,
+) {
+    let Ok(dir) = crate::storage::directory() else {
+        return (std::collections::BTreeSet::new(), Vec::new());
+    };
+    let receipt_hosts = crate::handoff_history::recipient_pairings(&dir);
+    let mut started = Vec::new();
+    for pairing in &receipt_hosts {
+        if existing.contains(pairing) {
+            continue;
+        }
+        if let Ok(client) = paired_read_client(pairing) {
+            started.push((pairing.clone(), HandoffBroker::start(client)));
+        }
+    }
+    (receipt_hosts, started)
+}
+
+impl Drop for HandoffBroker {
+    fn drop(&mut self) {
+        self.stopped.store(true, Ordering::Release);
+        if let Ok(mut guard) = self.socket.lock()
+            && let Some(socket) = guard.take()
+        {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+    }
+}
+
+fn sleep_until_stopped(stopped: &AtomicBool, duration: Duration) -> bool {
+    let deadline = Instant::now() + duration;
+    while !stopped.load(Ordering::Acquire) {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return false;
+        };
+        thread::sleep(remaining.min(Duration::from_millis(200)));
+    }
+    true
+}
+
+fn run_handoff_broker(
+    client: PairedClient,
+    stopped: Arc<AtomicBool>,
+    active_socket: Arc<Mutex<Option<UnixStream>>>,
+) {
+    let mut backoff = Duration::from_secs(2);
+    while !stopped.load(Ordering::Acquire) {
+        let connected = match Link::open(&client) {
+            Ok(mut link) => {
+                if !link.caps.iter().any(|cap| cap == "handoff_history") {
+                    return;
+                }
+                let proof = match crate::storage::directory().and_then(|dir| {
+                    let key = crate::handoff_history::broker_key(&dir, client.local_pairing_id())?;
+                    let _ = crate::storage::protect(&crate::handoff_history::broker_key_path(
+                        &dir,
+                        client.local_pairing_id(),
+                    ));
+                    Ok(key)
+                }) {
+                    Ok(proof) => proof,
+                    Err(_) => {
+                        if sleep_until_stopped(&stopped, backoff) {
+                            return;
+                        }
+                        backoff = (backoff * 2).min(Duration::from_secs(30));
+                        continue;
+                    }
+                };
+                if write_frame(&mut link.socket, &Client::WatchHandoffReads { proof }).is_err()
+                    || link.socket.set_read_timeout(None).is_err()
+                {
+                    false
+                } else {
+                    let handle = match link.socket.try_clone() {
+                        Ok(handle) => handle,
+                        Err(_) => {
+                            if sleep_until_stopped(&stopped, backoff) {
+                                return;
+                            }
+                            continue;
+                        }
+                    };
+                    {
+                        let mut guard = active_socket.lock().unwrap_or_else(|e| e.into_inner());
+                        if stopped.load(Ordering::Acquire) {
+                            let _ = handle.shutdown(Shutdown::Both);
+                            return;
+                        }
+                        *guard = Some(handle);
+                    }
+                    backoff = Duration::from_secs(2);
+                    let writer = Arc::new(Mutex::new(link.socket));
+                    let mut input = link.input;
+                    while !stopped.load(Ordering::Acquire) {
+                        match read_frame(&mut input) {
+                            Ok(Server::RelayHandoffRead {
+                                token,
+                                transfer,
+                                target_host,
+                                page,
+                            }) => {
+                                if relay_handoff_read(
+                                    Arc::clone(&writer),
+                                    client.clone(),
+                                    token,
+                                    target_host,
+                                    transfer,
+                                    page,
+                                )
+                                .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(_) => break,
+                        }
+                    }
+                    if let Ok(mut guard) = active_socket.lock() {
+                        *guard = None;
+                    }
+                    true
+                }
+            }
+            Err(_) => false,
+        };
+        if stopped.load(Ordering::Acquire) {
+            return;
+        }
+        if !connected {
+            backoff = (backoff * 2).min(Duration::from_secs(30));
+        }
+        if sleep_until_stopped(&stopped, backoff) {
+            return;
+        }
+    }
+}
+
+struct HandoffReadWork {
+    writer: Arc<Mutex<UnixStream>>,
+    recipient: PairedClient,
+    token: String,
+    target_host: String,
+    transfer: String,
+    page: ox_desk_core::host_protocol::HandoffPage,
+}
+
+impl HandoffReadWork {
+    fn reply(self, result: Result<serde_json::Value, String>) -> io::Result<()> {
+        let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        write_frame(
+            &mut *guard,
+            &Client::FinishHandoffRead {
+                token: self.token,
+                result,
+            },
+        )
+    }
+}
+
+fn relay_handoff_read(
+    writer: Arc<Mutex<UnixStream>>,
+    recipient: PairedClient,
+    token: String,
+    target_host: String,
+    transfer: String,
+    page: ox_desk_core::host_protocol::HandoffPage,
+) -> io::Result<()> {
+    static QUEUE: LazyLock<flume::Sender<HandoffReadWork>> = LazyLock::new(|| {
+        let (queue, rx) = flume::bounded::<HandoffReadWork>(32);
+        for _ in 0..4 {
+            let rx = rx.clone();
+            let _ = thread::Builder::new()
+                .name("ox-mobile-handoff-read".into())
+                .spawn(move || {
+                    while let Ok(job) = rx.recv() {
+                        let result = read_handoff_page(
+                            &job.recipient,
+                            &job.target_host,
+                            &job.transfer,
+                            job.page.clone(),
+                        )
+                        .map_err(|err| {
+                            if err.kind() == io::ErrorKind::NotFound {
+                                String::new()
+                            } else {
+                                err.to_string()
+                            }
+                        });
+                        let _ = job.reply(result);
+                    }
+                });
+        }
+        queue
+    });
+    if let Err(err) = QUEUE.try_send(HandoffReadWork {
+        writer,
+        recipient,
+        token,
+        target_host,
+        transfer,
+        page,
+    }) {
+        return err.into_inner().reply(Err(
+            "Other conversation reads are still loading. Retry shortly.".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn read_handoff_page(
+    recipient: &PairedClient,
+    target_host: &str,
+    transfer: &str,
+    page: ox_desk_core::host_protocol::HandoffPage,
+) -> io::Result<serde_json::Value> {
+    let dir = crate::storage::directory()?;
+    let mut recipient_identity = recipient.local_pairing_id().to_owned();
+    let mut transfer = transfer.to_owned();
+    let mut target_host = target_host.to_owned();
+    let mut page = page;
+    for _ in 0..32 {
+        let saved = crate::handoff_history::load_receipt(
+            &dir,
+            &transfer,
+            &target_host,
+            &recipient_identity,
+        )?;
+        let sender_client = paired_read_client(&saved.sender_pairing).map_err(|_| {
+            io::Error::other("The original source host is no longer paired with this phone.")
+        })?;
+        if sender_client.local_pairing_id() != saved.sender.device {
+            return Err(io::Error::other(
+                "The original source host is no longer paired with this phone.",
+            ));
+        }
+        let mut sender_link = Link::open(&sender_client)
+            .map_err(|err| io::Error::other(format!("Could not reach the source host: {err}")))?;
+        if sender_link.host_id.as_deref() != Some(saved.sender.host.as_str()) {
+            return Err(io::Error::other(
+                "The original source host identity has changed.",
+            ));
+        }
+        if !sender_link.caps.iter().any(|cap| cap == "handoff_history") {
+            return Err(io::Error::other(
+                "Update the source host to read the original conversation.",
+            ));
+        }
+        let broker = crate::handoff_history::broker_key(&dir, sender_client.local_pairing_id())?;
+        let _ = crate::storage::protect(&crate::handoff_history::broker_key_path(
+            &dir,
+            sender_client.local_pairing_id(),
+        ));
+        let result = handoff_call(
+            &mut sender_link,
+            Client::ReadHandoffPage {
+                id: "history".into(),
+                broker: Some(broker),
+                source_host: saved.sender.host.clone(),
+                target_host: target_host.clone(),
+                scope: saved.scope,
+                transfer,
+                page: page.clone(),
+            },
+            "history",
+            || {},
+        )?;
+        let Some(next) = result["next_transfer"].as_str() else {
+            return Ok(result);
+        };
+        transfer = next.to_owned();
+        target_host = saved.sender.host;
+        recipient_identity = sender_client.local_pairing_id().to_owned();
+        page.ancestor = serde_json::from_value(result["ancestor"].clone())?;
+    }
+    Err(io::Error::other(
+        "The handoff chain exceeds the history traversal limit.",
+    ))
+}
+
+fn handoff_call(
+    link: &mut Link,
+    request: Client,
+    key: &str,
+    mut on_approval: impl FnMut(),
+) -> io::Result<serde_json::Value> {
+    if !request.supported_by(link.version) {
+        return Err(io::Error::other(
+            "Update this host to use Antigravity handoffs.",
+        ));
+    }
+    let timeout = if key == "history" { 60 } else { 300 };
+    link.socket
+        .set_read_timeout(Some(Duration::from_secs(timeout)))?;
+    write_frame(&mut link.socket, &request)?;
+    loop {
+        match read_frame(&mut link.input)? {
+            Server::WorkerReply {
+                id,
+                result: Some(result),
+                ..
+            } if id == key => {
+                if key == "receive-handoff" && result["awaiting_approval"] == true {
+                    link.socket.set_read_timeout(None)?;
+                    on_approval();
+                } else {
+                    return Ok(result);
+                }
+            }
+            Server::WorkerReply {
+                id,
+                error: Some(error),
+                ..
+            } if id == key => return Err(io::Error::other(error)),
+            Server::Error { id, message } if id.as_deref().is_none_or(|id| id == key) => {
+                return Err(io::Error::other(message));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Execute `InspectHandoffTarget` → `PrepareRemoteHandoff` →
+/// `ReceiveRemoteHandoff` from this phone, matching Desktop's cross-host
+/// handoff protocol (including persisted `PendingTransfer` deduplication and
+/// history-broker receipts) and reporting phase transitions as they happen.
+pub(crate) fn execute_remote_handoff(
+    source_pairing: String,
+    source_client: PairedClient,
+    source_scope: Scope,
+    start: HandoffStart,
+    dest: crate::handoff::RemoteDestination,
+    phases: flume::Sender<crate::handoff::RemotePhase>,
+) -> io::Result<(Scope, String, HandoffBroker)> {
+    let mut phase = crate::handoff::RemotePhase::default();
+    phase.begin();
+    let _ = phases.send(phase);
+
+    let target_scope = Scope {
+        project: dest.project.clone(),
+        route: start.route(),
+    };
+    let target_client = paired_read_client(&dest.pairing)?;
+    let dir = crate::storage::directory()?;
+    let pending_key = crate::handoff_history::pending_transfer_key(
+        source_client.local_pairing_id(),
+        target_client.local_pairing_id(),
+        &source_scope,
+        &start,
+        &dest.host_id,
+        &target_scope,
+    )?;
+    let pending = crate::handoff_history::PendingTransfer::reserve(&dir, &pending_key)?;
+    let _ = crate::storage::protect(pending.path());
+    let transfer_id = pending.id().to_owned();
+
+    let mut target_link = Link::open(&target_client)?;
+    if !target_link.caps.iter().any(|cap| cap == "remote_handoff") {
+        return Err(io::Error::other(
+            "Update the destination host to use cross-host handoffs.",
+        ));
+    }
+    let inspect_reply = handoff_call(
+        &mut target_link,
+        Client::InspectHandoffTarget {
+            id: transfer_id.clone(),
+            scope: target_scope.clone(),
+        },
+        &transfer_id,
+        || {},
+    )?;
+    let inspect =
+        crate::handoff::parse_inspect_reply(&inspect_reply, &dest.host_id, &dest.repository)
+            .map_err(io::Error::other)?;
+    let window = match &inspect {
+        crate::handoff::InspectOutcome::Ready { window } => *window,
+        crate::handoff::InspectOutcome::Recovered(_) => None,
+    };
+    let recovered = phase.on_inspected(inspect);
+    let _ = phases.send(phase);
+    if let Some(session) = recovered {
+        let _ = pending.finish();
+        let broker = HandoffBroker::start(target_client);
+        return Ok((target_scope, session, broker));
+    }
+
+    let mut source_link = Link::open(&source_client)?;
+    if !source_link.caps.iter().any(|cap| cap == "remote_handoff") {
+        return Err(io::Error::other(
+            "Update this host to use cross-host handoffs.",
+        ));
+    }
+    let prepare_reply = handoff_call(
+        &mut source_link,
+        Client::PrepareRemoteHandoff {
+            id: transfer_id.clone(),
+            scope: source_scope,
+            start,
+            target_host: dest.host_id.clone(),
+            window,
+        },
+        &transfer_id,
+        || {},
+    )?;
+    let mut packet: HandoffTransfer =
+        serde_json::from_value(prepare_reply).map_err(io::Error::other)?;
+    crate::handoff::validate_transfer_packet(
+        &packet,
+        &transfer_id,
+        &dest.host_id,
+        &target_scope.route,
+        &dest.repository,
+    )
+    .map_err(io::Error::other)?;
+    if !ox_desk_core::host_protocol::project_handoff_transfer(target_link.version, &mut packet) {
+        return Err(io::Error::other(
+            "Update the destination host to use Antigravity handoffs.",
+        ));
+    }
+    packet.source.history_broker = Some(crate::handoff_history::binding(
+        &dir,
+        target_client.local_pairing_id(),
+    )?);
+    let _ = crate::storage::protect(&crate::handoff_history::broker_key_path(
+        &dir,
+        target_client.local_pairing_id(),
+    ));
+    let receipt = crate::handoff_history::record(
+        &dir,
+        &source_pairing,
+        source_client.local_pairing_id(),
+        &dest.pairing,
+        target_client.local_pairing_id(),
+        source_link.host_id.as_deref(),
+        &packet,
+    )?;
+    let _ = crate::storage::protect(&receipt);
+
+    // Register as the destination's history broker before delivering the
+    // packet so immediate `read_ox_thread` calls succeed.
+    let dest_broker = HandoffBroker::start(target_client);
+
+    phase.on_prepared();
+    let _ = phases.send(phase);
+
+    let receive_reply = match handoff_call(
+        &mut target_link,
+        Client::ReceiveRemoteHandoff {
+            id: "receive-handoff".into(),
+            scope: target_scope.clone(),
+            packet: Box::new(packet),
+        },
+        "receive-handoff",
+        || {
+            let mut awaiting = phase;
+            let _ = awaiting.on_receive(crate::handoff::ReceiveOutcome::AwaitingApproval);
+            let _ = phases.send(awaiting);
+        },
+    ) {
+        Ok(reply) => reply,
+        Err(error) if error.kind() == io::ErrorKind::Other => {
+            let _ = std::fs::remove_file(receipt);
+            let _ = pending.finish();
+            return Err(error);
+        }
+        Err(error) => {
+            return Err(io::Error::new(
+                error.kind(),
+                format!(
+                    "{} may already have started the handoff. Retry the same request to reconnect. {error}",
+                    dest.host_name
+                ),
+            ));
+        }
+    };
+    let outcome = crate::handoff::parse_receive_reply(&receive_reply).map_err(io::Error::other)?;
+    let started = phase.on_receive(outcome);
+    let _ = phases.send(phase);
+    match started {
+        Some(session) => {
+            let _ = pending.finish();
+            Ok((target_scope, session, dest_broker))
+        }
+        None => Err(io::Error::other(
+            "The receiving host is waiting for approval.",
+        )),
+    }
+}
+
+/// Subscribe to a newly created cross-host handoff thread on its destination
+/// paired host, verifying the host identity before switching.
+pub(crate) fn subscribe_remote_handoff(
+    pairing: &str,
+    origin: &str,
+    host_id: &str,
+    scope: &Scope,
+) -> io::Result<VerifiedSession> {
+    let credential = crate::credentials::credential(pairing)?;
+    if credential.origin() != origin {
+        return Err(io::Error::other(
+            "The destination host pairing changed. Open it from Hosts.",
+        ));
+    }
+    let (_, client) = paired_client(&credential)?;
+    let link = Link::open(&client)?;
+    if link.host_id.as_deref() != Some(host_id) {
+        return Err(io::Error::other(
+            "The destination host identity changed. Open it from Hosts.",
+        ));
+    }
+    let directory = link.directory.clone();
+    let session = subscribe_link(link, scope.clone(), None)?;
+    Ok(VerifiedSession {
+        session,
+        client,
+        directory,
+    })
 }

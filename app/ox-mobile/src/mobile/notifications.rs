@@ -670,7 +670,7 @@ impl Mobile {
         cx.notify();
     }
 
-    fn check_alerts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn check_alerts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.client.as_ref().is_none_or(|client| {
             self.notifications.binding.as_deref() != Some(client.local_pairing_id())
         }) {

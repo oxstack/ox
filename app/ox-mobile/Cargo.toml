@@ -27,6 +27,7 @@ flume = { version = "0.12", default-features = false, features = ["async"] }
 ox-desk-core = { path = "../ox-desk-core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 tempfile = "3"
 url = "2"
 # The scheduled session move uses the same fresh operation id the desktop and
@@ -41,7 +42,6 @@ quircs = "0.10.3"
 # client are built and tested on the host too.
 iroh = { version = "1.6", default-features = false, features = ["tls-ring"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "json"] }
-sha2 = "0.10"
 
 [target.'cfg(any(target_os = "ios", target_os = "android"))'.dependencies]
 gpui.workspace = true
@@ -58,6 +58,7 @@ ox-host-web = { path = "../ox-host-web", features = ["client"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 getrandom = "0.3"
+sha2 = "0.10"
 url = "2"
 uuid = { version = "1", features = ["v4"] }
 
@@ -71,7 +72,6 @@ security-framework-sys = "2"
 # App Attest vouching at the OX relay gate (src/relay_vouch.rs).
 iroh = { version = "1.6", default-features = false, features = ["tls-ring"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "json"] }
-sha2 = "0.10"
 
 [target.'cfg(target_os = "android")'.dependencies]
 gpui-mobile = { workspace = true, features = ["default"] }

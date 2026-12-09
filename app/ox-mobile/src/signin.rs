@@ -170,6 +170,7 @@ impl Mobile {
                     Ok(status) => {
                         app.account.value = status.account;
                         app.account.claude = status.claude;
+                        app.web_search_enabled = status.web_search_enabled;
                         app.account.error = status.account_error;
                         app.terminal = Some(TerminalAccess {
                             allowed: status.terminal,
@@ -198,6 +199,7 @@ impl Mobile {
                     Ok(accounts) => {
                         app.account.value = accounts.chatgpt;
                         app.account.claude = accounts.claude;
+                        app.web_search_enabled = accounts.web_search_enabled;
                         app.account.error = None;
                     }
                     Err(error) => app.account.error = Some(error.to_string()),

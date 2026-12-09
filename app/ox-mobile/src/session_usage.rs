@@ -118,7 +118,11 @@ pub(crate) fn read(
             },
         ),
     });
-    let limits = if route == &Route::CODEX_SUBSCRIPTION {
+    let limits = if !route.is_api()
+        && matches!(
+            route.runtime,
+            ox_desk_core::runtime::Runtime::Codex | ox_desk_core::runtime::Runtime::Claude
+        ) {
         known_limits(limits, now)
     } else {
         Vec::new()
@@ -409,9 +413,13 @@ mod tests {
                 .any(|limit| limit.label.contains("acct_secret_123"))
         );
 
-        // Another route's store does not carry Codex account windows.
+        // Another route's store does not carry subscription account windows.
         let api = Runtime::Codex.route(Some("fixture".into()));
         assert_eq!(read(None, &api, &limits, now).limits, Vec::new());
+
+        // Claude subscription windows are shown just like Codex subscription windows.
+        let claude_sub = Runtime::Claude.route(None);
+        assert_eq!(read(None, &claude_sub, &limits, now).limits.len(), 2);
 
         // A window that already reset is not current.
         let expired = BTreeMap::from([("codex".to_owned(), window(50, Some(now), Some(300)))]);

@@ -11,6 +11,7 @@ pub(super) enum Activation {
         action: Box<Action>,
         sender: Sender,
         source: Option<String>,
+        submitted_draft: Option<(String, Vec<ox_desk_core::mentions::ImageInput>)>,
     },
     RemoteHandoff {
         client: u64,
@@ -337,6 +338,7 @@ impl Engine {
                     key,
                     sender,
                     action,
+                    submitted_draft,
                     ..
                 },
                 answer,
@@ -345,6 +347,11 @@ impl Engine {
                     crate::yolo::Answer::Accept => Level::Yolo,
                     _ => Level::Yolo.below_yolo(),
                 };
+                if let Some((draft, images)) = submitted_draft
+                    && let Some(live) = self.running.get_mut(scope)
+                {
+                    live.store.opencode_submitted_draft(draft, images);
+                }
                 let result = self.act_with_mode_approval(
                     owner,
                     &key,
@@ -353,6 +360,11 @@ impl Engine {
                     None,
                     Some((level, sender)),
                 );
+                if result.is_err()
+                    && let Some(live) = self.running.get_mut(scope)
+                {
+                    live.store.opencode_forget_key();
+                }
                 if result.is_ok()
                     && matches!(
                         scope.route.runtime,

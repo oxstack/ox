@@ -1,5 +1,9 @@
 use crate::{
     arcade::{self, Palette, Tone},
+    host_behavior::{
+        agent_start_choices, automatic_titles_choices, idle_minutes_choices,
+        terminal_worker_ceiling_choices, worker_request_choices,
+    },
     mobile::{Mobile, button, column},
 };
 use gpui::{
@@ -8,8 +12,9 @@ use gpui::{
 };
 use gpui_component::{Disableable as _, Selectable as _};
 use ox_desk_core::{
-    desktop_behavior::{self, Behavior, Outcome, Snapshot, WorkerApprovals},
+    desktop_behavior::{self, Behavior, Outcome, Snapshot},
     host_policy::HostPolicy,
+    modes::Level,
     runtime::{Access, Runtime},
 };
 use ox_host_web::client::{self, PairedClient};
@@ -94,67 +99,6 @@ async fn save_behavior_request(
         }))
         .await?;
     serde_json::from_value(reply).map_err(io::Error::other)
-}
-
-/// "Same as terminal" plus every native preset of `runtime`, matching Desktop's
-/// `Settings › Accounts › Agents` per-harness start-mode controls.
-fn agent_start_choices(
-    runtime: Runtime,
-    b: Behavior,
-) -> Vec<(&'static str, Option<Access>, Behavior)> {
-    let with = |start: Option<Access>| match runtime {
-        Runtime::OpenCode => Behavior {
-            opencode_start: start,
-            ..b
-        },
-        Runtime::Claude => Behavior {
-            claude_start: start,
-            ..b
-        },
-        Runtime::Codex => Behavior {
-            codex_start: start,
-            ..b
-        },
-        Runtime::Antigravity => Behavior {
-            antigravity_start: start,
-            ..b
-        },
-    };
-    std::iter::once(("Same as terminal", None, with(None)))
-        .chain(
-            Access::choices(runtime)
-                .iter()
-                .filter(|&&mode| !(runtime == Runtime::OpenCode && mode == Access::Default))
-                .map(|&mode| {
-                    let label = match mode {
-                        Access::Default => "Ask before edits",
-                        other => other.label(),
-                    };
-                    (label, Some(mode), with(Some(mode)))
-                }),
-        )
-        .collect()
-}
-
-/// Who answers the approvals and questions of a worker an agent started,
-/// matching Desktop's `Settings › Accounts › Agents › Worker requests`.
-fn worker_request_choices(b: Behavior) -> [(&'static str, Behavior); 2] {
-    [
-        (
-            "Parent agent answers",
-            Behavior {
-                worker_approvals: WorkerApprovals::Parent,
-                ..b
-            },
-        ),
-        (
-            "I answer",
-            Behavior {
-                worker_approvals: WorkerApprovals::Operator,
-                ..b
-            },
-        ),
-    ]
 }
 
 pub(super) fn read(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mobile>) {
@@ -535,6 +479,100 @@ pub(super) fn controls(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoEleme
                     .child(
                         "A parent agent answers its workers' questions, and approves their actions when its own mode runs without asking you (Auto, Auto-review or YOLO). Read-only workers, secrets, lasting rules and YOLO always ask you. You can still answer any request yourself. A project's worker rules can override this.",
                     ),
+            )
+            .child(arcade::eyebrow(
+                palette,
+                Tone::Accent,
+                "END IDLE SESSIONS",
+                cx,
+            ))
+            .child(div().flex().flex_wrap().gap_2().children(
+                idle_minutes_choices(behavior).into_iter().enumerate().map(
+                    |(index, (label, next))| {
+                        button(("host-idle-minutes", index), label)
+                            .selected(next == behavior)
+                            .disabled(behavior_busy)
+                            .on_click(cx.listener(move |app, _, window, cx| {
+                                if app.details.policy.generation == generation
+                                    && app.details.policy.behavior == Some(behavior)
+                                    && app.details.policy.behavior_request.is_none()
+                                {
+                                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                    save_behavior(app, behavior, next, window, cx);
+                                }
+                            }))
+                    },
+                ),
+            ))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(palette.muted))
+                    .child(
+                        "Sessions with a running turn, a pending approval or a worker are never ended.",
+                    ),
+            )
+            .child(arcade::eyebrow(
+                palette,
+                Tone::Accent,
+                "AUTOMATIC SESSION TITLES",
+                cx,
+            ))
+            .child(div().flex().flex_wrap().gap_2().children(
+                automatic_titles_choices(behavior)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (label, next))| {
+                        button(("host-automatic-titles", index), label)
+                            .selected(next == behavior)
+                            .disabled(behavior_busy)
+                            .on_click(cx.listener(move |app, _, window, cx| {
+                                if app.details.policy.generation == generation
+                                    && app.details.policy.behavior == Some(behavior)
+                                    && app.details.policy.behavior_request.is_none()
+                                {
+                                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                    save_behavior(app, behavior, next, window, cx);
+                                }
+                            }))
+                    }),
+            ))
+            .child(arcade::eyebrow(
+                palette,
+                Tone::Accent,
+                "TERMINAL WORKER PERMISSION CEILING",
+                cx,
+            ))
+            .child(div().flex().flex_wrap().gap_2().children(
+                terminal_worker_ceiling_choices(behavior)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (label, level, next))| {
+                        button(("host-terminal-worker-ceiling", index), label)
+                            .selected(next == behavior)
+                            .disabled(behavior_busy)
+                            .on_click(cx.listener(move |app, _, window, cx| {
+                                if app.details.policy.generation == generation
+                                    && app.details.policy.behavior == Some(behavior)
+                                    && app.details.policy.behavior_request.is_none()
+                                {
+                                    arcade::haptics::trigger(if level == Level::Yolo {
+                                        arcade::haptics::Haptic::Warning
+                                    } else {
+                                        arcade::haptics::Haptic::Light
+                                    });
+                                    save_behavior(app, behavior, next, window, cx);
+                                }
+                            }))
+                    }),
+            ))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(palette.muted))
+                    .child(
+                        "Highest permission mode allowed for workers started from a terminal session on this host.",
+                    ),
             );
     } else if behavior_busy {
         agents_card = agents_card.child(arcade::banner(
@@ -626,6 +664,7 @@ pub(super) fn controls(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoEleme
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ox_desk_core::desktop_behavior::WorkerApprovals;
 
     #[test]
     fn worker_request_choices_change_only_who_answers() {

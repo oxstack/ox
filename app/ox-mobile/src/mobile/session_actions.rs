@@ -7,7 +7,7 @@
 use super::{Mobile, Screen, button, keyboard};
 use crate::{
     arcade::{self, Palette, Tone},
-    keyboard_on_tap,
+    code_copy, keyboard_on_tap, session_link,
 };
 use gpui::{
     AnyElement, AppContext as _, ClickEvent, Context, ElementId, Entity, Focusable as _,
@@ -38,6 +38,7 @@ pub(super) const CLOSE_HEIGHT: f32 = arcade::TOUCH_TARGET;
 #[derive(Clone, PartialEq, Eq)]
 enum Pending {
     Rename { thread: String, name: String },
+    GenerateTitle { thread: String, before: String },
     Fork { source: String },
     Archive { thread: String },
 }
@@ -70,10 +71,13 @@ struct ActionState {
 }
 
 /// What this session offers right now. The same conditions the host uses for
-/// its `rename`, `fork` and `archive` capabilities (`store::projection`).
+/// its `rename`, `generate_title`, `fork` and `archive` capabilities
+/// (`store::projection`).
 struct Availability {
     any: bool,
+    can_generate: bool,
     rename: ActionState,
+    generate_title: ActionState,
     fork: ActionState,
     archive: ActionState,
 }
@@ -83,10 +87,12 @@ impl Availability {
         let ready = store.state() == &Connection::Ready;
         let manage = store.can_manage_thread(thread);
         let metadata = manage && store.can_edit_thread_metadata();
+        let can_generate = manage && store.can_generate_title(thread);
         let native_live = store.is_native_live(thread);
         let offline = "Reconnect to this host to change this session.";
         Self {
-            any: manage || metadata,
+            any: manage || metadata || can_generate,
+            can_generate,
             rename: ActionState {
                 enabled: ready && metadata,
                 reason: if !ready {
@@ -95,6 +101,16 @@ impl Availability {
                     ""
                 } else {
                     "This runtime controls its session names."
+                },
+            },
+            generate_title: ActionState {
+                enabled: ready && can_generate,
+                reason: if !ready {
+                    offline
+                } else if can_generate {
+                    ""
+                } else {
+                    "Available for unnamed verified sessions after the first message."
                 },
             },
             fork: ActionState {
@@ -229,6 +245,11 @@ impl SessionActions {
             {
                 Some(format!("Renamed this session to “{name}”."))
             }
+            Some(Pending::GenerateTitle { thread, before }) => store
+                .catalog_row(thread)
+                .map(|row| row.title())
+                .filter(|title| !title.is_empty() && *title != before.as_str())
+                .map(|title| format!("Generated title “{title}”.")),
             Some(Pending::Fork { source }) if store.selected().is_some_and(|id| id != source) => {
                 Some("Forked into a new session.".to_owned())
             }
@@ -273,69 +294,113 @@ impl Mobile {
             return None;
         }
         let availability = Availability::of(store, &thread);
-        if !availability.any {
+        let session_link_url = self
+            .scope
+            .as_ref()
+            .and_then(|scope| session_link::format(&self.origin, scope, &thread));
+        if !availability.any && session_link_url.is_none() {
             return None;
         }
         let waiting = self.session_actions.has_pending();
         let p = Palette::get(cx);
         let rename_thread = thread.clone();
+        let generate_thread = thread.clone();
         let fork_thread = thread.clone();
-        let archive_thread = thread;
+        let archive_thread = thread.clone();
+        let copy_row = session_link_url.map(|url| {
+            let copy_key =
+                code_copy::scoped_key(&self.origin, &thread, "", "session-link", None, &url);
+            let label = match code_copy::state(&copy_key) {
+                code_copy::CopyState::Idle => "Copy session link",
+                code_copy::CopyState::Copied => "Copied session link ✓",
+                code_copy::CopyState::Failed => "Copy failed",
+            };
+            button("tools-session-copy-link", label)
+                .w_full()
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    code_copy::copy_text(copy_key.clone(), &url, cx);
+                    app.session_actions.feedback = Some("Copied session link.".into());
+                    cx.notify();
+                }))
+        });
         Some(
             super::column()
                 .gap_1()
                 .when(waiting, |rows| rows.child(Self::waiting_control(p, cx)))
-                .child(action_row(
-                    "tools-session-rename",
-                    "Rename",
-                    availability.rename,
-                    waiting,
-                    false,
-                    p,
-                    cx.listener(move |app, _, window, cx| {
-                        if app.owner() != Some(rename_thread.as_str()) {
-                            return;
-                        }
-                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                        app.conversation_tools_open = false;
-                        app.session_actions.open_menu(rename_thread.clone(), false);
-                        app.begin_rename(window, cx);
-                        cx.notify();
-                    }),
-                ))
-                .child(action_row(
-                    "tools-session-fork",
-                    "Fork",
-                    availability.fork,
-                    waiting,
-                    false,
-                    p,
-                    cx.listener(move |app, _, window, cx| {
-                        if app.owner() != Some(fork_thread.as_str()) {
-                            return;
-                        }
-                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                        app.conversation_tools_open = false;
-                        app.session_actions.open_menu(fork_thread.clone(), false);
-                        app.fork_session(window, cx);
-                    }),
-                ))
-                .child(action_row(
-                    "tools-session-archive",
-                    "Archive",
-                    availability.archive,
-                    waiting,
-                    true,
-                    p,
-                    cx.listener(move |app, _, window, cx| {
-                        if app.owner() != Some(archive_thread.as_str()) {
-                            return;
-                        }
-                        app.conversation_tools_open = false;
-                        app.session_actions.open_menu(archive_thread.clone(), false);
-                        app.archive_session(window, cx);
-                    }),
-                ))
+                .when(availability.any, |rows| {
+                    rows.child(action_row(
+                        "tools-session-rename",
+                        "Rename",
+                        availability.rename,
+                        waiting,
+                        false,
+                        p,
+                        cx.listener(move |app, _, window, cx| {
+                            if app.owner() != Some(rename_thread.as_str()) {
+                                return;
+                            }
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                            app.conversation_tools_open = false;
+                            app.session_actions.open_menu(rename_thread.clone(), false);
+                            app.begin_rename(window, cx);
+                            cx.notify();
+                        }),
+                    ))
+                    .when(availability.can_generate, |rows| {
+                        rows.child(action_row(
+                            "tools-session-generate-title",
+                            "Generate title",
+                            availability.generate_title,
+                            waiting,
+                            false,
+                            p,
+                            cx.listener(move |app, _, window, cx| {
+                                if app.owner() != Some(generate_thread.as_str()) {
+                                    return;
+                                }
+                                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                app.conversation_tools_open = false;
+                                app.session_actions
+                                    .open_menu(generate_thread.clone(), false);
+                                app.generate_title_session(window, cx);
+                            }),
+                        ))
+                    })
+                    .child(action_row(
+                        "tools-session-fork",
+                        "Fork",
+                        availability.fork,
+                        waiting,
+                        false,
+                        p,
+                        cx.listener(move |app, _, window, cx| {
+                            if app.owner() != Some(fork_thread.as_str()) {
+                                return;
+                            }
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                            app.conversation_tools_open = false;
+                            app.session_actions.open_menu(fork_thread.clone(), false);
+                            app.fork_session(window, cx);
+                        }),
+                    ))
+                    .child(action_row(
+                        "tools-session-archive",
+                        "Archive",
+                        availability.archive,
+                        waiting,
+                        true,
+                        p,
+                        cx.listener(move |app, _, window, cx| {
+                            if app.owner() != Some(archive_thread.as_str()) {
+                                return;
+                            }
+                            app.conversation_tools_open = false;
+                            app.session_actions.open_menu(archive_thread.clone(), false);
+                            app.archive_session(window, cx);
+                        }),
+                    ))
+                })
+                .when_some(copy_row, |rows, control| rows.child(control))
                 .into_any_element(),
         )
     }
@@ -396,7 +461,13 @@ impl Mobile {
         let (Some(thread), Some(store)) = (self.owner(), self.store()) else {
             return false;
         };
-        Availability::of(store, thread).any || self.session_terminal_target().is_some()
+        Availability::of(store, thread).any
+            || self.session_terminal_target().is_some()
+            || self
+                .scope
+                .as_ref()
+                .and_then(|scope| session_link::format(&self.origin, scope, thread))
+                .is_some()
     }
 
     /// The inline sheet, shown only for the thread the conversation shows.
@@ -439,6 +510,32 @@ impl Mobile {
         );
         match step {
             Step::Menu => {
+                let copy_link = self
+                    .scope
+                    .as_ref()
+                    .and_then(|scope| session_link::format(&self.origin, scope, &thread))
+                    .map(|url| {
+                        let copy_key = code_copy::scoped_key(
+                            &self.origin,
+                            &thread,
+                            "",
+                            "session-link",
+                            None,
+                            &url,
+                        );
+                        let label = match code_copy::state(&copy_key) {
+                            code_copy::CopyState::Idle => "Copy session link",
+                            code_copy::CopyState::Copied => "Copied session link ✓",
+                            code_copy::CopyState::Failed => "Copy failed",
+                        };
+                        button("session-copy-link", label)
+                            .w_full()
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                code_copy::copy_text(copy_key.clone(), &url, cx);
+                                app.session_actions.feedback = Some("Copied session link.".into());
+                                cx.notify();
+                            }))
+                    });
                 card = card
                     .child(action_row(
                         "session-rename",
@@ -449,6 +546,19 @@ impl Mobile {
                         p,
                         cx.listener(|app, _, window, cx| app.begin_rename(window, cx)),
                     ))
+                    .when(availability.can_generate, |card| {
+                        card.child(action_row(
+                            "session-generate-title",
+                            "Generate title",
+                            availability.generate_title,
+                            waiting,
+                            false,
+                            p,
+                            cx.listener(|app, _, window, cx| {
+                                app.generate_title_session(window, cx)
+                            }),
+                        ))
+                    })
                     .child(action_row(
                         "session-fork",
                         "Fork session",
@@ -466,7 +576,8 @@ impl Mobile {
                         true,
                         p,
                         cx.listener(|app, _, window, cx| app.archive_session(window, cx)),
-                    ));
+                    ))
+                    .when_some(copy_link, |card, control| card.child(control));
                 if let Some((pairing, scope, thread)) = self.session_terminal_target() {
                     let (pairing, scope, thread) =
                         (pairing.to_owned(), scope.clone(), thread.to_owned());
@@ -631,6 +742,38 @@ impl Mobile {
         );
         if self.action(Action::RenameThread(thread, name), window, cx) {
             arcade::haptics::trigger(arcade::haptics::Haptic::Success);
+        } else {
+            self.session_actions.cancel_pending();
+        }
+        cx.notify();
+    }
+
+    fn generate_title_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(thread) = self.session_actions.thread().map(str::to_owned) else {
+            return;
+        };
+        if self.session_actions.has_pending()
+            || !self
+                .store()
+                .is_some_and(|store| Availability::of(store, &thread).generate_title.enabled)
+        {
+            return;
+        }
+        let before = self
+            .store()
+            .and_then(|store| store.catalog_row(&thread).map(|row| row.title().to_owned()))
+            .unwrap_or_default();
+        self.session_actions.close();
+        let notice = self.store().and_then(Store::notice).map(str::to_owned);
+        self.session_actions.wait_for(
+            Pending::GenerateTitle {
+                thread: thread.clone(),
+                before,
+            },
+            notice,
+        );
+        if self.action(Action::GenerateTitle(thread), window, cx) {
+            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
         } else {
             self.session_actions.cancel_pending();
         }

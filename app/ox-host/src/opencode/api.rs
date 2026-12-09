@@ -191,13 +191,32 @@ impl Adapter {
     }
 
     /// Stock returns the original item when the same ID is sent again.
-    pub(super) fn api_prompt(&self, session: &str, message: &str, text: &str) -> Result<()> {
+    pub(super) fn api_prompt(
+        &self,
+        session: &str,
+        message: &str,
+        text: &str,
+        images: &[ox_desk_core::mentions::ImageInput],
+    ) -> Result<()> {
+        let mut body = json!({ "id": message, "text": text });
+        if !images.is_empty() {
+            let mut files = Vec::with_capacity(images.len());
+            for image in images {
+                let (mime, data) = image.read_base64()?;
+                files.push(json!({
+                    "uri": format!("data:{mime};base64,{data}"),
+                    "name": image.label(),
+                    "source": { "type": "inline" },
+                }));
+            }
+            body["files"] = json!(files);
+        }
         let accepted: Data<Value> = self.json(
             "send a prompt",
             Method::POST,
             &["api", "session", session, "prompt"],
             &[],
-            Some(json!({ "id": message, "text": text })),
+            Some(body),
         )?;
         if accepted.data["id"] != message || accepted.data["sessionID"] != session {
             return Err(Error::InvalidResponse(
@@ -634,14 +653,29 @@ fn entries(
             }
             part
         };
-        let user = |synthetic: bool| HistoryEntry {
-            info: json!({
-                "id": id, "sessionID": session, "role": "user", "time": message["time"],
-            }),
-            parts: vec![part(
+        let user = |synthetic: bool| {
+            let mut parts = vec![part(
                 &text_part(id, 0),
                 json!({ "type": "text", "text": message["text"], "synthetic": synthetic }),
-            )],
+            )];
+            if !synthetic && let Some(files) = message["files"].as_array() {
+                for (index, file) in files.iter().enumerate() {
+                    parts.push(part(
+                        &format!("prt_{}_file_{index}", id.trim_start_matches("msg_")),
+                        json!({
+                            "type": "file",
+                            "mime": file["mime"],
+                            "filename": file["name"],
+                        }),
+                    ));
+                }
+            }
+            HistoryEntry {
+                info: json!({
+                    "id": id, "sessionID": session, "role": "user", "time": message["time"],
+                }),
+                parts,
+            }
         };
         match message["type"].as_str() {
             Some("user") => {
@@ -657,6 +691,9 @@ fn entries(
                 });
                 if let Some(prompt) = &prompt {
                     info["parentID"] = json!(prompt);
+                }
+                if !message["tokens"].is_null() {
+                    info["tokens"] = message["tokens"].clone();
                 }
                 let error = &message["error"];
                 if !error.is_null() {

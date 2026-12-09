@@ -22,16 +22,21 @@ pub(super) struct Service {
 }
 
 impl Store {
+    /// Load persisted titles from `directory` and decorate loaded catalog rows
+    /// without enabling subprocess title inference (used by Antigravity and OpenCode).
+    pub fn load_titles(&mut self, directory: &std::path::Path) {
+        self.catalog.titles = Index::load(directory).unwrap_or_default();
+        for row in &mut self.catalog.rows {
+            self.catalog.titles.decorate(row);
+        }
+    }
     /// Installed on the background connection opener, alongside the native catalog.
     pub fn enable_naming(
         &mut self,
         launch: Launcher,
         deliver: impl Fn(LinkEvent) + Send + Sync + 'static,
     ) {
-        self.catalog.titles = Index::load(&launch.directory).unwrap_or_default();
-        for row in &mut self.catalog.rows {
-            self.catalog.titles.decorate(row);
-        }
+        self.load_titles(&launch.directory);
         self.naming = Some(Service {
             launch: Arc::new(launch),
             deliver: Arc::new(deliver),

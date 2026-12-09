@@ -110,6 +110,14 @@ pub(crate) fn starred_summary(count: usize) -> String {
     }
 }
 
+pub(crate) fn web_search_summary(enabled: Option<bool>) -> String {
+    match enabled {
+        Some(true) => "On · Brave".to_owned(),
+        Some(false) => "Off".to_owned(),
+        None => "Brave Search for agents".to_owned(),
+    }
+}
+
 pub(crate) fn updates_summary(installed: Option<&str>, busy: bool, scheduled: bool) -> String {
     if busy {
         return "Checking the host…".to_owned();
@@ -205,6 +213,9 @@ mod tests {
         );
         assert_eq!(routes_summary(1), "1 route available");
         assert_eq!(starred_summary(2), "2 starred models");
+        assert_eq!(web_search_summary(None), "Brave Search for agents");
+        assert_eq!(web_search_summary(Some(false)), "Off");
+        assert_eq!(web_search_summary(Some(true)), "On · Brave");
         assert_eq!(
             updates_summary(Some("1.2.3"), false, false),
             "Installed v1.2.3"

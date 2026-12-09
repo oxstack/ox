@@ -705,7 +705,7 @@ impl Mobile {
         cx.notify();
     }
 
-    fn check_android_alerts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn check_android_alerts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(client) = self.client.as_ref() else {
             return;
         };

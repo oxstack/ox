@@ -76,14 +76,16 @@ pub(super) fn open(
                 deliver(Event::Closed(error.to_string()));
             }
         })?;
-    Ok(Store::open_opencode(
+    let mut store = Store::open_opencode(
         StoreProfile {
             project: scope.project.clone(),
             route: scope.route.clone(),
             provider: "opencode".into(),
         },
         tx,
-    ))
+    );
+    store.load_titles(&config.desktop.join("titles"));
+    Ok(store)
 }
 
 struct Cached {
@@ -183,6 +185,7 @@ impl Worker<'_> {
             Command::Send {
                 id,
                 text,
+                images,
                 access,
                 context,
             } => {
@@ -205,6 +208,11 @@ impl Worker<'_> {
                         .chars()
                         .take(100)
                         .collect();
+                    let title = if title.is_empty() {
+                        "New OpenCode session".to_owned()
+                    } else {
+                        title
+                    };
                     self.runtime.create(owner, id, &title, access)?;
                 }
                 let previous = self
@@ -216,14 +224,24 @@ impl Worker<'_> {
                     (self.deliver)(Event::StreamLost);
                 }
                 self.observer.connect(&self.runtime, owner);
-                let sent = match self
-                    .runtime
-                    .begin(owner, id, sequence, &text, context.as_deref())
-                {
+                let sent = match self.runtime.begin_with_images(
+                    owner,
+                    id,
+                    sequence,
+                    &text,
+                    &images,
+                    context.as_deref(),
+                ) {
                     Ok(Begun::Ready(turn)) => {
                         let _ = self.refresh(id, false);
-                        self.runtime
-                            .prompt(&self.owner, id, &turn, &text, context.as_deref())
+                        self.runtime.prompt_with_images(
+                            &self.owner,
+                            id,
+                            &turn,
+                            &text,
+                            &images,
+                            context.as_deref(),
+                        )
                     }
                     Ok(Begun::Sent(receipt)) => Ok(receipt),
                     Err(error) => Err(error),
@@ -348,10 +366,14 @@ impl Worker<'_> {
         let Some(cursor) = cached.before.clone() else {
             return Ok(());
         };
-        let page = self.runtime.history(&self.owner, id, 50, Some(&cursor))?;
+        let mut page = self.runtime.history(&self.owner, id, 50, Some(&cursor))?;
         let cached = self.cached.get_mut(&id).expect("cached session");
         if !page.transcript.items.is_empty() {
             cached.timeline.items.splice(..0, page.transcript.items);
+            ox_host::opencode::runtime::rebuild_reviews(&mut cached.timeline);
+        }
+        if !page.transcript.detail["usage"].is_null() {
+            cached.timeline.detail["usage"] = page.transcript.detail["usage"].take();
         }
         cached.before = page.before;
         cached.timeline.detail["older"] = serde_json::json!(cached.before.is_some());
@@ -386,6 +408,10 @@ impl Worker<'_> {
             let mut page = self.runtime.history(&self.owner, id, 50, Some(cursor))?;
             page.transcript.items.append(&mut snapshot.transcript.items);
             snapshot.transcript.items = page.transcript.items;
+            ox_host::opencode::runtime::rebuild_reviews(&mut snapshot.transcript);
+            if !page.transcript.detail["usage"].is_null() {
+                snapshot.transcript.detail["usage"] = page.transcript.detail["usage"].take();
+            }
             before = page.before;
         }
         snapshot.transcript.detail["older"] = serde_json::json!(before.is_some());
@@ -447,6 +473,7 @@ fn extend_history(
         timeline
             .items
             .splice(..0, cached.timeline.items[..index].iter().cloned());
+        ox_host::opencode::runtime::rebuild_reviews(timeline);
         return cached.before.clone();
     }
     before

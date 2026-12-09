@@ -51,6 +51,8 @@ mod devices;
 mod drafts;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod handoff;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod handoff_history;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod host_connection;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
@@ -146,6 +148,8 @@ mod transcript_find;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod updates;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
+mod web_search;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
 mod worker_launch;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod worker_links;
@@ -188,6 +192,8 @@ pub mod push;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod project_memory;
 
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod host_behavior;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod host_details;
 

@@ -3,11 +3,14 @@
 mod ledger;
 mod projection;
 
+pub use projection::rebuild_reviews;
+
 use super::{Decision, Error, Events, Hosted, Owner, Profile, Result, Session, asks::Answer};
 use ledger::{Ledger, Record, Turn};
 use ox_desk_core::runtime::Access;
 use ox_desk_core::{
     host_protocol::{AskView, SessionOutcome, SessionView, Timeline},
+    mentions::ImageInput,
     runtime::RequestId,
 };
 use reqwest::StatusCode;
@@ -83,6 +86,7 @@ pub struct RouteRuntime {
     owner: Owner,
     ledger: Ledger,
     sessions: HashMap<Uuid, Live>,
+    context_window: Option<u64>,
     _lock: File,
 }
 
@@ -91,6 +95,7 @@ struct Live {
     tokens: HashMap<String, Uuid>,
     answered: HashSet<String>,
     cancel_tasks: HashSet<String>,
+    usage: projection::SessionUsage,
 }
 
 impl Live {
@@ -100,6 +105,7 @@ impl Live {
             tokens: HashMap::new(),
             answered: HashSet::new(),
             cancel_tasks: HashSet::new(),
+            usage: projection::SessionUsage::default(),
         }
     }
 }
@@ -134,11 +140,21 @@ impl RouteRuntime {
         let hosted = Hosted::start(ox, profile, path)?;
         hosted.adapter.question_requests()?;
         let ledger = Ledger::open(ledger_path, owner_key)?;
+        let context_window =
+            ox_desk_core::ports::ox::request::<std::collections::BTreeMap<String, u64>>(
+                ox,
+                path,
+                ox_desk_core::settings_protocol::Request::ModelContexts,
+            )
+            .ok()
+            .and_then(|windows| windows.get(owner.billing_alias()).copied())
+            .filter(|&w| w > 0);
         Ok(Self {
             hosted,
             owner,
             ledger,
             sessions: HashMap::new(),
+            context_window,
             _lock: lock,
         })
     }
@@ -252,13 +268,43 @@ impl RouteRuntime {
         text: &str,
         context: Option<&str>,
     ) -> Result<Begun> {
+        self.begin_with_images(owner, id, sequence, text, &[], context)
+    }
+
+    pub fn begin_with_images(
+        &mut self,
+        owner: &Owner,
+        id: Uuid,
+        sequence: u64,
+        text: &str,
+        images: &[ImageInput],
+        context: Option<&str>,
+    ) -> Result<Begun> {
         self.check_owner(owner)?;
-        if text.trim().is_empty() || text.len() > MAX_PROMPT_BYTES {
+        if (text.trim().is_empty() && images.is_empty()) || text.len() > MAX_PROMPT_BYTES {
             return Err(Error::InvalidInput("Invalid OpenCode prompt size"));
         }
         let native = self.open(id)?.native.clone();
         let old = self.record(id)?.turn.as_ref();
-        let digest = format!("{:x}", Sha256::digest(text.as_bytes()));
+        let mut hasher = Sha256::new();
+        hasher.update(text.as_bytes());
+        for image in images {
+            hasher.update(b"\0img:");
+            match image {
+                ImageInput::File(path) => hasher.update(path.as_os_str().as_encoded_bytes()),
+                ImageInput::Clipboard(mime, data) => {
+                    hasher.update(mime.as_bytes());
+                    hasher.update(b":");
+                    hasher.update(data.as_bytes());
+                }
+                ImageInput::Document { name, data } => {
+                    hasher.update(name.as_bytes());
+                    hasher.update(b":");
+                    hasher.update(data.as_bytes());
+                }
+            }
+        }
+        let digest = format!("{:x}", hasher.finalize());
         if let Some(turn) = old.filter(|turn| turn.sequence == sequence) {
             if turn.digest != digest {
                 return Err(Error::ConflictingSend);
@@ -297,17 +343,32 @@ impl RouteRuntime {
         &mut self,
         owner: &Owner,
         id: Uuid,
+        recorded: &Recorded,
+        text: &str,
+        context: Option<&str>,
+    ) -> Result<Receipt> {
+        self.prompt_with_images(owner, id, recorded, text, &[], context)
+    }
+
+    pub fn prompt_with_images(
+        &mut self,
+        owner: &Owner,
+        id: Uuid,
         Recorded(turn): &Recorded,
         text: &str,
+        images: &[ImageInput],
         context: Option<&str>,
     ) -> Result<Receipt> {
         self.check_owner(owner)?;
         let native = self.open(id)?.native.clone();
-        if let Err(_error) =
-            self.hosted
-                .adapter
-                .push_text(owner, &native, &turn.native_message, text, context)
-        {
+        if let Err(_error) = self.hosted.adapter.push_message(
+            owner,
+            &native,
+            &turn.native_message,
+            text,
+            images,
+            context,
+        ) {
             // Stock has no idempotency guarantee for a repeated POST carrying
             // a messageID. Leave the receipt pending for reconciliation/Stop.
             return Err(Error::AmbiguousSend);
@@ -363,7 +424,16 @@ impl RouteRuntime {
         } else {
             Vec::new()
         };
-        Ok(projection::snapshot(id, record, page, idle, asks))
+        let live = self.sessions.get_mut(&id).ok_or(Error::UnknownSession)?;
+        Ok(projection::snapshot(
+            id,
+            record,
+            page,
+            idle,
+            asks,
+            &mut live.usage,
+            self.context_window,
+        ))
     }
 
     pub fn history(
@@ -376,8 +446,14 @@ impl RouteRuntime {
         self.check_owner(owner)?;
         let native = self.open(id)?.native.clone();
         let page = self.history_adaptive(owner, &native, limit, before)?;
+        let mut transcript = projection::timeline(&page);
+        let live = self.sessions.get_mut(&id).ok_or(Error::UnknownSession)?;
+        live.usage.record_page(&page, before.is_none());
+        if let Some(usage) = live.usage.to_token_usage(self.context_window) {
+            transcript.detail["usage"] = serde_json::json!(usage);
+        }
         Ok(TranscriptPage {
-            transcript: projection::timeline(&page),
+            transcript,
             before: page.before,
         })
     }

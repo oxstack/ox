@@ -372,10 +372,8 @@ impl Store {
     }
     fn composer_caps(&self, id: Option<&str>, caps: &mut Vec<String>) {
         caps.push("attach_file".into());
+        caps.push("mention".into());
         let schema = self.command_caps(id);
-        if schema.methods.contains("fuzzyFileSearch") {
-            caps.push("mention".into());
-        }
         if self.is_antigravity() {
             if self.antigravity_accepts_images(id) {
                 caps.push("attach_image".into());
@@ -393,7 +391,13 @@ impl Store {
         let mut caps = Vec::new();
         if self.is_opencode() {
             return if self.can_send(None) {
-                vec!["start".into(), "access".into()]
+                vec![
+                    "start".into(),
+                    "access".into(),
+                    "attach_file".into(),
+                    "attach_image".into(),
+                    "mention".into(),
+                ]
             } else {
                 caps
             };
