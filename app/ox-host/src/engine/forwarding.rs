@@ -1224,6 +1224,7 @@ mod tests {
                         asks: vec![],
                         transcripts: Default::default(),
                         detail: json!({}),
+                        synced: Default::default(),
                     };
                     for id in ["lead", "sibling"] {
                         state.sessions.push(wire::SessionView {

@@ -248,6 +248,7 @@ mod tests {
             asks,
             transcripts: Default::default(),
             detail: json!({}),
+            synced: Default::default(),
         }
     }
 

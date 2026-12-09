@@ -714,6 +714,21 @@
           "const": "output",
           "description": "What a running command has printed.",
           "type": "string"
+        },
+        {
+          "const": "plan",
+          "description": "The text of a streamed plan.",
+          "type": "string"
+        },
+        {
+          "const": "file",
+          "description": "The streamed output of a file change.",
+          "type": "string"
+        },
+        {
+          "const": "thinking",
+          "description": "The current summary part of a thinking block.",
+          "type": "string"
         }
       ]
     },

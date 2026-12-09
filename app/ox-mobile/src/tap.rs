@@ -655,6 +655,7 @@ mod tests {
             ],
             transcripts: Default::default(),
             detail: json!({"provider": "openai"}),
+            synced: Default::default(),
         }
     }
 

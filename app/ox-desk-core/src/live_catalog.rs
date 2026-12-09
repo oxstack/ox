@@ -216,6 +216,7 @@ mod tests {
             asks: Vec::new(),
             transcripts: BTreeMap::new(),
             detail,
+            synced: Default::default(),
         }
     }
 

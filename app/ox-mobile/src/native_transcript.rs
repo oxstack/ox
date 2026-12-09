@@ -500,6 +500,7 @@ mod tests {
                 )]
                 .into(),
                 detail: Value::Null,
+                synced: Default::default(),
             }],
         })));
         snapshot(store.transcript("open-thread").unwrap(), sent)

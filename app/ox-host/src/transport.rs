@@ -352,6 +352,7 @@ mod tests {
                 )]
                 .into(),
                 detail: serde_json::Value::Null,
+                synced: Default::default(),
             }],
         };
         let snapshot = encode(&snapshot).unwrap();
@@ -429,6 +430,7 @@ mod tests {
             asks: vec![],
             transcripts: Default::default(),
             detail: serde_json::Value::Null,
+            synced: Default::default(),
         };
         let routes = vec![codex.clone(), antigravity.clone()];
         let reply = |frame, version| {

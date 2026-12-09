@@ -1328,6 +1328,7 @@ mod process_monitor_tests {
                 asks: vec![ask],
                 transcripts: Default::default(),
                 detail: serde_json::json!({}),
+                synced: Default::default(),
             }],
         }
     }

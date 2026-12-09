@@ -7,10 +7,27 @@ use serde::de::DeserializeOwned;
 use std::{
     collections::{BTreeSet, HashMap},
     ffi::OsStr,
-    io::Write,
+    io::{Read, Write},
     path::Path,
     process::{Command, Stdio},
+    time::{Duration, Instant},
 };
+
+const LOCAL_SETTINGS_TIMEOUT: Duration = Duration::from_secs(15);
+const NETWORK_SETTINGS_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn request_timeout(request: &Request) -> Duration {
+    match request {
+        Request::Models
+        | Request::ProviderModels { .. }
+        | Request::DiscoverProviderModels { .. }
+        | Request::ProbeProvider { .. }
+        | Request::TestProvider { .. }
+        | Request::ModelContexts
+        | Request::ModelEfforts => NETWORK_SETTINGS_TIMEOUT,
+        _ => LOCAL_SETTINGS_TIMEOUT,
+    }
+}
 
 pub fn request<T: DeserializeOwned>(
     ox: &Path,
@@ -24,6 +41,14 @@ pub fn request_ref<T: DeserializeOwned>(
     path: &OsStr,
     request: &Request,
 ) -> Result<T, String> {
+    request_ref_with_timeout(ox, path, request, request_timeout(request))
+}
+fn request_ref_with_timeout<T: DeserializeOwned>(
+    ox: &Path,
+    path: &OsStr,
+    request: &Request,
+    timeout: Duration,
+) -> Result<T, String> {
     let mut child = process(ox, path)
         .arg("--ox-desktop-settings-v1")
         .stdin(Stdio::piped())
@@ -32,15 +57,54 @@ pub fn request_ref<T: DeserializeOwned>(
         .spawn()
         .map_err(|e| format!("Could not open the OX settings service: {e}"))?;
     let mut input = child.stdin.take().expect("stdin is piped");
+    let mut stdout = child.stdout.take().expect("stdout is piped");
+    let mut stderr = child.stderr.take().expect("stderr is piped");
+    // Drain stdout and stderr concurrently so a large response cannot block the
+    // child on a full OS pipe buffer while we wait with a bounded deadline.
+    let out_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        stdout.read_to_end(&mut buf).map(|_| buf)
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        stderr.read_to_end(&mut buf).map(|_| buf)
+    });
     let write = serde_json::to_writer(&mut input, &request)
         .and_then(|_| input.flush().map_err(serde_json::Error::io));
     drop(input);
-    let output = child.wait_with_output().map_err(|e| e.to_string())?;
-    if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
+    let deadline = Instant::now() + timeout;
+    let mut step = Duration::from_millis(1);
+    let status = loop {
+        match child.try_wait().map_err(|e| e.to_string())? {
+            Some(status) => break status,
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "Timed out waiting for the OX settings service after {}ms.",
+                    timeout.as_millis()
+                ));
+            }
+            None => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                std::thread::sleep(step.min(remaining));
+                step = (step * 2).min(Duration::from_millis(25));
+            }
+        }
+    };
+    let stdout = out_reader
+        .join()
+        .map_err(|_| "The OX settings service stdout reader panicked.".to_owned())?
+        .map_err(|e| e.to_string())?;
+    let stderr = err_reader
+        .join()
+        .map_err(|_| "The OX settings service stderr reader panicked.".to_owned())?
+        .map_err(|e| e.to_string())?;
+    if !status.success() {
+        return Err(String::from_utf8_lossy(&stderr).trim().to_owned());
     }
     write.map_err(|e| e.to_string())?;
-    serde_json::from_slice(&output.stdout)
+    serde_json::from_slice(&stdout)
         .map_err(|_| "The OX executable returned an incompatible settings response.".into())
 }
 
@@ -214,6 +278,32 @@ mod tests {
                 "SAVED_ONLY_KEY",
                 "SEARCH_SECRET_KEY",
             ]
+        );
+    }
+
+    #[test]
+    fn request_ref_times_out_and_kills_stalled_settings_helper() {
+        let dir = tempfile::tempdir().unwrap();
+        let ox = dir.path().join("stalled-ox");
+        crate::executable::write(&ox, "#!/bin/sh\nsleep 30\n");
+        let start = Instant::now();
+        let err = match request_ref_with_timeout::<Snapshot>(
+            &ox,
+            OsStr::new("/usr/bin:/bin"),
+            &Request::ReadRows,
+            Duration::from_millis(150),
+        ) {
+            Err(err) => err,
+            Ok(_) => panic!("expected stalled helper to time out"),
+        };
+        assert!(
+            err.contains("Timed out"),
+            "expected timeout error, got: {err}"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "stalled helper must be killed promptly, took {:?}",
+            start.elapsed()
         );
     }
 }

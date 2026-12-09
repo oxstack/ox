@@ -2,7 +2,7 @@
 pub mod item;
 pub mod review;
 use crate::codex::history::TurnPage;
-use crate::host_protocol::{SessionOutcome, SessionResult};
+use crate::host_protocol::{AppendTarget, SessionOutcome, SessionResult};
 use item::Item;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
@@ -42,9 +42,10 @@ pub struct Entry {
     pub revision: u64,
     pub output: String,
     position: i64,
-    /// The revision after the last change that was anything but a command
-    /// printing more. A copy made at or after it lacks only the end of the output.
-    printing_since: u64,
+    /// The revision after the last change that was anything but a pure suffix
+    /// append (reply text, command output, plan text, file output, or the last
+    /// reasoning summary part). A copy made at or after it lacks only the end.
+    appending_since: u64,
 }
 
 #[derive(Default)]
@@ -209,10 +210,10 @@ impl Transcript {
     pub fn row_index(&self, key: &ItemKey) -> Option<usize> {
         usize::try_from(self.entries.get(key)?.position - self.front).ok()
     }
-    /// Whether a copy of this item made at `revision` differs from it only by what
-    /// its command has printed since.
-    pub(crate) fn only_printed_since(entry: &Entry, revision: u64) -> bool {
-        entry.printing_since <= revision && revision <= entry.revision
+    /// Whether a copy of this item made at `revision` differs from it only by
+    /// suffix appends since then.
+    pub(crate) fn only_appended_since(entry: &Entry, revision: u64) -> bool {
+        entry.appending_since <= revision && revision <= entry.revision
     }
     pub fn entry(&self, key: &ItemKey) -> Option<&Entry> {
         self.entries.get(key)
@@ -430,7 +431,7 @@ impl Transcript {
                         revision: 0,
                         output: String::new(),
                         position: self.front,
-                        printing_since: 0,
+                        appending_since: 0,
                     });
                 }
             }
@@ -639,7 +640,7 @@ impl Transcript {
                 revision: 0,
                 output: String::new(),
                 position: self.front + self.order.len() as i64 - 1,
-                printing_since: 0,
+                appending_since: 0,
             }
         });
         self.remeasure.insert(entry.position);
@@ -733,7 +734,7 @@ impl Transcript {
             self.remeasure.insert(entry.position);
             entry.item = item;
             entry.revision += 1;
-            entry.printing_since = entry.revision;
+            entry.appending_since = entry.revision;
         } else {
             self.live_entry(key, || item);
         }
@@ -742,7 +743,7 @@ impl Transcript {
         {
             entry.output = text;
             entry.revision += 1;
-            entry.printing_since = entry.revision;
+            entry.appending_since = entry.revision;
         }
     }
     pub(crate) fn observe_delta(
@@ -791,10 +792,12 @@ impl Transcript {
                 changes: Vec::new(),
             },
         });
-        let mut printed = false;
-        match (&mut entry.item, target) {
+        let appended = match (&mut entry.item, target) {
             (Item::AgentMessage { text: body, .. }, DeltaTarget::Agent)
-            | (Item::Plan { text: body }, DeltaTarget::Plan) => body.push_str(&text),
+            | (Item::Plan { text: body }, DeltaTarget::Plan) => {
+                body.push_str(&text);
+                true
+            }
             (
                 Item::CommandExecution {
                     aggregated_output, ..
@@ -802,21 +805,74 @@ impl Transcript {
                 DeltaTarget::Command,
             ) => {
                 // The first output turns "none" into text, which is more than an append.
-                printed = aggregated_output.is_some();
+                let had_output = aggregated_output.is_some();
                 aggregated_output
                     .get_or_insert_with(String::new)
-                    .push_str(&text)
+                    .push_str(&text);
+                had_output
             }
-            (Item::FileChange { .. }, DeltaTarget::File) => entry.output.push_str(&text),
+            (Item::FileChange { .. }, DeltaTarget::File) => {
+                entry.output.push_str(&text);
+                true
+            }
             (Item::Reasoning { summary }, DeltaTarget::Summary(index)) => {
+                // Extending the existing last summary part is a pure suffix append.
+                // Adding a new part or editing an earlier one is more than an append.
+                let tail = !summary.is_empty() && index + 1 == summary.len();
                 append_summary(summary, index, &text);
+                tail
             }
             _ => return,
-        }
+        };
         entry.revision += 1;
-        if !printed {
-            entry.printing_since = entry.revision;
+        if !appended {
+            entry.appending_since = entry.revision;
         }
+    }
+
+    /// Apply a host `Change::Append` on a replica without double-appending plan
+    /// review text when `Change::TimelineState` already carried the updated review.
+    pub(crate) fn apply_host_append(
+        &mut self,
+        turn: String,
+        id: String,
+        target: AppendTarget,
+        text: String,
+        revision: u64,
+    ) {
+        let key = ItemKey {
+            turn: turn.clone(),
+            item: id.clone(),
+        };
+        match target {
+            AppendTarget::Reply => self.observe_delta(turn, id, DeltaTarget::Agent, text),
+            AppendTarget::Output => self.observe_delta(turn, id, DeltaTarget::Command, text),
+            AppendTarget::File => self.observe_delta(turn, id, DeltaTarget::File, text),
+            AppendTarget::Thinking => {
+                let index = match self.entries.get(&key).map(|e| &e.item) {
+                    Some(Item::Reasoning { summary }) => summary.len().saturating_sub(1),
+                    _ => 0,
+                };
+                self.observe_delta(turn, id, DeltaTarget::Summary(index), text);
+            }
+            AppendTarget::Plan => {
+                let entry = self.live_entry(key.clone(), || Item::Plan {
+                    text: String::new(),
+                });
+                if let Item::Plan { text: body } = &mut entry.item {
+                    body.push_str(&text);
+                    let synced = body.clone();
+                    if self
+                        .reviews
+                        .get(&turn)
+                        .is_none_or(|review| review.plan_text != synced)
+                    {
+                        self.reviews.turn(&turn, false).plan_text = synced;
+                    }
+                }
+            }
+        }
+        self.host_revision(&key, revision);
     }
 }
 
@@ -833,7 +889,7 @@ impl Transcript {
         self.item_log().touch(key);
         if let Some(e) = self.entries.get_mut(key) {
             e.revision = revision;
-            e.printing_since = revision;
+            e.appending_since = revision;
         }
     }
     /// Put one item of a host's earlier page in front of everything held. The
@@ -873,7 +929,7 @@ impl Transcript {
                 revision,
                 output: output.unwrap_or_default(),
                 position: self.front,
-                printing_since: revision,
+                appending_since: revision,
             },
         );
     }
@@ -974,7 +1030,7 @@ impl Transcript {
             }
             entry.item = upgraded;
             entry.revision += 1;
-            entry.printing_since = entry.revision;
+            entry.appending_since = entry.revision;
             self.remeasure.insert(entry.position);
             self.item_log().reshape();
         }

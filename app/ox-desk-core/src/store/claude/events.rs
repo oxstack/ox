@@ -621,6 +621,10 @@ impl Store {
                 text,
             } => {
                 let display = self.claude_display(owner, scope);
+                let was_active = self
+                    .transcripts
+                    .get(&display)
+                    .is_some_and(|t| t.active_turn.is_some());
                 let turn = self.claude_turn(owner, &display, &id, false, true);
                 let target = match target {
                     wire::DeltaTarget::Text => DeltaTarget::Agent,
@@ -630,7 +634,7 @@ impl Store {
                     .entry(display.clone())
                     .or_default()
                     .observe_delta(turn, id, target, text);
-                self.claude_activity(&display);
+                self.claude_activity_content(&display, was_active);
             }
             Event::Result(r) => {
                 let active_model = self.transcripts.get(owner).and_then(|t| t.model.clone());
@@ -826,6 +830,9 @@ impl Store {
         self.changed.mark(Changed::THREADS);
     }
     fn claude_activity(&mut self, display: &str) {
+        self.claude_activity_content(display, false);
+    }
+    fn claude_activity_content(&mut self, display: &str, content_only: bool) {
         if self
             .transcripts
             .get(display)
@@ -833,7 +840,11 @@ impl Store {
         {
             self.claude_status(display, "active");
         }
-        self.changed.transcript(display);
+        if content_only {
+            self.changed.transcript_content(display);
+        } else {
+            self.changed.transcript(display);
+        }
         if self.front && self.selected.as_deref() == Some(display) {
             return;
         }

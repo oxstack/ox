@@ -246,6 +246,7 @@ impl Mobile {
                     ..Default::default()
                 })].into(),
                 detail: serde_json::json!({"ready": true}),
+                synced: Default::default(),
             }],
         })));
         assert_eq!(store.threads().len(), SESSIONS);

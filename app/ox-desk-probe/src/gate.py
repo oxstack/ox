@@ -903,7 +903,10 @@ def reuse(f):
     f.wait_for("the codex pane to be active after the discovered model", lambda: f.stats()["pane"] == 0)
     f.agent("fixture-discovered", "model-setting-0")
     f.wait_for("the discovered-model pane to be active from the settings picker", lambda: f.stats()["pane"] == 2)
-    record("G9", created == 20 and base == before_route and cold_route_spawns == 2 and first_route_spawns == 0 and
+    # Opening the first API route spawns 1 app-server and either 0 settings helpers
+    # (when RuntimeConfig's SNAPSHOT_CACHE hits within its 5 s TTL) or 1 helper if
+    # the TTL elapsed between startup and opening the route.
+    record("G9", created == 20 and base == before_route and 1 <= cold_route_spawns <= 2 and first_route_spawns == 0 and
            total == before_route + first_route_spawns and len(servers) == 2,
            new_threads=created, thread_selections=20, route_changes=20, cold_route_spawns=cold_route_spawns,
            new_and_switch_spawns=before_route-base, first_api_route_spawns=first_route_spawns,

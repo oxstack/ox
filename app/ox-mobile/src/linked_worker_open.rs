@@ -164,6 +164,7 @@ impl Target {
                 asks: Vec::new(),
                 transcripts: Default::default(),
                 detail: json!({"provider": snapshot.detail["provider"]}),
+                synced: Default::default(),
             }],
         })));
         store.select(&self.thread).is_ok()
@@ -270,6 +271,7 @@ mod tests {
             asks: vec![],
             transcripts: Default::default(),
             detail: json!({"provider": "openai", "archived": []}),
+            synced: Default::default(),
         }
     }
 

@@ -16,7 +16,10 @@ pub use workspace_read::read_workspace_file;
 pub const IDLE_UPDATE: &str = "idle_update";
 pub const LOCAL_OPENCODE_AVAILABLE: &str = "local_opencode_available";
 pub const ROUTINE_INTERVAL_VERSION: u32 = 5;
-pub const VERSION: u32 = ROUTINE_INTERVAL_VERSION;
+/// From this version a client applies `AppendTarget::{Plan, File, Thinking}` and
+/// preserves existing turn reviews when `Change::TimelineState` omits `"reviews"`.
+pub const COMPACT_TIMELINE_DELTAS_VERSION: u32 = 6;
+pub const VERSION: u32 = COMPACT_TIMELINE_DELTAS_VERSION;
 pub const MIN_VERSION: u32 = 1;
 const ANTIGRAVITY_VERSION: u32 = 2;
 /// From this version a client applies a suffix to a command's output and a page
@@ -929,6 +932,18 @@ pub struct ScopeState {
     pub asks: Vec<AskView>,
     pub transcripts: BTreeMap<String, Timeline>,
     pub detail: Value,
+    /// What the host's copy was last compared with. Never sent.
+    #[serde(skip)]
+    #[cfg_attr(feature = "schema", schemars(skip))]
+    pub synced: ScopeSynced,
+}
+/// The stamps of the store state a host scope snapshot was built from, so the
+/// next projection knows whether the session catalog changed without conflating
+/// recovered rows or unpublished move writers. Zero means unknown.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ScopeSynced {
+    pub catalog: u64,
+    pub unpublished: u64,
 }
 pub const LIVE_ACTIVITY_STATUS: &str = "live_activity_status";
 
@@ -1150,6 +1165,12 @@ pub enum AppendTarget {
     Reply,
     /// What a running command has printed.
     Output,
+    /// The text of a streamed plan.
+    Plan,
+    /// The streamed output of a file change.
+    File,
+    /// The current summary part of a thinking block.
+    Thinking,
 }
 impl AppendTarget {
     fn is_reply(&self) -> bool {
@@ -1157,29 +1178,49 @@ impl AppendTarget {
     }
 }
 
-/// Whether a client has to speak [`INCREMENTAL_TIMELINE_VERSION`] to apply these.
-pub fn needs_incremental_timeline(changes: &[Change]) -> bool {
-    changes.iter().any(|change| {
-        matches!(
-            change,
+/// The lowest protocol version a client must negotiate to apply `changes` as-is.
+pub fn min_version_for_changes(changes: &[Change]) -> u32 {
+    let mut min = MIN_VERSION;
+    for change in changes {
+        let needed = match change {
             Change::Earlier { .. }
-                | Change::Append {
-                    target: AppendTarget::Output,
-                    ..
-                }
-        )
-    })
+            | Change::Append {
+                target: AppendTarget::Output,
+                ..
+            } => INCREMENTAL_TIMELINE_VERSION,
+            Change::Append {
+                target: AppendTarget::Plan | AppendTarget::File | AppendTarget::Thinking,
+                ..
+            } => COMPACT_TIMELINE_DELTAS_VERSION,
+            Change::TimelineState { detail, .. }
+                if detail
+                    .as_object()
+                    .is_some_and(|map| !map.contains_key("reviews")) =>
+            {
+                COMPACT_TIMELINE_DELTAS_VERSION
+            }
+            _ => MIN_VERSION,
+        };
+        min = min.max(needed);
+    }
+    min
 }
 
-/// The same changes for a client that negotiated a version before
-/// [`INCREMENTAL_TIMELINE_VERSION`]: each change it cannot apply becomes the whole
-/// item or timeline, read from `state` as it stands after those changes.
-/// `None` when every change is already one it understands.
-pub fn changes_before_incremental_timeline(
+/// Whether a client has to speak [`INCREMENTAL_TIMELINE_VERSION`] to apply these.
+pub fn needs_incremental_timeline(changes: &[Change]) -> bool {
+    min_version_for_changes(changes) >= INCREMENTAL_TIMELINE_VERSION
+}
+
+/// The same changes for a client that negotiated `version`: each change it
+/// cannot apply becomes the whole item, whole timeline, or full `TimelineState`
+/// (with `"reviews"` restored), read from `state` as it stands after those
+/// changes. `None` when every change is already one `version` understands.
+pub fn changes_for_version(
     changes: &[Change],
     state: &ScopeState,
+    version: u32,
 ) -> Option<Vec<Change>> {
-    if !needs_incremental_timeline(changes) {
+    if version >= min_version_for_changes(changes) {
         return None;
     }
     let timeline = |thread: &str| state.transcripts.get(thread);
@@ -1187,7 +1228,7 @@ pub fn changes_before_incremental_timeline(
     let mut out = Vec::with_capacity(changes.len());
     for change in changes {
         match change {
-            Change::Earlier { thread, .. } => {
+            Change::Earlier { thread, .. } if version < INCREMENTAL_TIMELINE_VERSION => {
                 if let Some(timeline) = timeline(thread) {
                     whole.push(thread);
                     out.push(Change::Transcript {
@@ -1200,9 +1241,14 @@ pub fn changes_before_incremental_timeline(
                 thread,
                 turn,
                 id,
-                target: AppendTarget::Output,
+                target,
                 ..
-            } => {
+            } if (*target == AppendTarget::Output && version < INCREMENTAL_TIMELINE_VERSION)
+                || (matches!(
+                    target,
+                    AppendTarget::Plan | AppendTarget::File | AppendTarget::Thinking
+                ) && version < COMPACT_TIMELINE_DELTAS_VERSION) =>
+            {
                 if let Some(item) = timeline(thread).and_then(|timeline| {
                     timeline
                         .items
@@ -1215,6 +1261,24 @@ pub fn changes_before_incremental_timeline(
                     });
                 }
             }
+            Change::TimelineState { thread, detail }
+                if version < COMPACT_TIMELINE_DELTAS_VERSION
+                    && detail
+                        .as_object()
+                        .is_some_and(|map| !map.contains_key("reviews")) =>
+            {
+                let mut full = detail.clone();
+                if let (Some(target), Some(reviews)) = (
+                    full.as_object_mut(),
+                    timeline(thread).and_then(|t| t.detail.get("reviews")),
+                ) {
+                    target.insert("reviews".into(), reviews.clone());
+                }
+                out.push(Change::TimelineState {
+                    thread: thread.clone(),
+                    detail: full,
+                });
+            }
             other => out.push(other.clone()),
         }
     }
@@ -1226,6 +1290,17 @@ pub fn changes_before_incremental_timeline(
         _ => true,
     });
     Some(out)
+}
+
+/// The same changes for a client that negotiated a version before
+/// [`INCREMENTAL_TIMELINE_VERSION`]: each change it cannot apply becomes the whole
+/// item or timeline, read from `state` as it stands after those changes.
+/// `None` when every change is already one it understands.
+pub fn changes_before_incremental_timeline(
+    changes: &[Change],
+    state: &ScopeState,
+) -> Option<Vec<Change>> {
+    changes_for_version(changes, state, INCREMENTAL_TIMELINE_VERSION - 1)
 }
 
 /// The approval an alert answers: the host's request id and the exact decision

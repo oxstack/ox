@@ -9,12 +9,10 @@ use super::*;
 use crate::{
     actions::{Action, Effect},
     asks::Decision,
-    host_protocol::{
-        AppendTarget, Change, ScopeState, Server, SessionResult, SessionView, TimelineItem,
-    },
+    host_protocol::{Change, ScopeState, Server, SessionResult, SessionView, TimelineItem},
     runtime::{Access, RequestId, Route},
     slash::Capabilities,
-    transcript::{DeltaTarget, item::Item},
+    transcript::item::Item,
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -1093,12 +1091,7 @@ impl Store {
                 target,
             } => {
                 let t = self.transcripts.entry(thread.clone()).or_default();
-                let key = crate::transcript::ItemKey {
-                    turn: turn.clone(),
-                    item: id.clone(),
-                };
-                t.observe_delta(turn, id, delta_target(target), text);
-                t.host_revision(&key, revision);
+                t.apply_host_append(turn, id, target, text, revision);
                 self.changed.transcript(&thread);
             }
             Change::Earlier { thread, items } => {
@@ -1288,7 +1281,7 @@ impl Store {
         }
     }
 }
-pub(super) fn apply_meta(t: &mut Transcript, d: Value) {
+pub(super) fn apply_meta(t: &mut Transcript, mut d: Value) {
     t.guardian_review = d["guardian_review"] == true;
     t.set_active_turn(bits(&d["active"]));
     t.last_finished = bits(&d["last_finished"]);
@@ -1299,19 +1292,20 @@ pub(super) fn apply_meta(t: &mut Transcript, d: Value) {
     t.error = bits(&d["error"]);
     t.cursor = (d["older"] == true).then(String::new);
     t.access = bits(&d["access"]);
-    t.replace_reviews(bits(&d["reviews"]).unwrap_or_default());
+    match &mut d {
+        Value::Object(map) => {
+            if let Some(reviews) = map.remove("reviews") {
+                t.replace_reviews(serde_json::from_value(reviews).unwrap_or_default());
+            }
+        }
+        _ => t.replace_reviews(Default::default()),
+    }
     t.usage = bits(&d["usage"]);
     t.command_notice = bits(&d["command_notice"]);
     t.model = bits(&d["model"]);
     t.effort = bits(&d["effort"]);
     t.tier = bits(&d["tier"]);
     t.unread = d["unread"] == true;
-}
-fn delta_target(target: AppendTarget) -> DeltaTarget {
-    match target {
-        AppendTarget::Reply => DeltaTarget::Agent,
-        AppendTarget::Output => DeltaTarget::Command,
-    }
 }
 /// Put a page of earlier items, oldest first, in front of what the thread holds.
 pub(super) fn prepend_items(t: &mut Transcript, items: Vec<TimelineItem>) -> io::Result<()> {
@@ -1392,12 +1386,7 @@ pub(crate) mod tests_support {
                     target,
                     ..
                 } => {
-                    let key = crate::transcript::ItemKey {
-                        turn: turn.clone(),
-                        item: id.clone(),
-                    };
-                    t.observe_delta(turn, id, delta_target(target), text);
-                    t.host_revision(&key, revision);
+                    t.apply_host_append(turn, id, target, text, revision);
                 }
                 Change::Earlier { items, .. } => prepend_items(t, items).unwrap(),
                 Change::TimelineState { detail, .. } => apply_meta(t, detail),
@@ -1438,6 +1427,22 @@ mod local_command_tests {
         let details = serde_json::json!({"reviews": reviews});
         apply_meta(&mut transcript, details.clone());
         assert_eq!(transcript.take_remeasure(), vec![0]);
+        let summary = transcript
+            .reviews
+            .get("first")
+            .and_then(|r| r.change_summary())
+            .expect("review summary");
+        // An object omitting "reviews" preserves existing reviews without remeasuring.
+        apply_meta(&mut transcript, serde_json::json!({"unread": true}));
+        assert!(transcript.take_remeasure().is_empty());
+        assert_eq!(
+            transcript
+                .reviews
+                .get("first")
+                .and_then(|r| r.change_summary()),
+            Some(summary)
+        );
+        assert!(transcript.unread());
         apply_meta(&mut transcript, details);
         assert!(transcript.take_remeasure().is_empty());
         apply_meta(&mut transcript, Value::Null);
@@ -1797,6 +1802,7 @@ mod local_command_tests {
             asks: vec![],
             transcripts: Default::default(),
             detail: serde_json::json!({"more": true}),
+            synced: Default::default(),
         }
     }
     #[test]

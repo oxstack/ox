@@ -491,6 +491,7 @@ fn codex_subscription_worker_pins_advertised_model_and_rejects_unoffered() {
                     "commands": caps,
                     "next_access": "read_only",
                 }),
+                synced: Default::default(),
             }],
         })));
         let _ = store.drain(vec![], Instant::now());
