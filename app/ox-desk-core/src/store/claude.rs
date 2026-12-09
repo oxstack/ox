@@ -64,6 +64,8 @@ pub struct Project {
     /// Active background `load_older` or lazy child loads, keyed by thread ID -> serial.
     history_loads: HashMap<String, u64>,
     resume_efforts: HashMap<String, String>,
+    /// Deduplicated per-message token usage per Claude thread (live + journal history + older pages).
+    usage_trackers: HashMap<String, history::UsageTracker>,
 }
 #[derive(Default)]
 struct Process {
@@ -692,6 +694,7 @@ impl Store {
             children: Default::default(),
             history_loads: Default::default(),
             resume_efforts: Default::default(),
+            usage_trackers: Default::default(),
         };
         let mut store = Self::with_link(profile, links::Link::Claude(Box::new(project)));
         store.claude_list();

@@ -38,6 +38,11 @@ pub(crate) enum Message {
     Runtime(Scope, u64),
     Schema(Scope, u64, Box<ox_desk_core::slash::Capabilities>),
     Discovered(u64, Box<Server>),
+    MentionSearch {
+        scope: Scope,
+        version: u64,
+        result: Result<Vec<PathBuf>, String>,
+    },
     /// A finished worktree operation, the path it made or removed, and its reply.
     Worktree {
         made: Option<PathBuf>,
@@ -863,6 +868,16 @@ impl Engine {
                         self.index_discovered(scope, rows);
                     }
                     self.reply(id, *frame)?;
+                }
+                Some(Message::MentionSearch {
+                    scope,
+                    version,
+                    result,
+                }) => {
+                    if let Some(live) = self.running.get_mut(&scope) {
+                        live.store.apply_host_mention(version, result);
+                        self.process(&scope, vec![], true)?;
+                    }
                 }
                 Some(Message::Worktree {
                     made,
@@ -2234,6 +2249,36 @@ impl Engine {
             _ => (),
         }
         let live = self.running.get_mut(scope).expect("validated live scope");
+        if let Action::Mention(owner, query) = &action
+            && !live.store.has_native_mention()
+        {
+            if let Some(version) = live
+                .store
+                .begin_host_mention(owner.as_deref(), query.as_deref())
+                && let Some(query) = query.clone()
+            {
+                let project = scope.project.clone();
+                let target_scope = scope.clone();
+                let tx = self.tx.clone();
+                let spawn = thread::Builder::new()
+                    .name("ox-mention-search".into())
+                    .spawn(move || {
+                        let result = crate::workspace_files::fuzzy_search_paths(&project, &query);
+                        let _ = tx.send(Message::MentionSearch {
+                            scope: target_scope,
+                            version,
+                            result,
+                        });
+                    });
+                if let Err(err) = spawn {
+                    live.store.apply_host_mention(
+                        version,
+                        Err(format!("Could not start workspace file search: {err}")),
+                    );
+                }
+            }
+            return Ok(());
+        }
         if let Action::AnswerAsk(ask, _)
         | Action::AnswerQuestions(ask, _)
         | Action::AnswerOpenCodeQuestions(ask, _) = &action
@@ -2493,17 +2538,16 @@ impl Engine {
                             .set_next_access(granted.preset(scope.route.runtime));
                     }
                 } else if level == Some(ox_desk_core::modes::Level::Yolo) {
+                    let mut submitted_draft = None;
                     let action = match action {
-                        // OpenCode takes text only. Its store sends the draft and
-                        // clears it once stock accepts the turn.
-                        Action::Submit(owner) if scope.route.runtime == Runtime::OpenCode => {
-                            Action::Submit(owner)
+                        Action::Submit(owner) => {
+                            let draft = live.store.draft(owner.as_deref()).to_owned();
+                            let images = live.store.draft_images(owner.as_deref()).to_vec();
+                            if scope.route.runtime == Runtime::OpenCode {
+                                submitted_draft = Some((draft.clone(), images.clone()));
+                            }
+                            Action::SendImages(owner.clone(), draft, images)
                         }
-                        Action::Submit(owner) => Action::SendImages(
-                            owner.clone(),
-                            live.store.draft(owner.as_deref()).to_owned(),
-                            live.store.draft_images(owner.as_deref()).to_vec(),
-                        ),
                         Action::ExecuteCommand(owner) => {
                             let command = live.store.draft(owner.as_deref()).to_owned();
                             Action::PaletteCommand(owner, command)
@@ -2518,6 +2562,7 @@ impl Engine {
                             action: Box::new(action),
                             sender,
                             source: target.clone(),
+                            submitted_draft,
                         },
                     );
                 }
@@ -10785,6 +10830,71 @@ mod tests {
                 },
             );
             (engine, commands, mailbox)
+        }
+
+        #[test]
+        fn opencode_yolo_approval_preserves_submitted_draft_and_images() {
+            use ox_desk_core::mentions::ImageInput;
+            use ox_desk_core::store::opencode::{Command, Event};
+
+            let root = tempfile::tempdir().unwrap();
+            HostPolicy::YoloAsksEveryTime.save(root.path()).unwrap();
+            let scope = Scope {
+                project: root.path().to_path_buf(),
+                route: Runtime::OpenCode.route(Some("fixture/model".into())),
+            };
+            let (mut engine, commands, _mailbox) = opencode_route(root.path(), &scope);
+            let image = ImageInput::Clipboard(
+                "shot.png".into(),
+                std::sync::Arc::from("data:image/png;base64,AAAA"),
+            );
+            {
+                let live = engine.running.get_mut(&scope).unwrap();
+                live.store
+                    .set_next_access(Level::Yolo.preset(Runtime::OpenCode));
+                live.store.edit(None, "check screenshot".into());
+                live.store.attach_image(None, image.clone());
+            }
+
+            engine
+                .act(0, "open-1", &scope, Action::Submit(None), None)
+                .unwrap();
+            assert!(
+                commands.try_recv().is_err(),
+                "YoloAsksEveryTime should defer Submit until approved"
+            );
+            let job = *engine
+                .mode_requests
+                .keys()
+                .next()
+                .expect("mode approval request should be queued");
+            engine.answer_activation(0, &scope, job, 0).unwrap();
+
+            let (key, command) = commands
+                .try_recv()
+                .expect("approval should replay the deferred OpenCode send");
+            match command {
+                Command::Send {
+                    id, text, images, ..
+                } => {
+                    assert_eq!(id, None);
+                    assert_eq!(text, "check screenshot");
+                    assert_eq!(images, vec![image]);
+                }
+                _ => panic!("expected Command::Send"),
+            }
+
+            opencode_answer(
+                &mut engine,
+                &scope,
+                vec![Event::Finished {
+                    key,
+                    result: Ok(Some("oc-1".into())),
+                }],
+            );
+            let store = &engine.running[&scope].store;
+            assert_eq!(store.draft(None), "");
+            assert!(store.draft_images(None).is_empty());
         }
 
         fn opencode_snapshot(

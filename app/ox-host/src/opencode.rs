@@ -462,16 +462,39 @@ impl Adapter {
         text: &str,
         context: Option<&str>,
     ) -> Result<()> {
+        self.push_message(owner, session, message_id, text, &[], context)
+    }
+
+    pub fn push_message(
+        &self,
+        owner: &Owner,
+        session: &Session,
+        message_id: &str,
+        text: &str,
+        images: &[ox_desk_core::mentions::ImageInput],
+        context: Option<&str>,
+    ) -> Result<()> {
         let id = self.mutable_session(owner, session)?;
         check_id(message_id, "msg_")?;
         if self.contract == Contract::Api {
-            return self.api_prompt(id, message_id, text);
+            return self.api_prompt(id, message_id, text, images);
         }
         let mut parts = Vec::new();
         if let Some(context) = context {
             parts.push(json!({ "type": "text", "text": context, "synthetic": true }));
         }
-        parts.push(json!({ "type": "text", "text": text }));
+        if !text.is_empty() || images.is_empty() {
+            parts.push(json!({ "type": "text", "text": text }));
+        }
+        for image in images {
+            let (mime, data) = image.read_base64()?;
+            parts.push(json!({
+                "type": "file",
+                "mime": mime,
+                "filename": image.label(),
+                "url": format!("data:{mime};base64,{data}"),
+            }));
+        }
         self.request(
             "send a prompt",
             Method::POST,

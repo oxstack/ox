@@ -378,6 +378,7 @@ impl RuntimeConfig {
             }
         }?;
         if scope.route.runtime == Runtime::Antigravity {
+            store.load_titles(&self.desktop.join("titles"));
             return Ok(store);
         }
         store.enable_naming(

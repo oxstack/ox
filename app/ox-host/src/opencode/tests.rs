@@ -659,3 +659,115 @@ fn v2_native_reject_requires_a_no_content_acknowledgment() {
         .unwrap();
     server.join().unwrap();
 }
+
+#[test]
+fn v1_and_v2_send_image_attachments_and_v2_preserves_assistant_tokens() {
+    use ox_desk_core::mentions::ImageInput;
+    let img = ImageInput::Clipboard("image/png".into(), "data:image/png;base64,AQID".into());
+
+    // OpenCode 1: prompt_async carries file part with data URL.
+    {
+        let tmp = private_tempdir();
+        let owner = owner(tmp.path(), "host", "provider/model");
+        let profile = Profile::prepare(tmp.path(), owner.clone()).unwrap();
+        let mut script = startup(&profile);
+        let mut prompt = json_reply("POST", "/session/ses_owned/prompt_async", Value::Null);
+        prompt.status = "204 No Content";
+        prompt.request = Some(json!({
+            "messageID": "msg_img1",
+            "model": {"providerID": "ox", "modelID": "provider/model"},
+            "parts": [
+                {"type": "text", "text": "describe this"},
+                {
+                    "type": "file",
+                    "mime": "image/png",
+                    "filename": "Pasted PNG",
+                    "url": "data:image/png;base64,AQID"
+                }
+            ]
+        }));
+        script.push(prompt);
+        let (address, server) = listen(owner.clone(), script);
+        let adapter = Adapter::connect(profile, address, "secret".into()).unwrap();
+        let session = adapter.create(&owner, "img", None).unwrap();
+        adapter
+            .push_message(
+                &owner,
+                &session,
+                "msg_img1",
+                "describe this",
+                std::slice::from_ref(&img),
+                None,
+            )
+            .unwrap();
+        server.join().unwrap();
+    }
+
+    // OpenCode 2: /api/session/{id}/prompt carries files array, and history preserves assistant tokens.
+    {
+        let tmp = private_tempdir();
+        let project = tmp.path().join("proj");
+        std::fs::create_dir(&project).unwrap();
+        let owner = owner(&project, "host", "provider/model");
+        let profile = Profile::prepare(tmp.path(), owner.clone()).unwrap();
+        let project = owner.project().to_owned();
+        let mut script = api_startup(&profile);
+        script.push(json_reply(
+            "POST",
+            "/api/session",
+            json!({"data": {"id": "ses_owned", "location": {"directory": project}}}),
+        ));
+        let mut prompt = json_reply(
+            "POST",
+            "/api/session/ses_owned/prompt",
+            json!({"data": {"id": "msg_img2", "sessionID": "ses_owned", "type": "user"}}),
+        );
+        prompt.request = Some(json!({
+            "id": "msg_img2",
+            "text": "",
+            "files": [{
+                "uri": "data:image/png;base64,AQID",
+                "name": "Pasted PNG",
+                "source": {"type": "inline"}
+            }]
+        }));
+        script.push(prompt);
+        script.push(json_reply(
+            "GET",
+            "/api/session/ses_owned/message",
+            json!({
+                "data": [
+                    {
+                        "id": "msg_2",
+                        "type": "assistant",
+                        "finish": "stop",
+                        "time": {"created": 2, "completed": 3},
+                        "tokens": {"input": 420, "output": 80, "reasoning": 10, "cache": {"read": 100, "write": 20}},
+                        "content": [{"type": "text", "text": "A tiny PNG."}]
+                    },
+                    {
+                        "id": "msg_img2",
+                        "type": "user",
+                        "text": "",
+                        "files": [{"mime": "image/png", "name": "Pasted PNG", "data": "AQID", "source": {"type": "inline"}}],
+                        "time": {"created": 1}
+                    }
+                ],
+                "cursor": {"next": null}
+            }),
+        ));
+        let (address, server) = listen(owner.clone(), script);
+        let adapter = Adapter::connect(profile, address, "secret".into()).unwrap();
+        let session = adapter.create(&owner, "img2", None).unwrap();
+        adapter
+            .push_message(&owner, &session, "msg_img2", "", &[img], None)
+            .unwrap();
+        let page = adapter.history(&owner, &session, 10, None).unwrap();
+        assert_eq!(page.entries.len(), 2);
+        assert_eq!(page.entries[0].parts.len(), 2);
+        assert_eq!(page.entries[0].parts[1]["type"], "file");
+        assert_eq!(page.entries[1].info["tokens"]["input"], 420);
+        assert_eq!(page.entries[1].info["tokens"]["cache"]["read"], 100);
+        server.join().unwrap();
+    }
+}

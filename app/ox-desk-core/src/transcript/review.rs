@@ -147,6 +147,12 @@ impl Reviews {
     pub fn get(&self, turn: &str) -> Option<&TurnReview> {
         self.turns.get(turn)
     }
+
+    /// Record a projected item (such as `Item::FileChange` or `Item::Plan`) into
+    /// `turn`'s review state, ordering newer turns first.
+    pub fn record_item(&mut self, turn: &str, item_id: &str, item: &Item) {
+        self.turn(turn, false).observe_item(item_id, item, false);
+    }
 }
 
 impl TurnReview {
@@ -381,7 +387,7 @@ fn patch_counts(diff: &str) -> (usize, usize, bool) {
     )
 }
 
-fn split_patch(diff: &str) -> Vec<FileChange> {
+pub fn split_patch(diff: &str) -> Vec<FileChange> {
     if diff.trim().is_empty() {
         return vec![];
     }
@@ -430,6 +436,62 @@ fn split_patch(diff: &str) -> Vec<FileChange> {
             FileChange::new(section_name(text), text)
         })
         .collect()
+}
+
+/// Build a single-file unified diff from optional previous text and new text.
+pub fn diff_change(path: &str, old: Option<&str>, new: &str, line: u64) -> Option<FileChange> {
+    // Keep provider-controlled filenames from impersonating patch headers.
+    if path.is_empty() || path.contains(['\n', '\r', '\t', '\0']) {
+        return None;
+    }
+    if old == Some(new) {
+        return None;
+    }
+    let old_lines: Vec<&str> = old.unwrap_or_default().split_inclusive('\n').collect();
+    let new_lines: Vec<&str> = new.split_inclusive('\n').collect();
+    let shared = old_lines
+        .iter()
+        .zip(&new_lines)
+        .take_while(|(old, new)| old == new)
+        .count();
+    let tail = old_lines[shared..]
+        .iter()
+        .rev()
+        .zip(new_lines[shared..].iter().rev())
+        .take_while(|(old, new)| old == new)
+        .count();
+    let before = shared.saturating_sub(3);
+    let after = tail.saturating_sub(3);
+    let old_end = old_lines.len() - after;
+    let new_end = new_lines.len() - after;
+    let old_count = old_end - before;
+    let new_count = new_end - before;
+    let line = line.max(1);
+    let hunk_start = |count| {
+        line.saturating_add(before as u64)
+            .saturating_sub(u64::from(count == 0))
+    };
+    let name = path.trim_start_matches('/');
+    let source = old.map_or_else(|| "/dev/null".into(), |_| format!("a/{name}"));
+    let old_start = hunk_start(old_count);
+    let new_start = hunk_start(new_count);
+    let mut patch = format!(
+        "--- {source}\n+++ b/{name}\n@@ -{old_start},{old_count} +{new_start},{new_count} @@\n"
+    );
+    let mut push = |prefix, lines: &[&str]| {
+        for line in lines {
+            patch.push(prefix);
+            patch.push_str(line);
+            if !line.ends_with('\n') {
+                patch.push_str("\n\\ No newline at end of file\n");
+            }
+        }
+    };
+    push(' ', &old_lines[before..shared]);
+    push('-', &old_lines[shared..old_lines.len() - tail]);
+    push('+', &new_lines[shared..new_lines.len() - tail]);
+    push(' ', &old_lines[old_lines.len() - tail..old_end]);
+    Some(FileChange::new(path, patch))
 }
 
 #[cfg(test)]

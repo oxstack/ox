@@ -77,6 +77,46 @@ pub enum Event {
         session_id: String,
         model: String,
     },
+    /// Token usage reported on an assistant message frame.
+    Usage {
+        scope: Scope,
+        message_id: String,
+        usage: MessageUsage,
+    },
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct MessageUsage {
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub cache_read_input_tokens: u64,
+    #[serde(default)]
+    pub cache_creation_input_tokens: u64,
+}
+impl MessageUsage {
+    pub fn has_tokens(&self) -> bool {
+        self.input_tokens > 0
+            || self.output_tokens > 0
+            || self.cache_read_input_tokens > 0
+            || self.cache_creation_input_tokens > 0
+    }
+    pub fn to_counts(&self) -> crate::usage::TokenCounts {
+        let input = self
+            .input_tokens
+            .saturating_add(self.cache_creation_input_tokens)
+            .saturating_add(self.cache_read_input_tokens);
+        let output = self.output_tokens;
+        let total = input.saturating_add(output);
+        crate::usage::TokenCounts {
+            total_tokens: i64::try_from(total).unwrap_or(i64::MAX),
+            input_tokens: i64::try_from(input).unwrap_or(i64::MAX),
+            output_tokens: i64::try_from(output).unwrap_or(i64::MAX),
+            cached_input_tokens: i64::try_from(self.cache_read_input_tokens).unwrap_or(i64::MAX),
+            reasoning_output_tokens: 0,
+        }
+    }
 }
 #[derive(Clone, Debug, Deserialize)]
 pub struct TurnResult {
@@ -91,6 +131,9 @@ pub struct TurnResult {
     #[serde(default)]
     pub result: Option<String>,
     pub stop_reason: Option<String>,
+    /// Turn-level aggregate token usage when present on the result frame.
+    #[serde(default)]
+    pub usage: Option<MessageUsage>,
     /// Per-model usage, including the context window Claude Code used.
     #[serde(default, rename = "modelUsage")]
     pub model_usage: std::collections::BTreeMap<String, ModelUsage>,
@@ -125,6 +168,24 @@ impl TurnResult {
 pub struct ModelUsage {
     #[serde(default, rename = "contextWindow")]
     pub context_window: Option<u64>,
+    #[serde(default, rename = "inputTokens")]
+    pub input_tokens: u64,
+    #[serde(default, rename = "outputTokens")]
+    pub output_tokens: u64,
+    #[serde(default, rename = "cacheReadInputTokens")]
+    pub cache_read_input_tokens: u64,
+    #[serde(default, rename = "cacheCreationInputTokens")]
+    pub cache_creation_input_tokens: u64,
+}
+impl ModelUsage {
+    pub fn to_message_usage(&self) -> MessageUsage {
+        MessageUsage {
+            input_tokens: self.input_tokens,
+            output_tokens: self.output_tokens,
+            cache_read_input_tokens: self.cache_read_input_tokens,
+            cache_creation_input_tokens: self.cache_creation_input_tokens,
+        }
+    }
 }
 #[derive(Clone, Debug)]
 pub struct ControlReply {

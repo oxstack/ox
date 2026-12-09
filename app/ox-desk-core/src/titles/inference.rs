@@ -56,6 +56,10 @@ fn generate_impl(
     cmd.arg(match route.runtime {
         Runtime::Codex => "codex",
         Runtime::Claude => "claude",
+        // Antigravity runs exclusively on the host Google account (never routed through
+        // OX API inference). OpenCode 1/2 lack a uniform tool-free ephemeral CLI mode
+        // (and OpenCode 2 shares a background service), so OpenCode titles sessions on
+        // creation/natively while still loading persisted titles via `titles::Index`.
         Runtime::Antigravity | Runtime::OpenCode => return Ok(None),
     });
     match &route.billing {

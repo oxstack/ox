@@ -188,7 +188,8 @@ impl Workbench {
         } else {
             panel = panel.child(small(p, "Waiting for token usage."));
         }
-        if store.profile().route == Route::CODEX_SUBSCRIPTION {
+        let is_codex_sub = store.profile().route == Route::CODEX_SUBSCRIPTION;
+        if is_codex_sub || !store.usage.limits.is_empty() {
             let refresh_view = view.clone();
             panel = panel.child(
                 row()
@@ -203,18 +204,20 @@ impl Workbench {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("Account limits"),
                     )
-                    .child(button(
-                        p,
-                        "refresh-usage",
-                        "Refresh",
-                        false,
-                        !store.usage.loading,
-                        move |_, _, cx| {
-                            let _ = refresh_view.update(cx, |s, cx| {
-                                s.action(cx, ox_desk_core::actions::Action::ReadAccountLimits)
-                            });
-                        },
-                    )),
+                    .when(is_codex_sub, |header| {
+                        header.child(button(
+                            p,
+                            "refresh-usage",
+                            "Refresh",
+                            false,
+                            !store.usage.loading,
+                            move |_, _, cx| {
+                                let _ = refresh_view.update(cx, |s, cx| {
+                                    s.action(cx, ox_desk_core::actions::Action::ReadAccountLimits)
+                                });
+                            },
+                        ))
+                    }),
             );
             for (id, bucket) in &store.usage.limits {
                 for (index, w) in bucket.windows().enumerate() {
