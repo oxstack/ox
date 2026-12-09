@@ -1,18 +1,33 @@
 //! The activity sprite ticks eight times a second for as long as an agent works, so a tick
 //! must not touch the heap. This binary counts every allocation of the process, which is why
 //! it lives in its own test file.
+//!
+//! Only the measuring thread counts. The test harness's own threads allocate while a test
+//! runs (#592: 4 allocations by other threads in 38 of 1000 local runs, none by this one).
 
 use ox_desk_core::activity::{Ink, Scene, Stage};
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 struct Counting;
 
 static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
 
+thread_local! {
+    // A const initializer with no destructor: reading it never allocates.
+    static MEASURING: Cell<bool> = const { Cell::new(false) };
+}
+
+fn count() {
+    if MEASURING.try_with(Cell::get).unwrap_or(false) {
+        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        count();
         unsafe { System.alloc(layout) }
     }
 
@@ -21,7 +36,7 @@ unsafe impl GlobalAlloc for Counting {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        count();
         unsafe { System.realloc(ptr, layout, size) }
     }
 }
@@ -34,6 +49,7 @@ fn stepping_and_drawing_a_stage_never_allocates() {
     let mut stages: [Stage; 18] = Scene::ALL.map(|scene| Stage::new(scene, 0x5eed));
     let mut quads = 0usize;
     let mut cells = 0i64;
+    MEASURING.with(|measuring| measuring.set(true));
     let before = ALLOCATIONS.load(Ordering::Relaxed);
     for tick in 0..20_000u32 {
         for stage in &mut stages {
@@ -51,6 +67,7 @@ fn stepping_and_drawing_a_stage_never_allocates() {
         let _ = Stage::still(Scene::Thinking, u64::from(tick));
     }
     let after = ALLOCATIONS.load(Ordering::Relaxed);
+    MEASURING.with(|measuring| measuring.set(false));
     assert!(quads > 0 && cells > 0);
     assert_eq!(after - before, 0, "{} allocations", after - before);
 }
