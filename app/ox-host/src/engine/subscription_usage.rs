@@ -129,11 +129,19 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/../ox-desk-core/src/usage/overview/agy_usage.json"
         );
-        // A stand-in for the stock CLI: it must be asked for its own /usage.
+        // A stand-in for the stock CLI: `agy acp` says it is signed in, and then
+        // it must be asked for its own /usage.
         crate::executable::write(
             &bin.join("agy"),
             &format!(
-                "#!/bin/sh\n[ \"$*\" = '-p /usage --output-format json --log-file /dev/null' ] || exit 9\necho run >> '{}'\nexec /bin/cat '{fixture}'\n",
+                "#!/bin/sh\n\
+                 if [ \"$*\" = 'acp --log-file /dev/null' ]; then\n\
+                 read -r _; echo '{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"protocolVersion\":1}}}}'\n\
+                 read -r _; echo '{{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{{\"sessions\":[]}}}}'\n\
+                 exit 0\n\
+                 fi\n\
+                 [ \"$*\" = '-p /usage --output-format json --log-file /dev/null' ] || exit 9\n\
+                 echo run >> '{}'\nexec /bin/cat '{fixture}'\n",
                 runs.display()
             ),
         );

@@ -14,10 +14,13 @@ use crate::{
     links::{LinkEvent, codex::Link},
     runtime::{RequestId, Route},
 };
+use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
-    io::Read,
-    process::{Command, Stdio},
+    io::{BufRead, BufReader, Read, Write},
+    os::unix::process::CommandExt,
+    path::Path,
+    process::{Child, Command, Stdio},
     sync::mpsc,
     thread,
     time::{Duration, Instant},
@@ -126,86 +129,231 @@ fn read_codex(command: Command, timeout: Duration) -> Result<CodexRead, String> 
     }
 }
 
+/// What a read reports when `agy` is not signed in. Signing in stays with
+/// `agy` run by the person: a background read never starts it.
+const SIGNED_OUT: &str = "Sign in to Antigravity: run `agy` on the host.";
+
 /// Run the stock Antigravity CLI's own `/usage` command and read its JSON.
-/// `command` is `agy` with the session's environment; this adds the arguments.
-pub fn antigravity(mut command: Command, timeout: Duration) -> Outcome {
-    command
-        .args(["-p", "/usage", "--output-format", "json"])
-        .arg("--log-file")
-        .arg("/dev/null")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let _opener = quiet_opener(&mut command);
-    Outcome::Antigravity(run(command, timeout).and_then(|out| overview::antigravity_windows(&out)))
+/// `command` is `agy` with the session's environment and no arguments.
+///
+/// A signed-out `agy -p` starts Google's sign-in: it opens a browser and waits
+/// for an authorization code that nobody can paste. So the read first asks
+/// `agy acp`, which answers "Authentication required" instead of signing in,
+/// and runs `/usage` only when that does not say signed out. Both processes run
+/// without a way to open a browser, and the `/usage` run is stopped as soon as
+/// it starts a sign-in anyway.
+pub fn antigravity(command: Command, timeout: Duration) -> Outcome {
+    let deadline = Instant::now() + timeout;
+    let openers = quiet_openers();
+    let openers = openers.as_ref().map(|dir| dir.path());
+    let mut check = copy(&command);
+    check.args(["acp", "--log-file", "/dev/null"]);
+    no_browser(&mut check, openers);
+    let mut read = command;
+    read.args(["-p", "/usage", "--output-format", "json"])
+        .args(["--log-file", "/dev/null"]);
+    no_browser(&mut read, openers);
+    Outcome::Antigravity(
+        signed_in(check, deadline)
+            .and_then(|yes| if yes { Ok(()) } else { Err(SIGNED_OUT.into()) })
+            .and_then(|()| run(read, deadline))
+            .and_then(|out| overview::antigravity_windows(&out)),
+    )
 }
 
-/// A signed-out `agy` opens a browser to sign in even when it runs headless.
-/// A background read must not do that, so its opener does nothing for this one
-/// process. Signing in stays with `agy` run by the person.
-#[cfg(target_os = "linux")]
-fn quiet_opener(command: &mut Command) -> Option<tempfile::TempDir> {
-    use std::{env, path::Path};
-    let truth = ["/usr/bin/true", "/bin/true"]
-        .into_iter()
-        .find(|p| Path::new(p).is_file())?;
-    let dir = tempfile::Builder::new()
-        .prefix("ox-agy-usage-")
-        .tempdir()
-        .ok()?;
-    std::os::unix::fs::symlink(truth, dir.path().join("xdg-open")).ok()?;
+/// The same program, arguments, environment changes and directory.
+fn copy(command: &Command) -> Command {
+    let mut copy = Command::new(command.get_program());
+    copy.args(command.get_args());
+    for (key, value) in command.get_envs() {
+        match value {
+            Some(value) => copy.env(key, value),
+            None => copy.env_remove(key),
+        };
+    }
+    if let Some(directory) = command.get_current_dir() {
+        copy.current_dir(directory);
+    }
+    copy
+}
+
+/// Leave `command` no way to open a browser: every opener a CLI looks up on
+/// `PATH` does nothing, `BROWSER` names a program that does nothing, and there
+/// is no display. Everything else, including what `agy` needs to read its
+/// stored sign-in (`HOME`, `XDG_*`, `DBUS_SESSION_BUS_ADDRESS`), stays.
+fn no_browser(command: &mut Command, openers: Option<&Path>) {
+    use std::env;
+    command.env_remove("DISPLAY").env_remove("WAYLAND_DISPLAY");
+    if let Some(truth) = truth() {
+        command.env("BROWSER", truth);
+    }
+    let Some(openers) = openers else { return };
     let path = command
         .get_envs()
         .find(|(key, _)| *key == "PATH")
         .and_then(|(_, value)| value.map(ToOwned::to_owned))
         .or_else(|| env::var_os("PATH"))
         .unwrap_or_default();
-    let joined =
-        env::join_paths(std::iter::once(dir.path().to_owned()).chain(env::split_paths(&path)))
-            .ok()?;
-    command.env("PATH", joined);
-    Some(dir)
-}
-#[cfg(not(target_os = "linux"))]
-fn quiet_opener(_: &mut Command) -> Option<()> {
-    None
+    if let Ok(joined) =
+        env::join_paths(std::iter::once(openers.to_owned()).chain(env::split_paths(&path)))
+    {
+        command.env("PATH", joined);
+    }
 }
 
-/// The standard output of a command that must finish within `timeout`.
+/// A program that does nothing and succeeds.
+fn truth() -> Option<&'static str> {
+    ["/usr/bin/true", "/bin/true"]
+        .into_iter()
+        .find(|p| Path::new(p).is_file())
+}
+
+/// A directory of URL openers that do nothing: `xdg-open` and the Debian
+/// alternatives on Linux, `open` on macOS. It lives as long as the read.
+fn quiet_openers() -> Option<tempfile::TempDir> {
+    let truth = truth()?;
+    let dir = tempfile::Builder::new()
+        .prefix("ox-agy-usage-")
+        .tempdir()
+        .ok()?;
+    for name in [
+        "xdg-open",
+        "x-www-browser",
+        "www-browser",
+        "sensible-browser",
+        "open",
+    ] {
+        std::os::unix::fs::symlink(truth, dir.path().join(name)).ok()?;
+    }
+    Some(dir)
+}
+
+/// Ask `agy acp` whether it is signed in, through the session list that a
+/// signed-out server refuses with "Authentication required". `Ok(false)` only
+/// when it says so. An answer that does not tell (an `agy` without the list)
+/// is `Ok(true)` and leaves the decision to the guarded `/usage` run.
+fn signed_in(mut command: Command, deadline: Instant) -> Result<bool, String> {
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .map_err(|e| format!("Antigravity could not start: {e}"))?;
+    let mut input = child.stdin.take().expect("piped stdin");
+    let output = child.stdout.take().expect("piped stdout");
+    let (send, replies) = mpsc::channel();
+    thread::spawn(move || {
+        for line in BufReader::new(output.take(4 << 20)).lines() {
+            let Ok(line) = line else { break };
+            if let Ok(reply) = serde_json::from_str::<Value>(&line)
+                && send.send(reply).is_err()
+            {
+                break;
+            }
+        }
+    });
+    let unanswered =
+        |what: &str| format!("Antigravity {what} whether it is signed in. {SIGNED_OUT}");
+    let mut ask = |id: i64, method: &str, params: Value| -> Result<Value, String> {
+        let request = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        writeln!(input, "{request}")
+            .and_then(|()| input.flush())
+            .map_err(|_| unanswered("exited before it said"))?;
+        loop {
+            match replies.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(reply) if reply["id"] == id => return Ok(reply),
+                Ok(_) => (),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    return Err(unanswered("did not say in time"));
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(unanswered("exited before it said"));
+                }
+            }
+        }
+    };
+    let initialize = json!({"protocolVersion": 1, "clientCapabilities": {}});
+    let answer = ask(1, "initialize", initialize).and_then(|_| ask(2, "session/list", json!({})));
+    stop(&mut child);
+    let refused = answer?["error"]["message"]
+        .as_str()
+        .is_some_and(|message| message.to_lowercase().contains("auth"));
+    Ok(!refused)
+}
+
+/// Kill the process group `child` leads, then reap it. Reaping last keeps its
+/// process ID, which names the group, from being reused in between.
+fn stop(child: &mut Child) {
+    unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+    let _ = child.wait();
+}
+
+/// What `agy` prints when it starts a sign-in, before it waits for a code.
+fn starts_sign_in(line: &str) -> bool {
+    [
+        "Authentication required",
+        "visit the URL to log in",
+        "paste the authorization code",
+    ]
+    .iter()
+    .any(|said| line.contains(said))
+}
+
+enum Heard {
+    Output(Vec<u8>),
+    SignIn,
+}
+
+/// The standard output of a command that must finish by `deadline`.
 ///
 /// One deadline covers both reading the output to its end and the exit: a
 /// launcher can exit while a process it started still holds the output open.
-/// The command runs in a process group of its own, and at the deadline the
-/// whole group is killed. The direct child is reaped only after that, so its
-/// process ID, which names the group, cannot be reused in between.
-fn run(mut command: Command, timeout: Duration) -> Result<Vec<u8>, String> {
-    use std::os::unix::process::CommandExt;
-    let deadline = Instant::now() + timeout;
+/// The command runs in a process group of its own, and at the deadline, or as
+/// soon as it starts a sign-in, the whole group is killed.
+fn run(mut command: Command, deadline: Instant) -> Result<Vec<u8>, String> {
     let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .process_group(0)
         .spawn()
         .map_err(|e| format!("Antigravity could not start: {e}"))?;
     let mut stdout = child.stdout.take().expect("piped stdout");
-    let (send, read) = mpsc::channel();
+    let stderr = child.stderr.take().expect("piped stderr");
+    let (send, heard) = mpsc::channel();
+    let prompt = send.clone();
     thread::spawn(move || {
         let mut out = Vec::new();
         let _ = stdout.by_ref().take(4 << 20).read_to_end(&mut out);
-        let _ = send.send(out);
+        let _ = send.send(Heard::Output(out));
     });
-    let late = |child: &mut std::process::Child| {
-        unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
-        let _ = child.wait();
+    thread::spawn(move || {
+        // Read to the end so that `agy` never blocks on a full pipe.
+        let mut told = false;
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            if !told && starts_sign_in(&line) {
+                told = true;
+                let _ = prompt.send(Heard::SignIn);
+            }
+        }
+    });
+    let late = |child: &mut Child| {
+        stop(child);
         Err(
             "Antigravity did not report its usage in time. If it needs a sign-in, run `agy` on the host."
                 .to_owned(),
         )
     };
-    let out = match read.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-        Ok(out) => out,
+    let out = match heard.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(Heard::Output(out)) => out,
+        Ok(Heard::SignIn) => {
+            stop(&mut child);
+            return Err(SIGNED_OUT.into());
+        }
         Err(mpsc::RecvTimeoutError::Timeout) => return late(&mut child),
         Err(mpsc::RecvTimeoutError::Disconnected) => {
-            unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
-            let _ = child.wait();
+            stop(&mut child);
             return Err("Antigravity's output could not be read.".into());
         }
     };
@@ -308,30 +456,183 @@ sys.stdin.readline()
         assert_eq!(codex.observed_at, None);
     }
 
-    #[test]
-    fn antigravity_usage_comes_from_its_own_usage_command() {
-        let fixture = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/src/usage/overview/agy_usage.json"
-        );
-        let mut command = python(
-            "import os, sys\nassert sys.argv[1:]==['-p','/usage','--output-format','json','--log-file','/dev/null'], sys.argv\nprint(open(os.environ['FIXTURE']).read())",
-        );
-        command.env("FIXTURE", fixture);
+    /// How a stand-in `agy acp` answers the session list.
+    const SIGNED_IN: &str = "{'result': {'sessions': []}}";
+    const SIGNED_OUT_ACP: &str =
+        "{'error': {'code': -32000, 'message': 'Authentication required'}}";
+    /// An `agy` too old to list sessions: the check cannot tell.
+    const NO_LIST: &str = "{'error': {'code': -32601, 'message': 'Method not found'}}";
+
+    /// A stand-in `agy`: `acp` answers the handshake and then the session list
+    /// with `listed`; `-p /usage` runs `print`. Every start appends what it was
+    /// given about browsers and its sign-in to the file in `$SEEN`, if set.
+    fn fake_agy(listed: &str, print: &str) -> Command {
+        python(&format!(
+            r#"import json, os, shutil, sys
+if os.environ.get('SEEN'):
+    null = os.stat('/dev/null')
+    stdin = os.fstat(0)
+    with open(os.environ['SEEN'], 'a') as f:
+        f.write(json.dumps({{
+            'args': sys.argv[1:],
+            'openers': {{n: shutil.which(n) and os.path.realpath(shutil.which(n))
+                        for n in ['xdg-open', 'x-www-browser', 'www-browser', 'sensible-browser', 'open']}},
+            'env': {{k: os.environ.get(k) for k in ['BROWSER', 'DISPLAY', 'WAYLAND_DISPLAY', 'HOME',
+                                                   'XDG_CONFIG_HOME', 'DBUS_SESSION_BUS_ADDRESS', 'GEMINI_API_KEY']}},
+            'stdin_is_null': (stdin.st_dev, stdin.st_ino) == (null.st_dev, null.st_ino),
+        }}) + '\n')
+if sys.argv[1:] == ['acp', '--log-file', '/dev/null']:
+    for line in sys.stdin:
+        message = json.loads(line)
+        if message['method'] == 'initialize':
+            answer = {{'result': {{'protocolVersion': 1}}}}
+        elif message['method'] == 'session/list':
+            answer = {listed}
+        else:
+            answer = {{'error': {{'code': -32601, 'message': 'Method not found'}}}}
+        print(json.dumps(dict(answer, jsonrpc='2.0', id=message['id'])), flush=True)
+    sys.exit(0)
+assert sys.argv[1:] == ['-p', '/usage', '--output-format', 'json', '--log-file', '/dev/null'], sys.argv
+{print}
+"#
+        ))
+    }
+
+    const PRINT_FIXTURE: &str = "print(open(os.environ['FIXTURE']).read())";
+    const FIXTURE: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/usage/overview/agy_usage.json"
+    );
+
+    fn read_agy(command: Command, timeout: Duration) -> Result<usize, String> {
         let mut book = ReportedLimits::default();
-        book.apply(antigravity(command, Duration::from_secs(20)));
+        book.apply(antigravity(command, timeout));
         let agy = &book.overview(&["agy"]).accounts[0];
-        assert_eq!(agy.problem, None);
-        assert_eq!(agy.windows.len(), 4);
+        match &agy.problem {
+            Some(problem) => Err(problem.clone()),
+            None => Ok(agy.windows.len()),
+        }
     }
 
     #[test]
-    fn a_stuck_antigravity_read_times_out() {
+    fn antigravity_usage_comes_from_its_own_usage_command() {
+        let mut command = fake_agy(SIGNED_IN, PRINT_FIXTURE);
+        command.env("FIXTURE", FIXTURE);
+        assert_eq!(read_agy(command, Duration::from_secs(20)), Ok(4));
+    }
+
+    /// Both starts keep what `agy` needs to find its stored sign-in, and get no
+    /// browser, no display and openers that do nothing.
+    #[test]
+    fn the_read_leaves_agy_its_sign_in_and_no_way_to_open_a_browser() {
+        let dir = tempfile::tempdir().unwrap();
+        let seen = dir.path().join("seen");
+        let mut command = fake_agy(SIGNED_IN, PRINT_FIXTURE);
+        command
+            .env("FIXTURE", FIXTURE)
+            .env("SEEN", &seen)
+            .env("HOME", dir.path())
+            .env("XDG_CONFIG_HOME", dir.path().join("config"))
+            .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent/bus")
+            .env("DISPLAY", ":0")
+            .env("WAYLAND_DISPLAY", "wayland-1")
+            .env("BROWSER", "firefox")
+            // What the session scrub removed stays removed.
+            .env_remove("GEMINI_API_KEY");
+        assert_eq!(read_agy(command, Duration::from_secs(20)), Ok(4));
+        let starts: Vec<Value> = std::fs::read_to_string(&seen)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(starts.len(), 2, "{starts:?}");
+        assert_eq!(starts[0]["args"][0], "acp");
+        assert_eq!(starts[1]["args"][0], "-p");
+        assert_eq!(starts[1]["stdin_is_null"], true);
+        let does_nothing = std::fs::canonicalize(truth().unwrap()).unwrap();
+        for start in &starts {
+            for (name, found) in start["openers"].as_object().unwrap() {
+                assert_eq!(
+                    found.as_str().map(Path::new),
+                    Some(does_nothing.as_path()),
+                    "{name}"
+                );
+            }
+            let env = &start["env"];
+            assert_eq!(env["BROWSER"].as_str(), truth());
+            assert_eq!(env["DISPLAY"], Value::Null);
+            assert_eq!(env["WAYLAND_DISPLAY"], Value::Null);
+            assert_eq!(env["GEMINI_API_KEY"], Value::Null);
+            assert_eq!(env["HOME"].as_str().map(Path::new), Some(dir.path()));
+            assert_eq!(
+                env["XDG_CONFIG_HOME"].as_str().map(Path::new),
+                Some(dir.path().join("config").as_path())
+            );
+            assert_eq!(
+                env["DBUS_SESSION_BUS_ADDRESS"],
+                "unix:path=/nonexistent/bus"
+            );
+        }
+    }
+
+    /// A signed-out `agy -p` would start a sign-in, so it is not run at all.
+    #[test]
+    fn a_signed_out_agy_is_not_asked_for_its_usage() {
+        let dir = tempfile::tempdir().unwrap();
+        let ran = dir.path().join("ran");
+        let mut command = fake_agy(SIGNED_OUT_ACP, "open(os.environ['RAN'], 'w')");
+        command.env("RAN", &ran);
+        assert_eq!(
+            read_agy(command, Duration::from_secs(20)),
+            Err(SIGNED_OUT.into())
+        );
+        assert!(!ran.exists(), "agy -p ran");
+    }
+
+    /// When the check cannot tell and `agy -p` starts a sign-in after all, the
+    /// read ends at once instead of leaving it waiting for a code.
+    #[test]
+    fn an_agy_that_starts_a_sign_in_anyway_is_stopped_at_once() {
+        let command = fake_agy(
+            NO_LIST,
+            "import time\n\
+             print('Authentication required. Please visit the URL to log in:', file=sys.stderr, flush=True)\n\
+             print('  https://accounts.google.com/o/oauth2/auth?client_id=x', file=sys.stderr, flush=True)\n\
+             time.sleep(30)",
+        );
+        let started = Instant::now();
+        assert_eq!(
+            read_agy(command, Duration::from_secs(25)),
+            Err(SIGNED_OUT.into())
+        );
+        // Far below the 25 s deadline and the stand-in's 30 s wait.
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_stuck_antigravity_check_times_out() {
         let command = python("import time; time.sleep(30)");
         let Outcome::Antigravity(result) = antigravity(command, Duration::from_millis(300)) else {
             panic!()
         };
         assert!(result.unwrap_err().contains("in time"));
+    }
+
+    #[test]
+    fn a_stuck_antigravity_read_times_out() {
+        let command = fake_agy(SIGNED_IN, "import time; time.sleep(30)");
+        let Outcome::Antigravity(result) = antigravity(command, Duration::from_secs(3)) else {
+            panic!()
+        };
+        assert!(
+            result
+                .unwrap_err()
+                .contains("did not report its usage in time")
+        );
     }
 
     /// A launcher that exits while a child it started still holds standard
@@ -340,21 +641,26 @@ sys.stdin.readline()
     fn a_read_whose_launcher_leaves_a_child_on_its_output_ends_at_the_deadline() {
         let dir = tempfile::tempdir().unwrap();
         let pid_file = dir.path().join("pid");
-        let mut command = python(
-            "import os, subprocess, sys\n\
+        let mut command = fake_agy(
+            SIGNED_IN,
+            "import subprocess\n\
              p = subprocess.Popen(['sleep', '60'])\n\
              open(os.environ['PID'] + '.tmp', 'w').write(str(p.pid))\n\
              os.rename(os.environ['PID'] + '.tmp', os.environ['PID'])\n\
              print('{}', flush=True)",
         );
         command.env("PID", &pid_file);
-        let timeout = Duration::from_secs(3);
+        let timeout = Duration::from_secs(5);
         let started = Instant::now();
         let Outcome::Antigravity(result) = antigravity(command, timeout) else {
             panic!()
         };
         let took = started.elapsed();
-        assert!(result.unwrap_err().contains("in time"));
+        assert!(
+            result
+                .unwrap_err()
+                .contains("did not report its usage in time")
+        );
         // Generous against slow interpreter starts, far below the child's 60 s.
         assert!(took < timeout + Duration::from_secs(10), "took {took:?}");
         let pid: i32 = std::fs::read_to_string(&pid_file).unwrap().parse().unwrap();
