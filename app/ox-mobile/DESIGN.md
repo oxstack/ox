@@ -29,7 +29,7 @@ and build surfaces with the shared primitives in `src/arcade.rs`:
 | `arcade::eyebrow(palette, Tone::*, "LABEL", cx)` | Uppercase monospaced role/card eyebrow (`YOU`, `AGENT`, `PLAN`, `COMMAND`, `FILES`, `PROJECT`). |
 | `arcade::cartridge(palette, kind, vivid)` | 7×7 provider/worker icon (`arcade::cartridge_for_route(&route)` or `Cartridge::Worker`). |
 | `arcade::marquee(palette, hot, compact)` | Pixel OX cabinet marquee — root headers (`Home`) and the `Pair` hero only; never duplicate on the same screen. |
-| `arcade::runner::Runner` | Animated 8-fps desktop pixel scenes (Pong, lightbulb, reading, building, testing, `INSERT COIN`, `HIGH SCORE`, UFO tap easter egg). Automatically pauses when inactive or when the phone or this app asks for reduced motion. |
+| `arcade::runner::Runner` | Paints the shared `ox_desk_core::activity::Stage` at 8 fps, the same scenes as Desktop: Snake, Invaders, Breakout and Pong played continuously, plus reading, building, shell, test, worker, `INSERT COIN` and `HIGH SCORE` acts. Automatically pauses when inactive or when the phone or this app asks for reduced motion. |
 
 ## 2. Semantic color roles (Dark & Light)
 

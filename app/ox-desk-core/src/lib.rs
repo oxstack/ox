@@ -50,6 +50,7 @@ pub mod runtime;
 
 pub mod titles;
 
+pub mod activity;
 pub mod cartridge;
 pub mod pocket_arcade;
 pub mod sky_clock;
