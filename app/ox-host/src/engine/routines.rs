@@ -1266,6 +1266,8 @@ mod tests {
                 ox: "/usr/bin/false".into(),
                 path: "/nonexistent".into(),
                 desktop: dir.path().into(),
+                home: None,
+                codex_home: None,
             },
             dir.path(),
             tx,

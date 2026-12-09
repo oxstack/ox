@@ -194,7 +194,7 @@ impl Engine {
                 let identity = session.unwrap_or(launch);
                 (
                     project,
-                    Some(crate::workers::terminal_ceiling()),
+                    Some(self.terminal_ceiling()),
                     format!("terminal-agent:{identity}"),
                 )
             }

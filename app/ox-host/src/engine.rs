@@ -388,11 +388,11 @@ impl Tracker {
 /// How long a Claude session or empty Codex scope may sit unused before the
 /// host ends it. Zero disables the reaper. `OX_HOST_IDLE_MINUTES` overrides it.
 pub(crate) const DEFAULT_IDLE_MINUTES: u64 = 30;
-pub(crate) fn idle_timeout(setting: Option<&str>) -> Duration {
+pub(crate) fn idle_timeout(desktop: &Path, setting: Option<&str>) -> Duration {
     let minutes = setting
         .and_then(|v| v.trim().parse::<u64>().ok())
         .unwrap_or_else(|| {
-            ox_desk_core::desktop_behavior::read()
+            ox_desk_core::desktop_behavior::read_in(desktop)
                 .map_or(DEFAULT_IDLE_MINUTES, |s| s.behavior.idle_minutes)
         });
     Duration::from_secs(minutes.saturating_mul(60))
@@ -455,9 +455,6 @@ pub(crate) struct Engine {
     forward: forwarding::State,
     host_queries: HashMap<PathBuf, Vec<HostQuery>>,
     in_flows: bool,
-    /// The operator's saved start mode for new sessions of a runtime, from the
-    /// shared Desktop preferences. Tests replace it.
-    saved_start: fn(ox_desk_core::runtime::Runtime) -> Option<ox_desk_core::runtime::Access>,
     draining: Option<Instant>,
     state_dir: PathBuf,
     idle: Duration,
@@ -530,6 +527,10 @@ impl Engine {
         // Capture retired approval counts for the recovery snapshot before the
         // new epoch discards the previous runtime's tokens.
         ledger.begin(seq)?;
+        let idle = idle_timeout(
+            &config.desktop,
+            std::env::var("OX_HOST_IDLE_MINUTES").ok().as_deref(),
+        );
         let engine = Self {
             replacement: None,
             host_id,
@@ -572,14 +573,9 @@ impl Engine {
             forward: Default::default(),
             host_queries: Default::default(),
             in_flows: false,
-            saved_start: if cfg!(test) {
-                |_| None
-            } else {
-                ox_desk_core::desktop_behavior::start_mode
-            },
             draining: None,
             state_dir: dir.to_owned(),
-            idle: idle_timeout(std::env::var("OX_HOST_IDLE_MINUTES").ok().as_deref()),
+            idle,
             next_reap: Instant::now() + REAP_EVERY,
             next_move_check: Instant::now(),
             routine_clock: routines::RoutineClock::default(),
@@ -1832,20 +1828,16 @@ impl Engine {
                                 message: "This project is not available on this host.".into(),
                             }
                         } else {
-                            let home = std::env::var_os("HOME").map(PathBuf::from);
-                            let codex_home = std::env::var_os("CODEX_HOME")
-                                .map(PathBuf::from)
-                                .or_else(|| home.as_ref().map(|h| h.join(".codex")));
-                            let allow_outside = crate::workspace_files::allow_outside_workspace(
-                                codex_home.as_deref(),
-                            );
+                            let codex_home = config.codex_home.as_deref();
+                            let allow_outside =
+                                crate::workspace_files::allow_outside_workspace(codex_home);
                             match crate::workspace_files::read(
                                 &project,
                                 &path,
                                 literal_path.as_deref(),
                                 &state_dir,
-                                codex_home.as_deref(),
-                                home.as_deref(),
+                                codex_home,
+                                config.home.as_deref(),
                                 crate::workspace_files::PreviewOptions {
                                     allow_outside,
                                     include_png,
@@ -3646,7 +3638,7 @@ impl Engine {
             Caller::External(c) => (c.project.clone(), None, None, None, true, None),
         };
         let source = match caller {
-            Caller::External(_) => Some(crate::workers::terminal_ceiling()),
+            Caller::External(_) => Some(self.terminal_ceiling()),
             Caller::Operator { .. } => match request {
                 ox_desk_core::modes::ModeRequest::Level(level) => Some(level),
                 ox_desk_core::modes::ModeRequest::Inherit => ceiling,
@@ -3734,11 +3726,15 @@ impl Engine {
         let rules = self.launch_rules(caller, &project)?;
         let max = Self::guard_launch(caller, rules.as_ref(), &start)?;
         let source = source.map(|s| max.map_or(s, |m| s.min(m)));
-        let resolved =
-            crate::workers::grant(source, external, start.mode_request(), start.runtime)?;
+        let resolved = crate::workers::grant(
+            source,
+            self.terminal_grant(external),
+            start.mode_request(),
+            start.runtime,
+        )?;
         let policy = HostPolicy::read(&self.state_dir)
             .map_err(|e| format!("Could not read the host mode policy: {e}"))?;
-        let ceiling = source.unwrap_or_else(crate::workers::terminal_ceiling);
+        let ceiling = source.unwrap_or_else(|| self.terminal_ceiling());
         let ceiling = max.map_or(ceiling, |m| ceiling.min(m));
         let requested = resolved.level;
         let resolved = policy.child_start(resolved, start.mode_request(), ceiling, start.runtime);
@@ -3934,14 +3930,22 @@ impl Engine {
         let project = match origin.parent.scope.as_ref() {
             Some(scope) => &scope.project,
             None if origin.linked.is_none() => &origin.parent.project,
-            None => return worker_approvals(),
+            None => return worker_approvals(&self.config.desktop),
         };
         match crate::project_workers::governing(&self.state_dir, project) {
             Ok(rules) => rules
                 .and_then(|g| g.approvals())
-                .unwrap_or_else(worker_approvals),
+                .unwrap_or_else(|| worker_approvals(&self.config.desktop)),
             Err(_) => ox_desk_core::desktop_behavior::WorkerApprovals::Operator,
         }
+    }
+    /// The saved ceiling for workers that terminal agents start on this host.
+    pub(crate) fn terminal_ceiling(&self) -> ox_desk_core::modes::Level {
+        crate::workers::terminal_ceiling(&self.config.desktop)
+    }
+    /// The terminal ceiling [`crate::workers::grant`] applies when the caller is a terminal agent.
+    pub(crate) fn terminal_grant(&self, external: bool) -> Option<ox_desk_core::modes::Level> {
+        external.then(|| self.terminal_ceiling())
     }
     /// The open requests of one worker session, as its parent agent sees them.
     pub(super) fn worker_requests(&self, scope: &Scope, id: &str, origin: &Origin) -> Vec<Value> {
@@ -4724,7 +4728,10 @@ impl Engine {
     /// End sessions and empty routes unused for the idle timeout. The sessions stay resumable.
     fn reap_idle(&mut self, now: Instant) -> io::Result<()> {
         if !cfg!(test) {
-            self.idle = idle_timeout(std::env::var("OX_HOST_IDLE_MINUTES").ok().as_deref());
+            self.idle = idle_timeout(
+                &self.config.desktop,
+                std::env::var("OX_HOST_IDLE_MINUTES").ok().as_deref(),
+            );
         }
         let mut due: Vec<(Scope, String)> = Vec::new();
         let mut empty: Vec<Scope> = Vec::new();
@@ -4896,10 +4903,10 @@ fn worker_asks<'a>(
     })
 }
 
-/// Who answers worker requests, from the shared Desktop preferences. A missing or
-/// unreadable file means the default.
-fn worker_approvals() -> ox_desk_core::desktop_behavior::WorkerApprovals {
-    ox_desk_core::desktop_behavior::read()
+/// Who answers worker requests, from the shared Desktop preferences in `desktop`. A
+/// missing or unreadable file means the default.
+fn worker_approvals(desktop: &Path) -> ox_desk_core::desktop_behavior::WorkerApprovals {
+    ox_desk_core::desktop_behavior::read_in(desktop)
         .map(|s| s.behavior.worker_approvals)
         .unwrap_or_default()
 }
@@ -5446,13 +5453,15 @@ mod tests {
             ox: "/usr/bin/false".into(),
             path: "/bin".into(),
             desktop: root.path().into(),
+            home: None,
+            codex_home: None,
         };
         let (tx, _rx) = std::sync::mpsc::sync_channel(8);
         let mut engine = Engine::open(config, root.path(), tx).unwrap();
         // Input is supplied below. The inert stdio endpoint only consumes the store's initialization message.
         let link =
             codex::Link::from_command(std::process::Command::new("/bin/cat"), |_| {}).unwrap();
-        let store = Store::open(
+        let mut store = Store::open(
             Profile {
                 project: scope.project.clone(),
                 route: scope.route.clone(),
@@ -5461,6 +5470,7 @@ mod tests {
             link,
         )
         .unwrap();
+        store.use_preferences_in(engine.config.desktop.clone());
         engine.running.insert(
             scope.clone(),
             Live {
@@ -5523,6 +5533,8 @@ mod tests {
             ox: "/usr/bin/false".into(),
             path: "/bin".into(),
             desktop: root.path().into(),
+            home: None,
+            codex_home: None,
         };
         let (tx, _rx) = std::sync::mpsc::sync_channel(8);
         let mut engine = Engine::open(config, root.path(), tx).unwrap();
@@ -5544,6 +5556,7 @@ mod tests {
                 link,
             )
             .unwrap();
+            store.use_preferences_in(root.path().into());
             store.apply(LinkEvent::Frame(Frame::Reply {
                 id: RequestId::Number(1),
                 result: Ok(Reply::Acknowledged),
@@ -5667,12 +5680,14 @@ mod tests {
             ox: "/usr/bin/false".into(),
             path: "/bin".into(),
             desktop: root.path().into(),
+            home: None,
+            codex_home: None,
         };
         let (tx, _rx) = std::sync::mpsc::sync_channel(8);
         let mut engine = Engine::open(config, root.path(), tx).unwrap();
         let link =
             codex::Link::from_command(std::process::Command::new("/bin/cat"), |_| {}).unwrap();
-        let store = Store::open(
+        let mut store = Store::open(
             Profile {
                 project: scope.project.clone(),
                 route: scope.route.clone(),
@@ -5681,6 +5696,7 @@ mod tests {
             link,
         )
         .unwrap();
+        store.use_preferences_in(engine.config.desktop.clone());
         engine.running.insert(
             scope.clone(),
             Live {
@@ -5757,6 +5773,8 @@ mod tests {
             // An empty directory: this computer may have OpenCode in /bin.
             path: root.path().into(),
             desktop: root.path().into(),
+            home: None,
+            codex_home: None,
         };
         let (tx, _rx) = std::sync::mpsc::sync_channel(8);
         let mut engine = Engine::open(config, root.path(), tx).unwrap();
@@ -5777,6 +5795,8 @@ mod tests {
             ox: "/usr/bin/false".into(),
             path: "/bin".into(),
             desktop: root.path().into(),
+            home: None,
+            codex_home: None,
         };
         let (tx, _rx) = std::sync::mpsc::sync_channel(8);
         let mut engine = Engine::open(config, root.path(), tx).unwrap();
@@ -5789,6 +5809,7 @@ mod tests {
             },
             send,
         );
+        store.use_preferences_in(engine.config.desktop.clone());
         store.apply(LinkEvent::OpenCode(Event::Ready(vec![])));
         engine.running.insert(
             scope.clone(),
@@ -5897,6 +5918,8 @@ mod tests {
             ox: "/usr/bin/false".into(),
             path: "/bin".into(),
             desktop: root.path().into(),
+            home: None,
+            codex_home: None,
         };
         let (tx, _rx) = std::sync::mpsc::sync_channel(8);
         let mut engine = Engine::open(config, root.path(), tx).unwrap();
@@ -5984,6 +6007,8 @@ mod tests {
             ox: "/usr/bin/false".into(),
             path: "/bin".into(),
             desktop: root.path().into(),
+            home: None,
+            codex_home: None,
         };
         let (tx, _rx) = std::sync::mpsc::sync_channel(8);
         let mut engine = Engine::open(config, root.path(), tx).unwrap();
@@ -6098,6 +6123,8 @@ mod tests {
             ox: "/usr/bin/false".into(),
             path: "/bin".into(),
             desktop: root.path().into(),
+            home: None,
+            codex_home: None,
         };
         let (tx, _rx) = std::sync::mpsc::sync_channel(8);
         let mut engine = Engine::open(config, root.path(), tx).unwrap();
@@ -6220,6 +6247,8 @@ mod tests {
             ox: "/usr/bin/false".into(),
             path: "/bin".into(),
             desktop: root.path().into(),
+            home: None,
+            codex_home: None,
         };
         let (tx, _rx) = std::sync::mpsc::sync_channel(8);
         let mut engine = Engine::open(config, root.path(), tx).unwrap();
@@ -6331,12 +6360,14 @@ mod tests {
             ox: "/usr/bin/false".into(),
             path: "/bin".into(),
             desktop: root.path().into(),
+            home: None,
+            codex_home: None,
         };
         let (tx, _rx) = std::sync::mpsc::sync_channel(8);
         let mut engine = Engine::open(config, root.path(), tx).unwrap();
         let link =
             codex::Link::from_command(std::process::Command::new("/bin/cat"), |_| {}).unwrap();
-        let store = Store::open(
+        let mut store = Store::open(
             Profile {
                 project: scope.project.clone(),
                 route: scope.route.clone(),
@@ -6345,6 +6376,7 @@ mod tests {
             link,
         )
         .unwrap();
+        store.use_preferences_in(engine.config.desktop.clone());
         engine.running.insert(
             scope.clone(),
             Live {
@@ -6510,6 +6542,8 @@ mod tests {
             ox: "/usr/bin/false".into(),
             path: "/bin".into(),
             desktop: root.path().into(),
+            home: None,
+            codex_home: None,
         };
         let (tx, _rx) = std::sync::mpsc::sync_channel(8);
         let mut engine = Engine::open(config, root.path(), tx).unwrap();
@@ -6542,6 +6576,8 @@ mod tests {
                 ox: "/usr/bin/false".into(),
                 path: "/bin".into(),
                 desktop: root.into(),
+                home: None,
+                codex_home: None,
             }
         }
         fn view(scope: &Scope, id: &str, status: &str, access: &str) -> wire::SessionView {
@@ -9595,7 +9631,11 @@ mod tests {
             );
             // "Always YOLO" for new Codex sessions is the operator's standing choice.
             // It starts the target without another confirmation.
-            engine.saved_start = |runtime| (runtime == Runtime::Codex).then_some(Access::Yolo);
+            std::fs::write(
+                engine.config.desktop.join("preferences.json"),
+                r#"{"codex_start":"yolo"}"#,
+            )
+            .unwrap();
             let (access, decided, yolo) = started(&mut engine, "saved", Default::default());
             assert_eq!(
                 (access, decided),
@@ -10052,7 +10092,7 @@ mod tests {
         fn local_live(scope: &Scope) -> Live {
             let link =
                 codex::Link::from_command(std::process::Command::new("/bin/cat"), |_| {}).unwrap();
-            let store = Store::open(
+            let mut store = Store::open(
                 ox_desk_core::store::Profile {
                     project: scope.project.clone(),
                     route: scope.route.clone(),
@@ -10061,6 +10101,7 @@ mod tests {
                 link,
             )
             .unwrap();
+            store.use_preferences_in(scope.project.clone());
             Live {
                 state: store.host_snapshot(scope),
                 store,
@@ -10247,6 +10288,7 @@ mod tests {
                 },
             )
             .unwrap();
+            store.use_preferences_in(root.to_path_buf());
             assert!(store.can_send(None));
             assert!(store.live_threads().is_empty());
             store
@@ -10915,6 +10957,7 @@ mod tests {
                 },
                 send,
             );
+            store.use_preferences_in(engine.config.desktop.clone());
             store.apply(LinkEvent::OpenCode(Event::Ready(vec![])));
             engine.running.insert(
                 scope.clone(),
@@ -11815,6 +11858,7 @@ for line in sys.stdin:
                 },
             )
             .unwrap();
+            agy_store.use_preferences_in(engine.config.desktop.clone());
             agy_store
                 .dispatch(Action::SendText(None, "agy boot".into()))
                 .unwrap();
@@ -11861,6 +11905,7 @@ for line in sys.stdin:
                 },
                 oc_tx,
             );
+            oc_store.use_preferences_in(engine.config.desktop.clone());
             oc_store.apply(LinkEvent::OpenCode(OpenCodeEvent::Ready(vec![])));
             let oc_session = ox_desk_core::host_protocol::SessionView {
                 id: opencode_id.into(),
@@ -12846,6 +12891,7 @@ for line in sys.stdin:
                 },
             )
             .unwrap();
+            fresh.use_preferences_in(engine.config.desktop.clone());
             annotate(
                 &engine.host_id.to_string(),
                 &engine.workers,
@@ -13132,10 +13178,12 @@ for line in sys.stdin:
                 !reapable(timeout * 2, Duration::ZERO, false),
                 "zero disables"
             );
-            assert_eq!(idle_timeout(None), timeout);
-            assert_eq!(idle_timeout(Some("5")), Duration::from_secs(300));
-            assert_eq!(idle_timeout(Some(" 0 ")), Duration::ZERO);
-            assert_eq!(idle_timeout(Some("soon")), timeout);
+            let desktop = tempfile::tempdir().unwrap();
+            let desktop = desktop.path();
+            assert_eq!(idle_timeout(desktop, None), timeout);
+            assert_eq!(idle_timeout(desktop, Some("5")), Duration::from_secs(300));
+            assert_eq!(idle_timeout(desktop, Some(" 0 ")), Duration::ZERO);
+            assert_eq!(idle_timeout(desktop, Some("soon")), timeout);
         }
 
         #[test]
@@ -14083,11 +14131,17 @@ for line in sys.stdin:
             let engine = Engine::open(config(root.path()), root.path(), tx).unwrap();
             let (parent, _) = scopes(root.path());
             let o = origin(workers_parent(&parent, "a"), Ceiling::Write);
-            assert_eq!(engine.worker_approvals(&o), worker_approvals());
+            assert_eq!(
+                engine.worker_approvals(&o),
+                worker_approvals(&engine.config.desktop)
+            );
             let mut terminal = o.clone();
             terminal.parent.scope = None;
             assert!(terminal.linked.is_none());
-            assert_eq!(engine.worker_approvals(&terminal), worker_approvals());
+            assert_eq!(
+                engine.worker_approvals(&terminal),
+                worker_approvals(&engine.config.desktop)
+            );
             use ox_desk_core::desktop_behavior::WorkerApprovals;
             for (rule, expect) in [
                 ("operator", WorkerApprovals::Operator),
@@ -14228,6 +14282,8 @@ for line in sys.stdin:
             ox: "/usr/bin/false".into(),
             path: "/nonexistent".into(),
             desktop: root.join("desktop"),
+            home: None,
+            codex_home: None,
         };
         let (mailbox, rx) = std::sync::mpsc::sync_channel(64);
         let mut engine = Engine::open(config, &state, mailbox.clone()).unwrap();
@@ -14298,6 +14354,8 @@ for line in sys.stdin:
                 ox: "/usr/bin/false".into(),
                 path: "/nonexistent".into(),
                 desktop: root.join("desktop"),
+                home: None,
+                codex_home: None,
             },
             &state,
             mailbox.clone(),
@@ -14381,6 +14439,8 @@ for line in sys.stdin:
             ox: "/usr/bin/false".into(),
             path: "/nonexistent".into(),
             desktop: root.join("desktop"),
+            home: None,
+            codex_home: None,
         };
         let (mailbox, rx) = std::sync::mpsc::sync_channel(64);
         let mut engine = Engine::open(config, &state, mailbox.clone()).unwrap();
@@ -14548,6 +14608,8 @@ for line in sys.stdin:
             ox: "/usr/bin/false".into(),
             path: "/nonexistent".into(),
             desktop: root.join("desktop"),
+            home: None,
+            codex_home: None,
         };
         let start = |state: &Path| {
             let (mailbox, rx) = std::sync::mpsc::sync_channel(64);
@@ -14641,6 +14703,8 @@ for line in sys.stdin:
             ox: "/usr/bin/false".into(),
             path: bin.clone().into_os_string(),
             desktop: root.join("desktop"),
+            home: None,
+            codex_home: None,
         };
         let (mailbox, rx) = std::sync::mpsc::sync_channel(64);
         let mut engine = Engine::open(config, &state, mailbox.clone()).unwrap();
@@ -14845,6 +14909,8 @@ for line in sys.stdin:
             ox: "/usr/bin/false".into(),
             path: "/nonexistent".into(),
             desktop: root.join("desktop"),
+            home: None,
+            codex_home: None,
         };
         let (mailbox, rx) = std::sync::mpsc::sync_channel(64);
         let mut engine = Engine::open(config, &state, mailbox.clone()).unwrap();
@@ -14982,6 +15048,8 @@ for line in sys.stdin:
             ox: "/usr/bin/false".into(),
             path: "/nonexistent".into(),
             desktop: dir.path().join("desktop"),
+            home: None,
+            codex_home: None,
         };
         let (mailbox, rx) = std::sync::mpsc::sync_channel(32);
         let mut engine = Engine::open(config, dir.path(), mailbox.clone()).unwrap();
@@ -15063,6 +15131,8 @@ for line in sys.stdin:
             ox: "/usr/bin/false".into(),
             path: "/bin".into(),
             desktop: root.path().into(),
+            home: None,
+            codex_home: None,
         };
         let (tx, _rx) = std::sync::mpsc::sync_channel(8);
         let mut engine = Engine::open(config, root.path(), tx).unwrap();
@@ -15077,6 +15147,7 @@ for line in sys.stdin:
             link,
         )
         .unwrap();
+        store.use_preferences_in(engine.config.desktop.clone());
         use ox_desk_core::{
             actions::Action,
             codex::{frame::RequestId, reply::Reply},
@@ -15238,6 +15309,8 @@ for line in sys.stdin:
             ox: "/usr/bin/false".into(),
             path: "/nonexistent".into(),
             desktop: dir.path().join("desktop"),
+            home: None,
+            codex_home: None,
         };
         let (tx, _rx) = std::sync::mpsc::sync_channel(16);
         let mut engine = Engine::open(config, dir.path(), tx).unwrap();
@@ -15245,7 +15318,7 @@ for line in sys.stdin:
         // Install a live OpenCode-backed store (no external process) so policy refresh
         // broadcasts a delta when the host mode policy changes on disk.
         let (cmd_tx, _cmd_rx) = std::sync::mpsc::sync_channel(8);
-        let store = Store::open_opencode(
+        let mut store = Store::open_opencode(
             Profile {
                 project: scope.project.clone(),
                 route: scope.route.clone(),
@@ -15253,6 +15326,7 @@ for line in sys.stdin:
             },
             cmd_tx,
         );
+        store.use_preferences_in(engine.config.desktop.clone());
         engine.running.insert(
             scope.clone(),
             Live {
@@ -15373,6 +15447,8 @@ for line in sys.stdin:
             ox: "/usr/bin/false".into(),
             path: "/nonexistent".into(),
             desktop: dir.path().join("desktop"),
+            home: None,
+            codex_home: None,
         };
         let (tx, _rx) = std::sync::mpsc::sync_channel(16);
         let mut engine = Engine::open(config, dir.path(), tx).unwrap();

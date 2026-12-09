@@ -317,8 +317,12 @@ impl Engine {
         let rules = self.launch_rules(&caller, &project)?;
         let max = Self::guard_launch(&caller, rules.as_ref(), &start)?;
         let source = source.map(|s| max.map_or(s, |m| s.min(m)));
-        let resolved =
-            crate::workers::grant(source, external, start.mode_request(), start.runtime)?;
+        let resolved = crate::workers::grant(
+            source,
+            self.terminal_grant(external),
+            start.mode_request(),
+            start.runtime,
+        )?;
         let parent_ref = crate::workers::parent_ref(&caller, parent.clone());
         self.check_worker_cap(&caller, &parent_ref, rules.as_ref())?;
         let project = ox_desk_core::worker_checkout::resolve(
@@ -334,7 +338,7 @@ impl Engine {
             .ok_or_else(|| {
                 format!("Worker host {selector:?} is no longer paired. See list_ox_hosts.")
             })?;
-        let level = source.unwrap_or_else(crate::workers::terminal_ceiling);
+        let level = source.unwrap_or_else(|| self.terminal_ceiling());
         let level = max.map_or(level, |m| level.min(m));
         if external && start.mode_request() == ModeRequest::Inherit {
             start.permission = Some(ModeRequest::Level(resolved.level));
@@ -370,10 +374,10 @@ impl Engine {
         };
         let queue = queue_path(&self.state_dir, &saved.request);
         use crate::worker_placement::{RESULT_DEFAULTS, document, read_document, result_settings};
-        let home = std::env::var_os("CODEX_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex")));
-        let global = home
+        let global = self
+            .config
+            .codex_home
+            .as_ref()
             .map(|dir| read_document(&dir.join("codeox.toml")))
             .transpose()?
             .flatten();
@@ -1120,6 +1124,8 @@ mod tests {
             ox: "/usr/bin/false".into(),
             path: "/bin".into(),
             desktop: project.clone(),
+            home: None,
+            codex_home: None,
         };
         // A project rule that lets parents answer still requires a verified hosted parent.
         std::fs::write(
@@ -1209,6 +1215,8 @@ mod tests {
             ox: "/usr/bin/false".into(),
             path: "/bin".into(),
             desktop: project.clone(),
+            home: None,
+            codex_home: None,
         };
         let (tx, _rx) = std::sync::mpsc::sync_channel(8);
         let mut engine = Engine::open(config.clone(), dir.path(), tx.clone()).unwrap();

@@ -94,6 +94,7 @@ fn matrix_store(scope: &Scope, rows: Vec<wire::SessionView>) -> Live {
         },
         std::sync::mpsc::sync_channel(1).0,
     );
+    store.use_preferences_in(scope.project.clone());
     store.apply(LinkEvent::OpenCode(Event::Ready(vec![])));
     for session in rows {
         store.apply(LinkEvent::OpenCode(Event::Snapshot {
@@ -379,6 +380,7 @@ fn capture_finals_records_actual_model_for_codex_and_opencode_workers() {
         },
         std::sync::mpsc::sync_channel(1).0,
     );
+    oc_store.use_preferences_in(host.config.desktop.clone());
     oc_store.apply(LinkEvent::OpenCode(Event::Ready(vec![])));
     let oc_row = view(&oc_scope, "oc-worker", "running", "read_only");
     oc_store.apply(LinkEvent::OpenCode(Event::Snapshot {

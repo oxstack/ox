@@ -2106,6 +2106,8 @@ mod tests {
             ox: "/usr/bin/false".into(),
             path: "/nonexistent".into(),
             desktop: root.join("desktop"),
+            home: None,
+            codex_home: None,
         }
     }
 }

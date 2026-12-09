@@ -337,6 +337,10 @@ you call it done.
   file descriptor being closed can be broken by a sibling test that spawns a
   child at the same moment. Explicitly unlock an installer guard on drop. A
   child between fork and exec can keep the lock alive through its inherited descriptor.
+- **Host code takes the operator's directories from `RuntimeConfig`, not from
+  `HOME` or XDG variables.** Engine tests passed in CI and failed on a
+  developer machine whose real Desktop preferences and `codeox.toml` leaked in
+  (#578). Give a `Store` the host's Desktop directory with `use_preferences_in`.
 - **A test that writes a script and runs it can get "Text file busy".** The
   sibling's child holds the script's write descriptor until its exec. Write
   it with `executable::write` from `tests/common/executable.rs`.

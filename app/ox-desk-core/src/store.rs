@@ -176,8 +176,12 @@ pub struct Store {
     worker_models: HashMap<String, String>,
     child_threads: HashMap<String, (String, PathBuf)>,
     /// The mode a new session starts in when nobody chose one: the saved
-    /// "New sessions start in" setting, read when the session starts.
-    start_mode: fn(crate::runtime::Runtime) -> Option<crate::runtime::Access>,
+    /// "New sessions start in" setting, read when the session starts. `None`
+    /// reads it from the saved preferences.
+    start_mode: Option<fn(crate::runtime::Runtime) -> Option<crate::runtime::Access>>,
+    /// The Desktop state directory holding the saved preferences. `None` uses
+    /// the directory the process environment names.
+    preferences: Option<PathBuf>,
     /// The file holding each harness's saved start model (`crate::start_models`),
     /// read when a new session starts. `None`, the default, saves nothing and starts
     /// new sessions as the stock client does: only the host points it at the Desktop
@@ -313,7 +317,8 @@ impl Store {
             review_yolo_resumes: false,
             held_yolo_resumes: HashMap::new(),
             worker_ceilings: HashMap::new(),
-            start_mode: crate::desktop_behavior::start_mode,
+            start_mode: None,
+            preferences: None,
             start_models: None,
             automated_launch: false,
             selection: 0,
