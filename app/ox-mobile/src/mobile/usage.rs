@@ -12,7 +12,7 @@ use crate::{
     session_usage::{self, Snapshot},
 };
 use gpui::{
-    AnyElement, Context, IntoElement, ParentElement as _, Styled as _, Window, div,
+    Context, IntoElement, ParentElement as _, Styled as _, Window, div,
     prelude::FluentBuilder as _, rgb,
 };
 use gpui_component::{ActiveTheme as _, button::Button, progress::Progress};

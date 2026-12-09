@@ -69,6 +69,8 @@ pub(crate) enum Message {
         reply: SyncSender<Option<MemoryTurn>>,
     },
     MemoryFinish(MemoryTurn, ox_memory::Receipt),
+    /// The stock clients' subscription limits, read off the engine thread.
+    SubscriptionUsage(Vec<ox_desk_core::usage::probe::Outcome>),
     Stop,
     Replace(PathBuf, Option<std::os::unix::net::UnixStream>),
     /// Upgrade handover: refuse new turns, let running turns finish until the
@@ -413,6 +415,7 @@ pub(crate) struct Engine {
     next_resources: Instant,
     host_name: String,
     subscription_limits: ox_desk_core::usage::reported::ReportedLimits,
+    usage_reads: subscription_usage::Reads,
     ledger: Ledger,
     source_moves: source_moves::SourceMoves,
     move_send: move_send::Outgoing,
@@ -481,6 +484,7 @@ mod routine_access;
 mod routines;
 mod session_messages;
 mod source_moves;
+mod subscription_usage;
 mod target_moves;
 
 impl Drop for Engine {
@@ -532,6 +536,7 @@ impl Engine {
             resources: Default::default(),
             next_resources: Instant::now(),
             subscription_limits: Default::default(),
+            usage_reads: Default::default(),
             host_name: sysinfo::System::host_name().unwrap_or_else(|| host_id.to_string()),
             config,
             ledger,
@@ -754,6 +759,9 @@ impl Engine {
                         let _ = live.store.install_command_schema(*caps);
                         self.process(&scope, vec![], true)?;
                     }
+                }
+                Some(Message::SubscriptionUsage(outcomes)) => {
+                    self.subscription_usage_read(outcomes)?
                 }
                 Some(Message::HostsListed(project, result)) => {
                     self.hosts_listed(project, result)?
@@ -990,6 +998,9 @@ impl Engine {
             return Err(io::Error::other("Send a protocol hello first"));
         }
         match message {
+            Client::RefreshSubscriptionUsage { force } => {
+                self.refresh_subscription_usage(id, force)
+            }
             Client::ReserveIdleUpdate => {
                 self.refresh_mode_policy()?;
                 if !self.clients.contains_key(&id) {
@@ -1047,6 +1058,7 @@ impl Engine {
                     "processes",
                     wire::IDLE_UPDATE,
                     ox_desk_core::surface::CAPABILITY,
+                    ox_desk_core::usage::overview::CAPABILITY,
                 ]
                 .map(str::to_owned)
                 .into();
@@ -3484,6 +3496,7 @@ impl Engine {
             ox_host_web::host_profile::HostProfile::read(&self.state_dir).unwrap_or_default();
         wire::HostInfo {
             subscription_limits: self.subscription_limits.current(now_unix()),
+            subscription_usage: Some(self.subscription_usage()),
             mode_policy: HostPolicy::read(&self.state_dir).ok(),
             id: Some(self.host_id.to_string()),
             name: Some(if profile.name.is_empty() {

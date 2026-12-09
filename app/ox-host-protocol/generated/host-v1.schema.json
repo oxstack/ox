@@ -1320,6 +1320,25 @@
         },
         {
           "additionalProperties": false,
+          "description": "Ask the stock clients for their subscription limits again when the last read is\nold enough, then answer `HostStatus`. Send only to a host that lists\n`usage::overview::CAPABILITY`; an older host rejects the frame.",
+          "properties": {
+            "force": {
+              "default": false,
+              "description": "A person asked: read again unless the last read was moments ago.",
+              "type": "boolean"
+            },
+            "type": {
+              "const": "refresh_subscription_usage",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
           "properties": {
             "type": {
               "const": "watch_catalog",
@@ -2436,6 +2455,17 @@
             "type": "array"
           },
           "type": "object"
+        },
+        "subscription_usage": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SubscriptionUsage"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Each installed harness's subscription, plan and limit windows, from a host that\nlists `usage::overview::CAPABILITY`. A malformed value reads as absent."
         },
         "version": {
           "type": "string"
@@ -3682,6 +3712,13 @@
             "null"
           ]
         },
+        "scope": {
+          "description": "The models or allowance a window is limited to, such as `Opus`, when it\nis not the subscription's general limit. Older hosts omit it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "status": {
           "type": [
             "string",
@@ -3689,6 +3726,14 @@
           ]
         },
         "used_percent": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "window_mins": {
+          "description": "The window's length when the provider names it. Older hosts omit it.",
           "format": "int64",
           "type": [
             "integer",
@@ -3712,6 +3757,26 @@
           "type": "string"
         }
       ]
+    },
+    "ResetCredits": {
+      "description": "Free full resets of the rate limits that Codex reports for the account.",
+      "properties": {
+        "available": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "next_expires_at": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "available"
+      ],
+      "type": "object"
     },
     "Result_of_AnyValue_or_string": {
       "oneOf": [
@@ -5278,6 +5343,69 @@
       "required": [
         "type"
       ],
+      "type": "object"
+    },
+    "SubscriptionAccount": {
+      "properties": {
+        "harness": {
+          "description": "The harness executable: `codex`, `claude` or `agy`.",
+          "type": "string"
+        },
+        "observed_at": {
+          "description": "Unix seconds of the newest report. `None` when nothing was reported yet.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "plan": {
+          "description": "The plan as the stock client names it. `None` when it named none.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "problem": {
+          "description": "Why the newest read failed, in words the user can act on.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reset_credits": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ResetCredits"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "windows": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/ReportedWindow"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "harness"
+      ],
+      "type": "object"
+    },
+    "SubscriptionUsage": {
+      "properties": {
+        "accounts": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/SubscriptionAccount"
+          },
+          "type": "array"
+        }
+      },
       "type": "object"
     },
     "Surface": {

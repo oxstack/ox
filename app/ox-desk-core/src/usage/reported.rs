@@ -33,13 +33,18 @@ impl Reporter {
 }
 pub struct WorkerReport(Reporter, Report);
 enum Report {
-    Select,
+    /// The account a process signed in with, and the plan it named, if any.
+    Select(Option<String>),
     Leave,
     Windows(Observation),
 }
 impl WorkerReport {
     pub(crate) fn select(id: Reporter) -> Self {
-        Self(id, Report::Select)
+        Self(id, Report::Select(None))
+    }
+    /// The account and the plan its stock client named at sign-in.
+    pub(crate) fn select_plan(id: Reporter, plan: Option<String>) -> Self {
+        Self(id, Report::Select(plan.filter(|p| !p.trim().is_empty())))
     }
     pub(crate) fn leave(id: Reporter) -> Self {
         Self(id, Report::Leave)
@@ -85,26 +90,43 @@ pub struct ReportedWindow {
     pub status: Option<String>,
     pub resets_at: Option<i64>,
     pub observed_at: i64,
+    /// The window's length when the provider names it. Older hosts omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_mins: Option<i64>,
+    /// The models or allowance a window is limited to, such as `Opus`, when it
+    /// is not the subscription's general limit. Older hosts omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+}
+
+pub(crate) fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
 }
 
 impl ReportedWindow {
-    fn new(
+    pub(crate) fn new(
         label: String,
         used_percent: Option<i64>,
         status: Option<String>,
         resets_at: Option<i64>,
     ) -> Self {
-        let observed_at = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
         Self {
             label,
             used_percent,
             status,
             resets_at,
-            observed_at,
+            observed_at: now(),
+            window_mins: None,
+            scope: None,
         }
+    }
+    pub(crate) fn sized(mut self, window_mins: Option<i64>, scope: Option<String>) -> Self {
+        self.window_mins = window_mins.filter(|m| *m > 0);
+        self.scope = scope.filter(|s| !s.trim().is_empty());
+        self
     }
 }
 
@@ -113,17 +135,31 @@ pub(crate) struct Observation {
     at: u64,
     complete: bool,
     buckets: BTreeMap<String, Vec<ReportedWindow>>,
+    plan: Option<String>,
+    reset_credits: Option<super::overview::ResetCredits>,
 }
 
 impl Observation {
-    pub(super) fn codex<'a>(
+    pub(crate) fn codex<'a>(
         at: u64,
         complete: bool,
         buckets: impl Iterator<Item = (&'a String, &'a Limits)>,
+        reset_credits: Option<super::overview::ResetCredits>,
     ) -> Self {
+        let mut plan = None;
         let buckets = buckets
             .map(|(id, limits)| {
+                if plan.is_none() {
+                    plan = limits
+                        .plan_type
+                        .as_deref()
+                        .filter(|p| !p.is_empty() && *p != "unknown")
+                        .map(super::overview::codex_plan_name);
+                }
                 let name = limits.limit_name.as_deref().unwrap_or(id);
+                // The subscription's own bucket is its general limit; any other is a
+                // model's allowance, named the way Codex names it.
+                let scope = (id != "codex").then(|| name.to_owned());
                 let windows = limits
                     .windows()
                     .filter(|w| w.used_percent >= 0)
@@ -135,6 +171,7 @@ impl Observation {
                             _ => name.to_owned(),
                         };
                         ReportedWindow::new(label, Some(w.used_percent), None, w.resets_at)
+                            .sized(w.window_duration_mins, scope.clone())
                     })
                     .collect();
                 (id.clone(), windows)
@@ -144,6 +181,20 @@ impl Observation {
             at,
             complete,
             buckets,
+            plan,
+            reset_credits,
+        }
+    }
+
+    /// A complete read from a stock client's own usage command, which replaces
+    /// every window the account had.
+    pub(crate) fn complete(at: u64, buckets: BTreeMap<String, Vec<ReportedWindow>>) -> Self {
+        Self {
+            at,
+            complete: true,
+            buckets,
+            plan: None,
+            reset_credits: None,
         }
     }
 
@@ -156,16 +207,20 @@ impl Observation {
             .utilization
             .filter(|u| u.is_finite() && *u >= 0.)
             .map(|u| (100. * u).round() as i64);
+        let (window_mins, scope) = super::overview::claude_window(&id);
         let window = ReportedWindow::new(
             label,
             used,
             Some(info.status.replace('_', " ")),
             info.resets_at,
-        );
+        )
+        .sized(window_mins, scope);
         Self {
             at: next_sequence(),
             complete: false,
             buckets: BTreeMap::from([(id, vec![window])]),
+            plan: None,
+            reset_credits: None,
         }
     }
 }
@@ -184,6 +239,12 @@ struct Account {
     reporter: Option<Reporter>,
     last_read: Option<u64>,
     buckets: BTreeMap<String, (u64, Vec<ReportedWindow>)>,
+    plan: Option<String>,
+    reset_credits: Option<super::overview::ResetCredits>,
+    /// Unix seconds of the newest report of any window.
+    observed_at: Option<i64>,
+    /// Why the newest read of this account failed. A later report clears it.
+    problem: Option<String>,
 }
 #[derive(Default)]
 pub struct ReportedLimits {
@@ -201,12 +262,15 @@ impl ReportedLimits {
             .or_default();
         let WorkerReport(source, change) = report;
         let observation = match change {
-            Report::Select => {
+            Report::Select(plan) => {
                 if account.reporter != Some(source) {
                     *account = Account {
                         reporter: Some(source),
                         ..Default::default()
                     };
+                }
+                if plan.is_some() {
+                    account.plan = plan;
                 }
                 return;
             }
@@ -220,9 +284,15 @@ impl ReportedLimits {
         if account.last_read.is_some_and(|t| t > observation.at) {
             return;
         }
+        account.observed_at = Some(now());
+        account.problem = None;
+        if observation.plan.is_some() {
+            account.plan = observation.plan;
+        }
         if observation.complete {
             account.last_read = Some(observation.at);
             account.buckets.retain(|_, (at, _)| *at > observation.at);
+            account.reset_credits = observation.reset_credits;
         }
         for (key, windows) in observation.buckets {
             if account
@@ -233,6 +303,72 @@ impl ReportedLimits {
                 account.buckets.insert(key, (observation.at, windows));
             }
         }
+    }
+
+    /// A read from a stock client's usage command that carries no account
+    /// identity of its own: it replaces what the harness last reported.
+    pub(crate) fn replace(
+        &mut self,
+        harness: &str,
+        plan: Option<String>,
+        observation: Observation,
+    ) {
+        let account = self.accounts.entry(harness.into()).or_default();
+        let plan = plan.or_else(|| account.plan.take());
+        *account = Account {
+            observed_at: Some(now()),
+            plan,
+            last_read: Some(observation.at),
+            buckets: observation
+                .buckets
+                .into_iter()
+                .map(|(key, windows)| (key, (observation.at, windows)))
+                .collect(),
+            ..Default::default()
+        };
+    }
+
+    /// Keep the last known windows and say why they could not be read again.
+    pub(crate) fn failed(&mut self, harness: &str, problem: String) {
+        self.accounts.entry(harness.into()).or_default().problem = Some(problem);
+    }
+
+    /// Every subscription harness installed on the host, with what it last
+    /// reported. Windows past their reset stay, so a reader can say the number
+    /// is no longer current instead of dropping the row.
+    pub fn overview(&self, installed: &[&str]) -> super::overview::SubscriptionUsage {
+        use super::overview::HARNESSES;
+        let mut harnesses: Vec<&str> = HARNESSES
+            .iter()
+            .copied()
+            .filter(|h| installed.contains(h) || self.accounts.contains_key(*h))
+            .collect();
+        harnesses.extend(
+            self.accounts
+                .keys()
+                .map(String::as_str)
+                .filter(|h| !HARNESSES.contains(h)),
+        );
+        let accounts = harnesses
+            .into_iter()
+            .map(|harness| {
+                let account = self.accounts.get(harness);
+                super::overview::SubscriptionAccount {
+                    harness: harness.to_owned(),
+                    plan: account.and_then(|a| a.plan.clone()),
+                    windows: account
+                        .into_iter()
+                        .flat_map(|a| a.buckets.values())
+                        .flat_map(|(_, w)| w)
+                        .cloned()
+                        .collect(),
+                    reset_credits: account.and_then(|a| a.reset_credits.clone()),
+                    observed_at: account.and_then(|a| a.observed_at),
+                    problem: account.and_then(|a| a.problem.clone()),
+                }
+            })
+            .collect();
+        super::overview::SubscriptionUsage { accounts }
     }
 
     pub fn current(&self, now: i64) -> BTreeMap<String, Vec<ReportedWindow>> {
@@ -279,11 +415,21 @@ mod tests {
         let read_started = next_sequence();
         record(
             &Route::CODEX_SUBSCRIPTION,
-            Observation::codex(next_sequence(), false, std::iter::once((&id, &bucket(80)))),
+            Observation::codex(
+                next_sequence(),
+                false,
+                std::iter::once((&id, &bucket(80))),
+                None,
+            ),
         );
         record(
             &Route::CODEX_SUBSCRIPTION,
-            Observation::codex(read_started, true, std::iter::once((&id, &bucket(10)))),
+            Observation::codex(
+                read_started,
+                true,
+                std::iter::once((&id, &bucket(10))),
+                None,
+            ),
         );
         let frame = json!({"type":"rate_limit_event","session_id":"native","rate_limit_info":{
             "status":"allowed_warning","rateLimitType":"five_hour","resetsAt":300,"utilization":0.91
@@ -316,7 +462,12 @@ mod tests {
             &Route::CODEX_SUBSCRIPTION,
             WorkerReport::windows(
                 source,
-                Observation::codex(next_sequence(), false, std::iter::once((&id, &bucket(90)))),
+                Observation::codex(
+                    next_sequence(),
+                    false,
+                    std::iter::once((&id, &bucket(90))),
+                    None,
+                ),
             ),
         );
         assert!(!cache.current(100).contains_key("codex"));

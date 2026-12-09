@@ -14,20 +14,24 @@ pub fn is_fresh(modified: SystemTime, now: SystemTime) -> bool {
 /// Session ids named on the command line of any running `claude` process. One pass
 /// over /proc; other platforms report nothing and rely on the journal's age.
 pub fn ids_in_processes() -> HashSet<String> {
-    let mut ids = HashSet::new();
     #[cfg(target_os = "linux")]
-    if let Ok(entries) = std::fs::read_dir("/proc") {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            if !name.as_encoded_bytes().iter().all(u8::is_ascii_digit) {
-                continue;
-            }
-            if let Ok(raw) = std::fs::read(entry.path().join("cmdline")) {
-                ids.extend(cmdline_ids(&raw));
+    {
+        let mut ids = HashSet::new();
+        if let Ok(entries) = std::fs::read_dir("/proc") {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if !name.as_encoded_bytes().iter().all(u8::is_ascii_digit) {
+                    continue;
+                }
+                if let Ok(raw) = std::fs::read(entry.path().join("cmdline")) {
+                    ids.extend(cmdline_ids(&raw));
+                }
             }
         }
+        ids
     }
-    ids
+    #[cfg(not(target_os = "linux"))]
+    HashSet::new()
 }
 
 /// Whether a registered pid is still running.

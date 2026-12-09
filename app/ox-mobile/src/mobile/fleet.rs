@@ -12,6 +12,7 @@ use gpui_component::Disableable as _;
 use ox_desk_core::{
     host_protocol::HostResources,
     routines::{RoutineRequest, RoutineResponse, RoutineRun, RoutineStatus},
+    usage::overview::{self, SubscriptionUsage},
 };
 use ox_host_web::{
     client::{self, PairedClient},
@@ -37,6 +38,8 @@ const POLL: Duration = Duration::from_secs(30);
 #[derive(Default)]
 pub(super) struct Fleet {
     hosts: HashMap<String, Reading>,
+    /// Hosts whose subscription usage a person asked to read again.
+    refreshing: std::collections::HashSet<String>,
     watches: Vec<Task<()>>,
     home_routines: Option<(u64, RoutineResponse)>,
     home_watch: Option<Task<()>>,
@@ -70,6 +73,9 @@ struct Details {
     activity: Option<ActivityCounts>,
     links: Vec<String>,
     routines: Option<RoutineResponse>,
+    /// The host's subscription overview, and whether the host was too old to
+    /// give more than its bare limit windows.
+    usage: Option<(SubscriptionUsage, bool)>,
 }
 
 #[derive(Deserialize)]
@@ -99,6 +105,7 @@ fn details(client: &PairedClient) -> Details {
         return Details::default();
     };
     let activity = remote::fleet_activity(client).ok();
+    let usage = remote::subscription_usage(client, false).ok();
     runtime.block_on(async {
         let links = client
             .settings(json!({"action": "worker_links"}))
@@ -113,6 +120,7 @@ fn details(client: &PairedClient) -> Details {
             activity,
             links,
             routines,
+            usage,
         }
     })
 }
@@ -305,10 +313,15 @@ impl Mobile {
                             break;
                         };
                         if let Ok((client, _)) = result {
-                            let latest = executor.spawn(async move { details(&client) }).await;
+                            let mut latest = executor.spawn(async move { details(&client) }).await;
                             if view
                                 .update_in(cx, |app, _, cx| {
                                     if let Some(reading) = app.fleet.hosts.get_mut(&pairing) {
+                                        // A failed read keeps the last overview; each row
+                                        // says how old its numbers are.
+                                        if latest.usage.is_none() {
+                                            latest.usage = reading.details.usage.take();
+                                        }
                                         reading.details = latest;
                                     }
                                     cx.notify();
@@ -504,6 +517,93 @@ impl Mobile {
         rows
     }
 
+    /// Read a host's subscription usage again now, as far as the host allows.
+    fn refresh_fleet_usage(
+        &mut self,
+        pairing: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.fleet.refreshing.insert(pairing.clone()) {
+            return;
+        }
+        cx.notify();
+        let executor = cx.background_executor().clone();
+        cx.spawn_in(window, async move |view, cx| {
+            let key = pairing.clone();
+            let result = executor
+                .spawn(async move {
+                    let client = remote::paired_read_client(&key)?;
+                    remote::subscription_usage(&client, true)
+                })
+                .await;
+            let _ = view.update_in(cx, |app, _, cx| {
+                app.fleet.refreshing.remove(&pairing);
+                if let Ok(usage) = result {
+                    app.fleet.hosts.entry(pairing).or_default().details.usage = Some(usage);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Each subscription the host's harnesses are signed in to: its plan, each
+    /// limit window's share used and time to reset, and how current that is.
+    pub(super) fn fleet_host_usage(
+        &self,
+        pairing: &str,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let (usage, legacy) = self.fleet.hosts.get(pairing)?.details.usage.as_ref()?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs() as i64);
+        let accounts = overview::view(usage, now);
+        if accounts.is_empty() && !legacy {
+            return None;
+        }
+        let palette = Palette::get(cx);
+        let refreshing = self.fleet.refreshing.contains(pairing);
+        let mut section = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .pt_2()
+            .border_t_1()
+            .border_color(rgb(palette.line))
+            .child(arcade::eyebrow(palette, Tone::Accent, "SUBSCRIPTIONS", cx));
+        if *legacy {
+            section = section.child(note(
+                "Update OX on this host to see plans and refresh limits.",
+                palette,
+            ));
+        }
+        for (account_index, account) in accounts.into_iter().enumerate() {
+            section = section.child(usage_account(palette, index, account_index, account, cx));
+        }
+        let pairing = pairing.to_owned();
+        Some(
+            section.child(
+                div().flex().flex_wrap().gap_2().child(
+                    button(
+                        ("fleet-usage-refresh", index),
+                        if refreshing {
+                            "Reading usage…"
+                        } else {
+                            "Refresh usage"
+                        },
+                    )
+                    .disabled(self.busy || refreshing || *legacy)
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        app.refresh_fleet_usage(pairing.clone(), window, cx)
+                    })),
+                ),
+            ),
+        )
+    }
+
     pub(super) fn fleet_current_host_actions(&self, cx: &mut Context<Self>) -> Option<Div> {
         self.client.as_ref()?;
         let palette = Palette::get(cx);
@@ -538,6 +638,95 @@ fn routine_failure(status: RoutineStatus) -> &'static str {
     } else {
         "Failed"
     }
+}
+
+fn usage_account(
+    palette: Palette,
+    host: usize,
+    index: usize,
+    account: overview::AccountView,
+    cx: &App,
+) -> Div {
+    let mono = gpui_component::ActiveTheme::theme(cx)
+        .mono_font_family
+        .clone();
+    let mut card = div().flex().flex_col().gap_1().child(
+        div()
+            .flex()
+            .flex_wrap()
+            .items_baseline()
+            .gap_2()
+            .min_w_0()
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(account.title),
+            )
+            .when_some(account.plan, |row, plan| {
+                row.child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(rgb(palette.muted))
+                        .child(plan),
+                )
+            }),
+    );
+    for (w, window) in account.windows.into_iter().enumerate() {
+        let tone = if window.warn {
+            palette.warning
+        } else {
+            palette.accent
+        };
+        card = card
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .child(window.label),
+                    )
+                    .child(
+                        div()
+                            .font_family(mono.clone())
+                            .text_sm()
+                            .text_color(rgb(if window.warn {
+                                palette.warning
+                            } else {
+                                palette.fg
+                            }))
+                            .child(window.amount),
+                    ),
+            )
+            .when_some(window.fraction, |card, fraction| {
+                card.child(
+                    gpui_component::progress::Progress::new(gpui::SharedString::from(format!(
+                        "fleet-usage-{host}-{index}-{w}"
+                    )))
+                    .color(rgb(tone))
+                    .value(100. * fraction),
+                )
+            })
+            .child(note(window.reset, palette).text_xs());
+    }
+    card.when_some(account.credits, |card, credits| {
+        card.child(note(credits, palette).text_xs())
+    })
+    .child(
+        note(account.status, palette)
+            .text_xs()
+            .when(account.stale, |status| {
+                status.text_color(rgb(palette.warning))
+            }),
+    )
 }
 
 fn note(text: impl Into<gpui::SharedString>, palette: Palette) -> Div {

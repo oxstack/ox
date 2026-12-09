@@ -309,6 +309,32 @@ impl HostLink {
     pub(crate) fn host_info(&self) -> io::Result<Option<ox_desk_core::host_protocol::HostInfo>> {
         self.handshake_with_host().map(|(_, host)| host)
     }
+    /// The host's subscription usage overview. A host that lists the capability reads
+    /// the stock clients again first when its last read is old enough (`force`: a person
+    /// asked). An older host gives only the bare windows it publishes; the flag says so.
+    pub(crate) fn subscription_usage(
+        &self,
+        force: bool,
+    ) -> io::Result<(ox_desk_core::usage::overview::SubscriptionUsage, bool)> {
+        use ox_desk_core::usage::overview;
+        let ((mut input, mut socket, caps, _), host) = self.handshake_with_host()?;
+        if !caps.iter().any(|c| c == overview::CAPABILITY) {
+            let limits = host.map(|h| h.subscription_limits).unwrap_or_default();
+            return Ok((overview::from_limits(&limits), true));
+        }
+        write_frame(&mut socket, &Client::RefreshSubscriptionUsage { force })?;
+        // A read asks each stock client in turn, which the host bounds at 25 s.
+        socket.set_read_timeout(Some(Duration::from_secs(45)))?;
+        loop {
+            match read_frame(&mut input)? {
+                Server::HostStatus { host } => {
+                    return Ok((host.subscription_usage.unwrap_or_default(), false));
+                }
+                Server::Error { message, .. } => return Err(io::Error::other(message)),
+                _ => {}
+            }
+        }
+    }
     fn handshake_with_host(
         &self,
     ) -> io::Result<(StreamHello, Option<ox_desk_core::host_protocol::HostInfo>)> {
