@@ -42,7 +42,7 @@ def parent_inventory(env, project, host_id):
                 frames.flush()
                 return json.loads(frames.readline())
 
-            hello = request({"type": "hello", "version": 7})
+            hello = request({"type": "hello", "version": 10})
             assert "worker_inventory" in hello["capabilities"]
             reply = request({"type": "worker_call", "id": "inventory",
                              "caller": {"project": str(project), "runtime": "codex",

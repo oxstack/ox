@@ -15,7 +15,7 @@ from host_fixture import session_host
 
 
 # The protocol these fixtures speak: `VERSION` in app/ox-desk-core/src/host_protocol.rs.
-PROTOCOL = 7
+PROTOCOL = 10
 
 
 def restore(item):

@@ -14,7 +14,7 @@ use serde_json::Value;
 
 /// From this version timeline items go out in the slim form described in this module,
 /// and whole timelines as their tail.
-pub const SLIM_ITEMS_VERSION: u32 = 8;
+pub const SLIM_ITEMS_VERSION: u32 = 10;
 
 const COMMAND: &str = "CommandExecution";
 const AGGREGATED_OUTPUT: &str = "aggregated_output";
