@@ -9,7 +9,7 @@ use gpui::ClipboardItem;
 use gpui::{
     AppContext as _, Context, IntoElement, ParentElement as _, Styled as _, Task, Window, div, rgb,
 };
-use gpui_component::{Disableable as _, switch::Switch};
+use gpui_component::{Disableable as _, Selectable as _, switch::Switch};
 use ox_host_web::client::{self, PairedClient};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -20,9 +20,10 @@ pub(super) struct State {
     expiry: Option<Task<()>>,
     code: Option<PairingCode>,
     notice: Option<&'static str>,
-    /// What the next invitation grants besides the device link.
+    /// Who the next invitation is for: another OX host, or a desktop or phone.
+    host: bool,
+    /// What a device invitation adds. A host never receives terminal access.
     terminal: bool,
-    worker: bool,
 }
 
 impl State {
@@ -81,7 +82,8 @@ fn create(app: &mut Mobile, owner: Owner, window: &mut Window, cx: &mut Context<
         .snapshot
         .as_ref()
         .is_some_and(super::Reply::this_has_terminal);
-    let (terminal, worker) = (state.terminal && this_has_terminal, state.worker);
+    let (terminal, worker) =
+        crate::device_invitation::asked(state.host, state.terminal, this_has_terminal);
     state.notice = None;
     let request = cx.background_spawn(async move {
         client::runtime()
@@ -121,7 +123,7 @@ fn create(app: &mut Mobile, owner: Owner, window: &mut Window, cx: &mut Context<
                         cx.background_executor().timer(pause).await;
                     }
                 }));
-            } else if state.terminal {
+            } else if state.terminal && !state.host {
                 state.notice = Some(
                     "Could not create a pairing code on this host. Only a device with terminal access can pass it on.",
                 );
@@ -232,7 +234,35 @@ pub(super) fn controls(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoEleme
             .snapshot
             .as_ref()
             .is_some_and(super::Reply::this_has_terminal);
-        if this_has_terminal {
+        card = card
+            .child(arcade::eyebrow(p, Tone::Accent, "THIS CODE IS FOR", cx))
+            .child(div().flex().flex_wrap().gap_2().children(
+                [("A desktop or phone", false), ("Another OX host", true)]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (label, host))| {
+                        button(("pairing-audience", index), label)
+                            .selected(state.host == host)
+                            .disabled(locked)
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                app.devices.invitation.host = host;
+                                cx.notify();
+                            }))
+                    }),
+            ))
+            .child(div().text_xs().text_color(rgb(p.muted)).child(if state.host {
+                "Always included: agents on that host start workers here, and the desktop on that machine opens sessions on this host."
+            } else {
+                "Always included: open and run sessions on this host."
+            }));
+        if state.host {
+            card = card.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(p.muted))
+                    .child("A host never receives terminal access. To give that machine's desktop a terminal, allow it under Paired devices after it pairs."),
+            );
+        } else if this_has_terminal {
             card = card.child(
                 div()
                     .flex()
@@ -240,7 +270,7 @@ pub(super) fn controls(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoEleme
                     .min_h(gpui::px(arcade::TOUCH_TARGET))
                     .child(
                         Switch::new("pairing-grants-terminal")
-                            .label("Allow terminal access on this host")
+                            .label("Optional: allow terminal access on this host")
                             .checked(state.terminal)
                             .disabled(locked)
                             .on_change(cx.listener(|app, on: &bool, _, cx| {
@@ -257,22 +287,6 @@ pub(super) fn controls(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoEleme
                     .child("This phone does not hold terminal access on this host, so new pairing codes cannot grant terminal access."),
             );
         }
-        card = card.child(
-            div()
-                .flex()
-                .items_center()
-                .min_h(gpui::px(arcade::TOUCH_TARGET))
-                .child(
-                    Switch::new("pairing-grants-worker")
-                        .label("Allow it to run workers here (for another OX host)")
-                        .checked(state.worker)
-                        .disabled(locked)
-                        .on_change(cx.listener(|app, on: &bool, _, cx| {
-                            app.devices.invitation.worker = *on;
-                            cx.notify();
-                        })),
-                ),
-        );
         card = card.child(
             button(
                 "create-pairing-code",
