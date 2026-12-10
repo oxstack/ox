@@ -113,7 +113,7 @@ To rehearse the dispatcher without starting production CI, run **Nightly release
 
 ## Screenshots for UI changes
 
-A pull request that changes what OX Desktop or OX Mobile shows puts screenshots of each changed screen in its description: **before** from `main` and **after** from the pull request's head. Say which screens and platforms were captured and which were not, and why. None of these captures use your own screen.
+A pull request that changes what OX Desktop or OX Mobile shows makes the result visible in its description. Screenshots of each changed screen are the best way: **before** from `main` and **after** from the pull request's head. When a capture is costly, for example a screen that needs a signed-in account or fixture data `main` does not have, a mockup or a short description of what moved where is enough. Screenshots are not required to merge. Say which screens and platforms were captured and which were not. None of these captures use your own screen.
 
 ### OX Mobile: from CI
 
@@ -135,7 +135,7 @@ python3 app/ci/pr_screenshots.py fetch "$(gh pr view <pr> --json headRefOid --jq
 
 `main`'s push run builds only the iPhone app. Its merge queue run of the same commit also has Android, and `fetch` takes each platform from the newest run of the commit that kept it. Artifacts expire, so publish the images you use (below).
 
-When a changed screen has no capture, add a launch mode with fixture data in the same pull request, as `--arcade-gallery=<scene>` does, or a step in `paired_terminal.py`, and capture it in the existing launch check. `main` has no such mode yet, so that screen has no before image: say so and show the nearest screen `main` does capture. On a machine with `/dev/kvm` and the Android SDK, `check-android-relaunch.sh` takes the same Android screenshots locally. Without KVM, use CI.
+When a changed screen has no capture and you want one, add a launch mode with fixture data in the same pull request, as `--arcade-gallery=<scene>` does, or a step in `paired_terminal.py`, and capture it in the existing launch check. `main` has no such mode yet, so that screen has no before image: say so and show the nearest screen `main` does capture. On a machine with `/dev/kvm` and the Android SDK, `check-android-relaunch.sh` takes the same Android screenshots locally. Without KVM, use CI.
 
 ### OX Desktop: in a private compositor
 
