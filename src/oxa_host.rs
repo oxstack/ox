@@ -4,15 +4,19 @@ use crate::{
     CodeoxConfig, MAX_REQUEST_BYTES, RelayBody, RelayError, Routes, SecretKey, catalog,
     error_response, provider, read_bounded, responses_response, serve_requests, upstream_client,
 };
-use hyper::{Method, Request, Response, StatusCode, body::Incoming, header::AUTHORIZATION};
+use hyper::{
+    Method, Request, Response, StatusCode,
+    body::Incoming,
+    header::{AUTHORIZATION, HeaderMap, HeaderValue},
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     fs, io,
-    io::{BufRead, BufReader, Read},
+    io::{BufRead, BufReader, Read, Write},
     net::Ipv4Addr,
     os::fd::{AsFd, AsRawFd},
-    os::unix::fs::MetadataExt,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
@@ -31,6 +35,7 @@ struct Launch {
     #[serde(default)]
     resume: bool,
     model: String,
+    reasoning_effort: Option<String>,
     access: Access,
 }
 
@@ -46,10 +51,76 @@ struct Route {
     token: String,
     alias: String,
     upstream_model: String,
+    reasoning: provider::ReasoningPolicy,
+    session_hint: HeaderValue,
     vendor: provider::Vendor,
     key: SecretKey,
     client: reqwest::Client,
     secrets: Arc<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq, serde::Serialize)]
+struct SessionRoute {
+    project: PathBuf,
+    alias: String,
+    provider: String,
+    endpoint: String,
+    wire: String,
+    model: String,
+}
+
+fn bind_session(launch: &Launch, route: &SessionRoute) -> Result<HeaderValue, RelayError> {
+    if launch.session_id.is_empty()
+        || launch.session_id.len() > 128
+        || !launch
+            .session_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Err("invalid Oxa session ID".into());
+    }
+    let path = launch
+        .state_dir
+        .join(format!("route-{}.json", launch.session_id));
+    let read = || {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)?;
+        serde_json::from_reader(file.take(64 * 1024)).map_err(io::Error::other)
+    };
+    let stored: Option<SessionRoute> = match read() {
+        Ok(record) => Some(record),
+        Err(error) if error.kind() == io::ErrorKind::NotFound && !launch.resume => {
+            let mut file = tempfile::NamedTempFile::new_in(&launch.state_dir)?;
+            serde_json::to_writer(file.as_file_mut(), route)?;
+            file.flush()?;
+            file.as_file().sync_all()?;
+            match file.persist_noclobber(&path) {
+                Ok(_) => {
+                    fs::File::open(&launch.state_dir)?.sync_all()?;
+                    None
+                }
+                Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => Some(read()?),
+                Err(error) => return Err(error.error.into()),
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(
+                "Oxa cannot verify the saved session's provider route; start a new session".into(),
+            );
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if stored.as_ref().is_some_and(|stored| stored != route) {
+        return Err(
+            "Oxa cannot reopen the saved session because its provider route or project changed"
+                .into(),
+        );
+    }
+    let scope = serde_json::to_vec(&(&launch.state_dir, &launch.session_id))?;
+    let digest = ring::digest::digest(&ring::digest::SHA256, &scope);
+    Ok(HeaderValue::from_str(&hex::encode(digest.as_ref()))?)
 }
 
 pub async fn run(home: &Path) -> Result<u8, RelayError> {
@@ -93,6 +164,17 @@ pub async fn run(home: &Path) -> Result<u8, RelayError> {
     let key = vendor
         .api_key(&|name| saved.get(name))
         .ok_or_else(|| vendor.unavailable_reason())?;
+    let session_hint = bind_session(
+        &launch,
+        &SessionRoute {
+            project: std::env::current_dir()?.canonicalize()?,
+            alias: launch.model.clone(),
+            provider: vendor.key.clone(),
+            endpoint: vendor.endpoint().to_string(),
+            wire: selected.wire.as_str().into(),
+            model: selected.upstream_model.clone(),
+        },
+    )?;
     let spec = specs[selected.vendor]
         .iter()
         .find(|model| model.id == selected.upstream_model);
@@ -109,15 +191,14 @@ pub async fn run(home: &Path) -> Result<u8, RelayError> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let token = crate::random_token()?;
     let endpoint = format!("http://{}/v1", listener.local_addr()?);
-    let route = Arc::new(Route {
-        secrets: Arc::new(vec![key.expose().to_owned(), token.clone()]),
-        token: format!("Bearer {token}"),
-        alias: launch.model.clone(),
-        upstream_model: selected.upstream_model,
-        vendor: vendor.clone(),
-        key,
-        client: upstream_client()?,
-    });
+    let reasoning_effort = launch
+        .reasoning_effort
+        .as_ref()
+        .or(selected.reasoning.default.as_ref());
+    let reasoning = vendor.chat.reasoning_effort == provider::ReasoningEffortPolicy::Forward
+        && (reasoning_effort.is_some()
+            || !selected.reasoning.supported.is_empty()
+            || selected.reasoning.mandatory);
     let boot = json!({
         "protocol": launch.protocol,
         "stateDir": launch.state_dir,
@@ -131,8 +212,19 @@ pub async fn run(home: &Path) -> Result<u8, RelayError> {
         "maxOutput": max_output,
         "remote": vendor.base_url.scheme() == "https",
         "images": spec.is_some_and(|model| model.input_modalities.iter().any(|value| value == "image")),
-        "reasoning": vendor.chat.reasoning_effort == provider::ReasoningEffortPolicy::Forward
-            && !selected.reasoning.supported.is_empty(),
+        "reasoning": reasoning,
+        "reasoningEffort": reasoning_effort,
+    });
+    let route = Arc::new(Route {
+        secrets: Arc::new(vec![key.expose().to_owned(), token.clone()]),
+        token: format!("Bearer {token}"),
+        alias: launch.model.clone(),
+        upstream_model: selected.upstream_model,
+        reasoning: selected.reasoning,
+        session_hint,
+        vendor: vendor.clone(),
+        key,
+        client: upstream_client()?,
     });
     let mut command = Command::new(runner);
     command.stdin(Stdio::piped()).kill_on_drop(true);
@@ -202,26 +294,7 @@ impl Route {
                 "expected streaming for the assigned Oxa model",
             );
         }
-        let body = payload
-            .as_object_mut()
-            .expect("validated model field requires an object");
-        body.insert("model".into(), json!(self.upstream_model));
-        if self.vendor.chat.max_tokens_field == provider::MaxTokensField::MaxCompletionTokens
-            && let Some(limit) = body.remove("max_tokens")
-        {
-            body.insert("max_completion_tokens".into(), limit);
-        }
-        if !self.vendor.chat.include_stream_usage {
-            body.remove("stream_options");
-        }
-        if self.vendor.chat.reasoning_effort == provider::ReasoningEffortPolicy::Drop {
-            body.remove("reasoning_effort");
-        }
-        self.vendor.add_cache_hints(&mut payload);
-        let Ok(headers) = self
-            .vendor
-            .inference_headers(&self.key, Some(&parts.headers))
-        else {
+        let Ok(headers) = self.prepare_request(&mut payload, &parts.headers) else {
             return error_response(
                 StatusCode::BAD_GATEWAY,
                 "could not authenticate the assigned provider",
@@ -238,5 +311,117 @@ impl Route {
             Ok(response) => responses_response(response, &self.secrets).await,
             Err(_) => error_response(StatusCode::BAD_GATEWAY, "inference request failed"),
         }
+    }
+
+    fn prepare_request(
+        &self,
+        payload: &mut Value,
+        incoming: &HeaderMap,
+    ) -> Result<HeaderMap, RelayError> {
+        let body = payload
+            .as_object_mut()
+            .ok_or("expected a Chat Completions request object")?;
+        body.insert("model".into(), json!(self.upstream_model));
+        if self.vendor.chat.max_tokens_field == provider::MaxTokensField::MaxCompletionTokens
+            && let Some(limit) = body.remove("max_tokens")
+        {
+            body.insert("max_completion_tokens".into(), limit);
+        }
+        if !self.vendor.chat.include_stream_usage {
+            body.remove("stream_options");
+        }
+        let effort = body.remove("reasoning_effort");
+        if self.vendor.chat.reasoning_effort == provider::ReasoningEffortPolicy::Forward
+            && let Some(effort) = effort
+        {
+            let mut reasoning = json!({"reasoning": {"effort": effort}});
+            self.reasoning.normalize_responses(&mut reasoning);
+            if let Some(effort) = reasoning["reasoning"]["effort"].as_str() {
+                body.insert("reasoning_effort".into(), json!(effort));
+            }
+        }
+        if self.vendor.chat.developer_role == provider::DeveloperRole::Developer
+            && let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut)
+        {
+            for message in messages {
+                if message["role"].as_str() == Some("system") {
+                    message["role"] = json!("developer");
+                }
+            }
+        }
+        let mut identity = HeaderMap::new();
+        identity.insert("x-session-id", self.session_hint.clone());
+        let router_session = self
+            .vendor
+            .openrouter_session_id(&self.key, Some(&identity), payload);
+        self.vendor
+            .prepare_openrouter_request(payload, router_session.as_deref());
+        self.vendor.add_cache_hints(payload);
+        let mut headers = self.vendor.inference_headers(&self.key, Some(&identity))?;
+        if let Some(key) = incoming.get("idempotency-key") {
+            headers.insert("idempotency-key", key.clone());
+        }
+        Ok(headers)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn managed_chat_preserves_provider_preferences_and_scoped_affinity() {
+        let mut config = CodeoxConfig::load_from_str(
+            r#"
+[providers.openrouter]
+base_url = "https://openrouter.ai/api/v1"
+wire_api = "chat_completions"
+env_key = "OPENROUTER_API_KEY"
+chat_reasoning_effort = "forward"
+
+[providers.openrouter.provider]
+data_collection = "deny"
+zdr = true
+only = ["anthropic"]
+"#,
+        )
+        .unwrap();
+        let mut route = Route {
+            token: String::new(),
+            alias: "openrouter/test".into(),
+            upstream_model: "test".into(),
+            reasoning: provider::ReasoningPolicy::default(),
+            session_hint: HeaderValue::from_static("host-session-one"),
+            vendor: config.vendors.remove(0),
+            key: SecretKey::new("fixture-key".into()),
+            client: upstream_client().unwrap(),
+            secrets: Arc::default(),
+        };
+        let payload = json!({"model": "openrouter/test", "reasoning_effort": "high"});
+        let mut incoming = HeaderMap::new();
+        incoming.insert("idempotency-key", HeaderValue::from_static("retry-id"));
+        incoming.insert(
+            "x-session-id",
+            HeaderValue::from_static("untrusted-override"),
+        );
+        let mut first = payload.clone();
+        let headers = route.prepare_request(&mut first, &incoming).unwrap();
+        assert_eq!(headers["idempotency-key"], "retry-id");
+        assert!(!headers.contains_key("x-session-id"));
+        assert_eq!(first["model"], "test");
+        assert_eq!(first["reasoning_effort"], "high");
+        assert_eq!(first["provider"]["data_collection"], "deny");
+        assert_eq!(first["provider"]["zdr"], true);
+        assert_eq!(first["provider"]["only"], json!(["anthropic"]));
+        assert_eq!(first["cache_control"]["type"], "ephemeral");
+        assert!(first["session_id"].as_str().unwrap().starts_with("ox_"));
+
+        let mut same = payload.clone();
+        route.prepare_request(&mut same, &HeaderMap::new()).unwrap();
+        assert_eq!(first["session_id"], same["session_id"]);
+        route.session_hint = HeaderValue::from_static("host-session-two");
+        let mut different = payload;
+        route.prepare_request(&mut different, &incoming).unwrap();
+        assert_ne!(first["session_id"], different["session_id"]);
     }
 }

@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import socket
 import statistics
 import subprocess
 import tempfile
@@ -16,6 +17,20 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 class Provider(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
+    def setup(self):
+        super().setup()
+        self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+
+    @staticmethod
+    def tool(call_id, name, args):
+        return {
+            "role": "assistant",
+            "tool_calls": [{
+                "index": 0, "id": call_id, "type": "function",
+                "function": {"name": name, "arguments": json.dumps(args)},
+            }],
+        }
+
     def log_message(self, *_):
         pass
 
@@ -26,10 +41,12 @@ class Provider(BaseHTTPRequestHandler):
     def do_POST(self):
         try:
             assert self.path == "/v1/chat/completions", self.path
-            assert self.headers["Authorization"] == "Bearer fixture-key", self.headers
+            assert self.headers["Authorization"] == self.server.expected_auth, self.headers
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             assert body["model"] == "fixture-model", body["model"]
             assert body["stream"] is True
+            assert body.get("reasoning_effort") == self.server.expected_effort, body
+            assert "temperature" not in body, body
             self.server.requests.put((time.monotonic(), body))
             messages = body["messages"]
             last = messages[-1]
@@ -38,19 +55,21 @@ class Provider(BaseHTTPRequestHandler):
                 self.close_connection = True
                 return
             if last["role"] == "user" and last["content"].splitlines()[0] == "read the fixture":
-                delta = {
-                    "role": "assistant",
-                    "tool_calls": [{
-                        "index": 0,
-                        "id": "read-fixture",
-                        "type": "function",
-                        "function": {"name": "read", "arguments": '{"path":"fixture.txt"}'},
-                    }],
-                }
+                delta = self.tool("read-fixture", "read", {"path": "fixture.txt"})
+                finish = "tool_calls"
+            elif last["role"] == "user" and last["content"].splitlines()[0] == "edit and verify":
+                delta = self.tool("write-fixture", "write", {"path": "written.txt", "content": "write succeeded\n"})
+                finish = "tool_calls"
+            elif last.get("tool_call_id") == "write-fixture":
+                delta = self.tool("verify-fixture", "bash", {
+                    "command": 'test "$(cat written.txt)" = "write succeeded" && printf "verified write"',
+                })
                 finish = "tool_calls"
             else:
-                if last["role"] == "tool":
+                if last.get("tool_call_id") == "read-fixture":
                     assert "sandbox tool fixture" in last["content"], last
+                if last.get("tool_call_id") == "verify-fixture":
+                    assert "verified write" in last["content"], last
                 delta = {"role": "assistant", "content": "fixture done"}
                 finish = "stop"
             chunks = [
@@ -74,6 +93,7 @@ class Provider(BaseHTTPRequestHandler):
 class Session:
     def __init__(self, bundle, project, env, launch):
         self.inbox = queue.Queue()
+        self.started_at = time.monotonic()
         self.process = subprocess.Popen(
             [bundle / "ox-host", "--oxa-stdio-v1"],
             cwd=project, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -84,7 +104,9 @@ class Session:
 
     def read(self):
         for line in self.process.stdout:
-            self.inbox.put(json.loads(line))
+            event = json.loads(line)
+            event["_received_at"] = time.monotonic()
+            self.inbox.put(event)
         self.inbox.put(None)
 
     def send(self, record):
@@ -117,6 +139,8 @@ def run(bundle, samples):
             provider.errors = queue.Queue()
             provider.requests = queue.Queue()
             provider.finish_hold = threading.Event()
+            provider.expected_auth = "Bearer fixture-key"
+            provider.expected_effort = "high"
             thread = threading.Thread(target=provider.serve_forever, daemon=True)
             thread.start()
             try:
@@ -145,9 +169,13 @@ base_url = "http://127.0.0.1:{provider.server_port}/v1"
 wire_api = "chat_completions"
 env_key = "OX_FIXTURE_KEY"
 discovery = false
+chat_reasoning_effort = "forward"
 
 [[providers.fixture.models]]
 id = "fixture-model"
+reasoning_efforts = ["low", "high"]
+default_reasoning_effort = "high"
+reasoning_mandatory = true
 ''')
     config.chmod(0o600)
     env = dict(os.environ, HOME=str(home), CODEX_HOME=str(codex), OX_FIXTURE_KEY="fixture-key",
@@ -156,15 +184,14 @@ id = "fixture-model"
               "model": "fixture/fixture-model", "access": "read"}
 
     def start():
-        before = time.monotonic()
         child = Session(bundle, project, env, launch)
         event = child.receive(lambda event: event["type"] == "host_ready")
-        metrics["spawn_to_ready"].append(1000 * (time.monotonic() - before))
-        assert event["sessionId"] == launch["sessionId"] and event["access"] == "read", event
+        metrics["spawn_to_ready"].append(1000 * (event["_received_at"] - child.started_at))
+        assert event["sessionId"] == launch["sessionId"] and event["access"] == launch["access"], event
         assert provider.requests.empty(), "startup contacted the provider"
         return child
 
-    def turn(child, message, label):
+    def turn(child, message, label, tools=()):
         before = time.monotonic()
         child.send({"id": label, "type": "prompt", "message": message})
         try:
@@ -173,23 +200,30 @@ id = "fixture-model"
             raise AssertionError((message, list(child.inbox.queue), list(provider.errors.queue))) from error
         assert body["messages"][-1]["content"].splitlines()[0] == message
         metrics[f"{label}_submit_to_provider"].append(1000 * (first_at - before))
-        if message == "read the fixture":
+        if label == "cold":
+            metrics["cold_spawn_to_provider"].append(1000 * (first_at - child.started_at))
+        if label == "first":
+            assert len(body["messages"][-1]["content"].splitlines()) > 1, "lost the runtime environment note"
+        for name in tools:
             tool = child.receive(lambda event: event["type"] == "tool_execution_end")
-            assert tool["toolName"] == "read" and tool["isError"] is False, tool
+            assert tool["toolName"] == name and tool["isError"] is False, tool
             second_at, following = provider.requests.get(timeout=10)
             assert following["messages"][-1]["role"] == "tool"
             metrics["tool_round_trip"].append(1000 * (second_at - first_at))
+            first_at = second_at
         text = child.receive(lambda event: (
             event["type"] == "message_update"
             and event["assistantMessageEvent"].get("type") == "text_delta"
         ))
         assert text["assistantMessageEvent"]["delta"] == "fixture done"
+        metrics[f"{label}_submit_to_first_text"].append(1000 * (text["_received_at"] - before))
         result = child.receive(lambda event: event["type"] == "agent_settled")
         assert result["result"]["outcome"] == "done", result
+        metrics[f"{label}_submit_to_settled"].append(1000 * (result["_received_at"] - before))
 
     child = start()
     try:
-        turn(child, "read the fixture", "first")
+        turn(child, "read the fixture", "first", ("read",))
         for _ in range(samples):
             turn(child, "/help", "warm")
         child.send({"id": "permission-change", "type": "set_mode", "mode": "workspace"})
@@ -199,12 +233,20 @@ id = "fixture-model"
         child.close()
 
     launch["resume"] = True
+    env["OX_FIXTURE_KEY"] = "fixture-rotated-key"
+    provider.expected_auth = "Bearer fixture-rotated-key"
     child = start()
     try:
         child.send({"id": "history", "type": "get_messages"})
         history = child.receive(lambda event: event.get("id") == "history")
         assert any(row.get("role") == "user" and row["content"].splitlines()[0] == "read the fixture"
                    for row in history["data"]["messages"]), history
+        child.send({"id": "latest", "type": "get_history", "limit": 1})
+        latest = child.receive(lambda event: event.get("id") == "latest")["data"]
+        assert len(latest["messages"]) == 1 and latest["nextBefore"] == latest["messages"][0]["entryId"], latest
+        child.send({"id": "older", "type": "get_history", "limit": 1, "before": latest["nextBefore"]})
+        older = child.receive(lambda event: event.get("id") == "older")["data"]
+        assert len(older["messages"]) == 1 and older["messages"][0]["entryId"] != latest["nextBefore"], older
         turn(child, "continue", "resumed")
         child.send({"id": "hold", "type": "prompt", "message": "hold for stop"})
         provider.requests.get(timeout=10)
@@ -218,14 +260,51 @@ id = "fixture-model"
     finally:
         child.close()
 
+    bound_config = config.read_text()
+    with ThreadingHTTPServer(("127.0.0.1", 0), Provider) as other:
+        def no_request():
+            other.timeout = .2
+            other.handle_request()
+        other.requests = queue.Queue()
+        other.errors = queue.Queue()
+        other.expected_auth = provider.expected_auth
+        other.expected_effort = provider.expected_effort
+        watcher = threading.Thread(target=no_request)
+        watcher.start()
+        try:
+            config.write_text(bound_config.replace(f":{provider.server_port}/", f":{other.server_port}/"))
+            result = subprocess.run(
+                [bundle / "ox-host", "--oxa-stdio-v1"], cwd=project, env=env,
+                input=json.dumps(launch) + "\n"
+                      + json.dumps({"type": "prompt", "message": "another turn"}) + "\n",
+                text=True, capture_output=True, timeout=5,
+            )
+            assert result.returncode != 0 and "provider route or project changed" in result.stderr, result
+            assert not result.stdout
+        finally:
+            watcher.join()
+            config.write_text(bound_config)
+        assert other.requests.empty() and other.errors.empty(), "reopen reached a different endpoint"
+
     launch["resume"] = False
     for index in range(samples):
         launch["sessionId"] = f"fixture-cold-{index}"
+        launch["reasoningEffort"] = "none" if index % 2 == 0 else "low"
+        provider.expected_effort = "high" if index % 2 == 0 else "low"
         child = start()
         try:
             turn(child, "cold start", "cold")
         finally:
             child.close()
+
+    launch.update(sessionId="fixture-edit-and-test", reasoningEffort="high", access="yolo")
+    provider.expected_effort = "high"
+    child = start()
+    try:
+        turn(child, "edit and verify", "edit_and_test", ("write", "bash"))
+        assert (project / "written.txt").read_text() == "write succeeded\n"
+    finally:
+        child.close()
 
 
 if __name__ == "__main__":

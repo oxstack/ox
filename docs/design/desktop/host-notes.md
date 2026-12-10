@@ -8,11 +8,14 @@ The bundled Oxa executable has a private stdio launch path through
 `ox-host --oxa-stdio-v1`. Its caller supplies the selected model alias,
 project working directory, private state directory, session ID and access.
 Ox resolves one configured Chat Completions route and keeps the provider key
-in its loopback relay. The runner uses the resolved model limits without
-requesting a catalog. The packaged fixture in
+in its loopback relay. It binds the saved session to its project, model and
+provider endpoint. Rotating a credential on the same route still allows
+reopen. The runner uses the resolved model limits without requesting a
+catalog. The packaged fixture in
 [`app/tests/host_oxa_session.py`](../../../app/tests/host_oxa_session.py)
-exercises the launch, a streamed tool turn and a reopen. Desktop and Mobile
-route discovery do not advertise this transport yet.
+exercises launch, reasoning, reading, editing, shell verification, cancellation
+and reopen. Desktop and Mobile route discovery do not advertise this transport
+yet.
 
 The native protocol uses newline-delimited JSON on a Unix socket in a private, user-owned directory. The host selects the highest mutually supported protocol version (1 through 4). Antigravity needs version 2 or higher. An OpenCode route needs version 3. From version 4 a client receives only the text a running command printed and only the items of an earlier page; the host sends an older client the whole item or timeline instead. The daemon checks the peer's OS user. A canonical project directory and billing route identify a store. Codex retains a separate app-server for each such boundary. Claude maintains a process per native session. Native clients continue to own login, provider credentials and transcript files. Metadata discovery reads unopened native histories without beginning a turn. An unavailable or unverifiable saved billing route cannot silently become a different route.
 
