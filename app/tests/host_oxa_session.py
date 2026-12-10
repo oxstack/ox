@@ -97,6 +97,15 @@ class Provider(BaseHTTPRequestHandler):
                     "check": "false | cat",
                 })
                 finish = "tool_calls"
+            elif last["role"] == "user" and last["content"].splitlines()[0] == "apply and verify a patch":
+                delta = self.tool("apply-patch", "apply_patch", {
+                    "patch": (
+                        "*** Begin Patch\n*** Update File: fixture.txt\n@@\n-ready\n+patched\n"
+                        "*** Add File: created.txt\n+new file\n*** Delete File: second.txt\n*** End Patch"
+                    ),
+                    "check": 'test "$(cat fixture.txt)" = patched && test -f created.txt && test ! -e second.txt',
+                })
+                finish = "tool_calls"
             elif last["role"] == "user" and last["content"].splitlines()[0] == "verify in workspace":
                 delta = self.tool("workspace-check", "bash", {"command": (
                     'test "$(cat fixture.txt)" = ready && test "$(cat second.txt)" = verified '
@@ -130,6 +139,8 @@ class Provider(BaseHTTPRequestHandler):
                     assert "Verification passed." in last["content"] and "both checks passed" in last["content"], last
                 if last.get("tool_call_id") == "failed-check":
                     assert "Verification failed. The edits were saved." in last["content"], last
+                if last.get("tool_call_id") == "apply-patch":
+                    assert "Verification passed." in last["content"], last
                 delta = {"role": "assistant", "content": "fixture done"}
                 finish = "stop"
             chunks = [
@@ -548,6 +559,10 @@ reasoning_mandatory = true
             turn(child, "preserve test exit", "pipeline", (("bash", True),))
             turn(child, "retain edits after failed verification", "edit_check_failure", (("edit_many", True),))
             assert (project / "second.txt").read_text() == "still saved\n"
+            turn(child, "apply and verify a patch", "apply_patch", ("apply_patch",))
+            assert (project / "fixture.txt").read_text() == "patched\n"
+            assert (project / "created.txt").read_text() == "new file\n"
+            assert not (project / "second.txt").exists()
             assert not (home / "outside").exists()
         else:
             assert not require_workspace_shell, child.ready
