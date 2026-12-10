@@ -319,7 +319,9 @@ class NativeProvider(Provider):
                   if first else [{"type": "message", "id": "msg_fixture",
                                  "content": [{"type": "output_text", "text": "native fixture done"}]}])
         return [{"type": "response.completed", "response": {"output": output, "usage": {
-            "input_tokens": 3084, "input_tokens_details": {"cached_tokens": 0 if first else 3072},
+            "input_tokens": 3084, "input_tokens_details": {
+                "cached_tokens": 0 if first else 3072, "cache_write_tokens": 3072 if first else 0,
+            },
             "output_tokens": 8}}}]
 
 
@@ -363,12 +365,19 @@ id = "fixture-model"
                         event["type"] == "message_end" and event["message"]["role"] == "assistant"))
                     assert answer["type"] == "message_end", (answer, list(server.errors.queue))
                     assert answer["message"]["usage"]["cacheRead"] == 3072, answer
+                    assert answer["message"]["usage"]["cacheWrite"] == 0, answer
+                    assert answer["message"]["usage"]["cacheWriteReported"] is True, answer
+                    assert answer["message"]["usage"]["input"] == 12, answer
                     result = child.receive(lambda event: event["type"] == "agent_settled")
                     assert result["result"]["outcome"] == "done", (result, list(server.errors.queue))
                     child.send({"id": "native-history", "type": "get_messages"})
                     history = child.receive(lambda event: event.get("id") == "native-history")
                     serialized = json.dumps(history)
                     assert NativeProvider.signature not in serialized and NativeProvider.opaque not in serialized
+                    journal = next((state / "sessions" / launch["sessionId"]).rglob("*.jsonl"))
+                    body = [json.loads(line) for line in journal.read_text().splitlines()]
+                    usage = [entry["usage"] for entry in body if entry.get("type") == "usage"]
+                    assert usage[0]["cacheWrite"] == 3072 and usage[0]["cacheWriteReported"] is True, usage
                     if resume and wire == "responses":
                         child.send({"id": "native-truncated", "type": "prompt", "message": "truncate a tool"})
                         cut = child.receive(lambda event: event["type"] in ("tool_execution_start", "agent_settled"))
