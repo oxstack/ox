@@ -16,7 +16,7 @@ use flume::{Receiver, Sender};
 use ox_desk_core::host_protocol::{Client, Server, read_frame, write_frame};
 use std::{
     collections::HashMap,
-    io::{self, BufReader},
+    io::{self, BufRead as _, BufReader},
     net::Shutdown,
     os::unix::net::UnixStream,
     sync::{
@@ -103,9 +103,9 @@ impl<H> ReadLink<H> {
         hello: H,
         timing: Timing,
     ) -> io::Result<Self> {
-        // The reader stops when the socket carries nothing for `idle`. A read
-        // in progress hears a frame at least every `answer`, which is shorter,
-        // so this ends only a socket nobody is using, or one already given up.
+        // The reader stops when the socket carries nothing for `idle` while no
+        // read is waiting. A waiting read has its own, shorter wait for each
+        // frame, so the idle time never cuts one short.
         socket.set_read_timeout(Some(timing.idle))?;
         let waiting: Waiting = Arc::new(Mutex::new(Some(HashMap::new())));
         let reader = Arc::clone(&waiting);
@@ -113,7 +113,34 @@ impl<H> ReadLink<H> {
         thread::Builder::new()
             .name("ox-mobile-read-link".into())
             .spawn(move || {
-                while let Ok(frame) = read_frame(&mut input) {
+                loop {
+                    // Wait for the next frame to start, so an idle timeout
+                    // never drops part of one.
+                    match input.fill_buf() {
+                        Ok([]) => break,
+                        Ok(_) => {}
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                            ) =>
+                        {
+                            // Decided under the lock a new read registers
+                            // under: it either keeps the socket open or finds
+                            // it closed before its request is sent.
+                            let mut waiting = reader.lock().unwrap();
+                            if waiting.as_ref().is_some_and(|waiting| !waiting.is_empty()) {
+                                continue;
+                            }
+                            waiting.take();
+                            break;
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                    let Ok(frame) = read_frame(&mut input) else {
+                        break;
+                    };
                     let Some(id) = answers(&frame).map(str::to_owned) else {
                         if matches!(frame, Server::Error { .. }) {
                             break;
@@ -767,6 +794,25 @@ mod tests {
             }
         });
         assert_eq!(opens.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_read_sent_near_the_end_of_the_idle_time_still_gets_its_answer() {
+        let (socket, input) = host(Duration::from_millis(400));
+        let link = ReadLink::start_with(
+            socket,
+            input,
+            (),
+            Timing {
+                answer: Duration::from_secs(5),
+                max_age: MAX_AGE,
+                idle: Duration::from_millis(300),
+            },
+        )
+        .unwrap();
+        // The answer comes after the idle time has run out with no frame.
+        assert_eq!(list(&link, "slow").unwrap(), "slow");
+        assert!(link.usable());
     }
 
     #[test]
