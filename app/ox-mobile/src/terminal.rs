@@ -23,7 +23,15 @@ use ox_host_web::{
         normalize_keyboard_text, prompt_text,
     },
 };
-use std::{io, ops::Range, path::PathBuf, sync::Arc};
+use std::{
+    io,
+    ops::Range,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use crate::terminal_grid_view as display;
 #[path = "../../common/terminal_input.rs"]
@@ -149,6 +157,8 @@ pub(crate) struct Terminal {
     /// Text to place at the prompt once the shell can take it.
     insert: Option<String>,
     insert_deadline: Option<Task<()>>,
+    /// Set once the user ends the shell, even before it has connected.
+    closing: Arc<AtomicBool>,
     _blur: Subscription,
 }
 
@@ -229,6 +239,7 @@ impl Terminal {
 
     /// End the host's process. A project shell otherwise outlives this view.
     pub(crate) fn end(&mut self) {
+        self.closing.store(true, Ordering::Relaxed);
         if let Some(operator) = &self.operator {
             let _ = operator.close();
         }
@@ -252,10 +263,14 @@ impl Terminal {
             return;
         };
         self.insert_deadline = None;
-        if bracketed || !text.contains('\n') {
-            self.send_paste(&text, false);
-        } else {
+        if input::confirm_paste(
+            crate::preferences::confirm_multiline_terminal_paste(),
+            bracketed,
+            &text,
+        ) {
             self.pending_paste = Some((text, false));
+        } else {
+            self.send_paste(&text, false);
         }
         cx.notify();
     }
@@ -344,6 +359,7 @@ impl Terminal {
             inline: false,
             insert: None,
             insert_deadline: None,
+            closing: Arc::default(),
             _blur: blur,
         };
         let choose = !matches!(terminal.request, OpenTerminal::ReviewedApproval { .. });
@@ -500,6 +516,7 @@ impl Terminal {
             .then(|| crate::device_auth::authenticate(crate::device_auth::Reason::OpenTerminal));
         let theme = client_theme(Palette::get(cx));
         self.theme = Some(theme);
+        let closing = self.closing.clone();
         self.opening = Some(cx.spawn_in(window, async move |this, cx| {
             if let Some(authentication) = authentication {
                 use crate::device_auth::Outcome;
@@ -544,7 +561,17 @@ impl Terminal {
                 }
             }
             let result = executor
-                .spawn(async move { remote::operator(client, request, theme) })
+                .spawn(async move {
+                    let result = remote::operator(client, request, theme);
+                    // A shell closed while it was connecting still ends on
+                    // the host, also when its view is already gone.
+                    if let Ok(operator) = &result
+                        && closing.load(Ordering::Relaxed)
+                    {
+                        let _ = operator.close();
+                    }
+                    result
+                })
                 .await;
             let _ = this.update_in(cx, |terminal, window, cx| {
                 terminal.attach(result, window, cx)

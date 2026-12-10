@@ -16,7 +16,13 @@ use ox_host_web::{
         MIN_ROWS, OpenTerminal, Pointer, TerminalNotice,
     },
 };
-use std::io;
+use std::{
+    io,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 #[derive(Clone)]
 enum Host {
@@ -95,6 +101,8 @@ pub(crate) struct Panel {
     /// Text to place at the prompt once the shell can take it.
     insert: Option<String>,
     insert_deadline: Option<Task<()>>,
+    /// Set once the user ends the shell, even before it has connected.
+    closing: Arc<AtomicBool>,
     focus: FocusHandle,
     session: Option<String>,
     finished: bool,
@@ -140,6 +148,7 @@ impl Panel {
             focus_on_start: false,
             insert: None,
             insert_deadline: None,
+            closing: Arc::default(),
             focus: cx.focus_handle(),
             input: None,
             session,
@@ -183,6 +192,7 @@ impl Panel {
 
     /// End the host's process. A project shell otherwise outlives this view.
     pub(crate) fn end(&mut self) {
+        self.closing.store(true, Ordering::Relaxed);
         self.send(Input::Close);
     }
 
@@ -216,11 +226,15 @@ impl Panel {
             return;
         };
         self.insert_deadline = None;
-        if bracketed || !text.contains('\n') {
-            self.paste(text, cx);
-        } else {
+        let confirm = cx
+            .global::<crate::preferences::behavior::Active>()
+            .0
+            .terminal_confirm_multiline_paste;
+        if input::confirm_paste(confirm, bracketed, &text) {
             self.pending_paste = Some(text);
             cx.notify();
+        } else {
+            self.paste(text, cx);
         }
     }
 
@@ -233,6 +247,7 @@ impl Panel {
     ) {
         let theme = client_theme(Palette::get(cx));
         self.theme = Some(theme);
+        let closing = self.closing.clone();
         let task = cx.background_spawn(async move {
             client::runtime()?.block_on(host.terminal_with_theme(request, Some(theme)))
         });
@@ -248,12 +263,17 @@ impl Panel {
                     return;
                 }
             };
-            if this
+            let closer = input.clone();
+            let attached = this
                 .update_in(cx, |s, _, _| {
                     s.input = Some(input);
                 })
-                .is_err()
-            {
+                .is_ok();
+            // A shell closed while it was connecting still ends on the host.
+            if closing.load(Ordering::Relaxed) {
+                let _ = closer.try_send(Input::Close);
+            }
+            if !attached {
                 return;
             }
             let mut finished = false;
