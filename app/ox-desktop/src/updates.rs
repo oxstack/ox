@@ -37,6 +37,7 @@ pub struct Updates {
     state: State,
     dismissed: Option<String>,
     manual: bool,
+    deferred: Option<Candidate>,
     idle_wait: Option<Task<()>>,
     relaunch_hold: Option<std::process::ChildStdin>,
 }
@@ -200,10 +201,15 @@ fn check(manual: bool, cx: &mut App) {
     ) {
         return;
     }
+    let ready = match &u.state {
+        State::Ready(c) | State::RestartFailed(c, _) | State::IdleCheckFailed(c, _) => {
+            Some(c.clone())
+        }
+        _ => None,
+    };
     if manual {
         u.dismissed = None;
-    } else if matches!(u.state, State::Ready(_) | State::RestartFailed(_, _)) {
-        return;
+        u.deferred = None;
     }
     u.manual = manual;
     u.state = State::Checking;
@@ -215,9 +221,11 @@ fn check(manual: bool, cx: &mut App) {
             cx.global_mut::<Updates>().state = match result {
                 Ok(Some(candidate)) => State::Ready(candidate),
                 Ok(None) => State::Current,
-                Err(e) => State::Failed(e),
+                Err(e) => ready
+                    .filter(|_| !manual)
+                    .map_or(State::Failed(e), State::Ready),
             };
-            if !manual && automatic_install_enabled(cx) {
+            if !manual {
                 wait_for_idle(true, cx);
             }
         });
@@ -243,6 +251,9 @@ fn wait_for_idle(automatic: bool, cx: &mut App) {
         _ => return,
     };
     let u = cx.global_mut::<Updates>();
+    if automatic && u.deferred.as_ref() == Some(&candidate) {
+        return;
+    }
     let Some(store) = u.store.clone() else { return };
     u.state = State::WaitingForIdle(candidate.clone(), WaitDetail::Idle);
     u.dismissed = None;
@@ -339,6 +350,14 @@ fn wait_for_idle(automatic: bool, cx: &mut App) {
         }
     });
     cx.global_mut::<Updates>().idle_wait = Some(task);
+}
+
+fn defer_idle(cx: &mut App) {
+    let u = cx.global_mut::<Updates>();
+    if let State::WaitingForIdle(c, _) = &u.state {
+        u.deferred = Some(c.clone());
+    }
+    cancel_idle(cx);
 }
 
 fn cancel_idle(cx: &mut App) {
@@ -450,7 +469,7 @@ pub fn perform_action(cx: &mut App) {
         State::Ready(c) | State::RestartFailed(c, _) | State::IdleCheckFailed(c, _) => {
             apply(c.clone(), None, false, cx)
         }
-        State::WaitingForIdle(..) => cancel_idle(cx),
+        State::WaitingForIdle(..) => defer_idle(cx),
         _ => check(true, cx),
     }
 }
@@ -508,7 +527,7 @@ pub fn banner(p: Palette, cx: &App) -> Option<AnyElement> {
         match &u.state {
             State::Ready(c) | State::IdleCheckFailed(c, _) if u.dismissed.as_deref() != Some(&c.digest) => {
                 let c = c.clone();
-                let digest = c.digest.clone();
+                let deferred = c.clone();
                 let message = if let State::IdleCheckFailed(_, e) = &u.state {
                     e.clone()
                 } else if c.digest == "current" {
@@ -533,7 +552,9 @@ pub fn banner(p: Palette, cx: &App) -> Option<AnyElement> {
                     false,
                     true,
                     move |_, _, cx| {
-                        cx.global_mut::<Updates>().dismissed = Some(digest.clone());
+                        let u = cx.global_mut::<Updates>();
+                        u.dismissed = Some(deferred.digest.clone());
+                        u.deferred = Some(deferred.clone());
                     },
                 ))
             }
@@ -554,7 +575,7 @@ pub fn banner(p: Palette, cx: &App) -> Option<AnyElement> {
                         "Cancel scheduled restart",
                         false,
                         true,
-                        |_, _, cx| cancel_idle(cx),
+                        |_, _, cx| defer_idle(cx),
                     ))
             }
             State::Applying { .. } => bar.child(about(cx)),
