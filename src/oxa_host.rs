@@ -1,4 +1,4 @@
-//! Private stdio launch and exact Chat Completions route used by the bundled Oxa runtime.
+//! Private stdio launch and provider transport for the bundled Oxa runtime.
 
 use crate::{
     CodeoxConfig, MAX_REQUEST_BYTES, RelayBody, RelayError, Routes, SecretKey, catalog,
@@ -157,24 +157,19 @@ pub async fn run(home: &Path) -> Result<u8, RelayError> {
     let provider::Resolution::Route(selected) = routes.resolve(&launch.model) else {
         return Err("the assigned Oxa model has no configured OX API route".into());
     };
-    if selected.wire != provider::Wire::ChatCompletions {
-        return Err("the Oxa route needs a Chat Completions provider".into());
-    }
     let vendor = &config.vendors[selected.vendor];
     let key = vendor
         .api_key(&|name| saved.get(name))
         .ok_or_else(|| vendor.unavailable_reason())?;
-    let session_hint = bind_session(
-        &launch,
-        &SessionRoute {
-            project: std::env::current_dir()?.canonicalize()?,
-            alias: launch.model.clone(),
-            provider: vendor.key.clone(),
-            endpoint: vendor.endpoint().to_string(),
-            wire: selected.wire.as_str().into(),
-            model: selected.upstream_model.clone(),
-        },
-    )?;
+    let session_route = SessionRoute {
+        project: std::env::current_dir()?.canonicalize()?,
+        alias: launch.model.clone(),
+        provider: vendor.key.clone(),
+        endpoint: upstream_endpoint(vendor).to_string(),
+        wire: selected.wire.as_str().into(),
+        model: selected.upstream_model.clone(),
+    };
+    let session_hint = bind_session(&launch, &session_route)?;
     let spec = specs[selected.vendor]
         .iter()
         .find(|model| model.id == selected.upstream_model);
@@ -195,10 +190,34 @@ pub async fn run(home: &Path) -> Result<u8, RelayError> {
         .reasoning_effort
         .as_ref()
         .or(selected.reasoning.default.as_ref());
-    let reasoning = vendor.chat.reasoning_effort == provider::ReasoningEffortPolicy::Forward
+    let allows_reasoning = match selected.wire {
+        provider::Wire::ChatCompletions => {
+            vendor.chat.reasoning_effort == provider::ReasoningEffortPolicy::Forward
+        }
+        provider::Wire::AnthropicMessages => {
+            vendor.anthropic.wants_effort()
+                || vendor.anthropic.thinking != provider::ThinkingMode::Off
+        }
+        provider::Wire::Responses => true,
+    };
+    let reasoning = allows_reasoning
         && (reasoning_effort.is_some()
             || !selected.reasoning.supported.is_empty()
             || selected.reasoning.mandatory);
+    let native = if selected.wire == provider::Wire::ChatCompletions {
+        Value::Null
+    } else {
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key.expose().as_bytes());
+        let mut mac = ring::hmac::Context::with_key(&key);
+        mac.update(b"ox-oxa-native-history-v1\0");
+        mac.update(session_hint.as_bytes());
+        mac.update(&serde_json::to_vec(&session_route)?);
+        json!({
+            "wire": selected.wire.as_str(),
+            "upstreamModel": selected.upstream_model,
+            "historyKey": mac.sign().as_ref(),
+        })
+    };
     let boot = json!({
         "protocol": launch.protocol,
         "stateDir": launch.state_dir,
@@ -214,6 +233,7 @@ pub async fn run(home: &Path) -> Result<u8, RelayError> {
         "images": spec.is_some_and(|model| model.input_modalities.iter().any(|value| value == "image")),
         "reasoning": reasoning,
         "reasoningEffort": reasoning_effort,
+        "native": native,
     });
     let route = Arc::new(Route {
         secrets: Arc::new(vec![key.expose().to_owned(), token.clone()]),
@@ -272,7 +292,12 @@ impl Route {
         {
             return error_response(StatusCode::UNAUTHORIZED, "Oxa relay authentication failed");
         }
-        if request.method() != Method::POST || request.uri().path() != "/v1/chat/completions" {
+        let path = match self.vendor.wire {
+            provider::Wire::ChatCompletions => "/v1/chat/completions",
+            provider::Wire::AnthropicMessages => "/v1/messages",
+            provider::Wire::Responses => "/v1/responses",
+        };
+        if request.method() != Method::POST || request.uri().path() != path {
             return error_response(StatusCode::NOT_FOUND, "unknown Oxa relay endpoint");
         }
         let (parts, body) = request.into_parts();
@@ -281,10 +306,7 @@ impl Route {
             Err(response) => return response,
         };
         let Ok(mut payload) = serde_json::from_slice::<Value>(&bytes) else {
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                "expected a Chat Completions request",
-            );
+            return error_response(StatusCode::BAD_REQUEST, "expected an inference request");
         };
         if payload["model"].as_str() != Some(&self.alias)
             || payload["stream"].as_bool() != Some(true)
@@ -294,15 +316,13 @@ impl Route {
                 "expected streaming for the assigned Oxa model",
             );
         }
-        let Ok(headers) = self.prepare_request(&mut payload, &parts.headers) else {
-            return error_response(
-                StatusCode::BAD_GATEWAY,
-                "could not authenticate the assigned provider",
-            );
+        let headers = match self.prepare_request(&mut payload, &parts.headers) {
+            Ok(headers) => headers,
+            Err(message) => return error_response(StatusCode::BAD_REQUEST, &message.to_string()),
         };
         match self
             .client
-            .post(self.vendor.endpoint())
+            .post(upstream_endpoint(&self.vendor))
             .headers(headers)
             .json(&payload)
             .send()
@@ -320,8 +340,41 @@ impl Route {
     ) -> Result<HeaderMap, RelayError> {
         let body = payload
             .as_object_mut()
-            .ok_or("expected a Chat Completions request object")?;
+            .ok_or("expected an inference request object")?;
         body.insert("model".into(), json!(self.upstream_model));
+        match self.vendor.wire {
+            provider::Wire::ChatCompletions => self.prepare_chat(payload),
+            provider::Wire::AnthropicMessages => {
+                crate::upstream::finish_anthropic_body(payload, &self.vendor)?;
+                self.reasoning.normalize_anthropic(payload);
+            }
+            provider::Wire::Responses => {
+                let body = payload.as_object_mut().expect("validated request object");
+                body.remove("previous_response_id");
+                body.insert("store".into(), json!(false));
+                self.reasoning.normalize_responses(payload);
+            }
+        }
+        let mut identity = HeaderMap::new();
+        identity.insert("x-session-id", self.session_hint.clone());
+        let router_session = self
+            .vendor
+            .openrouter_session_id(&self.key, Some(&identity), payload);
+        self.vendor
+            .prepare_openrouter_request(payload, router_session.as_deref());
+        self.vendor.add_cache_hints(payload);
+        let mut headers = self
+            .vendor
+            .inference_headers(&self.key, Some(&identity))
+            .map_err(|_| "could not authenticate the assigned provider")?;
+        if let Some(key) = incoming.get("idempotency-key") {
+            headers.insert("idempotency-key", key.clone());
+        }
+        Ok(headers)
+    }
+
+    fn prepare_chat(&self, payload: &mut Value) {
+        let body = payload.as_object_mut().expect("validated request object");
         if self.vendor.chat.max_tokens_field == provider::MaxTokensField::MaxCompletionTokens
             && let Some(limit) = body.remove("max_tokens")
         {
@@ -349,19 +402,13 @@ impl Route {
                 }
             }
         }
-        let mut identity = HeaderMap::new();
-        identity.insert("x-session-id", self.session_hint.clone());
-        let router_session = self
-            .vendor
-            .openrouter_session_id(&self.key, Some(&identity), payload);
-        self.vendor
-            .prepare_openrouter_request(payload, router_session.as_deref());
-        self.vendor.add_cache_hints(payload);
-        let mut headers = self.vendor.inference_headers(&self.key, Some(&identity))?;
-        if let Some(key) = incoming.get("idempotency-key") {
-            headers.insert("idempotency-key", key.clone());
-        }
-        Ok(headers)
+    }
+}
+
+fn upstream_endpoint(vendor: &provider::Vendor) -> reqwest::Url {
+    match vendor.wire {
+        provider::Wire::Responses => vendor.responses_url("/responses", None),
+        _ => vendor.endpoint(),
     }
 }
 

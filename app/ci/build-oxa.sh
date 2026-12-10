@@ -16,6 +16,14 @@ mkdir -p "$scratch/checkout"
 git -C "$source" archive "$revision" | tar -xf - -C "$scratch/checkout"
 OXA_BUILD_DIR="$target_dir/oxa"
 export CARGO_TARGET_DIR="$OXA_BUILD_DIR"
+# Resolve the deployed target's normal dependencies. The standalone CLI owns
+# terminal UI and direct provider transport, while Ox already supplies both.
+dependencies=$(cargo tree --manifest-path "$scratch/checkout/Cargo.toml" --locked \
+    --target "${CARGO_BUILD_TARGET:-host-tuple}" -p oxa-host --edges normal --prefix none --format '{p}')
+if [[ $dependencies =~ (^|$'\n')(oxa-cli|oxa-tui|reqwest|rustls|tokio)' v' ]]; then
+    echo 'The Ox bundle must build Oxa without standalone UI or upstream transport.' >&2
+    exit 1
+fi
 cargo build --manifest-path "$scratch/checkout/Cargo.toml" --release --locked -p oxa-host
 release=${CARGO_BUILD_TARGET:+$CARGO_BUILD_TARGET/}release
 mkdir -p "$target_dir/$release/oxa-licenses"

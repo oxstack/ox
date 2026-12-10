@@ -74,16 +74,28 @@ class Provider(BaseHTTPRequestHandler):
                 delta = self.tool("read-batch", "read_many", {"paths": ["fixture.txt", "second.txt"]})
                 finish = "tool_calls"
             elif last["role"] == "user" and last["content"].splitlines()[0] == "edit both files":
-                delta = self.tool("edit-batch", "edit_many", {"files": [
+                args = {"files": [
                     {"path": "fixture.txt", "edits": [{"oldText": "sandbox tool fixture", "newText": "ready"}]},
                     {"path": "second.txt", "edits": [{"oldText": "second fixture", "newText": "verified"}]},
-                ]})
+                ]}
+                if self.server.check_batch:
+                    args["check"] = 'test "$(cat fixture.txt)" = ready && test "$(cat second.txt)" = verified && printf "both checks passed"'
+                delta = self.tool("edit-batch", "edit_many", args)
                 finish = "tool_calls"
             elif last["role"] == "user" and last["content"].splitlines()[0] == "reject an invalid batch":
-                delta = self.tool("bad-batch", "edit_many", {"files": [
+                args = {"files": [
                     {"path": "fixture.txt", "edits": [{"oldText": "ready", "newText": "unexpected"}]},
                     {"path": "second.txt", "edits": [{"oldText": "not in this file", "newText": "unexpected"}]},
-                ]})
+                ]}
+                if self.server.check_batch:
+                    args["check"] = "touch invalid-check-ran"
+                delta = self.tool("bad-batch", "edit_many", args)
+                finish = "tool_calls"
+            elif last["role"] == "user" and last["content"].splitlines()[0] == "retain edits after failed verification":
+                delta = self.tool("failed-check", "edit_many", {
+                    "files": [{"path": "second.txt", "edits": [{"oldText": "verified", "newText": "still saved"}]}],
+                    "check": "false | cat",
+                })
                 finish = "tool_calls"
             elif last["role"] == "user" and last["content"].splitlines()[0] == "verify in workspace":
                 delta = self.tool("workspace-check", "bash", {"command": (
@@ -114,6 +126,10 @@ class Provider(BaseHTTPRequestHandler):
                     assert "checks passed" in last["content"], last
                 if last.get("tool_call_id") == "bad-batch":
                     assert "No files changed." in last["content"], last
+                if last.get("tool_call_id") == "edit-batch" and self.server.check_batch:
+                    assert "Verification passed." in last["content"] and "both checks passed" in last["content"], last
+                if last.get("tool_call_id") == "failed-check":
+                    assert "Verification failed. The edits were saved." in last["content"], last
                 delta = {"role": "assistant", "content": "fixture done"}
                 finish = "stop"
             chunks = [
@@ -176,6 +192,147 @@ class Session:
             self.process.stdout.close()
 
 
+class NativeProvider(Provider):
+    signature = "fixture-thinking-signature"
+    opaque = "fixture-encrypted-reasoning"
+
+    def do_POST(self):
+        server = self.server
+        try:
+            anthropic = server.wire == "anthropic_messages"
+            assert self.path == ("/v1/messages" if anthropic else "/v1/responses"), self.path
+            if anthropic:
+                assert self.headers["x-api-key"] == "fixture-key", self.headers
+                assert self.headers["anthropic-version"], self.headers
+                assert "Authorization" not in self.headers, self.headers
+            else:
+                assert self.headers["Authorization"] == "Bearer fixture-key", self.headers
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            assert body["model"] == "fixture-model" and body["stream"] is True, body
+            key = "system" if anthropic else "instructions"
+            prefix = (body.get(key), body["tools"])
+            if server.prefix is None:
+                server.prefix = prefix
+            assert prefix == server.prefix, body
+            first = server.calls == 0
+            server.calls += 1
+            if anthropic:
+                events = self.messages(body, first)
+            else:
+                events = self.responses_events(body, first)
+            stream = b"".join(b"data: " + json.dumps(event).encode() + b"\n\n" for event in events)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(stream)))
+            self.end_headers()
+            self.wfile.write(stream)
+        except (AssertionError, KeyError, ValueError) as error:
+            server.errors.put(repr(error))
+            self.send_error(400)
+
+    def messages(self, body, first):
+        assert body["system"][-1]["cache_control"] == {"type": "ephemeral"}, body
+        assert body["tools"][-1]["cache_control"] == {"type": "ephemeral"}, body
+        assert body["messages"][-1]["content"][-1]["cache_control"] == {"type": "ephemeral"}, body
+        if not first:
+            blocks = [block for message in body["messages"] for block in message["content"]]
+            assert any(block.get("signature") == self.signature for block in blocks), body
+            result = next(block for block in blocks if block["type"] == "tool_result")
+            assert result["tool_use_id"] == "toolu_fixture", result
+            assert "native readable file" in result["content"][0]["text"], result
+        usage = {"input_tokens": 12, "output_tokens": 0,
+                 "cache_read_input_tokens": 0 if first else 3072, "cache_creation_input_tokens": 3072 if first else 0}
+        blocks = ([{"type": "thinking", "thinking": "Use the local read tool.", "signature": self.signature},
+                   {"type": "tool_use", "id": "toolu_fixture", "name": "read", "input": {"path": "native.txt"}}]
+                  if first else [{"type": "text", "text": "native fixture done"}])
+        events = [{"type": "message_start", "message": {"id": "msg_fixture", "usage": usage}}]
+        for index, block in enumerate(blocks):
+            events.extend([{"type": "content_block_start", "index": index, "content_block": block},
+                           {"type": "content_block_stop", "index": index}])
+        return events + [{"type": "message_delta", "delta": {"stop_reason": "tool_use" if first else "end_turn"},
+                          "usage": {"output_tokens": 8}}, {"type": "message_stop"}]
+
+    def responses_events(self, body, first):
+        assert body["store"] is False and "previous_response_id" not in body, body
+        assert "reasoning.encrypted_content" in body["include"], body
+        if body["input"][-1].get("content", "").startswith("exhausted credits"):
+            error = {"code": "credit_balance_exhausted", "message": "The API account has no remaining credits."}
+            return [{"type": "response.created", "response": {}}, {"type": "error", **error},
+                    {"type": "response.failed", "response": {"error": error}}]
+        if not first:
+            assert any(item.get("encrypted_content") == self.opaque for item in body["input"]), body
+            result = next(item for item in body["input"] if item.get("type") == "function_call_output")
+            assert result["call_id"] == "call_fixture" and "native readable file" in result["output"], result
+        output = ([{"type": "reasoning", "id": "rs_fixture", "encrypted_content": self.opaque, "summary": []},
+                   {"type": "function_call", "id": "fc_fixture", "call_id": "call_fixture", "name": "read",
+                    "arguments": '{"path":"native.txt"}'}]
+                  if first else [{"type": "message", "id": "msg_fixture",
+                                 "content": [{"type": "output_text", "text": "native fixture done"}]}])
+        return [{"type": "response.completed", "response": {"output": output, "usage": {
+            "input_tokens": 3084, "input_tokens_details": {"cached_tokens": 0 if first else 3072},
+            "output_tokens": 8}}}]
+
+
+def exercise_native(bundle, root, wire):
+    with ThreadingHTTPServer(("127.0.0.1", 0), NativeProvider) as server:
+        server.errors, server.calls, server.prefix, server.wire = queue.Queue(), 0, None, wire
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            home, codex, project, state = (root / name for name in ("home", "codex", "project", "state"))
+            for path in (home, codex, project, state):
+                path.mkdir(mode=0o700, parents=True)
+            (project / "native.txt").write_text("native readable file\n")
+            config = codex / "codeox.toml"
+            config.write_text(f'''
+[providers.fixture]
+base_url = "http://127.0.0.1:{server.server_port}/v1"
+wire_api = "{wire}"
+env_key = "OX_FIXTURE_KEY"
+discovery = false
+
+[[providers.fixture.models]]
+id = "fixture-model"
+''')
+            config.chmod(0o600)
+            env = dict(os.environ, HOME=str(home), CODEX_HOME=str(codex), OX_FIXTURE_KEY="fixture-key",
+                       OXA_SYSTEM_SKILLS_DIR="")
+            launch = {"protocol": 1, "stateDir": str(state), "sessionId": "fixture-native",
+                      "model": "fixture/fixture-model", "access": "read"}
+            for resume in (False, True):
+                child = Session(bundle, project, env, dict(launch, resume=resume))
+                try:
+                    child.receive(lambda event: event["type"] == "host_ready")
+                    assert server.calls == (2 if resume else 0)
+                    child.send({"id": "native-prompt", "type": "prompt", "message": (
+                        "Can you still see the file?" if resume else "Read the file.")})
+                    if not resume:
+                        tool = child.receive(lambda event: event["type"] in ("tool_execution_end", "agent_settled"))
+                        assert tool["type"] == "tool_execution_end" and not tool["isError"], (tool, list(server.errors.queue))
+                    answer = child.receive(lambda event: event["type"] == "agent_settled" or (
+                        event["type"] == "message_end" and event["message"]["role"] == "assistant"))
+                    assert answer["type"] == "message_end", (answer, list(server.errors.queue))
+                    assert answer["message"]["usage"]["cacheRead"] == 3072, answer
+                    result = child.receive(lambda event: event["type"] == "agent_settled")
+                    assert result["result"]["outcome"] == "done", (result, list(server.errors.queue))
+                    child.send({"id": "native-history", "type": "get_messages"})
+                    history = child.receive(lambda event: event.get("id") == "native-history")
+                    serialized = json.dumps(history)
+                    assert NativeProvider.signature not in serialized and NativeProvider.opaque not in serialized
+                    if resume and wire == "responses":
+                        child.send({"id": "native-quota", "type": "prompt", "message": "exhausted credits"})
+                        refused = child.receive(lambda event: event["type"] in ("auto_retry_start", "agent_settled"))
+                        assert refused["type"] == "agent_settled", refused
+                        assert refused["result"]["error_class"] == "budget_exhausted", refused
+                finally:
+                    child.close()
+            assert server.calls == (4 if wire == "responses" else 3) and server.errors.empty(), list(server.errors.queue)
+            print(f"{wire} cache reads and private tool replay verified across resume")
+        finally:
+            server.shutdown()
+            thread.join()
+
+
 def run(bundle, samples, require_workspace_shell):
     metrics = collections.defaultdict(list)
     with tempfile.TemporaryDirectory(prefix="ox-oxa-fixture-") as work:
@@ -194,6 +351,8 @@ def run(bundle, samples, require_workspace_shell):
             finally:
                 provider.shutdown()
                 thread.join()
+        for wire in ("anthropic_messages", "responses"):
+            exercise_native(bundle, Path(work).resolve() / wire, wire)
     size = (bundle / "oxa-host").stat().st_size
     print(f"oxa-host installed bytes={size}")
     for name, timings in metrics.items():
@@ -360,13 +519,17 @@ reasoning_mandatory = true
     launch.update(sessionId="fixture-workspace", access="workspace")
     child = start()
     try:
+        provider.check_batch = child.ready["bash"]
         turn(child, "edit both files", "edit_batch", ("edit_many",))
         turn(child, "reject an invalid batch", "edit_refusal", (("edit_many", True),))
         assert (project / "fixture.txt").read_text() == "ready\n"
         assert (project / "second.txt").read_text() == "verified\n"
+        assert not (project / "invalid-check-ran").exists()
         if child.ready["bash"]:
             turn(child, "verify in workspace", "verify_workspace", ("bash",))
             turn(child, "preserve test exit", "pipeline", (("bash", True),))
+            turn(child, "retain edits after failed verification", "edit_check_failure", (("edit_many", True),))
+            assert (project / "second.txt").read_text() == "still saved\n"
             assert not (home / "outside").exists()
         else:
             assert not require_workspace_shell, child.ready
