@@ -98,6 +98,7 @@ jobs:
             !app/target/x86_64-apple-darwin/release/ox
             !app/target/x86_64-apple-darwin/release/ox-desktop
             !app/target/x86_64-apple-darwin/release/ox-host
+            !app/target/x86_64-apple-darwin/release/oxa-host
           key: ox-desktop-v1-macos-26-for-x86_64-rust1.100-${{ hashFiles('app/Cargo.lock', 'Cargo.lock') }}
           restore-keys: |
             ox-desktop-v1-macos-26-for-x86_64-rust1.100-
@@ -127,7 +128,7 @@ jobs:
           OX_PACKAGE_PHASE: build
         run: |
           app/package.sh -p ox-desk-probe
-          tar -cf "$RUNNER_TEMP/intel/shipped.tar" app/target/x86_64-apple-darwin/release/{ox,ox-host,ox-desktop,ox-desk-probe,fake-app-server,fake-claude}
+          tar -cf "$RUNNER_TEMP/intel/shipped.tar" app/target/x86_64-apple-darwin/release/{ox,ox-host,ox-desktop,oxa-host,oxa-licenses,ox-desk-probe,fake-app-server,fake-claude}
           file app/target/x86_64-apple-darwin/release/ox-desktop | grep -q 'x86_64'
       # Not an `ox-*` name: the release asset check downloads that pattern.
       - uses: ./.github/actions/upload-artifact
@@ -213,6 +214,7 @@ jobs:
             !app/target/release/ox
             !app/target/release/ox-desktop
             !app/target/release/ox-host
+            !app/target/release/oxa-host
           key: ox-desktop-v1-${{ matrix.runner }}-rust1.100-${{ hashFiles('app/Cargo.lock', 'Cargo.lock') }}
           restore-keys: |
             ox-desktop-v1-${{ matrix.runner }}-rust1.100-
@@ -281,6 +283,19 @@ jobs:
       # The shipped binaries are a build of their own: the test build above
       # turns on test-only features (ox-host-web's fixture transport).
       - run: app/package.sh -p ox-desk-probe
+      - name: Exercise the bundled Oxa route
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          if [ "$(uname -s)" = Darwin ]; then
+            ditto -x -k "app/dist/ox-desktop-macos-$(uname -m).zip" "$work"
+            bin="$work/OX Desktop.app/Contents/MacOS"
+          else
+            tar -xf "app/dist/ox-desktop-linux-$(uname -m).tar.gz" -C "$work"
+            bin="$work/ox-desktop"
+          fi
+          python3 app/tests/host_oxa_session.py "$bin"
       - name: Build and verify the macOS drag-to-install image
         if: runner.os == 'macOS'
         run: |
@@ -609,6 +624,7 @@ jobs:
           test "$cli" = "ox $version"
           test "$("$bin/ox-host" --version)" = "ox-host $version"
           test "$("$bin/ox-desktop" --version)" = "ox-desktop $version"
+          "$bin/oxa-host" --version | grep -q '^oxa-host '
       - name: No package for this platform
         if: steps.package.outcome != 'success'
         run: echo "::notice title=Clean-account install skipped::package (${{ matrix.runner }}) produced no package; see that job."

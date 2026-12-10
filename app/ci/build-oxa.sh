@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Build the Oxa revision assigned to this Ox package.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+target_dir=${1:?pass the absolute package build directory}
+revision=$(<"$root/packaging/oxa-revision")
+[[ $revision =~ ^[a-f0-9]{40}$ ]] || { echo 'Invalid pinned Oxa revision' >&2; exit 1; }
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+source=${OX_OXA_SOURCE_DIR:-"$scratch/git"}
+if [[ -z ${OX_OXA_SOURCE_DIR:-} ]]; then
+    git init -q "$source"
+    git -C "$source" fetch --quiet --depth=1 --no-tags https://github.com/oxstack/oxa.git "$revision"
+fi
+mkdir -p "$scratch/checkout"
+git -C "$source" archive "$revision" | tar -xf - -C "$scratch/checkout"
+OXA_BUILD_DIR="$target_dir/oxa"
+export CARGO_TARGET_DIR="$OXA_BUILD_DIR"
+cargo build --manifest-path "$scratch/checkout/Cargo.toml" --release --locked -p oxa-host
+release=${CARGO_BUILD_TARGET:+$CARGO_BUILD_TARGET/}release
+mkdir -p "$target_dir/$release/oxa-licenses"
+cp "$OXA_BUILD_DIR/$release/oxa-host" "$target_dir/$release/"
+cp "$scratch/checkout"/{LICENSE,NOTICE,LICENSE-TLS.txt} "$target_dir/$release/oxa-licenses/"

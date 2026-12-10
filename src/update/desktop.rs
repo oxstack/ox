@@ -358,6 +358,17 @@ fn verify_package_with_identity(
             return Err(format!("The packaged {name} does not match OX {version}.").into());
         }
     }
+    let oxa = bin.join("oxa-host");
+    // Previous generations are still valid rollback targets.
+    if oxa.is_file() {
+        if cfg!(target_os = "macos") {
+            signing::require(release_identity, "bundled Oxa runtime", &[&oxa])?;
+        }
+        let reported = checked(Process::new(oxa).arg("--version"))?;
+        if !reported.trim().starts_with("oxa-host ") {
+            return Err("The packaged Oxa runtime did not report its version.".into());
+        }
+    }
     Ok(())
 }
 
