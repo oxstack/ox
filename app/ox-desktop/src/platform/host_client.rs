@@ -1605,8 +1605,33 @@ mod process_monitor_tests {
     }
 
     #[test]
+    fn a_host_older_than_grouped_routes_is_reported_as_older() {
+        let (client, mut host) = UnixStream::pair().unwrap();
+        let peer = thread::spawn(move || {
+            let mut line = String::new();
+            BufReader::new(host.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            // The previous protocol sent each route in full.
+            writeln!(
+                host,
+                r#"{{"type":"hello","version":6,"capabilities":[],"routes":[{{"runtime":"codex","billing":"subscription"}}],"projects":[]}}"#
+            )
+            .unwrap();
+        });
+        let error = handshake_stream(client, None).expect_err("refused");
+        assert!(
+            error
+                .to_string()
+                .contains(ox_desk_core::host_protocol::route_sets::OLDER_HOST),
+            "{error}"
+        );
+        peer.join().unwrap();
+    }
+
+    #[test]
     fn adjacent_releases_exchange_hello_then_session_frames_on_the_selected_protocol() {
-        // The previous release used v1 and returned no stable ID. A future release
+        // The oldest accepted release returned no stable ID. A future release
         // selects our maximum and may advertise new capabilities and metadata.
         let hosts = [
             (
@@ -1632,12 +1657,16 @@ mod process_monitor_tests {
                 let Client::Hello { version } = read(&mut input) else {
                     panic!("expected hello")
                 };
-                let maximum = if id.is_some() { VERSION + 1 } else { 1 };
+                let maximum = if id.is_some() {
+                    VERSION + 1
+                } else {
+                    ox_desk_core::host_protocol::MIN_VERSION
+                };
                 writeln!(
                     host,
                     "{}",
                     serde_json::json!({"type":"hello", "version":maximum.min(version),
-                    "routes":[], "projects":[], "capabilities":caps,"host":info})
+                    "routes":{"aliases":[],"runtimes":[]}, "projects":[], "capabilities":caps,"host":info})
                 )
                 .unwrap();
                 assert!(matches!(
@@ -1692,7 +1721,7 @@ mod process_monitor_tests {
                 ));
                 writeln!(
                     out,
-                    r#"{{"type":"hello","version":1,"capabilities":[],"routes":[],"projects":[]}}"#
+                    r#"{{"type":"hello","version":{VERSION},"capabilities":[],"routes":{{"aliases":[],"runtimes":[]}},"projects":[]}}"#
                 )
                 .unwrap();
                 for _ in 0..polls {

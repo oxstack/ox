@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeMap, path::PathBuf};
 
+pub mod route_sets;
 mod workspace_png;
 mod workspace_read;
 pub use workspace_png::WorkspacePng;
@@ -19,8 +20,14 @@ pub const ROUTINE_INTERVAL_VERSION: u32 = 5;
 /// From this version a client applies `AppendTarget::{Plan, File, Thinking}` and
 /// preserves existing turn reviews when `Change::TimelineState` omits `"reviews"`.
 pub const COMPACT_TIMELINE_DELTAS_VERSION: u32 = 6;
-pub const VERSION: u32 = COMPACT_TIMELINE_DELTAS_VERSION;
-pub const MIN_VERSION: u32 = 1;
+/// From this version the hello and a project directory send their routes as
+/// [`route_sets::GroupedRoutes`]. Every phone, desktop and host updates together,
+/// so it is also the oldest version a peer accepts.
+pub const COMPACT_ROUTES_VERSION: u32 = 7;
+pub const VERSION: u32 = COMPACT_ROUTES_VERSION;
+pub const MIN_VERSION: u32 = COMPACT_ROUTES_VERSION;
+/// The first protocol version. The version gates below count from it.
+pub const FIRST_VERSION: u32 = 1;
 const ANTIGRAVITY_VERSION: u32 = 2;
 /// From this version a client applies a suffix to a command's output and a page
 /// of earlier items. An older client is sent the whole item or timeline instead.
@@ -443,6 +450,9 @@ pub struct ProjectDirectory {
     /// A client that reads `projects` shows a checkout outside every project folder as an
     /// unassigned folder (`crate::projects::unassigned`).
     pub checkouts: Vec<ProjectCheckout>,
+    /// Sent grouped ([`route_sets::GroupedRoutes`]); read as the plain list.
+    #[serde(with = "route_sets")]
+    #[cfg_attr(feature = "schema", schemars(with = "route_sets::GroupedRoutes"))]
     pub routes: Vec<Route>,
     /// The projects defined on this host. Filled for `ProjectQuery::List` by hosts that
     /// advertise `PROJECTS`; older hosts omit it.
@@ -794,6 +804,9 @@ pub enum Server {
     Hello {
         version: u32,
         capabilities: Vec<String>,
+        /// Sent grouped ([`route_sets::GroupedRoutes`]); read as the plain list.
+        #[serde(with = "route_sets")]
+        #[cfg_attr(feature = "schema", schemars(with = "route_sets::GroupedRoutes"))]
         routes: Vec<Route>,
         projects: Vec<PathBuf>,
         /// The host's build version and boot epoch. Older hosts omit it.
@@ -1222,7 +1235,7 @@ impl AppendTarget {
 
 /// The lowest protocol version a client must negotiate to apply `changes` as-is.
 pub fn min_version_for_changes(changes: &[Change]) -> u32 {
-    let mut min = MIN_VERSION;
+    let mut min = FIRST_VERSION;
     for change in changes {
         let needed = match change {
             Change::Earlier { .. }
@@ -1241,7 +1254,7 @@ pub fn min_version_for_changes(changes: &[Change]) -> u32 {
             {
                 COMPACT_TIMELINE_DELTAS_VERSION
             }
-            _ => MIN_VERSION,
+            _ => FIRST_VERSION,
         };
         min = min.max(needed);
     }
@@ -1655,8 +1668,7 @@ mod project_discovery_tests {
 
     #[test]
     fn a_directory_without_projects_keeps_the_earlier_shape() {
-        let old =
-            serde_json::json!({"checkouts":[{"path":"/w/ox","repository":"abc"}],"routes":[]});
+        let old = serde_json::json!({"checkouts":[{"path":"/w/ox","repository":"abc"}],"routes":{"aliases":[],"runtimes":[]}});
         let directory: ProjectDirectory = serde_json::from_value(old.clone()).unwrap();
         assert!(directory.projects.is_empty());
         assert_eq!(serde_json::to_value(&directory).unwrap(), old);
@@ -1666,7 +1678,7 @@ mod project_discovery_tests {
     fn a_directory_lists_defined_projects() {
         let frame = serde_json::json!({
             "checkouts": [],
-            "routes": [],
+            "routes": {"aliases": [], "runtimes": []},
             "projects": [{
                 "id": "p1",
                 "name": "OX",
@@ -1794,8 +1806,7 @@ mod project_discovery_tests {
         let parsed: Server = serde_json::from_value(repaired.clone()).unwrap();
         assert!(matches!(&parsed, Server::Projects { notes, .. } if notes.len() == 1));
         assert_eq!(serde_json::to_value(parsed).unwrap(), repaired);
-        let broken =
-            serde_json::json!({"checkouts":[],"routes":[],"projects_error":"OX cannot read it."});
+        let broken = serde_json::json!({"checkouts":[],"routes":{"aliases":[],"runtimes":[]},"projects_error":"OX cannot read it."});
         let directory: ProjectDirectory = serde_json::from_value(broken.clone()).unwrap();
         assert_eq!(
             directory.projects_error.as_deref(),
@@ -1862,15 +1873,17 @@ mod project_discovery_tests {
             "an unknown field is refused"
         );
 
-        let listing = serde_json::json!({"checkouts":[],"routes":[{"runtime":"codex","billing":"subscription"}],"projects_revision":3,"new_thread_route":{"runtime":"codex","billing":"subscription"}});
+        let listing = serde_json::json!({"checkouts":[],"routes":{"aliases":[],"runtimes":[{"runtime":"codex","subscription":true}]},"projects_revision":3,"new_thread_route":{"runtime":"codex","billing":"subscription"}});
         let directory: ProjectDirectory = serde_json::from_value(listing.clone()).unwrap();
         assert_eq!(
             directory.new_thread_route,
             Some(crate::runtime::Route::CODEX_SUBSCRIPTION)
         );
         assert_eq!(serde_json::to_value(&directory).unwrap(), listing);
-        let none: ProjectDirectory =
-            serde_json::from_value(serde_json::json!({"checkouts":[],"routes":[]})).unwrap();
+        let none: ProjectDirectory = serde_json::from_value(
+            serde_json::json!({"checkouts":[],"routes":{"aliases":[],"runtimes":[]}}),
+        )
+        .unwrap();
         assert_eq!(
             none.new_thread_route, None,
             "absent on older hosts and when unset"

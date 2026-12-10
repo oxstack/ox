@@ -2183,6 +2183,34 @@
         }
       ]
     },
+    "GroupedRoutes": {
+      "additionalProperties": false,
+      "description": "The routes, run by run, with the API alias lists stored once.",
+      "properties": {
+        "aliases": {
+          "description": "Distinct API alias lists, referred to by index from `runtimes`.",
+          "items": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "type": "array"
+        },
+        "runtimes": {
+          "description": "In route order. A runtime whose routes are not adjacent appears again.",
+          "items": {
+            "$ref": "#/$defs/RuntimeRoutes"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "aliases",
+        "runtimes"
+      ],
+      "type": "object"
+    },
     "HandoffPage": {
       "description": "A position in the conversation selected by the operator for a handoff.",
       "properties": {
@@ -3299,10 +3327,8 @@
           ]
         },
         "routes": {
-          "items": {
-            "$ref": "#/$defs/Route"
-          },
-          "type": "array"
+          "$ref": "#/$defs/GroupedRoutes",
+          "description": "Sent grouped ([`route_sets::GroupedRoutes`]); read as the plain list."
         }
       },
       "required": [
@@ -4479,6 +4505,30 @@
       ],
       "type": "string"
     },
+    "RuntimeRoutes": {
+      "additionalProperties": false,
+      "description": "One run of a runtime's routes: its subscription route, if `subscription`,\nthen one API route for each alias in `aliases[api]`.",
+      "properties": {
+        "api": {
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "runtime": {
+          "$ref": "#/$defs/Runtime"
+        },
+        "subscription": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "runtime"
+      ],
+      "type": "object"
+    },
     "Scope": {
       "properties": {
         "project": {
@@ -4777,10 +4827,8 @@
               "type": "array"
             },
             "routes": {
-              "items": {
-                "$ref": "#/$defs/Route"
-              },
-              "type": "array"
+              "$ref": "#/$defs/GroupedRoutes",
+              "description": "Sent grouped ([`route_sets::GroupedRoutes`]); read as the plain list."
             },
             "type": {
               "const": "hello",

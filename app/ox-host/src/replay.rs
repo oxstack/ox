@@ -74,7 +74,7 @@ mod tests {
     use super::*;
     use ox_desk_core::{
         host_protocol::{
-            COMPACT_TIMELINE_DELTAS_VERSION, INCREMENTAL_TIMELINE_VERSION, MIN_VERSION,
+            COMPACT_TIMELINE_DELTAS_VERSION, FIRST_VERSION, INCREMENTAL_TIMELINE_VERSION,
         },
         runtime::Route,
     };
@@ -92,7 +92,7 @@ mod tests {
         let start = replay.cursor.clone();
         for (scope, value) in [(&a, 10), (&b, 20), (&a, 30)] {
             replay.cursor.seq += 1;
-            replay.append(scope.clone(), vec![value].into(), MIN_VERSION);
+            replay.append(scope.clone(), vec![value].into(), FIRST_VERSION);
         }
         assert_eq!(
             replay
@@ -132,7 +132,7 @@ mod tests {
         );
         for _ in 0..4097 {
             replay.cursor.seq += 1;
-            replay.append(a.clone(), vec![1].into(), MIN_VERSION);
+            replay.append(a.clone(), vec![1].into(), FIRST_VERSION);
         }
         assert!(replay.after(None, &start, 1).is_none());
     }
@@ -143,9 +143,9 @@ mod tests {
         let mut replay = Replay::new(0, "boot".into());
         let start = replay.cursor.clone();
         for (scope, marker, min_version) in [
-            (&a, 1, MIN_VERSION),
+            (&a, 1, FIRST_VERSION),
             (&b, 2, INCREMENTAL_TIMELINE_VERSION),
-            (&a, 3, MIN_VERSION),
+            (&a, 3, FIRST_VERSION),
             (&b, 4, COMPACT_TIMELINE_DELTAS_VERSION),
         ] {
             replay.cursor.seq += 1;
@@ -207,7 +207,7 @@ mod tests {
         };
         for (scope, marker) in [(antigravity, 1), (codex, 2)] {
             replay.cursor.seq += 1;
-            replay.append(scope, vec![marker].into(), MIN_VERSION);
+            replay.append(scope, vec![marker].into(), FIRST_VERSION);
         }
         let markers = |version| {
             replay

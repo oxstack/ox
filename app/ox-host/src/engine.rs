@@ -4947,7 +4947,6 @@ fn catalog_row(view: &wire::SessionView) -> wire::SessionView {
         "owned",
         "route",
         "origin",
-        "worker_marks",
         "worker_model",
         "worker_notice",
         "last_result",
@@ -4956,6 +4955,11 @@ fn catalog_row(view: &wire::SessionView) -> wire::SessionView {
     ]
     .into_iter()
     .filter_map(|k| Some((k.to_owned(), view.detail.get(k)?.clone())))
+    .chain(
+        view.detail
+            .get("worker_marks")
+            .map(|marks| ("worker_marks".to_owned(), catalog_worker_marks(marks))),
+    )
     .chain(
         catalog_linked_workers(&view.detail["linked_workers"])
             .map(|jobs| ("linked_workers".to_owned(), jobs)),
@@ -4976,6 +4980,17 @@ fn catalog_row(view: &wire::SessionView) -> wire::SessionView {
             .collect(),
         detail,
     }
+}
+/// Worker marks without the finished run's answer. `last.result` holds a
+/// worker's whole final message, and on a busy host it was three quarters of
+/// the catalog. No list reads it: a parent reads the answer through the worker
+/// tools, and a person reads it in the worker's own transcript.
+fn catalog_worker_marks(marks: &serde_json::Value) -> serde_json::Value {
+    let mut marks = marks.clone();
+    if let Some(last) = marks.get_mut("last").and_then(|l| l.as_object_mut()) {
+        last.remove("result");
+    }
+    marks
 }
 /// The linked-worker roster a sidebar needs to nest remote workers under their
 /// lead: identity, host, title, route, status and target session. Ceilings,
@@ -5936,8 +5951,7 @@ mod tests {
     }
 
     #[test]
-    fn v1_subscriptions_keep_codex_and_claude_across_antigravity_activity() {
-        use ox_desk_core::runtime::Runtime;
+    fn a_client_older_than_grouped_routes_is_told_to_update() {
         let root = tempfile::tempdir().unwrap();
         let config = RuntimeConfig {
             ox: "/usr/bin/false".into(),
@@ -5949,8 +5963,7 @@ mod tests {
         };
         let (tx, _rx) = std::sync::mpsc::sync_channel(8);
         let mut engine = Engine::open(config, root.path(), tx).unwrap();
-        let mut listeners = vec![];
-        for (id, version) in [(1, 1), (2, wire::VERSION)] {
+        for (id, version) in [(1, wire::COMPACT_ROUTES_VERSION - 1), (2, wire::VERSION)] {
             let (peer, frames) = crate::transport::test_peer();
             engine.clients.insert(
                 id,
@@ -5966,62 +5979,23 @@ mod tests {
                     surface: None,
                 },
             );
-            engine.request(id, Client::Hello { version }).unwrap();
-            let hello = serde_json::from_slice::<Server>(&frames.try_recv().unwrap()).unwrap();
-            assert!(matches!(hello, Server::Hello { version: got, .. } if got == version));
-            engine
-                .request(
-                    id,
-                    Client::Subscribe {
-                        scope: None,
-                        after: None,
-                        terminal: false,
-                    },
-                )
-                .unwrap();
-            let snapshot = serde_json::from_slice::<Server>(&frames.try_recv().unwrap()).unwrap();
-            let Server::Snapshot { cursor, .. } = snapshot else {
-                panic!("expected snapshot")
-            };
-            listeners.push((id, cursor, frames));
-        }
-        for runtime in [Runtime::Codex, Runtime::Antigravity, Runtime::Claude] {
-            let scope = Scope {
-                project: root.path().into(),
-                route: runtime.route(None),
-            };
-            engine.broadcast(&scope, vec![]).unwrap();
-        }
-        for (id, cursor, frames) in listeners {
-            let expected = if id == 1 {
-                vec![Runtime::Codex, Runtime::Claude]
+            let answer = engine.request(id, Client::Hello { version });
+            let packet = frames.try_recv().unwrap();
+            let raw: serde_json::Value = serde_json::from_slice(&packet).unwrap();
+            if version < wire::MIN_VERSION {
+                assert!(answer.is_err());
+                let message = wire::version_mismatch(wire::VERSION, version);
+                assert!(message.contains("Update OX"), "{message}");
+                assert!(matches!(serde_json::from_value::<Server>(raw).unwrap(),
+                        Server::Error { message: got, .. } if got == message));
             } else {
-                vec![Runtime::Codex, Runtime::Antigravity, Runtime::Claude]
-            };
-            let received = || {
-                frames
-                    .try_iter()
-                    .map(|packet| {
-                        let frame = serde_json::from_slice::<Server>(&packet).unwrap();
-                        let Server::Delta { scope, .. } = frame else {
-                            panic!("expected delta")
-                        };
-                        scope.route.runtime
-                    })
-                    .collect::<Vec<_>>()
-            };
-            assert_eq!(received(), expected);
-            engine
-                .request(
-                    id,
-                    Client::Subscribe {
-                        scope: None,
-                        after: Some(cursor),
-                        terminal: false,
-                    },
-                )
-                .unwrap();
-            assert_eq!(received(), expected);
+                answer.unwrap();
+                assert!(raw["routes"]["runtimes"].is_array(), "{raw}");
+                assert!(matches!(
+                    serde_json::from_value::<Server>(raw).unwrap(),
+                    Server::Hello { version: got, .. } if got == version
+                ));
+            }
         }
     }
 
@@ -6260,6 +6234,43 @@ mod tests {
                 .iter()
                 .any(|c| matches!(c, Change::Transcript { .. }))
         );
+    }
+
+    #[test]
+    fn a_catalog_row_keeps_how_a_worker_ended_but_not_its_answer() {
+        let answer = "A long final answer. ".repeat(500);
+        let marks = json!({
+            "cancelled": false,
+            "started_at": 1,
+            "run_started_at": 1,
+            "actual_model": "model-a",
+            "last": {"status": "completed", "result": answer, "model": "model-a"},
+        });
+        let view = wire::SessionView {
+            id: "worker".into(),
+            title: "Worker".into(),
+            parent: None,
+            status: "idle".into(),
+            updated_at: 1,
+            capabilities: vec![],
+            detail: json!({
+                "owned": true,
+                "worker_marks": marks,
+                "last_result": {"turn": "t1", "completed_at": 2, "outcome": "completed"},
+            }),
+        };
+        let row = catalog_row(&view);
+        let mut expected = marks.clone();
+        expected["last"].as_object_mut().unwrap().remove("result");
+        assert_eq!(row.detail["worker_marks"], expected);
+        assert_eq!(row.detail["last_result"], view.detail["last_result"]);
+        assert!(
+            !serde_json::to_string(&row)
+                .unwrap()
+                .contains("final answer")
+        );
+        // The host's own row, which it saves and restores marks from, is untouched.
+        assert_eq!(view.detail["worker_marks"]["last"]["result"], answer);
     }
 
     #[test]

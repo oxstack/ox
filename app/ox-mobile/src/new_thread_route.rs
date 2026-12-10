@@ -409,7 +409,7 @@ mod tests {
         );
         // The listing carries it for the phone to read.
         let directory: ProjectDirectory = serde_json::from_value(serde_json::json!({
-            "checkouts": [], "routes": [], "new_thread_route": {"runtime":"codex","billing":"subscription"}
+            "checkouts": [], "routes": {"aliases": [], "runtimes": []}, "new_thread_route": {"runtime":"codex","billing":"subscription"}
         }))
         .unwrap();
         assert_eq!(directory.new_thread_route, Some(codex()));
