@@ -1,3 +1,4 @@
+mod action_journal;
 mod attachments;
 mod control;
 mod doctor;
