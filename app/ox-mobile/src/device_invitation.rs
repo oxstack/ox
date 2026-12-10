@@ -80,6 +80,13 @@ impl PairingCode {
     }
 }
 
+/// The grants an invitation asks for, as `(terminal, worker)`. A code for
+/// another OX host is the worker-host one, so it never carries terminal access.
+#[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
+pub(crate) fn asked(host: bool, terminal: bool, this_has_terminal: bool) -> (bool, bool) {
+    (!host && terminal && this_has_terminal, host)
+}
+
 /// The host refuses terminal access this phone does not have itself. A grant
 /// is named only when it is on, so a host of the previous release, which
 /// knows no grants, still issues a plain invitation.
@@ -98,6 +105,15 @@ pub(crate) fn pair_device_request(terminal: bool, worker: bool) -> serde_json::V
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_host_code_grants_workers_and_never_a_terminal() {
+        assert_eq!(asked(false, false, true), (false, false));
+        assert_eq!(asked(false, true, true), (true, false));
+        // A phone without terminal access cannot pass it on.
+        assert_eq!(asked(false, true, false), (false, false));
+        assert_eq!(asked(true, true, true), (false, true));
+    }
 
     #[test]
     fn an_invitation_request_names_only_the_grants_that_are_on() {

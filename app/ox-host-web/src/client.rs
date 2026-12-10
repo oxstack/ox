@@ -6,7 +6,7 @@ use crate::terminal_protocol::{
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use futures_util::{SinkExt, Stream, StreamExt};
-use ox_desk_core::host_protocol::{Scope, history_stream};
+use ox_desk_core::host_protocol::Scope;
 use p256::ecdsa::{Signature, SigningKey, signature::Signer};
 use reqwest::header;
 use serde::{Deserialize, Serialize};
@@ -24,12 +24,8 @@ use tokio_tungstenite::{
 const COOKIE: &str = "__Host-ox-device";
 pub(crate) type Socket = WebSocketStream<MaybeTlsStream<Wire>>;
 const LIMIT: usize = 64 * 1024 * 1024;
-pub(crate) const HISTORY_BLOCKS_HEADER: &str = "x-ox-history-blocks";
-/// The local host encoder writes the tagged variant first. These two updates
-/// contain history and have no effect on the bridge's discovery permissions.
-pub(crate) fn history_prefix(bytes: &[u8]) -> bool {
-    bytes.starts_with(br#"{"type":"snapshot","#) || bytes.starts_with(br#"{"type":"delta","#)
-}
+/// What a client is told by a host that does not compress its session socket.
+pub(crate) const UPDATE_HOST: &str = "This host runs an older OX that does not compress sessions. Update OX on the host, then reconnect.";
 
 mod operator;
 pub use operator::Operator;
@@ -946,9 +942,10 @@ impl PairedClient {
         );
         req.headers_mut()
             .insert(header::COOKIE, self.cookie.clone());
+        use crate::stream_compression::{HEADER, ZSTD};
         if path == "socket" {
             req.headers_mut()
-                .insert(HISTORY_BLOCKS_HEADER, header::HeaderValue::from_static("1"));
+                .insert(HEADER, header::HeaderValue::from_static(ZSTD));
         }
         // The bridge sends each host frame as one text message. A project snapshot
         // can exceed tungstenite's default 16 MiB single-frame limit.
@@ -968,9 +965,10 @@ impl PairedClient {
         let connect = async {
             let stream = crate::iroh_link::open(&self.origin).await?;
             used.store(stream.connection(), std::sync::atomic::Ordering::Relaxed);
-            let (socket, _) =
+            let (socket, response) =
                 tokio_tungstenite::client_async_tls_with_config(req, stream, config, None).await?;
-            Ok::<_, WebSocketError>((socket, std::time::Instant::now()))
+            let compressed = compressed_reply(response.headers());
+            Ok::<_, WebSocketError>((socket, compressed, std::time::Instant::now()))
         };
         let connected = tokio::time::timeout(Duration::from_secs(12), connect).await;
         if !matches!(connected, Ok(Ok(_))) {
@@ -979,7 +977,12 @@ impl PairedClient {
                 used.load(std::sync::atomic::Ordering::Relaxed),
             );
         }
-        connected?.map_err(websocket_error)
+        let (socket, compressed, since) = connected?.map_err(websocket_error)?;
+        // The session socket only reads a compressed stream.
+        if path == "socket" && !compressed {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, UPDATE_HOST));
+        }
+        Ok((socket, since))
     }
 
     /// Dropping the input detaches from a host-owned session and ends a provider login.
@@ -1209,31 +1212,27 @@ impl Drop for PreparedTerminal {
     }
 }
 
+/// Whether the host's upgrade reply says it compresses the session socket.
+/// A host from before compression does not answer the header.
+fn compressed_reply(headers: &header::HeaderMap) -> bool {
+    use crate::stream_compression::{HEADER, ZSTD};
+    headers.get(HEADER).is_some_and(|v| v == ZSTD)
+}
+
+/// Each message is the next piece of the bridge's compressed stream, which
+/// decodes to exactly what the shared reader takes. A message that does not
+/// decode ends the session, so the reader sees the host disconnect.
 async fn receive_session(
     mut reader: impl Stream<Item = Result<Message, WebSocketError>> + Unpin,
     mut output: impl tokio::io::AsyncWrite + Unpin,
 ) -> io::Result<()> {
-    let mut in_history = false;
+    let mut stream = crate::stream_compression::Decompressor::new()?;
     while let Some(msg) = reader.next().await {
         match msg.map_err(io::Error::other)? {
-            Message::Binary(block)
-                if block.len() <= history_stream::BLOCK_BYTES
-                    && (in_history
-                        || (block.len() == history_stream::BLOCK_BYTES
-                            && history_prefix(&block))) =>
-            {
-                if !in_history {
-                    output.write_u8(history_stream::MARKER).await?;
-                }
-                output.write_u32(block.len() as u32).await?;
-                output.write_all(&block).await?;
-                in_history = block.len() == history_stream::BLOCK_BYTES;
-            }
-            Message::Text(data) if !in_history && data.len() <= LIMIT => {
-                output.write_all(data.as_bytes()).await?;
-                if !data.ends_with('\n') {
-                    output.write_all(b"\n").await?;
-                }
+            Message::Binary(bytes) => {
+                // One host frame, or one history block with its header.
+                let frame = stream.message(&bytes, LIMIT + 1)?;
+                output.write_all(&frame).await?;
             }
             Message::Ping(_) | Message::Pong(_) => (),
             _ => break,
@@ -1245,33 +1244,96 @@ async fn receive_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ox_desk_core::host_protocol::history_stream;
 
-    #[tokio::test]
-    async fn a_new_client_reads_an_old_bridges_single_text_snapshot() {
-        let mut text =
-            r#"{"type":"snapshot","cursor":{"epoch":"old","seq":3},"scopes":[]}"#.to_owned();
-        text.push_str(&" ".repeat(16 * 1024 * 1024));
-        let messages = futures_util::stream::iter([Ok(Message::text(text))]);
-        let mut wire = Vec::new();
-        receive_session(messages, &mut wire).await.unwrap();
-        assert!(
-            matches!(ox_desk_core::host_protocol::read_frame(&mut wire.as_slice()).unwrap(),
-            ox_desk_core::host_protocol::Server::Snapshot {cursor, ..} if cursor.seq == 3)
-        );
+    fn compressed_messages(parts: &[&[u8]]) -> Vec<Result<Message, WebSocketError>> {
+        let mut stream = crate::stream_compression::Compressor::new().unwrap();
+        parts
+            .iter()
+            .map(|part| Ok(Message::Binary(stream.message(part).unwrap().into())))
+            .collect()
+    }
+
+    fn history_block(first: bool, bytes: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        if first {
+            out.push(history_stream::MARKER);
+        }
+        out.extend((bytes.len() as u32).to_be_bytes());
+        out.extend(bytes);
+        out
     }
 
     #[tokio::test]
-    async fn a_text_reply_cannot_complete_an_interrupted_binary_snapshot() {
-        let mut bytes =
+    async fn a_compressed_session_carries_frames_and_history_blocks() {
+        use ox_desk_core::host_protocol::{Server, read_frame};
+        let mut snapshot =
             br#"{"type":"snapshot","cursor":{"epoch":"boot","seq":3},"scopes":[]}"#.to_vec();
-        bytes.resize(history_stream::BLOCK_BYTES, b' ');
-        let messages = futures_util::stream::iter([
-            Ok(Message::Binary(bytes.into())),
-            Ok(Message::text(r#"{"type":"ack","id":"next"}"#)),
+        snapshot.resize(history_stream::BLOCK_BYTES + 10, b' ');
+        let (first, rest) = snapshot.split_at(history_stream::BLOCK_BYTES);
+        let messages = compressed_messages(&[
+            b"{\"type\":\"ack\",\"id\":\"one\"}\n",
+            &history_block(true, first),
+            &history_block(false, rest),
+            b"{\"type\":\"ack\",\"id\":\"two\"}\n",
         ]);
+        let mut wire = Vec::new();
+        receive_session(futures_util::stream::iter(messages), &mut wire)
+            .await
+            .unwrap();
+        let mut input = wire.as_slice();
+        assert!(matches!(read_frame(&mut input).unwrap(), Server::Ack { id } if id == "one"));
+        assert!(
+            matches!(read_frame(&mut input).unwrap(), Server::Snapshot { cursor, .. } if cursor.seq == 3)
+        );
+        assert!(matches!(read_frame(&mut input).unwrap(), Server::Ack { id } if id == "two"));
+        assert!(input.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_cut_or_damaged_session_message_is_an_error_and_ends_the_stream() {
+        let ack = b"{\"type\":\"ack\",\"id\":\"one\"}\n";
+        let mut messages = compressed_messages(&[ack, ack]);
+        let Ok(Message::Binary(second)) = messages.pop().unwrap() else {
+            unreachable!()
+        };
+        for damaged in [
+            second.slice(..second.len() - 1),
+            tokio_tungstenite::tungstenite::Bytes::from_static(&[0x55; 16]),
+        ] {
+            let mut stream = messages
+                .iter()
+                .map(|m| Ok(m.as_ref().unwrap().clone()))
+                .collect::<Vec<_>>();
+            stream.push(Ok(Message::Binary(damaged)));
+            let mut wire = Vec::new();
+            assert!(
+                receive_session(futures_util::stream::iter(stream), &mut wire)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(wire, ack);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_uncompressed_text_frame_ends_the_session() {
+        let messages =
+            futures_util::stream::iter([Ok(Message::text(r#"{"type":"ack","id":"next"}"#))]);
         let mut wire = Vec::new();
         receive_session(messages, &mut wire).await.unwrap();
         assert!(ox_desk_core::host_protocol::read_frame(&mut wire.as_slice()).is_err());
+    }
+
+    #[test]
+    fn a_host_that_does_not_answer_the_compression_header_is_refused() {
+        use crate::stream_compression::{HEADER, ZSTD};
+        let mut headers = header::HeaderMap::new();
+        assert!(!compressed_reply(&headers));
+        headers.insert(HEADER, header::HeaderValue::from_static("gzip"));
+        assert!(!compressed_reply(&headers));
+        headers.insert(HEADER, header::HeaderValue::from_static(ZSTD));
+        assert!(compressed_reply(&headers));
     }
 
     #[test]
@@ -1511,6 +1573,7 @@ where
             let mut started = false;
             let mut selected = false;
             let mut viewport = operator::RemoteViewport::default();
+            let mut stream = crate::stream_compression::Decompressor::new()?;
             while let Some(frame) = incoming.next().await {
                 let frame = match frame {
                     Ok(frame) => frame,
@@ -1556,6 +1619,7 @@ where
                         }
                     }
                     Message::Binary(bytes) if selected && started => {
+                        let bytes = stream.message(&bytes, MAX_OUTPUT_BYTES)?;
                         let Some(frame) = WireViewport::decode(&bytes) else {
                             return Err(io::Error::new(
                                 io::ErrorKind::InvalidData,
