@@ -491,6 +491,51 @@ impl Store {
             self.changed.mark(Changed::NOTICE);
         }
     }
+    /// Put a page of older items in front of a thread's. A user message on it was
+    /// sent before any send this client still waits on, so it is not that send
+    /// arriving: each waiting send counts it among the copies it saw at send time.
+    fn prepend_older(&mut self, thread: &str, items: Vec<TimelineItem>) -> io::Result<()> {
+        let owner = Some(thread.to_owned());
+        let remote = self.remote();
+        let signatures: Vec<_> = remote
+            .into_iter()
+            .flat_map(|r| {
+                let waiting = r
+                    .unconfirmed
+                    .iter()
+                    .filter(|u| u.owner == owner)
+                    .map(|u| compose::signature(&u.text, &u.images));
+                let sending = r
+                    .pending
+                    .values()
+                    .filter(|p| p.owner == owner)
+                    .filter_map(|p| p.draft.as_ref().map(compose::Draft::signature));
+                waiting.chain(sending).collect::<Vec<_>>()
+            })
+            .collect();
+        let Some(t) = self.transcripts.get_mut(thread) else {
+            return Ok(());
+        };
+        let count = |t: &Transcript| -> Vec<usize> {
+            signatures
+                .iter()
+                .map(|(text, attachments)| t.user_messages(text, attachments))
+                .collect()
+        };
+        let before = count(t);
+        prepend_items(t, items)?;
+        let mut added = count(t).into_iter().zip(before).map(|(a, b)| a - b);
+        let remote = self.remote_mut();
+        for u in remote.unconfirmed.iter_mut().filter(|u| u.owner == owner) {
+            u.seen += added.next().unwrap_or_default();
+        }
+        for p in remote.pending.values_mut().filter(|p| p.owner == owner) {
+            if p.draft.is_some() {
+                p.seen += added.next().unwrap_or_default();
+            }
+        }
+        Ok(())
+    }
     /// The thread's transcript, once the host sent its timeline.
     fn based(&mut self, thread: &str) -> Option<&mut Transcript> {
         self.transcripts.get_mut(thread).filter(|t| t.host_based)
@@ -1181,7 +1226,7 @@ impl Store {
             Change::Earlier { thread, items } => {
                 if let Some(t) = self.based(&thread) {
                     if t.host_hidden == 0 {
-                        prepend_items(t, items)?;
+                        self.prepend_older(&thread, items)?;
                         self.changed.transcript(&thread);
                     } else {
                         // They go in front of items this replica was never sent.
@@ -1195,8 +1240,9 @@ impl Store {
                 items,
                 hidden,
             } => {
-                if let Some(t) = self.based(&thread) {
-                    prepend_items(t, items)?;
+                if self.based(&thread).is_some() {
+                    self.prepend_older(&thread, items)?;
+                    let t = self.based(&thread).expect("checked above");
                     let older = t.host_older;
                     t.set_host_older(hidden, older);
                     t.host_paging = false;
@@ -2483,6 +2529,72 @@ mod local_command_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn an_older_page_is_not_mistaken_for_an_unconfirmed_send_arriving() {
+        use crate::host_protocol::{Timeline, TimelineItem};
+        let user = |id: &str, text: &str| TimelineItem {
+            turn: id.into(),
+            id: id.into(),
+            role: "user".into(),
+            text: String::new(),
+            detail: serde_json::json!({"UserMessage":{"content":[{"text":text,"path":null}]}}),
+            revision: 1,
+        };
+        // The send never reached the host: the composer holds it again.
+        let mut parked = Store::remote_client(profile(), |_, _| Ok("id".into()));
+        parked.edit(Some("lead"), "Run the tests".into());
+        let mut drafts = parked.take_replica_drafts().unwrap();
+        drafts.unconfirmed.push(Unconfirmed {
+            request: "lost".into(),
+            owner: Some("lead".into()),
+            text: "Run the tests".into(),
+            images: vec![],
+            seen: 0,
+        });
+        let mut store = Store::remote_client(profile(), |_, _| Ok("id".into()));
+        store.restore_replica_drafts(drafts);
+        let delta = |changes| Server::Delta {
+            cursor: crate::host_protocol::Cursor {
+                epoch: "e".into(),
+                seq: 1,
+            },
+            scope: crate::host_protocol::Scope {
+                project: profile().project,
+                route: profile().route,
+            },
+            changes,
+        };
+        store
+            .apply_host(delta(vec![Change::Transcript {
+                thread: "lead".into(),
+                timeline: Timeline {
+                    items: vec![user("late", "Something else")],
+                    detail: serde_json::json!({"ready":true}),
+                    hidden: 1,
+                    synced: Default::default(),
+                },
+            }]))
+            .unwrap();
+        assert_eq!(store.draft(Some("lead")), "Run the tests");
+        // The same words, sent long before, scroll into view.
+        store
+            .apply_host(delta(vec![Change::Older {
+                thread: "lead".into(),
+                items: vec![user("early", "Run the tests")],
+                hidden: 0,
+            }]))
+            .unwrap();
+        assert_eq!(store.draft(Some("lead")), "Run the tests");
+        // The send arriving now does clear it.
+        store
+            .apply_host(delta(vec![Change::Items {
+                thread: "lead".into(),
+                items: vec![user("now", "Run the tests")],
+            }]))
+            .unwrap();
+        assert_eq!(store.draft(Some("lead")), "");
     }
 
     #[test]
