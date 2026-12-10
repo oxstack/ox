@@ -826,11 +826,7 @@ impl PairedClient {
             ) => Duration::from_secs(75),
             _ => Duration::from_secs(12),
         };
-        let path = if action["action"] == "routine" {
-            "settings?routine_intervals=true"
-        } else {
-            "settings"
-        };
+        let path = "settings";
         let request = action.to_string();
         let _slot = self
             .settings_slots
