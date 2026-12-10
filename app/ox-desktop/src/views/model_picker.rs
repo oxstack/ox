@@ -384,7 +384,8 @@ pub(super) struct ModelPicker {
     runtime: Option<Runtime>,
     source_runtime: Option<Runtime>,
     host_opencode: Option<bool>,
-    host_oxa: Vec<String>,
+    host_oxa: bool,
+    oxa_provider: bool,
     overlay_runtime: Option<Runtime>,
     route_catalog: Option<Entity<Vec<String>>>,
     /// Whether any API provider is configured; assumed until settings load.
@@ -432,6 +433,7 @@ impl ModelPicker {
                         this.favorites = settings.favorites;
                         if !this.target_catalog {
                             this.providers = settings.providers;
+                            this.oxa_provider = settings.oxa_provider;
                             this.add_aliases(settings.aliases);
                         }
                     }
@@ -455,7 +457,8 @@ impl ModelPicker {
             runtime: None,
             source_runtime: None,
             host_opencode: None,
-            host_oxa: Vec::new(),
+            host_oxa: false,
+            oxa_provider: false,
             overlay_runtime: None,
             route_catalog: None,
             providers: true,
@@ -486,40 +489,15 @@ impl ModelPicker {
         self
     }
 
-    /// Ask the host, local or paired, whether it can run OpenCode for `project`.
-    pub(super) fn with_host_opencode(self, project: PathBuf, cx: &mut Context<Self>) -> Self {
+    pub(super) fn with_host_runtimes(self, project: PathBuf, cx: &mut Context<Self>) -> Self {
         let link = self.link.clone();
         let task =
-            cx.background_spawn(async move { link.opencode_available(&project).unwrap_or(false) });
+            cx.background_spawn(async move { link.api_runtimes(&project).unwrap_or_default() });
         cx.spawn(async move |picker, cx| {
-            let available = task.await;
+            let (opencode, oxa) = task.await;
             let _ = picker.update(cx, |picker, cx| {
-                picker.host_opencode = Some(available);
-                cx.notify();
-            });
-        })
-        .detach();
-        self
-    }
-
-    pub(super) fn with_host_oxa(self, project: PathBuf, cx: &mut Context<Self>) -> Self {
-        let link = self.link.clone();
-        let task = cx.background_spawn(async move {
-            link.check_project(&project)
-                .ok()
-                .into_iter()
-                .flat_map(|directory| directory.routes)
-                .filter_map(|route| match (route.runtime, route.billing) {
-                    (Runtime::Oxa, ox_desk_core::runtime::Billing::Api(alias)) => Some(alias),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-        });
-        cx.spawn(async move |picker, cx| {
-            let aliases = task.await;
-            let _ = picker.update(cx, |picker, cx| {
-                picker.host_oxa = aliases.clone();
-                picker.add_aliases(aliases);
+                picker.host_opencode = Some(opencode);
+                picker.host_oxa = oxa;
                 cx.notify();
             });
         })
@@ -528,13 +506,17 @@ impl ModelPicker {
     }
 
     pub(super) fn host_oxa_available(&self) -> bool {
-        !self.host_oxa.is_empty()
+        self.host_oxa && self.oxa_provider
     }
 
     pub(super) fn set_overlay_runtime(&mut self, runtime: Runtime, cx: &mut Context<Self>) {
+        let filter_changed =
+            (self.overlay_runtime == Some(Runtime::Oxa)) != (runtime == Runtime::Oxa);
         self.overlay_runtime = Some(runtime);
-        self.cursor = 0;
-        self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        if filter_changed {
+            self.cursor = 0;
+            self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        }
         cx.notify();
     }
 
@@ -563,7 +545,6 @@ impl ModelPicker {
             .push(cx.observe(catalog, move |s, catalog, cx| {
                 s.entries.clone_from(&native);
                 s.add_aliases(catalog.read(cx).iter().cloned());
-                s.add_aliases(s.host_oxa.clone());
                 cx.notify();
             }));
         self
@@ -583,7 +564,6 @@ impl ModelPicker {
     /// Replace the catalog, keeping the search text and cursor position.
     pub(super) fn set_entries(&mut self, entries: Vec<Entry>, cx: &mut Context<Self>) {
         self.entries = dedup(entries);
-        self.add_aliases(self.host_oxa.clone());
         self.cursor = 0;
         cx.notify();
     }
@@ -603,18 +583,24 @@ impl ModelPicker {
     }
 
     fn rows(&self, cx: &App) -> Vec<Row> {
-        let configured = if self.runtime.or(self.overlay_runtime) == Some(Runtime::Oxa) {
-            Some(self.host_oxa.iter().map(String::as_str).collect())
-        } else if self.runtime == Some(Runtime::OpenCode) {
-            let Some(catalog) = &self.route_catalog else {
-                return vec![];
-            };
-            if self.host_opencode != Some(true) {
-                return vec![];
+        let configured = match self.runtime.or(self.overlay_runtime) {
+            Some(Runtime::Oxa) if !self.host_oxa_available() => return vec![],
+            Some(Runtime::Oxa) => Some(
+                self.entries
+                    .iter()
+                    .filter_map(|entry| entry.id.strip_prefix(API_PREFIX))
+                    .collect(),
+            ),
+            Some(Runtime::OpenCode) if self.runtime.is_some() => {
+                let Some(catalog) = &self.route_catalog else {
+                    return vec![];
+                };
+                if !self.host_opencode_available() {
+                    return vec![];
+                }
+                Some(catalog.read(cx).iter().map(String::as_str).collect())
             }
-            Some(catalog.read(cx).iter().map(String::as_str).collect())
-        } else {
-            None
+            _ => None,
         };
         arrange(
             &self.entries,

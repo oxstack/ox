@@ -747,19 +747,34 @@ reasoning_mandatory = true
     def result(client, thread, outcome):
         client.until(lambda frame: result_in(frame, thread, outcome))
 
-    def reply(client, thread, started=None):
+    def reply(client, thread, started=None, early_frames=()):
         first_text = None
         settled = False
 
-        def both(frame):
+        def both(frame, received=None):
             nonlocal first_text, settled
             if first_text is None and item_in(frame, "assistant", "fixture done"):
-                first_text = time.monotonic()
+                first_text = received if received is not None else time.monotonic()
             settled = settled or result_in(frame, thread, "completed")
             return settled and first_text is not None
 
-        client.until(both)
+        if not any(both(frame, received) for frame, received in early_frames):
+            client.until(both)
         return 1000 * (first_text - started) if started is not None else None
+
+    def open_reply(client, key, started):
+        # The host broadcasts a batch of timeline changes before it sends Opened.
+        # A fast turn can both stream text and settle within that same batch.
+        early_frames = []
+
+        def opened(frame):
+            if frame["type"] == "opened" and frame.get("id") == key:
+                return True
+            early_frames.append((frame, time.monotonic()))
+            return False
+
+        thread = client.until(opened)["thread"]
+        return thread, reply(client, thread, started, early_frames)
 
     provider.selected_during_stream = threading.Event()
     provider.second_part_visible = threading.Event()
@@ -767,6 +782,10 @@ reasoning_mandatory = true
     with session_host(root / "bin" / "ox-host", root, env, log=sys.stderr):
         with closing(Client(env["OX_HOST_SOCKET"], 10)) as missing:
             assert not any(r["runtime"] == "oxa" for r in missing.hello["routes"]), missing.hello
+            missing.send(type="surface", surface="desktop")
+            missing.send(type="local_opencode_available", project=str(project))
+            readiness = missing.until(lambda frame: frame["type"] == "local_opencode_available")
+            assert not readiness.get("oxa", False), readiness
         shutil.copy2(bundle / "oxa-host", root / "bin" / "oxa-host")
         with closing(Client(env["OX_HOST_SOCKET"], 9)) as old:
             assert route["route"] not in old.hello["routes"], old.hello
@@ -775,13 +794,16 @@ reasoning_mandatory = true
             assert not any(r["runtime"] == "oxa" and r["billing"] == "subscription"
                            for r in desktop.hello["routes"]), desktop.hello
             desktop.send(type="surface", surface="desktop")
+            desktop.send(type="local_opencode_available", project=str(project))
+            readiness = desktop.until(lambda frame: frame["type"] == "local_opencode_available")
+            assert readiness["oxa"] is True, readiness
             ready(desktop, route)
             desktop.act(route, "workspace", {"set_next_access": "workspace"})
             response(desktop, "workspace", ["ack"])
             before = time.monotonic()
             desktop.act(route, "edit", {"send_text": [None, "edit both files"]})
-            thread = response(desktop, "edit", ["opened"])["thread"]
-            metrics["host_start_to_first_text_with_edit_and_check"].append(reply(desktop, thread, before))
+            thread, elapsed = open_reply(desktop, "edit", before)
+            metrics["host_start_to_first_text_with_edit_and_check"].append(elapsed)
             assert (project / "fixture.txt").read_text() == "ready\n"
             assert (project / "second.txt").read_text() == "verified\n"
             _, edit = provider.requests.get(timeout=10)
@@ -842,10 +864,10 @@ reasoning_mandatory = true
                 key = f"cold-host-{index}"
                 start = time.monotonic()
                 phone.act(route, key, {"send_text": [None, "cold start"]})
-                other = response(phone, key, ["opened"])["thread"]
+                other, elapsed = open_reply(phone, key, start)
                 assert other not in seen
                 seen.add(other)
-                metrics["host_cold_send_to_first_text"].append(reply(phone, other, start))
+                metrics["host_cold_send_to_first_text"].append(elapsed)
                 provider.requests.get(timeout=10)
 
 

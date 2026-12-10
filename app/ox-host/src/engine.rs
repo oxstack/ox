@@ -1313,14 +1313,22 @@ impl Engine {
                 self.subscribe(id, scope, after)
             }
             Client::LocalOpenCodeAvailable { project } => {
-                // A same-user socket can ask this before Hello. The bridge denies it,
-                // and this boolean projects unchanged at every wire version.
-                let available = (client.version.is_none()
+                // A same-user socket can ask this before Hello. The bridge denies it.
+                let local_project = (client.version.is_none()
                     || client.surface == Some(ox_desk_core::surface::Surface::Desktop))
                     && project.is_absolute()
-                    && project.is_dir()
-                    && self.config.installed(Runtime::OpenCode);
-                self.reply(id, Server::LocalOpenCodeAvailable { available })
+                    && project.is_dir();
+                self.reply(
+                    id,
+                    Server::LocalOpenCodeAvailable {
+                        available: local_project && self.config.installed(Runtime::OpenCode),
+                        oxa: local_project
+                            && client
+                                .version
+                                .is_none_or(|version| version >= wire::OXA_VERSION)
+                            && self.config.installed(Runtime::Oxa),
+                    },
+                )
             }
             Client::WatchHandoffReads { proof } => {
                 if self.clients.get(&id).is_some_and(|c| {

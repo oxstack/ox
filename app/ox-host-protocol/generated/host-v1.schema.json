@@ -4921,6 +4921,10 @@
             "available": {
               "type": "boolean"
             },
+            "oxa": {
+              "description": "Whether the same local host includes the Oxa runtime.",
+              "type": "boolean"
+            },
             "type": {
               "const": "local_opencode_available",
               "type": "string"

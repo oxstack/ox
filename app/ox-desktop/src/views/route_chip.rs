@@ -320,7 +320,7 @@ impl Workbench {
             let picker = cx.new(|cx| {
                 ModelPicker::new(self.link.clone(), entries, window, cx)
                     .with_runtime(runtime)
-                    .with_host_opencode(self.project.clone(), cx)
+                    .with_host_runtimes(self.project.clone(), cx)
                     .with_handoff()
                     .with_route_catalog(&self.route_models, cx)
             });

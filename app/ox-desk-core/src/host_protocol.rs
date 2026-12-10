@@ -844,6 +844,9 @@ pub enum Server {
     #[serde(rename = "local_opencode_available")]
     LocalOpenCodeAvailable {
         available: bool,
+        /// Whether the same local host includes the Oxa runtime.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        oxa: bool,
     },
     Discovered {
         id: String,

@@ -648,8 +648,7 @@ impl Host {
             .collect();
         let picker = cx.new(|cx| {
             let mut picker = ModelPicker::new(self.link.clone(), entries, window, cx)
-                .with_host_opencode(project.clone(), cx)
-                .with_host_oxa(project, cx);
+                .with_host_runtimes(project, cx);
             picker.set_overlay_runtime(self.model_runtime, cx);
             picker
         });
@@ -724,8 +723,7 @@ impl Host {
         let picker = cx.new(|cx| {
             ModelPicker::new(self.link.clone(), entries, window, cx)
                 .with_runtime(runtime)
-                .with_host_opencode(project.clone(), cx)
-                .with_host_oxa(project, cx)
+                .with_host_runtimes(project, cx)
                 .with_route_catalog(&self.models, cx)
         });
         let subscription = cx.subscribe_in(

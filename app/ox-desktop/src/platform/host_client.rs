@@ -7,6 +7,7 @@ use ox_desk_core::{
         ApprovalRef, Client, ProcessView, Scope, ScopeState, Server, SessionView, VERSION,
     },
     links::LinkEvent,
+    runtime::Runtime,
     store::{Route, Store, ThreadRow, replica},
 };
 use ox_host_service::{Paths, connect_running, ensure_running, is_running};
@@ -37,19 +38,21 @@ impl HostLink {
             Self::Remote(host) => Some(host),
         }
     }
-    /// Whether the host this link reaches can run OpenCode for `project`.
-    pub(crate) fn opencode_available(&self, project: &Path) -> io::Result<bool> {
+    /// Whether the host can run OpenCode and Oxa for this project.
+    pub(crate) fn api_runtimes(&self, project: &Path) -> io::Result<(bool, bool)> {
         if self.remote().is_some() {
-            // A paired host lists OpenCode among its routes when it has it installed.
-            return Ok(self
-                .check_project(project)?
-                .routes
-                .iter()
-                .any(|route| route.runtime == ox_desk_core::runtime::Runtime::OpenCode));
+            let routes = self.check_project(project)?.routes;
+            return Ok((
+                routes
+                    .iter()
+                    .any(|route| route.runtime == Runtime::OpenCode),
+                routes.iter().any(|route| route.runtime == Runtime::Oxa),
+            ));
         }
-        // The picker checks the running host without preparing a session subscription.
+        // This same-user request reads only the installed executables. The picker
+        // already has the settings and discovered models for the local provider.
         let Some(mut socket) = connect_running(&Paths::discover()?)? else {
-            return Ok(false);
+            return Ok((false, false));
         };
         socket.set_read_timeout(Some(Duration::from_secs(5)))?;
         write_frame(
@@ -59,11 +62,9 @@ impl HostLink {
             },
         )?;
         match read_frame(&mut BufReader::new(socket))? {
-            Server::LocalOpenCodeAvailable { available } => Ok(available),
+            Server::LocalOpenCodeAvailable { available, oxa } => Ok((available, oxa)),
             Server::Error { message, .. } => Err(io::Error::other(message)),
-            _ => Err(io::Error::other(
-                "Could not check the local OpenCode runtime",
-            )),
+            _ => Err(io::Error::other("Could not check the local API runtimes")),
         }
     }
     pub fn open_shell(&self, project: PathBuf, cx: &mut gpui::App) -> Result<(), String> {
