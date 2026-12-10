@@ -36,7 +36,7 @@ pub struct Profile {
     pub provider: String,
 }
 
-#[derive(Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub enum Connection {
     #[default]
     Connecting,
@@ -383,6 +383,9 @@ impl Store {
     /// Revalidate thread identity and billing before restoring a subscription.
     pub fn recover_from(&mut self, previous: &mut Self) {
         if self.is_host_client() && previous.is_host_client() {
+            if self.resume_replica(previous) {
+                return;
+            }
             if self.profile.project == previous.profile.project
                 && self.profile.route == previous.profile.route
             {
@@ -837,6 +840,7 @@ impl Store {
                 stderr_tail,
             } => {
                 let reason = crate::links::close_reason(&reason, &stderr_tail);
+                let keeping = self.keep_for_resume();
                 let sign_in = self.state == Connection::SignInRequired;
                 self.changed.mark(Changed::CONNECTION | Changed::ASK);
                 for (_, (_, pending)) in std::mem::take(&mut self.pending) {
@@ -860,18 +864,29 @@ impl Store {
                 for row in &mut self.catalog.rows {
                     row.status = None;
                 }
+                let mut kept = vec![];
                 for (id, thread) in &mut self.transcripts {
-                    let was_busy = thread.active_turn.take().is_some() || thread.is_loading();
+                    let active_turn = thread.active_turn.take();
+                    let was_busy = active_turn.is_some() || thread.is_loading();
                     if self.selected.as_ref() == Some(id)
                         || (was_busy && !self.ended_threads.contains(id))
                     {
                         self.reopen.push(id.clone());
                     }
-                    thread.verified = false;
-                    thread.ready = false;
-                    thread.loading = false;
-                    thread.access = None;
-                    thread.ceiling = None;
+                    let thread = replica::KeptThread {
+                        active_turn,
+                        verified: std::mem::take(&mut thread.verified),
+                        ready: std::mem::take(&mut thread.ready),
+                        loading: std::mem::take(&mut thread.loading),
+                        access: thread.access.take(),
+                        ceiling: thread.ceiling.take(),
+                    };
+                    if keeping {
+                        kept.push((id.clone(), thread));
+                    }
+                }
+                for (id, thread) in kept {
+                    self.keep_thread(id, thread);
                 }
                 return Ok(());
             }

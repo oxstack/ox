@@ -2,6 +2,13 @@ use crate::transport::Packet;
 use ox_desk_core::host_protocol::{Cursor, Scope, supports_route};
 use std::collections::VecDeque;
 
+/// Measured on a working host (2026-12-10): all scopes together published 577 KiB and
+/// 54 frames a minute, with single frames up to 2.5 MB. 8 MiB lasted 14 minutes, so a
+/// phone in a pocket for longer downloaded its whole scope again (up to 8.8 MB) on
+/// return. 32 MiB keeps about 55 minutes; the frame limit then binds at about 75.
+const RING_BYTES: usize = 32 * 1024 * 1024;
+const RING_FRAMES: usize = 4096;
+
 pub(crate) struct Replay {
     pub(crate) cursor: Cursor,
     floor: u64,
@@ -23,7 +30,7 @@ impl Replay {
         self.bytes += packet.len();
         self.frames
             .push_back((self.cursor.seq, scope, packet, min_version));
-        while self.bytes > 8 * 1024 * 1024 || self.frames.len() > 4096 {
+        while self.bytes > RING_BYTES || self.frames.len() > RING_FRAMES {
             let (seq, _, data, _) = self.frames.pop_front().expect("nonempty replay");
             self.floor = seq;
             self.bytes -= data.len();

@@ -6,8 +6,8 @@ use flume::Receiver;
 use ox_desk_core::{
     handoff::{HandoffStart, HandoffTransfer},
     host_protocol::{
-        Change, Client, ProcessView, Project, ProjectCheckout, ProjectEdit, ProjectQuery, Scope,
-        ScopeState, Server, SessionView, VERSION, WorkspaceFile, read_frame, write_frame,
+        Change, Client, Cursor, ProcessView, Project, ProjectCheckout, ProjectEdit, ProjectQuery,
+        Scope, ScopeState, Server, SessionView, VERSION, WorkspaceFile, read_frame, write_frame,
     },
     links::LinkEvent,
     live_catalog::{LiveCatalogEvent, decode_delta, decode_snapshot},
@@ -1141,15 +1141,24 @@ pub(crate) fn subscribe(
 ) -> io::Result<(Session, Receiver<LinkEvent>)> {
     scope.project =
         client::runtime()?.block_on(client.choose_project(&scope.project, &scope.route))?;
-    resubscribe(&client, scope)
+    resubscribe(&client, scope, None)
 }
 
-/// Reopen the already resolved scope without selecting a project again.
+/// Reopen the already resolved scope without selecting a project again. `resume` is
+/// the closed replica's `Store::resume_point`: when it names this scope, the host
+/// sends only what that replica missed.
 pub(crate) fn resubscribe(
     client: &PairedClient,
     scope: Scope,
+    resume: Option<(Scope, Cursor)>,
 ) -> io::Result<(Session, Receiver<LinkEvent>)> {
-    subscribe_link(Link::open(client)?, scope, None)
+    let link = Link::open(client)?;
+    let after = resume
+        .filter(|(at, _)| {
+            *at == scope && link.version >= ox_desk_core::host_protocol::SUBSCRIBE_RESUME_VERSION
+        })
+        .map(|(_, cursor)| cursor);
+    subscribe_link_after(link, scope, None, after)
 }
 
 /// Called on the background executor for idempotent host reads only.
@@ -1387,14 +1396,32 @@ fn verified_snapshot(
 }
 
 fn subscribe_link(
+    link: Link,
+    scope: Scope,
+    scope_check: Option<SnapshotCheck<'_>>,
+) -> io::Result<(Session, Receiver<LinkEvent>)> {
+    subscribe_link_after(link, scope, scope_check, None)
+}
+
+/// Subscribe on `link`. With `after`, the first frame is the host's replay (deltas,
+/// ending in an empty one) or, when it cannot replay, a snapshot.
+fn subscribe_link_after(
     mut link: Link,
     scope: Scope,
     scope_check: Option<SnapshotCheck<'_>>,
+    after: Option<Cursor>,
 ) -> io::Result<(Session, Receiver<LinkEvent>)> {
     if !ox_desk_core::host_protocol::supports_route(link.version, &scope.route) {
         return Err(io::Error::other("Update the OX host to use this route."));
     }
-    request_snapshot(&mut link, &scope)?;
+    write_frame(
+        &mut link.socket,
+        &Client::Subscribe {
+            scope: Some(scope.clone()),
+            after: after.clone(),
+            terminal: false,
+        },
+    )?;
     // Validate the first host frame with a timeout before starting the idle stream.
     let first = read_frame(&mut link.input)?;
     if let Server::Error { message, .. } = first {
@@ -1419,6 +1446,8 @@ fn subscribe_link(
         local: false,
         native_commands: true,
         worker_placement: link.caps.iter().any(|cap| cap == "worker_placement"),
+        after,
+        terminal: false,
     }
     .attach(scope, link.input, link.socket, move |event| {
         let _ = events.send(event);

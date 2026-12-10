@@ -1308,6 +1308,15 @@ mod tests {
         };
         a.host(&app, &serde_json::to_vec(&hello).unwrap()).unwrap();
         assert!(a.permit(&app, &subscribe(&scope)));
+        // A resuming phone's cursor reaches the host unchanged: the bridge forwards the
+        // frame it parsed and permitted.
+        let cursor = serde_json::json!({"epoch": "boot", "seq": 42});
+        let resume: Client = serde_json::from_value(serde_json::json!({
+            "type": "subscribe", "scope": scope, "after": cursor,
+        }))
+        .unwrap();
+        assert!(a.permit(&app, &resume));
+        assert_eq!(serde_json::to_value(&resume).unwrap()["after"], cursor);
 
         // A scope outside the hello is refused with a reason that carries no request id.
         let req = subscribe(&unlisted);

@@ -2018,9 +2018,20 @@ impl Engine {
             && same_subscription
             && let Some(cursor) = after
             && let Some(version) = client.version
-            && let Some(mut frames) = self.replay.after(scope.as_ref(), &cursor, version)
+            && let Some(frames) = self.replay.after(scope.as_ref(), &cursor, version)
         {
-            replayed = Some(frames.all(|p| client.peer.send_for(p, "replay")));
+            // A scoped resume always ends with an empty delta at the current cursor
+            // (`wire::SUBSCRIBE_RESUME_VERSION`): the client learns the replay was
+            // taken even when it missed nothing.
+            let end = match &scope {
+                Some(scope) => Some(encode(&Server::Delta {
+                    cursor: self.replay.cursor.clone(),
+                    scope: scope.clone(),
+                    changes: vec![],
+                })?),
+                None => None,
+            };
+            replayed = Some(frames.chain(end).all(|p| client.peer.send_for(p, "replay")));
         }
         match replayed {
             Some(true) => return self.deliver_held_handoff(id, scope.as_ref()),
@@ -6590,6 +6601,7 @@ mod tests {
 
     mod workers {
         mod lineage;
+        mod resume;
 
         use super::*;
         use ox_desk_core::{

@@ -1,7 +1,7 @@
 //! Wire pump for an already negotiated host subscription on desktop or mobile.
 use crate::{
     actions::Action,
-    host_protocol::{Client, Scope, read_frame, read_local_frame, write_frame},
+    host_protocol::{Client, Cursor, Scope, read_frame, read_local_frame, write_frame},
     links::LinkEvent,
     store::{Profile, Store},
 };
@@ -23,6 +23,11 @@ pub struct ReplicaTransport {
     pub local: bool,
     pub native_commands: bool,
     pub worker_placement: bool,
+    /// The caller subscribed with this cursor (`Store::resume_point`), to a host that
+    /// negotiated `SUBSCRIBE_RESUME_VERSION`. `Store::recover_from` continues the closed replica.
+    pub after: Option<Cursor>,
+    /// The subscription's `terminal` flag, repeated if the replica asks for a snapshot.
+    pub terminal: bool,
 }
 
 impl ReplicaTransport {
@@ -67,7 +72,19 @@ impl ReplicaTransport {
                 }
             })?;
         let serial = AtomicU64::new(0);
-        Ok(Store::remote_client(
+        let resubscribe = {
+            let (tx, scope, terminal) = (tx.clone(), scope.clone(), self.terminal);
+            move || {
+                tx.try_send(Client::Subscribe {
+                    scope: Some(scope.clone()),
+                    after: None,
+                    terminal,
+                })
+                .map_err(|error| io::Error::other(error.to_string()))
+            }
+        };
+        let after = self.after.clone();
+        let mut store = Store::remote_client(
             Profile {
                 project: scope.project.clone(),
                 route: scope.route.clone(),
@@ -102,7 +119,9 @@ impl ReplicaTransport {
                 .map_err(|error| io::Error::other(error.to_string()))?;
                 Ok(id)
             },
-        ))
+        );
+        store.set_resume(after, Box::new(resubscribe));
+        Ok(store)
     }
 }
 
@@ -135,6 +154,8 @@ mod tests {
             local: false,
             native_commands: true,
             worker_placement: true,
+            after: None,
+            terminal: false,
         }
         .attach(scope.clone(), input, client, move |frame| {
             let _ = frames.send(frame);
