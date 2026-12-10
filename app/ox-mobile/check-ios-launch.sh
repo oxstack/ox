@@ -139,7 +139,7 @@ check_launch launch 'OX Mobile scene active'
 check_launch input-test 'OX Mobile native input test laid out' --input-test
 check_launch terminal-grid 'OX Mobile painted the terminal grid' --terminal-grid-test
 check_launch sigpipe 'OX Mobile survived a write to a closed socket' --sigpipe-test
-for layout in home empty-home activity; do
+for layout in home saved-home empty-home activity; do
   check_launch "alignment-$layout" 'OX Mobile list rows align with the viewport' "--alignment=$layout"
 done
 check_launch sessions-scroll 'OX Mobile virtual Sessions and transcript rendered and scrolled' --sessions-scroll-test
