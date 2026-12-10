@@ -7,11 +7,11 @@ OX Desktop, the browser phone app and native OX Mobile subscribe to the same per
 The bundled Oxa executable has a private stdio launch path through
 `ox-host --oxa-stdio-v1`. Its caller supplies the selected model alias,
 project working directory, private state directory, session ID and access.
-Ox resolves one configured Chat Completions route and keeps the provider key
-in its loopback relay. It binds the saved session to its project, model and
-provider endpoint. Rotating a credential on the same route still allows
-reopen. The runner uses the resolved model limits without requesting a
-catalog. The packaged fixture in
+Ox resolves the configured Chat Completions, Anthropic Messages, or Responses
+route and keeps the provider key in its loopback relay. It binds the saved
+session to its project, model, and provider endpoint. Rotating a credential on
+the same route still allows reopen. The runner uses the resolved model limits
+without requesting a catalog. The packaged fixture in
 [`app/tests/host_oxa_session.py`](../../../app/tests/host_oxa_session.py)
 exercises launch, reasoning, reading, editing, shell verification, cancellation
 and reopen. Desktop and Mobile route discovery do not advertise this transport
