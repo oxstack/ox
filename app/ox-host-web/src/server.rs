@@ -1910,6 +1910,89 @@ mod tests {
         listener.stop().await;
     }
 
+    /// A terminal's challenge is fetched while its socket is upgraded, so
+    /// opening one waits for one round trip to the host before the request
+    /// goes out, not two. A prepared terminal costs the same and overlaps
+    /// with a listing: a screen that lists first and then opens a new shell
+    /// waits for one round trip where it waited for four, and a prepared
+    /// terminal it does not open costs the host no challenge.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_terminal_waits_for_one_round_trip_before_its_request() {
+        use crate::{client, terminal_protocol::OpenTerminal};
+        let live = live::start().await;
+        let (origin, listener) = key_listener(&live).await;
+        let invite = live
+            .app
+            .state
+            .lock()
+            .unwrap()
+            .invite(crate::admin::Grants {
+                terminal: true,
+                ..crate::admin::Grants::DEVICE
+            })
+            .unwrap();
+        let invitation = client::Invitation::parse(&invite.url, "").unwrap();
+        let credential = client::register(invitation, "Phone").await.unwrap();
+        let paired = client::PairedClient::new(&origin, &credential).unwrap();
+        // The connection is up; from here only requests pay the delay.
+        assert!(paired.list_terminals().await.unwrap().is_empty());
+        const TRIP: Duration = Duration::from_millis(700);
+        crate::iroh_link::delay_streams(&origin, TRIP);
+
+        let started = std::time::Instant::now();
+        assert!(paired.list_terminals().await.unwrap().is_empty());
+        let took = started.elapsed();
+        assert!(took >= TRIP && took < 2 * TRIP, "{took:?}");
+
+        let started = std::time::Instant::now();
+        let (listed, prepared) = tokio::join!(
+            paired.list_terminals(),
+            paired.prepare_terminal(OpenTerminal::List, None),
+        );
+        assert!(listed.unwrap().is_empty());
+        let operator = prepared.unwrap().open().await.unwrap();
+        let took = started.elapsed();
+        assert!(took >= TRIP && took < 2 * TRIP, "{took:?}");
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(5), operator.next())
+                .await
+                .unwrap(),
+            Some(crate::terminal_protocol::Event::Sessions { .. })
+        ));
+
+        // A terminal prepared and then not opened, as when the phone shows
+        // its chooser, leaves its challenge to the next terminal. The host
+        // allows a device eight outstanding challenges, so without that the
+        // ninth chooser would fail.
+        crate::iroh_link::delay_streams(&origin, Duration::ZERO);
+        for _ in 0..10 {
+            drop(
+                paired
+                    .prepare_terminal(OpenTerminal::List, None)
+                    .await
+                    .unwrap(),
+            );
+        }
+        assert!(paired.list_terminals().await.unwrap().is_empty());
+
+        // A prepared terminal whose challenge the host may have forgotten
+        // by the time it is opened signs its request with a new one.
+        let mut prepared = paired
+            .prepare_terminal(OpenTerminal::List, None)
+            .await
+            .unwrap();
+        prepared.age(Duration::from_secs(50));
+        live.app.state.lock().unwrap().forget_challenges();
+        let operator = prepared.open().await.unwrap();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(5), operator.next())
+                .await
+                .unwrap(),
+            Some(crate::terminal_protocol::Event::Sessions { .. })
+        ));
+        listener.stop().await;
+    }
+
     /// The host key is public, so a key that has not paired gets a small
     /// room it cannot stay in, and a device that pairs leaves it.
     #[tokio::test(flavor = "multi_thread")]
