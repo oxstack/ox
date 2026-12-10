@@ -50,6 +50,18 @@ class Provider(BaseHTTPRequestHandler):
             self.server.requests.put((time.monotonic(), body))
             messages = body["messages"]
             last = messages[-1]
+            if last["role"] == "user" and last["content"].splitlines()[0] == "exhausted credits":
+                payload = json.dumps({"error": {
+                    "type": "insufficient_quota",
+                    "code": "credit_balance_exhausted",
+                    "message": "The API account has no remaining credits.",
+                }}).encode()
+                self.send_response(429)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
             if last["role"] == "user" and last["content"].splitlines()[0] == "hold for stop":
                 self.server.finish_hold.wait(timeout=15)
                 self.close_connection = True
@@ -303,6 +315,21 @@ reasoning_mandatory = true
     try:
         turn(child, "edit and verify", "edit_and_test", ("write", "bash"))
         assert (project / "written.txt").read_text() == "write succeeded\n"
+    finally:
+        child.close()
+
+    launch.update(sessionId="fixture-exhausted-credits", access="read")
+    child = start()
+    try:
+        child.send({"id": "billing", "type": "prompt", "message": "exhausted credits"})
+        provider.requests.get(timeout=10)
+        notice = child.receive(lambda event: event["type"] in ("auto_retry_start", "agent_settled")
+                               or "The API account has no remaining credits." in event.get("text", ""))
+        assert notice["type"] == "notice", notice
+        result = child.receive(lambda event: event["type"] in ("auto_retry_start", "agent_settled"))
+        assert result["type"] == "agent_settled", result
+        assert result["result"]["outcome"] == "blocked", result
+        assert result["result"]["error_class"] == "budget_exhausted", result
     finally:
         child.close()
 
