@@ -721,7 +721,7 @@ def first_snapshot(pipe):
     snap = next(f for f in pipe.frames if f["type"] == "snapshot")
     for state in snap["scopes"]:
         for thread in loaded(state):
-            if thread not in state["transcripts"] and (timeline := pipe.timeline(state["scope"], thread)):
+            if not state["transcripts"].get(thread, {}).get("items") and (timeline := pipe.timeline(state["scope"], thread)):
                 state["transcripts"][thread] = timeline
     return snap
 

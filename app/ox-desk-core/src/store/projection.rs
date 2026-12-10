@@ -2621,7 +2621,7 @@ mod session_change_tests {
         let total = full.items.len();
         assert_eq!(total, 330);
         // The snapshot itself carries no transcript.
-        let snapshot = serde_json::to_vec(&state.without_transcripts()).unwrap();
+        let snapshot = serde_json::to_vec(&state.without_items()).unwrap();
         assert!(snapshot.len() < 4 * 1024, "{}", snapshot.len());
 
         let whole = serde_json::to_vec(full).unwrap().len();
@@ -2898,7 +2898,7 @@ mod session_change_tests {
                     epoch: "e".into(),
                     seq: 0,
                 },
-                scopes: vec![state.without_transcripts()],
+                scopes: vec![state.without_items()],
             })
             .unwrap();
         replica
@@ -3260,5 +3260,72 @@ mod session_change_tests {
             shown(replica.transcript("lead").unwrap()),
             shown(store.transcripts.get("lead").unwrap())
         );
+    }
+
+    #[test]
+    fn a_thread_the_client_never_opened_keeps_its_running_error_and_unread_state() {
+        let (store, scope) = long_lead(1);
+        let mut state = store.host_snapshot(&scope);
+        let lead = state.transcripts.get_mut("lead").unwrap();
+        lead.detail["active"] = json!("turn-1");
+        lead.detail["unread"] = json!(true);
+        let snapshot = state.without_items();
+        assert!(snapshot.transcripts["lead"].items.is_empty());
+        assert!(snapshot.transcripts["lead"].detail.get("reviews").is_none());
+        assert_eq!(
+            snapshot.transcripts["lead"].hidden,
+            state.transcripts["lead"].items.len()
+        );
+        let (mut replica, sent) = {
+            let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let log = sent.clone();
+            let replica = Store::remote_client(
+                crate::store::Profile {
+                    project: "/test".into(),
+                    route: crate::runtime::Route::CODEX_SUBSCRIPTION,
+                    provider: "openai".into(),
+                },
+                move |action, _| {
+                    log.lock().unwrap().push(action);
+                    Ok("sent".into())
+                },
+            );
+            (replica, sent)
+        };
+        replica
+            .apply_host(Server::Snapshot {
+                cursor: Cursor {
+                    epoch: "e".into(),
+                    seq: 0,
+                },
+                scopes: vec![snapshot],
+            })
+            .unwrap();
+        let t = replica.transcript("lead").unwrap();
+        assert_eq!(t.active_turn(), Some("turn-1"));
+        assert!(t.unread() && t.is_empty());
+        // Its state changes while its items stay on the host.
+        let mut detail = state.transcripts["lead"].detail.clone();
+        detail["active"] = Value::Null;
+        detail["error"] = json!("boom");
+        apply_remote(
+            &mut replica,
+            vec![Change::TimelineState {
+                thread: "lead".into(),
+                detail,
+            }],
+        );
+        let t = replica.transcript("lead").unwrap();
+        assert_eq!((t.active_turn(), t.error()), (None, Some("boom")));
+        assert!(sent.lock().unwrap().is_empty(), "nothing was read");
+        // Opening it reads its items and shows it loading until they come.
+        replica
+            .dispatch(Action::SelectThread("lead".into()))
+            .unwrap();
+        assert!(replica.transcript("lead").unwrap().is_loading());
+        assert!(matches!(
+            sent.lock().unwrap().as_slice(),
+            [Action::SelectThread(_), Action::ReadItems(id, None)] if id == "lead"
+        ));
     }
 }

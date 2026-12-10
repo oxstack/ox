@@ -525,7 +525,7 @@ fn terminal_gate() -> &'static ox_host_web::host_updates::TerminalGate {
 }
 
 /// A scoped replay up to this size is sent without building the snapshot to compare
-/// it with: a scope's snapshot is rarely smaller.
+/// it with: with the tail a client reads again after it, a snapshot is rarely smaller.
 const REPLAY_WITHOUT_SNAPSHOT_CHECK: usize = 64 * 1024;
 
 impl Engine {
@@ -2104,16 +2104,21 @@ impl Engine {
             // connection's queue, and queuing them one by one would evict the client.
             replay = Some(crate::transport::join(frames.chain(end)));
         }
-        // A replay only saves data while it is smaller than the snapshot. A scope-less
-        // subscriber (web push) needs every delta to raise its alerts, so it always
-        // takes the replay.
+        // A replay only saves data while it is smaller than what a snapshot costs the
+        // client: the snapshot, and then the tail of the thread it shows, read again
+        // because a snapshot carries no items. A scope-less subscriber (web push) needs
+        // every delta to raise its alerts, so it always takes the replay.
         let mut snapshot = None;
         if let Some(replay_bytes) = replay.as_ref().map(|r| r.len())
-            && scope.is_some()
+            && let Some(wanted) = scope.as_ref()
             && replay_bytes > REPLAY_WITHOUT_SNAPSHOT_CHECK
         {
             let packet = self.snapshot_packet(scope.as_ref(), version)?;
-            if packet.as_ref().is_some_and(|p| p.len() < replay_bytes) {
+            let read_again = self.largest_tail(wanted);
+            if packet
+                .as_ref()
+                .is_some_and(|p| p.len().saturating_add(read_again) < replay_bytes)
+            {
                 replay = None;
                 snapshot = packet;
             }
@@ -2140,6 +2145,28 @@ impl Engine {
         }
         self.deliver_held_handoff(id, scope.as_ref())
     }
+    /// The size of the largest tail a client of `scope` would read again after a
+    /// snapshot: the one of the thread it shows, which the host does not know.
+    fn largest_tail(&self, scope: &Scope) -> usize {
+        let state = self
+            .running
+            .get(scope)
+            .map(|live| &live.state)
+            .or_else(|| self.cold.get(scope));
+        state
+            .into_iter()
+            .flat_map(|state| &state.transcripts)
+            .filter_map(|(thread, timeline)| {
+                serde_json::to_vec(&Change::Transcript {
+                    thread: thread.clone(),
+                    timeline: wire::slim::tail(timeline),
+                })
+                .ok()
+            })
+            .map(|bytes| bytes.len())
+            .max()
+            .unwrap_or(0)
+    }
     /// The snapshot a subscriber of `scope` (every scope when `None`) is sent, as
     /// `version` reads it.
     fn snapshot_packet(
@@ -2153,7 +2180,7 @@ impl Engine {
             .map(|(s, l)| (s, &l.state))
             .chain(self.cold.iter())
             .filter(|(s, _)| scope.is_none_or(|wanted| wanted == *s))
-            .map(|(_, s)| s.without_transcripts())
+            .map(|(_, s)| s.without_items())
             .collect();
         encode_for(
             Server::Snapshot {
@@ -6138,10 +6165,14 @@ mod tests {
         let Server::Snapshot { scopes, .. } = next() else {
             panic!("expected a snapshot")
         };
-        assert!(
-            scopes.iter().all(|state| state.transcripts.is_empty()),
-            "{scopes:?}"
-        );
+        // Each thread's state, without its items.
+        let lead = &scopes
+            .iter()
+            .find(|s| s.scope == scope)
+            .unwrap()
+            .transcripts["lead"];
+        assert!(lead.items.is_empty() && lead.hidden == 150, "{scopes:?}");
+        assert_eq!(lead.detail["ready"], true);
         let mut read = |key: &str, before: Option<(String, String)>| {
             engine
                 .request(

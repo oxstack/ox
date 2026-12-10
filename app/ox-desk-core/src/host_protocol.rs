@@ -979,8 +979,9 @@ pub struct ScopeState {
     pub capabilities: Vec<String>,
     pub sessions: Vec<SessionView>,
     pub asks: Vec<AskView>,
-    /// Every loaded thread in the host's own copy; empty on the wire, where a client
-    /// asks for the threads it shows with `Action::ReadItems`.
+    /// Every loaded thread. In a snapshot each one carries its detail without its
+    /// reviews and no items: `hidden` counts them, and a client asks for the threads
+    /// it shows with `Action::ReadItems`.
     pub transcripts: BTreeMap<String, Timeline>,
     pub detail: Value,
     /// What the host's copy was last compared with. Never sent.
@@ -1011,15 +1012,33 @@ pub enum LiveActivityStatus {
 }
 
 impl ScopeState {
-    /// This scope as a snapshot sends it: everything but the transcripts.
-    pub fn without_transcripts(&self) -> Self {
+    /// This scope as a snapshot sends it: each thread's state, which its row shows
+    /// (running, error, unread), but not its items or reviews.
+    pub fn without_items(&self) -> Self {
+        let transcripts = self
+            .transcripts
+            .iter()
+            .map(|(thread, timeline)| {
+                let mut detail = timeline.detail.clone();
+                if let Some(map) = detail.as_object_mut() {
+                    map.remove("reviews");
+                }
+                let timeline = Timeline {
+                    items: Vec::new(),
+                    detail,
+                    hidden: timeline.hidden + timeline.items.len(),
+                    synced: Default::default(),
+                };
+                (thread.clone(), timeline)
+            })
+            .collect();
         Self {
             scope: self.scope.clone(),
             connection: self.connection.clone(),
             capabilities: self.capabilities.clone(),
             sessions: self.sessions.clone(),
             asks: self.asks.clone(),
-            transcripts: BTreeMap::new(),
+            transcripts,
             detail: self.detail.clone(),
             synced: self.synced,
         }
