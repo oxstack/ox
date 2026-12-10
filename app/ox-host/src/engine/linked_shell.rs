@@ -40,15 +40,55 @@ pub(crate) struct Asker {
     pub(super) host: String,
 }
 
+/// The time the gateway's wait leaves a released call to run and answer in,
+/// short of [`crate::lease::HOST_SHELL_ANSWER_SECS`] by the trip back.
+const ANSWER_MARGIN: Duration = Duration::from_secs(5);
+
 struct Waiting {
     call: Call,
     reply: Replier,
+    /// When the call arrived; the gateway stops listening a fixed time later.
+    since: Instant,
     until: Instant,
+}
+
+/// The call as it can still be answered: a `send` or `read` released late
+/// waits for output only as long as the gateway keeps listening, so the agent
+/// gets the reply of the call that ran instead of a timeout.
+fn fitted(call: Call, since: Instant) -> Call {
+    let left = Duration::from_secs(crate::lease::HOST_SHELL_ANSWER_SECS)
+        .saturating_sub(since.elapsed())
+        .saturating_sub(ANSWER_MARGIN)
+        .as_millis() as u64;
+    let fit = |wait_ms: Option<u64>| wait_ms.map(|wait| wait.min(left));
+    match call {
+        Call::Send {
+            shell,
+            input,
+            wait_ms,
+        } => Call::Send {
+            shell,
+            input,
+            wait_ms: fit(wait_ms),
+        },
+        Call::Read {
+            shell,
+            wait_ms,
+            screen,
+        } => Call::Read {
+            shell,
+            wait_ms: fit(wait_ms),
+            screen,
+        },
+        other => other,
+    }
 }
 
 /// A request for commands on one linked host, raised on the calling session.
 pub(super) struct ShellAsk {
     asker: Asker,
+    /// The one call the request shows. Only calls equal to it wait here.
+    call: Call,
     view: AskView,
     waiting: Vec<Waiting>,
 }
@@ -66,9 +106,9 @@ impl ShellAsk {
 /// answers. The standing switch lives in the ledger.
 #[derive(Default)]
 pub(super) struct Allowed {
-    /// "Allow once" answered after the call stopped waiting: the next call
-    /// from this session to this host goes through.
-    passes: HashSet<Asker>,
+    /// "Allow once" answered after the call stopped waiting: the session's
+    /// next call equal to the one the request showed goes through.
+    passes: Vec<(Asker, Call)>,
     /// Shells opened under "Allow once". The session may keep using them
     /// until they close.
     shells: HashSet<(Asker, String)>,
@@ -116,7 +156,7 @@ pub(super) fn view(job: u64, asker: &Asker, title: &str, call: &Call) -> AskView
             "Decline".into(),
         ],
         choice_details: vec![
-            Some("Run this call. A shell it opens stays usable by this session until it closes.".into()),
+            Some("Run the call shown above, and nothing else. A shell it opens stays usable by this session until it closes.".into()),
             Some("Let this session use shells on linked hosts without asking, until you turn it off or for 12 hours.".into()),
             Some("Refuse this call.".into()),
         ],
@@ -217,7 +257,9 @@ impl Engine {
         if self.linked_shell_granted(&asker.scope, &asker.session) {
             return true;
         }
-        if self.allowed_shells.passes.remove(asker) {
+        let passes = &mut self.allowed_shells.passes;
+        if let Some(at) = passes.iter().position(|(a, c)| a == asker && c == call) {
+            passes.swap_remove(at);
             return true;
         }
         match (call, shell_of(call)) {
@@ -265,11 +307,23 @@ impl Engine {
         false
     }
 
-    /// Hold the call and raise, or join, the session's request for this host.
+    /// Hold the call and raise the session's request for it, or join the
+    /// request already open for the same call. A different call gets its own
+    /// request, so an answer covers only what the operator was shown.
     fn ask_shell(&mut self, asker: Asker, call: Call, reply: Replier) -> io::Result<()> {
-        let until = Instant::now() + OPERATOR_WAIT;
-        if let Some(ask) = self.shell_asks.values_mut().find(|a| a.asker == asker) {
-            ask.waiting.push(Waiting { call, reply, until });
+        let since = Instant::now();
+        let until = since + OPERATOR_WAIT;
+        if let Some(ask) = self
+            .shell_asks
+            .values_mut()
+            .find(|a| a.asker == asker && a.call == call)
+        {
+            ask.waiting.push(Waiting {
+                call,
+                reply,
+                since,
+                until,
+            });
             return Ok(());
         }
         let job = match self.new_job_id() {
@@ -288,8 +342,14 @@ impl Engine {
             job,
             ShellAsk {
                 asker,
+                call: call.clone(),
                 view,
-                waiting: vec![Waiting { call, reply, until }],
+                waiting: vec![Waiting {
+                    call,
+                    reply,
+                    since,
+                    until,
+                }],
             },
         );
         if self.running.contains_key(&scope) {
@@ -354,18 +414,47 @@ impl Engine {
             }
             Answer::Session => {
                 self.set_linked_shell_grant(scope, &asker.session, true)?;
-                for w in ask.waiting {
-                    self.run_shell(asker.host.clone(), w.call, w.reply, None);
+                // The switch covers the session, so its other requests go too.
+                let others: Vec<u64> = self
+                    .shell_asks
+                    .iter()
+                    .filter(|(_, a)| {
+                        a.asker.scope == asker.scope && a.asker.session == asker.session
+                    })
+                    .map(|(&job, _)| job)
+                    .collect();
+                let mut released = vec![(asker.host.clone(), ask.waiting)];
+                for job in others {
+                    let other = self.shell_asks.remove(&job).expect("listed");
+                    released.push((other.asker.host, other.waiting));
+                }
+                for (host, waiting) in released {
+                    for w in waiting {
+                        self.run_shell(host.clone(), fitted(w.call, w.since), w.reply, None);
+                    }
                 }
             }
             Answer::Once => {
-                if ask.waiting.is_empty() {
-                    self.allowed_shells.passes.insert(asker);
-                } else {
-                    for w in ask.waiting {
+                // One call runs: the one the request showed. A second caller
+                // waiting on an equal call asks again.
+                let mut waiting = ask.waiting.into_iter();
+                match waiting.next() {
+                    None => self.allowed_shells.passes.push((asker.clone(), ask.call)),
+                    Some(w) => {
                         let remember = matches!(w.call, Call::Open { .. }).then(|| asker.clone());
-                        self.run_shell(asker.host.clone(), w.call, w.reply, remember);
+                        self.run_shell(
+                            asker.host.clone(),
+                            fitted(w.call, w.since),
+                            w.reply,
+                            remember,
+                        );
                     }
+                }
+                for w in waiting {
+                    self.answer(
+                        w.reply,
+                        Err("The operator allowed this call once and it ran for another request. Call again to ask.".into()),
+                    )?;
                 }
             }
         }
@@ -415,7 +504,7 @@ impl Engine {
 
     fn forget_shell_answers(&mut self, scope: &Scope, session: &str) {
         let mine = |a: &Asker| &a.scope == scope && a.session == session;
-        self.allowed_shells.passes.retain(|a| !mine(a));
+        self.allowed_shells.passes.retain(|(a, _)| !mine(a));
         self.allowed_shells.shells.retain(|(a, _)| !mine(a));
     }
 
@@ -459,5 +548,59 @@ impl Engine {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_call_released_late_waits_only_as_long_as_the_gateway_listens() {
+        let read = |wait_ms| Call::Read {
+            shell: "s".into(),
+            wait_ms,
+            screen: false,
+        };
+        // Released at once: the wait the agent asked for stands.
+        assert_eq!(
+            fitted(read(Some(20_000)), Instant::now()),
+            read(Some(20_000))
+        );
+        assert_eq!(fitted(read(None), Instant::now()), read(None));
+        // Approved 30 seconds in: 45 - 30 - 5 leaves ten seconds.
+        let Some(since) = Instant::now().checked_sub(Duration::from_secs(30)) else {
+            return;
+        };
+        let Call::Read {
+            wait_ms: Some(left),
+            ..
+        } = fitted(read(Some(20_000)), since)
+        else {
+            panic!("a read stays a read");
+        };
+        assert!((9_000..=10_000).contains(&left), "{left}");
+        // Approved at the last moment: it runs and answers without waiting.
+        let Some(since) = Instant::now().checked_sub(OPERATOR_WAIT) else {
+            return;
+        };
+        let send = fitted(
+            Call::Send {
+                shell: "s".into(),
+                input: "ls\n".into(),
+                wait_ms: Some(5_000),
+            },
+            since,
+        );
+        assert!(
+            matches!(
+                send,
+                Call::Send {
+                    wait_ms: Some(0),
+                    ..
+                }
+            ),
+            "{send:?}"
+        );
     }
 }

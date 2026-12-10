@@ -479,3 +479,35 @@ fn an_unknown_call_is_refused_and_calls_read_back() {
     assert!(serde_json::from_str::<Call>(r#"{"action":"exec","command":"ls"}"#).is_err());
     assert!(serde_json::from_str::<Call>(r#"{"action":"open","user":"root"}"#).is_err());
 }
+
+#[test]
+fn opens_at_the_same_time_cannot_pass_the_cap_together() {
+    let registry = Registry::default();
+    let caps = Caps {
+        per_link: Some(2),
+        per_host: Some(3),
+    };
+    // Two shells of one link are starting: a third has no place, before any
+    // of them is in the registry.
+    let first = registry.reserve("a", caps).unwrap();
+    let second = registry.reserve("a", caps).unwrap();
+    assert!(
+        registry
+            .reserve("a", caps)
+            .unwrap_err()
+            .contains("2 shells")
+    );
+    let other = registry.reserve("b", caps).unwrap();
+    assert!(
+        registry
+            .reserve("c", caps)
+            .unwrap_err()
+            .contains("3 linked shells")
+    );
+    // A shell that failed to start gives its place back.
+    drop(second);
+    drop(other);
+    let again = registry.reserve("a", caps).unwrap();
+    drop((first, again));
+    assert!(registry.1.lock().unwrap().is_empty());
+}

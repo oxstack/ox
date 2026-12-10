@@ -161,6 +161,11 @@ fn reply(socket: &mut UnixStream, result: Result<serde_json::Value, String>) -> 
     socket.write_all(&(body.len() as u32).to_be_bytes())?;
     socket.write_all(&body)
 }
+/// How long the gateway waits for a slow host call: transcript loading, live
+/// peer discovery, and a linked shell call, which may first wait for the
+/// operator and then for output on the other host.
+pub(crate) const HOST_SHELL_ANSWER_SECS: u64 = 45;
+
 fn answer(
     socket: &mut UnixStream,
     tx: &SyncSender<Message>,
@@ -291,7 +296,7 @@ fn serve(
                         | ox_desk_core::origin::ParentCall::ListHosts
                         | ox_desk_core::origin::ParentCall::HostShell { .. },
                     ),
-                ) => answer(&mut socket, &tx, caller, request, 45)?,
+                ) => answer(&mut socket, &tx, caller, request, HOST_SHELL_ANSWER_SECS)?,
                 Ok(request) => answer(&mut socket, &tx, caller, request, 10)?,
                 Err(error) => reply(&mut socket, Err(error))?,
             }

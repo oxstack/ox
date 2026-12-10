@@ -356,11 +356,55 @@ impl Shell {
     }
 }
 
-/// The shells open on this host, by ID.
+/// The shells open on this host, by ID, and the links of shells being opened.
 #[derive(Clone, Default)]
-pub(crate) struct Registry(Arc<Mutex<HashMap<String, Arc<Shell>>>>);
+pub(crate) struct Registry(
+    Arc<Mutex<HashMap<String, Arc<Shell>>>>,
+    Arc<Mutex<Vec<String>>>,
+);
+
+/// A place held for a shell that is starting, so opens that run at the same
+/// time cannot all pass the cap check. Dropping it gives the place back.
+#[derive(Debug)]
+struct Place {
+    opening: Arc<Mutex<Vec<String>>>,
+    link: String,
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let mut opening = self.opening.lock().unwrap();
+        if let Some(at) = opening.iter().position(|link| link == &self.link) {
+            opening.swap_remove(at);
+        }
+    }
+}
 
 impl Registry {
+    /// Hold a place for one more shell of `link`, or say why none is left.
+    /// The check and the reservation happen under one lock.
+    fn reserve(&self, link: &str, caps: Caps) -> Result<Place, String> {
+        let shells = self.0.lock().unwrap();
+        let mut opening = self.1.lock().unwrap();
+        let link_open = shells.values().filter(|s| s.device == link).count()
+            + opening.iter().filter(|l| l.as_str() == link).count();
+        if let Some(refusal) = caps.refuse(link_open, shells.len() + opening.len()) {
+            return Err(refusal);
+        }
+        opening.push(link.to_owned());
+        Ok(Place {
+            opening: Arc::clone(&self.1),
+            link: link.to_owned(),
+        })
+    }
+
+    /// Put the started shell in the place held for it.
+    fn fill(&self, place: Place, id: String, shell: Arc<Shell>) {
+        let mut shells = self.0.lock().unwrap();
+        shells.insert(id, shell);
+        drop(place);
+    }
+
     /// End every shell whose link no longer holds the command grant, and
     /// every shell idle past [`IDLE_TIMEOUT`].
     pub(crate) fn end_denied(&self, state: &Mutex<State>) {
@@ -502,13 +546,10 @@ pub(crate) async fn handle(
                     .filter(|p| p.is_absolute())
                     .unwrap_or_else(|| PathBuf::from("/")),
             };
-            {
-                let shells = app.shells.0.lock().unwrap();
-                let link_open = shells.values().filter(|s| s.device == id).count();
-                if let Some(refusal) = caps().refuse(link_open, shells.len()) {
-                    return Err(failure(StatusCode::TOO_MANY_REQUESTS, &refusal));
-                }
-            }
+            let place = app
+                .shells
+                .reserve(&id, caps())
+                .map_err(|refusal| failure(StatusCode::TOO_MANY_REQUESTS, &refusal))?;
             let shell = crate::state::random();
             record(
                 &dir,
@@ -547,7 +588,8 @@ pub(crate) async fn handle(
                     "This host could not start a shell.",
                 )
             })?;
-            app.shells.0.lock().unwrap().insert(
+            app.shells.fill(
+                place,
                 shell.clone(),
                 Arc::new(Shell {
                     device: id,

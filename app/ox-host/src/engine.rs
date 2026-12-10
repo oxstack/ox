@@ -13992,25 +13992,63 @@ for line in sys.stdin:
             let caller = thread(&parent, "a");
             let open = json!({"action":"open"});
 
-            // The call waits for the operator instead of failing, and a second
-            // call to the same host joins the same request.
+            // The call waits for the operator instead of failing. An equal call
+            // joins its request; a different call gets a request of its own,
+            // so an answer covers only the call the operator was shown.
             let first = shell(&mut engine, &caller, open.clone());
             assert!(first.try_recv().is_err(), "still waiting");
             let job = shell_request(&engine, &parent);
-            let second = shell(&mut engine, &caller, json!({"action":"read","shell":"s1"}));
+            let second = shell(&mut engine, &caller, open.clone());
             assert_eq!(engine.shell_asks.len(), 1);
+            let read = shell(&mut engine, &caller, json!({"action":"read","shell":"s1"}));
+            assert_eq!(engine.shell_asks.len(), 2);
 
-            // Decline: both calls get a clear error and the request goes.
+            // Decline: the calls on that request get a clear error and it goes.
+            // The other request still waits.
             engine.answer_shell(&parent, job, 2).unwrap();
             for answer in [first, second] {
                 let error = answer.try_recv().unwrap().unwrap_err();
                 assert!(error.contains("declined"), "{error}");
             }
-            assert!(engine.shell_asks.is_empty());
+            assert!(read.try_recv().is_err(), "the read was not answered");
             assert!(
                 engine.answer_shell(&parent, job, 0).is_err(),
                 "answered once"
             );
+
+            // Allow once on a request with two equal calls runs one of them.
+            let read_job = *engine.shell_asks.keys().next().unwrap();
+            let twin = shell(&mut engine, &caller, json!({"action":"read","shell":"s1"}));
+            assert_eq!(engine.shell_asks.len(), 1);
+            engine.answer_shell(&parent, read_job, 0).unwrap();
+            shell_reply(&mut engine, &rx);
+            let ran = read.try_recv().unwrap().unwrap_err();
+            assert!(ran.contains("laptop"), "it reached the saved links: {ran}");
+            let again = twin.try_recv().unwrap().unwrap_err();
+            assert!(again.contains("Call again to ask"), "{again}");
+            assert!(engine.shell_asks.is_empty());
+
+            // Allow for this session on one request releases the session's
+            // other requests too.
+            let listing = shell(&mut engine, &caller, json!({"action":"list"}));
+            let list_job = *engine.shell_asks.keys().next().unwrap();
+            let opening = shell(&mut engine, &caller, open.clone());
+            assert_eq!(engine.shell_asks.len(), 2);
+            engine.answer_shell(&parent, list_job, 1).unwrap();
+            assert!(engine.shell_asks.is_empty());
+            shell_reply(&mut engine, &rx);
+            shell_reply(&mut engine, &rx);
+            assert!(listing.try_recv().unwrap().is_err());
+            assert!(opening.try_recv().unwrap().is_err());
+            engine
+                .act(
+                    1,
+                    "reset",
+                    &parent,
+                    Action::LinkedShellGrant("a".into(), false),
+                    None,
+                )
+                .unwrap();
 
             // Allow for this session: the waiting call runs, and later calls
             // run without asking.
@@ -14059,6 +14097,9 @@ for line in sys.stdin:
             assert_eq!(engine.shell_asks.len(), 1, "the request stays open");
             engine.answer_shell(&parent, job, 0).unwrap();
             assert!(engine.shell_asks.is_empty());
+            shell(&mut engine, &caller, json!({"action":"list"}));
+            assert_eq!(engine.shell_asks.len(), 1, "the pass is for the open");
+            engine.withdraw_shell_asks(|_| true, "test").unwrap();
             shell(&mut engine, &caller, open.clone());
             assert!(engine.shell_asks.is_empty(), "the pass was used");
             shell_reply(&mut engine, &rx);
