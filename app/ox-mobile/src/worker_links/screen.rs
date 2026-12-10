@@ -252,6 +252,8 @@ impl WorkerLinks {
                                 (GrantKind::Moves, false) => "Session moves are disabled for this link.",
                                 (GrantKind::Routines, true) => "Routine access is allowed for this link.",
                                 (GrantKind::Routines, false) => "Routine access is disabled for this link.",
+                                (GrantKind::Commands, true) => "This link's agents may now run commands on this host.",
+                                (GrantKind::Commands, false) => "Commands are off for this link. Its open shells were ended.",
                             });
                         } else {
                             view.error = Some(
@@ -347,6 +349,20 @@ fn incoming(
                 ))
                 .child(arcade::status_pill(
                     palette,
+                    if grant.may_run_commands {
+                        Tone::Warning
+                    } else {
+                        Tone::Muted
+                    },
+                    if grant.may_run_commands {
+                        "COMMANDS ON"
+                    } else {
+                        "COMMANDS OFF"
+                    },
+                    cx,
+                ))
+                .child(arcade::status_pill(
+                    palette,
                     if grant.may_sync_memory {
                         Tone::Success
                     } else {
@@ -429,6 +445,7 @@ fn incoming(
     }
     for kind in [
         GrantKind::Launch,
+        GrantKind::Commands,
         GrantKind::Memory,
         GrantKind::Moves,
         GrantKind::Routines,
@@ -453,6 +470,16 @@ fn incoming(
                 "save-worker-launch",
                 "Disable worker launches",
                 "Stop this linked host from launching new workers here.",
+            ),
+            (GrantKind::Commands, true) => (
+                "save-host-commands",
+                "Allow commands",
+                "Let this linked host's agents open shells here and run commands as you, with no further prompt, like a saved SSH key. This host records every command. Only a phone with terminal access on this host can turn this on.",
+            ),
+            (GrantKind::Commands, false) => (
+                "save-host-commands",
+                "Turn off commands",
+                "Stop this linked host's agents from running commands here and end the shells they have open.",
             ),
             (GrantKind::Memory, true) => (
                 "save-memory-sync",
@@ -528,7 +555,7 @@ impl Render for WorkerLinks {
             .child(
                 arcade::card(palette)
                     .child(div().text_sm().text_color(rgb(palette.muted)).child(
-                        "Pair this host with another OX host by clipboard invitation, or create a worker invitation for another host to link here.",
+                        "Pair this host with another OX host by clipboard invitation, or create a worker invitation for another host to link here. To let another host run commands here, create its code under Paired devices.",
                     ))
                     .child(
                         button("add-worker-link", "Pair from clipboard")

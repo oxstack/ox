@@ -3118,4 +3118,147 @@ mod session_change_tests {
             [Action::ReadItems(id, Some(_))] if id == "lead"
         ));
     }
+
+    #[test]
+    fn a_resumed_replica_keeps_its_older_pages_and_asks_again_for_the_one_it_lost() {
+        use crate::{links::LinkEvent, transcript::DeltaTarget};
+        let (mut store, scope) = long_lead(30);
+        let mut state = store.host_snapshot(&scope);
+        let (mut previous, old_sent) = logging_replica(&state, "lead");
+        previous.selected = Some("lead".into());
+        // One older page arrives; the next request is on its way when the link closes.
+        previous.dispatch(Action::LoadOlder("lead".into())).unwrap();
+        let (request, Action::ReadItems(thread, Some((turn, id)))) =
+            old_sent.lock().unwrap().last().cloned().unwrap()
+        else {
+            panic!("expected a page request")
+        };
+        let (items, hidden) =
+            crate::host_protocol::slim::page_before(&state.transcripts["lead"], &turn, &id)
+                .unwrap();
+        apply_remote(
+            &mut previous,
+            vec![Change::Older {
+                thread,
+                items,
+                hidden,
+            }],
+        );
+        previous.apply_host(Server::Ack { id: request }).unwrap();
+        previous.dispatch(Action::LoadOlder("lead".into())).unwrap();
+        assert!(previous.transcript("lead").unwrap().is_paging());
+        previous.apply(LinkEvent::Closed {
+            reason: "gone".into(),
+            stderr_tail: vec![],
+        });
+
+        // Meanwhile the host revises an item in the page this client holds and one
+        // before it, and a running command prints more.
+        for n in [15, 2] {
+            store.transcripts.get_mut("lead").unwrap().observe_item(
+                format!("turn-{n}"),
+                format!("codex-{n}"),
+                command(Some("changed\n"), "completed"),
+                true,
+                None,
+            );
+        }
+        let revised = project_lead(&mut store, &mut state);
+        assert!(
+            matches!(revised.as_slice(), [Change::Revised { items, .. }] if items.len() == 2),
+            "{revised:?}"
+        );
+        let print = |store: &mut Store, text: &str| {
+            store.transcripts.get_mut("lead").unwrap().observe_delta(
+                "turn-29".into(),
+                "running-29".into(),
+                DeltaTarget::Command,
+                text.into(),
+            )
+        };
+        // Its first output changes the item; what follows is appended.
+        print(&mut store, "one\n");
+        let printed = project_lead(&mut store, &mut state);
+        assert!(
+            matches!(printed.as_slice(), [Change::Revised { .. }]),
+            "{printed:?}"
+        );
+        print(&mut store, "two\n");
+        let appended = project_lead(&mut store, &mut state);
+        assert!(
+            matches!(appended.as_slice(), [Change::Append { .. }]),
+            "{appended:?}"
+        );
+
+        // A new connection resumes at the cursor the closed one applied.
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = sent.clone();
+        let mut replica = Store::remote_client(
+            crate::store::Profile {
+                project: "/test".into(),
+                route: crate::runtime::Route::CODEX_SUBSCRIPTION,
+                provider: "openai".into(),
+            },
+            move |action, _| {
+                let mut log = log.lock().unwrap();
+                let id = format!("resumed-{}", log.len());
+                log.push((id.clone(), action));
+                Ok(id)
+            },
+        );
+        replica.set_resume(
+            Some(Cursor {
+                epoch: "e".into(),
+                seq: 1,
+            }),
+            Box::new(|| Ok(())),
+        );
+        replica.recover_from(&mut previous);
+        let t = replica.transcript("lead").unwrap();
+        assert!(!t.is_paging(), "the lost page request can be made again");
+        assert!(t.has_older());
+        // It holds the thread's items: it does not ask for its tail again.
+        assert!(
+            !sent
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, action)| matches!(action, Action::ReadItems(_, None))),
+            "{:?}",
+            sent.lock().unwrap()
+        );
+        apply_remote(&mut replica, revised);
+        apply_remote(&mut replica, printed);
+        apply_remote(&mut replica, appended);
+        // Paging back reads the rest, the revised hidden item as the host holds it now.
+        let mut pages = 0;
+        while replica.transcript("lead").unwrap().has_older() {
+            let before = sent.lock().unwrap().len();
+            replica.dispatch(Action::LoadOlder("lead".into())).unwrap();
+            let (request, Action::ReadItems(thread, Some((turn, id)))) =
+                sent.lock().unwrap().last().cloned().unwrap()
+            else {
+                panic!("expected a page request")
+            };
+            assert_eq!(sent.lock().unwrap().len(), before + 1);
+            let (items, hidden) =
+                crate::host_protocol::slim::page_before(&state.transcripts["lead"], &turn, &id)
+                    .unwrap();
+            apply_remote(
+                &mut replica,
+                vec![Change::Older {
+                    thread,
+                    items,
+                    hidden,
+                }],
+            );
+            replica.apply_host(Server::Ack { id: request }).unwrap();
+            pages += 1;
+        }
+        assert_eq!(pages, 2);
+        assert_eq!(
+            shown(replica.transcript("lead").unwrap()),
+            shown(store.transcripts.get("lead").unwrap())
+        );
+    }
 }

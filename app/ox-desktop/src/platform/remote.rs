@@ -68,11 +68,25 @@ pub fn run_remote(host: &SavedHost, op: Operation) -> Result<Report, String> {
             return Err("Remote access can only be turned on or off on the host itself.".into());
         }
         Operation::Pair(grants) => {
-            let value = call(json!({
+            let mut request = json!({
                 "action": "pair_device",
                 "terminal": grants.terminal,
                 "worker": grants.worker,
-            }))?;
+            });
+            // Named only when on: a host from before the command grant
+            // refuses the field instead of making an invitation without it.
+            if grants.commands {
+                request["commands"] = true.into();
+            }
+            let value = call(request).map_err(|error| {
+                if grants.commands
+                    && (error.contains("does not recognize") || error.contains("did not accept"))
+                {
+                    ox_host_web::access::OLDER_HOST_COMMANDS.to_owned()
+                } else {
+                    error
+                }
+            })?;
             pairing = Some(serde_json::from_value(value).map_err(|e| e.to_string())?);
         }
         Operation::PairWorker => {

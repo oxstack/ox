@@ -688,13 +688,16 @@ pub(crate) fn open_store(
     route: Route,
     receive: impl Fn(LinkEvent) + Send + Sync + 'static,
 ) -> io::Result<Store> {
-    HostLink::Local.open_store(project, route, receive)
+    HostLink::Local.open_store(project, route, None, receive)
 }
 impl HostLink {
+    /// `resume` is a closed replica's `Store::resume_point`. When it names the scope
+    /// this opens, the subscription asks the host for only what that replica missed.
     pub(crate) fn open_store(
         &self,
         project: PathBuf,
         route: Route,
+        resume: Option<(Scope, ox_desk_core::host_protocol::Cursor)>,
         receive: impl Fn(LinkEvent) + Send + Sync + 'static,
     ) -> io::Result<Store> {
         let project = match self {
@@ -718,12 +721,18 @@ impl HostLink {
             )));
         }
         let placement = caps.iter().any(|c| c == "worker_placement");
+        let after = resume
+            .filter(|(at, _)| {
+                *at == scope && version >= ox_desk_core::host_protocol::SUBSCRIBE_RESUME_VERSION
+            })
+            .map(|(_, cursor)| cursor);
+        let terminal = self.remote().is_none();
         write_frame(
             &mut socket,
             &Client::Subscribe {
                 scope: Some(scope.clone()),
-                after: None,
-                terminal: self.remote().is_none(),
+                after: after.clone(),
+                terminal,
             },
         )?;
         let client = getrandom::u64().map_err(io::Error::other)?;
@@ -732,6 +741,8 @@ impl HostLink {
             local: matches!(self, Self::Local),
             native_commands: self.remote().is_some(),
             worker_placement: placement,
+            after,
+            terminal,
         }
         .attach(scope, input, socket, receive)
     }

@@ -8,7 +8,7 @@ use serde_json::{Map, Value};
 
 /// From this version `Change::State` and `Change::TimelineState` carry a merge
 /// patch of the detail sent before, not the whole detail.
-pub const MERGE_PATCH_VERSION: u32 = 8;
+pub const MERGE_PATCH_VERSION: u32 = 11;
 
 /// The merge patch that turns `old` into `new`, or `None` when they are equal.
 /// Objects are compared key by key, at any depth; any other value that differs is

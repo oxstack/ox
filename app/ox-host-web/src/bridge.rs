@@ -5,7 +5,7 @@ use crate::{
 use axum::extract::ws::{Message, WebSocket};
 use ox_desk_core::{
     actions::Action,
-    host_protocol::{Client, Scope, Server, history_stream::BLOCK_BYTES},
+    host_protocol::{Client, Scope, Server, history_stream, history_stream::BLOCK_BYTES},
     runtime::Route,
 };
 use serde::Serialize;
@@ -72,6 +72,12 @@ async fn read_to_boundary(
     Ok(false)
 }
 
+/// The local host encoder writes the tagged variant first. These two updates
+/// contain history and have no effect on the bridge's discovery permissions.
+fn history_prefix(bytes: &[u8]) -> bool {
+    bytes.starts_with(br#"{"type":"snapshot","#) || bytes.starts_with(br#"{"type":"delta","#)
+}
+
 enum HostOutput {
     Line(Vec<u8>),
     HistoryBlock(Vec<u8>),
@@ -85,7 +91,7 @@ async fn host_output(
 ) -> io::Result<HostOutput> {
     if can_stream {
         let ended = read_to_boundary(reader, buf, BLOCK_BYTES).await?;
-        if in_history || (!ended && crate::client::history_prefix(buf)) {
+        if in_history || (!ended && history_prefix(buf)) {
             return Ok(HostOutput::HistoryBlock(std::mem::take(buf)));
         }
         if ended {
@@ -310,7 +316,9 @@ impl Access {
         let message = match action {
             Action::StartWorker(start) => start.validate().err()?,
             Action::StartHandoff(start) => start.validate().err()?,
-            Action::YoloGrant(grant, _) if grant.is_empty() || grant.len() > 512 => {
+            Action::YoloGrant(grant, _) | Action::LinkedShellGrant(grant, _)
+                if grant.is_empty() || grant.len() > 512 =>
+            {
                 "This approval target is not valid. Reopen the session and try again.".into()
             }
             Action::Mention(_, Some(query)) if query.len() > 512 => {
@@ -539,7 +547,7 @@ impl Access {
                     Action::DismissError(id) => {
                         approval.is_none() && !id.is_empty() && id.len() <= 512
                     }
-                    Action::YoloGrant(id, _) => {
+                    Action::YoloGrant(id, _) | Action::LinkedShellGrant(id, _) => {
                         approval.is_none() && !id.is_empty() && id.len() <= 512
                     }
                     Action::Mention(_, query) => {
@@ -565,7 +573,32 @@ impl Access {
         }
     }
 }
-pub(crate) async fn session(app: App, id: String, mut ws: WebSocket, history_blocks: bool) {
+/// What a client that does not compress its session socket is told. Every
+/// client from this release asks; an older one has to be updated.
+pub(crate) const UPDATE_CLIENT: &str = "This host sends compressed sessions, which this version of OX does not read. Update OX on this device, then reconnect.";
+
+/// Every message to the device is the next piece of one zstd stream. It
+/// decodes to the local adapter's stream: newline-ended JSON frames, and
+/// history frames in [`history_stream`](ox_desk_core::host_protocol::history_stream) blocks.
+pub(crate) async fn session(app: App, id: String, mut ws: WebSocket, compressed: bool) {
+    if !compressed {
+        // An older client sends its proof and then its hello, and reads this
+        // as the reply. Keep the socket open until the hello, so that client
+        // is still sending when the error reaches it.
+        let _ = timeout(Duration::from_secs(5), ws.recv()).await;
+        if let Ok(frame) = serde_json::to_string(&Server::Error {
+            id: None,
+            message: UPDATE_CLIENT.into(),
+        }) {
+            let _ = timeout(Duration::from_secs(5), ws.send(Message::Text(frame.into()))).await;
+        }
+        let _ = timeout(Duration::from_secs(5), ws.recv()).await;
+        let _ = timeout(Duration::from_secs(1), ws.send(Message::Close(None))).await;
+        return;
+    }
+    let Ok(mut compressor) = crate::stream_compression::Compressor::new() else {
+        return;
+    };
     let Ok(Some(Ok(Message::Text(frame)))) = timeout(Duration::from_secs(5), ws.recv()).await
     else {
         return;
@@ -609,8 +642,10 @@ pub(crate) async fn session(app: App, id: String, mut ws: WebSocket, history_blo
                             // Answer the refused request with its reason and keep the socket open.
                             let Some((request,message))=access.invalid(&app,&req) else{break};
                             if !app.state.lock().unwrap().alive(&id){break}
-                            let Ok(frame)=serde_json::to_string(&Server::Error{id:request,message}) else{break};
-                            if !matches!(timeout(Duration::from_secs(8),ws.send(Message::Text(frame.into()))).await,Ok(Ok(()))){break}
+                            let Ok(mut frame)=serde_json::to_vec(&Server::Error{id:request,message}) else{break};
+                            frame.push(b'\n');
+                            let Ok(frame)=compressor.message(&frame) else{break};
+                            if !matches!(timeout(Duration::from_secs(8),ws.send(Message::Binary(frame.into()))).await,Ok(Ok(()))){break}
                             continue;
                         }
                         if !app.state.lock().unwrap().alive(&id){break}
@@ -620,21 +655,23 @@ pub(crate) async fn session(app: App, id: String, mut ws: WebSocket, history_blo
                     _=>break
                 }
             },
-            frame=host_output(&mut r,&mut buf,history_blocks && access.ready,in_history)=>{
+            frame=host_output(&mut r,&mut buf,access.ready,in_history)=>{
                 let Ok(frame)=frame else{break};
-                let message = match frame {
+                let compressed = match frame {
                     HostOutput::HistoryBlock(bytes) => {
+                        let marker: &[u8] = if in_history { &[] } else { &[history_stream::MARKER] };
                         in_history = bytes.len() == BLOCK_BYTES;
-                        Message::Binary(bytes.into())
+                        compressor.message_in_steps(&[marker, &(bytes.len() as u32).to_be_bytes(), &bytes]).await
                     }
                     HostOutput::Line(bytes) => {
                         let Ok(declare)=access.host(&app,&bytes) else{break};
                         if let Some(declare)=declare
                             && (!app.state.lock().unwrap().alive(&id) || !matches!(timeout(Duration::from_secs(5),write(&mut w,&declare)).await,Ok(Ok(())))){break}
-                        let Ok(text)=String::from_utf8(bytes) else{break};
-                        Message::Text(text.into())
+                        compressor.message_in_steps(&[&bytes, b"\n"]).await
                     }
                 };
+                let Ok(compressed)=compressed else{break};
+                let message = Message::Binary(compressed.into());
                 if !app.state.lock().unwrap().alive(&id){break}
                 if !matches!(timeout(Duration::from_secs(8),ws.send(message)).await,Ok(Ok(()))){break}
             },
@@ -703,6 +740,7 @@ mod tests {
             inventory: Default::default(),
             discovered: Default::default(),
             terminals: Default::default(),
+            shells: Default::default(),
             push_relay: None,
         };
         let hello = |capabilities: Vec<String>| {
@@ -785,6 +823,7 @@ mod tests {
             inventory: Default::default(),
             discovered: Default::default(),
             terminals: Default::default(),
+            shells: Default::default(),
             push_relay: None,
         };
         let hello = serde_json::to_vec(&Server::Hello {
@@ -866,6 +905,7 @@ mod tests {
             inventory: Default::default(),
             discovered: Default::default(),
             terminals: Default::default(),
+            shells: Default::default(),
             push_relay: None,
         };
         let mut a = Access::default();
@@ -1026,6 +1066,7 @@ mod tests {
             inventory: Default::default(),
             discovered: Default::default(),
             terminals: Default::default(),
+            shells: Default::default(),
             push_relay: None,
         };
         let route = Route::CODEX_SUBSCRIPTION;
@@ -1196,6 +1237,7 @@ mod tests {
             inventory: Default::default(),
             discovered: Default::default(),
             terminals: Default::default(),
+            shells: Default::default(),
             push_relay: None,
         };
         let route = Route::CODEX_SUBSCRIPTION;
@@ -1280,6 +1322,7 @@ mod tests {
             inventory: Default::default(),
             discovered: Default::default(),
             terminals: Default::default(),
+            shells: Default::default(),
             push_relay: None,
         };
         let route = Route::CODEX_SUBSCRIPTION;
@@ -1309,6 +1352,15 @@ mod tests {
         };
         a.host(&app, &serde_json::to_vec(&hello).unwrap()).unwrap();
         assert!(a.permit(&app, &subscribe(&scope)));
+        // A resuming phone's cursor is permitted, and `session` writes the parsed
+        // `Client` back out with `write`: re-serializing it keeps the cursor.
+        let cursor = serde_json::json!({"epoch": "boot", "seq": 42});
+        let resume: Client = serde_json::from_value(serde_json::json!({
+            "type": "subscribe", "scope": scope, "after": cursor,
+        }))
+        .unwrap();
+        assert!(a.permit(&app, &resume));
+        assert_eq!(serde_json::to_value(&resume).unwrap()["after"], cursor);
 
         // A scope outside the hello is refused with a reason that carries no request id.
         let req = subscribe(&unlisted);
@@ -1346,6 +1398,7 @@ mod tests {
             inventory: Default::default(),
             discovered: Default::default(),
             terminals: Default::default(),
+            shells: Default::default(),
             push_relay: None,
         };
         let route = Route::CODEX_SUBSCRIPTION;
@@ -1446,6 +1499,7 @@ mod tests {
             inventory: Default::default(),
             discovered: Default::default(),
             terminals: Default::default(),
+            shells: Default::default(),
             push_relay: None,
         };
         (dir, app)

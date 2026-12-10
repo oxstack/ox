@@ -236,12 +236,17 @@ fn remote_lines(
     for host in &status.worker_hosts {
         if let Some(grant) = &host.worker {
             lines.push((Level::Ok, format!(
-                "worker host: {}, launches {}, ceiling {}, memory sync {}, session moves {}, last contact {}",
+                "worker host: {}, launches {}, ceiling {}, memory sync {}, session moves {}, commands {}, last contact {}",
                 host.label,
                 if grant.may_launch { "on" } else { "off" },
                 grant.ceiling.name(),
                 if grant.may_sync_memory { "on" } else { "off" },
                 if grant.may_accept_moves { "on" } else { "off" },
+                if grant.may_run_commands {
+                    "on (unattended; recorded in host-commands.log)"
+                } else {
+                    "off"
+                },
                 ago(now, host.last_used)
             )));
         }

@@ -7,7 +7,7 @@ publish = false
 [features]
 default = []
 fixture-transport = ["client", "dep:rustls"]
-client = ["dep:shlex", "dep:qrcode", "dep:tempfile", "dep:getrandom", "dep:secret-service", "dep:zbus", "dep:ox-desk-core", "dep:flume", "dep:security-framework", "dep:base64", "dep:p256", "dep:reqwest", "dep:tokio", "dep:tokio-tungstenite", "dep:futures-util", "dep:sha2", "reqwest/json", "tokio/rt-multi-thread", "dep:iroh", "dep:hyper", "dep:hyper-util", "dep:http-body-util"]
+client = ["dep:shlex", "dep:qrcode", "dep:tempfile", "dep:getrandom", "dep:secret-service", "dep:zbus", "dep:ox-desk-core", "dep:flume", "dep:security-framework", "dep:base64", "dep:p256", "dep:reqwest", "dep:tokio", "dep:tokio-tungstenite", "dep:futures-util", "dep:sha2", "reqwest/json", "tokio/rt-multi-thread", "dep:iroh", "dep:hyper", "dep:hyper-util", "dep:http-body-util", "dep:zstd"]
 server = ["client", "tokio/fs", "hyper/server", "hyper-util/service", "dep:flume", "dep:axum", "dep:base64", "dep:ox-desk-core", "dep:p256", "dep:reqwest", "dep:ring", "dep:tempfile", "dep:tokio", "dep:uuid"]
 
 [dependencies]
@@ -27,6 +27,8 @@ p256 = { version = "0.13", features = ["ecdsa"], optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls","http2"], optional = true }
 qrcode = { version = "0.14", default-features = false, features = ["svg"], optional = true }
 ring = { version = "0.17", optional = true }
+# The C library through `cc`, as ring builds its C. No legacy formats or dictionary builder.
+zstd = { version = "0.13", default-features = false, optional = true }
 tempfile = { version = "3", optional = true }
 tokio = { version = "1", features = ["io-util", "net", "rt", "sync", "time", "macros"], optional = true }
 url = "2"

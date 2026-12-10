@@ -427,24 +427,39 @@ impl Terminal {
                     return;
                 }
             }
-            if choose {
-                let listing_client = client.clone();
+            let result = if choose {
+                // The list and the new terminal's socket and signed request
+                // are fetched together. Nothing starts on the host until the
+                // request is sent, which happens only when there is nothing
+                // to choose from, and from a separate step: closing or
+                // reopening this screen drops this task, so a terminal
+                // prepared meanwhile is never opened.
                 let target = request.clone();
-                let available = executor
+                let (available, prepared) = executor
                     .spawn(async move {
-                        ox_host_web::client::runtime()?
-                            .block_on(listing_client.list_terminals())
-                            .map(|sessions| {
-                                sessions
-                                    .into_iter()
-                                    .filter(|session| {
-                                        matches!(target, OpenTerminal::HostShell)
-                                            || session.matches(&target)
-                                    })
-                                    .collect::<Vec<_>>()
-                            })
+                        let runtime = ox_host_web::client::runtime()?;
+                        let listing = runtime.spawn({
+                            let client = client.clone();
+                            async move { client.list_terminals().await }
+                        });
+                        let prepared =
+                            runtime.block_on(client.prepare_terminal(request, Some(theme)));
+                        let available = runtime
+                            .block_on(listing)
+                            .map_err(io::Error::other)
+                            .and_then(|listed| listed);
+                        io::Result::Ok((available, prepared))
                     })
-                    .await;
+                    .await
+                    .unwrap_or_else(|e| (Err(io::Error::other(e.to_string())), Err(e)));
+                let available = available.map(|sessions| {
+                    sessions
+                        .into_iter()
+                        .filter(|session| {
+                            matches!(target, OpenTerminal::HostShell) || session.matches(&target)
+                        })
+                        .collect::<Vec<_>>()
+                });
                 if let Ok(available) = available
                     && !available.is_empty()
                 {
@@ -455,10 +470,21 @@ impl Terminal {
                     });
                     return;
                 }
-            }
-            let result = executor
-                .spawn(async move { remote::operator(client, request, theme) })
-                .await;
+                match prepared {
+                    Ok(prepared) => {
+                        executor
+                            .spawn(async move {
+                                ox_host_web::client::runtime()?.block_on(prepared.open())
+                            })
+                            .await
+                    }
+                    Err(e) => Err(e),
+                }
+            } else {
+                executor
+                    .spawn(async move { remote::operator(client, request, theme) })
+                    .await
+            };
             let _ = this.update_in(cx, |terminal, window, cx| {
                 terminal.attach(result, window, cx)
             });

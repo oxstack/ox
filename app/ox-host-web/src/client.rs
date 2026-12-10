@@ -6,7 +6,7 @@ use crate::terminal_protocol::{
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use futures_util::{SinkExt, Stream, StreamExt};
-use ox_desk_core::host_protocol::{Scope, history_stream};
+use ox_desk_core::host_protocol::Scope;
 use p256::ecdsa::{Signature, SigningKey, signature::Signer};
 use reqwest::header;
 use serde::{Deserialize, Serialize};
@@ -24,12 +24,8 @@ use tokio_tungstenite::{
 const COOKIE: &str = "__Host-ox-device";
 pub(crate) type Socket = WebSocketStream<MaybeTlsStream<Wire>>;
 const LIMIT: usize = 64 * 1024 * 1024;
-pub(crate) const HISTORY_BLOCKS_HEADER: &str = "x-ox-history-blocks";
-/// The local host encoder writes the tagged variant first. These two updates
-/// contain history and have no effect on the bridge's discovery permissions.
-pub(crate) fn history_prefix(bytes: &[u8]) -> bool {
-    bytes.starts_with(br#"{"type":"snapshot","#) || bytes.starts_with(br#"{"type":"delta","#)
-}
+/// What a client is told by a host that does not compress its session socket.
+pub(crate) const UPDATE_HOST: &str = "This host runs an older OX that does not compress sessions. Update OX on the host, then reconnect.";
 
 mod operator;
 pub use operator::Operator;
@@ -143,7 +139,13 @@ pub struct PairedClient {
     key: DeviceKey,
     cookie: header::HeaderValue,
     settings_slots: std::sync::Arc<tokio::sync::Semaphore>,
+    /// A terminal challenge fetched for a terminal that was prepared and
+    /// then not opened, and when it was issued. The next terminal uses it.
+    spare_terminal: std::sync::Arc<std::sync::Mutex<Option<(String, std::time::Instant)>>>,
 }
+/// How long a spare terminal challenge is used. The host keeps one for 60
+/// seconds; the margin is for the request's journey.
+const SPARE_CHALLENGE: Duration = Duration::from_secs(45);
 /// The byte stream under a socket: one QUIC stream to a host addressed by
 /// its key.
 pub(crate) type Wire = crate::iroh_link::Stream;
@@ -453,7 +455,7 @@ async fn register_kind(
     let result: io::Result<(String, Option<crate::Grants>, Option<String>)> = async {
         let (message, refusal) = if let Some(source) = source {
             (format!("{}.host.{source}", invite.code),
-             "Worker pairing was refused. The invitation does not allow a worker host, or it was used or expired. On the receiving host, run ox host pair --worker-host for a fresh one.")
+             "Host link was refused. The invitation does not link another host, or it was used or expired. On the receiving host, run ox host pair with --worker-host, --commands or both for a fresh one.")
         } else {
             (invite.code.clone(),
              "Pairing was refused. The invitation was used, expired or does not allow a device. Get a fresh one with ox host pair.")
@@ -696,6 +698,41 @@ impl PairedClient {
         )
         .await
     }
+    /// One call on the receiving host's shell service, under this link's
+    /// command grant. `name` is how the caller knows that host, for errors.
+    pub async fn host_shell(&self, request: &str, name: &str) -> io::Result<Value> {
+        let proof = self.proof("worker", Some(request)).await?;
+        let answer = send(
+            &self.origin,
+            "host-shell",
+            Some(&self.cookie),
+            &json!({"request":request,"proof":proof}),
+            // The receiver waits up to 20 s for output (`host_shell::MAX_WAIT_MS`).
+            Some(Duration::from_secs(40)),
+            None,
+        )
+        .await?;
+        let status = answer.status;
+        let body: Value = answer.json().unwrap_or(Value::Null);
+        if status.is_success() {
+            return Ok(body);
+        }
+        let said = body["error"].as_str().map(str::to_owned);
+        Err(match status {
+            // A host from before the command grant has no such route.
+            reqwest::StatusCode::NOT_FOUND if said.is_none() => io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("Update OX on {name} to run commands there."),
+            ),
+            reqwest::StatusCode::FORBIDDEN => io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                said.unwrap_or_else(|| {
+                    format!("{name} does not let this host run commands there.")
+                }),
+            ),
+            _ => io::Error::other(said.unwrap_or_else(|| format!("{name} answered {status}."))),
+        })
+    }
     pub async fn revoke_self(&self) -> io::Result<()> {
         let devices = self.settings(json!({"action":"devices"})).await?;
         let id = devices["self"]
@@ -724,6 +761,7 @@ impl PairedClient {
             cookie,
             identity: built_identity(),
             settings_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
+            spare_terminal: Default::default(),
         })
     }
 
@@ -760,6 +798,10 @@ impl PairedClient {
         checked(sent.await, denied).await?.json()
     }
     pub(crate) async fn proof(&self, purpose: &str, request: Option<&str>) -> io::Result<Value> {
+        let nonce = self.challenge(purpose).await?;
+        self.sign(&nonce, request)
+    }
+    async fn challenge(&self, purpose: &str) -> io::Result<String> {
         let reply = self
             .post(
                 "challenge",
@@ -774,15 +816,35 @@ impl PairedClient {
                 Duration::from_secs(12),
             )
             .await?;
-        let nonce = reply["nonce"]
+        reply["nonce"]
             .as_str()
             .filter(|s| s.len() == 43)
-            .ok_or_else(|| io::Error::other("Invalid device challenge"))?;
+            .map(str::to_owned)
+            .ok_or_else(|| io::Error::other("Invalid device challenge"))
+    }
+    fn sign(&self, nonce: &str, request: Option<&str>) -> io::Result<Value> {
         let message = request.map_or_else(
             || nonce.to_owned(),
             |text| format!("{nonce}.{}", B64.encode(Sha256::digest(text.as_bytes()))),
         );
         Ok(json!({"nonce":nonce,"signature":self.key.sign(&message)?}))
+    }
+    /// A terminal challenge: the spare one a prepared terminal left, while
+    /// the host still holds it, or a new one.
+    async fn terminal_challenge(&self) -> io::Result<(String, std::time::Instant)> {
+        let spare = self
+            .spare_terminal
+            .lock()
+            .unwrap()
+            .take()
+            .filter(|(_, issued)| issued.elapsed() < SPARE_CHALLENGE);
+        match spare {
+            Some(spare) => Ok(spare),
+            None => {
+                let issued = std::time::Instant::now();
+                Ok((self.challenge("terminal").await?, issued))
+            }
+        }
     }
     pub async fn choose_project(
         &self,
@@ -869,6 +931,7 @@ impl PairedClient {
         }
         Ok(response)
     }
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
     pub(crate) async fn websocket(&self, path: &str, first: Value) -> io::Result<Socket> {
         self.websocket_with(path, async { Ok(first) }).await
     }
@@ -880,6 +943,28 @@ impl PairedClient {
         path: &str,
         first: impl Future<Output = io::Result<Value>>,
     ) -> io::Result<Socket> {
+        self.websocket_ready(path, first).await?.send().await
+    }
+    /// Open a socket and make its first message, without sending it yet:
+    /// the caller decides later whether the socket is wanted.
+    async fn websocket_ready(
+        &self,
+        path: &str,
+        first: impl Future<Output = io::Result<Value>>,
+    ) -> io::Result<ReadySocket> {
+        let (connected, first) = tokio::join!(self.upgrade(path), first);
+        let first = first?;
+        let (socket, since) = connected?;
+        Ok(ReadySocket {
+            client: self.clone(),
+            path: path.to_owned(),
+            socket,
+            since,
+            first,
+        })
+    }
+    /// Dial (or reuse the connection), open a stream and upgrade it.
+    async fn upgrade(&self, path: &str) -> io::Result<(Socket, std::time::Instant)> {
         let authority = self.origin.trim_start_matches(crate::pairing::IROH_SCHEME);
         // A stream to a host key is already encrypted to that key, so the
         // socket on it is plain.
@@ -892,9 +977,10 @@ impl PairedClient {
         );
         req.headers_mut()
             .insert(header::COOKIE, self.cookie.clone());
+        use crate::stream_compression::{HEADER, ZSTD};
         if path == "socket" {
             req.headers_mut()
-                .insert(HISTORY_BLOCKS_HEADER, header::HeaderValue::from_static("1"));
+                .insert(HEADER, header::HeaderValue::from_static(ZSTD));
         }
         // The bridge sends each host frame as one text message. A project snapshot
         // can exceed tungstenite's default 16 MiB single-frame limit.
@@ -911,41 +997,27 @@ impl PairedClient {
         #[cfg(any(test, feature = "fixture-transport"))]
         fixture_transport::register(&self.origin);
         let used = std::sync::atomic::AtomicUsize::new(0);
-        let connect = || async {
-            let connect = async {
-                let stream = crate::iroh_link::open(&self.origin).await?;
-                used.store(stream.connection(), std::sync::atomic::Ordering::Relaxed);
-                let (socket, _) = tokio_tungstenite::client_async_tls_with_config(
-                    req.clone(),
-                    stream,
-                    config,
-                    None,
-                )
-                .await?;
-                Ok::<_, WebSocketError>((socket, std::time::Instant::now()))
-            };
-            let connected = tokio::time::timeout(Duration::from_secs(12), connect).await;
-            if !matches!(connected, Ok(Ok(_))) {
-                crate::iroh_link::forget(
-                    &self.origin,
-                    used.load(std::sync::atomic::Ordering::Relaxed),
-                );
-            }
-            connected?.map_err(websocket_error)
+        let connect = async {
+            let stream = crate::iroh_link::open(&self.origin).await?;
+            used.store(stream.connection(), std::sync::atomic::Ordering::Relaxed);
+            let (socket, response) =
+                tokio_tungstenite::client_async_tls_with_config(req, stream, config, None).await?;
+            let compressed = compressed_reply(response.headers());
+            Ok::<_, WebSocketError>((socket, compressed, std::time::Instant::now()))
         };
-        let (connected, first) = tokio::join!(connect(), first);
-        let first = first?;
-        let (mut socket, since) = connected?;
-        // The host waits for the first message only so long. A message that
-        // took longer to make goes on a socket opened for it now.
-        if since.elapsed() > FIRST_MESSAGE {
-            socket = connect().await?.0;
+        let connected = tokio::time::timeout(Duration::from_secs(12), connect).await;
+        if !matches!(connected, Ok(Ok(_))) {
+            crate::iroh_link::forget(
+                &self.origin,
+                used.load(std::sync::atomic::Ordering::Relaxed),
+            );
         }
-        socket
-            .send(Message::text(first.to_string()))
-            .await
-            .map_err(websocket_error)?;
-        Ok(socket)
+        let (socket, compressed, since) = connected?.map_err(websocket_error)?;
+        // The session socket only reads a compressed stream.
+        if path == "socket" && !compressed {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, UPDATE_HOST));
+        }
+        Ok((socket, since))
     }
 
     /// Dropping the input detaches from a host-owned session and ends a provider login.
@@ -965,9 +1037,15 @@ impl PairedClient {
             protocols: Offers::with_theme(theme),
             request,
         })?;
-        let proof = self.proof("terminal", Some(&request)).await?;
+        // The host reads the signed request after the upgrade (it waits five
+        // seconds, as for the session socket), so the challenge round trip
+        // overlaps the dial and the upgrade instead of preceding them.
         let socket = self
-            .websocket("operator", json!({"proof":proof,"request":request}))
+            .websocket_with("operator", async {
+                let (nonce, _) = self.terminal_challenge().await?;
+                let proof = self.sign(&nonce, Some(&request))?;
+                Ok(json!({"proof":proof,"request":request}))
+            })
             .await?;
         Ok(terminal_channels(socket))
     }
@@ -1002,9 +1080,54 @@ impl PairedClient {
         request: OpenTerminal,
         theme: Option<ClientTheme>,
     ) -> io::Result<Operator> {
-        let review = !request.is_shell() && !matches!(request, OpenTerminal::Attach { .. });
+        let review = operator_review(&request);
         let (input, events) = self.terminal_with_theme(request, theme).await?;
         Ok(Operator::with_review(input, events, review))
+    }
+
+    /// Open the socket for an operator and sign its request, without sending
+    /// the request: nothing starts on the host until [`PreparedTerminal::open`].
+    /// A caller that may still decide against this terminal, like a screen
+    /// that first lists the sessions it could attach to instead, overlaps
+    /// those round trips with its own. A prepared terminal that is dropped
+    /// keeps its challenge for the next terminal this client opens: the host
+    /// allows a device only a few outstanding challenges.
+    pub async fn prepare_terminal(
+        &self,
+        request: OpenTerminal,
+        theme: Option<ClientTheme>,
+    ) -> io::Result<PreparedTerminal> {
+        let review = operator_review(&request);
+        let request = serde_json::to_string(&VersionedOpenTerminal {
+            protocols: Offers::with_theme(theme),
+            request,
+        })?;
+        let mut nonce = None;
+        let socket = self
+            .websocket_ready("operator", async {
+                let (challenge, issued) = self.terminal_challenge().await?;
+                let proof = self.sign(&challenge, Some(&request))?;
+                nonce = Some((challenge, issued));
+                Ok(json!({"proof":proof,"request":request}))
+            })
+            .await;
+        let socket = match socket {
+            Ok(socket) => socket,
+            Err(error) => {
+                // A challenge the host issued but nobody used is the next one's.
+                if nonce.is_some() {
+                    *self.spare_terminal.lock().unwrap() = nonce;
+                }
+                return Err(error);
+            }
+        };
+        Ok(PreparedTerminal {
+            socket: Some(socket),
+            review,
+            request,
+            spare: self.spare_terminal.clone(),
+            nonce,
+        })
     }
 
     /// Adapt the paired session socket for the shared host protocol reader.
@@ -1049,31 +1172,102 @@ impl PairedClient {
     }
 }
 
+fn operator_review(request: &OpenTerminal) -> bool {
+    !request.is_shell() && !matches!(request, OpenTerminal::Attach { .. })
+}
+
+/// An upgraded socket and the first message it is waiting for.
+pub(crate) struct ReadySocket {
+    client: PairedClient,
+    path: String,
+    socket: Socket,
+    since: std::time::Instant,
+    first: Value,
+}
+impl ReadySocket {
+    async fn send(self) -> io::Result<Socket> {
+        let mut socket = self.socket;
+        // The host waits for the first message only so long. A message that
+        // took longer to make, or a socket that waited longer to be wanted,
+        // goes on a socket opened for it now.
+        if self.since.elapsed() > FIRST_MESSAGE {
+            socket = self.client.upgrade(&self.path).await?.0;
+        }
+        socket
+            .send(Message::text(self.first.to_string()))
+            .await
+            .map_err(websocket_error)?;
+        Ok(socket)
+    }
+}
+
+/// An operator whose socket is open and whose request is signed but not sent.
+pub struct PreparedTerminal {
+    socket: Option<ReadySocket>,
+    review: bool,
+    /// The signed request, to sign again when its challenge got old.
+    request: String,
+    spare: std::sync::Arc<std::sync::Mutex<Option<(String, std::time::Instant)>>>,
+    nonce: Option<(String, std::time::Instant)>,
+}
+impl PreparedTerminal {
+    /// Send the request: the host starts or attaches the terminal now.
+    pub async fn open(mut self) -> io::Result<Operator> {
+        let issued = self.nonce.take().map(|(_, issued)| issued);
+        let mut socket = self
+            .socket
+            .take()
+            .expect("a prepared terminal has its socket");
+        // A challenge the host may forget before the request reaches it is
+        // replaced: the host would close the socket without a word.
+        if issued.is_none_or(|issued| issued.elapsed() >= SPARE_CHALLENGE) {
+            let nonce = socket.client.challenge("terminal").await?;
+            let proof = socket.client.sign(&nonce, Some(&self.request))?;
+            socket.first = json!({"proof":proof,"request":self.request});
+        }
+        let (input, events) = terminal_channels(socket.send().await?);
+        Ok(Operator::with_review(input, events, self.review))
+    }
+}
+#[cfg(test)]
+impl PreparedTerminal {
+    /// Tests: make its challenge `by` older.
+    pub(crate) fn age(&mut self, by: Duration) {
+        if let Some((_, issued)) = &mut self.nonce {
+            *issued -= by;
+        }
+    }
+}
+impl Drop for PreparedTerminal {
+    /// Not opened: its challenge was never sent, so the next terminal uses it.
+    fn drop(&mut self) {
+        if let Some(nonce) = self.nonce.take() {
+            *self.spare.lock().unwrap() = Some(nonce);
+        }
+    }
+}
+
+/// Whether the host's upgrade reply says it compresses the session socket.
+/// A host from before compression does not answer the header.
+fn compressed_reply(headers: &header::HeaderMap) -> bool {
+    use crate::stream_compression::{HEADER, ZSTD};
+    headers.get(HEADER).is_some_and(|v| v == ZSTD)
+}
+
+/// Each message is the next piece of the bridge's compressed stream, which
+/// decodes to exactly what the shared reader takes. A message that does not
+/// decode ends the session, so the reader sees the host disconnect.
 async fn receive_session(
     mut reader: impl Stream<Item = Result<Message, WebSocketError>> + Unpin,
     mut output: impl tokio::io::AsyncWrite + Unpin,
 ) -> io::Result<()> {
-    let mut in_history = false;
+    let mut stream = crate::stream_compression::Decompressor::new()?;
     while let Some(msg) = reader.next().await {
         match msg.map_err(io::Error::other)? {
-            Message::Binary(block)
-                if block.len() <= history_stream::BLOCK_BYTES
-                    && (in_history
-                        || (block.len() == history_stream::BLOCK_BYTES
-                            && history_prefix(&block))) =>
-            {
-                if !in_history {
-                    output.write_u8(history_stream::MARKER).await?;
-                }
-                output.write_u32(block.len() as u32).await?;
-                output.write_all(&block).await?;
-                in_history = block.len() == history_stream::BLOCK_BYTES;
-            }
-            Message::Text(data) if !in_history && data.len() <= LIMIT => {
-                output.write_all(data.as_bytes()).await?;
-                if !data.ends_with('\n') {
-                    output.write_all(b"\n").await?;
-                }
+            Message::Binary(bytes) => {
+                // One host frame, or one history block with its header.
+                let frame = stream.message(&bytes, LIMIT + 1)?;
+                output.write_all(&frame).await?;
             }
             Message::Ping(_) | Message::Pong(_) => (),
             _ => break,
@@ -1085,33 +1279,96 @@ async fn receive_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ox_desk_core::host_protocol::history_stream;
 
-    #[tokio::test]
-    async fn a_new_client_reads_an_old_bridges_single_text_snapshot() {
-        let mut text =
-            r#"{"type":"snapshot","cursor":{"epoch":"old","seq":3},"scopes":[]}"#.to_owned();
-        text.push_str(&" ".repeat(16 * 1024 * 1024));
-        let messages = futures_util::stream::iter([Ok(Message::text(text))]);
-        let mut wire = Vec::new();
-        receive_session(messages, &mut wire).await.unwrap();
-        assert!(
-            matches!(ox_desk_core::host_protocol::read_frame(&mut wire.as_slice()).unwrap(),
-            ox_desk_core::host_protocol::Server::Snapshot {cursor, ..} if cursor.seq == 3)
-        );
+    fn compressed_messages(parts: &[&[u8]]) -> Vec<Result<Message, WebSocketError>> {
+        let mut stream = crate::stream_compression::Compressor::new().unwrap();
+        parts
+            .iter()
+            .map(|part| Ok(Message::Binary(stream.message(part).unwrap().into())))
+            .collect()
+    }
+
+    fn history_block(first: bool, bytes: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        if first {
+            out.push(history_stream::MARKER);
+        }
+        out.extend((bytes.len() as u32).to_be_bytes());
+        out.extend(bytes);
+        out
     }
 
     #[tokio::test]
-    async fn a_text_reply_cannot_complete_an_interrupted_binary_snapshot() {
-        let mut bytes =
+    async fn a_compressed_session_carries_frames_and_history_blocks() {
+        use ox_desk_core::host_protocol::{Server, read_frame};
+        let mut snapshot =
             br#"{"type":"snapshot","cursor":{"epoch":"boot","seq":3},"scopes":[]}"#.to_vec();
-        bytes.resize(history_stream::BLOCK_BYTES, b' ');
-        let messages = futures_util::stream::iter([
-            Ok(Message::Binary(bytes.into())),
-            Ok(Message::text(r#"{"type":"ack","id":"next"}"#)),
+        snapshot.resize(history_stream::BLOCK_BYTES + 10, b' ');
+        let (first, rest) = snapshot.split_at(history_stream::BLOCK_BYTES);
+        let messages = compressed_messages(&[
+            b"{\"type\":\"ack\",\"id\":\"one\"}\n",
+            &history_block(true, first),
+            &history_block(false, rest),
+            b"{\"type\":\"ack\",\"id\":\"two\"}\n",
         ]);
+        let mut wire = Vec::new();
+        receive_session(futures_util::stream::iter(messages), &mut wire)
+            .await
+            .unwrap();
+        let mut input = wire.as_slice();
+        assert!(matches!(read_frame(&mut input).unwrap(), Server::Ack { id } if id == "one"));
+        assert!(
+            matches!(read_frame(&mut input).unwrap(), Server::Snapshot { cursor, .. } if cursor.seq == 3)
+        );
+        assert!(matches!(read_frame(&mut input).unwrap(), Server::Ack { id } if id == "two"));
+        assert!(input.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_cut_or_damaged_session_message_is_an_error_and_ends_the_stream() {
+        let ack = b"{\"type\":\"ack\",\"id\":\"one\"}\n";
+        let mut messages = compressed_messages(&[ack, ack]);
+        let Ok(Message::Binary(second)) = messages.pop().unwrap() else {
+            unreachable!()
+        };
+        for damaged in [
+            second.slice(..second.len() - 1),
+            tokio_tungstenite::tungstenite::Bytes::from_static(&[0x55; 16]),
+        ] {
+            let mut stream = messages
+                .iter()
+                .map(|m| Ok(m.as_ref().unwrap().clone()))
+                .collect::<Vec<_>>();
+            stream.push(Ok(Message::Binary(damaged)));
+            let mut wire = Vec::new();
+            assert!(
+                receive_session(futures_util::stream::iter(stream), &mut wire)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(wire, ack);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_uncompressed_text_frame_ends_the_session() {
+        let messages =
+            futures_util::stream::iter([Ok(Message::text(r#"{"type":"ack","id":"next"}"#))]);
         let mut wire = Vec::new();
         receive_session(messages, &mut wire).await.unwrap();
         assert!(ox_desk_core::host_protocol::read_frame(&mut wire.as_slice()).is_err());
+    }
+
+    #[test]
+    fn a_host_that_does_not_answer_the_compression_header_is_refused() {
+        use crate::stream_compression::{HEADER, ZSTD};
+        let mut headers = header::HeaderMap::new();
+        assert!(!compressed_reply(&headers));
+        headers.insert(HEADER, header::HeaderValue::from_static("gzip"));
+        assert!(!compressed_reply(&headers));
+        headers.insert(HEADER, header::HeaderValue::from_static(ZSTD));
+        assert!(compressed_reply(&headers));
     }
 
     #[test]
@@ -1351,6 +1608,7 @@ where
             let mut started = false;
             let mut selected = false;
             let mut viewport = operator::RemoteViewport::default();
+            let mut stream = crate::stream_compression::Decompressor::new()?;
             while let Some(frame) = incoming.next().await {
                 let frame = match frame {
                     Ok(frame) => frame,
@@ -1396,6 +1654,7 @@ where
                         }
                     }
                     Message::Binary(bytes) if selected && started => {
+                        let bytes = stream.message(&bytes, MAX_OUTPUT_BYTES)?;
                         let Some(frame) = WireViewport::decode(&bytes) else {
                             return Err(io::Error::new(
                                 io::ErrorKind::InvalidData,

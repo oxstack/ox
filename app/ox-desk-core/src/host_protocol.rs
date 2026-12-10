@@ -20,9 +20,13 @@ pub use workspace_read::read_workspace_file;
 pub const IDLE_UPDATE: &str = "idle_update";
 pub const LOCAL_OPENCODE_AVAILABLE: &str = "local_opencode_available";
 pub const ROUTINE_INTERVAL_VERSION: u32 = 5;
-/// Version 7 sends each timeline item's content once ([`slim`]), no transcripts in a
+/// From this version a host ends a successful scoped `Subscribe { after }` replay with
+/// an empty `Server::Delta` at its current cursor, so a resuming client always gets a
+/// first frame: deltas when the host replayed, a `Server::Snapshot` when it could not.
+pub const SUBSCRIBE_RESUME_VERSION: u32 = 7;
+/// Version 10 sends each timeline item's content once ([`slim`]), no transcripts in a
 /// snapshot, and the last [`TAIL_ITEMS`] items of a thread a client asks for with
-/// `Action::ReadItems`. Version 8 sends scope and timeline details as merge patches
+/// `Action::ReadItems`. Version 11 sends scope and timeline details as merge patches
 /// ([`patch`]). Clients and hosts update together: an older peer is refused with
 /// [`version_mismatch`].
 pub const VERSION: u32 = MERGE_PATCH_VERSION;

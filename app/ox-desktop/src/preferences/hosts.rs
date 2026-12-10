@@ -47,7 +47,7 @@ impl Hosts {
         Self {
             links: None,
             search_startup: None,
-            worker_address: field("", "Worker invitation or host URL", false, w, cx),
+            worker_address: field("", "Host invitation or host URL", false, w, cx),
             worker_code: field("", "Code (for a host URL)", true, w, cx),
             profile_fields: None,
             address: field(
@@ -1246,7 +1246,7 @@ impl Render for Hosts {
                 p,
                 "add-host-workers",
                 format!(
-                    "{} Allow workers from this computer",
+                    "{} Link this computer's host",
                     if ticked { "☑" } else { "☐" }
                 ),
                 !self.busy && !window,
