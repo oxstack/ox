@@ -90,6 +90,13 @@ pub(crate) struct Registered {
     /// vouch for it at its relay's gate. Absent in older registries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     endpoint: Option<String>,
+    /// This host link came from an invitation that granted commands and no
+    /// workers, so its worker grants are off because they were never given,
+    /// not because the operator restricted them. Recorded at pairing and not
+    /// inferred from the current grants: turning its commands off later
+    /// must not make it read as a worker restriction for the same source.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    commands_only: bool,
 }
 impl Registered {
     fn last_used(&self) -> i64 {
@@ -773,7 +780,10 @@ impl State {
         // Terminal access comes from the invitation alone, and only a device
         // can hold it.
         let terminal = role == Role::Device && invitation.grants.terminal;
-        let (token, _) = self.register(key, label, class, terminal, worker, client)?;
+        let commands_only =
+            worker.is_some() && !invitation.grants.worker && invitation.grants.commands;
+        let (token, _) =
+            self.register(key, label, class, terminal, (worker, commands_only), client)?;
         let invitation = self.invites.get_mut(&h)?;
         invitation.used = invitation.used.with(role);
         let granted = invitation.grants;
@@ -886,7 +896,8 @@ impl State {
         let (key, label, class) = (entry.key.clone(), entry.label.clone(), entry.class);
         let client = entry.client.clone();
         let grant_terminal = terminal && class != DeviceClass::Host;
-        let (token, device) = self.register(&key, &label, class, grant_terminal, worker, client)?;
+        let (token, device) =
+            self.register(&key, &label, class, grant_terminal, (worker, false), client)?;
         let entry = self.pending.get_mut(id)?;
         entry.token = Some(token);
         entry.device = Some(device);
@@ -968,14 +979,16 @@ impl State {
         };
         // A replacement key keeps restrictions the receiver already set for
         // this source, even while the new key is still being persisted. A
-        // link that only ever ran commands holds no worker grant to restrict
-        // with: its worker grants are off because they were never given.
+        // link paired from a commands-only invitation holds no worker grant
+        // to restrict with: its worker grants are off because they were never
+        // given, whatever its command grant is now.
         for prior in self
             .disk
             .devices
             .values()
+            .filter(|r| !r.commands_only)
             .filter_map(|r| r.device.worker.as_ref())
-            .filter(|w| w.source == grant.source && !commands_only(w))
+            .filter(|w| w.source == grant.source)
         {
             grant.may_launch &= prior.may_launch;
             grant.may_sync_memory &= prior.may_sync_memory;
@@ -991,7 +1004,7 @@ impl State {
         label: &str,
         class: DeviceClass,
         terminal: bool,
-        worker: Option<crate::admin::WorkerGrant>,
+        (worker, commands_only): (Option<crate::admin::WorkerGrant>, bool),
         client: ClientIdentity,
     ) -> Option<(String, String)> {
         // Returns the credential and the exact device it belongs to.
@@ -1018,6 +1031,7 @@ impl State {
             push_preferences: Preferences::default(),
             approval_actions: false,
             endpoint: None,
+            commands_only,
         };
         if self
             .disk
@@ -1437,15 +1451,6 @@ impl State {
             .get(id)
             .is_some_and(|registration| registration.push_preferences.fcm_session_alerts())
     }
-}
-/// A host link with commands and none of the worker grants: what a
-/// commands-only invitation registers.
-fn commands_only(grant: &crate::admin::WorkerGrant) -> bool {
-    grant.may_run_commands
-        && !grant.may_launch
-        && !grant.may_sync_memory
-        && !grant.may_accept_moves
-        && !grant.may_manage_routines
 }
 fn verify(key: &str, challenge: &str, sig: &str) -> bool {
     let (Ok(k), Ok(s)) = (B64.decode(key), B64.decode(sig)) else {
@@ -1911,7 +1916,7 @@ mod tests {
                 "Second phone",
                 DeviceClass::Phone,
                 false,
-                None,
+                (None, false),
                 Default::default(),
             )
             .unwrap();
@@ -2037,6 +2042,7 @@ mod tests {
             push_preferences: Preferences::default(),
             approval_actions: false,
             endpoint: None,
+            commands_only: false,
         };
         let tailscale = "me@example.test";
         let disk = Disk {
@@ -2225,7 +2231,7 @@ mod tests {
                 "Phone",
                 DeviceClass::Phone,
                 false,
-                None,
+                (None, false),
                 Default::default(),
             )
             .unwrap();
@@ -2235,7 +2241,7 @@ mod tests {
                 "Second phone",
                 DeviceClass::Phone,
                 false,
-                None,
+                (None, false),
                 Default::default(),
             )
             .unwrap();
@@ -2298,7 +2304,7 @@ mod tests {
                     label,
                     class,
                     false,
-                    None,
+                    (None, false),
                     ClientIdentity::default(),
                 )
                 .unwrap()
@@ -3016,6 +3022,67 @@ mod tests {
         let device = s.worker_grant(&desktop).cloned();
         assert!(device.is_none());
         assert!(s.command_access(&desktop, &off, true).is_err());
+    }
+
+    /// Whether a link's worker grants were ever given comes from the
+    /// invitation it paired with, not from its command switch today.
+    #[test]
+    fn a_commands_only_link_never_restricts_later_worker_links_of_its_source() {
+        use crate::admin::{WORKER_HOST, host_invitation};
+        use ox_desk_core::modes::Level;
+        let link = |s: &mut State, grants: Grants| {
+            let (key, public) = device_key();
+            let code = long_code(&s.invite(grants).unwrap());
+            let message = format!("{code}.host.{SOURCE}");
+            let token = s
+                .pair(&code, &public, &sign(&key, &message), "Laptop", worker())
+                .unwrap();
+            s.identity(&token).unwrap()
+        };
+        let dir = private();
+        let mut s = open(dir.path());
+        // Commands only, then the operator turns commands off.
+        let commands = link(&mut s, host_invitation(false, true).unwrap());
+        let grant = s.worker_grant(&commands).unwrap().clone();
+        s.command_access(&commands, &grant, false).unwrap();
+        // The provenance is stored, so it holds after a restart too.
+        drop(s);
+        let mut s = open(dir.path());
+        let workers = link(&mut s, WORKER_HOST);
+        let grant = s.worker_grant(&workers).unwrap().clone();
+        assert!(grant.may_launch && grant.may_sync_memory && grant.may_accept_moves);
+        assert_eq!(grant.ceiling, Level::Yolo);
+        assert!(!grant.may_run_commands);
+
+        // The reverse: a worker link the operator restricted keeps restricting
+        // its source after commands go on and off again, even with every
+        // worker grant off.
+        let dir = private();
+        let mut s = open(dir.path());
+        let restricted = link(&mut s, WORKER_HOST);
+        let before = s.worker_grant(&restricted).unwrap().clone();
+        s.edit_worker(
+            &restricted,
+            &before,
+            false,
+            Level::Write,
+            Some(false),
+            Some(false),
+        )
+        .unwrap();
+        let before = s.worker_grant(&restricted).unwrap().clone();
+        s.command_access(&restricted, &before, true).unwrap();
+        let while_on = link(&mut s, WORKER_HOST);
+        let grant = s.worker_grant(&while_on).unwrap().clone();
+        assert!(!grant.may_launch && !grant.may_sync_memory && !grant.may_accept_moves);
+        assert_eq!(grant.ceiling, Level::Write);
+        s.revoke(&while_on).unwrap();
+        let before = s.worker_grant(&restricted).unwrap().clone();
+        s.command_access(&restricted, &before, false).unwrap();
+        let after_off = link(&mut s, WORKER_HOST);
+        let grant = s.worker_grant(&after_off).unwrap().clone();
+        assert!(!grant.may_launch && !grant.may_sync_memory && !grant.may_accept_moves);
+        assert_eq!(grant.ceiling, Level::Write);
     }
 
     #[test]
