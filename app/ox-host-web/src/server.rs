@@ -871,16 +871,21 @@ async fn upgrade(
         .clone()
         .try_acquire_owned()
         .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
-    let history_blocks = h
-        .get(crate::client::HISTORY_BLOCKS_HEADER)
-        .is_some_and(|v| v == "1");
-    Ok(ws
+    use crate::stream_compression::{HEADER, ZSTD};
+    let compressed = h.get(HEADER).is_some_and(|v| v == ZSTD);
+    let mut response = ws
         .max_frame_size(crate::bridge::MAX_CLIENT_MESSAGE_BYTES)
         .max_message_size(crate::bridge::MAX_CLIENT_MESSAGE_BYTES)
         .on_upgrade(move |socket| async move {
             let _slot = slot;
-            bridge::session(app, id, socket, history_blocks).await
-        }))
+            bridge::session(app, id, socket, compressed).await
+        });
+    if compressed {
+        response
+            .headers_mut()
+            .insert(HEADER, axum::http::HeaderValue::from_static(ZSTD));
+    }
+    Ok(response)
 }
 
 #[cfg(test)]
@@ -2192,6 +2197,66 @@ mod tests {
             && d.worker.is_none()));
     }
 
+    /// A client from before compression gets one text error it shows as the
+    /// reason, and the socket closes without reaching the session host.
+    #[tokio::test]
+    async fn a_session_socket_without_compression_is_told_to_update() {
+        use live::{Req, send, start};
+        let mut live = start().await;
+        let cookie = live.cookie.clone();
+        let upgrade = Req {
+            path: "/api/socket",
+            cookie: Some(&cookie),
+            extra: &[
+                ("connection", "Upgrade"),
+                ("upgrade", "websocket"),
+                ("sec-websocket-version", "13"),
+                ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="),
+                ("x-ox-history-blocks", "1"),
+            ],
+            ..Req::default()
+        };
+        let (status, ws) = send(live.addr, upgrade, false).await;
+        assert_eq!(status, 101);
+        let mut socket = tokio_tungstenite::WebSocketStream::from_raw_socket(
+            ws,
+            tokio_tungstenite::tungstenite::protocol::Role::Client,
+            None,
+        )
+        .await;
+        use futures_util::{SinkExt as _, StreamExt as _};
+        use tokio_tungstenite::tungstenite::Message;
+        // What such a client sends: its proof, then its hello.
+        socket
+            .send(Message::text(live::proof(&live)))
+            .await
+            .unwrap();
+        socket
+            .send(Message::text(r#"{"type":"hello","version":6}"#))
+            .await
+            .unwrap();
+        let frame = tokio::time::timeout(Duration::from_secs(5), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let Message::Text(text) = frame else {
+            panic!("expected a text error, got {frame:?}");
+        };
+        assert!(matches!(
+            serde_json::from_str::<ox_desk_core::host_protocol::Server>(&text).unwrap(),
+            ox_desk_core::host_protocol::Server::Error { id: None, message }
+                if message == crate::bridge::UPDATE_CLIENT
+        ));
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(5), socket.next())
+                .await
+                .unwrap(),
+            None | Some(Ok(Message::Close(_))) | Some(Err(_))
+        ));
+        assert!(live.host_connected.try_recv().is_err());
+    }
+
     #[tokio::test]
     async fn revoking_a_device_closes_its_live_socket_immediately() {
         use live::{Req, send, start, text_frame};
@@ -2205,6 +2270,7 @@ mod tests {
                 ("upgrade", "websocket"),
                 ("sec-websocket-version", "13"),
                 ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="),
+                ("x-ox-compression", "zstd"),
             ],
             ..Req::default()
         };
