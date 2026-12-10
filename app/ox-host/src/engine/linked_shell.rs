@@ -127,18 +127,37 @@ pub(super) const REVIEWED_INPUT_BYTES: usize = 4096;
 
 const INPUT_TOO_LONG: &str = "This input is too long to show the operator in full, so it cannot be approved once. Send it in parts of at most 4096 bytes, or ask the user to allow commands on linked hosts for this session.";
 
-/// Text exactly as it will be typed, with nothing hidden: control characters
-/// other than newline and tab are written out as escapes.
+/// Text exactly as it will be typed, with nothing hidden and nothing
+/// reordered: control characters other than newline and tab are written out
+/// as escapes, and so are the invisible format characters. A bidirectional
+/// override is not a control character, and would otherwise let the screen
+/// show the input in another order than the shell receives it.
 fn shown(text: &str) -> String {
     text.chars()
         .flat_map(|c| {
-            if c.is_control() && c != '\n' && c != '\t' {
+            if (c.is_control() && c != '\n' && c != '\t') || unseen(c) {
                 c.escape_default().collect::<Vec<_>>()
             } else {
                 vec![c]
             }
         })
         .collect()
+}
+
+/// Format characters that draw nothing or change the order text is drawn in.
+fn unseen(c: char) -> bool {
+    matches!(
+        c,
+        '\u{ad}'
+            | '\u{61c}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{e0000}'..='\u{e007f}'
+    )
 }
 
 /// What the request shows for a call. It is always the whole call: the
@@ -601,6 +620,18 @@ mod tests {
             wait_ms: None,
         });
         assert!(hidden.contains("rm -rf ~\\r\\u{1b}[2Kls\n"), "{hidden}");
+        // A right-to-left override is not a control character, but it would
+        // draw the input in another order than the shell receives it.
+        let reordered = describe(&Call::Send {
+            shell: "s1".into(),
+            input: "echo \u{202e}dab\u{2066}\u{200b} mr\n".into(),
+            wait_ms: None,
+        });
+        assert!(
+            reordered.contains("echo \\u{202e}dab\\u{2066}\\u{200b} mr\n"),
+            "{reordered}"
+        );
+        assert_eq!(shown("grüße 日本 🙂"), "grüße 日本 🙂");
     }
 
     #[test]
