@@ -45,6 +45,12 @@ fn needs_you_label(index: usize, count: usize) -> String {
     }
 }
 
+/// The host raises other requests with the same prefix (a session switching
+/// to YOLO, commands on a linked host); only a worker start waits for YOLO.
+fn worker_waits_for_yolo(ask: &ox_desk_core::asks::Ask) -> bool {
+    ask.waits_for_yolo() && ask.title().ends_with(" worker in YOLO?")
+}
+
 /// Header of the card. A worker waiting for YOLO names its wait instead of the count.
 fn card_kicker(yolo: bool, index: usize, count: usize) -> String {
     if yolo {
@@ -207,10 +213,13 @@ impl Workbench {
             .gap_2()
             .flex_shrink_0()
             .child(
-                small(p, card_kicker(ask.waits_for_yolo(), index, asks.len()))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(p.warning))
-                    .flex_shrink_0(),
+                small(
+                    p,
+                    card_kicker(worker_waits_for_yolo(ask), index, asks.len()),
+                )
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(p.warning))
+                .flex_shrink_0(),
             )
             .child(small(p, format!("{host} / {project}")).min_w_0().truncate());
         if asks.len() > 1 {

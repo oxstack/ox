@@ -255,6 +255,11 @@ Checks and next steps
   ox host pair --terminal Include terminal access for the device that pairs.
   ox host pair --worker-host  Also let another OX host launch workers here with the
                           same invitation. Flags combine: --terminal --worker-host.
+  ox host pair --commands Let another OX host's agents open shells and run commands
+                          here as you, with no further prompt, like a saved SSH key.
+                          Separate from --worker-host; give both for both. Each command
+                          is recorded in host-commands.log in the host's state directory.
+  ox host commands DEV on|off  Turn a linked host's commands on or off; off ends its shells.
   ox host pair --window    Wait five minutes for a device with this host's address to ask
                           to pair, with no code. You approve each request.
   ox host pending          List devices waiting to pair through a window; approve <id> or deny <id>.

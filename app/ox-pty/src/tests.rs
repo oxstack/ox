@@ -57,6 +57,31 @@ fn code(s: &Screen) -> Option<i32> {
 }
 
 #[test]
+fn the_output_tap_sees_every_byte_the_child_writes_in_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let tap = Arc::clone(&seen);
+    let (_pty, screen, updates) = Terminal::start_with_options(
+        dir.path().into(),
+        TerminalCommand {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), "printf 'one\\033[1mtwo\\n'".into()],
+        },
+        Box::new(|| Ok(())),
+        (24, 80),
+        super::TerminalOptions {
+            output: Some(Box::new(move |bytes| {
+                tap.lock().unwrap().extend_from_slice(bytes)
+            })),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    wait(&screen, &updates, |s| s.outcome.is_some());
+    assert_eq!(&*seen.lock().unwrap(), b"one\x1b[1mtwo\r\n");
+}
+
+#[test]
 fn observes_echo_changes_even_when_the_child_writes_nothing() {
     let temp = tempfile::tempdir().unwrap();
     let (tty, screen, events) = command(
@@ -315,6 +340,7 @@ fn ghostty_reply_backpressure_drops_a_whole_batch_and_recovers() {
         echo: None,
         line_capture: None,
         captured_line: None,
+        output: None,
     };
     let mut pending = std::collections::VecDeque::from(vec![b'x'; 64 * 1024 - 1]);
     screen.process(b"\x1b[5n");

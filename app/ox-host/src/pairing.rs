@@ -7,12 +7,14 @@ use ox_host_web::{
 };
 use std::io;
 
-const PAIR_USAGE: &str = "Usage: ox host pair [--terminal] [--worker-host] [--window]
+const PAIR_USAGE: &str = "Usage: ox host pair [--terminal] [--worker-host] [--commands] [--window]
   Pairs by this host's own key. The connection is encrypted end to end to that key and goes
   directly between the devices when the networks allow, otherwise through a relay that cannot
   read it. Pairing turns remote access on.
   --terminal      also grant terminal access on this host to the device that redeems the invitation
   --worker-host   also let another OX host launch workers here with the same invitation
+  --commands      also let another OX host's agents open shells and run commands here as
+                  you, with no further prompt; combine with --worker-host for both
   --window        wait five minutes for a device that has this host's address to ask to pair,
                   with no code to carry; you approve each request";
 
@@ -36,6 +38,7 @@ pub fn parse_pair_args(args: &[String]) -> Result<Option<PairRequest>, String> {
             }
             "--terminal" => grants.terminal = true,
             "--worker-host" => grants.worker = true,
+            "--commands" => grants.commands = true,
             "--window" => window = true,
             "--iroh" | "--for" | "--port" | "--listen-port" => {
                 return Err(format!(
@@ -54,7 +57,7 @@ pub fn parse_pair_args(args: &[String]) -> Result<Option<PairRequest>, String> {
             _ => return Err(PAIR_USAGE.into()),
         }
     }
-    if window && (grants.terminal || grants.worker) {
+    if window && (grants.terminal || grants.host_link()) {
         return Err(
             "--window takes no grants: you approve each request, and it pairs in the role it asks for."
                 .into(),
@@ -115,6 +118,12 @@ fn invitation_notes(grants: Grants) -> String {
         out.push_str(
             "This invitation grants terminal access on this host to the device that redeems it.\n",
         );
+    }
+    if grants.commands {
+        out.push_str("It lets another OX host's agents open shells and run commands here as you, with no further prompt, like a saved SSH key. Every command is recorded in this host's host-commands.log. Turn it off later with ox host commands <device> off, or revoke the link.\n");
+    }
+    if grants.commands && !grants.worker {
+        out.push_str("That host cannot launch workers here; add --worker-host for that.\nOn the other host, paste it into Add host on OX Desktop, or into Settings → Hosts → Manage worker hosts.\n");
     }
     if grants.worker {
         out.push_str("It also lets another OX host launch workers here. The link starts with worker launches up to YOLO (subject to this host's mode policy), memory sync and session moves. Routine access is granted separately.\nTurn any of them off later in Worker host links, or with ox host moves <device> off and ox host memory-sync <device> off.\nOn the other host, paste it into Add host on OX Desktop, or into Settings → Hosts → Manage worker hosts.\n");
@@ -306,7 +315,7 @@ pub fn devices(paths: &Paths) -> Result<(), String> {
         println!("  {}", device.details(now));
         if let Some(worker) = &device.worker {
             println!(
-                "  Launches {} · Ceiling {} · Memory sync {} · Session moves {} · Routines {}",
+                "  Launches {} · Ceiling {} · Memory sync {} · Session moves {} · Routines {} · Commands {}",
                 if worker.may_launch { "on" } else { "off" },
                 worker.ceiling.name(),
                 if worker.may_sync_memory { "on" } else { "off" },
@@ -315,7 +324,8 @@ pub fn devices(paths: &Paths) -> Result<(), String> {
                     "on"
                 } else {
                     "off"
-                }
+                },
+                if worker.may_run_commands { "on" } else { "off" },
             );
         } else {
             println!(
@@ -472,6 +482,45 @@ pub fn routine_access(paths: &Paths, id: &str, enabled: bool) -> Result<(), Stri
         "Routine access {} for {}.",
         if enabled { "enabled" } else { "disabled" },
         device.label
+    );
+    Ok(())
+}
+
+/// Let a linked host's agents run commands here, or stop them. Off ends
+/// the shells the link has open.
+pub fn command_access(paths: &Paths, id: &str, enabled: bool) -> Result<(), String> {
+    let devices = access::status(paths)?.devices;
+    let device = match_device(&devices, id)?;
+    let before = device
+        .worker
+        .clone()
+        .ok_or("That device is not a host link.")?;
+    admin::request(
+        &paths.state_dir,
+        &Request::CommandAccess {
+            id: device.id.clone(),
+            before,
+            enabled,
+        },
+    )
+    .map_err(|error| {
+        let error = error.to_string();
+        if error.contains("command_access") {
+            "This host's OX service does not know command grants yet. Update OX on this host."
+                .to_owned()
+        } else {
+            error
+        }
+    })?;
+    println!(
+        "Commands {} for {}.{}",
+        if enabled { "allowed" } else { "turned off" },
+        device.label,
+        if enabled {
+            " Its agents may run commands here as you, with no further prompt."
+        } else {
+            " Its open shells were ended."
+        }
     );
     Ok(())
 }
@@ -887,12 +936,24 @@ mod tests {
                 device: true,
                 terminal: true,
                 worker: true,
+                commands: false,
             }
         );
         assert_eq!(
             grants(&["--worker-host", "--terminal"]),
             grants(&["--terminal", "--worker-host"])
         );
+        // Commands are their own grant of a host link, with or without
+        // workers, and never imply them.
+        assert_eq!(
+            grants(&["--commands"]),
+            admin::host_invitation(false, true).unwrap()
+        );
+        assert_eq!(
+            grants(&["--commands", "--worker-host"]),
+            admin::host_invitation(true, true).unwrap()
+        );
+        assert!(args(&["--window", "--commands"]).is_err());
         assert_eq!(args(&["--window"]).unwrap(), Some(PairRequest::Window));
         assert!(args(&["--window", "--terminal"]).is_err());
         assert!(args(&["--window", "--worker-host"]).is_err());
@@ -928,8 +989,14 @@ mod tests {
             device: true,
             terminal: true,
             worker: true,
+            commands: false,
         });
         assert!(both.contains("terminal access") && both.contains("launch workers"));
+        assert!(!both.contains("run commands"));
+        let commands = invitation_notes(admin::host_invitation(false, true).unwrap());
+        assert!(commands.contains("run commands here as you"));
+        assert!(commands.contains("cannot launch workers"));
+        assert!(!commands.contains("terminal access"));
     }
 
     #[test]

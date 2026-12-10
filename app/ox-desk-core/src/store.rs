@@ -27,6 +27,13 @@ mod projection;
 pub mod replica;
 mod titles;
 pub use crate::runtime::Route;
+
+/// What the session switch for commands on linked hosts needs from the other
+/// host, shown beside the switch so it is never a control with no way forward.
+pub const LINKED_SHELL_SETUP: [&str; 2] = [
+    "A linked host must allow commands first: there, Settings → Remote access → Another OX host → Run commands,",
+    "then link it here under Settings → Hosts. For a host already linked, turn on Allow commands for this host there.",
+];
 pub use moves::{MoveWriterPreparation, MoveWriterRelease};
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]

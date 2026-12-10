@@ -373,6 +373,28 @@
         {
           "additionalProperties": false,
           "properties": {
+            "linked_shell_grant": {
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "boolean"
+                }
+              ],
+              "type": "array"
+            }
+          },
+          "required": [
+            "linked_shell_grant"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
             "inject_handoff": {
               "maxItems": 2,
               "minItems": 2,
@@ -3078,6 +3100,26 @@
           },
           "required": [
             "op"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Drive a shell on a linked host that granted this host commands: open,\nsend, read, close or list. `host` is the linked host's ID or saved\nname; `call` is the receiving host's shell request\n(`ox_host_web::host_shell::Call`). The caller's verified mode must be\nYOLO, because the commands run there unsandboxed.",
+          "properties": {
+            "call": true,
+            "host": {
+              "type": "string"
+            },
+            "op": {
+              "const": "host_shell",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "host",
+            "call"
           ],
           "type": "object"
         },

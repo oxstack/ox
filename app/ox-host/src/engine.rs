@@ -32,6 +32,11 @@ use std::{
 
 pub(crate) enum Message {
     RoutineAgentReply(Replier, Result<Value, String>),
+    HostShellReply(
+        Replier,
+        Result<Value, String>,
+        Option<Box<(linked_shell::Asker, String)>>,
+    ),
     Connect(u64, Peer),
     Disconnect(u64),
     Request(u64, Box<Client>),
@@ -451,6 +456,10 @@ pub(crate) struct Engine {
     discovered: HashMap<(Scope, String), ox_desk_core::store::ThreadRow>,
     asking: BTreeMap<u64, Asking>,
     mode_requests: BTreeMap<u64, mode_requests::ModeRequest>,
+    /// Shell calls waiting for the operator, by request.
+    shell_asks: BTreeMap<u64, linked_shell::ShellAsk>,
+    /// The operator's one-time answers to shell requests.
+    allowed_shells: linked_shell::Allowed,
     preparing: Vec<Preparing>,
     reading: Vec<Reading>,
     relays: flows::history::Relays,
@@ -472,6 +481,7 @@ mod flows;
 mod forward_queue;
 pub(crate) mod forwarding;
 mod linked;
+mod linked_shell;
 mod placement;
 use placement::HostQuery;
 mod mode_requests;
@@ -587,6 +597,8 @@ impl Engine {
             discovered: Default::default(),
             asking: Default::default(),
             mode_requests: Default::default(),
+            shell_asks: Default::default(),
+            allowed_shells: Default::default(),
             preparing: Default::default(),
             reading: Default::default(),
             relays: Default::default(),
@@ -662,6 +674,7 @@ impl Engine {
                 .chain(Some(self.next_reap))
                 .chain(self.move_check_deadline())
                 .chain(self.move_send.activation_deadline())
+                .chain(self.shell_wait_deadline())
                 .min();
             let msg = if deadline.is_some_and(|at| at <= Instant::now()) {
                 // An overdue timer must not starve the mailbox: a reply, ListProcesses or
@@ -740,6 +753,7 @@ impl Engine {
                         self.drive_move_transfers()?;
                     }
                     self.advance_flows()?;
+                    self.expire_shell_waits(now)?;
                 }
                 Some(Message::Replace(binary, _reservation)) => {
                     let running = self.running_turns();
@@ -787,6 +801,9 @@ impl Engine {
                     self.record_worker_result(id, *result);
                 }
                 Some(Message::RoutineAgentReply(reply, result)) => self.answer(reply, result)?,
+                Some(Message::HostShellReply(reply, result, opened)) => {
+                    self.host_shell_replied(reply, result, opened)?
+                }
                 Some(Message::LinkedJob(job, reply)) => self.linked_job(*job, reply)?,
                 Some(Message::MoveReceive(request)) => self.receive_move(*request),
                 Some(Message::MoveSend(outcome)) => self.move_outcome(*outcome)?,
@@ -806,6 +823,9 @@ impl Engine {
                         self.launch(caller, start, reply)?;
                     }
                     Gateway::Call(ParentCall::ListHosts) => self.list_hosts(&caller, reply)?,
+                    Gateway::Call(ParentCall::HostShell { host, call }) => {
+                        self.host_shell(&caller, host, call, reply)?
+                    }
                     Gateway::Call(call @ ParentCall::ReadThread { .. }) => {
                         self.read_thread(&caller, call, reply)?
                     }
@@ -1349,6 +1369,9 @@ impl Engine {
                     return self.list_hosts(&caller, reply);
                 }
                 match call {
+                    ParentCall::HostShell { host, call } => {
+                        self.host_shell(&caller, host, call, reply)
+                    }
                     ParentCall::Routine { host, request } => {
                         self.routine_agent(&caller, host, request, reply)
                     }
@@ -2203,6 +2226,7 @@ impl Engine {
         );
         let _ = store.drain(vec![], Instant::now());
         self.withdraw_activations(|r| &r.scope == scope, "The session host closed this route.")?;
+        self.withdraw_shell_asks(|a| &a.scope == scope, "The session host closed this route.")?;
         self.running.insert(
             scope.clone(),
             Live {
@@ -2334,6 +2358,9 @@ impl Engine {
         if let Action::AnswerAsk(ask, choice) = &action
             && let Some(job) = crate::yolo::job_of(ask)
         {
+            if self.shell_asks.contains_key(&job) {
+                return self.answer_shell(scope, job, *choice);
+            }
             if self.mode_requests.contains_key(&job) {
                 let result = self.answer_activation(id, scope, job, *choice);
                 if result.is_err() {
@@ -2355,6 +2382,9 @@ impl Engine {
             Action::ForceEndSession(thread) => return self.end_thread(scope, &thread, true),
             Action::StartHandoff(start) => return self.start_handoff(id, key, scope, start),
             Action::YoloGrant(session, on) => return self.set_grant(scope, &session, on),
+            Action::LinkedShellGrant(session, on) => {
+                return self.set_linked_shell_grant(scope, &session, on);
+            }
             Action::InjectHandoff(..) => {
                 return Err(io::Error::other(
                     "Start a handoff with its source and request.",
@@ -3011,7 +3041,13 @@ impl Engine {
             self.mode_requests
                 .values()
                 .filter(|r| &r.scope == scope)
-                .map(|r| r.view.clone()),
+                .map(|r| r.view.clone())
+                .chain(
+                    self.shell_asks
+                        .values()
+                        .filter(|a| a.scope() == scope)
+                        .map(linked_shell::ShellAsk::view),
+                ),
             scope,
             previous_yolo,
             &mut live.state.asks,
@@ -3595,6 +3631,7 @@ impl Engine {
                 .contains_key(&candidate)
             || self.asking.contains_key(&candidate)
             || self.mode_requests.contains_key(&candidate)
+            || self.shell_asks.contains_key(&candidate)
             || self
                 .ledger
                 .data
@@ -4230,6 +4267,9 @@ impl Engine {
                 };
             }
             ParentCall::ListHosts => unreachable!("host inventory is answered asynchronously"),
+            ParentCall::HostShell { .. } => {
+                unreachable!("linked shells are answered asynchronously")
+            }
             ParentCall::List => {
                 let mut jobs: Vec<u64> = self
                     .workers
@@ -4304,6 +4344,7 @@ impl Engine {
         match call {
             ParentCall::List
             | ParentCall::ListHosts
+            | ParentCall::HostShell { .. }
             | ParentCall::ListSessions
             | ParentCall::MessageSession { .. }
             | ParentCall::Bind { .. }
@@ -4724,6 +4765,7 @@ impl Engine {
         // Keep each worker's final answer: the process is about to close.
         self.capture_finals(scope);
         self.withdraw_activations(|r| &r.scope == scope, "The session host closed this route.")?;
+        self.withdraw_shell_asks(|a| &a.scope == scope, "The session host closed this route.")?;
         let live = self.running.remove(scope).expect("checked above");
         let mut recovered = SavedScope::from_state(&live.state).recover();
         self.ledger.data.worker_notices.apply_to(&mut recovered);
@@ -5340,6 +5382,15 @@ fn annotate(
         e.1.insert("yolo_grant".into(), true.into());
         e.1.insert("yolo_grant_expires".into(), g.expires_at().into());
         e.1.insert("yolo_children".into(), children.into());
+    }
+    for g in data
+        .shell_grants
+        .iter()
+        .filter(|g| &g.scope == scope && g.live(now))
+    {
+        let e = out.entry(g.session.clone()).or_default();
+        e.1.insert("linked_shell_grant".into(), true.into());
+        e.1.insert("linked_shell_grant_expires".into(), g.expires_at().into());
     }
     for (id, entry) in workers.in_scope(scope) {
         if let Some(ceiling) = entry.origin.limits_children() {
@@ -13833,6 +13884,324 @@ for line in sys.stdin:
                 panic!("expected worker launch");
             };
             assert_eq!(explicit_start.max_minutes, Some(15));
+        }
+
+        /// Deliver the next linked shell reply from the engine's mailbox.
+        fn shell_reply(engine: &mut Engine, rx: &std::sync::mpsc::Receiver<Message>) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                if let Message::HostShellReply(reply, result, opened) =
+                    rx.recv_timeout(left).expect("shell reply")
+                {
+                    engine.host_shell_replied(reply, result, opened).unwrap();
+                    return;
+                }
+            }
+        }
+
+        type ShellAnswer = std::sync::mpsc::Receiver<Result<Value, String>>;
+
+        fn shell(engine: &mut Engine, caller: &Caller, call: Value) -> ShellAnswer {
+            let (reply, answer) = std::sync::mpsc::sync_channel(1);
+            engine
+                .host_shell(caller, "laptop".into(), call, Replier::Channel(reply))
+                .unwrap();
+            answer
+        }
+
+        /// The one request for commands on the parent session, as the operator sees it.
+        fn shell_request(engine: &Engine, scope: &Scope) -> u64 {
+            assert_eq!(engine.shell_asks.len(), 1);
+            let ask = engine.running[scope]
+                .state
+                .asks
+                .iter()
+                .find(|a| a.title == "Run commands on laptop?")
+                .expect("the request is on the session");
+            assert_eq!(ask.thread.as_deref(), Some("a"));
+            assert_eq!(
+                ask.choices,
+                ["Allow once", "Allow for this session", "Decline"]
+            );
+            crate::yolo::job_of(&ask.id).unwrap()
+        }
+
+        #[test]
+        fn a_linked_shell_needs_a_yolo_caller_and_a_saved_link() {
+            use ox_desk_core::modes::Level;
+            let root = tempfile::tempdir().unwrap();
+            let (tx, rx) = std::sync::mpsc::sync_channel(64);
+            let mut engine = Engine::open(config(root.path()), root.path(), tx).unwrap();
+            let caller = Caller::External(ExternalCaller {
+                project: root.path().to_owned(),
+                runtime: Runtime::Codex,
+                session: None,
+                launch: "cli-token".into(),
+            });
+            let open = json!({"action":"open"});
+            // A terminal agent runs at the terminal worker ceiling, Write by
+            // default. It has no session to ask on, so it is refused.
+            crate::workers::with_terminal_ceiling(Level::Write, || {
+                let answer = shell(&mut engine, &caller, open.clone());
+                let error = answer.try_recv().unwrap().unwrap_err();
+                assert!(error.contains("YOLO"), "{error}");
+            });
+            assert!(engine.shell_asks.is_empty());
+            // In YOLO the call reaches the saved links, where no laptop is.
+            crate::workers::with_terminal_ceiling(Level::Yolo, || {
+                shell(&mut engine, &caller, open.clone());
+            });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                match rx.recv_timeout(left).expect("shell reply") {
+                    Message::HostShellReply(_, result, _) => {
+                        let error = result.unwrap_err();
+                        assert!(error.contains("laptop"), "{error}");
+                        break;
+                    }
+                    _ => continue,
+                }
+            }
+            // A request the receiving host would not know is refused here.
+            crate::workers::with_terminal_ceiling(Level::Yolo, || {
+                let answer = shell(
+                    &mut engine,
+                    &caller,
+                    json!({"action":"exec","command":"ls"}),
+                );
+                assert!(answer.try_recv().unwrap().is_err());
+            });
+
+            // A hosted YOLO session runs without asking.
+            let (parent, _, _) = routes(root.path());
+            with_parent(&mut engine, &parent, "yolo");
+            shell(&mut engine, &thread(&parent, "a"), open.clone());
+            assert!(engine.shell_asks.is_empty());
+            shell_reply(&mut engine, &rx);
+        }
+
+        #[test]
+        fn a_hosted_session_below_yolo_asks_the_operator_for_linked_commands() {
+            let root = tempfile::tempdir().unwrap();
+            let (tx, rx) = std::sync::mpsc::sync_channel(64);
+            let mut engine = Engine::open(config(root.path()), root.path(), tx).unwrap();
+            let (parent, _, _) = routes(root.path());
+            with_parent(&mut engine, &parent, "workspace");
+            let caller = thread(&parent, "a");
+            let open = json!({"action":"open"});
+
+            // The call waits for the operator instead of failing. An equal call
+            // joins its request; a different call gets a request of its own,
+            // so an answer covers only the call the operator was shown.
+            let first = shell(&mut engine, &caller, open.clone());
+            assert!(first.try_recv().is_err(), "still waiting");
+            let job = shell_request(&engine, &parent);
+            let second = shell(&mut engine, &caller, open.clone());
+            assert_eq!(engine.shell_asks.len(), 1);
+            let read = shell(&mut engine, &caller, json!({"action":"read","shell":"s1"}));
+            assert_eq!(engine.shell_asks.len(), 2);
+
+            // Decline: the calls on that request get a clear error and it goes.
+            // The other request still waits.
+            engine.answer_shell(&parent, job, 2).unwrap();
+            for answer in [first, second] {
+                let error = answer.try_recv().unwrap().unwrap_err();
+                assert!(error.contains("declined"), "{error}");
+            }
+            assert!(read.try_recv().is_err(), "the read was not answered");
+            assert!(
+                engine.answer_shell(&parent, job, 0).is_err(),
+                "answered once"
+            );
+
+            // Input too long to show whole is not offered for approval.
+            let long = shell(
+                &mut engine,
+                &caller,
+                json!({"action":"send","shell":"s1",
+                    "input":"x".repeat(linked_shell::REVIEWED_INPUT_BYTES + 1)}),
+            );
+            let error = long.try_recv().unwrap().unwrap_err();
+            assert!(error.contains("too long to show"), "{error}");
+            assert_eq!(engine.shell_asks.len(), 1, "no request for it");
+
+            // Allow once on a request with two equal calls runs one of them.
+            let read_job = *engine.shell_asks.keys().next().unwrap();
+            let twin = shell(&mut engine, &caller, json!({"action":"read","shell":"s1"}));
+            assert_eq!(engine.shell_asks.len(), 1);
+            engine.answer_shell(&parent, read_job, 0).unwrap();
+            shell_reply(&mut engine, &rx);
+            let ran = read.try_recv().unwrap().unwrap_err();
+            assert!(ran.contains("laptop"), "it reached the saved links: {ran}");
+            let again = twin.try_recv().unwrap().unwrap_err();
+            assert!(again.contains("Call again to ask"), "{again}");
+            assert!(engine.shell_asks.is_empty());
+
+            // Allow for this session on one request releases the session's
+            // other requests too.
+            let listing = shell(&mut engine, &caller, json!({"action":"list"}));
+            let list_job = *engine.shell_asks.keys().next().unwrap();
+            let opening = shell(&mut engine, &caller, open.clone());
+            assert_eq!(engine.shell_asks.len(), 2);
+            engine.answer_shell(&parent, list_job, 1).unwrap();
+            assert!(engine.shell_asks.is_empty());
+            shell_reply(&mut engine, &rx);
+            shell_reply(&mut engine, &rx);
+            assert!(listing.try_recv().unwrap().is_err());
+            assert!(opening.try_recv().unwrap().is_err());
+            engine
+                .act(
+                    1,
+                    "reset",
+                    &parent,
+                    Action::LinkedShellGrant("a".into(), false),
+                    None,
+                )
+                .unwrap();
+
+            // Allow for this session: the waiting call runs, and later calls
+            // run without asking.
+            let waiting = shell(&mut engine, &caller, open.clone());
+            let job = shell_request(&engine, &parent);
+            engine.answer_shell(&parent, job, 1).unwrap();
+            shell_reply(&mut engine, &rx);
+            let error = waiting.try_recv().unwrap().unwrap_err();
+            assert!(
+                error.contains("laptop"),
+                "it reached the saved links: {error}"
+            );
+            assert!(engine.linked_shell_granted(&parent, "a"));
+            let later = shell(&mut engine, &caller, open.clone());
+            assert!(engine.shell_asks.is_empty(), "no request");
+            shell_reply(&mut engine, &rx);
+            assert!(later.try_recv().unwrap().is_err());
+
+            // The operator turns the switch off: the next call asks again.
+            engine
+                .act(
+                    1,
+                    "off",
+                    &parent,
+                    Action::LinkedShellGrant("a".into(), false),
+                    None,
+                )
+                .unwrap();
+            assert!(!engine.linked_shell_granted(&parent, "a"));
+            let asks_again = shell(&mut engine, &caller, open.clone());
+            let job = shell_request(&engine, &parent);
+
+            // Allow once runs only that call.
+            engine.answer_shell(&parent, job, 0).unwrap();
+            shell_reply(&mut engine, &rx);
+            assert!(asks_again.try_recv().unwrap().is_err());
+            assert!(!engine.linked_shell_granted(&parent, "a"));
+            shell(&mut engine, &caller, open.clone());
+            let job = shell_request(&engine, &parent);
+
+            // A call that waited too long is told to call again; the request
+            // stays, and Allow once then lets the next call through.
+            engine
+                .expire_shell_waits(Instant::now() + linked_shell::OPERATOR_WAIT)
+                .unwrap();
+            assert_eq!(engine.shell_asks.len(), 1, "the request stays open");
+            engine.answer_shell(&parent, job, 0).unwrap();
+            assert!(engine.shell_asks.is_empty());
+            shell(&mut engine, &caller, json!({"action":"list"}));
+            assert_eq!(engine.shell_asks.len(), 1, "the pass is for the open");
+            engine.withdraw_shell_asks(|_| true, "test").unwrap();
+            shell(&mut engine, &caller, open.clone());
+            assert!(engine.shell_asks.is_empty(), "the pass was used");
+            shell_reply(&mut engine, &rx);
+            shell(&mut engine, &caller, open.clone());
+            assert_eq!(engine.shell_asks.len(), 1, "and only once");
+
+            // Ending the session refuses what still waits and drops its switch.
+            engine
+                .act(
+                    1,
+                    "on",
+                    &parent,
+                    Action::LinkedShellGrant("a".into(), true),
+                    None,
+                )
+                .unwrap();
+            engine.drop_grant(&parent, "a").unwrap();
+            assert!(engine.shell_asks.is_empty());
+            assert!(!engine.linked_shell_granted(&parent, "a"));
+        }
+
+        #[test]
+        fn a_worker_uses_its_leads_linked_shell_switch_like_its_yolo_grant() {
+            let root = tempfile::tempdir().unwrap();
+            let (mut engine, parent, worker) =
+                worker_with_parent(root.path(), "workspace", Ceiling::Write);
+            let worker_call = thread(&worker, "w");
+            // Without the switch the worker's call asks on the worker session.
+            shell(&mut engine, &worker_call, json!({"action":"list"}));
+            assert_eq!(engine.shell_asks.len(), 1);
+            let ask = engine.running[&worker]
+                .state
+                .asks
+                .iter()
+                .find(|a| a.title == "Run commands on laptop?")
+                .expect("asked on the worker");
+            assert_eq!(ask.thread.as_deref(), Some("w"));
+            engine.withdraw_shell_asks(|_| true, "test over").unwrap();
+            // The lead's switch covers the sessions it started.
+            engine
+                .act(
+                    1,
+                    "on",
+                    &parent,
+                    Action::LinkedShellGrant("a".into(), true),
+                    None,
+                )
+                .unwrap();
+            assert!(engine.linked_shell_granted(&worker, "w"));
+            // A switch on the worker does not reach its lead.
+            engine
+                .act(
+                    1,
+                    "off",
+                    &parent,
+                    Action::LinkedShellGrant("a".into(), false),
+                    None,
+                )
+                .unwrap();
+            engine
+                .act(
+                    1,
+                    "worker",
+                    &worker,
+                    Action::LinkedShellGrant("w".into(), true),
+                    None,
+                )
+                .unwrap();
+            assert!(engine.linked_shell_granted(&worker, "w"));
+            assert!(!engine.linked_shell_granted(&parent, "a"));
+        }
+
+        #[test]
+        fn a_timed_out_shell_call_says_the_request_is_still_open() {
+            let root = tempfile::tempdir().unwrap();
+            let (tx, _rx) = std::sync::mpsc::sync_channel(64);
+            let mut engine = Engine::open(config(root.path()), root.path(), tx).unwrap();
+            let (parent, _, _) = routes(root.path());
+            with_parent(&mut engine, &parent, "workspace");
+            let answer = shell(&mut engine, &thread(&parent, "a"), json!({"action":"list"}));
+            assert!(engine.shell_wait_deadline().is_some());
+            engine.expire_shell_waits(Instant::now()).unwrap();
+            assert!(answer.try_recv().is_err(), "not due yet");
+            engine
+                .expire_shell_waits(Instant::now() + linked_shell::OPERATOR_WAIT)
+                .unwrap();
+            assert_eq!(
+                answer.try_recv().unwrap().unwrap_err(),
+                linked_shell::WAIT_ELAPSED
+            );
+            assert!(engine.shell_wait_deadline().is_none());
         }
 
         #[test]
