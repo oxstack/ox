@@ -255,7 +255,20 @@ class NativeProvider(Provider):
     def responses_events(self, body, first):
         assert body["store"] is False and "previous_response_id" not in body, body
         assert "reasoning.encrypted_content" in body["include"], body
-        if body["input"][-1].get("content", "").startswith("exhausted credits"):
+        prompt = body["input"][-1].get("content", "")
+        assert not any(item.get("call_id") == "call_truncated" for item in body["input"]), body
+        if isinstance(prompt, str) and prompt.startswith("truncate a tool"):
+            return [{"type": "response.incomplete", "response": {
+                "incomplete_details": {"reason": "max_output_tokens"},
+                "output": [
+                    {"type": "message", "id": "msg_partial",
+                     "content": [{"type": "output_text", "text": "Partial answer"}]},
+                    {"type": "function_call", "id": "fc_truncated", "call_id": "call_truncated",
+                     "name": "read", "arguments": "{"},
+                ],
+                "usage": {"input_tokens": 3084, "output_tokens": 8},
+            }}]
+        if isinstance(prompt, str) and prompt.startswith("exhausted credits"):
             error = {"code": "credit_balance_exhausted", "message": "The API account has no remaining credits."}
             return [{"type": "response.created", "response": {}}, {"type": "error", **error},
                     {"type": "response.failed", "response": {"error": error}}]
@@ -320,13 +333,18 @@ id = "fixture-model"
                     serialized = json.dumps(history)
                     assert NativeProvider.signature not in serialized and NativeProvider.opaque not in serialized
                     if resume and wire == "responses":
+                        child.send({"id": "native-truncated", "type": "prompt", "message": "truncate a tool"})
+                        cut = child.receive(lambda event: event["type"] in ("tool_execution_start", "agent_settled"))
+                        assert cut["type"] == "agent_settled", cut
+                        assert cut["result"]["outcome"] == "done", (cut, list(server.errors.queue))
                         child.send({"id": "native-quota", "type": "prompt", "message": "exhausted credits"})
                         refused = child.receive(lambda event: event["type"] in ("auto_retry_start", "agent_settled"))
                         assert refused["type"] == "agent_settled", refused
                         assert refused["result"]["error_class"] == "budget_exhausted", refused
                 finally:
                     child.close()
-            assert server.calls == (4 if wire == "responses" else 3) and server.errors.empty(), list(server.errors.queue)
+            expected_calls = 6 if wire == "responses" else 3
+            assert server.calls == expected_calls and server.errors.empty(), (server.calls, list(server.errors.queue))
             print(f"{wire} cache reads and private tool replay verified across resume")
         finally:
             server.shutdown()
