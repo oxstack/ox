@@ -1,3 +1,4 @@
+mod action_journal;
 mod attachments;
 mod control;
 mod doctor;
@@ -25,6 +26,7 @@ mod routines;
 mod runtime;
 mod scratch;
 mod transport;
+mod update_startup;
 mod updates;
 mod worker_notices;
 #[path = "../../../src/worker_placement.rs"]
@@ -82,6 +84,40 @@ fn report_staged_update() {
 fn run(paths: Paths) -> io::Result<()> {
     ox_host_service::configure_allocator();
     let guard = SocketGuard::bind(&paths)?;
+    let mut attempt = update_startup::Attempt::read(&paths.state_dir, &env::current_exe()?)?;
+    let result = match attempt.as_mut() {
+        Some(record) => record.begin(&paths.state_dir),
+        None => Ok(()),
+    }
+    .and_then(|()| serve(&paths, &guard, &mut attempt));
+    let (next, rollback) = match result {
+        Ok(None) => return Ok(()),
+        Ok(Some(binary)) => {
+            let record =
+                update_startup::Attempt::record(&paths.state_dir, &env::current_exe()?, &binary)?;
+            (binary, record)
+        }
+        Err(error) => match attempt {
+            Some(record) => (record.rollback(&error)?, None),
+            None => return Err(error),
+        },
+    };
+    drop(guard);
+    let error = update_startup::launch(&next, &paths);
+    match rollback {
+        Some(record) => {
+            let previous = record.rollback(&error)?;
+            Err(update_startup::launch(&previous, &paths))
+        }
+        None => Err(error),
+    }
+}
+
+fn serve(
+    paths: &Paths,
+    guard: &SocketGuard,
+    attempt: &mut Option<update_startup::Attempt>,
+) -> io::Result<Option<PathBuf>> {
     ox_host_service::errlog::init(&paths.state_dir);
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -128,6 +164,7 @@ fn run(paths: Paths) -> io::Result<()> {
     lease.listen(tx.clone(), runtime)?;
     let jobs = tx.clone();
     let listener = guard.listener.try_clone()?;
+
     thread::spawn(move || {
         for (id, next) in listener.incoming().enumerate() {
             match next {
@@ -162,26 +199,19 @@ fn run(paths: Paths) -> io::Result<()> {
             ox_host_service::errlog::record(&format!("OX remote service: {e}"));
         }
     });
-    let result = engine.serve(rx);
+    let result = engine.serve_when_ready(rx, || {
+        if attempt.is_some() {
+            update_startup::Attempt::ready(&paths.state_dir)?;
+            *attempt = None;
+        }
+        Ok(())
+    });
     SIGNAL_FD.store(-1, Ordering::Relaxed);
     if let Err(e) = &result {
         ox_host_service::errlog::record(&format!("stopped: {e}"));
     }
     result?;
-    if let Some(binary) = engine.replacement.take() {
-        use std::os::unix::process::CommandExt;
-        drop(engine);
-        drop(lease);
-        drop(guard);
-        return Err(std::process::Command::new(binary)
-            .arg("run")
-            .arg("--state-dir")
-            .arg(paths.state_dir)
-            .arg("--socket")
-            .arg(paths.socket)
-            .exec());
-    }
-    Ok(())
+    Ok(engine.replacement.take())
 }
 const USAGE: &str = "Usage: ox-host COMMAND [--socket PATH] [--state-dir PATH] [ARGS]
   run                       serve sessions (what the login service runs)
@@ -189,10 +219,11 @@ const USAGE: &str = "Usage: ox-host COMMAND [--socket PATH] [--state-dir PATH] [
   status                    show whether the host and its login service run
   stop                      stop the host now; running turns are interrupted
   restart [--timeout SECS]  finish running turns (default bound 600s), then start the installed host
-  pair [--terminal] [--worker-host]
+  pair [--terminal] [--worker-host] [--commands]
                             print a QR code, address and code for an invitation by this host's key;
                             --terminal adds terminal access, --worker-host lets another OX host
-                            launch workers here with the same invitation
+                            launch workers here with the same invitation, --commands lets its
+                            agents run commands here unattended
   pair --window             wait five minutes for a device with this host's address to ask to pair
   iroh [on|off]             show, start or stop remote access by this host's own key
   relay [use ox|public | set URL [--gate ORIGIN] [--token-stdin] | off]
@@ -213,6 +244,8 @@ const USAGE: &str = "Usage: ox-host COMMAND [--socket PATH] [--state-dir PATH] [
   memory-sync [<device> on|off]
                             sync non-local memories with workers, or change a worker link’s memory-sync grant
   moves <device> on|off     change whether a worker link may move sessions to this host
+  commands <device> on|off  let a linked host's agents run commands here, or stop them (off ends
+                            its open shells; every command is recorded in host-commands.log)
   revoke <device-id>        disconnect a paired device
   pending                   list devices waiting to pair through a window
   approve <request-id> [--terminal]
@@ -272,6 +305,12 @@ fn entry() -> io::Result<()> {
     }
     match (op.to_str(), rest.as_slice()) {
         (Some("run"), []) => run(paths),
+        (Some("check-update-state"), []) => {
+            durable::Ledger::open(&paths.state_dir)?;
+            runtime::RuntimeConfig::discover()?;
+            println!("ready {}", handover::version());
+            Ok(())
+        }
         (Some("install"), []) => ox_host_service::manage("install", &paths),
         (Some("status"), []) => {
             ox_host_service::manage("status", &paths)?;
@@ -407,6 +446,9 @@ fn entry() -> io::Result<()> {
         }
         (Some("moves"), [id, setting]) if matches!(setting.as_str(), "on" | "off") => {
             pairing::session_moves(&paths, id, setting == "on").map_err(io::Error::other)
+        }
+        (Some("commands"), [id, setting]) if matches!(setting.as_str(), "on" | "off") => {
+            pairing::command_access(&paths, id, setting == "on").map_err(io::Error::other)
         }
         _ => Err(io::Error::other(USAGE)),
     }

@@ -9,6 +9,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 
 from claude_stock_session import setup
 from host_fixture import session_host
@@ -146,6 +147,45 @@ def local_tool_terminal(window, provider, root, project):
     assert "PrivateTerminalOutput" not in requests
     assert "fixture-secret-42" not in requests
     print("PASS approval cancel and Run, composer focus, and one no-echo retry with exact argv and cwd.", flush=True)
+
+
+def conversation_shell(window, provider, project):
+    """Open a shell in the conversation, then take a command the agent suggested."""
+    provider.shell_block = "echo suggested > shell-block-witness"
+    window.prompt("SHELL-BLOCK suggest a command")
+    window.wait(lambda s: not s["visible_turn"], "the reply with a shell block")
+    window.press("open-terminal")
+    opened = window.wait(lambda s: inline_terminal(s).get("running"),
+                         "a shell inside the conversation")
+    assert not inline_terminal(opened)["reviewing"], inline_terminal(opened)
+    assert not any(item["id"] == "terminal-back" for item in opened["layout"]), \
+        "Terminal left the conversation for the terminal workspace"
+    assert len(opened["windows"]) == 1, opened["windows"]
+    window.text("test -t 0 && pwd -P > shell-directory && echo $$ > shell-pid")
+    window.key("Return")
+    directory, pid = project / "shell-directory", project / "shell-pid"
+    window.wait(lambda _: pid.is_file() and pid.read_text().strip(),
+                "the conversation shell to take keyboard input")
+    assert directory.read_text().strip() == str(project.resolve())
+    # The suggested command waits at the prompt: it runs only with the text
+    # typed after it, and only once Enter is pressed.
+    window.press("open-shell-block")
+    witness = project / "shell-block-witness"
+    time.sleep(2.5)
+    assert not witness.exists(), "The suggested command ran without Enter"
+    window.text(" && echo edited >> shell-block-witness")
+    window.key("Return")
+    window.wait(lambda _: witness.is_file() and witness.read_text().split() == ["suggested", "edited"],
+                "the suggested command to run after Enter")
+    capture(window, "conversation-shell")
+    assert not window.snapshot()["draft"], "Terminal input appeared in the composer"
+    window.press("inline-terminal-close")
+    window.wait(lambda s: not inline_terminal(s), "the conversation shell to close")
+    shell = Path(f"/proc/{pid.read_text().strip()}")
+    window.wait(lambda _: not shell.exists(), "closing the card to end the host's shell")
+    requests = json.dumps(provider.requests)
+    assert "shell-pid" not in requests and "echo edited" not in requests
+    print("PASS conversation shell in the session directory, a suggested command held at the prompt, and close ending the shell.", flush=True)
 
 
 def approval_written(marker):
@@ -299,6 +339,7 @@ def run(gui, claude, root, harness, capture=None):
                 restored.wait(lambda s: s["selected_thread"]==thread and not s["visible_turn"] and not s["selected_requests"],
                               "same completed thread after reopening")
                 local_tool_terminal(restored,provider,root,project)
+                conversation_shell(restored,provider,project)
                 live_session(restored,provider,env,root,harness)
             assert not provider.errors, provider.errors
             print("PASS stock Claude, desktop exit, signed native approval, original-project write, signed native stream, YOLO confirm/restore and Stop, and desktop reopen.")

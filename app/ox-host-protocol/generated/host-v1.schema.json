@@ -373,6 +373,28 @@
         {
           "additionalProperties": false,
           "properties": {
+            "linked_shell_grant": {
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "boolean"
+                }
+              ],
+              "type": "array"
+            }
+          },
+          "required": [
+            "linked_shell_grant"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
             "inject_handoff": {
               "maxItems": 2,
               "minItems": 2,
@@ -701,6 +723,26 @@
           "type": "object"
         }
       ]
+    },
+    "ActivityCounts": {
+      "description": "How many sessions a catalog shows running and how many wait for an approval,\nas a host's fleet card counts them. Archived sessions are left out; a draft\nwaiting for its first approval counts once for its scope.",
+      "properties": {
+        "approvals": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "running": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "approvals",
+        "running"
+      ],
+      "type": "object"
     },
     "AppendTarget": {
       "description": "What an [`Change::Append`] extends.",
@@ -1725,6 +1767,24 @@
         },
         {
           "additionalProperties": false,
+          "description": "Ask for what a fleet card shows of this host: its running and waiting\nsessions, its resources and its subscription usage. Send only to a host whose\nhello selected `FLEET_SUMMARY_VERSION` or later. Answered by\n`Server::FleetSummary` with the same id.",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "type": {
+              "const": "fleet_summary",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
           "description": "Ask for the live processes the host runs. Answered by `Server::Processes`.\nOnly clients that send this receive that frame, so older clients are unaffected.",
           "properties": {
             "id": {
@@ -2093,6 +2153,40 @@
         "project",
         "runtime",
         "launch"
+      ],
+      "type": "object"
+    },
+    "FleetSummary": {
+      "description": "A host's fleet card: the counts its live catalog shows, without the catalog. The\ncatalog snapshot this replaces carries every session's detail; this is a few\nhundred bytes.",
+      "properties": {
+        "activity": {
+          "$ref": "#/$defs/ActivityCounts",
+          "description": "Counted as `live_catalog::activity_counts` counts a `WatchCatalog` snapshot."
+        },
+        "resources": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HostResources"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "subscription_usage": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SubscriptionUsage"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The overview the host holds now, as its `HostInfo` carries it. The summary\nstarts a read of the stock clients when the last one is old enough, like\n`Client::RefreshSubscriptionUsage` without `force`, but does not wait for it:\nthe next summary carries what it found. A malformed value reads as absent."
+        }
+      },
+      "required": [
+        "activity"
       ],
       "type": "object"
     },
@@ -3078,6 +3172,26 @@
           },
           "required": [
             "op"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Drive a shell on a linked host that granted this host commands: open,\nsend, read, close or list. `host` is the linked host's ID or saved\nname; `call` is the receiving host's shell request\n(`ox_host_web::host_shell::Call`). The caller's verified mode must be\nYOLO, because the commands run there unsandboxed.",
+          "properties": {
+            "call": true,
+            "host": {
+              "type": "string"
+            },
+            "op": {
+              "const": "host_shell",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "host",
+            "call"
           ],
           "type": "object"
         },
@@ -5031,6 +5145,27 @@
           "required": [
             "type",
             "id"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "What a fleet card shows of this host. Answers `Client::FleetSummary`.",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "summary": {
+              "$ref": "#/$defs/FleetSummary"
+            },
+            "type": {
+              "const": "fleet_summary",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "summary"
           ],
           "type": "object"
         },

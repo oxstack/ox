@@ -224,13 +224,15 @@ async fn project(app: &App, requested: Option<&Path>, local: bool) -> Option<Pat
     let Server::Hello { projects, .. } = serde_json::from_slice(&line).ok()? else {
         return None;
     };
-    (projects.contains(&path)
+    // A session started in a project can work in one of its subdirectories,
+    // and its conversation terminal opens there.
+    (projects.iter().any(|project| path.starts_with(project))
         || app
             .discovered
             .lock()
             .unwrap()
             .iter()
-            .any(|s| s.project == path))
+            .any(|s| path.starts_with(&s.project)))
     .then_some(path)
 }
 async fn operator(app: App, id: String, mut ws: WebSocket) {
@@ -607,6 +609,7 @@ async fn serve(app: App, grant: Grant, mut ws: Transport, request: Request) {
             hooks,
             line_matcher: login_matcher,
             interactive_shell,
+            output: None,
         },
     );
     let Ok((pty, screen, events)) = started else {
@@ -739,6 +742,12 @@ async fn attach(
 ) {
     let screen = &session.screen;
     let mut updates = session.changed.subscribe();
+    // Viewports are one compressed stream for the life of this socket.
+    let Ok(mut stream) = crate::stream_compression::Compressor::new() else {
+        ws.send_error("The host could not start or continue this terminal.")
+            .await;
+        return;
+    };
     let mut last = None;
     let mut sequence = 0u64;
     let mut announced_running = false;
@@ -987,6 +996,10 @@ async fn attach(
                 if frame.len() > MAX_OUTPUT_BYTES || !allowed(app, grant) {
                     break;
                 }
+                let Ok(frame) = stream.message_in_steps(&[&frame]).await else { break };
+                if frame.len() > MAX_OUTPUT_BYTES {
+                    break;
+                }
                 // A client stalled on a large viewport must not delay revocation.
                 let revoked_access = async {
                     while allowed(app, grant) && revoked.changed().await.is_ok() {}
@@ -1224,6 +1237,7 @@ mod tests {
             discovered: Default::default(),
             push_relay: None,
             terminals: Registry::default(),
+            shells: Default::default(),
         };
         (directory, path, app)
     }
@@ -1474,6 +1488,45 @@ mod tests {
                 });
             }
         });
+
+        // A session can work in a subdirectory of its project, and its
+        // conversation shell opens there. A directory outside is refused.
+        let inside = path.join("nested");
+        std::fs::create_dir(&inside).unwrap();
+        let (mut nested, nested_task) = connect_paired(
+            &app,
+            OpenTerminal::Shell {
+                project: inside.clone(),
+            },
+        )
+        .await;
+        let (mut session, mut running) = (None, false);
+        while session.is_none() || !running {
+            match event(&mut nested).await {
+                Event::Session { session: opened } => session = Some(opened),
+                Event::Running { running: true } => running = true,
+                Event::Error { error } => panic!("a project subdirectory was refused: {error}"),
+                _ => {}
+            }
+        }
+        assert_eq!(session.unwrap().cwd, inside.canonicalize().unwrap());
+        nested.0.send_async(Input::Close).await.unwrap();
+        while !matches!(event(&mut nested).await, Event::Exit { .. }) {}
+        let _ = nested_task.await;
+        let outside = tempfile::tempdir().unwrap();
+        let (refused, refused_task) = connect_paired(
+            &app,
+            OpenTerminal::Shell {
+                project: outside.path().to_owned(),
+            },
+        )
+        .await;
+        let refusal = timeout(Duration::from_secs(5), refused.1.recv_async())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(refusal, Event::Error { .. }));
+        let _ = refused_task.await;
 
         // Default: `confirm_terminal_start == false` -> starts immediately with no `Event::Review`.
         assert!(!app.state.lock().unwrap().confirm_terminal_start());

@@ -238,7 +238,7 @@ impl HostLink {
         let needs_host_lookup = call.as_ref().is_some_and(|c| {
             matches!(
                 c["op"].as_str(),
-                Some("read_thread" | "list_hosts" | "routine")
+                Some("read_thread" | "list_hosts" | "routine" | "host_shell")
             )
         });
         let linked_routine = call

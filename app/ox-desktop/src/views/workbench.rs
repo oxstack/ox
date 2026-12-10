@@ -572,7 +572,14 @@ impl Workbench {
         })
         .detach();
         let (wake, pump) = if front {
-            Self::connection(link.clone(), project.clone(), route.clone(), window, cx)
+            Self::connection(
+                link.clone(),
+                project.clone(),
+                route.clone(),
+                None,
+                window,
+                cx,
+            )
         } else {
             let (wake, _) = flume::bounded(1);
             (wake, Task::ready(()))
@@ -666,6 +673,10 @@ impl Workbench {
         link: HostLink,
         directory: PathBuf,
         billing: Route,
+        resume: Option<(
+            ox_desk_core::host_protocol::Scope,
+            ox_desk_core::host_protocol::Cursor,
+        )>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> (flume::Sender<()>, Task<()>) {
@@ -676,7 +687,7 @@ impl Workbench {
         });
         let input = inbox.clone();
         let start = cx.background_spawn(async move {
-            link.open_store(directory, billing, move |event| input.push(event))
+            link.open_store(directory, billing, resume, move |event| input.push(event))
         });
         let pump = cx.spawn_in(window, async move |view, cx| {
             let result = start.await;
@@ -1007,10 +1018,13 @@ impl Workbench {
         self.launch_error = None;
         self.dismissed_connection_error = None;
         self.dismissed_sign_in = false;
+        // A replica whose link closed continues from where it stopped.
+        let resume = self.store.as_ref().and_then(Store::resume_point);
         (self.wake, self._pump) = Self::connection(
             self.link.clone(),
             self.project.clone(),
             self.route.clone(),
+            resume,
             window,
             cx,
         );
@@ -1695,7 +1709,21 @@ impl Workbench {
             .and_then(Store::selected)
             .filter(|_| self.link.remote().is_none())
             .map(str::to_owned);
+        // Memory receipts live with the session tools, so they stay out of the
+        // conversation until the user opens the tools from the thread menu.
+        let memory_activity: Vec<String> = self
+            .store
+            .as_ref()
+            .and_then(|store| store.session_mark(store.selected()?, "memory_activity"))
+            .map(|activity| {
+                ox_desk_core::memory::recent_activity_labels(activity, 3)
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
         let has_tools = phone_thread.is_some()
+            || !memory_activity.is_empty()
             || review_toggle.is_some()
             || preview_toggle.is_some()
             || start_worker.is_some()
@@ -1810,11 +1838,13 @@ impl Workbench {
                     "open-terminal",
                     "Terminal",
                     true,
-                    cx.listener(move |s, _, _, cx| {
-                        if let Err(error) = s.link.open_shell(project.clone(), cx) {
-                            s.launch_error = Some(error);
-                            cx.notify();
-                        }
+                    cx.listener(move |s, _, window, cx| {
+                        let directory = s
+                            .store
+                            .as_ref()
+                            .and_then(|store| store.catalog_row(store.selected()?))
+                            .map_or_else(|| project.clone(), |row| row.cwd.clone());
+                        s.open_shell_terminal(directory, None, window, cx);
                     }),
                 )
                 .icon(gpui_component::IconName::SquareTerminal)
@@ -1950,6 +1980,33 @@ impl Workbench {
             .children(preview_toggle)
             .children(start_worker)
             .children(move_button);
+        let memory_tools = (!memory_activity.is_empty()).then(|| {
+            col()
+                .id("session-memory-activity")
+                .min_w_0()
+                .gap_1()
+                .child(
+                    row()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(crate::small(p, "Recent memory activity"))
+                        .when(self.link.remote().is_none(), |line| {
+                            line.child(crate::kit::button(
+                                p,
+                                "manage-session-memory",
+                                "Manage memory",
+                                false,
+                                true,
+                                cx.listener(|_, _, _, cx| cx.emit(OpenMemory)),
+                            ))
+                        }),
+                )
+                .children(
+                    memory_activity
+                        .into_iter()
+                        .map(|label| crate::small(p, label)),
+                )
+        });
         let session_tools_open = self.session_tools_open;
         let disclosure = thread_actions.or_else(|| {
             has_tools.then(|| {
@@ -2012,7 +2069,7 @@ impl Workbench {
                                     .children(disclosure),
                             )
                             .when(session_tools_open && has_tools, |header| {
-                                header.child(session_tools)
+                                header.child(session_tools).children(memory_tools)
                             })
                             .children(thread_edit),
                     ),
@@ -2138,40 +2195,6 @@ impl Workbench {
                 .flex_1()
                 .min_h_0()
                 .pt(px(SPACE_S))
-                .when_some(
-                    self.store.as_ref().and_then(|store| {
-                        store
-                            .session_mark(store.selected()?, "memory_activity")?
-                            .as_array()
-                    }),
-                    |view, activity| {
-                        view.child(
-                            col()
-                                .min_w_0()
-                                .px_3()
-                                .gap_1()
-                                .child(
-                                    row()
-                                        .flex_wrap()
-                                        .gap_2()
-                                        .child(crate::small(p, "Recent memory activity"))
-                                        .when(self.link.remote().is_none(), |line| {
-                                            line.child(crate::kit::button(
-                                                p,
-                                                "manage-session-memory",
-                                                "Manage memory",
-                                                false,
-                                                true,
-                                                cx.listener(|_, _, _, cx| cx.emit(OpenMemory)),
-                                            ))
-                                        }),
-                                )
-                                .children(activity.iter().rev().take(3).filter_map(|entry| {
-                                    Some(crate::small(p, entry["label"].as_str()?.to_owned()))
-                                })),
-                        )
-                    },
-                )
                 .when_some(
                     self.store
                         .as_ref()

@@ -24,9 +24,13 @@ pub(crate) use viewport_wire::{MAX_OUTPUT_BYTES, WireViewport};
 
 /// Negotiation is part of the request covered by the terminal proof.
 /// Keep each supported version's required codec here as new versions are added.
+///
+/// Version 3 sends each binary viewport as the next message of one zstd
+/// stream per socket. Version 2 sent them uncompressed and is gone: a peer
+/// that offers only it is told there is no common protocol.
 pub(crate) const TERMINAL_PROTOCOLS: &[ProtocolSelection] = &[ProtocolSelection {
-    version: 2,
-    capability: "binary-viewport-rich-delta",
+    version: 3,
+    capability: "zstd-binary-viewport-rich-delta",
 }];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -285,6 +289,14 @@ pub fn antigravity_login_url(line: &str) -> Option<&str> {
                 && url.fragment().is_none()
         }))
     .then_some(line)
+}
+
+/// A suggested command as it should wait at a shell prompt: without the
+/// surrounding blank lines, whose final newline would run it.
+pub fn prompt_text(text: &str) -> Option<String> {
+    let text = text.replace("\r\n", "\n");
+    let text = text.trim_matches(['\n', '\r']).trim_end();
+    (!text.is_empty()).then(|| text.to_owned())
 }
 
 /// Convert native keyboard line breaks to terminal Return.
@@ -664,6 +676,16 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn a_suggested_command_waits_at_the_prompt_without_a_final_newline() {
+        assert_eq!(prompt_text("\nsudo id\r\n\n").as_deref(), Some("sudo id"));
+        assert_eq!(
+            prompt_text("cd demo\r\n  make \\\n    install\n").as_deref(),
+            Some("cd demo\n  make \\\n    install")
+        );
+        assert_eq!(prompt_text(" \n\n"), None);
+    }
+
+    #[test]
     fn oversized_paste_frames_preserve_utf8_and_bound_json() {
         let text = "\0".repeat(5408) + &"🙂ø".repeat(5000);
         let frames: Vec<_> = paste_chunks(&text).collect();
@@ -1040,8 +1062,8 @@ Paste code here if prompted > ";
             serde_json::to_value(request).unwrap(),
             json!({
                 "protocols": {
-                    "versions": [2],
-                    "capabilities": ["binary-viewport-rich-delta"],
+                    "versions": [3],
+                    "capabilities": ["zstd-binary-viewport-rich-delta"],
                     "immediate_start": true
                 },
                 "preset": "shell"
@@ -1052,12 +1074,12 @@ Paste code here if prompted > ";
     #[test]
     fn negotiation_uses_a_common_version_and_capability() {
         let mut peer = Offers::local();
-        peer.versions.extend([1, 3, u16::MAX]);
+        peer.versions.extend([1, 2, 4, u16::MAX]);
         peer.capabilities.push("future-codec".into());
         assert_eq!(peer.select(), Some(TERMINAL_PROTOCOLS[0]));
-        peer.versions.retain(|&version| version != 2);
+        peer.versions.retain(|&version| version != 3);
         assert_eq!(peer.select(), None);
-        peer.versions.push(2);
+        peer.versions.push(3);
         peer.capabilities.swap_remove(0);
         assert_eq!(peer.select(), None);
     }
@@ -1066,12 +1088,12 @@ Paste code here if prompted > ";
     fn either_upgrade_order_selects_the_retained_codec() {
         let stable = Offers::local();
         let mut newer = Offers::local();
-        newer.versions.push(3);
+        newer.versions.push(4);
         newer.capabilities.push("next-viewport-codec".into());
         let upgraded_host = [
             TERMINAL_PROTOCOLS[0],
             ProtocolSelection {
-                version: 3,
+                version: 4,
                 capability: "next-viewport-codec",
             },
         ];

@@ -6,13 +6,19 @@ use crate::terminal_protocol::{
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use futures_util::{SinkExt, Stream, StreamExt};
-use ox_desk_core::host_protocol::{Scope, history_stream};
+use ox_desk_core::host_protocol::Scope;
 use p256::ecdsa::{Signature, SigningKey, signature::Signer};
 use reqwest::header;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{io, os::unix::net::UnixStream, sync::OnceLock, time::Duration};
+use std::{
+    collections::HashMap,
+    io,
+    os::unix::net::UnixStream,
+    sync::{Mutex, OnceLock},
+    time::{Duration, Instant},
+};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream,
@@ -24,12 +30,8 @@ use tokio_tungstenite::{
 const COOKIE: &str = "__Host-ox-device";
 pub(crate) type Socket = WebSocketStream<MaybeTlsStream<Wire>>;
 const LIMIT: usize = 64 * 1024 * 1024;
-pub(crate) const HISTORY_BLOCKS_HEADER: &str = "x-ox-history-blocks";
-/// The local host encoder writes the tagged variant first. These two updates
-/// contain history and have no effect on the bridge's discovery permissions.
-pub(crate) fn history_prefix(bytes: &[u8]) -> bool {
-    bytes.starts_with(br#"{"type":"snapshot","#) || bytes.starts_with(br#"{"type":"delta","#)
-}
+/// What a client is told by a host that does not compress its session socket.
+pub(crate) const UPDATE_HOST: &str = "This host runs an older OX that does not compress sessions. Update OX on the host, then reconnect.";
 
 mod operator;
 pub use operator::Operator;
@@ -57,6 +59,157 @@ pub struct ProjectEditReply {
     /// host that lists `NEW_THREAD_ROUTE`: there, absent means none is set.
     #[serde(default)]
     pub new_thread_route: Option<ox_desk_core::runtime::Route>,
+}
+
+/// A settings request sends this header as `1` to ask for the next settings
+/// nonce, and a host that gives one returns it in the same header of the reply.
+/// An older host ignores the request header and returns none.
+pub(crate) const NEXT_NONCE_HEADER: &str = "x-ox-next-nonce";
+/// On a settings refusal: the host did not hold the nonce, so nothing ran.
+pub(crate) const STALE_NONCE_HEADER: &str = "x-ox-stale-nonce";
+/// How long a nonce from a settings reply is used. The host holds each for 60
+/// seconds from when it issued it; the margin covers the reply's journey.
+const NEXT_NONCE_LIFE: Duration = Duration::from_secs(45);
+/// How long the host keeps a nonce it issued, used or not. Until then it
+/// counts against the host's limit of challenges outstanding per device.
+const HOST_NONCE_LIFE: Duration = Duration::from_secs(60);
+/// The most next nonces held or asked for per pairing. The host allows 8
+/// outstanding challenges per device; two leave room for every other request.
+const NEXT_NONCES: usize = 2;
+static NEXT_NONCES_HELD: Mutex<Option<HashMap<String, NonceBook>>> = Mutex::new(None);
+
+/// One pairing's settings nonces from earlier replies, and its requests out
+/// now that asked for one. Both count against [`NEXT_NONCES`], so requests
+/// running at once never make the host issue more than that.
+#[derive(Default)]
+struct NonceBook {
+    /// Nonces the host issued and may still hold, with when. `None` is one
+    /// this client cannot use but the host may hold: a request that asked for
+    /// a next nonce and never heard back, or that spent a held nonce and may
+    /// never have arrived. It counts until the host would have let it go.
+    held: Vec<(Option<String>, Instant)>,
+    asking: usize,
+}
+
+impl NonceBook {
+    /// Nonces the host no longer holds stop counting.
+    fn expire(&mut self, now: Instant) {
+        self.held
+            .retain(|(_, at)| now.saturating_duration_since(*at) < HOST_NONCE_LIFE);
+    }
+
+    /// The youngest held nonce, while it is young enough to use, and when it
+    /// was issued. An older one stays counted until the host has let it go.
+    fn take(&mut self, now: Instant) -> Option<(String, Instant)> {
+        self.expire(now);
+        let index = self.held.iter().rposition(|(nonce, at)| {
+            nonce.is_some() && now.saturating_duration_since(*at) < NEXT_NONCE_LIFE
+        })?;
+        let (nonce, at) = self.held.remove(index);
+        nonce.map(|nonce| (nonce, at))
+    }
+
+    /// Whether a request may ask for one more nonce; if so it is counted until
+    /// it is answered or lost.
+    fn ask(&mut self, now: Instant) -> bool {
+        self.expire(now);
+        let room = self.held.len() + self.asking < NEXT_NONCES;
+        self.asking += usize::from(room);
+        room
+    }
+
+    /// The host answered. A next nonce it gave is held.
+    fn answered(&mut self, asked: bool, nonce: Option<String>, now: Instant) {
+        if asked {
+            self.asking = self.asking.saturating_sub(1);
+        }
+        if let Some(nonce) = nonce {
+            self.held.push((Some(nonce), now));
+        }
+    }
+
+    /// No answer came: the host may have issued the next nonce it was asked
+    /// for, and may still hold the nonce the request spent.
+    fn lost(&mut self, asked: bool, spent: Option<Instant>, now: Instant) {
+        if asked {
+            self.asking = self.asking.saturating_sub(1);
+            self.held.push((None, now));
+        }
+        if let Some(at) = spent {
+            self.held.push((None, at));
+        }
+    }
+}
+
+/// One settings request's use of its pairing's [`NonceBook`]: the held nonce
+/// it spends, if any, and whether it asks for the next one. Dropped without
+/// an answer, it counts both as still held by the host.
+struct NonceTicket {
+    key: String,
+    nonce: Option<String>,
+    spent: Option<Instant>,
+    asked: bool,
+    settled: bool,
+}
+
+impl NonceTicket {
+    fn new(key: String, use_held: bool) -> Self {
+        let now = Instant::now();
+        let mut books = NEXT_NONCES_HELD.lock().unwrap();
+        let book = books
+            .get_or_insert_default()
+            .entry(key.clone())
+            .or_default();
+        let (nonce, spent) = match use_held.then(|| book.take(now)).flatten() {
+            Some((nonce, at)) => (Some(nonce), Some(at)),
+            None => (None, None),
+        };
+        let asked = book.ask(now);
+        Self {
+            key,
+            nonce,
+            spent,
+            asked,
+            settled: false,
+        }
+    }
+
+    /// Record the host's answer and the next nonce it carried, if any. A
+    /// pairing forgotten meanwhile keeps none.
+    fn answered(mut self, nonce: Option<String>) {
+        self.settled = true;
+        let asked = self.asked;
+        with_book(&self.key, |book| {
+            book.answered(asked, nonce, Instant::now())
+        });
+    }
+}
+
+impl Drop for NonceTicket {
+    fn drop(&mut self) {
+        if !self.settled {
+            let (asked, spent) = (self.asked, self.spent);
+            with_book(&self.key, |book| book.lost(asked, spent, Instant::now()));
+        }
+    }
+}
+
+fn with_book(key: &str, update: impl FnOnce(&mut NonceBook)) {
+    if let Some(book) = NEXT_NONCES_HELD
+        .lock()
+        .unwrap()
+        .as_mut()
+        .and_then(|books| books.get_mut(key))
+    {
+        update(book);
+    }
+}
+
+/// How one signed settings attempt ended without a reply.
+enum SettingsAttempt {
+    /// The host refused a nonce it did not hold and ran nothing.
+    Stale,
+    Failed(io::Error),
 }
 
 /// How long after the upgrade a socket's first message may still be sent on
@@ -143,7 +296,13 @@ pub struct PairedClient {
     key: DeviceKey,
     cookie: header::HeaderValue,
     settings_slots: std::sync::Arc<tokio::sync::Semaphore>,
+    /// A terminal challenge fetched for a terminal that was prepared and
+    /// then not opened, and when it was issued. The next terminal uses it.
+    spare_terminal: std::sync::Arc<std::sync::Mutex<Option<(String, std::time::Instant)>>>,
 }
+/// How long a spare terminal challenge is used. The host keeps one for 60
+/// seconds; the margin is for the request's journey.
+const SPARE_CHALLENGE: Duration = Duration::from_secs(45);
 /// The byte stream under a socket: one QUIC stream to a host addressed by
 /// its key.
 pub(crate) type Wire = crate::iroh_link::Stream;
@@ -180,6 +339,19 @@ async fn send(
     timeout: Option<Duration>,
     identity: Option<&ClientIdentity>,
 ) -> io::Result<Answer> {
+    send_with(origin, path, cookie, data, timeout, identity, &[]).await
+}
+
+/// [`send`] with extra request headers.
+async fn send_with(
+    origin: &str,
+    path: &str,
+    cookie: Option<&header::HeaderValue>,
+    data: &Value,
+    timeout: Option<Duration>,
+    identity: Option<&ClientIdentity>,
+    extra: &[(&'static str, &'static str)],
+) -> io::Result<Answer> {
     #[cfg(any(test, feature = "fixture-transport"))]
     fixture_transport::register(origin);
     let answer = crate::iroh_link::post(
@@ -189,6 +361,7 @@ async fn send(
         serde_json::to_vec(data)?,
         timeout.unwrap_or(Duration::from_secs(12)),
         identity,
+        extra,
     )
     .await?;
     Ok(Answer {
@@ -453,7 +626,7 @@ async fn register_kind(
     let result: io::Result<(String, Option<crate::Grants>, Option<String>)> = async {
         let (message, refusal) = if let Some(source) = source {
             (format!("{}.host.{source}", invite.code),
-             "Worker pairing was refused. The invitation does not allow a worker host, or it was used or expired. On the receiving host, run ox host pair --worker-host for a fresh one.")
+             "Host link was refused. The invitation does not link another host, or it was used or expired. On the receiving host, run ox host pair with --worker-host, --commands or both for a fresh one.")
         } else {
             (invite.code.clone(),
              "Pairing was refused. The invitation was used, expired or does not allow a device. Get a fresh one with ox host pair.")
@@ -696,6 +869,41 @@ impl PairedClient {
         )
         .await
     }
+    /// One call on the receiving host's shell service, under this link's
+    /// command grant. `name` is how the caller knows that host, for errors.
+    pub async fn host_shell(&self, request: &str, name: &str) -> io::Result<Value> {
+        let proof = self.proof("worker", Some(request)).await?;
+        let answer = send(
+            &self.origin,
+            "host-shell",
+            Some(&self.cookie),
+            &json!({"request":request,"proof":proof}),
+            // The receiver waits up to 20 s for output (`host_shell::MAX_WAIT_MS`).
+            Some(Duration::from_secs(40)),
+            None,
+        )
+        .await?;
+        let status = answer.status;
+        let body: Value = answer.json().unwrap_or(Value::Null);
+        if status.is_success() {
+            return Ok(body);
+        }
+        let said = body["error"].as_str().map(str::to_owned);
+        Err(match status {
+            // A host from before the command grant has no such route.
+            reqwest::StatusCode::NOT_FOUND if said.is_none() => io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("Update OX on {name} to run commands there."),
+            ),
+            reqwest::StatusCode::FORBIDDEN => io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                said.unwrap_or_else(|| {
+                    format!("{name} does not let this host run commands there.")
+                }),
+            ),
+            _ => io::Error::other(said.unwrap_or_else(|| format!("{name} answered {status}."))),
+        })
+    }
     pub async fn revoke_self(&self) -> io::Result<()> {
         let devices = self.settings(json!({"action":"devices"})).await?;
         let id = devices["self"]
@@ -724,6 +932,7 @@ impl PairedClient {
             cookie,
             identity: built_identity(),
             settings_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
+            spare_terminal: Default::default(),
         })
     }
 
@@ -760,6 +969,10 @@ impl PairedClient {
         checked(sent.await, denied).await?.json()
     }
     pub(crate) async fn proof(&self, purpose: &str, request: Option<&str>) -> io::Result<Value> {
+        let nonce = self.challenge(purpose).await?;
+        self.sign(&nonce, request)
+    }
+    async fn challenge(&self, purpose: &str) -> io::Result<String> {
         let reply = self
             .post(
                 "challenge",
@@ -774,15 +987,100 @@ impl PairedClient {
                 Duration::from_secs(12),
             )
             .await?;
-        let nonce = reply["nonce"]
+        reply["nonce"]
             .as_str()
             .filter(|s| s.len() == 43)
-            .ok_or_else(|| io::Error::other("Invalid device challenge"))?;
+            .map(str::to_owned)
+            .ok_or_else(|| io::Error::other("Invalid device challenge"))
+    }
+    fn sign(&self, nonce: &str, request: Option<&str>) -> io::Result<Value> {
         let message = request.map_or_else(
             || nonce.to_owned(),
             |text| format!("{nonce}.{}", B64.encode(Sha256::digest(text.as_bytes()))),
         );
         Ok(json!({"nonce":nonce,"signature":self.key.sign(&message)?}))
+    }
+    /// Where this pairing's next settings nonces are held, shared by every
+    /// client made from the same credential.
+    fn nonce_key(&self) -> String {
+        format!("{}\n{}", self.origin, self.local_pairing_id)
+    }
+    /// Forget the nonces held for this pairing, as when it is removed.
+    pub fn forget_next_nonces(&self) {
+        if let Some(held) = NEXT_NONCES_HELD.lock().unwrap().as_mut() {
+            held.remove(&self.nonce_key());
+        }
+    }
+    /// One signed settings request. It uses a nonce an earlier reply carried
+    /// when one is held, and otherwise asks `/api/challenge` for one; `fresh`
+    /// always asks. The reply's next nonce, from a host that gives one, is held
+    /// for the next request.
+    async fn settings_once(
+        &self,
+        path: &str,
+        request: &str,
+        timeout: Duration,
+        fresh: bool,
+    ) -> Result<Value, SettingsAttempt> {
+        // Settled when the host answers; dropped before that, it keeps
+        // counting what the host may still hold.
+        let ticket = NonceTicket::new(self.nonce_key(), !fresh);
+        let proof = match &ticket.nonce {
+            Some(nonce) => self.sign(nonce, Some(request)),
+            None => self.proof("settings", Some(request)).await,
+        }
+        .map_err(SettingsAttempt::Failed)?;
+        let extra: &[(&str, &str)] = if ticket.asked {
+            &[(NEXT_NONCE_HEADER, "1")]
+        } else {
+            &[]
+        };
+        let answer = send_with(
+            &self.origin,
+            path,
+            Some(&self.cookie),
+            &json!({"request":request,"proof":proof}),
+            Some(timeout),
+            None,
+            extra,
+        )
+        .await
+        .map_err(SettingsAttempt::Failed)?;
+        // The host answered: it issues a next nonce only with a success, and
+        // a refusal either spent the nonce or never held it.
+        ticket.answered(
+            answer
+                .headers
+                .get(NEXT_NONCE_HEADER)
+                .and_then(|value| value.to_str().ok())
+                .filter(|nonce| nonce.len() == 43)
+                .map(str::to_owned),
+        );
+        if answer.status == reqwest::StatusCode::FORBIDDEN
+            && answer.headers.contains_key(STALE_NONCE_HEADER)
+        {
+            return Err(SettingsAttempt::Stale);
+        }
+        status_result(answer.status, "The host refused this settings request.")
+            .map_err(SettingsAttempt::Failed)?;
+        answer.json().map_err(SettingsAttempt::Failed)
+    }
+    /// A terminal challenge: the spare one a prepared terminal left, while
+    /// the host still holds it, or a new one.
+    async fn terminal_challenge(&self) -> io::Result<(String, std::time::Instant)> {
+        let spare = self
+            .spare_terminal
+            .lock()
+            .unwrap()
+            .take()
+            .filter(|(_, issued)| issued.elapsed() < SPARE_CHALLENGE);
+        match spare {
+            Some(spare) => Ok(spare),
+            None => {
+                let issued = std::time::Instant::now();
+                Ok((self.challenge("terminal").await?, issued))
+            }
+        }
     }
     pub async fn choose_project(
         &self,
@@ -842,26 +1140,26 @@ impl PairedClient {
             .await
             .map_err(io::Error::other)?;
         let mut delay = Duration::from_millis(250);
+        let mut fresh = false;
         let response = loop {
-            let attempt = async {
-                let proof = self.proof("settings", Some(&request)).await?;
-                self.post(
-                    path,
-                    json!({"request":request,"proof":proof}),
-                    "The host refused this settings request.",
-                    timeout,
-                )
-                .await
-            }
-            .await;
-            match attempt {
-                Err(e)
+            match self.settings_once(path, &request, timeout, fresh).await {
+                Ok(response) => break response,
+                // The host did not hold the nonce, so it ran nothing. Sign
+                // again once, over a nonce it has just issued.
+                Err(SettingsAttempt::Stale) if !fresh => fresh = true,
+                Err(SettingsAttempt::Stale) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "The host refused this settings request.",
+                    ));
+                }
+                Err(SettingsAttempt::Failed(e))
                     if e.kind() == io::ErrorKind::WouldBlock && delay <= Duration::from_secs(2) =>
                 {
                     tokio::time::sleep(delay).await;
                     delay *= 2;
                 }
-                result => break result?,
+                Err(SettingsAttempt::Failed(e)) => return Err(e),
             }
         };
         if let Some(message) = response["error"].as_str() {
@@ -869,6 +1167,7 @@ impl PairedClient {
         }
         Ok(response)
     }
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
     pub(crate) async fn websocket(&self, path: &str, first: Value) -> io::Result<Socket> {
         self.websocket_with(path, async { Ok(first) }).await
     }
@@ -880,6 +1179,28 @@ impl PairedClient {
         path: &str,
         first: impl Future<Output = io::Result<Value>>,
     ) -> io::Result<Socket> {
+        self.websocket_ready(path, first).await?.send().await
+    }
+    /// Open a socket and make its first message, without sending it yet:
+    /// the caller decides later whether the socket is wanted.
+    async fn websocket_ready(
+        &self,
+        path: &str,
+        first: impl Future<Output = io::Result<Value>>,
+    ) -> io::Result<ReadySocket> {
+        let (connected, first) = tokio::join!(self.upgrade(path), first);
+        let first = first?;
+        let (socket, since) = connected?;
+        Ok(ReadySocket {
+            client: self.clone(),
+            path: path.to_owned(),
+            socket,
+            since,
+            first,
+        })
+    }
+    /// Dial (or reuse the connection), open a stream and upgrade it.
+    async fn upgrade(&self, path: &str) -> io::Result<(Socket, std::time::Instant)> {
         let authority = self.origin.trim_start_matches(crate::pairing::IROH_SCHEME);
         // A stream to a host key is already encrypted to that key, so the
         // socket on it is plain.
@@ -892,9 +1213,10 @@ impl PairedClient {
         );
         req.headers_mut()
             .insert(header::COOKIE, self.cookie.clone());
+        use crate::stream_compression::{HEADER, ZSTD};
         if path == "socket" {
             req.headers_mut()
-                .insert(HISTORY_BLOCKS_HEADER, header::HeaderValue::from_static("1"));
+                .insert(HEADER, header::HeaderValue::from_static(ZSTD));
         }
         // The bridge sends each host frame as one text message. A project snapshot
         // can exceed tungstenite's default 16 MiB single-frame limit.
@@ -911,41 +1233,27 @@ impl PairedClient {
         #[cfg(any(test, feature = "fixture-transport"))]
         fixture_transport::register(&self.origin);
         let used = std::sync::atomic::AtomicUsize::new(0);
-        let connect = || async {
-            let connect = async {
-                let stream = crate::iroh_link::open(&self.origin).await?;
-                used.store(stream.connection(), std::sync::atomic::Ordering::Relaxed);
-                let (socket, _) = tokio_tungstenite::client_async_tls_with_config(
-                    req.clone(),
-                    stream,
-                    config,
-                    None,
-                )
-                .await?;
-                Ok::<_, WebSocketError>((socket, std::time::Instant::now()))
-            };
-            let connected = tokio::time::timeout(Duration::from_secs(12), connect).await;
-            if !matches!(connected, Ok(Ok(_))) {
-                crate::iroh_link::forget(
-                    &self.origin,
-                    used.load(std::sync::atomic::Ordering::Relaxed),
-                );
-            }
-            connected?.map_err(websocket_error)
+        let connect = async {
+            let stream = crate::iroh_link::open(&self.origin).await?;
+            used.store(stream.connection(), std::sync::atomic::Ordering::Relaxed);
+            let (socket, response) =
+                tokio_tungstenite::client_async_tls_with_config(req, stream, config, None).await?;
+            let compressed = compressed_reply(response.headers());
+            Ok::<_, WebSocketError>((socket, compressed, std::time::Instant::now()))
         };
-        let (connected, first) = tokio::join!(connect(), first);
-        let first = first?;
-        let (mut socket, since) = connected?;
-        // The host waits for the first message only so long. A message that
-        // took longer to make goes on a socket opened for it now.
-        if since.elapsed() > FIRST_MESSAGE {
-            socket = connect().await?.0;
+        let connected = tokio::time::timeout(Duration::from_secs(12), connect).await;
+        if !matches!(connected, Ok(Ok(_))) {
+            crate::iroh_link::forget(
+                &self.origin,
+                used.load(std::sync::atomic::Ordering::Relaxed),
+            );
         }
-        socket
-            .send(Message::text(first.to_string()))
-            .await
-            .map_err(websocket_error)?;
-        Ok(socket)
+        let (socket, compressed, since) = connected?.map_err(websocket_error)?;
+        // The session socket only reads a compressed stream.
+        if path == "socket" && !compressed {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, UPDATE_HOST));
+        }
+        Ok((socket, since))
     }
 
     /// Dropping the input detaches from a host-owned session and ends a provider login.
@@ -965,9 +1273,15 @@ impl PairedClient {
             protocols: Offers::with_theme(theme),
             request,
         })?;
-        let proof = self.proof("terminal", Some(&request)).await?;
+        // The host reads the signed request after the upgrade (it waits five
+        // seconds, as for the session socket), so the challenge round trip
+        // overlaps the dial and the upgrade instead of preceding them.
         let socket = self
-            .websocket("operator", json!({"proof":proof,"request":request}))
+            .websocket_with("operator", async {
+                let (nonce, _) = self.terminal_challenge().await?;
+                let proof = self.sign(&nonce, Some(&request))?;
+                Ok(json!({"proof":proof,"request":request}))
+            })
             .await?;
         Ok(terminal_channels(socket))
     }
@@ -1002,9 +1316,54 @@ impl PairedClient {
         request: OpenTerminal,
         theme: Option<ClientTheme>,
     ) -> io::Result<Operator> {
-        let review = !request.is_shell() && !matches!(request, OpenTerminal::Attach { .. });
+        let review = operator_review(&request);
         let (input, events) = self.terminal_with_theme(request, theme).await?;
         Ok(Operator::with_review(input, events, review))
+    }
+
+    /// Open the socket for an operator and sign its request, without sending
+    /// the request: nothing starts on the host until [`PreparedTerminal::open`].
+    /// A caller that may still decide against this terminal, like a screen
+    /// that first lists the sessions it could attach to instead, overlaps
+    /// those round trips with its own. A prepared terminal that is dropped
+    /// keeps its challenge for the next terminal this client opens: the host
+    /// allows a device only a few outstanding challenges.
+    pub async fn prepare_terminal(
+        &self,
+        request: OpenTerminal,
+        theme: Option<ClientTheme>,
+    ) -> io::Result<PreparedTerminal> {
+        let review = operator_review(&request);
+        let request = serde_json::to_string(&VersionedOpenTerminal {
+            protocols: Offers::with_theme(theme),
+            request,
+        })?;
+        let mut nonce = None;
+        let socket = self
+            .websocket_ready("operator", async {
+                let (challenge, issued) = self.terminal_challenge().await?;
+                let proof = self.sign(&challenge, Some(&request))?;
+                nonce = Some((challenge, issued));
+                Ok(json!({"proof":proof,"request":request}))
+            })
+            .await;
+        let socket = match socket {
+            Ok(socket) => socket,
+            Err(error) => {
+                // A challenge the host issued but nobody used is the next one's.
+                if nonce.is_some() {
+                    *self.spare_terminal.lock().unwrap() = nonce;
+                }
+                return Err(error);
+            }
+        };
+        Ok(PreparedTerminal {
+            socket: Some(socket),
+            review,
+            request,
+            spare: self.spare_terminal.clone(),
+            nonce,
+        })
     }
 
     /// Adapt the paired session socket for the shared host protocol reader.
@@ -1049,31 +1408,102 @@ impl PairedClient {
     }
 }
 
+fn operator_review(request: &OpenTerminal) -> bool {
+    !request.is_shell() && !matches!(request, OpenTerminal::Attach { .. })
+}
+
+/// An upgraded socket and the first message it is waiting for.
+pub(crate) struct ReadySocket {
+    client: PairedClient,
+    path: String,
+    socket: Socket,
+    since: std::time::Instant,
+    first: Value,
+}
+impl ReadySocket {
+    async fn send(self) -> io::Result<Socket> {
+        let mut socket = self.socket;
+        // The host waits for the first message only so long. A message that
+        // took longer to make, or a socket that waited longer to be wanted,
+        // goes on a socket opened for it now.
+        if self.since.elapsed() > FIRST_MESSAGE {
+            socket = self.client.upgrade(&self.path).await?.0;
+        }
+        socket
+            .send(Message::text(self.first.to_string()))
+            .await
+            .map_err(websocket_error)?;
+        Ok(socket)
+    }
+}
+
+/// An operator whose socket is open and whose request is signed but not sent.
+pub struct PreparedTerminal {
+    socket: Option<ReadySocket>,
+    review: bool,
+    /// The signed request, to sign again when its challenge got old.
+    request: String,
+    spare: std::sync::Arc<std::sync::Mutex<Option<(String, std::time::Instant)>>>,
+    nonce: Option<(String, std::time::Instant)>,
+}
+impl PreparedTerminal {
+    /// Send the request: the host starts or attaches the terminal now.
+    pub async fn open(mut self) -> io::Result<Operator> {
+        let issued = self.nonce.take().map(|(_, issued)| issued);
+        let mut socket = self
+            .socket
+            .take()
+            .expect("a prepared terminal has its socket");
+        // A challenge the host may forget before the request reaches it is
+        // replaced: the host would close the socket without a word.
+        if issued.is_none_or(|issued| issued.elapsed() >= SPARE_CHALLENGE) {
+            let nonce = socket.client.challenge("terminal").await?;
+            let proof = socket.client.sign(&nonce, Some(&self.request))?;
+            socket.first = json!({"proof":proof,"request":self.request});
+        }
+        let (input, events) = terminal_channels(socket.send().await?);
+        Ok(Operator::with_review(input, events, self.review))
+    }
+}
+#[cfg(test)]
+impl PreparedTerminal {
+    /// Tests: make its challenge `by` older.
+    pub(crate) fn age(&mut self, by: Duration) {
+        if let Some((_, issued)) = &mut self.nonce {
+            *issued -= by;
+        }
+    }
+}
+impl Drop for PreparedTerminal {
+    /// Not opened: its challenge was never sent, so the next terminal uses it.
+    fn drop(&mut self) {
+        if let Some(nonce) = self.nonce.take() {
+            *self.spare.lock().unwrap() = Some(nonce);
+        }
+    }
+}
+
+/// Whether the host's upgrade reply says it compresses the session socket.
+/// A host from before compression does not answer the header.
+fn compressed_reply(headers: &header::HeaderMap) -> bool {
+    use crate::stream_compression::{HEADER, ZSTD};
+    headers.get(HEADER).is_some_and(|v| v == ZSTD)
+}
+
+/// Each message is the next piece of the bridge's compressed stream, which
+/// decodes to exactly what the shared reader takes. A message that does not
+/// decode ends the session, so the reader sees the host disconnect.
 async fn receive_session(
     mut reader: impl Stream<Item = Result<Message, WebSocketError>> + Unpin,
     mut output: impl tokio::io::AsyncWrite + Unpin,
 ) -> io::Result<()> {
-    let mut in_history = false;
+    let mut stream = crate::stream_compression::Decompressor::new()?;
     while let Some(msg) = reader.next().await {
         match msg.map_err(io::Error::other)? {
-            Message::Binary(block)
-                if block.len() <= history_stream::BLOCK_BYTES
-                    && (in_history
-                        || (block.len() == history_stream::BLOCK_BYTES
-                            && history_prefix(&block))) =>
-            {
-                if !in_history {
-                    output.write_u8(history_stream::MARKER).await?;
-                }
-                output.write_u32(block.len() as u32).await?;
-                output.write_all(&block).await?;
-                in_history = block.len() == history_stream::BLOCK_BYTES;
-            }
-            Message::Text(data) if !in_history && data.len() <= LIMIT => {
-                output.write_all(data.as_bytes()).await?;
-                if !data.ends_with('\n') {
-                    output.write_all(b"\n").await?;
-                }
+            Message::Binary(bytes) => {
+                // One host frame, or one history block with its header.
+                let frame = stream.message(&bytes, LIMIT + 1)?;
+                output.write_all(&frame).await?;
             }
             Message::Ping(_) | Message::Pong(_) => (),
             _ => break,
@@ -1085,33 +1515,173 @@ async fn receive_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ox_desk_core::host_protocol::history_stream;
 
-    #[tokio::test]
-    async fn a_new_client_reads_an_old_bridges_single_text_snapshot() {
-        let mut text =
-            r#"{"type":"snapshot","cursor":{"epoch":"old","seq":3},"scopes":[]}"#.to_owned();
-        text.push_str(&" ".repeat(16 * 1024 * 1024));
-        let messages = futures_util::stream::iter([Ok(Message::text(text))]);
-        let mut wire = Vec::new();
-        receive_session(messages, &mut wire).await.unwrap();
-        assert!(
-            matches!(ox_desk_core::host_protocol::read_frame(&mut wire.as_slice()).unwrap(),
-            ox_desk_core::host_protocol::Server::Snapshot {cursor, ..} if cursor.seq == 3)
+    #[test]
+    fn requests_at_once_never_ask_for_more_next_nonces_than_the_limit() {
+        let key = "https://nonce-test.invalid\nconcurrent".to_owned();
+        let tickets: Vec<NonceTicket> = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..8)
+                .map(|_| scope.spawn(|| NonceTicket::new(key.clone(), true)))
+                .collect();
+            threads.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        assert_eq!(tickets.iter().filter(|t| t.asked).count(), NEXT_NONCES);
+        // Requests the host answered without a nonce free their place.
+        for ticket in tickets {
+            ticket.answered(None);
+        }
+        let (a, b, c) = (
+            NonceTicket::new(key.clone(), true),
+            NonceTicket::new(key.clone(), true),
+            NonceTicket::new(key.clone(), true),
         );
+        assert!(a.asked && b.asked && !c.asked);
+        a.answered(Some("a".repeat(43)));
+        // A request that never heard back keeps its place: the host may hold
+        // the nonce it issued for it.
+        drop(b);
+        c.answered(None);
+        let d = NonceTicket::new(key.clone(), true);
+        assert_eq!(d.nonce.as_deref(), Some("a".repeat(43).as_str()));
+        // The lost request's place and this one's ask fill the two places.
+        assert!(d.asked);
+        assert!(!NonceTicket::new(key.clone(), false).asked);
+        d.answered(None);
+    }
+
+    #[test]
+    fn a_next_nonce_is_used_for_45_seconds_and_counted_until_the_host_drops_it() {
+        let start = Instant::now();
+        let mut book = NonceBook::default();
+        assert!(book.ask(start) && book.ask(start) && !book.ask(start));
+        book.answered(true, Some("old".into()), start);
+        book.answered(true, Some("new".into()), start + Duration::from_secs(10));
+        assert_eq!(
+            book.take(start + Duration::from_secs(20)),
+            Some(("new".into(), start + Duration::from_secs(10)))
+        );
+        // Too old to send, but the host still holds it: it takes a place.
+        let late = start + Duration::from_secs(50);
+        assert_eq!(book.take(late), None);
+        assert!(book.ask(late) && !book.ask(late));
+        book.answered(true, None, late);
+        let gone = start + Duration::from_secs(61);
+        assert_eq!(book.take(gone), None);
+        assert!(book.held.is_empty());
+    }
+
+    #[test]
+    fn nonces_a_lost_request_may_have_left_on_the_host_count_until_they_expire() {
+        let start = Instant::now();
+        let mut book = NonceBook::default();
+        book.held.push((Some("spent".into()), start));
+        let (_, issued) = book.take(start + Duration::from_secs(5)).unwrap();
+        let sent = start + Duration::from_secs(5);
+        assert!(book.ask(sent));
+        // The reply never came: the spent nonce may never have arrived, and a
+        // next nonce may have been issued. Neither can be used; both count.
+        book.lost(true, Some(issued), sent);
+        assert_eq!(book.take(sent), None);
+        assert!(!book.ask(sent));
+        // The spent one goes when the host would have dropped it...
+        let later = start + Duration::from_secs(61);
+        assert!(book.ask(later) && !book.ask(later));
+        book.answered(true, None, later);
+        // ...and the possible next nonce 60 seconds after the request.
+        assert_eq!(book.held.len(), 1);
+        book.expire(sent + HOST_NONCE_LIFE);
+        assert!(book.held.is_empty());
+    }
+
+    fn compressed_messages(parts: &[&[u8]]) -> Vec<Result<Message, WebSocketError>> {
+        let mut stream = crate::stream_compression::Compressor::new().unwrap();
+        parts
+            .iter()
+            .map(|part| Ok(Message::Binary(stream.message(part).unwrap().into())))
+            .collect()
+    }
+
+    fn history_block(first: bool, bytes: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        if first {
+            out.push(history_stream::MARKER);
+        }
+        out.extend((bytes.len() as u32).to_be_bytes());
+        out.extend(bytes);
+        out
     }
 
     #[tokio::test]
-    async fn a_text_reply_cannot_complete_an_interrupted_binary_snapshot() {
-        let mut bytes =
+    async fn a_compressed_session_carries_frames_and_history_blocks() {
+        use ox_desk_core::host_protocol::{Server, read_frame};
+        let mut snapshot =
             br#"{"type":"snapshot","cursor":{"epoch":"boot","seq":3},"scopes":[]}"#.to_vec();
-        bytes.resize(history_stream::BLOCK_BYTES, b' ');
-        let messages = futures_util::stream::iter([
-            Ok(Message::Binary(bytes.into())),
-            Ok(Message::text(r#"{"type":"ack","id":"next"}"#)),
+        snapshot.resize(history_stream::BLOCK_BYTES + 10, b' ');
+        let (first, rest) = snapshot.split_at(history_stream::BLOCK_BYTES);
+        let messages = compressed_messages(&[
+            b"{\"type\":\"ack\",\"id\":\"one\"}\n",
+            &history_block(true, first),
+            &history_block(false, rest),
+            b"{\"type\":\"ack\",\"id\":\"two\"}\n",
         ]);
+        let mut wire = Vec::new();
+        receive_session(futures_util::stream::iter(messages), &mut wire)
+            .await
+            .unwrap();
+        let mut input = wire.as_slice();
+        assert!(matches!(read_frame(&mut input).unwrap(), Server::Ack { id } if id == "one"));
+        assert!(
+            matches!(read_frame(&mut input).unwrap(), Server::Snapshot { cursor, .. } if cursor.seq == 3)
+        );
+        assert!(matches!(read_frame(&mut input).unwrap(), Server::Ack { id } if id == "two"));
+        assert!(input.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_cut_or_damaged_session_message_is_an_error_and_ends_the_stream() {
+        let ack = b"{\"type\":\"ack\",\"id\":\"one\"}\n";
+        let mut messages = compressed_messages(&[ack, ack]);
+        let Ok(Message::Binary(second)) = messages.pop().unwrap() else {
+            unreachable!()
+        };
+        for damaged in [
+            second.slice(..second.len() - 1),
+            tokio_tungstenite::tungstenite::Bytes::from_static(&[0x55; 16]),
+        ] {
+            let mut stream = messages
+                .iter()
+                .map(|m| Ok(m.as_ref().unwrap().clone()))
+                .collect::<Vec<_>>();
+            stream.push(Ok(Message::Binary(damaged)));
+            let mut wire = Vec::new();
+            assert!(
+                receive_session(futures_util::stream::iter(stream), &mut wire)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(wire, ack);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_uncompressed_text_frame_ends_the_session() {
+        let messages =
+            futures_util::stream::iter([Ok(Message::text(r#"{"type":"ack","id":"next"}"#))]);
         let mut wire = Vec::new();
         receive_session(messages, &mut wire).await.unwrap();
         assert!(ox_desk_core::host_protocol::read_frame(&mut wire.as_slice()).is_err());
+    }
+
+    #[test]
+    fn a_host_that_does_not_answer_the_compression_header_is_refused() {
+        use crate::stream_compression::{HEADER, ZSTD};
+        let mut headers = header::HeaderMap::new();
+        assert!(!compressed_reply(&headers));
+        headers.insert(HEADER, header::HeaderValue::from_static("gzip"));
+        assert!(!compressed_reply(&headers));
+        headers.insert(HEADER, header::HeaderValue::from_static(ZSTD));
+        assert!(compressed_reply(&headers));
     }
 
     #[test]
@@ -1351,6 +1921,7 @@ where
             let mut started = false;
             let mut selected = false;
             let mut viewport = operator::RemoteViewport::default();
+            let mut stream = crate::stream_compression::Decompressor::new()?;
             while let Some(frame) = incoming.next().await {
                 let frame = match frame {
                     Ok(frame) => frame,
@@ -1396,6 +1967,7 @@ where
                         }
                     }
                     Message::Binary(bytes) if selected && started => {
+                        let bytes = stream.message(&bytes, MAX_OUTPUT_BYTES)?;
                         let Some(frame) = WireViewport::decode(&bytes) else {
                             return Err(io::Error::new(
                                 io::ErrorKind::InvalidData,

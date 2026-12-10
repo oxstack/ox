@@ -20,10 +20,18 @@ use ox_host_web::{
     terminal_protocol::{
         CLIPBOARD_ANSWER_TIME, ClientTheme, Event, Grid, Input, MAX_COLS, MAX_ROWS, MIN_COLS,
         MIN_ROWS, OpenTerminal, TerminalKey, TerminalNotice, TerminalSession,
-        normalize_keyboard_text,
+        normalize_keyboard_text, prompt_text,
     },
 };
-use std::{io, ops::Range, path::PathBuf, sync::Arc};
+use std::{
+    io,
+    ops::Range,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use crate::terminal_grid_view as display;
 #[path = "../../common/terminal_input.rs"]
@@ -144,7 +152,27 @@ pub(crate) struct Terminal {
     _pinch: Option<Task<()>>,
     opening: Option<Task<()>>,
     pump: Option<Task<()>>,
+    /// Shown inside a conversation, which supplies the surrounding header.
+    inline: bool,
+    /// Text to place at the prompt once the shell can take it.
+    insert: Option<String>,
+    insert_deadline: Option<Task<()>>,
+    /// Set once the user ends the shell, even before it has connected.
+    closing: Arc<AtomicBool>,
     _blur: Subscription,
+}
+
+/// How long a shell gets to announce bracketed paste before text is typed as is.
+const PROMPT_WAIT: std::time::Duration = std::time::Duration::from_millis(1200);
+
+/// A shell closed while it was connecting still ends on the host, also when
+/// its view is already gone.
+fn close_if_ended(result: &io::Result<Operator>, closing: &AtomicBool) {
+    if let Ok(operator) = result
+        && closing.load(Ordering::Relaxed)
+    {
+        let _ = operator.close();
+    }
 }
 
 impl Terminal {
@@ -173,7 +201,88 @@ impl Terminal {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::with_request(client, request, host, None, window, cx)
+        let mut terminal = Self::with_request(client, request, host, None, window, cx);
+        terminal.inline = true;
+        terminal
+    }
+
+    /// A shell inside a conversation, in the directory its agent works in.
+    /// `insert` waits at the prompt for the user's Enter.
+    pub(crate) fn inline_shell(
+        client: PairedClient,
+        project: PathBuf,
+        host: String,
+        insert: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let request = OpenTerminal::Shell { project };
+        let mut terminal = Self::with_request(client, request, host, None, window, cx);
+        terminal.inline = true;
+        terminal.insert = insert.as_deref().and_then(prompt_text);
+        terminal
+    }
+
+    /// Place text at the prompt of this shell without running it.
+    pub(crate) fn insert(&mut self, text: &str, cx: &mut Context<Self>) {
+        let Some(text) = prompt_text(text) else {
+            return;
+        };
+        self.insert = Some(text);
+        self.pending_paste = None;
+        self.flush_insert(
+            self.phase == Phase::Running && self.insert_deadline.is_none(),
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub(crate) fn is_shell(&self) -> bool {
+        self.request.is_shell()
+    }
+
+    /// Whether this terminal can still take a suggested command.
+    pub(crate) fn is_open_shell(&self) -> bool {
+        self.request.is_shell()
+            && !matches!(self.phase, Phase::Exited(_) | Phase::Failed | Phase::Closed)
+    }
+
+    /// End the host's process. A project shell otherwise outlives this view.
+    pub(crate) fn end(&mut self) {
+        self.closing.store(true, Ordering::Relaxed);
+        if let Some(operator) = &self.operator {
+            let _ = operator.close();
+        }
+    }
+
+    /// A shell that reports bracketed paste holds the text at its prompt. One
+    /// that never does gets a single line typed as is, and is asked before
+    /// several lines, which it would run.
+    fn flush_insert(&mut self, waited: bool, cx: &mut Context<Self>) {
+        if self.phase != Phase::Running || self.insert.is_none() {
+            return;
+        }
+        let bracketed = self
+            .grid
+            .as_ref()
+            .is_some_and(|grid| grid.presentation.bracketed_paste);
+        if !bracketed && !waited {
+            return;
+        }
+        let Some(text) = self.insert.take() else {
+            return;
+        };
+        self.insert_deadline = None;
+        if input::confirm_paste(
+            crate::preferences::confirm_multiline_terminal_paste(),
+            bracketed,
+            &text,
+        ) {
+            self.pending_paste = Some((text, false));
+        } else {
+            self.send_paste(&text, false);
+        }
+        cx.notify();
     }
 
     pub(crate) fn new_project(
@@ -257,6 +366,10 @@ impl Terminal {
             _pinch: pinch,
             opening: None,
             pump: None,
+            inline: false,
+            insert: None,
+            insert_deadline: None,
+            closing: Arc::default(),
             _blur: blur,
         };
         let choose = !matches!(terminal.request, OpenTerminal::ReviewedApproval { .. });
@@ -344,7 +457,7 @@ impl Terminal {
     /// The full-screen terminal shows its state and menu in the screen header.
     /// A reviewed approval runs inside the conversation and keeps its own.
     fn in_header(&self) -> bool {
-        !matches!(self.request, OpenTerminal::ReviewedApproval { .. })
+        !self.inline
     }
 
     pub(crate) fn title(&self) -> &'static str {
@@ -413,6 +526,7 @@ impl Terminal {
             .then(|| crate::device_auth::authenticate(crate::device_auth::Reason::OpenTerminal));
         let theme = client_theme(Palette::get(cx));
         self.theme = Some(theme);
+        let closing = self.closing.clone();
         self.opening = Some(cx.spawn_in(window, async move |this, cx| {
             if let Some(authentication) = authentication {
                 use crate::device_auth::Outcome;
@@ -427,24 +541,39 @@ impl Terminal {
                     return;
                 }
             }
-            if choose {
-                let listing_client = client.clone();
+            let result = if choose {
+                // The list and the new terminal's socket and signed request
+                // are fetched together. Nothing starts on the host until the
+                // request is sent, which happens only when there is nothing
+                // to choose from, and from a separate step: closing or
+                // reopening this screen drops this task, so a terminal
+                // prepared meanwhile is never opened.
                 let target = request.clone();
-                let available = executor
+                let (available, prepared) = executor
                     .spawn(async move {
-                        ox_host_web::client::runtime()?
-                            .block_on(listing_client.list_terminals())
-                            .map(|sessions| {
-                                sessions
-                                    .into_iter()
-                                    .filter(|session| {
-                                        matches!(target, OpenTerminal::HostShell)
-                                            || session.matches(&target)
-                                    })
-                                    .collect::<Vec<_>>()
-                            })
+                        let runtime = ox_host_web::client::runtime()?;
+                        let listing = runtime.spawn({
+                            let client = client.clone();
+                            async move { client.list_terminals().await }
+                        });
+                        let prepared =
+                            runtime.block_on(client.prepare_terminal(request, Some(theme)));
+                        let available = runtime
+                            .block_on(listing)
+                            .map_err(io::Error::other)
+                            .and_then(|listed| listed);
+                        io::Result::Ok((available, prepared))
                     })
-                    .await;
+                    .await
+                    .unwrap_or_else(|e| (Err(io::Error::other(e.to_string())), Err(e)));
+                let available = available.map(|sessions| {
+                    sessions
+                        .into_iter()
+                        .filter(|session| {
+                            matches!(target, OpenTerminal::HostShell) || session.matches(&target)
+                        })
+                        .collect::<Vec<_>>()
+                });
                 if let Ok(available) = available
                     && !available.is_empty()
                 {
@@ -455,10 +584,28 @@ impl Terminal {
                     });
                     return;
                 }
-            }
-            let result = executor
-                .spawn(async move { remote::operator(client, request, theme) })
-                .await;
+                match prepared {
+                    Ok(prepared) => {
+                        executor
+                            .spawn(async move {
+                                let result =
+                                    ox_host_web::client::runtime()?.block_on(prepared.open());
+                                close_if_ended(&result, &closing);
+                                result
+                            })
+                            .await
+                    }
+                    Err(e) => Err(e),
+                }
+            } else {
+                executor
+                    .spawn(async move {
+                        let result = remote::operator(client, request, theme);
+                        close_if_ended(&result, &closing);
+                        result
+                    })
+                    .await
+            };
             let _ = this.update_in(cx, |terminal, window, cx| {
                 terminal.attach(result, window, cx)
             });
@@ -521,15 +668,24 @@ impl Terminal {
                 self.phase = Phase::Running;
                 if self.visible {
                     self.focus_keyboard(window, cx);
-                    if matches!(self.request, OpenTerminal::ReviewedApproval { .. }) {
+                    if self.inline {
                         gpui_mobile::show_keyboard();
                     }
                 }
+                let wait = cx.background_executor().timer(PROMPT_WAIT);
+                self.insert_deadline = Some(cx.spawn(async move |this, cx| {
+                    wait.await;
+                    let _ = this.update(cx, |terminal, cx| {
+                        terminal.insert_deadline = None;
+                        terminal.flush_insert(true, cx);
+                    });
+                }));
             }
             Event::Running { running: false } => {}
             Event::Viewport(viewport) => {
                 self.grid_sequence = viewport.sequence;
                 self.grid = Some(viewport.grid);
+                self.flush_insert(false, cx);
             }
             Event::Error { error } => {
                 self.pending_paste = None;

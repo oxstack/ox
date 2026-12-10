@@ -1342,6 +1342,8 @@ impl Mobile {
             } else {
                 app.fleet.pause_home();
                 app.fleet.pause();
+                // A socket held in the background only waits to be cut off.
+                remote::close_read_links(None);
                 cx.notify();
                 #[cfg(all(target_os = "ios", feature = "live-activity"))]
                 {
@@ -2432,6 +2434,7 @@ impl Mobile {
                         app.handoff_brokers.clear();
                         app.inline_terminals.clear();
                         let _ = DraftStorage::reset_all();
+                        crate::launch_cache::clear_all();
                         app.drafts.clear();
                         app.hosts.clear();
                         app.pairing = None;
@@ -2743,7 +2746,9 @@ impl Mobile {
         } else if from == Screen::Projects && screen != Screen::Projects {
             self.fleet.pause_home();
         }
-        if screen == Screen::Hosts && from != Screen::Hosts {
+        if (screen == Screen::Hosts) != (from == Screen::Hosts) {
+            // Entering starts the fleet's polls; leaving stops them and closes
+            // the other hosts' read links.
             self.watch_fleet(window, cx);
         }
         if from == Screen::Routines && screen != Screen::Routines {
@@ -2974,6 +2979,7 @@ impl Mobile {
             self.invitation_pending
                 .arm(target, self.origin.clone(), binding, self.pairing_epoch);
         }
+        self.open_saved_home(window, cx);
         self.refresh_projects(window, cx);
         #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
         self.tap.host_changed(&alert_pairing);
@@ -3205,6 +3211,7 @@ impl Mobile {
         self.clear_native_transcript_entry();
         self.cancel_linked_worker_open();
         self.fleet.pause_home();
+        remote::close_read_links(None);
         self.pairing_epoch = self.pairing_epoch.wrapping_add(1);
         self.remote_handoff = None;
         self.temporary_host = false;
@@ -3554,11 +3561,14 @@ impl Mobile {
                 match result {
                     Ok(mut directory) => {
                         // A listing older than an edit this phone already saw
-                        // keeps the newer projects.
-                        if !crate::defined_projects::is_current(
-                            app.directory.projects_revision,
-                            directory.projects_revision,
-                        ) {
+                        // keeps the newer projects. A saved copy from the
+                        // last visit is no such edit.
+                        if !app.shows_saved_directory()
+                            && !crate::defined_projects::is_current(
+                                app.directory.projects_revision,
+                                directory.projects_revision,
+                            )
+                        {
                             directory.defined = app.directory.defined.take();
                             directory.projects_error = app.directory.projects_error.take();
                             directory.projects_revision = app.directory.projects_revision;
@@ -3566,8 +3576,14 @@ impl Mobile {
                         }
                         app.directory = directory;
                         app.projects_loaded(window, cx);
+                        app.directory_arrived(cx);
                     }
-                    Err(error) => app.failure(error, cx),
+                    Err(error) => {
+                        if error.kind() == io::ErrorKind::PermissionDenied {
+                            app.forget_saved_home();
+                        }
+                        app.failure(error, cx)
+                    }
                 }
                 let invitation = app.invitation_pending.after_directory(
                     app.busy,
@@ -3744,6 +3760,10 @@ impl Mobile {
         }
         let from_catalog = matches!(&intent, SessionOpen::Catalog(_));
         let recovering = matches!(intent, SessionOpen::Recover);
+        // A replica whose link closed continues from where it stopped.
+        let resume = recovering
+            .then(|| self.store().and_then(Store::resume_point))
+            .flatten();
         let executor = cx.background_executor().clone();
         let subscribing = scope.clone();
         let target = match &intent {
@@ -3775,12 +3795,12 @@ impl Mobile {
             }
             #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
             if exact_session_tap {
-                return remote::resubscribe(&client, subscribing)
+                return remote::resubscribe(&client, subscribing, None)
                     .map(|subscription| (subscription, None));
             }
             if recovering {
                 return remote::read_with_retry(executor, || {
-                    remote::resubscribe(&client, subscribing.clone())
+                    remote::resubscribe(&client, subscribing.clone(), resume.clone())
                 })
                 .await
                 .map(|subscription| (subscription, None));
@@ -5884,6 +5904,7 @@ impl Mobile {
                         app.inline_terminals.retain(|key, _| key.pairing != removed);
                         app.drafts.retain(|key, _| key.pairing != removed);
                         let _ = DraftStorage::clear_pairing(&removed);
+                        crate::launch_cache::clear_pairing(&removed);
                         app.hosts.retain(|host| host.pairing != removed);
                         app.client = None;
                         app.origin.clear();
@@ -8194,6 +8215,7 @@ impl Mobile {
             );
         column().pb_2()
             .child(host_bar)
+            .children(self.saved_home_note(cx))
             .children(self.needs_you_action(entity, window))
             .children(self.catalog_reconnect_action(entity, window))
             .when(self.browsing_unavailable, |view| {
@@ -12370,6 +12392,9 @@ impl Mobile {
             return column().flex_1().min_h_0().child(sheet);
         }
         let inline_terminal = self.inline_terminal_is_current();
+        // A reviewed command stands in for its approval. A shell does not, so
+        // a request that arrives while one is open stays answerable.
+        let inline_review = inline_terminal && !self.inline_shell_is_current(cx);
         let store = self.store();
         let owner = self.owner();
         let transcript = owner.and_then(|id| store?.transcript(id));
@@ -12617,6 +12642,7 @@ impl Mobile {
                     );
             let edit_rows = self.session_edit_rows(cx);
             let terminal_row = self.session_terminal_row(cx);
+            let shell_row = self.conversation_shell_row(cx);
             if let Some(binding) = self.turn_review_binding(None) {
                 let entry = button("conversation-changes-plan", "Changes & plan")
                     .w_full()
@@ -12639,6 +12665,7 @@ impl Mobile {
             // The drawer already carries Rename, Fork, Archive and the session
             // terminal, so the old "Actions" entry would duplicate them.
             let workers_section = terminal_row.is_some()
+                || shell_row.is_some()
                 || self.can_start_worker()
                 || (owner.is_some() && !self.creating);
             let workspace_section =
@@ -12668,6 +12695,7 @@ impl Mobile {
                 .when(workers_section, |drawer| {
                     drawer
                         .child(arcade::section_rule(palette, "WORKERS & TERMINAL", cx))
+                        .children(shell_row)
                         .children(terminal_row)
                         .when(worker_count > 0, |drawer| {
                             drawer.child(
@@ -12974,7 +13002,7 @@ impl Mobile {
                 self.inline_command_terminal(window, cx),
                 |view, terminal| view.child(terminal),
             )
-            .when_some(self.ask().filter(|_| !inline_terminal), |view, ask| {
+            .when_some(self.ask().filter(|_| !inline_review), |view, ask| {
                 view.child(self.approval(ask, window, cx))
             })
             .children({
@@ -15178,6 +15206,8 @@ impl Mobile {
         let owner = self.owner().unwrap_or_default().to_owned();
         let turn = key.turn.clone();
         let item = key.item.clone();
+        let terminal_app = app.clone();
+        let terminal_cwd = cwd.clone();
         let view = TextView::new(&cached.state)
             .w_full()
             .min_w_0()
@@ -15203,6 +15233,11 @@ impl Mobile {
                 let code = block.code();
                 let has_code = !code.is_empty();
                 let lang = block.lang().filter(|lang| !lang.trim().is_empty());
+                let shell = has_code
+                    && matches!(
+                        lang.as_deref().map(str::trim),
+                        Some("sh" | "shell" | "bash" | "zsh" | "fish")
+                    );
                 let span = block.span.map(|span| (span.start, span.end));
                 let copy_key = code_copy::scoped_key(&origin, &owner, &turn, &item, span, &code);
                 let palette = Palette::get(cx);
@@ -15223,6 +15258,37 @@ impl Mobile {
                                 .text_xs()
                                 .text_color(rgb(palette.muted))
                                 .child(lang),
+                        )
+                    })
+                    .when(shell, |bar| {
+                        let app = terminal_app.clone();
+                        let directory = terminal_cwd.clone();
+                        let script = code.clone();
+                        bar.child(
+                            code_copy::action_pill(
+                                "open-shell-block",
+                                code_copy::pill_colors(
+                                    palette,
+                                    palette.panel,
+                                    code_copy::CopyState::Idle,
+                                ),
+                                gpui_component::IconName::SquareTerminal,
+                                "Terminal",
+                                "Open command in the conversation terminal".into(),
+                                format!("pill-terminal-{copy_key}"),
+                                true,
+                                cx,
+                            )
+                            .on_click(move |_, window, cx| {
+                                let _ = app.update(cx, |app, cx| {
+                                    app.open_inline_shell(
+                                        directory.clone(),
+                                        Some(script.to_string()),
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            }),
                         )
                     })
                     .when(has_code, |bar| {

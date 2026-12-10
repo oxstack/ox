@@ -38,6 +38,47 @@ enum CheckOutcome {
 struct Candidate {
     version: String,
     digest: String,
+    #[serde(default)]
+    retire_by: Option<u64>,
+}
+
+impl Candidate {
+    fn host_binary(&self, store: &Path) -> io::Result<PathBuf> {
+        if self.digest.len() != 64 || !self.digest.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return Err(io::Error::other("Invalid staged release digest"));
+        }
+        store
+            .join(format!("release-{}", self.digest))
+            .join(ox_host_service::managed_install::BIN_DIR)
+            .join("ox-host")
+            .canonicalize()
+    }
+}
+
+fn retirement_due(mode: Mode, deadline: Option<u64>, now: std::time::SystemTime) -> bool {
+    mode == Mode::Automatic
+        && deadline.is_some_and(|at| {
+            now.duration_since(std::time::UNIX_EPOCH)
+                .is_ok_and(|now| now.as_secs() >= at)
+        })
+}
+
+fn verify_replacement(binary: &Path, state: &Path, version: &str) -> io::Result<()> {
+    let output = Command::new(binary)
+        .arg("check-update-state")
+        .arg("--state-dir")
+        .arg(state)
+        .stdin(Stdio::null())
+        .output()?;
+    if !output.status.success() {
+        return Err(failure(&output));
+    }
+    if output.stdout != format!("ready {version}\n").as_bytes() {
+        return Err(io::Error::other(
+            "The staged host did not confirm the expected release and session state",
+        ));
+    }
+    Ok(())
 }
 
 /// The package store this host runs from, and the Desktop state directory whose
@@ -168,6 +209,7 @@ fn check(
     } else {
         controller.message(rev, format!("Waiting for idle to install {version}"));
     }
+    let retire_by = pending.as_ref().and_then(|c| c.retire_by);
     let staged_at = Instant::now();
     let mut retry = IDLE_POLL_BASE;
     let mut error_retry = IDLE_POLL_BASE;
@@ -175,7 +217,8 @@ fn check(
         if !immediate && staged_at.elapsed() >= RECHECK_WHILE_WAITING {
             return Ok(CheckOutcome::RetrySoon);
         }
-        let reservation = if immediate {
+        let expired = retirement_due(prefs.mode, retire_by, std::time::SystemTime::now());
+        let reservation = if immediate || expired {
             None
         } else {
             match reserve(paths) {
@@ -188,6 +231,17 @@ fn check(
                     let status = match reason {
                         Some(detail) => format!("Waiting to install {version} ({detail})"),
                         None => format!("Waiting for idle to install {version}"),
+                    };
+                    let status = match retire_by.filter(|_| prefs.mode == Mode::Automatic) {
+                        Some(at) => format!(
+                            "{status}. Automatic restart by {}",
+                            chrono::DateTime::from_timestamp(
+                                i64::try_from(at).unwrap_or(i64::MAX),
+                                0
+                            )
+                            .map_or_else(|| at.to_string(), |d| d.to_rfc2822())
+                        ),
+                        None => status,
                     };
                     controller.message(rev, status);
                     controller.wait_idle(rev, retry);
@@ -205,6 +259,16 @@ fn check(
                 }
             }
         };
+        // A deadline can interrupt work. Prove that the successor understands
+        // this host's actual ownership ledger before taking that step. The
+        // probe never binds the live endpoint, opens a runtime or writes state.
+        let target = match &pending {
+            Some(candidate) => candidate.host_binary(&install.store)?,
+            None => active.canonicalize()?,
+        };
+        if expired {
+            verify_replacement(&target, &paths.state_dir, &version)?;
+        }
         // Serialize the actual package switch with operator preference/cancel changes
         // while Command::Status continues serving lock-free snapshots.
         let result = controller.finish(rev, "Restarting on the selected release", || {
@@ -225,11 +289,17 @@ fn check(
                     return Err(io::ErrorKind::WouldBlock.into());
                 }
             }
+            if active.canonicalize()? != target {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "The selected release changed",
+                ));
+            }
             Ok(())
         });
         match result {
             Ok(Some(())) => {
-                tx.send(Message::Replace(active, reservation))
+                tx.send(Message::Replace(target, reservation))
                     .map_err(|_| io::Error::other("Host stopped"))?;
                 return Ok(CheckOutcome::Replaced);
             }
@@ -338,4 +408,39 @@ pub fn cli(paths: &Paths, args: &[String]) -> io::Result<()> {
         s.message
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod retirement_tests {
+    use super::*;
+    #[test]
+    fn only_automatic_installs_can_retire_a_busy_host_at_the_deadline() {
+        let at = |seconds| std::time::UNIX_EPOCH + Duration::from_secs(seconds);
+        assert!(!retirement_due(Mode::Automatic, Some(100), at(99)));
+        assert!(retirement_due(Mode::Automatic, Some(100), at(100)));
+        assert!(retirement_due(Mode::Automatic, Some(100), at(500)));
+        assert!(!retirement_due(Mode::Automatic, None, at(500)));
+        for mode in [Mode::Manual, Mode::Download] {
+            assert!(!retirement_due(mode, Some(100), at(500)));
+        }
+    }
+
+    #[test]
+    fn a_failed_or_wrong_version_probe_cannot_force_retirement() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host = tmp.path().join("candidate");
+        for (script, ok) in [
+            ("#!/bin/sh\nexit 1\n", false),
+            ("#!/bin/sh\necho 'ready 2.0.1'\n", false),
+            (
+                r#"#!/bin/sh
+test "$1" = check-update-state && test "$2" = --state-dir && test -d "$3" && echo 'ready 2.0.0'
+"#,
+                true,
+            ),
+        ] {
+            crate::executable::write(&host, script);
+            assert_eq!(verify_replacement(&host, tmp.path(), "2.0.0").is_ok(), ok);
+        }
+    }
 }
