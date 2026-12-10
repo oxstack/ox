@@ -203,9 +203,19 @@ impl Store {
     /// off, whatever the session's mode is now.
     pub fn linked_shell_grant(&self, id: &str) -> Option<bool> {
         self.remote()?;
-        let granted = self
-            .session_mark(id, "linked_shell_grant")
-            .is_some_and(|v| v == true);
+        // The host publishes when the grant ends, and nothing republishes the
+        // session at that moment, so an ended grant reads as off here.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let live = self
+            .session_mark(id, "linked_shell_grant_expires")
+            .and_then(|v| v.as_u64())
+            .is_none_or(|ends| ends > now);
+        let granted = live
+            && self
+                .session_mark(id, "linked_shell_grant")
+                .is_some_and(|v| v == true);
         let yolo = self
             .applied_access(Some(id))
             .is_some_and(crate::runtime::Access::bypasses_permissions);
@@ -3000,6 +3010,14 @@ mod linked_shell_grant_tests {
                             "granted",
                             json!({"access": "yolo", "linked_shell_grant": true}),
                         ),
+                        session(
+                            "ended",
+                            json!({
+                                "access": "workspace",
+                                "linked_shell_grant": true,
+                                "linked_shell_grant_expires": 1,
+                            }),
+                        ),
                     ],
                     asks: vec![],
                     transcripts: Default::default(),
@@ -3019,6 +3037,11 @@ mod linked_shell_grant_tests {
             store.linked_shell_grant("granted"),
             Some(true),
             "a switch that is on stays shown so it can be turned off"
+        );
+        assert_eq!(
+            store.linked_shell_grant("ended"),
+            Some(false),
+            "a grant past its end reads as off"
         );
     }
 }

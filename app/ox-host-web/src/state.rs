@@ -1111,7 +1111,7 @@ impl State {
         if let Some(allowed) = may_accept_moves {
             grant.may_accept_moves = allowed;
         }
-        self.update(|disk| disk.devices.get_mut(id).unwrap().device.worker = Some(grant))?;
+        self.update(|disk| configure_workers(disk.devices.get_mut(id).unwrap(), grant))?;
         self.signal();
         Ok(())
     }
@@ -1132,7 +1132,7 @@ impl State {
             ));
         }
         grant.may_manage_routines = enabled;
-        self.update(|disk| disk.devices.get_mut(id).unwrap().device.worker = Some(grant))?;
+        self.update(|disk| configure_workers(disk.devices.get_mut(id).unwrap(), grant))?;
         self.signal();
         Ok(())
     }
@@ -1463,6 +1463,14 @@ fn verify(key: &str, challenge: &str, sig: &str) -> bool {
         .verify(challenge.as_bytes(), &s)
         .is_ok()
 }
+/// Save worker access the operator set on a link. A link that began as
+/// commands only has worker access of its own from here on, so what the
+/// operator chose restricts later links of the same host like any other.
+fn configure_workers(record: &mut Registered, grant: crate::admin::WorkerGrant) {
+    record.device.worker = Some(grant);
+    record.commands_only = false;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3083,6 +3091,21 @@ mod tests {
         let grant = s.worker_grant(&after_off).unwrap().clone();
         assert!(!grant.may_launch && !grant.may_sync_memory && !grant.may_accept_moves);
         assert_eq!(grant.ceiling, Level::Write);
+
+        // A commands-only link the operator then gives worker access, and
+        // restricts, restricts its source like any worker link.
+        let dir = private();
+        let mut s = open(dir.path());
+        let commands = link(&mut s, host_invitation(false, true).unwrap());
+        let before = s.worker_grant(&commands).unwrap().clone();
+        s.edit_worker(&commands, &before, true, Level::Write, Some(false), None)
+            .unwrap();
+        drop(s);
+        let mut s = open(dir.path());
+        let later = link(&mut s, WORKER_HOST);
+        let grant = s.worker_grant(&later).unwrap().clone();
+        assert_eq!(grant.ceiling, Level::Write);
+        assert!(!grant.may_sync_memory);
     }
 
     #[test]
