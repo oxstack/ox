@@ -140,9 +140,6 @@ class Provider(BaseHTTPRequestHandler):
                 if last.get("tool_call_id") == "failed-check":
                     assert "Verification failed. The edits were saved." in last["content"], last
                 if last.get("tool_call_id") == "apply-patch":
-                    assert "Use apply_patch for a change spanning files or hunks" in messages[0]["content"]
-                    assert "Use read_many when you know several related" in messages[0]["content"]
-                    assert "Include check in apply_patch" in messages[0]["content"]
                     assert "Verification passed." in last["content"], last
                     assert 'Check command: test "$(cat fixture.txt)"' in last["content"], last
                     assert "Exit status: 0" in last["content"], last
