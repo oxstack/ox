@@ -524,6 +524,10 @@ fn terminal_gate() -> &'static ox_host_web::host_updates::TerminalGate {
     Box::leak(Box::new(ox_host_web::host_updates::TerminalGate::new()))
 }
 
+/// A scoped replay up to this size is sent without building the snapshot to compare
+/// it with: a scope's snapshot is rarely smaller.
+const REPLAY_WITHOUT_SNAPSHOT_CHECK: usize = 64 * 1024;
+
 impl Engine {
     pub(crate) fn open(
         config: RuntimeConfig,
@@ -2036,42 +2040,87 @@ impl Engine {
             return Ok(());
         };
         client.subscription = Some(scope.clone());
-        let mut replayed = None;
+        let version = client.version.unwrap_or(wire::MIN_VERSION);
+        let mut replay = None;
         if !fresh
             && same_subscription
             && let Some(cursor) = after
-            && let Some(version) = client.version
-            && let Some(mut frames) = self.replay.after(scope.as_ref(), &cursor, version)
+            && client.version.is_some()
+            && let Some(frames) = self.replay.after(scope.as_ref(), &cursor, version)
         {
-            replayed = Some(frames.all(|p| client.peer.send_for(p, "replay")));
+            // A scoped resume always ends with an empty delta at the current cursor
+            // (`wire::SUBSCRIBE_RESUME_VERSION`): the client learns the replay was
+            // taken even when it missed nothing.
+            let end = match &scope {
+                Some(scope) => Some(encode(&Server::Delta {
+                    cursor: self.replay.cursor.clone(),
+                    scope: scope.clone(),
+                    changes: vec![],
+                })?),
+                None => None,
+            };
+            // One queue entry for the whole replay: the ring holds more frames than a
+            // connection's queue, and queuing them one by one would evict the client.
+            replay = Some(crate::transport::join(frames.chain(end)));
         }
-        match replayed {
-            Some(true) => return self.deliver_held_handoff(id, scope.as_ref()),
-            Some(false) => {
+        // A replay only saves data while it is smaller than the snapshot. A scope-less
+        // subscriber (web push) needs every delta to raise its alerts, so it always
+        // takes the replay.
+        let mut snapshot = None;
+        if let Some(replay_bytes) = replay.as_ref().map(|r| r.len())
+            && scope.is_some()
+            && replay_bytes > REPLAY_WITHOUT_SNAPSHOT_CHECK
+        {
+            let packet = self.snapshot_packet(scope.as_ref(), version)?;
+            if packet.as_ref().is_some_and(|p| p.len() < replay_bytes) {
+                replay = None;
+                snapshot = packet;
+            }
+        }
+        if let Some(replay) = replay {
+            let Some(client) = self.clients.get(&id) else {
+                return Ok(());
+            };
+            if !replay.is_empty() && !client.peer.send_for(replay, "replay") {
                 self.clients.remove(&id);
                 return Ok(());
             }
-            None => (),
+            return self.deliver_held_handoff(id, scope.as_ref());
         }
+        let snapshot = match snapshot {
+            Some(packet) => Some(packet),
+            None => self.snapshot_packet(scope.as_ref(), version)?,
+        };
+        if let Some(packet) = snapshot
+            && let Some(client) = self.clients.get(&id)
+            && !client.peer.send(packet)
+        {
+            self.clients.remove(&id);
+        }
+        self.deliver_held_handoff(id, scope.as_ref())
+    }
+    /// The snapshot a subscriber of `scope` (every scope when `None`) is sent, as
+    /// `version` reads it.
+    fn snapshot_packet(
+        &self,
+        scope: Option<&Scope>,
+        version: u32,
+    ) -> io::Result<Option<crate::transport::Packet>> {
         let scopes = self
             .running
             .iter()
             .map(|(s, l)| (s, &l.state))
             .chain(self.cold.iter())
-            .filter(|(s, _)| match scope.as_ref() {
-                Some(wanted) => wanted == *s,
-                None => true,
-            })
+            .filter(|(s, _)| scope.is_none_or(|wanted| wanted == *s))
             .map(|(_, s)| s.clone())
             .collect();
-        self.reply(
-            id,
+        encode_for(
             Server::Snapshot {
                 cursor: self.replay.cursor.clone(),
                 scopes,
             },
-        )?;
-        self.deliver_held_handoff(id, scope.as_ref())
+            version,
+        )
     }
     /// Give a terminal handoff whose requester disconnected to the next subscriber of its scope.
     fn deliver_held_handoff(&mut self, id: u64, scope: Option<&Scope>) -> io::Result<()> {
@@ -6050,10 +6099,13 @@ mod tests {
                 vec![Runtime::Codex, Runtime::Antigravity, Runtime::Claude]
             };
             let received = || {
-                frames
-                    .try_iter()
-                    .map(|packet| {
-                        let frame = serde_json::from_slice::<Server>(&packet).unwrap();
+                // A replay is one packet of several frames.
+                let packets: Vec<_> = frames.try_iter().collect();
+                packets
+                    .iter()
+                    .flat_map(|packet| packet.split_inclusive(|b| *b == b'\n'))
+                    .map(|line| {
+                        let frame = serde_json::from_slice::<Server>(line).unwrap();
                         let Server::Delta { scope, .. } = frame else {
                             panic!("expected delta")
                         };
@@ -6641,6 +6693,7 @@ mod tests {
 
     mod workers {
         mod lineage;
+        mod resume;
 
         use super::*;
         use ox_desk_core::{

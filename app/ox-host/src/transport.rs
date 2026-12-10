@@ -105,6 +105,18 @@ impl Backlog {
     }
 }
 
+/// Join newline-terminated frames into one packet. The wire is a sequence of lines,
+/// so the reader sees the same frames, but the connection's queue holds one entry:
+/// a replay of the whole ring takes one write like a snapshot, instead of more
+/// entries than the queue has (which would evict the subscriber as slow).
+pub(crate) fn join(packets: impl Iterator<Item = Packet>) -> Packet {
+    let mut joined = Vec::new();
+    for packet in packets {
+        joined.extend_from_slice(&packet);
+    }
+    joined.into()
+}
+
 impl Peer {
     pub(crate) fn send(&self, packet: Packet) -> bool {
         self.send_for(packet, "reply")

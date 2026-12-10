@@ -1,7 +1,9 @@
 //! In-memory presentation state for a subscribed client. Native I/O exists only
 //! on the publishing store. The caller provides one ordered, nonblocking writer.
+mod resume;
 #[cfg(unix)]
 mod transport;
+pub(in crate::store) use resume::KeptThread;
 #[cfg(unix)]
 pub use transport::ReplicaTransport;
 
@@ -64,6 +66,7 @@ pub struct Remote {
     /// Rows the catalog held before a fresh snapshot replaced it, and the
     /// loaded length at the last page request made to get back to them.
     pub(super) restore: Option<(usize, Option<usize>)>,
+    resume: resume::Resume,
 }
 struct PendingInput {
     owner: Option<String>,
@@ -162,6 +165,7 @@ impl Store {
             origins: HashMap::new(),
             marks: HashMap::new(),
             results: HashMap::new(),
+            resume: Default::default(),
         };
         Self::with_link(profile, Link::Host(Box::new(remote)))
     }
@@ -601,6 +605,9 @@ impl Store {
     pub(super) fn apply_host(&mut self, frame: Server) -> io::Result<()> {
         if self.remote().is_none() {
             return Err(io::Error::other("Unexpected client frame on runtime store"));
+        }
+        if !self.admit_host_frame(&frame)? {
+            return Ok(());
         }
         match frame {
             Server::Handoff {
