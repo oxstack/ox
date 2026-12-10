@@ -83,7 +83,11 @@ static NEXT_NONCES_HELD: Mutex<Option<HashMap<String, NonceBook>>> = Mutex::new(
 /// running at once never make the host issue more than that.
 #[derive(Default)]
 struct NonceBook {
-    held: Vec<(String, Instant)>,
+    /// Nonces the host issued and may still hold, with when. `None` is one
+    /// this client cannot use but the host may hold: a request that asked for
+    /// a next nonce and never heard back, or that spent a held nonce and may
+    /// never have arrived. It counts until the host would have let it go.
+    held: Vec<(Option<String>, Instant)>,
     asking: usize,
 }
 
@@ -94,19 +98,19 @@ impl NonceBook {
             .retain(|(_, at)| now.saturating_duration_since(*at) < HOST_NONCE_LIFE);
     }
 
-    /// The youngest held nonce, while it is young enough to use. An older one
-    /// stays counted until the host has let it go.
-    fn take(&mut self, now: Instant) -> Option<String> {
+    /// The youngest held nonce, while it is young enough to use, and when it
+    /// was issued. An older one stays counted until the host has let it go.
+    fn take(&mut self, now: Instant) -> Option<(String, Instant)> {
         self.expire(now);
-        let (_, at) = self.held.last()?;
-        if now.saturating_duration_since(*at) >= NEXT_NONCE_LIFE {
-            return None;
-        }
-        self.held.pop().map(|(nonce, _)| nonce)
+        let index = self.held.iter().rposition(|(nonce, at)| {
+            nonce.is_some() && now.saturating_duration_since(*at) < NEXT_NONCE_LIFE
+        })?;
+        let (nonce, at) = self.held.remove(index);
+        nonce.map(|nonce| (nonce, at))
     }
 
     /// Whether a request may ask for one more nonce; if so it is counted until
-    /// [`NonceBook::answered`].
+    /// it is answered or lost.
     fn ask(&mut self, now: Instant) -> bool {
         self.expire(now);
         let room = self.held.len() + self.asking < NEXT_NONCES;
@@ -114,63 +118,90 @@ impl NonceBook {
         room
     }
 
-    fn answered(&mut self, nonce: Option<String>, now: Instant) {
-        self.asking = self.asking.saturating_sub(1);
+    /// The host answered. A next nonce it gave is held.
+    fn answered(&mut self, asked: bool, nonce: Option<String>, now: Instant) {
+        if asked {
+            self.asking = self.asking.saturating_sub(1);
+        }
         if let Some(nonce) = nonce {
-            self.held.push((nonce, now));
+            self.held.push((Some(nonce), now));
+        }
+    }
+
+    /// No answer came: the host may have issued the next nonce it was asked
+    /// for, and may still hold the nonce the request spent.
+    fn lost(&mut self, asked: bool, spent: Option<Instant>, now: Instant) {
+        if asked {
+            self.asking = self.asking.saturating_sub(1);
+            self.held.push((None, now));
+        }
+        if let Some(at) = spent {
+            self.held.push((None, at));
         }
     }
 }
 
-/// A settings request out now that asked for the next nonce.
-struct NonceAsk {
-    key: Option<String>,
+/// One settings request's use of its pairing's [`NonceBook`]: the held nonce
+/// it spends, if any, and whether it asks for the next one. Dropped without
+/// an answer, it counts both as still held by the host.
+struct NonceTicket {
+    key: String,
+    nonce: Option<String>,
+    spent: Option<Instant>,
+    asked: bool,
+    settled: bool,
 }
 
-impl NonceAsk {
-    fn new(key: String) -> Self {
-        let room = NEXT_NONCES_HELD
-            .lock()
-            .unwrap()
+impl NonceTicket {
+    fn new(key: String, use_held: bool) -> Self {
+        let now = Instant::now();
+        let mut books = NEXT_NONCES_HELD.lock().unwrap();
+        let book = books
             .get_or_insert_default()
             .entry(key.clone())
-            .or_default()
-            .ask(Instant::now());
+            .or_default();
+        let (nonce, spent) = match use_held.then(|| book.take(now)).flatten() {
+            Some((nonce, at)) => (Some(nonce), Some(at)),
+            None => (None, None),
+        };
+        let asked = book.ask(now);
         Self {
-            key: room.then_some(key),
+            key,
+            nonce,
+            spent,
+            asked,
+            settled: false,
         }
     }
 
-    fn asked(&self) -> bool {
-        self.key.is_some()
-    }
-
-    /// Hold the nonce the reply carried, if any. A pairing forgotten
-    /// meanwhile keeps none.
+    /// Record the host's answer and the next nonce it carried, if any. A
+    /// pairing forgotten meanwhile keeps none.
     fn answered(mut self, nonce: Option<String>) {
-        if let Some(key) = self.key.take() {
-            answer_ask(&key, nonce);
-        }
+        self.settled = true;
+        let asked = self.asked;
+        with_book(&self.key, |book| {
+            book.answered(asked, nonce, Instant::now())
+        });
     }
 }
 
-impl Drop for NonceAsk {
-    /// A request that failed or was dropped got no nonce.
+impl Drop for NonceTicket {
     fn drop(&mut self) {
-        if let Some(key) = self.key.take() {
-            answer_ask(&key, None);
+        if !self.settled {
+            let (asked, spent) = (self.asked, self.spent);
+            with_book(&self.key, |book| book.lost(asked, spent, Instant::now()));
         }
     }
 }
 
-fn answer_ask(key: &str, nonce: Option<String>) {
+fn with_book(key: &str, update: impl FnOnce(&mut NonceBook)) {
     if let Some(book) = NEXT_NONCES_HELD
         .lock()
         .unwrap()
         .as_mut()
         .and_then(|books| books.get_mut(key))
     {
-        book.answered(nonce, Instant::now());
+        update(book);
     }
 }
 
@@ -929,16 +960,6 @@ impl PairedClient {
     fn nonce_key(&self) -> String {
         format!("{}\n{}", self.origin, self.local_pairing_id)
     }
-    /// A settings nonce an earlier reply carried, while it is still young enough
-    /// that the host holds it.
-    fn take_next_nonce(&self) -> Option<String> {
-        NEXT_NONCES_HELD
-            .lock()
-            .unwrap()
-            .as_mut()?
-            .get_mut(&self.nonce_key())?
-            .take(Instant::now())
-    }
     /// Forget the nonces held for this pairing, as when it is removed.
     pub fn forget_next_nonces(&self) {
         if let Some(held) = NEXT_NONCES_HELD.lock().unwrap().as_mut() {
@@ -956,14 +977,15 @@ impl PairedClient {
         timeout: Duration,
         fresh: bool,
     ) -> Result<Value, SettingsAttempt> {
-        let held = if fresh { None } else { self.take_next_nonce() };
-        let proof = match held {
-            Some(nonce) => self.signed(&nonce, Some(request)),
+        // Settled when the host answers; dropped before that, it keeps
+        // counting what the host may still hold.
+        let ticket = NonceTicket::new(self.nonce_key(), !fresh);
+        let proof = match &ticket.nonce {
+            Some(nonce) => self.signed(nonce, Some(request)),
             None => self.proof("settings", Some(request)).await,
         }
         .map_err(SettingsAttempt::Failed)?;
-        let ask = NonceAsk::new(self.nonce_key());
-        let extra: &[(&str, &str)] = if ask.asked() {
+        let extra: &[(&str, &str)] = if ticket.asked {
             &[(NEXT_NONCE_HEADER, "1")]
         } else {
             &[]
@@ -979,14 +1001,9 @@ impl PairedClient {
         )
         .await
         .map_err(SettingsAttempt::Failed)?;
-        if answer.status == reqwest::StatusCode::FORBIDDEN
-            && answer.headers.contains_key(STALE_NONCE_HEADER)
-        {
-            return Err(SettingsAttempt::Stale);
-        }
-        status_result(answer.status, "The host refused this settings request.")
-            .map_err(SettingsAttempt::Failed)?;
-        ask.answered(
+        // The host answered: it issues a next nonce only with a success, and
+        // a refusal either spent the nonce or never held it.
+        ticket.answered(
             answer
                 .headers
                 .get(NEXT_NONCE_HEADER)
@@ -994,6 +1011,13 @@ impl PairedClient {
                 .filter(|nonce| nonce.len() == 43)
                 .map(str::to_owned),
         );
+        if answer.status == reqwest::StatusCode::FORBIDDEN
+            && answer.headers.contains_key(STALE_NONCE_HEADER)
+        {
+            return Err(SettingsAttempt::Stale);
+        }
+        status_result(answer.status, "The host refused this settings request.")
+            .map_err(SettingsAttempt::Failed)?;
         answer.json().map_err(SettingsAttempt::Failed)
     }
     pub async fn choose_project(
@@ -1305,20 +1329,34 @@ mod tests {
     #[test]
     fn requests_at_once_never_ask_for_more_next_nonces_than_the_limit() {
         let key = "https://nonce-test.invalid\nconcurrent".to_owned();
-        let asks: Vec<NonceAsk> = std::thread::scope(|scope| {
+        let tickets: Vec<NonceTicket> = std::thread::scope(|scope| {
             let threads: Vec<_> = (0..8)
-                .map(|_| scope.spawn(|| NonceAsk::new(key.clone())))
+                .map(|_| scope.spawn(|| NonceTicket::new(key.clone(), true)))
                 .collect();
             threads.into_iter().map(|t| t.join().unwrap()).collect()
         });
-        assert_eq!(asks.iter().filter(|ask| ask.asked()).count(), NEXT_NONCES);
-        // Asks that end without a nonce free their place; answered ones hold.
-        let mut asked = asks.into_iter().filter(NonceAsk::asked);
-        asked.next().unwrap().answered(Some("a".repeat(43)));
-        drop(asked);
-        assert!(NonceAsk::new(key.clone()).asked());
-        let both = (NonceAsk::new(key.clone()), NonceAsk::new(key.clone()));
-        assert!(both.0.asked() && !both.1.asked());
+        assert_eq!(tickets.iter().filter(|t| t.asked).count(), NEXT_NONCES);
+        // Requests the host answered without a nonce free their place.
+        for ticket in tickets {
+            ticket.answered(None);
+        }
+        let (a, b, c) = (
+            NonceTicket::new(key.clone(), true),
+            NonceTicket::new(key.clone(), true),
+            NonceTicket::new(key.clone(), true),
+        );
+        assert!(a.asked && b.asked && !c.asked);
+        a.answered(Some("a".repeat(43)));
+        // A request that never heard back keeps its place: the host may hold
+        // the nonce it issued for it.
+        drop(b);
+        c.answered(None);
+        let d = NonceTicket::new(key.clone(), true);
+        assert_eq!(d.nonce.as_deref(), Some("a".repeat(43).as_str()));
+        // The lost request's place and this one's ask fill the two places.
+        assert!(d.asked);
+        assert!(!NonceTicket::new(key.clone(), false).asked);
+        d.answered(None);
     }
 
     #[test]
@@ -1326,19 +1364,42 @@ mod tests {
         let start = Instant::now();
         let mut book = NonceBook::default();
         assert!(book.ask(start) && book.ask(start) && !book.ask(start));
-        book.answered(Some("old".into()), start);
-        book.answered(Some("new".into()), start + Duration::from_secs(10));
+        book.answered(true, Some("old".into()), start);
+        book.answered(true, Some("new".into()), start + Duration::from_secs(10));
         assert_eq!(
-            book.take(start + Duration::from_secs(20)).as_deref(),
-            Some("new")
+            book.take(start + Duration::from_secs(20)),
+            Some(("new".into(), start + Duration::from_secs(10)))
         );
         // Too old to send, but the host still holds it: it takes a place.
         let late = start + Duration::from_secs(50);
         assert_eq!(book.take(late), None);
         assert!(book.ask(late) && !book.ask(late));
-        book.answered(None, late);
+        book.answered(true, None, late);
         let gone = start + Duration::from_secs(61);
         assert_eq!(book.take(gone), None);
+        assert!(book.held.is_empty());
+    }
+
+    #[test]
+    fn nonces_a_lost_request_may_have_left_on_the_host_count_until_they_expire() {
+        let start = Instant::now();
+        let mut book = NonceBook::default();
+        book.held.push((Some("spent".into()), start));
+        let (_, issued) = book.take(start + Duration::from_secs(5)).unwrap();
+        let sent = start + Duration::from_secs(5);
+        assert!(book.ask(sent));
+        // The reply never came: the spent nonce may never have arrived, and a
+        // next nonce may have been issued. Neither can be used; both count.
+        book.lost(true, Some(issued), sent);
+        assert_eq!(book.take(sent), None);
+        assert!(!book.ask(sent));
+        // The spent one goes when the host would have dropped it...
+        let later = start + Duration::from_secs(61);
+        assert!(book.ask(later) && !book.ask(later));
+        book.answered(true, None, later);
+        // ...and the possible next nonce 60 seconds after the request.
+        assert_eq!(book.held.len(), 1);
+        book.expire(sent + HOST_NONCE_LIFE);
         assert!(book.held.is_empty());
     }
 

@@ -120,6 +120,21 @@ fn is_bidi_control(character: char) -> bool {
     )
 }
 
+/// Why this phone and a paired host cannot talk, said for a host that is
+/// somewhere else: the shared text's advice is for a host on the same machine.
+#[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
+pub(crate) fn version_mismatch(host: u32, phone: u32) -> String {
+    if host < phone {
+        format!(
+            "The host runs OX protocol {host}, older than this phone's {phone}. Update OX on the host, then try again."
+        )
+    } else {
+        format!(
+            "This phone runs OX protocol {phone}, older than the host's {host}. Update OX Mobile, then try again."
+        )
+    }
+}
+
 /// What a host must do before this phone can use it, when the read failed
 /// because the host is too old. These errors are written by this app, from
 /// the host's protocol version or capabilities, so their text is safe to show.
@@ -277,13 +292,16 @@ mod tests {
 
     #[test]
     fn a_host_too_old_for_this_phone_says_to_update_it_rather_than_unreachable() {
-        use ox_desk_core::host_protocol::{FLEET_SUMMARY_VERSION, version_mismatch};
+        use ox_desk_core::host_protocol::FLEET_SUMMARY_VERSION;
         let outdated = io::Error::new(
             io::ErrorKind::Unsupported,
             version_mismatch(FLEET_SUMMARY_VERSION - 1, FLEET_SUMMARY_VERSION),
         );
         let message = needs_update(&outdated).unwrap();
-        assert!(message.contains("ox host restart"), "{message}");
+        assert!(message.contains("Update OX on the host"), "{message}");
+        // Advice for a host on this machine means nothing on a phone.
+        assert!(!message.contains("ox host restart") && !message.contains("--desktop"));
+        assert!(version_mismatch(8, 7).contains("Update OX Mobile"));
         assert_eq!(read_failure(&outdated), message);
         let lost = io::Error::new(io::ErrorKind::TimedOut, "host internals");
         assert_eq!(needs_update(&lost), None);

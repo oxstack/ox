@@ -332,8 +332,11 @@ impl<H> Pool<H> {
     ) -> io::Result<T> {
         let held = self.link(key, &open)?;
         let result = read(&held.link);
+        // After the host's links were closed, as when the app went to the
+        // background, a read does not open a new one.
+        let closed = held.slot.closed.load(Ordering::Relaxed);
         let again = match &result {
-            Err(error) if !held.fresh => {
+            Err(error) if !held.fresh && !closed => {
                 error.kind() == io::ErrorKind::NotConnected
                     || (retry && error.kind() == io::ErrorKind::ConnectionAborted)
             }
@@ -405,7 +408,11 @@ impl<H> Pool<H> {
         state.link = None;
         state.opening = true;
         drop(state);
+        // An opener that panics still ends its open, so the reads waiting on
+        // it, and later reads of this host, are not left waiting for good.
+        let opening = Opening { slot: &slot };
         let opened = open().map(Arc::new);
+        std::mem::forget(opening);
         let mut state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
         state.opening = false;
         state.opens += 1;
@@ -462,6 +469,25 @@ impl<H> Pool<H> {
         if let Some(slot) = slot {
             close_slot(&slot);
         }
+    }
+}
+
+/// An open in progress. Dropped only when the opener unwinds.
+struct Opening<'a, H> {
+    slot: &'a Slot<H>,
+}
+
+impl<H> Drop for Opening<'_, H> {
+    fn drop(&mut self) {
+        let mut state = self.slot.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.opening = false;
+        state.opens += 1;
+        state.failed = Some((
+            io::ErrorKind::Other,
+            "Opening the connection to the host failed.".into(),
+        ));
+        drop(state);
+        self.slot.opened.notify_all();
     }
 }
 
@@ -813,6 +839,66 @@ mod tests {
         // The answer comes after the idle time has run out with no frame.
         assert_eq!(list(&link, "slow").unwrap(), "slow");
         assert!(link.usable());
+    }
+
+    #[test]
+    fn an_opener_that_panics_does_not_leave_the_host_waiting() {
+        let pool = Pool::<()>::new();
+        let started = AtomicUsize::new(0);
+        let panicking = || -> io::Result<ReadLink<()>> {
+            while started.load(Ordering::Relaxed) < 2 {
+                thread::sleep(Duration::from_millis(10));
+            }
+            thread::sleep(Duration::from_millis(200));
+            panic!("opener failed");
+        };
+        thread::scope(|scope| {
+            let (pool, started) = (&pool, &started);
+            let opener = scope.spawn(move || {
+                started.fetch_add(1, Ordering::Relaxed);
+                pool.with("host", true, panicking, |link| list(link, "x"))
+            });
+            let waiter = scope.spawn(move || {
+                thread::sleep(Duration::from_millis(50));
+                started.fetch_add(1, Ordering::Relaxed);
+                pool.with("host", true, panicking, |link| list(link, "x"))
+            });
+            assert!(opener.join().is_err());
+            assert!(waiter.join().unwrap().is_err());
+        });
+        // The next read opens again and gets its answer.
+        let open = || {
+            let (socket, input) = host(Duration::ZERO);
+            ReadLink::start(socket, input, ())
+        };
+        assert_eq!(
+            pool.with("host", true, open, |link| list(link, "after"))
+                .unwrap(),
+            "after"
+        );
+    }
+
+    #[test]
+    fn a_read_does_not_reopen_a_link_closed_under_it() {
+        let pool = Pool::<()>::new();
+        let opened = AtomicUsize::new(0);
+        let open = || {
+            opened.fetch_add(1, Ordering::Relaxed);
+            let (socket, input) = host(Duration::from_millis(300));
+            ReadLink::start(socket, input, ())
+        };
+        pool.with("host", true, open, |link| list(link, "first"))
+            .unwrap();
+        thread::scope(|scope| {
+            let read = scope.spawn(|| pool.with("host", true, open, |link| list(link, "slow")));
+            thread::sleep(Duration::from_millis(100));
+            pool.close_except(None);
+            assert_eq!(
+                read.join().unwrap().unwrap_err().kind(),
+                io::ErrorKind::ConnectionAborted
+            );
+        });
+        assert_eq!(opened.load(Ordering::Relaxed), 1);
     }
 
     #[test]

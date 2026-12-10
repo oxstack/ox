@@ -1635,11 +1635,11 @@ pub(crate) fn fleet_summary(
 fn fleet_summary_on(
     link: &read_link::ReadLink<Hello>,
 ) -> io::Result<ox_desk_core::host_protocol::FleetSummary> {
-    use ox_desk_core::host_protocol::{FLEET_SUMMARY_VERSION, version_mismatch};
+    use ox_desk_core::host_protocol::FLEET_SUMMARY_VERSION;
     if link.hello.version < FLEET_SUMMARY_VERSION {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            version_mismatch(link.hello.version, VERSION),
+            crate::host_status::version_mismatch(link.hello.version, VERSION),
         ));
     }
     let id = request_id("mobile-fleet")?;
