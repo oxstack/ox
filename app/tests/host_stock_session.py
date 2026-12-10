@@ -70,8 +70,6 @@ class Client:
         self.conn.settimeout(25)
         self.conn.connect(path)
         self.input = self.conn.makefile("rb")
-        # The scope and thread details this client holds, to which the host's patches apply.
-        self.details = {}
         self.send(type="hello", version=version)
         self.until(lambda f: f["type"] == "hello")
 
@@ -89,12 +87,15 @@ class Client:
         if not line:
             raise RuntimeError("Host closed the socket")
         frame = json.loads(line)
+        # The scope and thread details this client holds, to which the host's patches
+        # apply. Set here, so a subclass's or a bare client's constructor need not.
+        details = self.__dict__.setdefault("details", {})
         for state in frame.get("scopes", []) if frame["type"] == "snapshot" else []:
-            self.details[json.dumps(state["scope"], sort_keys=True)] = state["detail"]
+            details[json.dumps(state["scope"], sort_keys=True)] = state["detail"]
         scope = json.dumps(frame.get("scope"), sort_keys=True)
         for update in frame.get("changes", []):
             if update["kind"] == "transcript":
-                self.details[scope, update["thread"]] = update["timeline"]["detail"]
+                details[scope, update["thread"]] = update["timeline"]["detail"]
                 continue
             if update["kind"] == "state":
                 key = scope
@@ -102,8 +103,8 @@ class Client:
                 key = scope, update["thread"]
             else:
                 continue
-            self.details[key] = merge(self.details.get(key), update["detail"])
-            update["detail"] = copy.deepcopy(self.details[key])
+            details[key] = merge(details.get(key), update["detail"])
+            update["detail"] = copy.deepcopy(details[key])
         return frame
 
     def until(self, condition):
