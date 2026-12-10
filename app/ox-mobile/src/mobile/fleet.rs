@@ -100,28 +100,34 @@ async fn routine_list(client: &PairedClient) -> Option<RoutineResponse> {
         .filter(|reply| reply.error.is_none() && reply.refreshed_at > 0)
 }
 
-fn details(client: &PairedClient) -> Details {
+/// The worker links and routines on a host's card. Both are signed settings
+/// requests; they run at the same time.
+fn details(client: &PairedClient) -> (Vec<String>, Option<RoutineResponse>) {
     let Ok(runtime) = client::runtime() else {
-        return Details::default();
+        return (Vec::new(), None);
     };
-    let activity = remote::fleet_activity(client).ok();
-    let usage = remote::subscription_usage(client, false).ok();
+    let links = {
+        let client = client.clone();
+        runtime.spawn(async move {
+            client
+                .settings(json!({"action": "worker_links"}))
+                .await
+                .ok()
+                .and_then(|reply| serde_json::from_value::<WorkerLinks>(reply).ok())
+                .map_or_else(Vec::new, |reply| {
+                    reply.hosts.into_iter().map(|host| host.name).collect()
+                })
+        })
+    };
+    let routines = {
+        let client = client.clone();
+        runtime.spawn(async move { routine_list(&client).await })
+    };
     runtime.block_on(async {
-        let links = client
-            .settings(json!({"action": "worker_links"}))
-            .await
-            .ok()
-            .and_then(|reply| serde_json::from_value::<WorkerLinks>(reply).ok())
-            .map_or_else(Vec::new, |reply| {
-                reply.hosts.into_iter().map(|host| host.name).collect()
-            });
-        let routines = routine_list(client).await;
-        Details {
-            activity,
-            links,
-            routines,
-            usage,
-        }
+        (
+            links.await.unwrap_or_default(),
+            routines.await.ok().flatten(),
+        )
     })
 }
 
@@ -273,6 +279,8 @@ impl Mobile {
     pub(super) fn watch_fleet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.fleet.pause();
         if self.screen != Screen::Hosts || !window.is_window_active() {
+            // Only the current host's reads go on; the others' links close.
+            remote::close_read_links(self.client.as_ref().map(|client| client.local_pairing_id()));
             return;
         }
         self.fleet.hosts.retain(|pairing, _| {
@@ -292,8 +300,8 @@ impl Mobile {
                         let result = executor
                             .spawn(async move {
                                 let client = remote::paired_read_client(&key)?;
-                                let resources = remote::host_resources(&client)?;
-                                Ok::<_, std::io::Error>((client, resources))
+                                let summary = remote::fleet_summary(&client)?;
+                                Ok::<_, std::io::Error>((client, summary))
                             })
                             .await;
                         let Ok(()) = view.update_in(cx, |app, _, cx| {
@@ -303,26 +311,30 @@ impl Mobile {
                                 .as_ref()
                                 .ok()
                                 .and_then(|(client, _)| iroh_link::reach(client.origin()));
-                            if let Ok((_, resources)) = &result {
-                                reading.resources = resources
+                            if let Ok((_, summary)) = &result {
+                                reading.resources = summary
+                                    .resources
                                     .clone()
                                     .map(|resources| (Instant::now(), resources));
+                                reading.details.activity = Some(summary.activity);
+                                // A summary without usage keeps the last overview;
+                                // each row says how old its numbers are.
+                                if let Some(usage) = summary.subscription_usage.clone() {
+                                    reading.details.usage = Some((usage, false));
+                                }
                             }
                             cx.notify();
                         }) else {
                             break;
                         };
                         if let Ok((client, _)) = result {
-                            let mut latest = executor.spawn(async move { details(&client) }).await;
+                            let (links, routines) =
+                                executor.spawn(async move { details(&client) }).await;
                             if view
                                 .update_in(cx, |app, _, cx| {
                                     if let Some(reading) = app.fleet.hosts.get_mut(&pairing) {
-                                        // A failed read keeps the last overview; each row
-                                        // says how old its numbers are.
-                                        if latest.usage.is_none() {
-                                            latest.usage = reading.details.usage.take();
-                                        }
-                                        reading.details = latest;
+                                        reading.details.links = links;
+                                        reading.details.routines = routines;
                                     }
                                     cx.notify();
                                 })
@@ -534,7 +546,7 @@ impl Mobile {
             let result = executor
                 .spawn(async move {
                     let client = remote::paired_read_client(&key)?;
-                    remote::subscription_usage(&client, true)
+                    remote::subscription_usage(&client)
                 })
                 .await;
             let _ = view.update_in(cx, |app, _, cx| {

@@ -1194,6 +1194,23 @@ impl Engine {
                 let processes = self.processes();
                 self.reply(id, Server::Processes { id: key, processes })
             }
+            Client::FleetSummary { id: key } => {
+                self.read_subscription_usage_if_due(false);
+                let activity = ox_desk_core::live_catalog::activity_counts(
+                    self.running
+                        .values()
+                        .map(|live| &live.state)
+                        .chain(self.cold.values())
+                        .map(catalog_snapshot)
+                        .collect(),
+                );
+                let summary = wire::FleetSummary {
+                    activity,
+                    resources: Some(self.host_resources()),
+                    subscription_usage: Some(self.subscription_usage()),
+                };
+                self.reply(id, Server::FleetSummary { id: key, summary })
+            }
             Client::WatchHost => {
                 if !self.clients.values().any(|c| c.watch_resources) {
                     self.next_resources = Instant::now() + crate::resources::INTERVAL;

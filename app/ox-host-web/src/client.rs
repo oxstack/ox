@@ -12,7 +12,13 @@ use reqwest::header;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{io, os::unix::net::UnixStream, sync::OnceLock, time::Duration};
+use std::{
+    collections::HashMap,
+    io,
+    os::unix::net::UnixStream,
+    sync::{Mutex, OnceLock},
+    time::Duration,
+};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream,
@@ -57,6 +63,28 @@ pub struct ProjectEditReply {
     /// host that lists `NEW_THREAD_ROUTE`: there, absent means none is set.
     #[serde(default)]
     pub new_thread_route: Option<ox_desk_core::runtime::Route>,
+}
+
+/// A settings request sends this header as `1` to ask for the next settings
+/// nonce, and a host that gives one returns it in the same header of the reply.
+/// An older host ignores the request header and returns none.
+pub(crate) const NEXT_NONCE_HEADER: &str = "x-ox-next-nonce";
+/// On a settings refusal: the host did not hold the nonce, so nothing ran.
+pub(crate) const STALE_NONCE_HEADER: &str = "x-ox-stale-nonce";
+/// How long a nonce from a settings reply is used. The host holds each for 60
+/// seconds from when it issued it; the margin covers the reply's journey.
+const NEXT_NONCE_LIFE: Duration = Duration::from_secs(45);
+/// The most next nonces held per pairing. The host allows 8 outstanding
+/// challenges per device; two leave room for every other request.
+const NEXT_NONCES: usize = 2;
+type HeldNonces = HashMap<String, Vec<(String, std::time::Instant)>>;
+static NEXT_NONCES_HELD: Mutex<Option<HeldNonces>> = Mutex::new(None);
+
+/// How one signed settings attempt ended without a reply.
+enum SettingsAttempt {
+    /// The host refused a nonce it did not hold and ran nothing.
+    Stale,
+    Failed(io::Error),
 }
 
 /// How long after the upgrade a socket's first message may still be sent on
@@ -180,6 +208,19 @@ async fn send(
     timeout: Option<Duration>,
     identity: Option<&ClientIdentity>,
 ) -> io::Result<Answer> {
+    send_with(origin, path, cookie, data, timeout, identity, &[]).await
+}
+
+/// [`send`] with extra request headers.
+async fn send_with(
+    origin: &str,
+    path: &str,
+    cookie: Option<&header::HeaderValue>,
+    data: &Value,
+    timeout: Option<Duration>,
+    identity: Option<&ClientIdentity>,
+    extra: &[(&'static str, &'static str)],
+) -> io::Result<Answer> {
     #[cfg(any(test, feature = "fixture-transport"))]
     fixture_transport::register(origin);
     let answer = crate::iroh_link::post(
@@ -189,6 +230,7 @@ async fn send(
         serde_json::to_vec(data)?,
         timeout.unwrap_or(Duration::from_secs(12)),
         identity,
+        extra,
     )
     .await?;
     Ok(Answer {
@@ -778,11 +820,107 @@ impl PairedClient {
             .as_str()
             .filter(|s| s.len() == 43)
             .ok_or_else(|| io::Error::other("Invalid device challenge"))?;
+        self.signed(nonce, request)
+    }
+    /// A proof over `nonce`, bound to `request`'s exact text when there is one.
+    fn signed(&self, nonce: &str, request: Option<&str>) -> io::Result<Value> {
         let message = request.map_or_else(
             || nonce.to_owned(),
             |text| format!("{nonce}.{}", B64.encode(Sha256::digest(text.as_bytes()))),
         );
         Ok(json!({"nonce":nonce,"signature":self.key.sign(&message)?}))
+    }
+    /// Where this pairing's next settings nonces are held, shared by every
+    /// client made from the same credential.
+    fn nonce_key(&self) -> String {
+        format!("{}\n{}", self.origin, self.local_pairing_id)
+    }
+    /// A settings nonce an earlier reply carried, while it is still young enough
+    /// that the host holds it.
+    fn take_next_nonce(&self) -> Option<String> {
+        let mut held = NEXT_NONCES_HELD.lock().unwrap();
+        let held = held.get_or_insert_default();
+        let nonces = held.get_mut(&self.nonce_key())?;
+        nonces.retain(|(_, at)| at.elapsed() < NEXT_NONCE_LIFE);
+        nonces.pop().map(|(nonce, _)| nonce)
+    }
+    /// Whether to ask the host for one more nonce: only while fewer than
+    /// [`NEXT_NONCES`] are held, so nonces this client never uses cannot crowd
+    /// the host's limit of challenges outstanding per device.
+    fn room_for_next_nonce(&self) -> bool {
+        let mut held = NEXT_NONCES_HELD.lock().unwrap();
+        let held = held.get_or_insert_default();
+        held.get_mut(&self.nonce_key()).is_none_or(|nonces| {
+            nonces.retain(|(_, at)| at.elapsed() < NEXT_NONCE_LIFE);
+            nonces.len() < NEXT_NONCES
+        })
+    }
+    fn hold_next_nonce(&self, nonce: String) {
+        let mut held = NEXT_NONCES_HELD.lock().unwrap();
+        let nonces = held
+            .get_or_insert_default()
+            .entry(self.nonce_key())
+            .or_default();
+        nonces.retain(|(_, at)| at.elapsed() < NEXT_NONCE_LIFE);
+        if nonces.len() < NEXT_NONCES {
+            nonces.push((nonce, std::time::Instant::now()));
+        }
+    }
+    /// Forget the nonces held for this pairing, as when it is removed.
+    pub fn forget_next_nonces(&self) {
+        if let Some(held) = NEXT_NONCES_HELD.lock().unwrap().as_mut() {
+            held.remove(&self.nonce_key());
+        }
+    }
+    /// One signed settings request. It uses a nonce an earlier reply carried
+    /// when one is held, and otherwise asks `/api/challenge` for one; `fresh`
+    /// always asks. The reply's next nonce, from a host that gives one, is held
+    /// for the next request.
+    async fn settings_once(
+        &self,
+        path: &str,
+        request: &str,
+        timeout: Duration,
+        fresh: bool,
+    ) -> Result<Value, SettingsAttempt> {
+        let held = if fresh { None } else { self.take_next_nonce() };
+        let proof = match held {
+            Some(nonce) => self.signed(&nonce, Some(request)),
+            None => self.proof("settings", Some(request)).await,
+        }
+        .map_err(SettingsAttempt::Failed)?;
+        let extra: &[(&str, &str)] = if self.room_for_next_nonce() {
+            &[(NEXT_NONCE_HEADER, "1")]
+        } else {
+            &[]
+        };
+        let answer = send_with(
+            &self.origin,
+            path,
+            Some(&self.cookie),
+            &json!({"request":request,"proof":proof}),
+            Some(timeout),
+            None,
+            extra,
+        )
+        .await
+        .map_err(SettingsAttempt::Failed)?;
+        if answer.status == reqwest::StatusCode::FORBIDDEN
+            && answer.headers.contains_key(STALE_NONCE_HEADER)
+        {
+            return Err(SettingsAttempt::Stale);
+        }
+        status_result(answer.status, "The host refused this settings request.")
+            .map_err(SettingsAttempt::Failed)?;
+        if let Some(next) = answer
+            .headers
+            .get(NEXT_NONCE_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .filter(|nonce| nonce.len() == 43)
+        {
+            self.hold_next_nonce(next.to_owned());
+        }
+        answer.json().map_err(SettingsAttempt::Failed)
     }
     pub async fn choose_project(
         &self,
@@ -842,26 +980,26 @@ impl PairedClient {
             .await
             .map_err(io::Error::other)?;
         let mut delay = Duration::from_millis(250);
+        let mut fresh = false;
         let response = loop {
-            let attempt = async {
-                let proof = self.proof("settings", Some(&request)).await?;
-                self.post(
-                    path,
-                    json!({"request":request,"proof":proof}),
-                    "The host refused this settings request.",
-                    timeout,
-                )
-                .await
-            }
-            .await;
-            match attempt {
-                Err(e)
+            match self.settings_once(path, &request, timeout, fresh).await {
+                Ok(response) => break response,
+                // The host did not hold the nonce, so it ran nothing. Sign
+                // again once, over a nonce it has just issued.
+                Err(SettingsAttempt::Stale) if !fresh => fresh = true,
+                Err(SettingsAttempt::Stale) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "The host refused this settings request.",
+                    ));
+                }
+                Err(SettingsAttempt::Failed(e))
                     if e.kind() == io::ErrorKind::WouldBlock && delay <= Duration::from_secs(2) =>
                 {
                     tokio::time::sleep(delay).await;
                     delay *= 2;
                 }
-                result => break result?,
+                Err(SettingsAttempt::Failed(e)) => return Err(e),
             }
         };
         if let Some(message) = response["error"].as_str() {

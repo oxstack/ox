@@ -889,6 +889,7 @@ pub(crate) async fn post(
     body: Vec<u8>,
     timeout: Duration,
     identity: Option<&crate::devices::ClientIdentity>,
+    extra: &[(&'static str, &'static str)],
 ) -> io::Result<Answer> {
     // Asking to pair: by invitation, or in a host's pairing window.
     let first_contact = matches!(path, "pair" | "pair/window");
@@ -916,6 +917,9 @@ pub(crate) async fn post(
             if let Some(version) = &identity.app_version {
                 request = request.header(crate::devices::VERSION_HEADER, version.as_str());
             }
+        }
+        for (name, value) in extra {
+            request = request.header(*name, *value);
         }
         let request = request
             .body(Full::new(Bytes::from(body)))

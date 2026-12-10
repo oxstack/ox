@@ -22,46 +22,8 @@ pub(crate) fn resource_summary(resources: &HostResources) -> String {
     readings.join(" · ")
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct ActivityCounts {
-    pub approvals: usize,
-    pub running: usize,
-}
-
-pub(crate) fn activity_counts(
-    scopes: Vec<ox_desk_core::host_protocol::ScopeState>,
-) -> ActivityCounts {
-    use ox_desk_core::live_catalog::{LiveCatalogEvent, decode_snapshot};
-    let mut counts = ActivityCounts::default();
-    let mut archived = std::collections::HashSet::new();
-    let mut waiting = std::collections::HashSet::new();
-    let Ok(()) = decode_snapshot(scopes, |event| {
-        match event {
-            LiveCatalogEvent::Archived(_, ids) => archived = ids,
-            LiveCatalogEvent::Waiting(_, ids) => waiting = ids,
-            LiveCatalogEvent::DraftWaiting(_, pending) => counts.approvals += usize::from(pending),
-            LiveCatalogEvent::Replace(_, sessions) => {
-                for session in sessions {
-                    if !archived.contains(&session.id) {
-                        if waiting.contains(&session.id) {
-                            counts.approvals += 1;
-                        }
-                        if crate::defined_projects::session_status(&session.status, false)
-                            == crate::defined_projects::Status::Live
-                        {
-                            counts.running += 1;
-                        }
-                    }
-                }
-                archived.clear();
-                waiting.clear();
-            }
-            _ => {}
-        }
-        Ok::<_, std::convert::Infallible>(())
-    });
-    counts
-}
+/// The counts a host's fleet summary carries.
+pub(crate) use ox_desk_core::live_catalog::ActivityCounts;
 
 /// The most characters of a host-supplied label this screen shows.
 const MAX_LABEL_CHARS: usize = 64;
@@ -78,6 +40,12 @@ pub(crate) struct ConnectionOverview {
 }
 
 impl ConnectionOverview {
+    /// The same overview with the host's running workers read later.
+    #[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
+    pub(crate) fn with_workers(self, workers: Option<usize>) -> Self {
+        Self { workers, ..self }
+    }
+
     pub(crate) fn new(
         name: Option<&str>,
         version: Option<&str>,
@@ -212,7 +180,7 @@ mod tests {
             capabilities: Vec::new(),
             detail: serde_json::Value::Null,
         };
-        let activity = activity_counts(vec![ScopeState {
+        let activity = ox_desk_core::live_catalog::activity_counts(vec![ScopeState {
             scope: Scope {
                 project: "/repo".into(),
                 route: Route::CODEX_SUBSCRIPTION,

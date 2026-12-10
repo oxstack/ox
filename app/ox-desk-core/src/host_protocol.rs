@@ -19,7 +19,11 @@ pub const ROUTINE_INTERVAL_VERSION: u32 = 5;
 /// From this version a client applies `AppendTarget::{Plan, File, Thinking}` and
 /// preserves existing turn reviews when `Change::TimelineState` omits `"reviews"`.
 pub const COMPACT_TIMELINE_DELTAS_VERSION: u32 = 6;
-pub const VERSION: u32 = COMPACT_TIMELINE_DELTAS_VERSION;
+/// From this version a host answers `Client::FleetSummary`. A client needs a host of at
+/// least this version for its fleet card; against an older one it says which side to
+/// update (`version_mismatch`).
+pub const FLEET_SUMMARY_VERSION: u32 = 7;
+pub const VERSION: u32 = FLEET_SUMMARY_VERSION;
 pub const MIN_VERSION: u32 = 1;
 const ANTIGRAVITY_VERSION: u32 = 2;
 /// From this version a client applies a suffix to a command's output and a page
@@ -216,6 +220,13 @@ pub enum Client {
         thread: String,
         text: String,
     },
+    /// Ask for what a fleet card shows of this host: its running and waiting
+    /// sessions, its resources and its subscription usage. Send only to a host whose
+    /// hello selected `FLEET_SUMMARY_VERSION` or later. Answered by
+    /// `Server::FleetSummary` with the same id.
+    FleetSummary {
+        id: String,
+    },
     /// Ask for the live processes the host runs. Answered by `Server::Processes`.
     /// Only clients that send this receive that frame, so older clients are unaffected.
     ListProcesses {
@@ -303,6 +314,7 @@ impl Client {
                 Some(scope)
             }
             Self::Subscribe { scope, .. } => scope.as_ref(),
+            Self::FleetSummary { .. } => return version >= FLEET_SUMMARY_VERSION,
             Self::LocalOpenCodeAvailable { .. } => {
                 return supports_runtime(version, crate::runtime::Runtime::OpenCode);
             }
@@ -473,6 +485,28 @@ pub const NEW_THREAD_ROUTE: &str = "new_thread_route";
 
 /// Hosts that report `ProjectDirectory::projects_error` and accept `ProjectEdit::Repair`.
 pub const PROJECTS_REPAIR: &str = "projects_repair";
+
+/// A host's fleet card: the counts its live catalog shows, without the catalog. The
+/// catalog snapshot this replaces carries every session's detail; this is a few
+/// hundred bytes.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct FleetSummary {
+    /// Counted as `live_catalog::activity_counts` counts a `WatchCatalog` snapshot.
+    pub activity: crate::live_catalog::ActivityCounts,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<HostResources>,
+    /// The overview the host holds now, as its `HostInfo` carries it. The summary
+    /// starts a read of the stock clients when the last one is old enough, like
+    /// `Client::RefreshSubscriptionUsage` without `force`, but does not wait for it:
+    /// the next summary carries what it found. A malformed value reads as absent.
+    #[serde(
+        default,
+        deserialize_with = "crate::usage::overview::lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub subscription_usage: Option<crate::usage::overview::SubscriptionUsage>,
+}
 
 /// Hosts that accept `Client::NewScratch`.
 pub const SCRATCH: &str = "scratch_threads";
@@ -845,6 +879,11 @@ pub enum Server {
         id: String,
         result: Option<Value>,
         error: Option<String>,
+    },
+    /// What a fleet card shows of this host. Answers `Client::FleetSummary`.
+    FleetSummary {
+        id: String,
+        summary: FleetSummary,
     },
     /// The live processes of this host, newest first by start. Answers `Client::ListProcesses`.
     Processes {
@@ -1370,6 +1409,24 @@ pub enum NotificationKind {
     Failed,
     Approval,
     Question,
+}
+
+#[cfg(test)]
+#[test]
+fn a_fleet_summary_needs_a_host_of_its_version_and_says_which_side_to_update() {
+    let summary = Client::FleetSummary { id: "f".into() };
+    assert!(summary.supported_by(FLEET_SUMMARY_VERSION));
+    assert!(!summary.supported_by(FLEET_SUMMARY_VERSION - 1));
+    // A phone that reads an older host's hello tells the person to update the host.
+    assert!(version_mismatch(FLEET_SUMMARY_VERSION - 1, VERSION).contains("ox host restart"));
+    let reply = Server::FleetSummary {
+        id: "f".into(),
+        summary: FleetSummary::default(),
+    };
+    assert_eq!(
+        serde_json::to_string(&reply).unwrap(),
+        r#"{"type":"fleet_summary","id":"f","summary":{"activity":{"approvals":0,"running":0}}}"#
+    );
 }
 
 #[cfg(test)]

@@ -1342,6 +1342,8 @@ impl Mobile {
             } else {
                 app.fleet.pause_home();
                 app.fleet.pause();
+                // A socket held in the background only waits to be cut off.
+                remote::close_read_links(None);
                 cx.notify();
                 #[cfg(all(target_os = "ios", feature = "live-activity"))]
                 {
@@ -2743,7 +2745,9 @@ impl Mobile {
         } else if from == Screen::Projects && screen != Screen::Projects {
             self.fleet.pause_home();
         }
-        if screen == Screen::Hosts && from != Screen::Hosts {
+        if (screen == Screen::Hosts) != (from == Screen::Hosts) {
+            // Entering starts the fleet's polls; leaving stops them and closes
+            // the other hosts' read links.
             self.watch_fleet(window, cx);
         }
         if from == Screen::Routines && screen != Screen::Routines {
@@ -3205,6 +3209,7 @@ impl Mobile {
         self.clear_native_transcript_entry();
         self.cancel_linked_worker_open();
         self.fleet.pause_home();
+        remote::close_read_links(None);
         self.pairing_epoch = self.pairing_epoch.wrapping_add(1);
         self.remote_handoff = None;
         self.temporary_host = false;
