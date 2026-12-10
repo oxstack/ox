@@ -723,6 +723,72 @@ mod tests {
     }
 
     #[test]
+    fn the_bridge_reads_subscription_routes_from_a_grouped_hello() {
+        use ox_desk_core::host_protocol::COMPACT_ROUTES_VERSION;
+        use ox_desk_core::runtime::Billing;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(
+            dir.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+        let app = App {
+            jobs: None,
+            moves: None,
+            state: std::sync::Arc::new(std::sync::Mutex::new(
+                crate::state::State::load(dir.path()).unwrap(),
+            )),
+            host: Default::default(),
+            slots: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+            inventory: Default::default(),
+            discovered: Default::default(),
+            terminals: Default::default(),
+            shells: Default::default(),
+            push_relay: None,
+        };
+        let mut routes = vec![Route::CODEX_SUBSCRIPTION];
+        routes.extend((0..50).map(|i| Route {
+            runtime: Runtime::Codex,
+            billing: Billing::Api(format!("provider/model-{i}")),
+        }));
+        routes.extend((0..50).map(|i| Route {
+            runtime: Runtime::OpenCode,
+            billing: Billing::Api(format!("provider/model-{i}")),
+        }));
+        let hello = serde_json::to_value(Server::Hello {
+            version: COMPACT_ROUTES_VERSION,
+            projects: vec!["/approved".into()],
+            routes: routes.clone(),
+            capabilities: vec![],
+            host: None,
+        })
+        .unwrap();
+        assert_eq!(hello["routes"]["aliases"].as_array().unwrap().len(), 1);
+        let mut a = Access::default();
+        assert!(a.permit(
+            &app,
+            &Client::Hello {
+                version: COMPACT_ROUTES_VERSION
+            }
+        ));
+        a.host(&app, &serde_json::to_vec(&hello).unwrap()).unwrap();
+        assert!(a.ready);
+        assert_eq!(a.routes, routes.into_iter().collect());
+        let scope = |route| Scope {
+            project: "/approved".into(),
+            route,
+        };
+        assert!(a.reachable(&app, &scope(Route::CODEX_SUBSCRIPTION)));
+        assert!(!a.reachable(
+            &app,
+            &scope(Route {
+                runtime: Runtime::Claude,
+                billing: Billing::Subscription,
+            })
+        ));
+    }
+
+    #[test]
     fn the_bridge_declares_the_phone_itself_and_never_forwards_a_declaration() {
         use ox_desk_core::surface::{CAPABILITY, Surface};
         let dir = tempfile::tempdir().unwrap();

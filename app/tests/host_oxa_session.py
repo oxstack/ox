@@ -787,8 +787,12 @@ reasoning_mandatory = true
             readiness = missing.until(lambda frame: frame["type"] == "local_opencode_available")
             assert not readiness.get("oxa", False), readiness
         shutil.copy2(bundle / "oxa-host", root / "bin" / "oxa-host")
-        with closing(Client(env["OX_HOST_SOCKET"], 9)) as old:
-            assert route["route"] not in old.hello["routes"], old.hello
+        for version in (8, 9):
+            with closing(Client(env["OX_HOST_SOCKET"], version)) as old:
+                assert route["route"] not in old.hello["routes"], old.hello
+                old.send(type="discover", id="old-routes", projects={"checkout": str(project)})
+                directory = old.until(lambda frame: frame.get("id") == "old-routes")["directory"]
+                assert route["route"] not in directory["routes"], directory
         with closing(Client(env["OX_HOST_SOCKET"], 10)) as desktop:
             assert route["route"] in desktop.hello["routes"], desktop.hello
             assert not any(r["runtime"] == "oxa" and r["billing"] == "subscription"
