@@ -1,10 +1,12 @@
 //! Same-user, paired-device settings. Separate from session actions and their durable receipts:
 //! configuration documents, credentials and pairing codes must never enter the event journal.
 use super::{App, DENY, ErrCode, Proof, device};
+use crate::client::{NEXT_NONCE_HEADER, STALE_NONCE_HEADER};
 use axum::{
     Json,
     extract::State as Extract,
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, HeaderValue, StatusCode},
+    response::{IntoResponse as _, Response},
 };
 use ox_desk_core::{
     ports::ox,
@@ -445,11 +447,67 @@ impl MemoryAction {
     }
 }
 
+/// Signed settings requests, with the next nonce in the reply for a client that asks.
+///
+/// A client that sends [`NEXT_NONCE_HEADER`]` = 1` gets a fresh settings challenge in
+/// the same header of a successful reply, so its next settings request needs no
+/// `/api/challenge` round trip. The nonce is the one `/api/challenge` would have
+/// issued to this request: the same device, purpose, single use, lifetime and
+/// per-device limit, minted only after this request's own signature was verified.
+/// A refusal of a nonce this host did not hold carries [`STALE_NONCE_HEADER`]: nothing
+/// ran, and the client may sign the request again with a fresh challenge.
 pub(super) async fn settings(
     Extract(app): Extract<App>,
+    peer: Option<axum::Extension<super::iroh_serve::PeerEndpoint>>,
     headers: HeaderMap,
     body: Result<Json<Envelope>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let wants_next = headers
+        .get(NEXT_NONCE_HEADER)
+        .is_some_and(|value| value.as_bytes() == b"1");
+    let held = match &body {
+        Ok(Json(envelope)) => app
+            .state
+            .lock()
+            .unwrap()
+            .holds_challenge(&envelope.proof.nonce),
+        Err(_) => true,
+    };
+    match settings_request(&app, &headers, body).await {
+        Ok(reply) => {
+            let mut response = reply.into_response();
+            if wants_next && let Ok(id) = device(&app, &headers) {
+                let mut state = app.state.lock().unwrap();
+                if let Some(axum::Extension(peer)) = &peer {
+                    state.note_endpoint(&id, &peer.0);
+                }
+                if let Some(nonce) = state
+                    .challenge(
+                        &id,
+                        crate::state::Purpose::Settings,
+                        Some(super::reported_identity(&headers)),
+                    )
+                    .and_then(|nonce| HeaderValue::from_str(&nonce).ok())
+                {
+                    response.headers_mut().insert(NEXT_NONCE_HEADER, nonce);
+                }
+            }
+            response
+        }
+        Err(code) if code == DENY && !held => {
+            ([(STALE_NONCE_HEADER, HeaderValue::from_static("1"))], code).into_response()
+        }
+        Err(code) => code.into_response(),
+    }
+}
+
+async fn settings_request(
+    app: &App,
+    headers: &HeaderMap,
+    body: Result<Json<Envelope>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<Value>, ErrCode> {
+    let app = app.clone();
+    let headers = headers.clone();
     let id = device(&app, &headers)?;
     let Json(body) = body.map_err(|_| StatusCode::BAD_REQUEST)?;
     let text = body.request.expose();
@@ -1745,7 +1803,86 @@ mod lookup_tests {
     }
 
     async fn call(app: App, cookie: &str, envelope: Envelope) -> Result<Json<Value>, StatusCode> {
-        settings(Extract(app), headers(cookie), Ok(Json(envelope))).await
+        settings_request(&app, &headers(cookie), Ok(Json(envelope))).await
+    }
+
+    /// The whole endpoint, with the next-nonce header when `next`.
+    async fn exchange(app: &App, cookie: &str, envelope: Envelope, next: bool) -> Response {
+        let mut headers = headers(cookie);
+        if next {
+            headers.insert(NEXT_NONCE_HEADER, HeaderValue::from_static("1"));
+        }
+        settings(Extract(app.clone()), None, headers, Ok(Json(envelope))).await
+    }
+
+    fn proof_over(key: &SigningKey, nonce: &str, request: &str) -> Envelope {
+        let digest = B64.encode(Sha256::digest(request.as_bytes()));
+        Envelope {
+            proof: Proof {
+                nonce: nonce.to_owned(),
+                signature: sign(key, &format!("{nonce}.{digest}")),
+            },
+            request: request.to_owned().into(),
+        }
+    }
+
+    /// A reply can carry the next settings nonce, so the next request skips the
+    /// challenge. It is the nonce `/api/challenge` would give: used once, for
+    /// settings only, bound by the signature to the request it carries.
+    #[tokio::test]
+    async fn a_settings_reply_carries_a_single_use_next_nonce_to_a_client_that_asks() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = app(dir.path(), dir.path().join("host.sock"));
+        let key = SigningKey::random(&mut OsRng);
+        let (id, cookie) = pair(
+            &mut app.state.lock().unwrap(),
+            &key,
+            "Phone",
+            crate::admin::DeviceClass::Phone,
+        );
+        let request = json!({"action": "confirm_terminal_start"}).to_string();
+        // A client that does not ask gets no nonce.
+        let plain = exchange(&app, &cookie, signed(&app, &id, &key, &request), false).await;
+        assert_eq!(plain.status(), StatusCode::OK);
+        assert!(!plain.headers().contains_key(NEXT_NONCE_HEADER));
+        // One that asks gets one, and it signs the next request.
+        let first = exchange(&app, &cookie, signed(&app, &id, &key, &request), true).await;
+        assert_eq!(first.status(), StatusCode::OK);
+        let next = first.headers()[NEXT_NONCE_HEADER]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(next.len(), 43);
+        let second = exchange(&app, &cookie, proof_over(&key, &next, &request), true).await;
+        assert_eq!(second.status(), StatusCode::OK);
+        assert_ne!(second.headers()[NEXT_NONCE_HEADER], next.as_str());
+        // Used once: the same proof again is refused, and marked stale because
+        // the host no longer holds that nonce, so nothing ran.
+        let replay = exchange(&app, &cookie, proof_over(&key, &next, &request), true).await;
+        assert_eq!(replay.status(), DENY);
+        assert_eq!(replay.headers()[STALE_NONCE_HEADER], "1");
+        assert!(!replay.headers().contains_key(NEXT_NONCE_HEADER));
+        // A next nonce is bound to the text it is signed for.
+        let held = second.headers()[NEXT_NONCE_HEADER]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let mut tampered = proof_over(&key, &held, &request);
+        tampered.request = json!({"action": "confirm_terminal_start", "enabled": false})
+            .to_string()
+            .into();
+        let refused = exchange(&app, &cookie, tampered, true).await;
+        assert_eq!(refused.status(), DENY);
+        // The host held that nonce, so this refusal is not marked stale.
+        assert!(!refused.headers().contains_key(STALE_NONCE_HEADER));
+        // A next nonce is a settings challenge, not a terminal or session one.
+        let mut state = app.state.lock().unwrap();
+        let third = state.challenge(&id, Purpose::Settings, None).unwrap();
+        assert!(!state.prove(&id, Purpose::Connect, &third, &sign(&key, &third)));
+        // Revoking the device drops every nonce it was given.
+        let spare = state.challenge(&id, Purpose::Settings, None).unwrap();
+        state.revoke(&id).unwrap();
+        assert!(!state.holds_challenge(&spare));
     }
 
     /// A paired phone reads the host's relay and chooses the OX relay or the

@@ -418,6 +418,9 @@ impl Access {
             }
             // A read-only listing of the host's live processes, answered by `Server::Processes`.
             Client::ListProcesses { id } if self.ready && id.len() <= 96 && !id.is_empty() => true,
+            // The counts, resources and usage a fleet card shows: the same reads as
+            // `WatchCatalog` and `RefreshSubscriptionUsage`, without the catalog.
+            Client::FleetSummary { id } if self.ready && id.len() <= 96 && !id.is_empty() => true,
             // A new empty scratch folder, like opening a session, is not configuration.
             // Project edits are, so they travel as signed settings requests
             // (`project_edits.rs`) and `invalid` answers this frame with where to send it.
@@ -1486,6 +1489,8 @@ mod tests {
         // Nothing is allowed before the host's hello.
         let mut a = Access::default();
         assert!(!a.permit(&app, &list()));
+        let fleet = || Client::FleetSummary { id: "fleet".into() };
+        assert!(!a.permit(&app, &fleet()));
         assert!(a.permit(&app, &Client::Hello { version: VERSION }));
         assert!(!a.permit(&app, &list()));
         let hello = Server::Hello {
@@ -1500,6 +1505,10 @@ mod tests {
         // The process listing needs no subscription, and an empty id is refused.
         assert!(a.permit(&app, &list()));
         assert!(!a.permit(&app, &Client::ListProcesses { id: String::new() }));
+        // So does the fleet card's summary, any number of times on one socket.
+        assert!(a.permit(&app, &fleet()));
+        assert!(a.permit(&app, &fleet()));
+        assert!(!a.permit(&app, &Client::FleetSummary { id: String::new() }));
         assert!(!a.permit(
             &app,
             &Client::MessageSession {
