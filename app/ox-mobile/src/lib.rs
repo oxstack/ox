@@ -109,6 +109,8 @@ mod provider_setup;
 mod providers;
 #[cfg(target_os = "android")]
 mod qr_decode;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod read_link;
 mod reconnect;
 #[cfg(any(target_os = "ios", test))]
 mod relay_vouch;

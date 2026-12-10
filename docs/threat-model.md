@@ -76,7 +76,12 @@ install code that is not ours.
 
 - An invitation is a one-time code, valid for five minutes. The device proves
   a P-256 key and gets a host-only, HTTP-only cookie. Sensitive requests are
-  signed with a fresh single-use nonce.
+  signed with a fresh single-use nonce. A signed settings reply can carry the
+  next settings nonce to a client that asks for it: the same challenge
+  `/api/challenge` issues (one device, the settings purpose, single use, 60
+  seconds, the same per-device limit), minted only after that request's
+  signature was verified. Each signature still covers the nonce and the exact
+  request text.
 - A device's identity is the host key it pinned, its own credential and its
   signing key. No header and no network login names a device. Anyone who
   learns the host key can reach the pairing routes; the one-time code, its

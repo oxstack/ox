@@ -22,46 +22,8 @@ pub(crate) fn resource_summary(resources: &HostResources) -> String {
     readings.join(" · ")
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct ActivityCounts {
-    pub approvals: usize,
-    pub running: usize,
-}
-
-pub(crate) fn activity_counts(
-    scopes: Vec<ox_desk_core::host_protocol::ScopeState>,
-) -> ActivityCounts {
-    use ox_desk_core::live_catalog::{LiveCatalogEvent, decode_snapshot};
-    let mut counts = ActivityCounts::default();
-    let mut archived = std::collections::HashSet::new();
-    let mut waiting = std::collections::HashSet::new();
-    let Ok(()) = decode_snapshot(scopes, |event| {
-        match event {
-            LiveCatalogEvent::Archived(_, ids) => archived = ids,
-            LiveCatalogEvent::Waiting(_, ids) => waiting = ids,
-            LiveCatalogEvent::DraftWaiting(_, pending) => counts.approvals += usize::from(pending),
-            LiveCatalogEvent::Replace(_, sessions) => {
-                for session in sessions {
-                    if !archived.contains(&session.id) {
-                        if waiting.contains(&session.id) {
-                            counts.approvals += 1;
-                        }
-                        if crate::defined_projects::session_status(&session.status, false)
-                            == crate::defined_projects::Status::Live
-                        {
-                            counts.running += 1;
-                        }
-                    }
-                }
-                archived.clear();
-                waiting.clear();
-            }
-            _ => {}
-        }
-        Ok::<_, std::convert::Infallible>(())
-    });
-    counts
-}
+/// The counts a host's fleet summary carries.
+pub(crate) use ox_desk_core::live_catalog::ActivityCounts;
 
 /// The most characters of a host-supplied label this screen shows.
 const MAX_LABEL_CHARS: usize = 64;
@@ -78,6 +40,12 @@ pub(crate) struct ConnectionOverview {
 }
 
 impl ConnectionOverview {
+    /// The same overview with the host's running workers read later.
+    #[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
+    pub(crate) fn with_workers(self, workers: Option<usize>) -> Self {
+        Self { workers, ..self }
+    }
+
     pub(crate) fn new(
         name: Option<&str>,
         version: Option<&str>,
@@ -152,6 +120,33 @@ fn is_bidi_control(character: char) -> bool {
     )
 }
 
+/// Why this phone and a paired host cannot talk, said for a host that is
+/// somewhere else: the shared text's advice is for a host on the same machine.
+#[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
+pub(crate) fn version_mismatch(host: u32, phone: u32) -> String {
+    if host < phone {
+        format!(
+            "The host runs OX protocol {host}, older than this phone's {phone}. Update OX on the host, then try again."
+        )
+    } else {
+        format!(
+            "This phone runs OX protocol {phone}, older than the host's {host}. Update OX Mobile, then try again."
+        )
+    }
+}
+
+/// What a host must do before this phone can use it, when the read failed
+/// because the host is too old. These errors are written by this app, from
+/// the host's protocol version or capabilities, so their text is safe to show.
+pub(crate) fn needs_update(error: &io::Error) -> Option<String> {
+    (error.kind() == io::ErrorKind::Unsupported).then(|| error.to_string())
+}
+
+/// A user-facing reason a read of the host failed.
+pub(crate) fn read_failure(error: &io::Error) -> String {
+    needs_update(error).unwrap_or_else(|| connection_error(error.kind()).to_owned())
+}
+
 /// A user-facing reason the check failed. Only the error kind is used, so a
 /// host's own error text (which can carry paths or internals) is never shown.
 pub(crate) fn connection_error(kind: io::ErrorKind) -> &'static str {
@@ -212,7 +207,7 @@ mod tests {
             capabilities: Vec::new(),
             detail: serde_json::Value::Null,
         };
-        let activity = activity_counts(vec![ScopeState {
+        let activity = ox_desk_core::live_catalog::activity_counts(vec![ScopeState {
             scope: Scope {
                 project: "/repo".into(),
                 route: Route::CODEX_SUBSCRIPTION,
@@ -293,6 +288,27 @@ mod tests {
         assert_eq!(overview.host(), "Studio");
         assert_eq!(overview.version(), Some("0.1.0"));
         assert_eq!(overview.protocol(), 6);
+    }
+
+    #[test]
+    fn a_host_too_old_for_this_phone_says_to_update_it_rather_than_unreachable() {
+        use ox_desk_core::host_protocol::FLEET_SUMMARY_VERSION;
+        let outdated = io::Error::new(
+            io::ErrorKind::Unsupported,
+            version_mismatch(FLEET_SUMMARY_VERSION - 1, FLEET_SUMMARY_VERSION),
+        );
+        let message = needs_update(&outdated).unwrap();
+        assert!(message.contains("Update OX on the host"), "{message}");
+        // Advice for a host on this machine means nothing on a phone.
+        assert!(!message.contains("ox host restart") && !message.contains("--desktop"));
+        assert!(version_mismatch(8, 7).contains("Update OX Mobile"));
+        assert_eq!(read_failure(&outdated), message);
+        let lost = io::Error::new(io::ErrorKind::TimedOut, "host internals");
+        assert_eq!(needs_update(&lost), None);
+        assert_eq!(
+            read_failure(&lost),
+            connection_error(io::ErrorKind::TimedOut)
+        );
     }
 
     #[test]

@@ -2,7 +2,7 @@ use super::{Mobile, Screen, button, remote};
 use crate::{
     arcade::{self, Palette, Tone},
     host_card::{CardAction, card_actions},
-    host_status::{ActivityCounts, resource_summary},
+    host_status::{self, ActivityCounts, resource_summary},
 };
 use gpui::{
     App, Context, Div, ParentElement as _, Styled as _, Task, Window, div, prelude::FluentBuilder,
@@ -55,6 +55,7 @@ impl Fleet {
         self.watches.clear();
         for reading in self.hosts.values_mut() {
             reading.reachable = None;
+            reading.outdated = None;
         }
     }
 }
@@ -62,6 +63,9 @@ impl Fleet {
 #[derive(Default)]
 struct Reading {
     reachable: Option<bool>,
+    /// What the host must do first, when it answered but is too old for
+    /// this phone.
+    outdated: Option<String>,
     /// The path and round trip seen at the last successful poll.
     reach: Option<Reach>,
     resources: Option<(Instant, HostResources)>,
@@ -100,28 +104,34 @@ async fn routine_list(client: &PairedClient) -> Option<RoutineResponse> {
         .filter(|reply| reply.error.is_none() && reply.refreshed_at > 0)
 }
 
-fn details(client: &PairedClient) -> Details {
+/// The worker links and routines on a host's card. Both are signed settings
+/// requests; they run at the same time.
+fn details(client: &PairedClient) -> (Vec<String>, Option<RoutineResponse>) {
     let Ok(runtime) = client::runtime() else {
-        return Details::default();
+        return (Vec::new(), None);
     };
-    let activity = remote::fleet_activity(client).ok();
-    let usage = remote::subscription_usage(client, false).ok();
+    let links = {
+        let client = client.clone();
+        runtime.spawn(async move {
+            client
+                .settings(json!({"action": "worker_links"}))
+                .await
+                .ok()
+                .and_then(|reply| serde_json::from_value::<WorkerLinks>(reply).ok())
+                .map_or_else(Vec::new, |reply| {
+                    reply.hosts.into_iter().map(|host| host.name).collect()
+                })
+        })
+    };
+    let routines = {
+        let client = client.clone();
+        runtime.spawn(async move { routine_list(&client).await })
+    };
     runtime.block_on(async {
-        let links = client
-            .settings(json!({"action": "worker_links"}))
-            .await
-            .ok()
-            .and_then(|reply| serde_json::from_value::<WorkerLinks>(reply).ok())
-            .map_or_else(Vec::new, |reply| {
-                reply.hosts.into_iter().map(|host| host.name).collect()
-            });
-        let routines = routine_list(client).await;
-        Details {
-            activity,
-            links,
-            routines,
-            usage,
-        }
+        (
+            links.await.unwrap_or_default(),
+            routines.await.ok().flatten(),
+        )
     })
 }
 
@@ -273,6 +283,8 @@ impl Mobile {
     pub(super) fn watch_fleet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.fleet.pause();
         if self.screen != Screen::Hosts || !window.is_window_active() {
+            // Only the current host's reads go on; the others' links close.
+            remote::close_read_links(self.client.as_ref().map(|client| client.local_pairing_id()));
             return;
         }
         self.fleet.hosts.retain(|pairing, _| {
@@ -292,37 +304,43 @@ impl Mobile {
                         let result = executor
                             .spawn(async move {
                                 let client = remote::paired_read_client(&key)?;
-                                let resources = remote::host_resources(&client)?;
-                                Ok::<_, std::io::Error>((client, resources))
+                                let summary = remote::fleet_summary(&client)?;
+                                Ok::<_, std::io::Error>((client, summary))
                             })
                             .await;
                         let Ok(()) = view.update_in(cx, |app, _, cx| {
                             let reading = app.fleet.hosts.entry(pairing.clone()).or_default();
                             reading.reachable = Some(result.is_ok());
+                            reading.outdated =
+                                result.as_ref().err().and_then(host_status::needs_update);
                             reading.reach = result
                                 .as_ref()
                                 .ok()
                                 .and_then(|(client, _)| iroh_link::reach(client.origin()));
-                            if let Ok((_, resources)) = &result {
-                                reading.resources = resources
+                            if let Ok((_, summary)) = &result {
+                                reading.resources = summary
+                                    .resources
                                     .clone()
                                     .map(|resources| (Instant::now(), resources));
+                                reading.details.activity = Some(summary.activity);
+                                // A summary without usage keeps the last overview;
+                                // each row says how old its numbers are.
+                                if let Some(usage) = summary.subscription_usage.clone() {
+                                    reading.details.usage = Some((usage, false));
+                                }
                             }
                             cx.notify();
                         }) else {
                             break;
                         };
                         if let Ok((client, _)) = result {
-                            let mut latest = executor.spawn(async move { details(&client) }).await;
+                            let (links, routines) =
+                                executor.spawn(async move { details(&client) }).await;
                             if view
                                 .update_in(cx, |app, _, cx| {
                                     if let Some(reading) = app.fleet.hosts.get_mut(&pairing) {
-                                        // A failed read keeps the last overview; each row
-                                        // says how old its numbers are.
-                                        if latest.usage.is_none() {
-                                            latest.usage = reading.details.usage.take();
-                                        }
-                                        reading.details = latest;
+                                        reading.details.links = links;
+                                        reading.details.routines = routines;
                                     }
                                     cx.notify();
                                 })
@@ -347,15 +365,24 @@ impl Mobile {
             .clone()
             .filter(|reading| reading.reachable == Some(true))
             .count();
+        let outdated = readings
+            .clone()
+            .filter(|reading| reading.reachable == Some(false) && reading.outdated.is_some())
+            .count();
         let unreachable = readings
-            .filter(|reading| reading.reachable == Some(false))
+            .filter(|reading| reading.reachable == Some(false) && reading.outdated.is_none())
             .count();
         let mut components = vec![format!("{online} reachable")];
+        if outdated > 0 {
+            let verb = if outdated == 1 { "needs" } else { "need" };
+            components.push(format!("{outdated} {verb} an update"));
+        }
         if unreachable > 0 {
             components.push(format!("{unreachable} unreachable"));
         }
-        if total > online + unreachable {
-            components.push(format!("{} checking", total - online - unreachable));
+        let known = online + outdated + unreachable;
+        if total > known {
+            components.push(format!("{} checking", total - known));
         }
         let palette = Palette::get(cx);
         let mut overview = div()
@@ -459,7 +486,10 @@ impl Mobile {
             match (reachable, reach) {
                 (Some(true), Some(reach)) => format!("Online · {}", reach.short()),
                 (Some(true), None) => "Online".to_owned(),
-                (Some(false), _) => "Unreachable".to_owned(),
+                (Some(false), _) => match reading.and_then(|reading| reading.outdated.as_ref()) {
+                    Some(update) => format!("Needs an update · {update}"),
+                    None => "Unreachable".to_owned(),
+                },
                 (None, _) => "Checking connection…".to_owned(),
             },
             palette,
@@ -534,7 +564,7 @@ impl Mobile {
             let result = executor
                 .spawn(async move {
                     let client = remote::paired_read_client(&key)?;
-                    remote::subscription_usage(&client, true)
+                    remote::subscription_usage(&client)
                 })
                 .await;
             let _ = view.update_in(cx, |app, _, cx| {
