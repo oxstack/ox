@@ -91,7 +91,11 @@ class Client:
         # apply. Set here, so a subclass's or a bare client's constructor need not.
         details = self.__dict__.setdefault("details", {})
         for state in frame.get("scopes", []) if frame["type"] == "snapshot" else []:
-            details[json.dumps(state["scope"], sort_keys=True)] = state["detail"]
+            key = json.dumps(state["scope"], sort_keys=True)
+            details[key] = state["detail"]
+            # Each thread's detail without its reviews, which come with its items.
+            for thread, timeline in state.get("transcripts", {}).items():
+                details[key, thread] = timeline["detail"]
         scope = json.dumps(frame.get("scope"), sort_keys=True)
         for update in frame.get("changes", []):
             if update["kind"] == "transcript":
