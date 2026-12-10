@@ -279,6 +279,15 @@ fn a_resume_the_host_cannot_replay_gets_a_snapshot() {
     };
     let frames = connect(&mut engine, 3, &scope, Some(ahead));
     assert_eq!(kinds(&frames), [("snapshot".to_owned(), 0)]);
+    // More missed frames than the connection's queue takes at once: replaying them
+    // would evict the client as a slow subscriber.
+    let before = engine.replay.cursor.clone();
+    for _ in 0..300 {
+        engine.broadcast(&scope, vec![]).unwrap();
+    }
+    let frames = connect(&mut engine, 5, &scope, Some(before));
+    assert_eq!(kinds(&frames), [("snapshot".to_owned(), 0)]);
+    assert!(engine.clients.contains_key(&5));
     // The ring moved past the cursor.
     let elsewhere = Scope {
         project: scope.project.join("elsewhere"),

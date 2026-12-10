@@ -105,6 +105,20 @@ impl Backlog {
     }
 }
 
+/// Whether a burst of `packets` queued at once onto a fresh connection stays within
+/// half of its queue, leaving the rest for live frames that arrive while it drains.
+/// A larger burst would evict the subscriber as slow, so a replay that does not fit
+/// is answered with a snapshot instead.
+pub(crate) fn fits_burst(packets: &[Packet]) -> bool {
+    let large = packets.iter().filter(|p| p.len() > QUEUE_BYTES).count();
+    let bytes: usize = packets
+        .iter()
+        .map(|p| p.len())
+        .filter(|len| *len <= QUEUE_BYTES)
+        .sum();
+    packets.len() <= QUEUE_FRAMES / 2 && bytes <= QUEUE_BYTES / 2 && large <= 1
+}
+
 impl Peer {
     pub(crate) fn send(&self, packet: Packet) -> bool {
         self.send_for(packet, "reply")

@@ -2031,7 +2031,12 @@ impl Engine {
                 })?),
                 None => None,
             };
-            replayed = Some(frames.chain(end).all(|p| client.peer.send_for(p, "replay")));
+            let burst: Vec<_> = frames.chain(end).collect();
+            // A replay longer than the connection's queue would evict it as a slow
+            // subscriber; a snapshot is one frame.
+            if crate::transport::fits_burst(&burst) {
+                replayed = Some(burst.into_iter().all(|p| client.peer.send_for(p, "replay")));
+            }
         }
         match replayed {
             Some(true) => return self.deliver_held_handoff(id, scope.as_ref()),
