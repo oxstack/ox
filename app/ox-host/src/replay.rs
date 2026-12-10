@@ -2,6 +2,14 @@ use crate::transport::Packet;
 use ox_desk_core::host_protocol::{Cursor, Scope, supports_route};
 use std::collections::VecDeque;
 
+/// Measured on a working host (2026-12-10): all scopes together published 577 KiB and
+/// 54 frames a minute, so this lasts about 14 minutes. A longer ring would rarely
+/// help: a resume is sent the snapshot instead whenever that is smaller, and one busy
+/// scope's deltas outgrow its snapshot (3.8-8.8 MB measured, a few hundred KB once
+/// snapshots carry only the transcript tail) within minutes.
+const RING_BYTES: usize = 8 * 1024 * 1024;
+const RING_FRAMES: usize = 4096;
+
 pub(crate) struct Replay {
     pub(crate) cursor: Cursor,
     floor: u64,
@@ -21,7 +29,7 @@ impl Replay {
     pub(crate) fn append(&mut self, scope: Scope, packet: Packet) {
         self.bytes += packet.len();
         self.frames.push_back((self.cursor.seq, scope, packet));
-        while self.bytes > 8 * 1024 * 1024 || self.frames.len() > 4096 {
+        while self.bytes > RING_BYTES || self.frames.len() > RING_FRAMES {
             let (seq, _, data) = self.frames.pop_front().expect("nonempty replay");
             self.floor = seq;
             self.bytes -= data.len();

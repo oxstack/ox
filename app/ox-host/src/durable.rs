@@ -22,6 +22,10 @@ pub(crate) struct Owned {
     /// Sessions whose YOLO grant covers their workers' and handoffs' YOLO starts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) grants: Vec<Grant>,
+    /// Sessions the operator let run commands on linked hosts without
+    /// asking. Their workers inherit it, like the YOLO grant.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) shell_grants: Vec<Grant>,
     /// Children waiting for the operator to accept YOLO. Only their stamps: the
     /// task stays in memory, so a new epoch retires them as declined.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -406,6 +410,7 @@ fn encode_owned(data: &Owned) -> io::Result<Vec<u8>> {
     });
     for path in [
         "/grants",
+        "/shell_grants",
         "/asking",
         "/outcomes",
         "/handoffs",

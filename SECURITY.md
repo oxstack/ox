@@ -31,7 +31,9 @@ without the user having chosen it:
 - **Lets someone else in.** A request without a device paired on the host's
   key and a valid signature reaches a session, a terminal or the settings. A revoked device keeps working. A signed request can be replayed.
 - **Gives more access than was granted.** A device opens a terminal without
-  the terminal grant. A worker gets more than the session that started it. An
+  the terminal grant. A linked host runs a command without its link's command
+  grant, or keeps a shell after the grant was turned off or the link revoked.
+  A worker gets more than the session that started it. An
   agent answers its own approval through a worker tool. The local operator
   socket trusts processes running under the operator’s OS account.
 - **Installs code that is not ours.** An update or install skips the checksum,

@@ -34,6 +34,10 @@ pub type Size = (u16, u16);
 pub type Check = Box<dyn FnOnce() -> Result<(), String> + Send>;
 pub type Outcome = Result<Option<i32>, String>;
 pub type LineMatcher = Box<dyn Fn(&str) -> bool + Send>;
+/// Receives a copy of every chunk of output the child writes, in order,
+/// before the screen processes it. It runs on the PTY thread, so it must not
+/// block.
+pub type OutputTap = Box<dyn FnMut(&[u8]) + Send>;
 /// Terminal configuration installed before the child can emit output.
 #[derive(Default)]
 pub struct TerminalOptions {
@@ -41,6 +45,7 @@ pub struct TerminalOptions {
     pub hooks: TerminalHooks,
     pub line_matcher: Option<LineMatcher>,
     pub interactive_shell: bool,
+    pub output: Option<OutputTap>,
 }
 
 pub struct Screen {
@@ -51,6 +56,7 @@ pub struct Screen {
     pub echo: Option<bool>,
     line_capture: Option<LineCapture>,
     captured_line: Option<String>,
+    output: Option<OutputTap>,
 }
 
 struct LineCapture {
@@ -182,6 +188,9 @@ impl Screen {
     }
 
     fn process(&mut self, bytes: &[u8]) {
+        if let Some(output) = &mut self.output {
+            output(bytes);
+        }
         self.engine.process(bytes);
         if let Some(capture) = &mut self.line_capture
             && let Some(line) = capture.process(bytes)
@@ -351,6 +360,7 @@ impl Terminal {
             hooks,
             line_matcher,
             interactive_shell,
+            output,
         } = options;
         engine.set_theme(&theme)?;
         engine.set_hooks(hooks);
@@ -365,6 +375,7 @@ impl Terminal {
                 overflow: false,
             }),
             captured_line: None,
+            output,
         }));
         let activity = Arc::new(TerminalActivity::new(interactive_shell));
         let terminal = Self {

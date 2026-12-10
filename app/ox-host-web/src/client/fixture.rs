@@ -215,6 +215,12 @@ fn native_desktop() {
                 "versions": [1],
                 "capabilities": ["binary-viewport-rich-delta"],
             }}),
+            // The last client before compressed viewports.
+            json!({"preset": "shell", "protocols": {
+                "versions": [2],
+                "capabilities": ["binary-viewport-rich-delta"],
+                "immediate_start": true,
+            }}),
         ] {
             let request = request.to_string();
             let proof = client.proof("terminal", Some(&request)).await.unwrap();
@@ -241,8 +247,8 @@ fn native_desktop() {
         let request = json!({
             "preset": "shell",
             "protocols": {
-                "versions": [1, 2, 3],
-                "capabilities": ["binary-viewport-rich-delta", "future-codec"],
+                "versions": [1, 2, 3, 4],
+                "capabilities": ["binary-viewport-rich-delta", "zstd-binary-viewport-rich-delta", "future-codec"],
                 "immediate_start": true
             }
         })
@@ -264,7 +270,7 @@ fn native_desktop() {
         };
         assert!(matches!(
             serde_json::from_str::<Control>(&selection).unwrap(),
-            Control::Selected { version: 2, capability } if capability == "binary-viewport-rich-delta"
+            Control::Selected { version: 3, capability } if capability == "zstd-binary-viewport-rich-delta"
         ));
         let Message::Text(running) = frame(&mut socket).await else {
             panic!("expected terminal startup");
@@ -283,7 +289,11 @@ fn native_desktop() {
         let Message::Binary(initial) = frame(&mut socket).await else {
             panic!("expected initial terminal viewport");
         };
-        let initial = WireViewport::decode(&initial).unwrap();
+        let mut stream = crate::stream_compression::Decompressor::new().unwrap();
+        let mut viewport = |bytes: &[u8]| {
+            WireViewport::decode(&stream.message(bytes, MAX_OUTPUT_BYTES).unwrap()).unwrap()
+        };
+        let initial = viewport(&initial);
         assert_eq!(initial.sequence, 1);
         assert!(matches!(initial.update, ViewportUpdate::Full(_)));
 
@@ -302,7 +312,7 @@ fn native_desktop() {
             let Message::Binary(bytes) = frame(&mut socket).await else {
                 panic!("expected resized terminal viewport");
             };
-            let viewport = WireViewport::decode(&bytes).unwrap();
+            let viewport = viewport(&bytes);
             sequence += 1;
             assert_eq!(viewport.sequence, sequence);
             if matches!(viewport.update, ViewportUpdate::Full(grid) if grid.size == (rows, cols)) {
@@ -320,7 +330,7 @@ fn native_desktop() {
             let Message::Binary(bytes) = frame(&mut socket).await else {
                 panic!("expected resynced terminal viewport");
             };
-            let viewport = WireViewport::decode(&bytes).unwrap();
+            let viewport = viewport(&bytes);
             sequence += 1;
             assert_eq!(viewport.sequence, sequence);
             if matches!(viewport.update, ViewportUpdate::Full(grid) if grid.size == (rows, cols)) {

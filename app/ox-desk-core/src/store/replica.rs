@@ -1,7 +1,9 @@
 //! In-memory presentation state for a subscribed client. Native I/O exists only
 //! on the publishing store. The caller provides one ordered, nonblocking writer.
+mod resume;
 #[cfg(unix)]
 mod transport;
+pub(in crate::store) use resume::KeptThread;
 #[cfg(unix)]
 pub use transport::ReplicaTransport;
 
@@ -68,6 +70,7 @@ pub struct Remote {
     /// Rows the catalog held before a fresh snapshot replaced it, and the
     /// loaded length at the last page request made to get back to them.
     pub(super) restore: Option<(usize, Option<usize>)>,
+    resume: resume::Resume,
 }
 struct PendingInput {
     owner: Option<String>,
@@ -171,6 +174,7 @@ impl Store {
             origins: HashMap::new(),
             marks: HashMap::new(),
             results: HashMap::new(),
+            resume: Default::default(),
         };
         Self::with_link(profile, Link::Host(Box::new(remote)))
     }
@@ -205,6 +209,30 @@ impl Store {
     }
     pub fn is_host_client(&self) -> bool {
         self.remote().is_some()
+    }
+    /// The session switch for commands on linked hosts: `None` when it is not
+    /// offered (no host, or a YOLO session that needs no switch), otherwise
+    /// whether it is on. A switch that is on stays shown so it can be turned
+    /// off, whatever the session's mode is now.
+    pub fn linked_shell_grant(&self, id: &str) -> Option<bool> {
+        self.remote()?;
+        // The host publishes when the grant ends, and nothing republishes the
+        // session at that moment, so an ended grant reads as off here.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let live = self
+            .session_mark(id, "linked_shell_grant_expires")
+            .and_then(|v| v.as_u64())
+            .is_none_or(|ends| ends > now);
+        let granted = live
+            && self
+                .session_mark(id, "linked_shell_grant")
+                .is_some_and(|v| v == true);
+        let yolo = self
+            .applied_access(Some(id))
+            .is_some_and(crate::runtime::Access::bypasses_permissions);
+        (granted || !yolo).then_some(granted)
     }
     /// The host restore identity already applied for each thread, so a phone
     /// can keep them across a relaunch. Without them the first snapshot of the
@@ -715,6 +743,9 @@ impl Store {
     pub(super) fn apply_host(&mut self, frame: Server) -> io::Result<()> {
         if self.remote().is_none() {
             return Err(io::Error::other("Unexpected client frame on runtime store"));
+        }
+        if !self.admit_host_frame(&frame)? {
+            return Ok(());
         }
         match frame {
             Server::Handoff {
@@ -1475,6 +1506,8 @@ impl Store {
             "yolo_grant",
             "yolo_grant_expires",
             "yolo_children",
+            "linked_shell_grant",
+            "linked_shell_grant_expires",
             "worker_model",
             "linked_workers",
             "memory_attachment",
@@ -3287,5 +3320,92 @@ mod local_command_tests {
             })
             .unwrap();
         assert!(!store.answering_ask(&ask_id));
+    }
+}
+
+#[cfg(test)]
+mod linked_shell_grant_tests {
+    use super::*;
+    use crate::{
+        host_protocol::{Cursor, Scope, ScopeState, Server, SessionView},
+        links::LinkEvent,
+        runtime::Runtime,
+        store::Profile,
+    };
+    use serde_json::json;
+
+    fn session(id: &str, detail: Value) -> SessionView {
+        SessionView {
+            id: id.into(),
+            title: id.into(),
+            parent: None,
+            status: "idle".into(),
+            updated_at: 0,
+            capabilities: vec!["access".into()],
+            detail,
+        }
+    }
+
+    #[test]
+    fn the_switch_is_offered_below_yolo_and_stays_while_on() {
+        let profile = Profile {
+            project: "/p".into(),
+            route: Runtime::Codex.route(None),
+            provider: "test".into(),
+        };
+        let mut store = Store::remote_client(profile, |_, _| Ok("request".into()));
+        store.drain(
+            vec![LinkEvent::Host(Box::new(Server::Snapshot {
+                cursor: Cursor {
+                    epoch: "e".into(),
+                    seq: 1,
+                },
+                scopes: vec![ScopeState {
+                    scope: Scope {
+                        project: "/p".into(),
+                        route: Runtime::Codex.route(None),
+                    },
+                    connection: "ready".into(),
+                    capabilities: vec!["access".into()],
+                    sessions: vec![
+                        session("write", json!({"access": "workspace"})),
+                        session("yolo", json!({"access": "yolo"})),
+                        session(
+                            "granted",
+                            json!({"access": "yolo", "linked_shell_grant": true}),
+                        ),
+                        session(
+                            "ended",
+                            json!({
+                                "access": "workspace",
+                                "linked_shell_grant": true,
+                                "linked_shell_grant_expires": 1,
+                            }),
+                        ),
+                    ],
+                    asks: vec![],
+                    transcripts: Default::default(),
+                    detail: json!({}),
+                    synced: Default::default(),
+                }],
+            }))],
+            Instant::now(),
+        );
+        assert_eq!(store.linked_shell_grant("write"), Some(false));
+        assert_eq!(
+            store.linked_shell_grant("yolo"),
+            None,
+            "YOLO needs no switch"
+        );
+        assert_eq!(
+            store.linked_shell_grant("granted"),
+            Some(true),
+            "a switch that is on stays shown so it can be turned off"
+        );
+        assert_eq!(
+            store.linked_shell_grant("ended"),
+            Some(false),
+            "a grant past its end reads as off"
+        );
     }
 }
