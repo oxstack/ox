@@ -117,9 +117,16 @@ install code that is not ours.
   output. The receiving host appends each open, input (first 4 KiB) and
   close, with the link, its source host and the time, to `host-commands.log`
   (mode 0600) in its state directory, rotated at 4 MiB; a command it cannot
-  record is not run. Output is not recorded. On the linked host, the agent
-  tools require the calling session's verified mode to be YOLO, because the
-  commands run unsandboxed there.
+  record is not run. Output is not recorded. On the sending host, a
+  session's verified YOLO mode runs the agent tools without asking, because
+  the commands run unsandboxed there. Below YOLO, including auto and
+  classifier modes, the operator either allowed commands on linked hosts for
+  the session (a per-session switch on Desktop and Mobile, inherited by its
+  workers like the YOLO grant, 12 hours at most) or answers the agent's
+  request on the session (Allow once, Allow for this session, Decline). The
+  request is a host request like YOLO acceptance: a parent agent cannot
+  answer it. A terminal agent has no session to ask on and needs the
+  terminal worker ceiling at YOLO.
 - A host that predates the command grant refuses an invitation or a toggle
   that carries it (`host_invitation`, `command_access`, `pair_device` with
   `commands`), so it is never silently narrowed to an invitation without it.

@@ -966,7 +966,15 @@ A host link can also let the linking host's agents run commands on the receiving
 
 On the machine that will run the commands, make the invitation with `ox host pair --commands`, adding `--worker-host` to allow workers too. In Desktop or on the phone, choose **Another OX host** under **Remote access** or **Paired devices** and turn on **Run commands**. On the other host, paste the invitation into **Add host** or **Worker host links**. Its desktop pairs as a device, as with any host invitation. A device can make this invitation, or turn the grant on later, only while it has terminal access on the receiving host.
 
-Once granted, it works like a saved SSH key. Agents on the linking host call `open_ox_shell`, `send_ox_shell`, `read_ox_shell`, `close_ox_shell` and `list_ox_shells`. `list_ox_hosts` shows `grant.may_run_commands` for each link. Each shell is an interactive login shell running as the receiving host's user, with no further prompt there. **Confirm before starting remote terminals** applies to people's devices, not to this grant. Because the commands run outside the calling session's sandbox, the calling session must be in YOLO mode. A terminal agent (`ox claude`, `ox codex`) counts as YOLO only when **Settings → Terminal worker permission ceiling** is YOLO.
+Once granted, it works like a saved SSH key. Agents on the linking host call `open_ox_shell`, `send_ox_shell`, `read_ox_shell`, `close_ox_shell` and `list_ox_shells`. `list_ox_hosts` shows `grant.may_run_commands` for each link. Each shell is an interactive login shell running as the receiving host's user, with no further prompt there. **Confirm before starting remote terminals** applies to people's devices, not to this grant. Because the commands run outside the calling session's permission mode, the sending host decides per session:
+
+- A session in YOLO runs them without asking.
+- Otherwise, the operator can allow them for the session: **Allow commands on linked hosts** in the session's permissions menu on Desktop or its permission sheet on OX Mobile (**Ask before commands on linked hosts** turns it off). It lasts until it is turned off, the session ends, or 12 hours pass, and covers the workers the session starts, like the session's YOLO grant for workers.
+- Without that, each call asks the operator on the session, in OX Desktop and on paired phones: **Run commands on *host*?** with **Allow once** (this call, and the shell it opens until that shell closes), **Allow for this session** (turns the switch on) or **Decline** (the call fails with an error saying the operator declined). The call waits up to 40 seconds; after that the agent is told the request is still open and calls again once the operator answers, and an Allow once given then lets the next call through.
+- A session in an auto or classifier mode asks like any mode below YOLO: the harness's classifier reviews the tool call, but not the commands the shell then runs on the other host.
+- A terminal agent (`ox claude`, `ox codex`) has no session on the host to ask on. It may use the tools only when **Settings → Terminal worker permission ceiling** is YOLO.
+
+The receiving host's grant is separate and unchanged: once it allows commands for the link, it asks nothing.
 
 Limits on the receiving host:
 
