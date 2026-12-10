@@ -2773,4 +2773,45 @@ mod session_change_tests {
             .unwrap();
         assert_eq!(sent.lock().unwrap().len(), 3);
     }
+
+    #[test]
+    fn a_page_request_that_could_not_be_sent_is_asked_again() {
+        use crate::actions::Action;
+        let (store, scope) = long_lead(30);
+        let state = store.host_snapshot(&scope);
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = sent.clone();
+        let full = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let queue = full.clone();
+        let mut replica = Store::remote_client(
+            crate::store::Profile {
+                project: "/test".into(),
+                route: crate::runtime::Route::CODEX_SUBSCRIPTION,
+                provider: "openai".into(),
+            },
+            move |action, _| {
+                if matches!(action, Action::ReadItems(..))
+                    && queue.load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    return Err(std::io::Error::other("The send queue is full"));
+                }
+                log.lock().unwrap().push(action);
+                Ok("sent".into())
+            },
+        );
+        apply_remote(
+            &mut replica,
+            vec![Change::Transcript {
+                thread: "lead".into(),
+                timeline: crate::host_protocol::slim::tail(&state.transcripts["lead"]),
+            }],
+        );
+        assert!(replica.dispatch(Action::LoadOlder("lead".into())).is_err());
+        full.store(false, std::sync::atomic::Ordering::SeqCst);
+        replica.dispatch(Action::LoadOlder("lead".into())).unwrap();
+        assert!(matches!(
+            sent.lock().unwrap().as_slice(),
+            [Action::ReadItems(id, Some(_))] if id == "lead"
+        ));
+    }
 }

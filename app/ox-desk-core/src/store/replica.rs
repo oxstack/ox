@@ -506,7 +506,13 @@ impl Store {
             .first_key()
             .map(|key| (key.turn.clone(), key.item.clone()));
         t.host_paging = true;
-        self.forward(Action::ReadItems(id.to_owned(), before))?;
+        if let Err(error) = self.forward(Action::ReadItems(id.to_owned(), before)) {
+            // Nothing was sent: the next request asks again.
+            if let Some(t) = self.transcripts.get_mut(id) {
+                t.host_paging = false;
+            }
+            return Err(error);
+        }
         Ok(true)
     }
     pub(crate) fn dispatch_remote(&mut self, action: Action) -> io::Result<Effect> {

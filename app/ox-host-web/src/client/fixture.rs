@@ -1411,6 +1411,12 @@ fn native_continuity_terminal() {
         &mut stream,
         json!({"type":"subscribe","scope":wire_scope,"terminal":false,"after":null}),
     );
+    // A snapshot carries no items: ask for the thread's, as a client opening it does.
+    send(
+        &mut stream,
+        json!({"type":"act","id":"read-items","scope":wire_scope,"approval":null,
+               "action":{"read_items":[thread,null]}}),
+    );
     let mut texts: BTreeMap<(String, String), String> = BTreeMap::new();
     let sendable = |frame: &Value| {
         session_rows(frame, &wire_scope).into_iter().any(|row| {
@@ -1703,7 +1709,7 @@ fn collect_stream_text(
                 insert(texts, item);
             }
         }
-        Some("items") => {
+        Some("items" | "revised") => {
             for item in change["items"].as_array().into_iter().flatten() {
                 insert(texts, item);
             }
