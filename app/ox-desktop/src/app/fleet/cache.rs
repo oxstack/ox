@@ -19,15 +19,14 @@ pub(super) struct Snapshot {
     info: Option<HostInfo>,
     /// A directory saved by an earlier release, with its plain route list, is
     /// dropped; the rows still show until the host answers again.
-    #[serde(default, deserialize_with = "lenient")]
+    #[serde(
+        default,
+        deserialize_with = "ox_desk_core::host_protocol::saved_directory"
+    )]
     directory: Option<ProjectDirectory>,
     rows: Vec<Row>,
     #[serde(default)]
     lineage: Vec<(Scope, String, Lineage)>,
-}
-
-fn lenient<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<ProjectDirectory>, D::Error> {
-    Ok(serde_json::from_value(serde_json::Value::deserialize(d)?).ok())
 }
 
 impl Snapshot {

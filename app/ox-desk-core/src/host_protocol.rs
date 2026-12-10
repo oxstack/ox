@@ -443,6 +443,14 @@ pub struct ProjectCheckout {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repository: Option<String>,
 }
+/// Read a directory a client saved to disk, or `None` when an earlier release
+/// saved it in a format this one no longer reads, such as a plain route list.
+pub fn saved_directory<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<ProjectDirectory>, D::Error> {
+    Ok(serde_json::from_value(Value::deserialize(d)?).ok())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ProjectDirectory {
