@@ -269,6 +269,7 @@ mod tests {
                 capabilities: Vec::new(),
                 sessions: Vec::new(),
                 asks: vec![AskView {
+                    changes: Vec::new(),
                     command: Some(command.clone()),
                     id: ask.clone(),
                     token: "live-incarnation".into(),

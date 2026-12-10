@@ -425,8 +425,32 @@ impl Store {
                 // Core does not know workers; the host decorates a held row.
                 held_for_parent: false,
                 lock_screen: a.lock_screen(),
+                changes: self.ask_file_changes(a),
             })
             .collect()
+    }
+    /// The file changes of the item an ask names, from this store's own transcript.
+    fn ask_file_changes(&self, a: &crate::asks::Ask) -> Vec<AskChange> {
+        let (Some(thread), Some(turn), Some(item)) = (&a.thread, &a.turn, &a.item) else {
+            return Vec::new();
+        };
+        let key = crate::transcript::ItemKey {
+            turn: turn.clone(),
+            item: item.clone(),
+        };
+        match self.transcript(thread).and_then(|t| t.entry(&key)) {
+            Some(Entry {
+                item: Item::FileChange { changes, .. },
+                ..
+            }) => changes
+                .iter()
+                .map(|c| AskChange {
+                    path: c.path.clone(),
+                    diff: c.diff.to_string(),
+                })
+                .collect(),
+            _ => Vec::new(),
+        }
     }
     fn session_view(&self, r: &ThreadRow) -> SessionView {
         if self.is_opencode() {
@@ -677,6 +701,7 @@ impl Store {
                         || a.questions != b.questions
                         || a.detail != b.detail
                         || a.lock_screen != b.lock_screen
+                        || a.changes != b.changes
                 })
             {
                 for ask in &asks {
@@ -831,7 +856,7 @@ impl Store {
                         }
                     }
                 }
-                push_items(&mut out, id, revised, items);
+                push_items(&mut out, id, revised, items, previous);
                 continue;
             }
             let mut count = prior_items;
@@ -881,7 +906,7 @@ impl Store {
                     timeline,
                 });
             } else {
-                push_items(&mut out, id, revised, items);
+                push_items(&mut out, id, revised, items, previous);
             }
         }
         Ok(out)
@@ -910,12 +935,22 @@ impl Store {
 }
 
 /// The changes for items sent before and for items new to clients, when there are any.
+/// More new items than a tail holds (a history read into a thread opened empty) go out
+/// as the whole timeline `now`, which a client is sent as its tail.
 fn push_items(
     out: &mut Vec<Change>,
     thread: &str,
     revised: Vec<TimelineItem>,
     items: Vec<TimelineItem>,
+    now: &Timeline,
 ) {
+    if items.len() > TAIL_ITEMS {
+        out.push(Change::Transcript {
+            thread: thread.to_owned(),
+            timeline: now.clone(),
+        });
+        return;
+    }
     if !revised.is_empty() {
         out.push(Change::Revised {
             thread: thread.to_owned(),
@@ -1049,6 +1084,7 @@ fn session_changes(old: &[SessionView], new: &[SessionView]) -> Vec<Change> {
 #[cfg(test)]
 mod session_change_tests {
     use super::*;
+    use crate::actions::Action;
 
     fn row(id: &str, title: &str) -> SessionView {
         SessionView {
@@ -1335,13 +1371,14 @@ mod session_change_tests {
             items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
             ["tool-1", "tool-2"]
         );
-        // More items than are listed: everything is compared, and nothing is lost.
-        for n in 0..200 {
+        // More items than are listed, fewer than a tail: everything is compared, and
+        // nothing is lost.
+        for n in 0..90 {
             t(&mut store).observe_item("b".into(), format!("m{n}"), say("x"), true, None);
         }
         let changes = check(&mut store, &mut state, "many items");
         assert!(
-            matches!(changes.as_slice(), [Change::Items { items, .. }] if items.len() == 200),
+            matches!(changes.as_slice(), [Change::Items { items, .. }] if items.len() == 90),
             "{changes:?}"
         );
         // An earlier page, then a reply: listed changes resume after it.
@@ -1354,12 +1391,7 @@ mod session_change_tests {
             None,
             0,
         );
-        t(&mut store).observe_delta(
-            "b".into(),
-            "m199".into(),
-            DeltaTarget::Agent,
-            " more".into(),
-        );
+        t(&mut store).observe_delta("b".into(), "m89".into(), DeltaTarget::Agent, " more".into());
         let changes = check(&mut store, &mut state, "an earlier page");
         assert!(
             matches!(
@@ -1370,7 +1402,7 @@ mod session_change_tests {
         );
         t(&mut store).observe_delta(
             "b".into(),
-            "m199".into(),
+            "m89".into(),
             DeltaTarget::Agent,
             " again".into(),
         );
@@ -2012,6 +2044,7 @@ mod session_change_tests {
     #[test]
     fn approval_and_question_details_name_what_is_asked() {
         let mut ask = AskView {
+            changes: Vec::new(),
             command: Some(crate::asks::CommandApproval {
                 command: "cargo test --locked".into(),
                 cwd: None,
@@ -2741,6 +2774,68 @@ mod session_change_tests {
         assert!(sent * 100 < whole * 15, "sent {sent} of {whole}");
     }
 
+    #[test]
+    fn a_codex_thread_read_into_an_empty_timeline_goes_out_as_its_tail() {
+        let (mut store, scope) = lead_store();
+        let mut state = store.host_snapshot(&scope);
+        let project = |store: &mut Store, state: &mut ScopeState| {
+            let mut changed = Changed::default();
+            changed.transcript("fresh");
+            let mut changes = store
+                .host_project_rows(&changed, state, |_| Ok::<_, std::convert::Infallible>(()))
+                .unwrap();
+            changes
+                .iter_mut()
+                .for_each(crate::host_protocol::slim::wire);
+            changes
+        };
+        // Opening the thread: Codex is asked to read it, and the thread shows loading.
+        store.mark_loading("fresh");
+        let opened = project(&mut store, &mut state);
+        assert!(
+            matches!(opened.as_slice(), [Change::Transcript { timeline, .. }] if timeline.items.is_empty()),
+            "{opened:?}"
+        );
+        // The read's history fills it.
+        let items: Vec<_> = (0..300)
+            .map(|n| json!({"id":format!("reply-{n}"),"type":"agentMessage","text":format!("Reply {n}")}))
+            .collect();
+        let page = serde_json::from_value(
+            json!({"data":[{"id":"turn","status":"completed","items":items}]}),
+        )
+        .unwrap();
+        store.history_page("fresh", page);
+        let read = project(&mut store, &mut state);
+        let sent: Vec<_> = read
+            .iter()
+            .filter(|c| !matches!(c, Change::TimelineState { .. }))
+            .collect();
+        let [Change::Transcript { timeline, .. }] = sent.as_slice() else {
+            panic!("expected the thread's tail, got {read:?}");
+        };
+        assert_eq!(timeline.items.len(), TAIL_ITEMS);
+        assert_eq!(timeline.hidden, 300 - TAIL_ITEMS);
+        assert_eq!(timeline.items[0].id, "reply-200");
+        assert_eq!(state.transcripts["fresh"].items.len(), 300);
+        // A reply after that is an item again.
+        store.transcripts.get_mut("fresh").unwrap().observe_item(
+            "turn".into(),
+            "reply-300".into(),
+            Item::AgentMessage {
+                text: "More".into(),
+                is_update: false,
+            },
+            true,
+            None,
+        );
+        let next = project(&mut store, &mut state);
+        assert!(
+            next.iter()
+                .any(|c| matches!(c, Change::Items { items, .. } if items.len() == 1)),
+            "{next:?}"
+        );
+    }
+
     /// A replica store that asked the host for `thread` and holds its tail.
     fn replica_with(state: &ScopeState, thread: &str) -> Store {
         use crate::runtime::Route;
@@ -2842,6 +2937,145 @@ mod session_change_tests {
             .dispatch(crate::actions::Action::SelectThread("lead".into()))
             .unwrap();
         assert_eq!(sent.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn an_approval_carries_the_diff_to_a_client_that_did_not_open_its_thread() {
+        use crate::{asks::Ask, runtime::RequestId, transcript::item::FileChange};
+        let (mut store, scope) = lead_store();
+        store.transcripts.get_mut("lead").unwrap().observe_item(
+            "turn".into(),
+            "edit".into(),
+            Item::FileChange {
+                status: "inProgress".into(),
+                changes: vec![FileChange::new("a.rs", "@@ -1 +1 @@\n-a\n+b\n")],
+            },
+            false,
+            None,
+        );
+        store.asks.push(Ask {
+            reply_as_message: false,
+            elicit_fields: Vec::new(),
+            command: None,
+            id: RequestId::Number(3),
+            thread: Some("lead".into()),
+            turn: Some("turn".into()),
+            item: Some("edit".into()),
+            title: "Apply file changes".into(),
+            detail: String::new(),
+            questions: vec![],
+            decisions: vec![],
+            lock_screen: None,
+        });
+        let state = store.host_snapshot(&scope);
+        let expected = store.ask_preview(&store.asks()[0]).unwrap();
+        assert!(expected.contains("+b"), "{expected}");
+        // A client that never read the thread's items.
+        let mut replica = Store::remote_client(
+            crate::store::Profile {
+                project: "/test".into(),
+                route: crate::runtime::Route::CODEX_SUBSCRIPTION,
+                provider: "openai".into(),
+            },
+            |_, _| Ok("sent".into()),
+        );
+        apply_remote(&mut replica, vec![Change::Asks { asks: state.asks }]);
+        assert!(replica.transcript("lead").is_none());
+        let ask = &replica.asks()[0];
+        assert_eq!(replica.ask_preview(ask), Some(expected));
+    }
+
+    /// What a replica sent, with the ID of each request.
+    type Requests = std::sync::Arc<std::sync::Mutex<Vec<(String, Action)>>>;
+    /// A replica that logs what it sends, each request with its own ID, holding the
+    /// tail of `thread`.
+    fn logging_replica(state: &ScopeState, thread: &str) -> (Store, Requests) {
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = sent.clone();
+        let mut replica = Store::remote_client(
+            crate::store::Profile {
+                project: "/test".into(),
+                route: crate::runtime::Route::CODEX_SUBSCRIPTION,
+                provider: "openai".into(),
+            },
+            move |action, _| {
+                let mut log = log.lock().unwrap();
+                let id = format!("request-{}", log.len());
+                log.push((id.clone(), action));
+                Ok(id)
+            },
+        );
+        apply_remote(
+            &mut replica,
+            vec![Change::Transcript {
+                thread: thread.into(),
+                timeline: crate::host_protocol::slim::tail(&state.transcripts[thread]),
+            }],
+        );
+        (replica, sent)
+    }
+
+    #[test]
+    fn load_older_reads_each_page_from_the_host_back_to_the_whole_history() {
+        let (store, scope) = long_lead(30);
+        let state = store.host_snapshot(&scope);
+        let (mut replica, sent) = logging_replica(&state, "lead");
+        let mut pages = 0;
+        while replica.transcript("lead").unwrap().has_older() {
+            replica.dispatch(Action::LoadOlder("lead".into())).unwrap();
+            assert!(replica.transcript("lead").unwrap().is_paging());
+            // Asking again while the page is on its way sends nothing more.
+            replica.dispatch(Action::LoadOlder("lead".into())).unwrap();
+            let (request, Action::ReadItems(thread, Some((turn, id)))) =
+                sent.lock().unwrap().last().cloned().unwrap()
+            else {
+                panic!("expected a page request")
+            };
+            assert_eq!(sent.lock().unwrap().len(), pages + 1);
+            assert_eq!(thread, "lead");
+            // What the host's engine answers: the page, then the acknowledgement.
+            let (items, hidden) =
+                crate::host_protocol::slim::page_before(&state.transcripts["lead"], &turn, &id)
+                    .unwrap();
+            apply_remote(
+                &mut replica,
+                vec![Change::Older {
+                    thread,
+                    items,
+                    hidden,
+                }],
+            );
+            replica.apply_host(Server::Ack { id: request }).unwrap();
+            assert!(!replica.transcript("lead").unwrap().is_paging());
+            pages += 1;
+        }
+        assert_eq!(pages, 3);
+        assert_eq!(
+            shown(replica.transcript("lead").unwrap()),
+            shown(store.transcripts.get("lead").unwrap())
+        );
+    }
+
+    #[test]
+    fn a_page_request_the_host_answers_without_a_page_can_be_asked_again() {
+        let (store, scope) = long_lead(30);
+        let state = store.host_snapshot(&scope);
+        let (mut replica, sent) = logging_replica(&state, "lead");
+        for answer in ["ack", "error"] {
+            replica.dispatch(Action::LoadOlder("lead".into())).unwrap();
+            let (request, _) = sent.lock().unwrap().last().cloned().unwrap();
+            // The host closed the route and no longer holds the items, or refused.
+            let reply = match answer {
+                "ack" => Server::Ack { id: request },
+                _ => Server::Error {
+                    id: Some(request),
+                    message: "refused".into(),
+                },
+            };
+            replica.apply_host(reply).unwrap();
+            assert!(!replica.transcript("lead").unwrap().is_paging(), "{answer}");
+        }
+        assert_eq!(sent.lock().unwrap().len(), 2);
     }
 
     #[test]

@@ -15,7 +15,6 @@ use gpui_component::{
 };
 use ox_desk_core::actions::Action as DeskAction;
 use ox_desk_core::runtime::{RequestId, Runtime};
-use ox_desk_core::{transcript::ItemKey, transcript::item::Item};
 
 pub(super) struct AnswerField {
     input: Entity<InputState>,
@@ -152,30 +151,7 @@ impl Workbench {
             .find(|t| t.id == owner)
             .map(|t| t.title())
             .unwrap_or(owner);
-        let detail = match (ask.thread.as_ref(), ask.turn.as_ref(), ask.item.as_ref()) {
-            (Some(thread), Some(turn), Some(item)) => store
-                .transcript(thread)
-                .and_then(|t| {
-                    t.entry(&ItemKey {
-                        turn: turn.clone(),
-                        item: item.clone(),
-                    })
-                })
-                .and_then(|e| match &e.item {
-                    Item::FileChange { changes, .. } => Some(
-                        changes
-                            .iter()
-                            .map(|c| format!("{}\n{}", c.path, c.diff))
-                            .collect::<Vec<_>>()
-                            .join("\n"),
-                    ),
-                    Item::CommandExecution { command, .. } if !ask.detail.contains(command) => {
-                        Some(command.clone())
-                    }
-                    _ => None,
-                }),
-            _ => None,
-        };
+        let detail = store.ask_preview(ask);
 
         // Code the person is asked to approve: the resolved command or diff, then the request detail.
         let detail = detail.or_else(|| {

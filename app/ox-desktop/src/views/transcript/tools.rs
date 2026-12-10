@@ -238,7 +238,12 @@ impl Workbench {
             } else {
                 "No matches".into()
             };
-            if direction != 0 && !query.trim().is_empty() && t.has_older() && !t.is_loading() {
+            if direction != 0
+                && !query.trim().is_empty()
+                && t.has_older()
+                && !t.is_loading()
+                && !t.is_paging()
+            {
                 find.paging = true;
                 self.action(cx, ox_desk_core::actions::Action::LoadOlder(id.to_owned()));
             }

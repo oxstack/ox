@@ -24,6 +24,10 @@ pub struct Remote {
     tokens: HashMap<RequestId, String>,
     /// In-flight ask answers keyed by ask `RequestId`, storing `(ask_token, receipt_id)`.
     answering_asks: HashMap<RequestId, (String, String)>,
+    /// The file changes each ask would apply, as the host sent them.
+    pub(super) ask_changes: HashMap<RequestId, Vec<crate::host_protocol::AskChange>>,
+    /// Page requests in flight, by request ID, to the thread they page.
+    paging: HashMap<String, String>,
     pub(super) routes: HashMap<String, Route>,
     pub(super) access: HashMap<String, Access>,
     /// The mode a saved session will resume in, published by the host before
@@ -70,6 +74,8 @@ struct PendingInput {
     owner: Option<String>,
     draft: Option<compose::Draft>,
     seen: usize,
+    /// The last item of the owner's transcript when it was sent.
+    after: Option<crate::transcript::ItemKey>,
     acknowledged: bool,
 }
 
@@ -81,6 +87,7 @@ struct Unconfirmed {
     text: String,
     images: Vec<crate::mentions::ImageInput>,
     seen: usize,
+    after: Option<crate::transcript::ItemKey>,
 }
 
 impl Unconfirmed {
@@ -143,6 +150,8 @@ impl Store {
             caps: HashMap::new(),
             tokens: HashMap::new(),
             answering_asks: HashMap::new(),
+            ask_changes: HashMap::new(),
+            paging: HashMap::new(),
             routes: HashMap::new(),
             access: HashMap::new(),
             resume_access: HashMap::new(),
@@ -360,19 +369,19 @@ impl Store {
         } else {
             None
         };
-        let seen = draft
-            .as_ref()
-            .zip(owner.as_deref().and_then(|o| self.transcripts.get(o)))
-            .map_or(0, |(d, t)| {
-                let (text, attachments) = d.signature();
-                t.user_messages(&text, &attachments)
-            });
+        let held = owner.as_deref().and_then(|o| self.transcripts.get(o));
+        let seen = draft.as_ref().zip(held).map_or(0, |(d, t)| {
+            let (text, attachments) = d.signature();
+            t.user_messages(&text, &attachments)
+        });
+        let after = held.and_then(Transcript::last_key);
         self.remote_mut().pending.insert(
             id.clone(),
             PendingInput {
                 owner,
                 draft,
                 seen,
+                after,
                 acknowledged: false,
             },
         );
@@ -536,6 +545,45 @@ impl Store {
         }
         Ok(())
     }
+    /// A new connection resumed this replica's subscription without a snapshot. Requests
+    /// for items sent on the old connection get no answer: ask again for the open
+    /// thread's items, and let page requests be made again.
+    pub fn resumed(&mut self) {
+        if self.remote().is_none() {
+            return;
+        }
+        let paging: Vec<_> = self
+            .remote_mut()
+            .paging
+            .drain()
+            .map(|(_, thread)| thread)
+            .collect();
+        for thread in paging {
+            if let Some(t) = self.transcripts.get_mut(&thread) {
+                t.host_paging = false;
+                self.changed.transcript(&thread);
+            }
+        }
+        if let Some(id) = self.selected.clone()
+            && !self.transcripts.get(&id).is_some_and(|t| t.host_based)
+        {
+            self.read_items(&id);
+        }
+    }
+    /// The host answered a page request: with the page, which came before this, or
+    /// without one (it no longer holds the thread's items, or refused). Either way
+    /// the next request may ask again.
+    fn page_answered(&mut self, request: &str) {
+        let Some(thread) = self.remote_mut().paging.remove(request) else {
+            return;
+        };
+        if let Some(t) = self.transcripts.get_mut(&thread)
+            && t.host_paging
+        {
+            t.host_paging = false;
+            self.changed.transcript(&thread);
+        }
+    }
     /// The thread's transcript, once the host sent its timeline.
     fn based(&mut self, thread: &str) -> Option<&mut Transcript> {
         self.transcripts.get_mut(thread).filter(|t| t.host_based)
@@ -553,14 +601,19 @@ impl Store {
             .first_key()
             .map(|key| (key.turn.clone(), key.item.clone()));
         t.host_paging = true;
-        if let Err(error) = self.forward(Action::ReadItems(id.to_owned(), before)) {
-            // Nothing was sent: the next request asks again.
-            if let Some(t) = self.transcripts.get_mut(id) {
-                t.host_paging = false;
+        match self.forward_id(Action::ReadItems(id.to_owned(), before)) {
+            Ok(request) => {
+                self.remote_mut().paging.insert(request, id.to_owned());
+                Ok(true)
             }
-            return Err(error);
+            Err(error) => {
+                // Nothing was sent: the next request asks again.
+                if let Some(t) = self.transcripts.get_mut(id) {
+                    t.host_paging = false;
+                }
+                Err(error)
+            }
         }
-        Ok(true)
     }
     pub(crate) fn dispatch_remote(&mut self, action: Action) -> io::Result<Effect> {
         match action {
@@ -782,6 +835,7 @@ impl Store {
                 self.reconcile_unconfirmed();
             }
             Server::Ack { id } => {
+                self.page_answered(&id);
                 if let Some(thread) = self.remote_mut().unconfirmed_options.remove(&id) {
                     self.changed.transcript(&thread);
                 }
@@ -804,6 +858,9 @@ impl Store {
                 }
             }
             Server::Error { id, message } => {
+                if let Some(id) = &id {
+                    self.page_answered(id);
+                }
                 let error_id = id.clone();
                 if let Some(ref error_id) = error_id {
                     let remote = self.remote_mut();
@@ -891,6 +948,7 @@ impl Store {
                 text,
                 images,
                 seen: input.seen,
+                after: input.after,
             });
             restored_pending = true;
         }
@@ -935,11 +993,22 @@ impl Store {
             // A pasted image cannot be told from another one of the same kind in the
             // transcript: that is not proof this message arrived, so it stays.
             let (text, attachments) = draft.signature();
-            let delivered = attachments.iter().all(Option::is_some)
-                && u.owner
-                    .as_deref()
-                    .and_then(|o| self.transcripts.get(o))
-                    .is_some_and(|t| t.is_ready() && t.user_messages(&text, &attachments) > u.seen);
+            let delivered =
+                attachments.iter().all(Option::is_some)
+                    && u.owner
+                        .as_deref()
+                        .and_then(|o| self.transcripts.get(o))
+                        .is_some_and(|t| {
+                            // Only a copy after the last item held at send time is this
+                            // send arriving; the count is for a thread that held nothing.
+                            t.is_ready()
+                                && match u.after.as_ref().and_then(|mark| {
+                                    t.user_messages_after(mark, &text, &attachments)
+                                }) {
+                                    Some(after) => after > 0,
+                                    None => t.user_messages(&text, &attachments) > u.seen,
+                                }
+                        });
             if delivered {
                 self.drafts.remove(&u.owner);
                 self.notice = None;
@@ -1117,10 +1186,15 @@ impl Store {
                     self.catalog_revision += 1;
                 }
                 self.remote_mut().tokens.clear();
+                self.remote_mut().ask_changes.clear();
                 self.asks = asks
                     .into_iter()
                     .map(|v| {
-                        self.remote_mut().tokens.insert(v.id.clone(), v.token);
+                        let remote = self.remote_mut();
+                        remote.tokens.insert(v.id.clone(), v.token);
+                        if !v.changes.is_empty() {
+                            remote.ask_changes.insert(v.id.clone(), v.changes);
+                        }
                         let questions = v.questions;
                         let decisions = v
                             .choices
@@ -1671,6 +1745,7 @@ mod local_command_tests {
         store
             .apply_change(Change::Asks {
                 asks: vec![AskView {
+                    changes: Vec::new(),
                     id: RequestId::Text("ox-yolo-9".into()),
                     token: "t".into(),
                     thread: Some("t".into()),
@@ -1723,6 +1798,7 @@ mod local_command_tests {
             },
         );
         let mut view = AskView {
+            changes: Vec::new(),
             id: id.clone(),
             token: "new-ask".into(),
             thread: Some("t".into()),
@@ -1779,6 +1855,7 @@ mod local_command_tests {
             deny: 1,
         };
         let mut view = AskView {
+            changes: Vec::new(),
             command: None,
             id: RequestId::Number(1),
             token: "t".into(),
@@ -2552,6 +2629,7 @@ mod local_command_tests {
             text: "Run the tests".into(),
             images: vec![],
             seen: 0,
+            after: None,
         });
         let mut store = Store::remote_client(profile(), |_, _| Ok("id".into()));
         store.restore_replica_drafts(drafts);
@@ -2593,6 +2671,63 @@ mod local_command_tests {
                 thread: "lead".into(),
                 items: vec![user("now", "Run the tests")],
             }]))
+            .unwrap();
+        assert_eq!(store.draft(Some("lead")), "");
+    }
+
+    #[test]
+    fn a_send_that_arrived_is_recognised_in_a_shorter_window_after_reconnecting() {
+        use crate::host_protocol::{Timeline, TimelineItem};
+        let user = |id: &str, text: &str| TimelineItem {
+            turn: id.into(),
+            id: id.into(),
+            role: "user".into(),
+            text: String::new(),
+            detail: serde_json::json!({"UserMessage":{"content":[{"text":text,"path":null}]}}),
+            revision: 1,
+        };
+        // Sent after "last" while the client held two earlier copies of the same words.
+        let mut parked = Store::remote_client(profile(), |_, _| Ok("id".into()));
+        parked.edit(Some("lead"), "continue".into());
+        let mut drafts = parked.take_replica_drafts().unwrap();
+        drafts.unconfirmed.push(Unconfirmed {
+            request: "lost".into(),
+            owner: Some("lead".into()),
+            text: "continue".into(),
+            images: vec![],
+            seen: 2,
+            after: Some(crate::transcript::ItemKey {
+                turn: "last".into(),
+                item: "last".into(),
+            }),
+        });
+        let mut store = Store::remote_client(profile(), |_, _| Ok("id".into()));
+        store.restore_replica_drafts(drafts);
+        // The new connection's tail holds one of the earlier copies, the mark, and the send.
+        store
+            .apply_host(Server::Delta {
+                cursor: crate::host_protocol::Cursor {
+                    epoch: "e".into(),
+                    seq: 1,
+                },
+                scope: crate::host_protocol::Scope {
+                    project: profile().project,
+                    route: profile().route,
+                },
+                changes: vec![Change::Transcript {
+                    thread: "lead".into(),
+                    timeline: Timeline {
+                        items: vec![
+                            user("earlier", "continue"),
+                            user("last", "Something else"),
+                            user("sent", "continue"),
+                        ],
+                        detail: serde_json::json!({"ready":true}),
+                        hidden: 40,
+                        synced: Default::default(),
+                    },
+                }],
+            })
             .unwrap();
         assert_eq!(store.draft(Some("lead")), "");
     }
@@ -3102,6 +3237,7 @@ mod local_command_tests {
             route: profile().route,
         };
         let ask_view = |token: &str| crate::host_protocol::AskView {
+            changes: Vec::new(),
             id: ask_id.clone(),
             token: token.into(),
             thread: Some("t00000".into()),

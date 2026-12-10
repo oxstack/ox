@@ -191,6 +191,7 @@ mod tests {
 
     fn ask(thread: Option<&str>) -> AskView {
         AskView {
+            changes: Vec::new(),
             command: None,
             id: RequestId::Number(1),
             token: "token".into(),

@@ -1111,6 +1111,17 @@ pub struct AskView {
     /// every approval that is not the stock two-decision form.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lock_screen: Option<LockScreenDecisions>,
+    /// The file changes the request would apply, from the item it names, so a
+    /// client that was not sent that thread's items can show them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changes: Vec<AskChange>,
+}
+/// One file of the changes an approval request would apply.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct AskChange {
+    pub path: String,
+    pub diff: String,
 }
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -1806,6 +1817,7 @@ mod project_discovery_tests {
     #[test]
     fn an_ask_lock_screen_pair_is_omitted_when_absent_and_read_when_present() {
         let view = AskView {
+            changes: Vec::new(),
             command: None,
             id: RequestId::Number(1),
             token: "t".into(),

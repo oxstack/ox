@@ -447,6 +447,7 @@ impl Workbench {
         if let Some(find) = &mut view.find
             && find.paging
             && !transcript.is_loading()
+            && !transcript.is_paging()
         {
             find.paging = false;
             let owner = id.clone();

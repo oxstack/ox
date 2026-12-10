@@ -1910,6 +1910,7 @@ mod tests {
         let question_id = RequestId::Text("q-1".into());
         let asks = vec![
             AskView {
+                changes: Vec::new(),
                 id: approval_id.clone(),
                 token: "tok-perm".into(),
                 thread: Some("thread".into()),
@@ -1925,6 +1926,7 @@ mod tests {
                 held_for_parent: false,
             },
             AskView {
+                changes: Vec::new(),
                 id: question_id.clone(),
                 token: "tok-q".into(),
                 thread: Some("thread".into()),

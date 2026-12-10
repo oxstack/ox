@@ -91,7 +91,7 @@ impl LinkEvent {
     pub fn unblocks_interaction(&self) -> bool {
         if let Self::Host(frame) = self {
             use crate::host_protocol::{Change, Server};
-            return !matches!(frame.as_ref(),Server::Delta{changes,..} if changes.iter().all(|c| matches!(c,Change::Append{..}|Change::Items{..}|Change::TimelineState{..})));
+            return !matches!(frame.as_ref(),Server::Delta{changes,..} if changes.iter().all(|c| matches!(c,Change::Append{..}|Change::Items{..}|Change::Revised{..}|Change::TimelineState{..})));
         }
         if let Self::Antigravity(event) = self {
             return event.unblocks();

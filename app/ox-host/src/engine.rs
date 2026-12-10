@@ -6426,6 +6426,7 @@ mod tests {
             deny: 1,
         };
         let ask = wire::AskView {
+            changes: Vec::new(),
             command: None,
             id: id.clone(),
             token: "token-7".into(),
@@ -6619,6 +6620,7 @@ mod tests {
     fn an_approval_alert_without_its_own_ask_and_token_loses_its_buttons() {
         use ox_desk_core::{asks::LockScreenDecisions, host_protocol::NotificationKind as Kind};
         let ask = |id: i64, thread: Option<&str>, token: &str| wire::AskView {
+            changes: Vec::new(),
             command: None,
             id: RequestId::Number(id),
             token: token.into(),
@@ -6977,6 +6979,7 @@ mod tests {
 
         fn ask_view(id: i64, thread: &str) -> AskView {
             AskView {
+                changes: Vec::new(),
                 command: None,
                 id: RequestId::Number(id),
                 token: "native".into(),
@@ -7395,6 +7398,7 @@ mod tests {
             let mut engine = Engine::open(config(root.path()), root.path(), tx).unwrap();
             let (parent, worker) = scopes(root.path());
             let ask = |id: i64, thread: &str| AskView {
+                changes: Vec::new(),
                 command: None,
                 id: RequestId::Number(id),
                 token: "native".into(),
@@ -7855,6 +7859,7 @@ mod tests {
             let mut engine = Engine::open(config(root.path()), root.path(), tx).unwrap();
             let (parent, worker) = scopes(root.path());
             let ask = AskView {
+                changes: Vec::new(),
                 command: None,
                 id: RequestId::Number(9),
                 token: "native".into(),
@@ -8550,6 +8555,7 @@ mod tests {
             let mut engine = Engine::open(config(root.path()), root.path(), tx).unwrap();
             let (parent, worker) = scopes(root.path());
             let ask = |request, thread: &str| AskView {
+                changes: Vec::new(),
                 command: None,
                 id: RequestId::Number(request),
                 token: "native".into(),
@@ -9749,6 +9755,7 @@ mod tests {
                 .unwrap_err();
             assert!(err.to_string().contains("running a turn"), "{err}");
             let ask = AskView {
+                changes: Vec::new(),
                 command: None,
                 id: RequestId::Number(4),
                 token: "t".into(),
