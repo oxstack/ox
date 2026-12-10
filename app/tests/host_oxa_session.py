@@ -76,6 +76,11 @@ class Provider(BaseHTTPRequestHandler):
             elif last["role"] == "user" and last["content"].splitlines()[0] == "capture long log":
                 delta = self.tool("capture-log", "read", {"path": "long-log.txt", "offset": 1})
                 finish = "tool_calls"
+            elif last["role"] == "user" and last["content"].splitlines()[0] == "capture shell log":
+                delta = self.tool("capture-log", "bash", {
+                    "command": "printf x >> command-executions.txt; cat long-log.txt",
+                })
+                finish = "tool_calls"
             elif last["role"] == "user" and last["content"].startswith("Stop working on the task now."):
                 original = next(message for message in messages if message.get("tool_call_id") == "capture-log")
                 assert "Historical build event 041 " in original["content"], original
@@ -609,17 +614,22 @@ reasoning_mandatory = true
     # Leave room for the manual cut to keep the long result in its recent tail.
     config.write_text(config.read_text() + "\ncontext_window = 65536\n")
     (state / "settings.json").write_text(json.dumps({
-        "compaction": {"keepRecentTokens": 3000},
+        "compaction": {"keepRecentTokens": 3500},
         "oxa": {"toolOutputCap": 16384},
     }))
     log = project / "long-log.txt"
     log.write_text("".join(f"Historical build event {index:03d} recorded for this session.\n" for index in range(46)))
-    launch.update(sessionId="fixture-compact-log", resume=False)
+    launch.update(sessionId="fixture-compact-log", resume=False, access="workspace")
     child = start()
     try:
+        shell = child.ready["bash"]
         turn(child, "earlier task", "before_long_log")
         turn(child, "historical context " * 100 + "end", "pad_history")
-        turn(child, "capture long log", "capture_log", ("read",))
+        if shell:
+            turn(child, "capture shell log", "capture_log", ("bash",))
+        else:
+            assert not require_workspace_shell, child.ready
+            turn(child, "capture long log", "capture_log", ("read",))
         child.send({"id": "compact-log", "type": "compact"})
         compacted = child.receive(lambda event: event.get("id") == "compact-log")
         assert compacted["success"], (compacted, list(provider.errors.queue))
@@ -633,6 +643,8 @@ reasoning_mandatory = true
         turn(child, "recover compacted log", "recover_log", ("read",))
     finally:
         child.close()
+    if shell:
+        assert (project / "command-executions.txt").read_text() == "x"
 
 
 if __name__ == "__main__":
