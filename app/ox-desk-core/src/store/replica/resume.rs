@@ -220,6 +220,24 @@ impl Store {
         for thread in options {
             self.changed.transcript(&thread);
         }
+        // A load this replica asked for may never have reached the host, and the replay
+        // carries no answer to it. Clear the local wait and ask again for the open thread.
+        let selected = self.selected.clone();
+        for (id, thread) in &mut self.transcripts {
+            if thread.loading && !thread.is_ready() {
+                thread.loading = false;
+                self.changed.transcript(id);
+            }
+        }
+        if let Some(id) = selected
+            && self.transcripts.get(&id).is_none_or(|t| !t.is_ready())
+            && self.catalog_row(&id).is_some()
+        {
+            match self.forward(Action::SelectThread(id.clone())) {
+                Ok(()) => self.select_replica(&id),
+                Err(error) => self.notice = Some(error.to_string()),
+            }
+        }
         if let Some(drafts) = self.take_replica_drafts() {
             self.restore_replica_drafts(drafts);
         }
@@ -381,5 +399,68 @@ mod tests {
         assert_eq!(store.state(), &Connection::Ready);
         assert!(store.resume_point().is_none());
         assert!(store.reopen.is_empty());
+    }
+
+    #[test]
+    fn a_load_the_closed_link_may_have_lost_is_asked_for_again() {
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let profile = || Profile {
+            project: "/p".into(),
+            route: Route::CODEX_SUBSCRIPTION,
+            provider: String::new(),
+        };
+        let row = crate::store::ThreadRow {
+            worker: false,
+            parent_thread_id: None,
+            agent_nickname: None,
+            id: "t".into(),
+            cwd: "/p".into(),
+            model_provider: "openai".into(),
+            model: None,
+            name: Some("t".into()),
+            preview: String::new(),
+            generated_title: None,
+            updated_at: 1,
+            status: None,
+            unread: false,
+            activity_order: 0,
+        };
+        let mut previous = Store::remote_client(profile(), |_, _| Ok("lost".into()));
+        previous.apply(LinkEvent::Host(Box::new(Server::Snapshot {
+            cursor: at(3),
+            scopes: vec![ScopeState {
+                scope: scope(),
+                connection: "ready".into(),
+                capabilities: vec![],
+                sessions: vec![crate::host_protocol::SessionView {
+                    id: "t".into(),
+                    title: "t".into(),
+                    parent: None,
+                    status: "idle".into(),
+                    updated_at: 1,
+                    capabilities: vec!["open".into()],
+                    detail: serde_json::json!({"row": row, "owned": true}),
+                }],
+                asks: vec![],
+                transcripts: Default::default(),
+                detail: serde_json::json!({"provider": "openai"}),
+                synced: Default::default(),
+            }],
+        })));
+        previous.dispatch(Action::SelectThread("t".into())).unwrap();
+        previous.apply(closed());
+
+        let record = sent.clone();
+        let mut store = Store::remote_client(profile(), move |action, _| {
+            record.lock().unwrap().push(action);
+            Ok("again".into())
+        });
+        store.set_resume(Some(at(3)), Box::new(|| Ok(())));
+        store.recover_from(&mut previous);
+        assert!(matches!(
+            sent.lock().unwrap().as_slice(),
+            [Action::SelectThread(id)] if id == "t"
+        ));
+        assert_eq!(store.selected(), Some("t"));
     }
 }
