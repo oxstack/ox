@@ -468,3 +468,83 @@ fn a_replay_longer_than_the_connection_queue_arrives_whole_for_scoped_and_scopel
     assert!(received.iter().all(|(kind, _)| kind == "delta"));
     assert!(engine.clients.contains_key(&2));
 }
+
+#[test]
+fn a_gap_whose_replay_outweighs_the_snapshot_gets_the_snapshot_but_push_still_gets_deltas() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut engine, scope) = engine_with_lead(root.path());
+    let before = engine.replay.cursor.clone();
+    // A short gap is replayed.
+    let mut ask = ask_view(7, "lead");
+    ask.detail = "x".repeat(16 * 1024);
+    engine
+        .broadcast(
+            &scope,
+            vec![Change::Asks {
+                asks: vec![ask.clone()],
+            }],
+        )
+        .unwrap();
+    let frames = connect(&mut engine, 1, &scope, Some(before.clone()));
+    assert_eq!(
+        kinds(&frames),
+        [("delta".to_owned(), 1), ("delta".to_owned(), 0)]
+    );
+    // A long one carries more than the scope's whole snapshot.
+    for _ in 0..20 {
+        engine
+            .broadcast(
+                &scope,
+                vec![Change::Asks {
+                    asks: vec![ask.clone()],
+                }],
+            )
+            .unwrap();
+    }
+    let snapshot = engine
+        .snapshot_packet(Some(&scope), wire::VERSION)
+        .unwrap()
+        .unwrap();
+    assert!(snapshot.len() < 21 * 16 * 1024);
+    let frames = connect(&mut engine, 2, &scope, Some(before.clone()));
+    assert_eq!(kinds(&frames), [("snapshot".to_owned(), 0)]);
+
+    // The web push gateway needs the deltas themselves to raise alerts.
+    let (peer, frames) = crate::transport::test_peer();
+    engine.clients.insert(
+        3,
+        ClientState {
+            update_lease: None,
+            peer,
+            version: None,
+            prepared: None,
+            subscription: None,
+            catalog: false,
+            watch_resources: false,
+            terminal: false,
+            surface: None,
+        },
+    );
+    engine
+        .request(
+            3,
+            Client::Hello {
+                version: wire::VERSION,
+            },
+        )
+        .unwrap();
+    let _ = frames.try_recv().unwrap();
+    engine
+        .request(
+            3,
+            Client::Subscribe {
+                scope: None,
+                after: Some(before),
+                terminal: false,
+            },
+        )
+        .unwrap();
+    let received = kinds(&frames);
+    assert_eq!(received.len(), 21);
+    assert!(received.iter().all(|(kind, _)| kind == "delta"));
+}

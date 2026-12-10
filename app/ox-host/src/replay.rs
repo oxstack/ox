@@ -3,10 +3,11 @@ use ox_desk_core::host_protocol::{Cursor, Scope, supports_route};
 use std::collections::VecDeque;
 
 /// Measured on a working host (2026-12-10): all scopes together published 577 KiB and
-/// 54 frames a minute, with single frames up to 2.5 MB. 8 MiB lasted 14 minutes, so a
-/// phone in a pocket for longer downloaded its whole scope again (up to 8.8 MB) on
-/// return. 32 MiB keeps about 55 minutes; the frame limit then binds at about 75.
-const RING_BYTES: usize = 32 * 1024 * 1024;
+/// 54 frames a minute, so this lasts about 14 minutes. A longer ring would rarely
+/// help: a resume is sent the snapshot instead whenever that is smaller, and one busy
+/// scope's deltas outgrow its snapshot (3.8-8.8 MB measured, a few hundred KB once
+/// snapshots carry only the transcript tail) within minutes.
+const RING_BYTES: usize = 8 * 1024 * 1024;
 const RING_FRAMES: usize = 4096;
 
 pub(crate) struct Replay {
