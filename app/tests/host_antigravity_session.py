@@ -17,7 +17,7 @@ import tempfile
 from threading import Thread
 
 from host_fixture import session_host
-from host_stock_session import PROTOCOL, Client as SessionClient, ask, change
+from host_stock_session import PROTOCOL, Client as SessionClient, ask, assert_refuses_older, change
 
 
 FIXTURES = Path(__file__).resolve().parents[1] / "ox-host/tests/fixtures"
@@ -134,6 +134,7 @@ def run(root, host, helper, log):
             closing(Client(env["OX_HOST_SOCKET"])) as target:
         routes = source.hello["routes"]
         assert [r for r in routes if r["runtime"] == "antigravity"] == [target_scope["route"]], routes
+        assert_refuses_older(env["OX_HOST_SOCKET"])
         ready(source, source_scope)
         ready(target, target_scope)
         source.act(source_scope, "source", {"send_text": [None, SOURCE_PLAN]})

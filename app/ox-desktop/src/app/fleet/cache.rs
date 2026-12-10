@@ -17,6 +17,12 @@ pub(super) struct Snapshot {
     pairing: String,
     seen: i64,
     info: Option<HostInfo>,
+    /// A directory saved by an earlier release, with its plain route list, is
+    /// dropped; the rows still show until the host answers again.
+    #[serde(
+        default,
+        deserialize_with = "ox_desk_core::host_protocol::saved_directory"
+    )]
     directory: Option<ProjectDirectory>,
     rows: Vec<Row>,
     #[serde(default)]
@@ -206,4 +212,43 @@ pub(super) fn remove_unpaired() {
         }
         Ok(())
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_snapshot_saved_by_the_previous_release_keeps_its_rows() {
+        let saved = serde_json::json!({
+            "origin": "https://host.example",
+            "pairing": "00112233445566778899aabbccddeeff",
+            "seen": 1,
+            "info": null,
+            "directory": {"checkouts": [], "routes": [{"runtime": "codex", "billing": "subscription"}]},
+            "rows": [[{"project": "/w/ox", "route": {"runtime": "codex", "billing": "subscription"}}, "t1", "Title"]],
+        });
+        let snapshot: Snapshot = serde_json::from_value(saved).unwrap();
+        assert!(snapshot.directory.is_none());
+        assert_eq!(snapshot.rows.len(), 1);
+        let mut current = serde_json::to_value(&snapshot).unwrap();
+        current["directory"] =
+            serde_json::json!({"checkouts": [], "routes": {"aliases": [], "runtimes": []}});
+        let snapshot: Snapshot = serde_json::from_value(current).unwrap();
+        assert!(snapshot.directory.is_some());
+    }
+
+    #[test]
+    fn a_host_on_the_previous_protocol_needs_an_update() {
+        // Its hello lists each route in full, which this client no longer reads.
+        let hello = br#"{"type":"hello","version":6,"capabilities":[],"routes":[{"runtime":"codex","billing":"subscription"}],"projects":[]}
+"#;
+        let error =
+            ox_desk_core::host_protocol::read_frame(&mut &hello[..]).expect_err("older host");
+        let inv = Inventory {
+            error: Some(error.kind()),
+            ..Default::default()
+        };
+        assert_eq!(inv.status(), "Needs update");
+    }
 }

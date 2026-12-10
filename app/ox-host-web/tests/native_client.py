@@ -14,6 +14,7 @@ import threading
 from iroh_fixture import admin, admin_socket, client_env, invite, key_on, wait
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tests"))
 from host_fixture import session_host
+from host_stock_session import PROTOCOL
 
 
 def managed_server(stack, server):
@@ -42,7 +43,7 @@ def parent_inventory(env, project, host_id):
                 frames.flush()
                 return json.loads(frames.readline())
 
-            hello = request({"type": "hello", "version": 10})
+            hello = request({"type": "hello", "version": PROTOCOL})
             assert "worker_inventory" in hello["capabilities"]
             reply = request({"type": "worker_call", "id": "inventory",
                              "caller": {"project": str(project), "runtime": "codex",

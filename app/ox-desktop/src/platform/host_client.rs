@@ -939,14 +939,7 @@ impl HostLink {
                 .map_err(io::Error::other)?;
             return serde_json::from_value(reply).map_err(io::Error::other);
         }
-        let (mut input, mut stream, caps, version) = self.handshake()?;
-        if request.uses_interval()
-            && version < ox_desk_core::host_protocol::ROUTINE_INTERVAL_VERSION
-        {
-            return Err(io::Error::other(
-                "Update this host to use interval schedules.",
-            ));
-        }
+        let (mut input, mut stream, caps, _) = self.handshake()?;
         if !caps
             .iter()
             .any(|cap| cap == ox_desk_core::routines::CAPABILITY)
@@ -1617,9 +1610,35 @@ mod process_monitor_tests {
     }
 
     #[test]
+    fn a_host_older_than_grouped_routes_is_reported_as_older() {
+        let (client, mut host) = UnixStream::pair().unwrap();
+        let peer = thread::spawn(move || {
+            let mut line = String::new();
+            BufReader::new(host.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            // The previous protocol sent each route in full.
+            writeln!(
+                host,
+                r#"{{"type":"hello","version":7,"capabilities":[],"routes":[{{"runtime":"codex","billing":"subscription"}}],"projects":[]}}"#
+            )
+            .unwrap();
+        });
+        let error = handshake_stream(client, None).expect_err("refused");
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        assert!(
+            error
+                .to_string()
+                .contains(ox_desk_core::host_protocol::route_sets::OLDER_HOST),
+            "{error}"
+        );
+        peer.join().unwrap();
+    }
+
+    #[test]
     fn adjacent_releases_exchange_hello_then_session_frames_on_the_selected_protocol() {
-        // A host without a stable ID speaks our protocol. A future release selects
-        // our maximum and may advertise new capabilities and metadata.
+        // The oldest accepted release returned no stable ID. A future release
+        // selects our maximum and may advertise new capabilities and metadata.
         let hosts = [
             (
                 None,
@@ -1644,12 +1663,16 @@ mod process_monitor_tests {
                 let Client::Hello { version } = read(&mut input) else {
                     panic!("expected hello")
                 };
-                let maximum = if id.is_some() { VERSION + 1 } else { VERSION };
+                let maximum = if id.is_some() {
+                    VERSION + 1
+                } else {
+                    ox_desk_core::host_protocol::MIN_VERSION
+                };
                 writeln!(
                     host,
                     "{}",
                     serde_json::json!({"type":"hello", "version":maximum.min(version),
-                    "routes":[], "projects":[], "capabilities":caps,"host":info})
+                    "routes":{"aliases":[],"runtimes":[]}, "projects":[], "capabilities":caps,"host":info})
                 )
                 .unwrap();
                 assert!(matches!(
@@ -1692,7 +1715,7 @@ mod process_monitor_tests {
             writeln!(
                 host,
                 "{}",
-                serde_json::json!({"type":"hello","version":old,"routes":[],"projects":[],"capabilities":[]})
+                serde_json::json!({"type":"hello","version":old,"routes":{"aliases":[],"runtimes":[]},"projects":[],"capabilities":[]})
             )
             .unwrap();
         });
@@ -1731,7 +1754,7 @@ mod process_monitor_tests {
                 ));
                 writeln!(
                     out,
-                    r#"{{"type":"hello","version":{VERSION},"capabilities":[],"routes":[],"projects":[]}}"#
+                    r#"{{"type":"hello","version":{VERSION},"capabilities":[],"routes":{{"aliases":[],"runtimes":[]}},"projects":[]}}"#
                 )
                 .unwrap();
                 for _ in 0..polls {

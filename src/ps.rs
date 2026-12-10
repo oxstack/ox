@@ -17,10 +17,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use unicode_width::UnicodeWidthStr;
 
-/// The session host protocol this client speaks (`host_protocol::VERSION` in the app
-/// workspace). The host refuses an older one and selects no newer one.
+/// The session host protocol this client speaks (`host_protocol::VERSION` in
+/// the app workspace). The host refuses an older one and selects no newer one.
 pub(crate) const PROTOCOL_VERSION: u64 = 10;
-const ROUTINE_INTERVAL_VERSION: u64 = 5;
 /// The host's own frame limit.
 pub(crate) const MAX_FRAME: u64 = 64 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(15);
@@ -456,20 +455,11 @@ pub(crate) struct Host {
     requests: u64,
     supports_routines: bool,
     supports_github_webhooks: bool,
-    version: u64,
 }
 
 impl Host {
     /// `Ok(None)` when no host answers on the socket. Never starts one.
     pub(crate) fn connect() -> Result<Option<Self>, RelayError> {
-        Self::connect_with_version(PROTOCOL_VERSION)
-    }
-
-    pub(crate) fn connect_for_routines() -> Result<Option<Self>, RelayError> {
-        Self::connect_with_version(PROTOCOL_VERSION.max(ROUTINE_INTERVAL_VERSION))
-    }
-
-    fn connect_with_version(version: u64) -> Result<Option<Self>, RelayError> {
         let Some(path) = socket_path() else {
             return Ok(None);
         };
@@ -496,13 +486,11 @@ impl Host {
             requests: 0,
             supports_routines: false,
             supports_github_webhooks: false,
-            version: 0,
         };
-        host.send(&json!({"type": "hello", "version": version}))?;
+        host.send(&json!({"type": "hello", "version": PROTOCOL_VERSION}))?;
         let frame = host.read_frame()?;
         match frame["type"].as_str() {
-            Some("hello") if frame["version"].as_u64().is_some_and(|selected| (PROTOCOL_VERSION..=version).contains(&selected)) => {
-                host.version = frame["version"].as_u64().expect("selected version");
+            Some("hello") if frame["version"].as_u64() == Some(PROTOCOL_VERSION) => {
                 host.supports_github_webhooks = frame["capabilities"].as_array()
                     .is_some_and(|capabilities| capabilities.iter().any(|capability| capability == "routine_github_webhook"));
                 host.supports_routines = frame["capabilities"].as_array()
@@ -510,7 +498,7 @@ impl Host {
                 Ok(Some(host))
             }
             Some("hello") => Err(format!(
-                "the OX host speaks protocol {}, and this ox supports up to {version}. Run `ox host restart`.",
+                "the OX host speaks protocol {}, and this ox speaks {PROTOCOL_VERSION}. Run `ox host restart`.",
                 frame["version"]
             )
             .into()),
@@ -530,18 +518,6 @@ impl Host {
     ) -> Result<Value, RelayError> {
         if !self.supports_routines {
             return Err("Update the OX session host to manage routines.".into());
-        }
-        if self.version < ROUTINE_INTERVAL_VERSION
-            && (request
-                .pointer("/schedule/time/kind")
-                .and_then(Value::as_str)
-                == Some("interval")
-                || request
-                    .pointer("/definition/schedule/time/kind")
-                    .and_then(Value::as_str)
-                    == Some("interval"))
-        {
-            return Err("Update the OX session host to use interval schedules.".into());
         }
         if host.is_some() {
             self.reader
