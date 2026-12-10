@@ -438,6 +438,7 @@ pub(crate) struct Engine {
     worker_results: HashMap<u64, linked::ResultState>,
     worker_result_seq: u64,
     receipts: Receipts,
+    action_journal: crate::action_journal::Journal,
     notice_attempts: HashMap<u64, Instant>,
     notice_history: HashMap<u64, notices::HistoryPage>,
     /// Last project default read from the settings snapshot, kept for a failed read.
@@ -589,6 +590,7 @@ impl Engine {
             worker_results: Default::default(),
             worker_result_seq: 0,
             receipts: Receipts::default(),
+            action_journal: crate::action_journal::Journal::open(dir)?,
             notice_attempts: HashMap::new(),
             notice_history: HashMap::new(),
             yolo_projects: Vec::new(),
@@ -1551,6 +1553,27 @@ impl Engine {
                     }
                     _ => None,
                 };
+                let durable = crate::action_journal::needs_receipt(&action);
+                if durable {
+                    use crate::action_journal::Admission;
+                    match self.action_journal.claim(&scope, &key, hash) {
+                        Ok(Admission::New) => (),
+                        Ok(Admission::Accepted(thread)) => {
+                            if let Some(thread) = thread {
+                                self.reply(
+                                    id,
+                                    Server::Opened {
+                                        id: key.clone(),
+                                        scope: scope.clone(),
+                                        thread,
+                                    },
+                                )?;
+                            }
+                            return self.reply(id, Server::Ack { id: key });
+                        }
+                        Err(e) => return self.reply(id, fail(e.to_string())),
+                    }
+                }
                 let result = match self.act(id, &key, &scope, action, approval) {
                     Ok(()) => Server::Ack { id: key.clone() },
                     Err(e) => fail(e.to_string()),
@@ -1586,6 +1609,19 @@ impl Engine {
                     });
                 let waiting = awaiting_input
                     || (accepted && self.waiting_open_client(&scope, &key).is_some());
+                if durable {
+                    if !accepted {
+                        self.action_journal.refused(&scope, &key)?;
+                    } else if !waiting
+                        && !self.running.get(&scope).is_some_and(|live| {
+                            live.opening
+                                .as_ref()
+                                .is_some_and(|(_, opening)| opening == &key)
+                        })
+                    {
+                        self.action_journal.observe(&scope, &result)?;
+                    }
+                }
                 // Keep in-flight input outside the bounded completed-receipt cache.
                 if accepted && !awaiting_input {
                     self.receipts
@@ -3275,6 +3311,7 @@ impl Engine {
             live.fork_origin = None;
         }
         for (client, frame) in &created {
+            self.action_journal.observe(scope, frame)?;
             if *client == routines::ROUTINE_CLIENT {
                 match frame {
                     Server::Opened { id, thread, .. } => {
