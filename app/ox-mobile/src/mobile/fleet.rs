@@ -2,7 +2,7 @@ use super::{Mobile, Screen, button, remote};
 use crate::{
     arcade::{self, Palette, Tone},
     host_card::{CardAction, card_actions},
-    host_status::{ActivityCounts, resource_summary},
+    host_status::{self, ActivityCounts, resource_summary},
 };
 use gpui::{
     App, Context, Div, ParentElement as _, Styled as _, Task, Window, div, prelude::FluentBuilder,
@@ -55,6 +55,7 @@ impl Fleet {
         self.watches.clear();
         for reading in self.hosts.values_mut() {
             reading.reachable = None;
+            reading.outdated = None;
         }
     }
 }
@@ -62,6 +63,9 @@ impl Fleet {
 #[derive(Default)]
 struct Reading {
     reachable: Option<bool>,
+    /// What the host must do first, when it answered but is too old for
+    /// this phone.
+    outdated: Option<String>,
     /// The path and round trip seen at the last successful poll.
     reach: Option<Reach>,
     resources: Option<(Instant, HostResources)>,
@@ -307,6 +311,8 @@ impl Mobile {
                         let Ok(()) = view.update_in(cx, |app, _, cx| {
                             let reading = app.fleet.hosts.entry(pairing.clone()).or_default();
                             reading.reachable = Some(result.is_ok());
+                            reading.outdated =
+                                result.as_ref().err().and_then(host_status::needs_update);
                             reading.reach = result
                                 .as_ref()
                                 .ok()
@@ -359,15 +365,24 @@ impl Mobile {
             .clone()
             .filter(|reading| reading.reachable == Some(true))
             .count();
+        let outdated = readings
+            .clone()
+            .filter(|reading| reading.reachable == Some(false) && reading.outdated.is_some())
+            .count();
         let unreachable = readings
-            .filter(|reading| reading.reachable == Some(false))
+            .filter(|reading| reading.reachable == Some(false) && reading.outdated.is_none())
             .count();
         let mut components = vec![format!("{online} reachable")];
+        if outdated > 0 {
+            let verb = if outdated == 1 { "needs" } else { "need" };
+            components.push(format!("{outdated} {verb} an update"));
+        }
         if unreachable > 0 {
             components.push(format!("{unreachable} unreachable"));
         }
-        if total > online + unreachable {
-            components.push(format!("{} checking", total - online - unreachable));
+        let known = online + outdated + unreachable;
+        if total > known {
+            components.push(format!("{} checking", total - known));
         }
         let palette = Palette::get(cx);
         let mut overview = div()
@@ -471,7 +486,10 @@ impl Mobile {
             match (reachable, reach) {
                 (Some(true), Some(reach)) => format!("Online · {}", reach.short()),
                 (Some(true), None) => "Online".to_owned(),
-                (Some(false), _) => "Unreachable".to_owned(),
+                (Some(false), _) => match reading.and_then(|reading| reading.outdated.as_ref()) {
+                    Some(update) => format!("Needs an update · {update}"),
+                    None => "Unreachable".to_owned(),
+                },
                 (None, _) => "Checking connection…".to_owned(),
             },
             palette,

@@ -20,19 +20,23 @@ use std::{
     net::Shutdown,
     os::unix::net::UnixStream,
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     thread,
     time::{Duration, Instant},
 };
 
-/// How long a read waits for its answer. A read that waits this long ends the
-/// socket, since the host or the path to it has stopped answering.
+/// How long a read waits for each frame of its answer. A read that hears
+/// nothing for this long ends the socket, since the host or the path to it has
+/// stopped answering.
 pub(crate) const ANSWER: Duration = Duration::from_secs(30);
 /// A socket is replaced after this long, so the host's name, projects and
 /// routes from its `Hello` are never older than this.
 pub(crate) const MAX_AGE: Duration = Duration::from_secs(10 * 60);
+/// A socket that has carried nothing for this long closes. The hosts screen
+/// polls every 30 seconds, so the links it uses stay open while it shows.
+pub(crate) const IDLE: Duration = Duration::from_secs(2 * 60);
 
 /// The id a host frame answers, when it answers one request.
 fn answers(frame: &Server) -> Option<&str> {
@@ -53,6 +57,24 @@ fn answers(frame: &Server) -> Option<&str> {
 /// The requests waiting for an answer, by id. `None` once the socket ended.
 type Waiting = Arc<Mutex<Option<HashMap<String, Sender<Server>>>>>;
 
+/// How long a link waits and lives.
+#[derive(Clone, Copy)]
+pub(crate) struct Timing {
+    pub answer: Duration,
+    pub max_age: Duration,
+    pub idle: Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Self {
+            answer: ANSWER,
+            max_age: MAX_AGE,
+            idle: IDLE,
+        }
+    }
+}
+
 /// One open socket and what its host said in its `Hello`.
 pub(crate) struct ReadLink<H> {
     pub hello: H,
@@ -62,16 +84,29 @@ pub(crate) struct ReadLink<H> {
     /// socket that sends a second, so discoveries on one link take turns.
     discover: Mutex<()>,
     opened: Instant,
+    timing: Timing,
 }
 
 impl<H> ReadLink<H> {
     /// Take over a socket whose `Hello` exchange is done.
     pub(crate) fn start(
         socket: UnixStream,
-        mut input: BufReader<UnixStream>,
+        input: BufReader<UnixStream>,
         hello: H,
     ) -> io::Result<Self> {
-        socket.set_read_timeout(None)?;
+        Self::start_with(socket, input, hello, Timing::default())
+    }
+
+    pub(crate) fn start_with(
+        socket: UnixStream,
+        mut input: BufReader<UnixStream>,
+        hello: H,
+        timing: Timing,
+    ) -> io::Result<Self> {
+        // The reader stops when the socket carries nothing for `idle`. A read
+        // in progress hears a frame at least every `answer`, which is shorter,
+        // so this ends only a socket nobody is using, or one already given up.
+        socket.set_read_timeout(Some(timing.idle))?;
         let waiting: Waiting = Arc::new(Mutex::new(Some(HashMap::new())));
         let reader = Arc::clone(&waiting);
         let close = socket.try_clone()?;
@@ -101,12 +136,18 @@ impl<H> ReadLink<H> {
             waiting,
             discover: Mutex::new(()),
             opened: Instant::now(),
+            timing,
         })
+    }
+
+    /// Whether the socket is still open.
+    fn open(&self) -> bool {
+        self.waiting.lock().unwrap().is_some()
     }
 
     /// Whether later reads may still use this socket.
     pub(crate) fn usable(&self) -> bool {
-        self.opened.elapsed() < MAX_AGE && self.waiting.lock().unwrap().is_some()
+        self.opened.elapsed() < self.timing.max_age && self.open()
     }
 
     /// End the socket. Waiting reads fail at once.
@@ -119,8 +160,10 @@ impl<H> ReadLink<H> {
     /// `answer` until it returns a result. A `Discover` waits for the one
     /// before it on this socket.
     ///
-    /// A lost socket fails with `ConnectionAborted`, which tells the caller
-    /// that a read may be tried again on a new one.
+    /// A request that never left fails with `NotConnected`; any read may be
+    /// sent again on a new socket. A socket lost after the request was sent
+    /// fails it with `ConnectionAborted`: only a read that may run twice is
+    /// sent again.
     pub(crate) fn request<T>(
         &self,
         frame: &Client,
@@ -140,7 +183,7 @@ impl<H> ReadLink<H> {
     fn register(&self, id: &str) -> io::Result<Receiver<Server>> {
         let (sender, replies) = flume::unbounded();
         let mut waiting = self.waiting.lock().unwrap();
-        let waiting = waiting.as_mut().ok_or_else(lost)?;
+        let waiting = waiting.as_mut().ok_or_else(unsent)?;
         if waiting.insert(id.to_owned(), sender).is_some() {
             return Err(io::Error::other("A read with this id is already waiting."));
         }
@@ -155,11 +198,12 @@ impl<H> ReadLink<H> {
     ) -> io::Result<T> {
         if write_frame(&mut *self.writer.lock().unwrap(), frame).is_err() {
             self.close();
-            return Err(lost());
+            return Err(unsent());
         }
-        let deadline = Instant::now() + ANSWER;
         loop {
-            match replies.recv_deadline(deadline) {
+            // Each frame of the answer restarts the wait, so a long answer in
+            // many frames is not cut off while it keeps coming.
+            match replies.recv_timeout(self.timing.answer) {
                 Ok(frame) => {
                     if let Some(result) = answer(frame) {
                         return result;
@@ -178,10 +222,24 @@ impl<H> ReadLink<H> {
     }
 }
 
+impl<H> Drop for ReadLink<H> {
+    /// The last read of a link replaced for its age closes it.
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
 fn lost() -> io::Error {
     io::Error::new(
         io::ErrorKind::ConnectionAborted,
         "The connection to the host was lost.",
+    )
+}
+
+fn unsent() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::NotConnected,
+        "The connection to the host was lost before the request was sent.",
     )
 }
 
@@ -190,10 +248,29 @@ pub(crate) struct Pool<H> {
     slots: Mutex<Option<HashMap<String, Arc<Slot<H>>>>>,
 }
 
+struct Slot<H> {
+    state: Mutex<SlotState<H>>,
+    /// Woken when an open finishes.
+    opened: Condvar,
+    /// Set when the slot was closed while a link was being opened for it or
+    /// used: the link is then closed after the read that holds it.
+    closed: AtomicBool,
+}
+
+struct SlotState<H> {
+    link: Option<Arc<ReadLink<H>>>,
+    /// A read is opening a link; the others wait for its result.
+    opening: bool,
+    /// Counts finished opens, so a waiting read knows the failure is its own.
+    opens: u64,
+    /// How the last open failed, for the reads that waited on it.
+    failed: Option<(io::ErrorKind, String)>,
+}
+
 /// A link taken from the pool for one read.
 struct Held<H> {
     link: Arc<ReadLink<H>>,
-    /// Opened for this read, not reused.
+    /// Opened for this read or the reads that waited on it, not reused.
     fresh: bool,
     slot: Arc<Slot<H>>,
 }
@@ -207,13 +284,6 @@ impl<H> Held<H> {
     }
 }
 
-struct Slot<H> {
-    link: Mutex<Option<Arc<ReadLink<H>>>>,
-    /// Set when the slot was closed while a link was being opened for it: the
-    /// opener then uses that link once and closes it.
-    closed: AtomicBool,
-}
-
 impl<H> Pool<H> {
     pub(crate) const fn new() -> Self {
         Self {
@@ -222,9 +292,10 @@ impl<H> Pool<H> {
     }
 
     /// Run `read` on `key`'s link, opening one with `open` when there is none
-    /// or it ended. A reused link that turns out to be lost is replaced and,
-    /// when `retry`, the read runs once more on the new link: only idempotent
-    /// reads ask for that.
+    /// or it ended. A read whose request never left runs again on a new link.
+    /// A reused link lost after the request left is replaced too and, when
+    /// `retry`, the read runs once more on the new link: only reads that may
+    /// run twice ask for that.
     pub(crate) fn with<T>(
         &self,
         key: &str,
@@ -233,25 +304,26 @@ impl<H> Pool<H> {
         read: impl Fn(&ReadLink<H>) -> io::Result<T>,
     ) -> io::Result<T> {
         let held = self.link(key, &open)?;
-        match read(&held.link) {
-            Err(error)
-                if !held.fresh && retry && error.kind() == io::ErrorKind::ConnectionAborted =>
-            {
-                drop(held);
-                let held = self.link(key, &open)?;
-                let result = read(&held.link);
-                held.release();
-                result
+        let result = read(&held.link);
+        let again = match &result {
+            Err(error) if !held.fresh => {
+                error.kind() == io::ErrorKind::NotConnected
+                    || (retry && error.kind() == io::ErrorKind::ConnectionAborted)
             }
-            result => {
-                held.release();
-                result
-            }
+            _ => false,
+        };
+        held.release();
+        if !again {
+            return result;
         }
+        let held = self.link(key, &open)?;
+        let result = read(&held.link);
+        held.release();
+        result
     }
 
-    fn link(&self, key: &str, open: &impl Fn() -> io::Result<ReadLink<H>>) -> io::Result<Held<H>> {
-        let slot = Arc::clone(
+    fn slot(&self, key: &str) -> Arc<Slot<H>> {
+        Arc::clone(
             self.slots
                 .lock()
                 .unwrap()
@@ -259,33 +331,77 @@ impl<H> Pool<H> {
                 .entry(key.to_owned())
                 .or_insert_with(|| {
                     Arc::new(Slot {
-                        link: Mutex::new(None),
+                        state: Mutex::new(SlotState {
+                            link: None,
+                            opening: false,
+                            opens: 0,
+                            failed: None,
+                        }),
+                        opened: Condvar::new(),
                         closed: AtomicBool::new(false),
                     })
                 }),
-        );
-        // One open per host at a time: reads that arrive meanwhile share it.
-        let mut held = slot.link.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(link) = held.as_ref().filter(|link| link.usable()) {
-            return Ok(Held {
-                link: Arc::clone(link),
-                fresh: false,
-                slot: Arc::clone(&slot),
-            });
+        )
+    }
+
+    fn link(&self, key: &str, open: &impl Fn() -> io::Result<ReadLink<H>>) -> io::Result<Held<H>> {
+        let slot = self.slot(key);
+        let mut state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+        // One open per host at a time: reads that arrive meanwhile wait for
+        // it and share its link, or its failure.
+        let mut waited = None;
+        loop {
+            if let Some(link) = state.link.as_ref().filter(|link| link.usable()) {
+                return Ok(Held {
+                    link: Arc::clone(link),
+                    fresh: waited.is_some(),
+                    slot: Arc::clone(&slot),
+                });
+            }
+            if let Some(opens) = waited
+                && state.opens == opens + 1
+                && let Some((kind, message)) = &state.failed
+            {
+                return Err(io::Error::new(*kind, message.clone()));
+            }
+            if !state.opening {
+                break;
+            }
+            waited = Some(state.opens);
+            state = slot
+                .opened
+                .wait_while(state, |state| state.opening)
+                .unwrap_or_else(|e| e.into_inner());
         }
-        if let Some(old) = held.take() {
-            old.close();
-        }
-        let link = Arc::new(open()?);
-        if !slot.closed.load(Ordering::Relaxed) {
-            *held = Some(Arc::clone(&link));
-        }
-        drop(held);
-        Ok(Held {
-            link,
-            fresh: true,
-            slot,
-        })
+        // A link replaced for its age stays open for the reads still using
+        // it; the last of them closes it. A link that ended is already closed.
+        state.link = None;
+        state.opening = true;
+        drop(state);
+        let opened = open().map(Arc::new);
+        let mut state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.opening = false;
+        state.opens += 1;
+        let result = match opened {
+            Ok(link) => {
+                state.failed = None;
+                if !slot.closed.load(Ordering::Relaxed) {
+                    state.link = Some(Arc::clone(&link));
+                }
+                Ok(Held {
+                    link,
+                    fresh: true,
+                    slot: Arc::clone(&slot),
+                })
+            }
+            Err(error) => {
+                state.failed = Some((error.kind(), error.to_string()));
+                Err(error)
+            }
+        };
+        drop(state);
+        slot.opened.notify_all();
+        result
     }
 
     /// Close the links of every host but `keep`. Never waits for a link being
@@ -304,12 +420,7 @@ impl<H> Pool<H> {
                 .collect()
         };
         for slot in closing {
-            slot.closed.store(true, Ordering::Relaxed);
-            if let Ok(mut held) = slot.link.try_lock()
-                && let Some(link) = held.take()
-            {
-                link.close();
-            }
+            close_slot(&slot);
         }
     }
 
@@ -322,13 +433,17 @@ impl<H> Pool<H> {
             .as_mut()
             .and_then(|slots| slots.remove(key));
         if let Some(slot) = slot {
-            slot.closed.store(true, Ordering::Relaxed);
-            if let Ok(mut held) = slot.link.try_lock()
-                && let Some(link) = held.take()
-            {
-                link.close();
-            }
+            close_slot(&slot);
         }
+    }
+}
+
+fn close_slot<H>(slot: &Slot<H>) {
+    slot.closed.store(true, Ordering::Relaxed);
+    if let Ok(mut state) = slot.state.try_lock()
+        && let Some(link) = state.link.take()
+    {
+        link.close();
     }
 }
 
@@ -337,9 +452,10 @@ mod tests {
     use super::*;
     use std::{io::Write as _, sync::atomic::AtomicUsize};
 
-    /// A host on the other end of a socket pair that answers `ListProcesses`
-    /// with its id after `delay`, in the order the requests arrive, unless the
-    /// id is "silent".
+    /// A host on the other end of a socket pair. It answers `ListProcesses`
+    /// with its id after `delay`, unless the id is "silent" (never) or
+    /// "orphan" (an error naming no request), and answers `Discover` with a
+    /// page every 50 ms for 600 ms and then its end.
     fn host(delay: Duration) -> (UnixStream, BufReader<UnixStream>) {
         use std::io::BufRead as _;
         fn send(output: &mut UnixStream, frame: &Server) {
@@ -352,36 +468,70 @@ mod tests {
             let input = BufReader::new(host.try_clone().unwrap());
             for line in input.lines() {
                 let Ok(line) = line else { break };
-                let Ok(Client::ListProcesses { id }) = serde_json::from_str(&line) else {
-                    continue;
-                };
                 let mut output = host.try_clone().unwrap();
-                match id.as_str() {
-                    "silent" => {}
-                    "orphan" => send(
-                        &mut output,
-                        &Server::Error {
-                            id: None,
-                            message: "?".into(),
-                        },
-                    ),
-                    _ => {
+                match serde_json::from_str(&line) {
+                    Ok(Client::Discover { id, .. }) => {
                         thread::spawn(move || {
-                            thread::sleep(delay);
+                            for _ in 0..12 {
+                                thread::sleep(Duration::from_millis(50));
+                                send(
+                                    &mut output,
+                                    &Server::Discovered {
+                                        id: id.clone(),
+                                        scope: ox_desk_core::host_protocol::Scope {
+                                            project: "/p".into(),
+                                            route: ox_desk_core::runtime::Route::CODEX_SUBSCRIPTION,
+                                        },
+                                        rows: Vec::new(),
+                                    },
+                                );
+                            }
                             send(
                                 &mut output,
-                                &Server::Processes {
+                                &Server::DiscoveredEnd {
                                     id,
-                                    processes: Vec::new(),
+                                    errors: Vec::new(),
+                                    directory: None,
                                 },
                             );
                         });
                     }
+                    Ok(Client::ListProcesses { id }) => match id.as_str() {
+                        "silent" => {}
+                        "orphan" => send(
+                            &mut output,
+                            &Server::Error {
+                                id: None,
+                                message: "?".into(),
+                            },
+                        ),
+                        _ => {
+                            thread::spawn(move || {
+                                thread::sleep(delay);
+                                send(
+                                    &mut output,
+                                    &Server::Processes {
+                                        id,
+                                        processes: Vec::new(),
+                                    },
+                                );
+                            });
+                        }
+                    },
+                    _ => {}
                 }
             }
         });
         let input = BufReader::new(client.try_clone().unwrap());
         (client, input)
+    }
+
+    fn quick() -> Timing {
+        Timing {
+            answer: Duration::from_millis(400),
+            max_age: MAX_AGE,
+            idle: Duration::from_secs(5),
+        }
     }
 
     fn list<H>(link: &ReadLink<H>, id: &str) -> io::Result<String> {
@@ -449,51 +599,196 @@ mod tests {
             );
         }
         assert_eq!(opened.load(Ordering::Relaxed), 1);
-        // The host goes away under the cached link during a read: an
+        // The host goes away under the cached link after the request left: an
         // idempotent read runs again on a new link.
         let tries = AtomicUsize::new(0);
         let read = |link: &ReadLink<()>| {
+            let result = list(link, "again");
             if tries.fetch_add(1, Ordering::Relaxed) == 0 {
-                link.writer.lock().unwrap().shutdown(Shutdown::Both)?;
+                link.close();
+                return Err(lost());
             }
-            list(link, "again")
+            result
         };
         assert_eq!(pool.with("host", true, open, read).unwrap(), "again");
         assert_eq!(tries.load(Ordering::Relaxed), 2);
         assert_eq!(opened.load(Ordering::Relaxed), 2);
-        // A read that may not run twice is not.
+        // A read that may not run twice is not sent again once it left...
         tries.store(0, Ordering::Relaxed);
         assert_eq!(
             pool.with("host", false, open, read).unwrap_err().kind(),
             io::ErrorKind::ConnectionAborted
         );
         assert_eq!(tries.load(Ordering::Relaxed), 1);
+        // ...but is when it never left, as on a cached link that was dead
+        // when it wrote (see the test of that below).
+        pool.with("host", true, open, |link| list(link, "fresh"))
+            .unwrap();
+        assert_eq!(opened.load(Ordering::Relaxed), 3);
+        let writes = AtomicUsize::new(0);
+        let unsent = pool.with("host", false, open, |link| {
+            if writes.fetch_add(1, Ordering::Relaxed) == 0 {
+                link.close();
+                return Err(super::unsent());
+            }
+            list(link, "unsent")
+        });
+        assert_eq!(unsent.unwrap(), "unsent");
+        assert_eq!(writes.load(Ordering::Relaxed), 2);
+        assert_eq!(opened.load(Ordering::Relaxed), 4);
         // Closing drops the cached link; the next read opens one.
         pool.close_except(None);
         pool.with("host", true, open, |link| list(link, "after close"))
             .unwrap();
-        assert_eq!(opened.load(Ordering::Relaxed), 3);
+        assert_eq!(opened.load(Ordering::Relaxed), 5);
         // So does closing the one host, as removing its pairing does.
         pool.close("host");
         pool.with("host", true, open, |link| list(link, "after removal"))
             .unwrap();
-        assert_eq!(opened.load(Ordering::Relaxed), 4);
+        assert_eq!(opened.load(Ordering::Relaxed), 6);
+    }
+
+    #[test]
+    fn a_read_on_a_socket_that_cannot_send_says_it_never_left() {
+        let (socket, input) = host(Duration::ZERO);
+        let link = ReadLink::start(socket, input, ()).unwrap();
+        link.writer
+            .lock()
+            .unwrap()
+            .shutdown(Shutdown::Write)
+            .unwrap();
+        assert_eq!(
+            list(&link, "unsent").unwrap_err().kind(),
+            io::ErrorKind::NotConnected
+        );
+        assert!(!link.usable());
     }
 
     #[test]
     fn a_read_the_host_never_answers_times_out_and_ends_the_socket() {
         let (socket, input) = host(Duration::ZERO);
-        let link = ReadLink::start(socket, input, ()).unwrap();
-        // Waiting the full answer time would slow the suite; close instead,
-        // as the timeout does, and check that the waiting read is released.
+        let link = ReadLink::start_with(socket, input, (), quick()).unwrap();
+        let started = Instant::now();
+        assert_eq!(
+            list(&link, "silent").unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert!(started.elapsed() >= quick().answer);
+        assert!(!link.usable());
+    }
+
+    #[test]
+    fn an_answer_that_keeps_coming_is_not_cut_off_by_the_wait_for_one_frame() {
+        let (socket, input) = host(Duration::ZERO);
+        // Frames come every 50 ms for 600 ms, longer than the wait for one.
+        let link = ReadLink::start_with(socket, input, (), quick()).unwrap();
+        let mut pages = 0;
+        let frame = Client::Discover {
+            id: "history".into(),
+            projects: None,
+        };
+        link.request(&frame, "history", |frame| match frame {
+            Server::Discovered { .. } => {
+                pages += 1;
+                None
+            }
+            Server::DiscoveredEnd { .. } => Some(Ok(())),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(pages, 12);
+        assert!(link.usable());
+    }
+
+    #[test]
+    fn a_link_replaced_for_its_age_finishes_the_reads_still_on_it() {
+        let pool = Pool::<()>::new();
+        let opened = AtomicUsize::new(0);
+        let open = || {
+            opened.fetch_add(1, Ordering::Relaxed);
+            let (socket, input) = host(Duration::from_millis(400));
+            ReadLink::start_with(
+                socket,
+                input,
+                (),
+                Timing {
+                    answer: Duration::from_secs(5),
+                    max_age: Duration::from_millis(100),
+                    idle: Duration::from_secs(5),
+                },
+            )
+        };
         thread::scope(|scope| {
-            let waiting = scope.spawn(|| list(&link, "silent"));
-            thread::sleep(Duration::from_millis(100));
-            link.close();
+            let slow = scope.spawn(|| pool.with("host", false, open, |link| list(link, "slow")));
+            thread::sleep(Duration::from_millis(200));
+            // The first link is now too old: this read gets a new one, and
+            // the slow read on the old one still gets its answer.
             assert_eq!(
-                waiting.join().unwrap().unwrap_err().kind(),
-                io::ErrorKind::ConnectionAborted
+                pool.with("host", false, open, |link| list(link, "new"))
+                    .unwrap(),
+                "new"
             );
+            assert_eq!(slow.join().unwrap().unwrap(), "slow");
         });
+        assert_eq!(opened.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn reads_waiting_for_an_open_share_its_failure() {
+        let pool = Pool::<()>::new();
+        let (opens, started) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let open = || {
+            opens.fetch_add(1, Ordering::Relaxed);
+            // Fail only once every read has asked, and the others wait.
+            while started.load(Ordering::Relaxed) < 4 {
+                thread::sleep(Duration::from_millis(10));
+            }
+            thread::sleep(Duration::from_millis(200));
+            Err::<ReadLink<()>, _>(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "The OX host did not answer.",
+            ))
+        };
+        thread::scope(|scope| {
+            let reads: Vec<_> = (0..4)
+                .map(|_| {
+                    let (pool, open, started) = (&pool, &open, &started);
+                    scope.spawn(move || {
+                        started.fetch_add(1, Ordering::Relaxed);
+                        pool.with("host", true, open, |link| list(link, "x"))
+                    })
+                })
+                .collect();
+            for read in reads {
+                assert_eq!(
+                    read.join().unwrap().unwrap_err().kind(),
+                    io::ErrorKind::TimedOut
+                );
+            }
+        });
+        assert_eq!(opens.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_link_nobody_uses_closes_after_its_idle_time() {
+        let (socket, input) = host(Duration::ZERO);
+        let link = ReadLink::start_with(
+            socket,
+            input,
+            (),
+            Timing {
+                answer: Duration::from_secs(5),
+                max_age: MAX_AGE,
+                idle: Duration::from_millis(200),
+            },
+        )
+        .unwrap();
+        list(&link, "used").unwrap();
+        let started = Instant::now();
+        while link.usable() {
+            assert!(started.elapsed() < Duration::from_secs(10));
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(started.elapsed() >= Duration::from_millis(150));
     }
 }

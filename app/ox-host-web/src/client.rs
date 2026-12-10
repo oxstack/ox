@@ -17,7 +17,7 @@ use std::{
     io,
     os::unix::net::UnixStream,
     sync::{Mutex, OnceLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio_tungstenite::{
@@ -74,11 +74,109 @@ pub(crate) const STALE_NONCE_HEADER: &str = "x-ox-stale-nonce";
 /// How long a nonce from a settings reply is used. The host holds each for 60
 /// seconds from when it issued it; the margin covers the reply's journey.
 const NEXT_NONCE_LIFE: Duration = Duration::from_secs(45);
-/// The most next nonces held per pairing. The host allows 8 outstanding
-/// challenges per device; two leave room for every other request.
+/// How long the host keeps a nonce it issued, used or not. Until then it
+/// counts against the host's limit of challenges outstanding per device.
+const HOST_NONCE_LIFE: Duration = Duration::from_secs(60);
+/// The most next nonces held or asked for per pairing. The host allows 8
+/// outstanding challenges per device; two leave room for every other request.
 const NEXT_NONCES: usize = 2;
-type HeldNonces = HashMap<String, Vec<(String, std::time::Instant)>>;
-static NEXT_NONCES_HELD: Mutex<Option<HeldNonces>> = Mutex::new(None);
+static NEXT_NONCES_HELD: Mutex<Option<HashMap<String, NonceBook>>> = Mutex::new(None);
+
+/// One pairing's settings nonces from earlier replies, and its requests out
+/// now that asked for one. Both count against [`NEXT_NONCES`], so requests
+/// running at once never make the host issue more than that.
+#[derive(Default)]
+struct NonceBook {
+    held: Vec<(String, Instant)>,
+    asking: usize,
+}
+
+impl NonceBook {
+    /// Nonces the host no longer holds stop counting.
+    fn expire(&mut self, now: Instant) {
+        self.held
+            .retain(|(_, at)| now.saturating_duration_since(*at) < HOST_NONCE_LIFE);
+    }
+
+    /// The youngest held nonce, while it is young enough to use. An older one
+    /// stays counted until the host has let it go.
+    fn take(&mut self, now: Instant) -> Option<String> {
+        self.expire(now);
+        let (_, at) = self.held.last()?;
+        if now.saturating_duration_since(*at) >= NEXT_NONCE_LIFE {
+            return None;
+        }
+        self.held.pop().map(|(nonce, _)| nonce)
+    }
+
+    /// Whether a request may ask for one more nonce; if so it is counted until
+    /// [`NonceBook::answered`].
+    fn ask(&mut self, now: Instant) -> bool {
+        self.expire(now);
+        let room = self.held.len() + self.asking < NEXT_NONCES;
+        self.asking += usize::from(room);
+        room
+    }
+
+    fn answered(&mut self, nonce: Option<String>, now: Instant) {
+        self.asking = self.asking.saturating_sub(1);
+        if let Some(nonce) = nonce {
+            self.held.push((nonce, now));
+        }
+    }
+}
+
+/// A settings request out now that asked for the next nonce.
+struct NonceAsk {
+    key: Option<String>,
+}
+
+impl NonceAsk {
+    fn new(key: String) -> Self {
+        let room = NEXT_NONCES_HELD
+            .lock()
+            .unwrap()
+            .get_or_insert_default()
+            .entry(key.clone())
+            .or_default()
+            .ask(Instant::now());
+        Self {
+            key: room.then_some(key),
+        }
+    }
+
+    fn asked(&self) -> bool {
+        self.key.is_some()
+    }
+
+    /// Hold the nonce the reply carried, if any. A pairing forgotten
+    /// meanwhile keeps none.
+    fn answered(mut self, nonce: Option<String>) {
+        if let Some(key) = self.key.take() {
+            answer_ask(&key, nonce);
+        }
+    }
+}
+
+impl Drop for NonceAsk {
+    /// A request that failed or was dropped got no nonce.
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            answer_ask(&key, None);
+        }
+    }
+}
+
+fn answer_ask(key: &str, nonce: Option<String>) {
+    if let Some(book) = NEXT_NONCES_HELD
+        .lock()
+        .unwrap()
+        .as_mut()
+        .and_then(|books| books.get_mut(key))
+    {
+        book.answered(nonce, Instant::now());
+    }
+}
 
 /// How one signed settings attempt ended without a reply.
 enum SettingsAttempt {
@@ -838,33 +936,12 @@ impl PairedClient {
     /// A settings nonce an earlier reply carried, while it is still young enough
     /// that the host holds it.
     fn take_next_nonce(&self) -> Option<String> {
-        let mut held = NEXT_NONCES_HELD.lock().unwrap();
-        let held = held.get_or_insert_default();
-        let nonces = held.get_mut(&self.nonce_key())?;
-        nonces.retain(|(_, at)| at.elapsed() < NEXT_NONCE_LIFE);
-        nonces.pop().map(|(nonce, _)| nonce)
-    }
-    /// Whether to ask the host for one more nonce: only while fewer than
-    /// [`NEXT_NONCES`] are held, so nonces this client never uses cannot crowd
-    /// the host's limit of challenges outstanding per device.
-    fn room_for_next_nonce(&self) -> bool {
-        let mut held = NEXT_NONCES_HELD.lock().unwrap();
-        let held = held.get_or_insert_default();
-        held.get_mut(&self.nonce_key()).is_none_or(|nonces| {
-            nonces.retain(|(_, at)| at.elapsed() < NEXT_NONCE_LIFE);
-            nonces.len() < NEXT_NONCES
-        })
-    }
-    fn hold_next_nonce(&self, nonce: String) {
-        let mut held = NEXT_NONCES_HELD.lock().unwrap();
-        let nonces = held
-            .get_or_insert_default()
-            .entry(self.nonce_key())
-            .or_default();
-        nonces.retain(|(_, at)| at.elapsed() < NEXT_NONCE_LIFE);
-        if nonces.len() < NEXT_NONCES {
-            nonces.push((nonce, std::time::Instant::now()));
-        }
+        NEXT_NONCES_HELD
+            .lock()
+            .unwrap()
+            .as_mut()?
+            .get_mut(&self.nonce_key())?
+            .take(Instant::now())
     }
     /// Forget the nonces held for this pairing, as when it is removed.
     pub fn forget_next_nonces(&self) {
@@ -889,7 +966,8 @@ impl PairedClient {
             None => self.proof("settings", Some(request)).await,
         }
         .map_err(SettingsAttempt::Failed)?;
-        let extra: &[(&str, &str)] = if self.room_for_next_nonce() {
+        let ask = NonceAsk::new(self.nonce_key());
+        let extra: &[(&str, &str)] = if ask.asked() {
             &[(NEXT_NONCE_HEADER, "1")]
         } else {
             &[]
@@ -912,14 +990,14 @@ impl PairedClient {
         }
         status_result(answer.status, "The host refused this settings request.")
             .map_err(SettingsAttempt::Failed)?;
-        if let Some(next) = answer
-            .headers
-            .get(NEXT_NONCE_HEADER)
-            .and_then(|value| value.to_str().ok())
-            .filter(|nonce| nonce.len() == 43)
-        {
-            self.hold_next_nonce(next.to_owned());
-        }
+        ask.answered(
+            answer
+                .headers
+                .get(NEXT_NONCE_HEADER)
+                .and_then(|value| value.to_str().ok())
+                .filter(|nonce| nonce.len() == 43)
+                .map(str::to_owned),
+        );
         answer.json().map_err(SettingsAttempt::Failed)
     }
     pub async fn choose_project(
@@ -1223,6 +1301,46 @@ async fn receive_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn requests_at_once_never_ask_for_more_next_nonces_than_the_limit() {
+        let key = "https://nonce-test.invalid\nconcurrent".to_owned();
+        let asks: Vec<NonceAsk> = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..8)
+                .map(|_| scope.spawn(|| NonceAsk::new(key.clone())))
+                .collect();
+            threads.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        assert_eq!(asks.iter().filter(|ask| ask.asked()).count(), NEXT_NONCES);
+        // Asks that end without a nonce free their place; answered ones hold.
+        let mut asked = asks.into_iter().filter(NonceAsk::asked);
+        asked.next().unwrap().answered(Some("a".repeat(43)));
+        drop(asked);
+        assert!(NonceAsk::new(key.clone()).asked());
+        let both = (NonceAsk::new(key.clone()), NonceAsk::new(key.clone()));
+        assert!(both.0.asked() && !both.1.asked());
+    }
+
+    #[test]
+    fn a_next_nonce_is_used_for_45_seconds_and_counted_until_the_host_drops_it() {
+        let start = Instant::now();
+        let mut book = NonceBook::default();
+        assert!(book.ask(start) && book.ask(start) && !book.ask(start));
+        book.answered(Some("old".into()), start);
+        book.answered(Some("new".into()), start + Duration::from_secs(10));
+        assert_eq!(
+            book.take(start + Duration::from_secs(20)).as_deref(),
+            Some("new")
+        );
+        // Too old to send, but the host still holds it: it takes a place.
+        let late = start + Duration::from_secs(50);
+        assert_eq!(book.take(late), None);
+        assert!(book.ask(late) && !book.ask(late));
+        book.answered(None, late);
+        let gone = start + Duration::from_secs(61);
+        assert_eq!(book.take(gone), None);
+        assert!(book.held.is_empty());
+    }
 
     #[tokio::test]
     async fn a_new_client_reads_an_old_bridges_single_text_snapshot() {

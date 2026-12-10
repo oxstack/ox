@@ -120,6 +120,18 @@ fn is_bidi_control(character: char) -> bool {
     )
 }
 
+/// What a host must do before this phone can use it, when the read failed
+/// because the host is too old. These errors are written by this app, from
+/// the host's protocol version or capabilities, so their text is safe to show.
+pub(crate) fn needs_update(error: &io::Error) -> Option<String> {
+    (error.kind() == io::ErrorKind::Unsupported).then(|| error.to_string())
+}
+
+/// A user-facing reason a read of the host failed.
+pub(crate) fn read_failure(error: &io::Error) -> String {
+    needs_update(error).unwrap_or_else(|| connection_error(error.kind()).to_owned())
+}
+
 /// A user-facing reason the check failed. Only the error kind is used, so a
 /// host's own error text (which can carry paths or internals) is never shown.
 pub(crate) fn connection_error(kind: io::ErrorKind) -> &'static str {
@@ -261,6 +273,24 @@ mod tests {
         assert_eq!(overview.host(), "Studio");
         assert_eq!(overview.version(), Some("0.1.0"));
         assert_eq!(overview.protocol(), 6);
+    }
+
+    #[test]
+    fn a_host_too_old_for_this_phone_says_to_update_it_rather_than_unreachable() {
+        use ox_desk_core::host_protocol::{FLEET_SUMMARY_VERSION, version_mismatch};
+        let outdated = io::Error::new(
+            io::ErrorKind::Unsupported,
+            version_mismatch(FLEET_SUMMARY_VERSION - 1, FLEET_SUMMARY_VERSION),
+        );
+        let message = needs_update(&outdated).unwrap();
+        assert!(message.contains("ox host restart"), "{message}");
+        assert_eq!(read_failure(&outdated), message);
+        let lost = io::Error::new(io::ErrorKind::TimedOut, "host internals");
+        assert_eq!(needs_update(&lost), None);
+        assert_eq!(
+            read_failure(&lost),
+            connection_error(io::ErrorKind::TimedOut)
+        );
     }
 
     #[test]
