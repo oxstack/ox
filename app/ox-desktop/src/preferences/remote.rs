@@ -41,9 +41,9 @@ pub(super) struct Remote {
     confirm_grant: Option<String>,
     owner: WeakEntity<super::Preferences>,
     pub(super) search_pairing: Option<(ScrollAnchor, bool)>,
-    /// What the next invitation adds to a device pairing.
+    /// Who the next invitation is for, and what a device invitation adds.
+    audience: Audience,
     terminal: bool,
-    worker_host: bool,
     rename: Option<(String, Entity<InputState>)>,
     own_relay: Option<OwnRelayForm>,
 }
@@ -68,8 +68,8 @@ impl Remote {
             invitation_expired: false,
             confirm_grant: None,
             search_pairing: None,
+            audience: Audience::Device,
             terminal: false,
-            worker_host: false,
             rename: None,
             own_relay: None,
         };
@@ -114,14 +114,17 @@ impl Remote {
         }
         cx.notify();
     }
-    /// The grants the tick boxes choose. A session link opens on a phone, so
-    /// it never adds a worker host.
-    fn grants(&self) -> Grants {
-        Grants {
-            device: true,
-            terminal: self.terminal && self.self_has_terminal(),
-            worker: self.worker_host && self.session.is_none(),
+    /// A session link opens on a phone, so it is always a device invitation.
+    fn audience(&self) -> Audience {
+        if self.session.is_some() {
+            Audience::Device
+        } else {
+            self.audience
         }
+    }
+    fn grants(&self) -> Grants {
+        self.audience()
+            .grants(self.terminal && self.self_has_terminal())
     }
     fn submit(&mut self, op: Operation, cx: &mut Context<Self>) {
         let renamed = matches!(op, Operation::RenameDevice(..));
@@ -253,60 +256,75 @@ impl Remote {
     /// The invitation controls: what it grants, and the button that makes it.
     fn invitation(&self, p: Palette, pair: Option<&Pairing>, cx: &Context<Self>) -> Div {
         let can_grant_terminal = self.self_has_terminal();
-        let mut boxes = div().flex().flex_wrap().gap_2();
-        if can_grant_terminal {
-            boxes = boxes.child(button(
-                p,
-                "remote-grant-terminal",
-                format!("{} Terminal access", if self.terminal { "☑" } else { "☐" }),
-                false,
-                !self.busy,
-                cx.listener(|s, _, _, cx| {
-                    s.terminal = !s.terminal;
-                    cx.notify();
-                }),
-            ));
-        }
+        let audience = self.audience();
+        let mut choices = div().flex().flex_wrap().gap_2().items_center();
         if self.session.is_none() {
-            boxes = boxes.child(button(
-                p,
-                "remote-grant-worker",
-                format!("{} Worker host", if self.worker_host { "☑" } else { "☐" }),
-                false,
-                !self.busy,
-                cx.listener(|s, _, _, cx| {
-                    s.worker_host = !s.worker_host;
-                    cx.notify();
-                }),
-            ));
+            choices = choices.child("This invitation is for");
+            for (id, choice) in [
+                ("remote-audience-device", Audience::Device),
+                ("remote-audience-host", Audience::Host),
+            ] {
+                choices = choices.child(crate::kit::choice_button(
+                    p,
+                    id,
+                    choice.label(),
+                    audience == choice,
+                    !self.busy,
+                    cx.listener(move |s, _, _, cx| {
+                        s.audience = choice;
+                        cx.notify();
+                    }),
+                ));
+            }
         }
+        let optional = (audience == Audience::Device && can_grant_terminal).then(|| {
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .items_center()
+                .child("Optional")
+                .child(crate::kit::choice_button(
+                    p,
+                    "remote-grant-terminal",
+                    if self.terminal {
+                        "Terminal access · On"
+                    } else {
+                        "Terminal access · Off"
+                    },
+                    self.terminal,
+                    !self.busy,
+                    cx.listener(|s, _, _, cx| {
+                        s.terminal = !s.terminal;
+                        cx.notify();
+                    }),
+                ))
+        });
         div()
             .flex()
             .flex_col()
             .gap_2()
-            .child(super::layout::section(p, "Pair a device"))
+            .child(super::layout::section(p, "Pair a device or host"))
             .when_some(self.qr.as_ref().zip(pair), |form, (image, pair)| {
                 form.child(self.pairing_code(p, image, pair))
             })
             .when(self.invitation_expired, |form| {
-                form.child(Self::note(p, "Invitation expired. Create another to pair a device."))
+                form.child(Self::note(
+                    p,
+                    "Invitation expired. Create another to pair a device.",
+                ))
             })
-            .child(boxes)
-            .child(Self::note(
-                p,
-                if can_grant_terminal {
-                    "Terminal access lets the device run commands as you on this computer. A worker host lets another OX host run workers here."
-                } else {
-                    "This device does not hold terminal access on this host, so it cannot grant terminal access to new invitations."
-                },
-            ))
+            .child(choices)
+            .child(Self::note(p, audience.includes()))
+            .children(optional)
+            .child(Self::note(p, audience.terminal_note(can_grant_terminal)))
             .child(button(
                 p,
                 "remote-pair",
                 if self.session.is_some() {
                     "Pair phone and open session"
                 } else {
-                    "Pair a device"
+                    audience.action()
                 },
                 true,
                 !self.busy,
@@ -781,6 +799,63 @@ fn pairing_expiry_summary(days: Option<u32>) -> String {
     }
 }
 
+/// Who an invitation is for. The two kinds of holder get different things,
+/// so the form asks this before it offers anything optional.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Audience {
+    /// A person's desktop or phone.
+    Device,
+    /// Another OX host, and the desktop on that machine.
+    Host,
+}
+impl Audience {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Device => "A desktop or phone",
+            Self::Host => "Another OX host",
+        }
+    }
+    fn action(self) -> &'static str {
+        match self {
+            Self::Device => "Pair a device",
+            Self::Host => "Invite a host",
+        }
+    }
+    /// What every invitation for this audience carries.
+    fn includes(self) -> &'static str {
+        match self {
+            Self::Device => "Always included: open and run sessions on this computer.",
+            Self::Host => {
+                "Always included: agents on that host start workers here, and the desktop on that machine opens sessions on this computer."
+            }
+        }
+    }
+    fn terminal_note(self, can_grant_terminal: bool) -> &'static str {
+        match self {
+            Self::Device if can_grant_terminal => {
+                "Terminal access lets the device run commands as you on this computer."
+            }
+            Self::Device => {
+                "This device does not hold terminal access on this host, so it cannot grant terminal access to new invitations."
+            }
+            Self::Host => {
+                "A host never receives terminal access. To give that machine's desktop a terminal, allow it under Paired devices after it pairs."
+            }
+        }
+    }
+    /// Terminal access belongs to a device invitation only.
+    fn grants(self, terminal: bool) -> Grants {
+        match self {
+            Self::Device => Grants {
+                device: true,
+                terminal,
+                worker: false,
+            },
+            Self::Host => ox_host_web::access::WORKER_HOST,
+        }
+    }
+}
+
 /// What an invitation lets its holder become, in words.
 fn granted(grants: Grants) -> String {
     let mut parts = Vec::new();
@@ -1095,6 +1170,19 @@ mod tests {
             }),
             "This invitation adds a device with terminal access and a worker host."
         );
+    }
+
+    #[::core::prelude::v1::test]
+    fn the_audience_decides_which_grants_an_invitation_can_carry() {
+        assert_eq!(Audience::Device.grants(false), Grants::DEVICE);
+        assert!(Audience::Device.grants(true).terminal);
+        assert!(!Audience::Device.grants(true).worker);
+        // A host invitation is the worker-host one and never carries a terminal.
+        for terminal in [false, true] {
+            let host = Audience::Host.grants(terminal);
+            assert_eq!(host, ox_host_web::access::WORKER_HOST);
+            assert!(host.worker && host.device && !host.terminal);
+        }
     }
 
     #[::core::prelude::v1::test]
