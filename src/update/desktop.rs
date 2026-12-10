@@ -462,11 +462,9 @@ async fn prepare(
         if verify_package(&candidate.generation(store)?, &candidate.version).is_ok() {
             // Upgrade the record from pre-deadline clients only after verification.
             let (base, _) = read_pending::<PathBuf>(store).ok_or("The staged update changed.")?;
-            let deadline = record_pending(store, &base, &candidate, unix_seconds()?)?;
+            record_pending(store, &base, &candidate, unix_seconds()?)?;
             let refresh = store.join("last-staged-check");
             if refresh_staged
-                && (unix_seconds()? < deadline
-                    || rejected_generation(store)?.as_ref() == Some(&candidate.generation(store)?))
                 && !fresh_stamp(&refresh, Duration::from_secs(1800))
                 && fs::metadata(store.join("pending.json"))?
                     .modified()?
@@ -476,8 +474,13 @@ async fn prepare(
                 fs::write(refresh, CURRENT)?;
                 let client = release_client()?;
                 // An unavailable release server must not strand an offline-ready update.
+                // Keep checking even after the original cutoff. A newer candidate can
+                // repair a failed preflight without extending the retirement deadline.
                 if let Ok(Some(newer)) = available(&client, channel).await
-                    && parse_version(&newer.version).is_some_and(|next| next > version)
+                    && parse_version(&newer.version).is_some_and(|next| {
+                        next > version
+                            || (next == version && hex::encode(newer.sha256) != candidate.digest)
+                    })
                 {
                     match stage(store, &client, &channel.download_url(&newer), &newer).await {
                         Ok(replacement) => return Ok(Some(replacement)),
