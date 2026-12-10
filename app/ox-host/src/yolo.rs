@@ -54,6 +54,7 @@ pub(crate) fn view(a: &Asking) -> AskView {
     let task = a.start.task.trim();
     let task = &task[..task.floor_char_boundary(600)];
     AskView {
+        changes: Vec::new(),
         command: None,
         id: request_id(o.job_id),
         token: String::new(),

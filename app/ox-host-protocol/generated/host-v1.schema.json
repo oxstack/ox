@@ -788,8 +788,31 @@
       ],
       "type": "object"
     },
+    "AskChange": {
+      "description": "One file of the changes an approval request would apply.",
+      "properties": {
+        "diff": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "diff"
+      ],
+      "type": "object"
+    },
     "AskView": {
       "properties": {
+        "changes": {
+          "description": "The file changes the request would apply, from the item it names, so a\nclient that was not sent that thread's items can show them.",
+          "items": {
+            "$ref": "#/$defs/AskChange"
+          },
+          "type": "array"
+        },
         "choice_details": {
           "items": {
             "type": [

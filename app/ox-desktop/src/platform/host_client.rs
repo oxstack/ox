@@ -1381,6 +1381,7 @@ mod process_monitor_tests {
         lock_screen: Option<ox_desk_core::asks::LockScreenDecisions>,
     ) -> ox_desk_core::host_protocol::AskView {
         ox_desk_core::host_protocol::AskView {
+            changes: Vec::new(),
             command: None,
             id: ox_desk_core::runtime::RequestId::Number(7),
             token: live_token(),
