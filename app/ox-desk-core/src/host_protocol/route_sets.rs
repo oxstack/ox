@@ -99,18 +99,14 @@ pub fn serialize<S: Serializer>(routes: &[Route], s: S) -> Result<S::Ok, S::Erro
 /// older than [`COMPACT_ROUTES_VERSION`](super::COMPACT_ROUTES_VERSION), which
 /// gets the same update message as any other protocol mismatch.
 pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Route>, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Sent {
-        Grouped(GroupedRoutes),
-        Plain(#[allow(dead_code)] Vec<serde::de::IgnoredAny>),
+    let value = serde_json::Value::deserialize(d)?;
+    if value.is_array() {
+        return Err(serde::de::Error::custom(OLDER_HOST));
     }
-    match Sent::deserialize(d)? {
-        Sent::Grouped(grouped) => grouped
-            .expand()
-            .ok_or_else(|| serde::de::Error::custom("a route run names a missing alias list")),
-        Sent::Plain(_) => Err(serde::de::Error::custom(OLDER_HOST)),
-    }
+    GroupedRoutes::deserialize(value)
+        .map_err(|error| serde::de::Error::custom(format!("Invalid grouped routes: {error}")))?
+        .expand()
+        .ok_or_else(|| serde::de::Error::custom("a route run names a missing alias list"))
 }
 
 /// Why a hello or directory with a plain route list cannot be read.
@@ -195,5 +191,20 @@ mod tests {
             "runtimes": [{ "runtime": "codex", "api": 0 }],
         }});
         assert!(serde_json::from_value::<Frame>(missing).is_err());
+    }
+
+    #[test]
+    fn an_older_hosts_hello_reads_as_unsupported_and_a_bad_group_says_so() {
+        let older = br#"{"type":"hello","version":6,"capabilities":[],"routes":[],"projects":[]}
+"#;
+        let error = crate::host_protocol::read_frame(&mut &older[..]).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+        assert_eq!(error.to_string(), OLDER_HOST);
+        let bad = serde_json::json!({ "routes": { "runtimes": [] } });
+        let error = serde_json::from_value::<Frame>(bad).err().unwrap();
+        assert!(
+            error.to_string().starts_with("Invalid grouped routes"),
+            "{error}"
+        );
     }
 }

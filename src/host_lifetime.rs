@@ -327,8 +327,9 @@ impl HostLink {
                         json!({"type":"worker_call","id":id,"caller":caller,"call":call})
                     }
                 };
+                let hello = json!({"type": "hello", "version": crate::ps::PROTOCOL_VERSION});
                 stream
-                    .write_all(b"{\"type\":\"hello\",\"version\":1}\n")
+                    .write_all(format!("{hello}\n").as_bytes())
                     .map_err(|e| e.to_string())?;
                 let mut reader = io::BufReader::new(stream);
                 let mut frame = frame;

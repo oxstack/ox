@@ -1569,7 +1569,16 @@ pub(crate) fn read_local_frame(input: &mut impl std::io::BufRead) -> io::Result<
             "Incomplete or oversized host frame",
         ));
     }
-    Ok(serde_json::from_slice(&bytes)?)
+    serde_json::from_slice(&bytes).map_err(|error| {
+        // A host older than `COMPACT_ROUTES_VERSION` sends a plain route list in
+        // its hello. Report it as the version mismatch it is, so a client shows
+        // "needs update", not "offline".
+        if error.to_string().contains(route_sets::OLDER_HOST) {
+            io::Error::new(io::ErrorKind::Unsupported, route_sets::OLDER_HOST)
+        } else {
+            error.into()
+        }
+    })
 }
 
 #[cfg(test)]

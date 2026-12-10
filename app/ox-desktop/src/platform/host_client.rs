@@ -1620,6 +1620,7 @@ mod process_monitor_tests {
             .unwrap();
         });
         let error = handshake_stream(client, None).expect_err("refused");
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
         assert!(
             error
                 .to_string()
