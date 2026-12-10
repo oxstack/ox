@@ -239,8 +239,13 @@ impl LaunchHistory {
         *self = Self::Reading;
     }
 
+    /// A history read finished. Only the launch's own read, still waiting
+    /// for the directory, can spare the directory's arrival a second read;
+    /// any other read leaves later refreshes reading history as before.
     pub(crate) fn finished(&mut self, read: bool) {
-        *self = if read { Self::Read } else { Self::None };
+        if *self == Self::Reading {
+            *self = if read { Self::Read } else { Self::None };
+        }
     }
 
     /// The directory arrived: whether the history must be read now. Only the
@@ -600,6 +605,22 @@ mod tests {
         history.started();
         assert!(!history.directory_arrived());
         // A later refresh reads it again, as every refresh did.
+        assert!(history.directory_arrived());
+
+        // The launch's read finishing after the directory arrived, and any
+        // later read, leave every later refresh reading history again.
+        history.finished(true);
+        assert!(history.directory_arrived());
+        history.finished(true);
+        assert!(history.directory_arrived());
+
+        // The launch's read succeeding before the directory arrives spares
+        // that one arrival only.
+        let mut history = LaunchHistory::default();
+        history.started();
+        history.finished(true);
+        assert!(!history.directory_arrived());
+        history.finished(true);
         assert!(history.directory_arrived());
         let mut history = LaunchHistory::default();
         history.started();
