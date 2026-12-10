@@ -625,11 +625,21 @@ impl Engine {
     pub(crate) fn move_receiver(&self) -> ox_host_web::move_transport::Receiver {
         move_receive::receiver(self.state_dir.clone(), self.host_id, self.tx.clone())
     }
+    #[cfg(test)]
     pub(crate) fn serve(&mut self, rx: Receiver<Message>) -> io::Result<()> {
+        self.serve_when_ready(rx, || Ok(()))
+    }
+
+    pub(crate) fn serve_when_ready(
+        &mut self,
+        rx: Receiver<Message>,
+        ready: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
         self.recover_routines()?;
         self.recover_worker_results();
         self.advance_source_moves()?;
         self.drive_move_transfers()?;
+        ready()?;
         // Mailbox messages served in a row while a timer was already overdue.
         let mut overdue_streak = 0u32;
         let mut was_engine_idle = self.idle_blockers_without_terminals().is_none();

@@ -465,7 +465,8 @@ async fn prepare(
             let deadline = record_pending(store, &base, &candidate, unix_seconds()?)?;
             let refresh = store.join("last-staged-check");
             if refresh_staged
-                && unix_seconds()? < deadline
+                && (unix_seconds()? < deadline
+                    || rejected_generation(store)?.as_ref() == Some(&candidate.generation(store)?))
                 && !fresh_stamp(&refresh, Duration::from_secs(1800))
                 && fs::metadata(store.join("pending.json"))?
                     .modified()?
@@ -495,6 +496,27 @@ async fn prepare(
     Ok(Some(
         stage(store, &client, &channel.download_url(&update), &update).await?,
     ))
+}
+
+fn allow_automatic_candidate(
+    store: &Path,
+    candidate: Option<Candidate>,
+) -> Result<Option<Candidate>, RelayError> {
+    if let Some(candidate) = &candidate
+        && candidate.digest != "current"
+        && rejected_generation(store)?.as_ref() == Some(&candidate.generation(store)?)
+    {
+        return Err(format!("OX {} failed to start previously. Waiting for another release. Use Update now to retry.", candidate.version).into());
+    }
+    Ok(candidate)
+}
+
+fn rejected_generation(store: &Path) -> Result<Option<PathBuf>, RelayError> {
+    match File::open(store.join("host-start-failed.json")) {
+        Ok(file) => Ok(Some(serde_json::from_reader(file)?)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
 }
 
 fn preferred_channel(
@@ -594,7 +616,12 @@ async fn stage_for_caller(store: &Path, background: bool) -> Result<Option<Candi
     if background && retry_later(store) && pending(store).is_none() {
         return Err("The last update check failed. OX will retry automatically.".into());
     }
-    record_check(store, prepare(store, channel, false).await)
+    let candidate = record_check(store, prepare(store, channel, background).await)?;
+    if background {
+        allow_automatic_candidate(store, candidate)
+    } else {
+        Ok(candidate)
+    }
 }
 
 fn command_lock(
@@ -664,6 +691,11 @@ pub(super) async fn command(
             _ => return Err(USAGE.into()),
         };
         let candidate = record_check(store, prepare(store, channel, host_background).await)?;
+        let candidate = if host_background {
+            allow_automatic_candidate(store, candidate)?
+        } else {
+            candidate
+        };
         let staged = candidate.map(|candidate| {
             let retire_by = staged_record(store).and_then(|(_, r)| r.retire_by);
             StagedRelease {
@@ -722,6 +754,38 @@ pub(super) async fn command(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn background_update_quarantine_is_specific_to_the_failed_artifact() {
+        let root = tempfile::tempdir().unwrap();
+        let store = root.path();
+        let first = Candidate {
+            version: "2.0.0".into(),
+            digest: "a".repeat(64),
+        };
+        let other = Candidate {
+            version: first.version.clone(),
+            digest: "b".repeat(64),
+        };
+        fs::write(
+            store.join("host-start-failed.json"),
+            serde_json::to_vec(&first.generation(store).unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert!(allow_automatic_candidate(store, Some(first)).is_err());
+        assert_eq!(
+            allow_automatic_candidate(store, Some(other.clone())).unwrap(),
+            Some(other)
+        );
+        let installed = Candidate {
+            version: "2.0.0".into(),
+            digest: "current".into(),
+        };
+        assert_eq!(
+            allow_automatic_candidate(store, Some(installed.clone())).unwrap(),
+            Some(installed)
+        );
+    }
 
     #[test]
     fn selects_the_published_archive_for_every_supported_target() {
