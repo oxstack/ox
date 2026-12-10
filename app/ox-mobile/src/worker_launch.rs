@@ -282,6 +282,7 @@ impl Inventory {
                     Runtime::Claude => "claude",
                     Runtime::Antigravity => "antigravity",
                     Runtime::OpenCode => "opencode",
+                    Runtime::Oxa => continue,
                 };
                 if runtimes.is_some_and(|items| items.iter().any(|item| item == runtime))
                     && (route != Route::CODEX_SUBSCRIPTION

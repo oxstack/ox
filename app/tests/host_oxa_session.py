@@ -1,10 +1,12 @@
 """Run a bundled Oxa tool turn and reopen it through the actual host launcher."""
 import argparse
 import collections
+from contextlib import closing
 import json
 import os
 from pathlib import Path
 import queue
+import shutil
 import socket
 import statistics
 import subprocess
@@ -13,6 +15,9 @@ import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from host_antigravity_session import Client, ready, response, setup
+from host_fixture import session_host
 
 
 class Provider(BaseHTTPRequestHandler):
@@ -137,6 +142,9 @@ class Provider(BaseHTTPRequestHandler):
             elif last["role"] == "user" and last["content"].splitlines()[0] == "preserve test exit":
                 delta = self.tool("pipeline", "bash", {"command": "false | cat"})
                 finish = "tool_calls"
+            elif last["role"] == "user" and last["content"].splitlines()[0] == "ask to read outside":
+                delta = self.tool("outside-read", "read", {"path": "../home/private.txt"})
+                finish = "tool_calls"
             elif last["role"] == "user" and last["content"].splitlines()[0] == "edit and verify":
                 delta = self.tool("write-fixture", "write", {"path": "written.txt", "content": "write succeeded\n"})
                 finish = "tool_calls"
@@ -146,6 +154,8 @@ class Provider(BaseHTTPRequestHandler):
                 })
                 finish = "tool_calls"
             else:
+                if last.get("tool_call_id") == "outside-read":
+                    assert "fixture outside content" in last["content"], last
                 if last.get("tool_call_id") == "read-fixture":
                     assert "sandbox tool fixture" in last["content"], last
                 if last.get("tool_call_id") == "verify-fixture":
@@ -410,6 +420,11 @@ def run(bundle, samples, require_workspace_shell):
             thread.start()
             try:
                 exercise(bundle, Path(work).resolve(), provider, samples, metrics, require_workspace_shell)
+                provider.expected_auth = "Bearer fixture-key"
+                provider.finish_hold.clear()
+                hosted = Path(work).resolve() / "hosted"
+                hosted.mkdir()
+                exercise_host(bundle, hosted, provider, samples, metrics)
                 assert provider.errors.empty(), list(provider.errors.queue)
                 assert provider.requests.empty(), list(provider.requests.queue)
             finally:
@@ -418,7 +433,11 @@ def run(bundle, samples, require_workspace_shell):
         for wire in ("anthropic_messages", "responses"):
             exercise_native(bundle, Path(work).resolve() / wire, wire)
     size = (bundle / "oxa-host").stat().st_size
-    print(f"oxa-host installed bytes={size}")
+    licenses = bundle.parent / "Resources" / "oxa-licenses" if sys.platform == "darwin" else bundle / "oxa-licenses"
+    revision = (licenses / "SOURCE-REVISION").read_text().strip()
+    assert len(revision) == 40 and all(c in "0123456789abcdef" for c in revision), revision
+    assert revision == os.environ.get("OX_OXA_REVISION", revision), revision
+    print(f"oxa-host installed bytes={size} source={revision}")
     for name, timings in metrics.items():
         p95 = sorted(timings)[max(0, (95 * len(timings) + 99) // 100 - 1)]
         print(f"{name} n={len(timings)} p50={statistics.median(timings):.1f}ms p95={p95:.1f}ms")
@@ -490,6 +509,8 @@ reasoning_mandatory = true
         ))
         assert text["assistantMessageEvent"]["delta"] == "fixture done"
         metrics[f"{label}_submit_to_first_text"].append(1000 * (text["_received_at"] - before))
+        if label == "cold":
+            metrics["cold_spawn_to_first_text"].append(1000 * (text["_received_at"] - child.started_at))
         result = child.receive(lambda event: event["type"] == "agent_settled")
         assert result["result"]["outcome"] == "done", result
         metrics[f"{label}_submit_to_settled"].append(1000 * (result["_received_at"] - before))
@@ -654,6 +675,122 @@ reasoning_mandatory = true
         child.close()
     if shell:
         assert (project / "command-executions.txt").read_text() == "x"
+
+
+def exercise_host(bundle, root, provider, samples, metrics):
+    """Desktop and Mobile use the same host actions and execution-host route."""
+    env = setup(root, bundle / "ox-host", bundle / "ox")
+    env["OX_FIXTURE_KEY"] = "fixture-key"
+    project = root / "project"
+    (project / "fixture.txt").write_text("sandbox tool fixture\n")
+    (project / "second.txt").write_text("second fixture\n")
+    (root / "home" / "private.txt").write_text("fixture outside content\n")
+    (root / "codex" / "codeox.toml").write_text(f'''
+[providers.fixture]
+base_url = "http://127.0.0.1:{provider.server_port}/v1"
+wire_api = "chat_completions"
+env_key = "OX_FIXTURE_KEY"
+discovery = false
+chat_reasoning_effort = "forward"
+[[providers.fixture.models]]
+id = "fixture-model"
+reasoning_efforts = ["low", "high"]
+default_reasoning_effort = "high"
+reasoning_mandatory = true
+''')
+    route = {"project": str(project), "route": {"runtime": "oxa", "billing": {"api": "fixture/fixture-model"}}}
+
+    def item_in(frame, role, text):
+        for change in frame.get("changes", []):
+            if role == "assistant" and change["kind"] == "append" and text in change["text"]:
+                return True
+            items = change.get("items", change.get("timeline", {}).get("items", []))
+            if any(item["role"] == role and
+                   (text in item["text"] or text in (item.get("detail") or {}).get("output", ""))
+                   for item in items):
+                return True
+        return False
+
+    def result(client, thread, outcome):
+        return client.until(lambda frame: any(
+            row["id"] == thread and row.get("detail", {}).get("last_result", {}).get("outcome") == outcome
+            for change in frame.get("changes", [])
+            for row in change.get("sessions", [change["session"]] if "session" in change else [])
+            if row.get("detail", {}).get("last_result")
+        ))
+
+    with session_host(root / "bin" / "ox-host", root, env, log=sys.stderr):
+        with closing(Client(env["OX_HOST_SOCKET"], 10)) as missing:
+            assert not any(r["runtime"] == "oxa" for r in missing.hello["routes"]), missing.hello
+        shutil.copy2(bundle / "oxa-host", root / "bin" / "oxa-host")
+        with closing(Client(env["OX_HOST_SOCKET"], 9)) as old:
+            assert route["route"] not in old.hello["routes"], old.hello
+        with closing(Client(env["OX_HOST_SOCKET"], 10)) as desktop:
+            assert route["route"] in desktop.hello["routes"], desktop.hello
+            assert not any(r["runtime"] == "oxa" and r["billing"] == "subscription"
+                           for r in desktop.hello["routes"]), desktop.hello
+            desktop.send(type="surface", surface="desktop")
+            ready(desktop, route)
+            desktop.act(route, "workspace", {"set_next_access": "workspace"})
+            response(desktop, "workspace", ["ack"])
+            before = time.monotonic()
+            desktop.act(route, "edit", {"send_text": [None, "edit both files"]})
+            thread = response(desktop, "edit", ["opened"])["thread"]
+            desktop.until(lambda frame: item_in(frame, "assistant", "fixture done"))
+            metrics["host_start_to_first_text_with_edit_and_check"].append(1000 * (time.monotonic() - before))
+            result(desktop, thread, "completed")
+            assert (project / "fixture.txt").read_text() == "ready\n"
+            assert (project / "second.txt").read_text() == "verified\n"
+            _, edit = provider.requests.get(timeout=10)
+            _, check = provider.requests.get(timeout=10)
+            assert edit["messages"][-1]["role"] == "user"
+            assert "both checks passed" in check["messages"][-1]["content"]
+            desktop.act(route, "approval", {"send_text": [thread, "ask to read outside"]})
+            request = desktop.until(lambda f: next((
+                ask for c in f.get("changes", []) if c["kind"] == "asks" for ask in c["asks"]
+            ), None))
+            desktop.act(route, "allow", {"answer_ask": [request["id"], 0]}, request["token"])
+            response(desktop, "allow", ["ack"])
+            result(desktop, thread, "completed")
+            provider.requests.get(timeout=10)
+            provider.requests.get(timeout=10)
+            desktop.act(route, "hold", {"send_text": [thread, "hold for stop"]})
+            provider.requests.get(timeout=10)
+        with closing(Client(env["OX_HOST_SOCKET"], 10)) as phone:
+            phone.send(type="surface", surface="phone")
+            phone.open(route)
+            state = phone.until(lambda f: f["type"] == "snapshot")["scopes"][0]
+            assert any(row["id"] == thread and "stop" in row["capabilities"]
+                       for row in state["sessions"]), state
+            phone.act(route, "stop", {"stop": thread})
+            result(phone, thread, "stopped")
+            response(phone, "stop", ["ack"])
+            provider.finish_hold.set()
+
+    with session_host(root / "bin" / "ox-host", root, env, log=sys.stderr):
+        with closing(Client(env["OX_HOST_SOCKET"], 10)) as phone:
+            phone.send(type="surface", surface="phone")
+            ready(phone, route)
+            phone.act(route, "reopen", {"select_thread": thread})
+            phone.until(lambda frame: item_in(frame, "tool", "both checks passed"))
+            phone.act(route, "continue", {"send_text": [thread, "after stop"]})
+            phone.until(lambda frame: item_in(frame, "assistant", "fixture done"))
+            result(phone, thread, "completed")
+            _, payload = provider.requests.get(timeout=10)
+            assert any(message["role"] == "tool" and "both checks passed" in message["content"]
+                       for message in payload["messages"]), payload
+            seen = {thread}
+            for index in range(samples):
+                key = f"cold-host-{index}"
+                start = time.monotonic()
+                phone.act(route, key, {"send_text": [None, "cold start"]})
+                other = response(phone, key, ["opened"])["thread"]
+                assert other not in seen
+                seen.add(other)
+                phone.until(lambda frame: item_in(frame, "assistant", "fixture done"))
+                metrics["host_cold_send_to_first_text"].append(1000 * (time.monotonic() - start))
+                result(phone, other, "completed")
+                provider.requests.get(timeout=10)
 
 
 if __name__ == "__main__":

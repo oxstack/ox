@@ -54,7 +54,7 @@ fn supports_access(route: &Route) -> bool {
 
 fn default_route(route: Route) -> RoutineRoute {
     let access = match route.runtime {
-        Runtime::Codex | Runtime::OpenCode => Access::Workspace,
+        Runtime::Codex | Runtime::OpenCode | Runtime::Oxa => Access::Workspace,
         _ => match Access::choices(route.runtime)
             .first()
             .copied()

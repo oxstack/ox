@@ -384,6 +384,8 @@ pub(super) struct ModelPicker {
     runtime: Option<Runtime>,
     source_runtime: Option<Runtime>,
     host_opencode: Option<bool>,
+    host_oxa: Vec<String>,
+    overlay_runtime: Option<Runtime>,
     route_catalog: Option<Entity<Vec<String>>>,
     /// Whether any API provider is configured; assumed until settings load.
     providers: bool,
@@ -453,6 +455,8 @@ impl ModelPicker {
             runtime: None,
             source_runtime: None,
             host_opencode: None,
+            host_oxa: Vec::new(),
+            overlay_runtime: None,
             route_catalog: None,
             providers: true,
             handoff: false,
@@ -498,6 +502,42 @@ impl ModelPicker {
         self
     }
 
+    pub(super) fn with_host_oxa(self, project: PathBuf, cx: &mut Context<Self>) -> Self {
+        let link = self.link.clone();
+        let task = cx.background_spawn(async move {
+            link.check_project(&project)
+                .ok()
+                .into_iter()
+                .flat_map(|directory| directory.routes)
+                .filter_map(|route| match (route.runtime, route.billing) {
+                    (Runtime::Oxa, ox_desk_core::runtime::Billing::Api(alias)) => Some(alias),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        });
+        cx.spawn(async move |picker, cx| {
+            let aliases = task.await;
+            let _ = picker.update(cx, |picker, cx| {
+                picker.host_oxa = aliases.clone();
+                picker.add_aliases(aliases);
+                cx.notify();
+            });
+        })
+        .detach();
+        self
+    }
+
+    pub(super) fn host_oxa_available(&self) -> bool {
+        !self.host_oxa.is_empty()
+    }
+
+    pub(super) fn set_overlay_runtime(&mut self, runtime: Runtime, cx: &mut Context<Self>) {
+        self.overlay_runtime = Some(runtime);
+        self.cursor = 0;
+        self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        cx.notify();
+    }
+
     pub(super) fn host_opencode_available(&self) -> bool {
         self.host_opencode == Some(true)
     }
@@ -523,6 +563,7 @@ impl ModelPicker {
             .push(cx.observe(catalog, move |s, catalog, cx| {
                 s.entries.clone_from(&native);
                 s.add_aliases(catalog.read(cx).iter().cloned());
+                s.add_aliases(s.host_oxa.clone());
                 cx.notify();
             }));
         self
@@ -542,6 +583,7 @@ impl ModelPicker {
     /// Replace the catalog, keeping the search text and cursor position.
     pub(super) fn set_entries(&mut self, entries: Vec<Entry>, cx: &mut Context<Self>) {
         self.entries = dedup(entries);
+        self.add_aliases(self.host_oxa.clone());
         self.cursor = 0;
         cx.notify();
     }
@@ -561,7 +603,9 @@ impl ModelPicker {
     }
 
     fn rows(&self, cx: &App) -> Vec<Row> {
-        let configured = if self.runtime == Some(Runtime::OpenCode) {
+        let configured = if self.runtime.or(self.overlay_runtime) == Some(Runtime::Oxa) {
+            Some(self.host_oxa.iter().map(String::as_str).collect())
+        } else if self.runtime == Some(Runtime::OpenCode) {
             let Some(catalog) = &self.route_catalog else {
                 return vec![];
             };
@@ -736,9 +780,9 @@ impl ModelPicker {
                 let plan = entry.is_plan();
                 let star = *starred;
                 let active = selected == Some(ix);
-                let opencode = self.runtime == Some(Runtime::OpenCode);
-                let current = entry.current && (!opencode || self.runtime == self.source_runtime);
-                let new_session = !current && (entry.new_session || opencode);
+                let api_only = self.runtime.is_some_and(Runtime::api_only);
+                let current = entry.current && (!api_only || self.runtime == self.source_runtime);
+                let new_session = !current && (entry.new_session || api_only);
                 let handoff = self.handoff;
                 let probe_id: gpui::ElementId = ("model-row", ix).into();
                 let probe_label: SharedString = format!("{} · {}", entry.label, id).into();
@@ -981,10 +1025,14 @@ impl Render for ModelPicker {
                 ("model-run-codex", Runtime::Codex),
                 ("model-run-claude", Runtime::Claude),
                 ("model-run-opencode", Runtime::OpenCode),
+                ("model-run-oxa", Runtime::Oxa),
             ] {
-                let opencode = choice == Runtime::OpenCode;
-                let available = self.host_opencode == Some(true);
-                if opencode && !available && runtime != Runtime::OpenCode {
+                let available = match choice {
+                    Runtime::OpenCode => self.host_opencode_available(),
+                    Runtime::Oxa => self.host_oxa_available(),
+                    _ => true,
+                };
+                if !available && runtime != choice {
                     continue;
                 }
                 control = control.child(kit::choice_button(
@@ -992,9 +1040,9 @@ impl Render for ModelPicker {
                     id,
                     choice.name(),
                     runtime == choice,
-                    !opencode || available,
+                    available,
                     cx.listener(move |this, _, _, cx| {
-                        if opencode || this.runtime == Some(Runtime::OpenCode) {
+                        if choice.api_only() || this.runtime.is_some_and(Runtime::api_only) {
                             this.cursor = 0;
                             this.scroll.scroll_to_item(0, ScrollStrategy::Top);
                         }
@@ -1011,6 +1059,8 @@ impl Render for ModelPicker {
                         Some(true) => "OpenCode runs on the host with OX API models.",
                         Some(false) => "OpenCode is not installed on the host.",
                     }
+                } else if runtime == Runtime::Oxa {
+                    "Oxa runs on the host with OX API models."
                 } else {
                     "API models run with this runtime; subscription rows use their own."
                 },

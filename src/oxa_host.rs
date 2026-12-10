@@ -145,7 +145,9 @@ pub async fn run(home: &Path) -> Result<u8, RelayError> {
     {
         return Err("the Oxa host state must be a canonical private directory".into());
     }
-    let runner = std::env::current_exe()?.with_file_name("oxa-host");
+    let runner = std::env::current_exe()?
+        .canonicalize()?
+        .with_file_name("oxa-host");
     let config = CodeoxConfig::load(&CodeoxConfig::path(home))?;
     let saved = provider::SavedKeys::for_config(home, &config)?;
     let specs: Vec<_> = config

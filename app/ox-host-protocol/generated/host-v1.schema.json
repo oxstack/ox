@@ -4589,7 +4589,8 @@
         "codex",
         "claude",
         "antigravity",
-        "opencode"
+        "opencode",
+        "oxa"
       ],
       "type": "string"
     },

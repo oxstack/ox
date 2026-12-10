@@ -390,17 +390,18 @@ impl Store {
     fn scope_caps(&self) -> Vec<String> {
         let mut caps = Vec::new();
         if self.is_opencode() {
-            return if self.can_send(None) {
-                vec![
+            if self.can_send(None) {
+                caps.extend([
                     "start".into(),
                     "access".into(),
                     "attach_file".into(),
-                    "attach_image".into(),
                     "mention".into(),
-                ]
-            } else {
-                caps
-            };
+                ]);
+                if self.profile.route.runtime == crate::runtime::Runtime::OpenCode {
+                    caps.push("attach_image".into());
+                }
+            }
+            return caps;
         }
         if self.can_send(None) {
             caps.extend(["start".into(), "access".into()]);

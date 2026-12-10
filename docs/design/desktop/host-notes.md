@@ -14,10 +14,19 @@ the same route still allows reopen. The runner uses the resolved model limits
 without requesting a catalog. The packaged fixture in
 [`app/tests/host_oxa_session.py`](../../../app/tests/host_oxa_session.py)
 exercises launch, reasoning, reading, editing, shell verification, cancellation
-and reopen. Desktop and Mobile route discovery do not advertise this transport
-yet.
+and reopen. Desktop and Mobile advertise Oxa on protocol version 10 or later
+when the execution host has the packaged worker and an OX API model. Choose
+**Oxa** and an API model in the harness picker. The host runs the worker and
+keeps its transcript and permissions across client reconnects and host restarts.
+Hosted Oxa accepts text prompts and uses its own workspace tools.
 
-The native protocol uses newline-delimited JSON on a Unix socket in a private, user-owned directory. The host selects the highest mutually supported protocol version (1 through 4). Antigravity needs version 2 or higher. An OpenCode route needs version 3. From version 4 a client receives only the text a running command printed and only the items of an earlier page; the host sends an older client the whole item or timeline instead. The daemon checks the peer's OS user. A canonical project directory and billing route identify a store. Codex retains a separate app-server for each such boundary. Claude maintains a process per native session. Native clients continue to own login, provider credentials and transcript files. Metadata discovery reads unopened native histories without beginning a turn. An unavailable or unverifiable saved billing route cannot silently become a different route.
+Each package run resolves [Oxa main](https://github.com/oxstack/oxa/tree/main)
+once. All platforms compile the same commit with its Cargo lockfile. The
+package records the commit in the Oxa licenses directory as
+`SOURCE-REVISION`. A local run of `app/package.sh` checks current Oxa main too.
+Set `OX_OXA_REVISION` to a recorded SHA to reproduce a package.
+
+The native protocol uses newline-delimited JSON on a Unix socket in a private, user-owned directory. The host selects the highest mutually supported protocol version. Antigravity needs version 2 or higher, OpenCode needs version 3, and Oxa needs version 10. From version 4 a client receives only the text a running command printed and only the items of an earlier page; the host sends an older client the whole item or timeline instead. The daemon checks the peer's OS user. A canonical project directory and billing route identify a store. Codex retains a separate app-server for each such boundary. Claude maintains a process per native session. Native clients continue to own login, provider credentials and transcript files. Metadata discovery reads unopened native histories without beginning a turn. An unavailable or unverifiable saved billing route cannot silently become a different route.
 
 Clients receive a catalog of projects and routes and the actions available on their selected session. Both interfaces subscribe to a live navigation catalog across projects. Its snapshot and deltas carry session rows, activity, parent IDs and pending-request indicators. Opening a session subscribes to its project and route for transcript and approval detail. The desktop falls back to the earlier all-scope subscription when connected to an older host. The initial snapshot includes session identities and parentage, ordered timeline items, capabilities and pending asks. A transcript item is keyed by thread, turn and item ID. Content updates replace the indicated item, append text to its reply or to its command output, or put a page of earlier items in front. A session can change model, permissions or available actions during a turn. Clients use the host's confirmed capabilities for controls.
 

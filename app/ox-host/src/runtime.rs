@@ -267,6 +267,15 @@ impl RuntimeConfig {
             .collect()
     }
     pub(crate) fn installed(&self, runtime: Runtime) -> bool {
+        if runtime == Runtime::Oxa {
+            return self
+                .ox
+                .canonicalize()
+                .unwrap_or_else(|_| self.ox.clone())
+                .with_file_name(runtime.executable())
+                .metadata()
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
+        }
         env::split_paths(&self.path).any(|p| {
             p.join(runtime.executable())
                 .metadata()
@@ -347,7 +356,7 @@ impl RuntimeConfig {
                     || match r.runtime {
                         Runtime::Codex => s.chatgpt_account,
                         Runtime::Claude => s.claude_account,
-                        Runtime::OpenCode => false,
+                        Runtime::OpenCode | Runtime::Oxa => false,
                         Runtime::Antigravity => antigravity,
                     }
             })
@@ -361,6 +370,13 @@ impl RuntimeConfig {
                     })
                     .into_iter()
                     .flatten(),
+            )
+            .chain(
+                (s.api_provider.as_deref() == Some("codeox") && self.installed(Runtime::Oxa))
+                    .then_some(models.iter())
+                    .into_iter()
+                    .flatten()
+                    .map(|alias| Runtime::Oxa.route(Some(alias.clone()))),
             )
             .collect();
         Ok(Prepared {
@@ -517,6 +533,7 @@ impl RuntimeConfig {
                     move |e| deliver(e),
                 )
             }
+            Runtime::Oxa => return Err(io::Error::other("Oxa requires the bundled host worker")),
             Runtime::OpenCode => {
                 return Err(io::Error::other(
                     "Hosted OpenCode requires an explicitly enrolled local route",

@@ -633,7 +633,7 @@ impl Host {
         let active = self.panes[self.active].read(cx).route.runtime;
         let project = self.panes[self.active].read(cx).project.clone();
         self.model_runtime = if !active.supports_api()
-            || (matches!(active, Runtime::Claude | Runtime::OpenCode)
+            || (matches!(active, Runtime::Claude | Runtime::OpenCode | Runtime::Oxa)
                 && self.models.read(cx).is_empty())
         {
             Runtime::Codex
@@ -647,7 +647,11 @@ impl Host {
             .map(|id| model_picker::api_entry(id))
             .collect();
         let picker = cx.new(|cx| {
-            ModelPicker::new(self.link.clone(), entries, window, cx).with_host_opencode(project, cx)
+            let mut picker = ModelPicker::new(self.link.clone(), entries, window, cx)
+                .with_host_opencode(project.clone(), cx)
+                .with_host_oxa(project, cx);
+            picker.set_overlay_runtime(self.model_runtime, cx);
+            picker
         });
         cx.observe(&picker, |_, _, cx| cx.notify()).detach();
         let subscription = cx.subscribe_in(
@@ -720,7 +724,8 @@ impl Host {
         let picker = cx.new(|cx| {
             ModelPicker::new(self.link.clone(), entries, window, cx)
                 .with_runtime(runtime)
-                .with_host_opencode(project, cx)
+                .with_host_opencode(project.clone(), cx)
+                .with_host_oxa(project, cx)
                 .with_route_catalog(&self.models, cx)
         });
         let subscription = cx.subscribe_in(
@@ -758,6 +763,7 @@ impl Host {
     }
     fn model_overlay(&mut self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let (picker, _) = self.model_picker.as_ref()?;
+        let picker = picker.clone();
         let p = Palette::get(cx);
         let runtime = self.model_runtime;
         let mut runtimes = div().flex().gap_1().child(choice_button(
@@ -768,6 +774,9 @@ impl Host {
             true,
             cx.listener(|s, _, _, cx| {
                 s.model_runtime = Runtime::Codex;
+                if let Some((picker, _)) = &s.model_picker {
+                    picker.update(cx, |p, cx| p.set_overlay_runtime(Runtime::Codex, cx));
+                }
                 cx.notify();
             }),
         ));
@@ -780,6 +789,9 @@ impl Host {
                 true,
                 cx.listener(|s, _, _, cx| {
                     s.model_runtime = Runtime::Claude;
+                    if let Some((picker, _)) = &s.model_picker {
+                        picker.update(cx, |p, cx| p.set_overlay_runtime(Runtime::Claude, cx));
+                    }
                     cx.notify();
                 }),
             ));
@@ -792,10 +804,29 @@ impl Host {
                     true,
                     cx.listener(|s, _, _, cx| {
                         s.model_runtime = Runtime::OpenCode;
+                        if let Some((picker, _)) = &s.model_picker {
+                            picker.update(cx, |p, cx| p.set_overlay_runtime(Runtime::OpenCode, cx));
+                        }
                         cx.notify();
                     }),
                 ));
             }
+        }
+        if picker.read(cx).host_oxa_available() || runtime == Runtime::Oxa {
+            runtimes = runtimes.child(choice_button(
+                p,
+                "model-runtime-oxa",
+                Runtime::Oxa.name(),
+                runtime == Runtime::Oxa,
+                picker.read(cx).host_oxa_available(),
+                cx.listener(|s, _, _, cx| {
+                    s.model_runtime = Runtime::Oxa;
+                    if let Some((picker, _)) = &s.model_picker {
+                        picker.update(cx, |p, cx| p.set_overlay_runtime(Runtime::Oxa, cx));
+                    }
+                    cx.notify();
+                }),
+            ));
         }
         Some(
             div()
@@ -1382,7 +1413,7 @@ impl Host {
                     let carried = view.store.as_mut().and_then(|store| {
                         // Preserve the original draft while a newly chosen OpenCode
                         // route starts and checks the installed runtime's protocol.
-                        if store.selected().is_some() || event.0.runtime == Runtime::OpenCode {
+                        if store.selected().is_some() || event.0.runtime.api_only() {
                             return None;
                         }
                         let text = store.draft(None).to_owned();
@@ -1648,7 +1679,7 @@ impl Host {
                 p.project == project && p.route == route
             })
             .unwrap_or_else(|| {
-                let is_opencode = route.runtime == Runtime::OpenCode;
+                let is_opencode = route.runtime.api_only();
                 let pane = Self::pane(
                     self.link.clone(),
                     self.workers.clone(),

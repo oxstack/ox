@@ -28,8 +28,13 @@ pub(crate) fn encode(frame: &Server) -> io::Result<Packet> {
 
 pub(crate) fn encode_for(mut frame: Server, version: u32) -> io::Result<Option<Packet>> {
     match &mut frame {
-        Server::Routines { response, .. } if version < ROUTINE_INTERVAL_VERSION => {
-            response.omit_intervals();
+        Server::Routines { response, .. } => {
+            if version < ROUTINE_INTERVAL_VERSION {
+                response.omit_intervals();
+            }
+            if version < ox_desk_core::host_protocol::OXA_VERSION {
+                response.omit_unsupported_routes(version);
+            }
         }
         Server::Hello { routes, .. } => routes.retain(|route| supports_route(version, route)),
         Server::Snapshot { scopes, .. } => {
@@ -42,6 +47,21 @@ pub(crate) fn encode_for(mut frame: Server, version: u32) -> io::Result<Option<P
             directory
                 .routes
                 .retain(|route| supports_route(version, route));
+            if directory
+                .new_thread_route
+                .as_ref()
+                .is_some_and(|route| !supports_route(version, route))
+            {
+                directory.new_thread_route = None;
+            }
+        }
+        Server::Projects {
+            new_thread_route, ..
+        } if new_thread_route
+            .as_ref()
+            .is_some_and(|route| !supports_route(version, route)) =>
+        {
+            *new_thread_route = None;
         }
         Server::Processes { processes, .. } => {
             processes.retain(|process| supports_route(version, &process.scope.route));

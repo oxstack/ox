@@ -502,8 +502,11 @@ impl Store {
                 ));
             }
         };
+        let runtime = self.profile.route.runtime.name();
         if self.state != Connection::Ready {
-            return Err(io::Error::other("OpenCode is connecting or offline"));
+            return Err(io::Error::other(format!(
+                "{runtime} is connecting or offline"
+            )));
         }
         match &command {
             Command::Send {
@@ -513,12 +516,12 @@ impl Store {
                 ..
             } => {
                 if !self.can_send(owner.as_deref()) {
-                    return Err(io::Error::other(
-                        "Open this OpenCode session before sending, or wait for its current turn",
-                    ));
+                    return Err(io::Error::other(format!(
+                        "Open this {runtime} session before sending, or wait for its current turn"
+                    )));
                 }
                 if (text.trim().is_empty() && images.is_empty()) || text.len() > MAX_PROMPT_BYTES {
-                    return Err(io::Error::other("Invalid OpenCode prompt size"));
+                    return Err(io::Error::other(format!("Invalid {runtime} prompt size")));
                 }
                 if images
                     .iter()
@@ -537,9 +540,9 @@ impl Store {
             | Command::AnswerQuestions(id, ..)
                 if self.catalog.get(id).is_none() =>
             {
-                return Err(io::Error::other(
-                    "OpenCode session is absent from this host route",
-                ));
+                return Err(io::Error::other(format!(
+                    "{runtime} session is absent from this host route"
+                )));
             }
             _ => (),
         }
@@ -1120,12 +1123,12 @@ impl Store {
             session.capabilities.push("ended".into());
         }
         if self.can_send(Some(id)) {
-            session.capabilities.extend([
-                "send".into(),
-                "attach_file".into(),
-                "attach_image".into(),
-                "mention".into(),
-            ]);
+            session
+                .capabilities
+                .extend(["send".into(), "attach_file".into(), "mention".into()]);
+            if self.profile.route.runtime == crate::runtime::Runtime::OpenCode {
+                session.capabilities.push("attach_image".into());
+            }
         }
         if self.state == Connection::Ready
             && matches!(session.status.as_str(), "running" | "needs_input")

@@ -195,6 +195,21 @@ pub struct RoutineResponse {
 }
 
 impl RoutineResponse {
+    pub fn omit_unsupported_routes(&mut self, version: u32) {
+        let supports =
+            |route: &RoutineRoute| crate::host_protocol::supports_route(version, &route.route);
+        self.definitions.retain(|definition| {
+            if supports(&definition.primary) && definition.backup.as_ref().is_none_or(supports) {
+                return true;
+            }
+            self.runs.retain(|run| run.routine != definition.id);
+            self.next_by_routine.remove(&definition.id);
+            false
+        });
+        self.runs
+            .retain(|run| run.attempts.iter().all(|attempt| supports(&attempt.route)));
+    }
+
     /// Older clients cannot decode interval definitions. Keep the rest of the
     /// response available, and remove related history and calendar previews.
     pub fn omit_intervals(&mut self) {

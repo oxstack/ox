@@ -28,7 +28,8 @@ pub const SUBSCRIBE_RESUME_VERSION: u32 = 7;
 /// least this version for its fleet card; against an older one it says which side to
 /// update (`version_mismatch`).
 pub const FLEET_SUMMARY_VERSION: u32 = 9;
-pub const VERSION: u32 = FLEET_SUMMARY_VERSION;
+pub const OXA_VERSION: u32 = 10;
+pub const VERSION: u32 = OXA_VERSION;
 pub const MIN_VERSION: u32 = 1;
 const ANTIGRAVITY_VERSION: u32 = 2;
 /// From this version a client applies a suffix to a command's output and a page
@@ -50,6 +51,7 @@ pub fn supports_runtime(version: u32, runtime: crate::runtime::Runtime) -> bool 
     match runtime {
         Runtime::Antigravity => version >= ANTIGRAVITY_VERSION,
         Runtime::OpenCode => version >= 3,
+        Runtime::Oxa => version >= OXA_VERSION,
         Runtime::Codex | Runtime::Claude => true,
     }
 }
