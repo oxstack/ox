@@ -29,6 +29,9 @@ pub(in crate::store) struct Resume {
     awaiting_snapshot: bool,
     /// The link closed. What it cleared, kept for a resume of exactly `applied`.
     kept: Option<Box<Kept>>,
+    /// This replica's link has closed once. A later close (the writer and the reader
+    /// both report one) never keeps again: the replica is already cleared.
+    closed: bool,
 }
 
 pub(in crate::store) struct Kept {
@@ -75,9 +78,11 @@ impl Store {
         let Some(remote) = self.remote() else {
             return false;
         };
-        // A second close of the same link (writer and reader both report) keeps
-        // the first copy; a replica that never applied a cursor cannot resume.
-        if remote.resume.kept.is_some() || remote.resume.applied.is_none() {
+        // Only the first close keeps: by a second one the first has cleared the
+        // replica. A replica that never applied a cursor cannot resume.
+        let first = !remote.resume.closed;
+        self.remote_mut().resume.closed = true;
+        if !first || self.remote().is_some_and(|r| r.resume.applied.is_none()) {
             return false;
         }
         let kept = Kept {
@@ -118,7 +123,8 @@ impl Store {
             // The host replayed onto a replica that did not continue the closed one.
             return self.request_snapshot().map(|()| false);
         }
-        // A frame the closed link still delivered moves the replica past its kept copy.
+        // A frame the closed link still delivered applies to a cleared replica, so
+        // it can no longer resume.
         resume.kept = None;
         resume.applied = Some(cursor.clone());
         Ok(true)
@@ -174,7 +180,12 @@ impl Store {
             .kept
             .take()
             .expect("a resume point keeps the closed replica");
-        self.remote_mut().resume.after = None;
+        let resume = &mut self.remote_mut().resume;
+        resume.after = None;
+        resume.closed = false;
+        // The close queued every selected or busy thread to reopen; a replica
+        // continued on a new connection has nothing to reopen.
+        self.reopen.clear();
         let Kept {
             state,
             asks,
@@ -280,5 +291,95 @@ mod tests {
             changes: vec![],
         })));
         assert!(store.resume_point().is_none());
+    }
+
+    /// A replica on a new connection that subscribed with `after`. It counts the
+    /// snapshots it asks for.
+    fn resuming(after: Cursor) -> (Store, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = asked.clone();
+        let mut store = replica();
+        store.set_resume(
+            Some(after),
+            Box::new(move || {
+                count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            }),
+        );
+        (store, asked)
+    }
+    fn delta(seq: u64) -> LinkEvent {
+        LinkEvent::Host(Box::new(Server::Delta {
+            cursor: at(seq),
+            scope: scope(),
+            changes: vec![],
+        }))
+    }
+    fn ready_replica() -> Store {
+        let mut store = replica();
+        store.apply(LinkEvent::Host(Box::new(Server::Snapshot {
+            cursor: at(3),
+            scopes: vec![ScopeState {
+                scope: scope(),
+                connection: "ready".into(),
+                capabilities: vec![],
+                sessions: vec![],
+                asks: vec![],
+                transcripts: Default::default(),
+                detail: serde_json::json!({}),
+                synced: Default::default(),
+            }],
+        })));
+        assert_eq!(store.state(), &Connection::Ready);
+        store
+    }
+
+    #[test]
+    fn a_close_after_frames_from_a_closed_link_never_restores_a_closed_state() {
+        let mut store = ready_replica();
+        store.apply(closed());
+        store.apply(delta(6));
+        store.apply(closed());
+        assert!(store.resume_point().is_none());
+        let (mut resumed, asked) = resuming(at(6));
+        resumed.recover_from(&mut store);
+        assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_ne!(resumed.state(), &Connection::Closed("gone".into()));
+    }
+
+    #[test]
+    fn a_resume_without_a_previous_replica_asks_for_a_snapshot_and_skips_the_replay() {
+        let (mut store, asked) = resuming(at(5));
+        store.apply(delta(6));
+        store.apply(delta(7));
+        assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(store.remote().unwrap().resume.applied, None);
+        store.apply(LinkEvent::Host(Box::new(Server::Snapshot {
+            cursor: at(8),
+            scopes: vec![],
+        })));
+        store.apply(delta(9));
+        assert_eq!(store.remote().unwrap().resume.applied, Some(at(9)));
+    }
+
+    #[test]
+    fn a_resume_at_another_cursor_asks_for_a_snapshot() {
+        let mut previous = ready_replica();
+        previous.apply(delta(5));
+        previous.apply(closed());
+        let (mut store, asked) = resuming(at(4));
+        store.recover_from(&mut previous);
+        assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), 1);
+        // The previous replica was not taken.
+        assert_eq!(previous.resume_point(), Some((scope(), at(5))));
+        store.apply(delta(6));
+        assert_eq!(store.remote().unwrap().resume.applied, None);
+        // The matching cursor continues it, ready again.
+        let (mut store, asked) = resuming(at(5));
+        store.recover_from(&mut previous);
+        assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(store.state(), &Connection::Ready);
+        assert!(store.resume_point().is_none());
+        assert!(store.reopen.is_empty());
     }
 }

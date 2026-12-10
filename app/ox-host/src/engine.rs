@@ -2031,12 +2031,10 @@ impl Engine {
                 })?),
                 None => None,
             };
-            let burst: Vec<_> = frames.chain(end).collect();
-            // A replay longer than the connection's queue would evict it as a slow
-            // subscriber; a snapshot is one frame.
-            if crate::transport::fits_burst(&burst) {
-                replayed = Some(burst.into_iter().all(|p| client.peer.send_for(p, "replay")));
-            }
+            // One queue entry for the whole replay: the ring holds more frames than a
+            // connection's queue, and queuing them one by one would evict the client.
+            let replay = crate::transport::join(frames.chain(end));
+            replayed = Some(replay.is_empty() || client.peer.send_for(replay, "replay"));
         }
         match replayed {
             Some(true) => return self.deliver_held_handoff(id, scope.as_ref()),
@@ -6015,10 +6013,13 @@ mod tests {
                 vec![Runtime::Codex, Runtime::Antigravity, Runtime::Claude]
             };
             let received = || {
-                frames
-                    .try_iter()
-                    .map(|packet| {
-                        let frame = serde_json::from_slice::<Server>(&packet).unwrap();
+                // A replay is one packet of several frames.
+                let packets: Vec<_> = frames.try_iter().collect();
+                packets
+                    .iter()
+                    .flat_map(|packet| packet.split_inclusive(|b| *b == b'\n'))
+                    .map(|line| {
+                        let frame = serde_json::from_slice::<Server>(line).unwrap();
                         let Server::Delta { scope, .. } = frame else {
                             panic!("expected delta")
                         };

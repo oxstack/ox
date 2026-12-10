@@ -1308,8 +1308,8 @@ mod tests {
         };
         a.host(&app, &serde_json::to_vec(&hello).unwrap()).unwrap();
         assert!(a.permit(&app, &subscribe(&scope)));
-        // A resuming phone's cursor reaches the host unchanged: the bridge forwards the
-        // frame it parsed and permitted.
+        // A resuming phone's cursor is permitted, and `session` writes the parsed
+        // `Client` back out with `write`: re-serializing it keeps the cursor.
         let cursor = serde_json::json!({"epoch": "boot", "seq": 42});
         let resume: Client = serde_json::from_value(serde_json::json!({
             "type": "subscribe", "scope": scope, "after": cursor,

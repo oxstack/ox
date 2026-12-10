@@ -93,7 +93,7 @@ impl Phone {
         for packet in &packets {
             self.host.write_all(packet).unwrap();
         }
-        for _ in &packets {
+        for _ in packets.iter().flat_map(|p| lines(p)) {
             let event = self.events.recv_timeout(Duration::from_secs(5)).unwrap();
             let _ = self.store.drain(vec![event], Instant::now());
         }
@@ -132,10 +132,17 @@ fn change(engine: &mut Engine, scope: &Scope, seq: u64, changes: Vec<Change>) {
     engine.process(scope, vec![], true).unwrap();
 }
 
+/// The frames in one packet: a replay is sent as one packet of several lines.
+fn lines(packet: &[u8]) -> Vec<&[u8]> {
+    packet.split_inclusive(|b| *b == b'\n').collect()
+}
+
 fn kinds(frames: &std::sync::mpsc::Receiver<crate::transport::Packet>) -> Vec<(String, usize)> {
-    frames
-        .try_iter()
-        .map(|packet| match serde_json::from_slice(&packet).unwrap() {
+    let packets: Vec<_> = frames.try_iter().collect();
+    packets
+        .iter()
+        .flat_map(|p| lines(p))
+        .map(|line| match serde_json::from_slice(line).unwrap() {
             Server::Snapshot { .. } => ("snapshot".into(), 0),
             Server::Delta { changes, .. } => ("delta".into(), changes.len()),
             other => panic!("unexpected frame {other:?}"),
@@ -217,10 +224,12 @@ fn a_reconnect_within_the_ring_gets_only_the_missed_deltas_and_ends_where_a_snap
     let previous = &mut phone.store;
     resumed.store.recover_from(previous);
     let packets: Vec<_> = replay.try_iter().collect();
+    let replayed: Vec<_> = packets.iter().flat_map(|p| lines(p)).collect();
+    let missed: Vec<_> = missed.iter().flat_map(|p| lines(p)).collect();
     // Exactly the missed deltas, then an empty one that ends the replay.
-    assert_eq!(packets[..packets.len() - 1], missed[..]);
+    assert_eq!(replayed[..replayed.len() - 1], missed[..]);
     assert!(matches!(
-        serde_json::from_slice(packets.last().unwrap()).unwrap(),
+        serde_json::from_slice(replayed.last().unwrap()).unwrap(),
         Server::Delta { changes, .. } if changes.is_empty()
     ));
     let (tx, again) = std::sync::mpsc::sync_channel(16);
@@ -279,15 +288,6 @@ fn a_resume_the_host_cannot_replay_gets_a_snapshot() {
     };
     let frames = connect(&mut engine, 3, &scope, Some(ahead));
     assert_eq!(kinds(&frames), [("snapshot".to_owned(), 0)]);
-    // More missed frames than the connection's queue takes at once: replaying them
-    // would evict the client as a slow subscriber.
-    let before = engine.replay.cursor.clone();
-    for _ in 0..300 {
-        engine.broadcast(&scope, vec![]).unwrap();
-    }
-    let frames = connect(&mut engine, 5, &scope, Some(before));
-    assert_eq!(kinds(&frames), [("snapshot".to_owned(), 0)]);
-    assert!(engine.clients.contains_key(&5));
     // The ring moved past the cursor.
     let elsewhere = Scope {
         project: scope.project.join("elsewhere"),
@@ -410,4 +410,61 @@ fn a_resume_that_missed_nothing_gets_one_empty_delta_and_keeps_what_the_close_cl
     assert_eq!(state(&resumed.store, &scope), state(&fresh.store, &scope));
     // The resumed replica keeps its cursor and is not resumable while connected.
     assert!(resumed.store.resume_point().is_none());
+}
+
+#[test]
+fn a_replay_longer_than_the_connection_queue_arrives_whole_for_scoped_and_scopeless_resumes() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut engine, scope) = engine_with_lead(root.path());
+    let before = engine.replay.cursor.clone();
+    // More missed frames than a connection's queue holds (256): queued one by one,
+    // they evicted the client as a slow subscriber.
+    for _ in 0..300 {
+        engine.broadcast(&scope, vec![]).unwrap();
+    }
+    let frames = connect(&mut engine, 1, &scope, Some(before.clone()));
+    let received = kinds(&frames);
+    assert_eq!(received.len(), 301);
+    assert!(received.iter().all(|(kind, _)| kind == "delta"));
+    assert!(engine.clients.contains_key(&1));
+
+    // The web push gateway resumes without a scope and must not lose what it missed.
+    let (peer, frames) = crate::transport::test_peer();
+    engine.clients.insert(
+        2,
+        ClientState {
+            update_lease: None,
+            peer,
+            version: None,
+            prepared: None,
+            subscription: None,
+            catalog: false,
+            watch_resources: false,
+            terminal: false,
+            surface: None,
+        },
+    );
+    engine
+        .request(
+            2,
+            Client::Hello {
+                version: wire::VERSION,
+            },
+        )
+        .unwrap();
+    let _ = frames.try_recv().unwrap();
+    engine
+        .request(
+            2,
+            Client::Subscribe {
+                scope: None,
+                after: Some(before),
+                terminal: false,
+            },
+        )
+        .unwrap();
+    let received = kinds(&frames);
+    assert_eq!(received.len(), 300, "no closing delta without a scope");
+    assert!(received.iter().all(|(kind, _)| kind == "delta"));
+    assert!(engine.clients.contains_key(&2));
 }
