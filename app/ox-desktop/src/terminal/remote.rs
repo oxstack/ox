@@ -304,9 +304,9 @@ impl Panel {
                                 if running {
                                     s.preview = None;
                                     s.cancels_turn = false;
-                                    if s.focus_on_start {
-                                        s.focus.focus(window, cx);
-                                    }
+                                    // Focus waits for the next draw, which a
+                                    // conversation the user has left skips.
+                                    cx.notify();
                                     let wait = cx.background_executor().timer(PROMPT_WAIT);
                                     s.insert_deadline = Some(cx.spawn(async move |this, cx| {
                                         wait.await;
@@ -546,6 +546,11 @@ impl Panel {
 }
 impl Render for Panel {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.focus_on_start && self.running {
+            self.focus_on_start = false;
+            let focus = self.focus.clone();
+            w.defer(cx, move |window, cx| focus.focus(window, cx));
+        }
         let probe = || {
             serde_json::json!({
                 "reviewing": self.preview.is_some(),
