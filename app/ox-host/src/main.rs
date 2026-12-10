@@ -27,6 +27,7 @@ mod routines;
 mod runtime;
 mod scratch;
 mod transport;
+mod update_startup;
 mod updates;
 mod worker_notices;
 #[path = "../../../src/worker_placement.rs"]
@@ -88,6 +89,41 @@ fn run(paths: Paths) -> io::Result<()> {
 fn run_engine(paths: Paths, host_dir: Option<PathBuf>) -> io::Result<()> {
     ox_host_service::configure_allocator();
     let guard = SocketGuard::bind(&paths)?;
+    let mut attempt = update_startup::Attempt::read(&paths.state_dir, &env::current_exe()?)?;
+    let result = match attempt.as_mut() {
+        Some(record) => record.begin(&paths.state_dir),
+        None => Ok(()),
+    }
+    .and_then(|()| serve(&paths, &guard, &mut attempt, host_dir.as_deref()));
+    let (next, rollback) = match result {
+        Ok(None) => return Ok(()),
+        Ok(Some(binary)) => {
+            let record =
+                update_startup::Attempt::record(&paths.state_dir, &env::current_exe()?, &binary)?;
+            (binary, record)
+        }
+        Err(error) => match attempt {
+            Some(record) => (record.rollback(&error)?, None),
+            None => return Err(error),
+        },
+    };
+    drop(guard);
+    let error = update_startup::launch(&next, &paths);
+    match rollback {
+        Some(record) => {
+            let previous = record.rollback(&error)?;
+            Err(update_startup::launch(&previous, &paths))
+        }
+        None => Err(error),
+    }
+}
+
+fn serve(
+    paths: &Paths,
+    guard: &SocketGuard,
+    attempt: &mut Option<update_startup::Attempt>,
+    host_dir: Option<&std::path::Path>,
+) -> io::Result<Option<PathBuf>> {
     ox_host_service::errlog::init(&paths.state_dir);
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -171,6 +207,7 @@ fn run_engine(paths: Paths, host_dir: Option<PathBuf>) -> io::Result<()> {
     let jobs = tx.clone();
     let flush_pool = pool.clone();
     let listener = guard.listener.try_clone()?;
+
     thread::spawn(move || {
         for (id, next) in listener.incoming().enumerate() {
             match next {
@@ -210,29 +247,26 @@ fn run_engine(paths: Paths, host_dir: Option<PathBuf>) -> io::Result<()> {
             }
         });
     }
-    let result = engine.serve(rx);
+    let result = engine.serve_when_ready(rx, || {
+        if attempt.is_some() {
+            update_startup::Attempt::ready(&paths.state_dir)?;
+            *attempt = None;
+        }
+        Ok(())
+    });
     SIGNAL_FD.store(-1, Ordering::Relaxed);
     if let Err(e) = &result {
         ox_host_service::errlog::record(&format!("stopped: {e}"));
     }
     result?;
-    if let Some(binary) = engine.replacement.take() {
-        use std::os::unix::process::CommandExt;
-        drop(engine);
-        if let Some(pool) = flush_pool {
-            pool.flush();
-        }
-        drop(lease);
-        drop(guard);
-        return Err(std::process::Command::new(binary)
-            .arg("run")
-            .arg("--state-dir")
-            .arg(paths.state_dir)
-            .arg("--socket")
-            .arg(paths.socket)
-            .exec());
+    let next = engine.replacement.take();
+    drop(engine);
+    if next.is_some()
+        && let Some(pool) = flush_pool
+    {
+        pool.flush();
     }
-    Ok(())
+    Ok(next)
 }
 const USAGE: &str = "Usage: ox-host COMMAND [--socket PATH] [--state-dir PATH] [ARGS]
   run                       serve sessions (what the login service runs)
@@ -324,6 +358,12 @@ fn entry() -> io::Result<()> {
                 socket: paths.socket,
             };
             run_engine(paths, Some(host_dir))
+        }
+        (Some("check-update-state"), []) => {
+            durable::Ledger::open(&paths.state_dir)?;
+            runtime::RuntimeConfig::discover()?;
+            println!("ready {}", handover::version());
+            Ok(())
         }
         (Some("install"), []) => ox_host_service::manage("install", &paths),
         (Some("status"), []) => {

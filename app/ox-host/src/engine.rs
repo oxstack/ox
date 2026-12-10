@@ -638,18 +638,33 @@ impl Engine {
     pub(crate) fn move_receiver(&self) -> ox_host_web::move_transport::Receiver {
         move_receive::receiver(self.state_dir.clone(), self.host_id, self.tx.clone())
     }
+    #[cfg(test)]
     pub(crate) fn serve(&mut self, rx: Receiver<Message>) -> io::Result<()> {
+        self.serve_when_ready(rx, || Ok(()))
+    }
+
+    pub(crate) fn serve_when_ready(
+        &mut self,
+        rx: Receiver<Message>,
+        ready: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
         self.recover_routines()?;
         self.recover_worker_results();
         self.advance_source_moves()?;
         self.drive_move_transfers()?;
+        ready()?;
         // Mailbox messages served in a row while a timer was already overdue.
         let mut overdue_streak = 0u32;
         let mut was_engine_idle = self.idle_blockers_without_terminals().is_none();
         loop {
             if let Some(at) = self.draining {
                 let running = self.running_turns();
-                if running == 0 || Instant::now() >= at {
+                let settled = if self.replacement.is_some() {
+                    self.work_blockers().is_none() && self.terminals.active_count() == 0
+                } else {
+                    running == 0
+                };
+                if settled || Instant::now() >= at {
                     crate::handover::record(&self.state_dir, "upgrade", running)?;
                     if running == 0 {
                         crate::transport::flush_outputs(
@@ -772,7 +787,15 @@ impl Engine {
                     self.advance_flows()?;
                     self.expire_shell_waits(now)?;
                 }
-                Some(Message::Replace(binary, _reservation)) => {
+                Some(Message::Replace(binary, reservation)) => {
+                    if reservation.is_none() {
+                        // A forced or overdue update gives outstanding operations
+                        // a short opportunity to finish after closing admission.
+                        self.replacement = Some(binary);
+                        let until = Instant::now() + Duration::from_secs(30);
+                        self.draining = Some(self.draining.map_or(until, |at| at.min(until)));
+                        continue;
+                    }
                     let running = self.running_turns();
                     crate::handover::record(&self.state_dir, "upgrade", running)?;
                     if running == 0 {
@@ -784,6 +807,7 @@ impl Engine {
                     break;
                 }
                 Some(Message::Stop) => {
+                    self.replacement = None;
                     crate::handover::record(&self.state_dir, "stop", self.running_turns())?;
                     break;
                 }
@@ -3549,6 +3573,10 @@ impl Engine {
         if self.draining.is_some() || self.update_reserved() {
             return Some("another update is in progress".into());
         }
+        self.work_blockers()
+    }
+
+    fn work_blockers(&self) -> Option<String> {
         let connected = |live: &Live| {
             !matches!(
                 live.store.state(),
@@ -6763,6 +6791,18 @@ mod tests {
                 codex_home: None,
                 stock_clients: None,
             }
+        }
+        #[test]
+        fn an_explicit_stop_during_forced_retirement_keeps_the_host_stopped() {
+            let root = tempfile::tempdir().unwrap();
+            let (tx, rx) = std::sync::mpsc::sync_channel(8);
+            let mut engine = Engine::open(config(root.path()), root.path(), tx.clone()).unwrap();
+            let _busy = engine.terminals.enter_starting().unwrap();
+            tx.send(Message::Replace("/unused".into(), None)).unwrap();
+            tx.send(Message::Stop).unwrap();
+            engine.serve(rx).unwrap();
+            assert!(engine.replacement.is_none());
+            assert_eq!(crate::handover::peek(root.path()).unwrap().reason, "stop");
         }
         fn view(scope: &Scope, id: &str, status: &str, access: &str) -> wire::SessionView {
             let row = ThreadRow {
