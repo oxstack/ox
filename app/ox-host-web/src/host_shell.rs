@@ -39,8 +39,29 @@ const LOG_INPUT_CHARS: usize = 4096;
 pub const SHELLS_PER_LINK: usize = 4;
 /// Open shells this host holds for all links together.
 pub const SHELLS_PER_HOST: usize = 16;
-/// A shell no call has touched for this long is closed.
+/// A shell with no call and no output for this long is closed, so a shell an
+/// agent forgot does not hold one of the link's places forever. Set
+/// [`IDLE_MINUTES_ENV`] on the host to change it; `0` never closes one.
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// The host's environment variable for the idle timeout, in minutes.
+pub const IDLE_MINUTES_ENV: &str = "OX_HOST_SHELL_IDLE_MINUTES";
+
+/// The idle timeout a setting gives: the default when unset or unreadable,
+/// none for `0`.
+fn idle_timeout_from(setting: Option<&str>) -> Option<Duration> {
+    match setting.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Some(IDLE_TIMEOUT),
+        Some(text) => match text.parse::<u64>() {
+            Ok(0) => None,
+            Ok(minutes) => Some(Duration::from_secs(minutes.saturating_mul(60))),
+            Err(_) => Some(IDLE_TIMEOUT),
+        },
+    }
+}
+
+fn idle_timeout() -> Option<Duration> {
+    idle_timeout_from(std::env::var(IDLE_MINUTES_ENV).ok().as_deref())
+}
 /// The largest input one `send` writes to the shell.
 pub const MAX_INPUT_BYTES: usize = 32 * 1024;
 /// The longest a `send` or `read` waits for output.
@@ -94,7 +115,7 @@ pub enum Call {
 pub fn limits() -> Value {
     json!({
         "shells_per_link": SHELLS_PER_LINK,
-        "idle_timeout_seconds": IDLE_TIMEOUT.as_secs(),
+        "idle_timeout_seconds": idle_timeout().map(|t| t.as_secs()),
         "max_input_bytes": MAX_INPUT_BYTES,
         "max_wait_ms": MAX_WAIT_MS,
         "output_buffer_bytes": OUTPUT_BUFFER_BYTES,
@@ -112,7 +133,28 @@ struct Output {
     dropped: u64,
     /// Bumps on every chunk, so a waiting read sees new output.
     chunks: u64,
+    /// When the shell last wrote anything.
+    last: Option<Instant>,
     strip: Strip,
+}
+
+/// How many bytes at the end of `text[..end]` start a UTF-8 character whose
+/// remaining bytes are not there yet.
+fn incomplete_tail(text: &VecDeque<u8>, end: usize) -> usize {
+    for back in 1..=end.min(3) {
+        let byte = text[end - back];
+        if byte & 0xC0 == 0x80 {
+            continue;
+        }
+        let needs = match byte {
+            0xC0..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF7 => 4,
+            _ => 1,
+        };
+        return if needs > back { back } else { 0 };
+    }
+    0
 }
 
 impl Output {
@@ -126,25 +168,24 @@ impl Output {
             self.dropped += excess as u64;
         }
         self.chunks = self.chunks.wrapping_add(1);
+        self.last = Some(Instant::now());
     }
 
     /// Take up to [`MAX_READ_BYTES`] of output, ending on a character
     /// boundary; the bytes dropped since the last take; and whether output
-    /// is left.
-    fn take(&mut self) -> (String, u64, bool) {
+    /// is left. The start of a character whose other bytes have not arrived
+    /// stays for the next take, unless `flush` says no more output will come.
+    fn take(&mut self, flush: bool) -> (String, u64, bool) {
         let mut end = self.text.len().min(MAX_READ_BYTES);
-        // Do not split a UTF-8 sequence: back off to the byte that starts it.
-        let mut back = 0;
-        while end < self.text.len() && back < 3 && end > 0 && self.text[end] & 0xC0 == 0x80 {
-            end -= 1;
-            back += 1;
+        if !(flush && end == self.text.len()) {
+            end -= incomplete_tail(&self.text, end);
         }
         let bytes: Vec<u8> = self.text.drain(..end).collect();
         let dropped = std::mem::take(&mut self.dropped);
         (
             String::from_utf8_lossy(&bytes).into_owned(),
             dropped,
-            !self.text.is_empty(),
+            self.text.len() > incomplete_tail(&self.text, self.text.len()),
         )
     }
 }
@@ -221,7 +262,10 @@ struct Shell {
     cwd: PathBuf,
     program: String,
     opened_at: i64,
-    pty: ox_pty::Terminal,
+    /// The running terminal. [`Shell::end`] takes it, which ends the shell
+    /// and every process it started whoever else still holds this `Shell`.
+    pty: Mutex<Option<Arc<ox_pty::Terminal>>>,
+    ended: tokio::sync::watch::Sender<bool>,
     screen: Arc<Mutex<ox_pty::Screen>>,
     output: Arc<Mutex<Output>>,
     last_call: Mutex<Instant>,
@@ -231,8 +275,21 @@ impl Shell {
     fn touch(&self) {
         *self.last_call.lock().unwrap() = Instant::now();
     }
+    /// Time since the last call or the last output, whichever is newer.
     fn idle(&self) -> Duration {
-        self.last_call.lock().unwrap().elapsed()
+        let called = self.last_call.lock().unwrap().elapsed();
+        match self.output.lock().unwrap().last {
+            Some(wrote) => called.min(wrote.elapsed()),
+            None => called,
+        }
+    }
+    /// End the shell now. A call still waiting on it returns at once.
+    fn end(&self) {
+        self.pty.lock().unwrap().take();
+        self.ended.send_replace(true);
+    }
+    fn closed(&self) -> bool {
+        *self.ended.borrow()
     }
     /// `None` while the shell runs; its exit code, if any, once it ended.
     fn ended(&self) -> Option<Option<i32>> {
@@ -253,6 +310,7 @@ impl Registry {
     /// End every shell whose link no longer holds the command grant, and
     /// every shell idle past [`IDLE_TIMEOUT`].
     pub(crate) fn end_denied(&self, state: &Mutex<State>) {
+        let idle = idle_timeout();
         let ended: Vec<(String, Arc<Shell>, &'static str)> = {
             let state = state.lock().unwrap();
             let mut shells = self.0.lock().unwrap();
@@ -260,7 +318,7 @@ impl Registry {
             shells.retain(|id, shell| {
                 let reason = if !state.may_run_commands(&shell.device, Some(&shell.source)) {
                     "grant withdrawn"
-                } else if shell.idle() >= IDLE_TIMEOUT {
+                } else if idle.is_some_and(|limit| shell.idle() >= limit) {
                     "idle timeout"
                 } else {
                     return true;
@@ -274,6 +332,9 @@ impl Registry {
             return;
         }
         let dir = state.lock().unwrap().dir().to_owned();
+        for (_, shell, _) in &ended {
+            shell.end();
+        }
         for (id, shell, reason) in ended {
             let _ = record(
                 &dir,
@@ -448,7 +509,8 @@ pub(crate) async fn handle(
                     cwd: cwd.clone(),
                     program: program.clone(),
                     opened_at: crate::devices::now(),
-                    pty,
+                    pty: Mutex::new(Some(Arc::new(pty))),
+                    ended: tokio::sync::watch::Sender::new(false),
                     screen,
                     output,
                     last_call: Mutex::new(Instant::now()),
@@ -477,11 +539,21 @@ pub(crate) async fn handle(
                     "input":kept,"bytes":input.len(),"truncated":kept.len() < input.len()}),
             )
             .map_err(unrecorded)?;
+            let gone = || failure(StatusCode::GONE, "This shell has ended.");
             if open.ended().is_some() {
-                return Err(failure(StatusCode::GONE, "This shell has ended."));
+                return Err(gone());
             }
-            if !open.pty.send_input_async(input.into_bytes()).await {
-                return Err(failure(StatusCode::GONE, "This shell has ended."));
+            let pty = open.pty.lock().unwrap().clone().ok_or_else(gone)?;
+            let mut ended = open.ended.subscribe();
+            // Give the terminal up as soon as the shell is ended, so a full
+            // input queue cannot keep a withdrawn shell alive.
+            let sent = tokio::select! {
+                sent = pty.send_input_async(input.into_bytes()) => sent,
+                _ = ended.wait_for(|ended| *ended) => false,
+            };
+            drop(pty);
+            if !sent {
+                return Err(gone());
             }
             Ok(Json(read(&open, &shell, wait_ms, false).await))
         }
@@ -496,6 +568,7 @@ pub(crate) async fn handle(
         Call::Close { shell } => {
             let open = find(&app, &id, &shell)?;
             app.shells.0.lock().unwrap().remove(&shell);
+            open.end();
             record(
                 &dir,
                 json!({"event":"close","shell":shell,"link":open.device,"source":open.source,"reason":"closed by the linked host"}),
@@ -510,7 +583,7 @@ pub(crate) async fn handle(
                 .filter(|(_, s)| s.device == id)
                 .map(|(shell, s)| {
                     json!({"shell":shell,"cwd":s.cwd,"program":s.program,"opened_at":s.opened_at,
-                        "idle_seconds":s.idle().as_secs(),"running":s.ended().is_none()})
+                        "idle_seconds":s.idle().as_secs(),"running":s.ended().is_none() && !s.closed()})
                 })
                 .collect();
             rows.sort_by_key(|row| row["opened_at"].as_i64());
@@ -546,7 +619,7 @@ async fn read(shell: &Shell, id: &str, wait_ms: Option<u64>, screen: bool) -> Va
         let mut seen = start;
         let mut quiet_since = Instant::now();
         loop {
-            if Instant::now() >= deadline || shell.ended().is_some() {
+            if Instant::now() >= deadline || shell.ended().is_some() || shell.closed() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -559,9 +632,10 @@ async fn read(shell: &Shell, id: &str, wait_ms: Option<u64>, screen: bool) -> Va
             }
         }
     }
-    let (output, dropped, more) = shell.output.lock().unwrap().take();
     let ended = shell.ended();
-    let mut reply = json!({"shell":id,"output":output,"more":more,"running":ended.is_none()});
+    let over = ended.is_some() || shell.closed();
+    let (output, dropped, more) = shell.output.lock().unwrap().take(over);
+    let mut reply = json!({"shell":id,"output":output,"more":more,"running":!over});
     if dropped > 0 {
         reply["dropped_bytes"] = dropped.into();
     }

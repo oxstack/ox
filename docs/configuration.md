@@ -971,7 +971,7 @@ Once granted, it works like a saved SSH key. Agents on the linking host call `op
 Limits on the receiving host:
 
 - 4 shells per link and 16 per host.
-- A shell closes after 30 minutes without a call.
+- A shell closes after 30 minutes with no call and no output, so a forgotten shell does not hold one of the link's four places. Set `OX_HOST_SHELL_IDLE_MINUTES` in the host's environment to change it; `0` never closes an idle shell.
 - Each send takes up to 32 KiB of input, and a call waits up to 20 seconds for output.
 - Each shell buffers up to 1 MiB of output, with escape sequences removed. A read returns up to 64 KiB. When the buffer overflows, the oldest output is dropped and the dropped byte count is reported. `screen` returns the visible 40×160 screen for full-screen programs.
 

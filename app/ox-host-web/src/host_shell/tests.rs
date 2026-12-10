@@ -17,7 +17,7 @@ fn strip(chunks: &[&[u8]]) -> String {
     for chunk in chunks {
         output.push_bytes(chunk);
     }
-    output.take().0
+    output.take(true).0
 }
 
 #[test]
@@ -41,7 +41,7 @@ fn output_drops_terminal_sequences_even_when_split_across_reads() {
 fn output_keeps_the_newest_megabyte_and_reads_in_whole_characters() {
     let mut output = Output::default();
     output.push_bytes(&vec![b'x'; OUTPUT_BUFFER_BYTES + 10]);
-    let (text, dropped, more) = output.take();
+    let (text, dropped, more) = output.take(false);
     assert_eq!(dropped, 10);
     assert_eq!(text.len(), MAX_READ_BYTES);
     assert!(more);
@@ -50,10 +50,42 @@ fn output_keeps_the_newest_megabyte_and_reads_in_whole_characters() {
     let mut bytes = vec![b'a'; MAX_READ_BYTES - 1];
     bytes.extend("é".as_bytes());
     output.push_bytes(&bytes);
-    let (text, _, more) = output.take();
+    let (text, _, more) = output.take(false);
     assert_eq!(text.len(), MAX_READ_BYTES - 1);
     assert!(more);
-    assert_eq!(output.take().0, "é");
+    assert_eq!(output.take(false).0, "é");
+}
+
+#[test]
+fn a_character_split_across_chunks_waits_for_its_last_byte() {
+    let mut output = Output::default();
+    output.push_bytes(b"a\xc3");
+    // The first byte of "é" stays until the second arrives.
+    assert_eq!(output.take(false), ("a".into(), 0, false));
+    output.push_bytes(b"\xa9");
+    assert_eq!(output.take(false), ("é".into(), 0, false));
+    // Four-byte characters, one byte at a time.
+    for byte in "🙂".bytes().take(3) {
+        output.push_bytes(&[byte]);
+        assert_eq!(output.take(false).0, "");
+    }
+    output.push_bytes(&["🙂".as_bytes()[3]]);
+    assert_eq!(output.take(false).0, "🙂");
+    // Once the shell has ended nothing more comes, so the rest is returned.
+    output.push_bytes(b"z\xe2\x82");
+    assert_eq!(output.take(true).0, "z\u{fffd}");
+}
+
+#[test]
+fn the_idle_timeout_can_be_changed_or_turned_off() {
+    assert_eq!(idle_timeout_from(None), Some(IDLE_TIMEOUT));
+    assert_eq!(idle_timeout_from(Some("")), Some(IDLE_TIMEOUT));
+    assert_eq!(idle_timeout_from(Some("0")), None);
+    assert_eq!(
+        idle_timeout_from(Some(" 240 ")),
+        Some(Duration::from_secs(240 * 60))
+    );
+    assert_eq!(idle_timeout_from(Some("soon")), Some(IDLE_TIMEOUT));
 }
 
 struct Host {
@@ -194,6 +226,52 @@ async fn run(host: &Host, link: &Link, shell: &str, line: &str, expected: &str) 
 fn log(host: &Host) -> String {
     let dir = host.app.state.lock().unwrap().dir().to_owned();
     std::fs::read_to_string(dir.join(LOG)).unwrap_or_default()
+}
+
+#[tokio::test]
+async fn withdrawing_the_grant_ends_a_shell_a_call_is_still_waiting_on() {
+    let host = host();
+    let link = link(&host, host_invitation(false, true).unwrap());
+    let opened = ask(&host, &link, Call::Open { cwd: None }).await.unwrap();
+    let shell = opened["shell"].as_str().unwrap().to_owned();
+    run(&host, &link, &shell, "echo ready", "ready").await;
+    let held = host.app.shells.0.lock().unwrap()[&shell].clone();
+    let began = Instant::now();
+    // A read that would wait its full 20 seconds holds the shell meanwhile.
+    let waiting = ask(
+        &host,
+        &link,
+        Call::Read {
+            shell: shell.clone(),
+            wait_ms: Some(MAX_WAIT_MS),
+            screen: false,
+        },
+    );
+    let withdraw = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let state = &host.app.state;
+        let grant = state
+            .lock()
+            .unwrap()
+            .worker_grant(&link.id)
+            .unwrap()
+            .clone();
+        state
+            .lock()
+            .unwrap()
+            .command_access(&link.id, &grant, false)
+            .unwrap();
+        host.app.shells.end_denied(state);
+        // The terminal is given up at once, not when the read lets go.
+        assert!(held.pty.lock().unwrap().is_none());
+    };
+    let (reply, ()) = tokio::join!(waiting, withdraw);
+    assert_eq!(reply.unwrap()["running"], false);
+    assert!(
+        began.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        began.elapsed()
+    );
 }
 
 #[tokio::test]

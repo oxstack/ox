@@ -3083,6 +3083,26 @@
         },
         {
           "additionalProperties": false,
+          "description": "Drive a shell on a linked host that granted this host commands: open,\nsend, read, close or list. `host` is the linked host's ID or saved\nname; `call` is the receiving host's shell request\n(`ox_host_web::host_shell::Call`). The caller's verified mode must be\nYOLO, because the commands run there unsandboxed.",
+          "properties": {
+            "call": true,
+            "host": {
+              "type": "string"
+            },
+            "op": {
+              "const": "host_shell",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "host",
+            "call"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
           "description": "Sent by a terminal gateway, never by the agent: the gateway observed its\nown native session. The host records it once on the launch's workers so\na later resume of that session can reach them.",
           "properties": {
             "op": {
