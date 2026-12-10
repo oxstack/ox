@@ -357,7 +357,7 @@ impl OpenTerminal {
             Runtime::Codex => Some(Self::CodexLogin),
             Runtime::Claude => Some(Self::ClaudeLogin),
             Runtime::Antigravity => Some(Self::AntigravityLogin),
-            Runtime::OpenCode => None,
+            Runtime::OpenCode | Runtime::Oxa => None,
         }
     }
 }

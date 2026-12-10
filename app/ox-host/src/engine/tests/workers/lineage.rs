@@ -29,7 +29,7 @@ fn hosted_worker_lineage_survives_every_runtime_pair_across_checkouts() {
             let (tx, _rx) = std::sync::mpsc::sync_channel(64);
             let mut host = Engine::open(config(root.path()), root.path(), tx.clone()).unwrap();
             let access = |runtime| match runtime {
-                Runtime::Codex | Runtime::OpenCode => "read_only",
+                Runtime::Codex | Runtime::OpenCode | Runtime::Oxa => "read_only",
                 _ => "plan",
             };
             let lead = view(&parent, LEAD, "running", access(parent_runtime));

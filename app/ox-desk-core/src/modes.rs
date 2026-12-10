@@ -51,16 +51,16 @@ impl Level {
             (Runtime::Antigravity, Access::Yolo) => Self::Yolo,
             // OpenCode's `Default` is whatever the operator configured, which OX
             // does not read, so it verifies nothing.
-            (Runtime::OpenCode, Access::ReadOnly) => Self::Read,
-            (Runtime::OpenCode, Access::Workspace) => Self::Write,
-            (Runtime::OpenCode, Access::Yolo) => Self::Yolo,
+            (Runtime::OpenCode | Runtime::Oxa, Access::ReadOnly) => Self::Read,
+            (Runtime::OpenCode | Runtime::Oxa, Access::Workspace) => Self::Write,
+            (Runtime::OpenCode | Runtime::Oxa, Access::Yolo) => Self::Yolo,
             _ => return None,
         })
     }
     /// Map a level to the closest supported preset at or below it.
     pub fn for_runtime(self, runtime: Runtime) -> Self {
         match (runtime, self) {
-            (Runtime::OpenCode, Self::Classifier) => Self::Write,
+            (Runtime::OpenCode | Runtime::Oxa, Self::Classifier) => Self::Write,
             _ => self,
         }
     }
@@ -79,9 +79,9 @@ impl Level {
             (Runtime::Antigravity, Self::Write) => Access::AcceptEdits,
             (Runtime::Antigravity, Self::Classifier) => Access::Auto,
             (Runtime::Antigravity, Self::Yolo) => Access::Yolo,
-            (Runtime::OpenCode, Self::Read) => Access::ReadOnly,
-            (Runtime::OpenCode, Self::Yolo) => Access::Yolo,
-            (Runtime::OpenCode, _) => Access::Workspace,
+            (Runtime::OpenCode | Runtime::Oxa, Self::Read) => Access::ReadOnly,
+            (Runtime::OpenCode | Runtime::Oxa, Self::Yolo) => Access::Yolo,
+            (Runtime::OpenCode | Runtime::Oxa, _) => Access::Workspace,
         }
     }
     /// Whether a native preset stays within this level. Unverified presets never do.

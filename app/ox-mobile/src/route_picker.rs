@@ -171,14 +171,6 @@ pub(crate) struct ApiCatalogView {
     pub(crate) remaining: usize,
 }
 
-/// Canonical harness order matching OX Desktop (`Codex`, `Claude Code`, `Antigravity`, `OpenCode`).
-const HARNESS_ORDER: [Runtime; 4] = [
-    Runtime::Codex,
-    Runtime::Claude,
-    Runtime::Antigravity,
-    Runtime::OpenCode,
-];
-
 /// Billing branch represented by `route`.
 pub(crate) fn billing_mode(route: &Route) -> BillingMode {
     match route.billing {
@@ -189,7 +181,7 @@ pub(crate) fn billing_mode(route: &Route) -> BillingMode {
 
 /// Harnesses offered in `routes`, in canonical OX Desktop order.
 pub(crate) fn runtimes(routes: &[Route]) -> Vec<Runtime> {
-    HARNESS_ORDER
+    Runtime::ALL
         .into_iter()
         .filter(|runtime| routes.iter().any(|route| route.runtime == *runtime))
         .collect()
@@ -255,7 +247,7 @@ pub(crate) fn subscription_subtitle(runtime: Runtime) -> &'static str {
         Runtime::Codex => "Signed-in ChatGPT account on host",
         Runtime::Claude => "Signed-in Claude account on host",
         Runtime::Antigravity => "Signed-in Google account · Antigravity ACP",
-        Runtime::OpenCode => "OX API",
+        Runtime::OpenCode | Runtime::Oxa => "OX API",
     }
 }
 

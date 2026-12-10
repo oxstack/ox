@@ -4615,7 +4615,8 @@
         "codex",
         "claude",
         "antigravity",
-        "opencode"
+        "opencode",
+        "oxa"
       ],
       "type": "string"
     },
@@ -4966,6 +4967,10 @@
         {
           "properties": {
             "available": {
+              "type": "boolean"
+            },
+            "oxa": {
+              "description": "Whether the same local host includes the Oxa runtime.",
               "type": "boolean"
             },
             "type": {

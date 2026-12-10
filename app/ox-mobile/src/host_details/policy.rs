@@ -415,6 +415,7 @@ pub(super) fn controls(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoEleme
             (Runtime::Codex, "NEW CODEX SESSIONS"),
             (Runtime::Antigravity, "NEW ANTIGRAVITY SESSIONS"),
             (Runtime::OpenCode, "NEW OPENCODE SESSIONS"),
+            (Runtime::Oxa, "NEW OXA SESSIONS"),
         ]
         .into_iter()
         .enumerate()
@@ -685,11 +686,18 @@ mod tests {
     }
 
     #[test]
-    fn per_agent_start_choices_offer_same_as_terminal_and_yolo_for_all_four_runtimes() {
+    fn per_agent_start_choices_offer_the_default_and_yolo_for_each_runtime() {
         let base = Behavior::default();
         for runtime in Runtime::ALL {
             let choices = agent_start_choices(runtime, base);
-            assert_eq!(choices[0].0, "Same as terminal");
+            assert_eq!(
+                choices[0].0,
+                if runtime == Runtime::Oxa {
+                    "Workspace (default)"
+                } else {
+                    "Same as terminal"
+                }
+            );
             assert_eq!(choices[0].1, None);
             let yolo = choices
                 .iter()
@@ -700,6 +708,7 @@ mod tests {
                 Runtime::Codex => assert_eq!(yolo.2.codex_start, Some(Access::Yolo)),
                 Runtime::Antigravity => assert_eq!(yolo.2.antigravity_start, Some(Access::Yolo)),
                 Runtime::OpenCode => assert_eq!(yolo.2.opencode_start, Some(Access::Yolo)),
+                Runtime::Oxa => assert_eq!(yolo.2.oxa_start, Some(Access::Yolo)),
             }
         }
     }
