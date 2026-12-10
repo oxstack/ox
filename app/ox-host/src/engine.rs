@@ -636,7 +636,12 @@ impl Engine {
         loop {
             if let Some(at) = self.draining {
                 let running = self.running_turns();
-                if running == 0 || Instant::now() >= at {
+                let settled = if self.replacement.is_some() {
+                    self.work_blockers().is_none() && self.terminals.active_count() == 0
+                } else {
+                    running == 0
+                };
+                if settled || Instant::now() >= at {
                     crate::handover::record(&self.state_dir, "upgrade", running)?;
                     if running == 0 {
                         crate::transport::flush_outputs(
@@ -759,7 +764,15 @@ impl Engine {
                     self.advance_flows()?;
                     self.expire_shell_waits(now)?;
                 }
-                Some(Message::Replace(binary, _reservation)) => {
+                Some(Message::Replace(binary, reservation)) => {
+                    if reservation.is_none() {
+                        // A forced or overdue update gives outstanding operations
+                        // a short opportunity to finish after closing admission.
+                        self.replacement = Some(binary);
+                        let until = Instant::now() + Duration::from_secs(30);
+                        self.draining = Some(self.draining.map_or(until, |at| at.min(until)));
+                        continue;
+                    }
                     let running = self.running_turns();
                     crate::handover::record(&self.state_dir, "upgrade", running)?;
                     if running == 0 {
@@ -3501,6 +3514,10 @@ impl Engine {
         if self.draining.is_some() || self.update_reserved() {
             return Some("another update is in progress".into());
         }
+        self.work_blockers()
+    }
+
+    fn work_blockers(&self) -> Option<String> {
         let connected = |live: &Live| {
             !matches!(
                 live.store.state(),

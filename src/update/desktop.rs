@@ -22,6 +22,57 @@ impl Candidate {
     }
 }
 
+const RELEASE_GRACE_SECS: u64 = 7 * 24 * 60 * 60;
+
+/// The first two fields also form the Candidate read by older updaters.
+#[derive(Serialize, Deserialize)]
+struct StagedRelease {
+    #[serde(flatten)]
+    candidate: Candidate,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retire_by: Option<u64>,
+}
+
+fn staged_record(store: &Path) -> Option<(serde_json::Value, StagedRelease)> {
+    serde_json::from_reader(File::open(store.join("pending.json")).ok()?).ok()
+}
+
+/// Hold the package-store lock for this whole operation. Later downloads for the
+/// same installed generation inherit its first deadline, even across reboots.
+fn record_pending(
+    store: &Path,
+    base: &impl Serialize,
+    candidate: &Candidate,
+    now: u64,
+) -> Result<u64, RelayError> {
+    let base = serde_json::to_value(base)?;
+    let predecessor = staged_record(store).filter(|(old, _)| old == &base);
+    let deadline = predecessor
+        .as_ref()
+        .and_then(|(_, r)| r.retire_by)
+        .unwrap_or_else(|| now.saturating_add(RELEASE_GRACE_SECS));
+    if predecessor.is_some_and(|(_, r)| r.candidate == *candidate && r.retire_by == Some(deadline))
+    {
+        return Ok(deadline);
+    }
+    let staged = StagedRelease {
+        candidate: candidate.clone(),
+        retire_by: Some(deadline),
+    };
+    let mut record = tempfile::NamedTempFile::new_in(store)?;
+    serde_json::to_writer(record.as_file_mut(), &(&base, staged))?;
+    record.as_file().sync_all()?;
+    record.persist(store.join("pending.json"))?;
+    File::open(store)?.sync_all()?;
+    Ok(deadline)
+}
+
+fn unix_seconds() -> Result<u64, RelayError> {
+    Ok(std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs())
+}
+
 fn archive(target: &str) -> Result<&'static str, RelayError> {
     Ok(match target {
         "aarch64-apple-darwin" => "ox-desktop-macos-arm64.zip",
@@ -206,15 +257,16 @@ fn prune_unused(store: &Path, active: &Path) {
         {
             continue;
         }
-        if let Ok(lease) = File::open(path.join(".in-use"))
-            && lease.try_lock().is_ok()
-        {
-            // Remove the published name atomically before recursive cleanup.
-            // An interrupted deletion can never be mistaken for a reusable release.
-            if let Ok(trash) = tempfile::tempdir_in(store) {
-                let _ = fs::rename(path, trash.path().join("retired"));
-            }
-        }
+        retire_unused_package(store, &path);
+    }
+}
+
+fn retire_unused_package(store: &Path, path: &Path) {
+    if let Ok(lease) = File::open(path.join(".in-use"))
+        && lease.try_lock().is_ok()
+        && let Ok(trash) = tempfile::tempdir_in(store)
+    {
+        let _ = fs::rename(path, trash.path().join("retired"));
     }
 }
 
@@ -226,7 +278,8 @@ async fn stage(
 ) -> Result<Candidate, RelayError> {
     let base = store.join("current").canonicalize()?;
     let release_identity = cfg!(target_os = "macos") && signing::running_release();
-    stage_for_installation(
+    let displaced = pending(store).and_then(|c| c.generation(store).ok());
+    let staged = stage_for_installation(
         store,
         &base,
         Some(&base),
@@ -235,7 +288,15 @@ async fn stage(
         update,
         release_identity,
     )
-    .await
+    .await?;
+    if let Some(old) = displaced
+        && old != base
+        && old != staged.generation(store)?
+        && store.join("previous").canonicalize().ok().as_ref() != Some(&old)
+    {
+        retire_unused_package(store, &old);
+    }
+    Ok(staged)
 }
 
 async fn stage_for_installation(
@@ -305,9 +366,7 @@ async fn stage_for_installation(
     if fs::read_to_string(generation.join(".ready"))? != candidate.version {
         return Err("Cached OX package has an unexpected version.".into());
     }
-    let mut record = tempfile::NamedTempFile::new_in(store)?;
-    serde_json::to_writer(record.as_file_mut(), &(base, &candidate))?;
-    record.persist(store.join("pending.json"))?;
+    record_pending(store, base, &candidate, unix_seconds()?)?;
     Ok(candidate)
 }
 
@@ -389,7 +448,11 @@ async fn available(client: &Client, channel: Channel) -> Result<Option<Update>, 
     )
 }
 
-async fn prepare(store: &Path, channel: Channel) -> Result<Option<Candidate>, RelayError> {
+async fn prepare(
+    store: &Path,
+    channel: Channel,
+    refresh_staged: bool,
+) -> Result<Option<Candidate>, RelayError> {
     let running = parse_version(CURRENT).ok_or("Invalid installed OX version.")?;
     if let Some(candidate) = pending(store)
         && let Some(version) = parse_version(&candidate.version)
@@ -397,6 +460,30 @@ async fn prepare(store: &Path, channel: Channel) -> Result<Option<Candidate>, Re
         && (version >= running || channel != Channel::of(running))
     {
         if verify_package(&candidate.generation(store)?, &candidate.version).is_ok() {
+            // Upgrade the record from pre-deadline clients only after verification.
+            let (base, _) = read_pending::<PathBuf>(store).ok_or("The staged update changed.")?;
+            let deadline = record_pending(store, &base, &candidate, unix_seconds()?)?;
+            let refresh = store.join("last-staged-check");
+            if refresh_staged
+                && unix_seconds()? < deadline
+                && !fresh_stamp(&refresh, Duration::from_secs(1800))
+                && fs::metadata(store.join("pending.json"))?
+                    .modified()?
+                    .elapsed()
+                    .is_ok_and(|age| age >= Duration::from_secs(1800))
+            {
+                fs::write(refresh, CURRENT)?;
+                let client = release_client()?;
+                // An unavailable release server must not strand an offline-ready update.
+                if let Ok(Some(newer)) = available(&client, channel).await
+                    && parse_version(&newer.version).is_some_and(|next| next > version)
+                {
+                    match stage(store, &client, &channel.download_url(&newer), &newer).await {
+                        Ok(replacement) => return Ok(Some(replacement)),
+                        Err(error) => eprintln!("Keeping the verified staged release: {error}"),
+                    }
+                }
+            }
             return Ok(Some(candidate));
         }
         fs::remove_file(store.join("pending.json"))?;
@@ -456,7 +543,7 @@ pub(super) async fn update(
     if !active_caller(store)? {
         return Err("Run the installed ox launcher to update the active package.".into());
     }
-    if let Some(candidate) = record_check(store, prepare(store, channel).await)? {
+    if let Some(candidate) = record_check(store, prepare(store, channel, false).await)? {
         activate(store, &candidate, None)?;
         println!(
             "Installed OX {}. Reopen any running OX Desktop windows.",
@@ -507,7 +594,7 @@ async fn stage_for_caller(store: &Path, background: bool) -> Result<Option<Candi
     if background && retry_later(store) && pending(store).is_none() {
         return Err("The last update check failed. OX will retry automatically.".into());
     }
-    record_check(store, prepare(store, channel).await)
+    record_check(store, prepare(store, channel, false).await)
 }
 
 fn command_lock(
@@ -576,8 +663,15 @@ pub(super) async fn command(
             Some("dev") => Channel::Dev,
             _ => return Err(USAGE.into()),
         };
-        let candidate = record_check(store, prepare(store, channel).await)?;
-        println!("{}", serde_json::to_string(&candidate)?);
+        let candidate = record_check(store, prepare(store, channel, host_background).await)?;
+        let staged = candidate.map(|candidate| {
+            let retire_by = staged_record(store).and_then(|(_, r)| r.retire_by);
+            StagedRelease {
+                candidate,
+                retire_by,
+            }
+        });
+        println!("{}", serde_json::to_string(&staged)?);
     } else if command == "--try-select-host-update"
         && let [version, digest] = args
     {
@@ -742,6 +836,40 @@ int main(int argc, char **argv) { printf("%s 2.0.0\n", basename(argv[0])); retur
         )
         .unwrap();
         fs::read(zip).unwrap()
+    }
+
+    #[test]
+    fn latest_candidate_keeps_the_staged_generations_deadline_across_reopens() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path();
+        let first = Candidate {
+            version: "1.1.0".into(),
+            digest: "1".repeat(64),
+        };
+        let second = Candidate {
+            version: "1.2.0".into(),
+            digest: "2".repeat(64),
+        };
+        // On-disk format from an older release.
+        fs::write(
+            store.join("pending.json"),
+            serde_json::to_vec(&("A", &first)).unwrap(),
+        )
+        .unwrap();
+        let deadline = record_pending(store, &"A", &first, 10).unwrap();
+        assert_eq!(deadline, 10 + RELEASE_GRACE_SECS);
+        assert_eq!(
+            record_pending(store, &"A", &second, deadline + 1).unwrap(),
+            deadline
+        );
+        // Older clients still read the new record.
+        let (base, seen): (String, Candidate) =
+            serde_json::from_reader(File::open(store.join("pending.json")).unwrap()).unwrap();
+        assert_eq!((base.as_str(), seen), ("A", second.clone()));
+        assert_eq!(
+            record_pending(store, &"B", &second, 20).unwrap(),
+            20 + RELEASE_GRACE_SECS
+        );
     }
 
     #[tokio::test]

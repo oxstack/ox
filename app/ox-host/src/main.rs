@@ -266,6 +266,12 @@ fn entry() -> io::Result<()> {
     }
     match (op.to_str(), rest.as_slice()) {
         (Some("run"), []) => run(paths),
+        (Some("check-update-state"), []) => {
+            durable::Ledger::open(&paths.state_dir)?;
+            runtime::RuntimeConfig::discover()?;
+            println!("ready {}", handover::version());
+            Ok(())
+        }
         (Some("install"), []) => ox_host_service::manage("install", &paths),
         (Some("status"), []) => {
             ox_host_service::manage("status", &paths)?;
