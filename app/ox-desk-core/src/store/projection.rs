@@ -2266,7 +2266,7 @@ mod session_change_tests {
                     matches!(changes.as_slice(), [Change::Append { text, target: AppendTarget::Reply, .. }] if text == chunk),
                     "{changes:?}"
                 );
-                assert_eq!(min_version_for_changes(&changes), MIN_VERSION);
+                assert_eq!(min_version_for_changes(&changes), FIRST_VERSION);
             }
             crate::store::replica::tests_support::apply(&mut client, changes);
         }

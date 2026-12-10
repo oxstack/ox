@@ -951,7 +951,7 @@ mod tests {
     fn a_listing_carries_the_hosts_sentence_and_what_it_can_do() {
         let directory: ox_desk_core::host_protocol::ProjectDirectory =
             serde_json::from_value(serde_json::json!({
-                "checkouts": [], "routes": [],
+                "checkouts": [], "routes": {"aliases": [], "runtimes": []},
                 "projects_error": "projects.json is not valid JSON at line 3."
             }))
             .unwrap();
@@ -1277,7 +1277,7 @@ mod tests {
         assert!(frame(set_thread_route(None))["edit"]["route"].is_null());
         let directory: ox_desk_core::host_protocol::ProjectDirectory =
             serde_json::from_value(serde_json::json!({
-                "checkouts": [], "routes": [{"runtime":"codex","billing":"subscription"}],
+                "checkouts": [], "routes": {"aliases": [], "runtimes": [{"runtime":"codex","subscription":true}]},
                 "projects_revision": 4,
                 "new_thread_route": {"runtime":"claude","billing":"subscription"}
             }))

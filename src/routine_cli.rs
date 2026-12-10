@@ -94,8 +94,8 @@ pub(crate) async fn run(args: &[OsString]) -> Result<u8, RelayError> {
     };
     let (request, follow_up) = request(&command, input)?;
     let response = tokio::task::spawn_blocking(move || {
-        let mut connection = crate::ps::Host::connect_for_routines()?
-            .ok_or("OX host is not running. Run `ox host install`.")?;
+        let mut connection =
+            crate::ps::Host::connect()?.ok_or("OX host is not running. Run `ox host install`.")?;
         let response = connection.routine(host.as_deref(), request)?;
         follow_up.apply(response, |request| {
             connection.routine(host.as_deref(), request)

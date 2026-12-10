@@ -4,7 +4,7 @@ use super::{App, DENY, ErrCode, Proof, device};
 use crate::client::{NEXT_NONCE_HEADER, STALE_NONCE_HEADER};
 use axum::{
     Json,
-    extract::{RawQuery, State as Extract},
+    extract::State as Extract,
     http::{HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse as _, Response},
 };
@@ -459,7 +459,6 @@ impl MemoryAction {
 pub(super) async fn settings(
     Extract(app): Extract<App>,
     peer: Option<axum::Extension<super::iroh_serve::PeerEndpoint>>,
-    RawQuery(query): RawQuery,
     headers: HeaderMap,
     body: Result<Json<Envelope>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
@@ -474,7 +473,7 @@ pub(super) async fn settings(
             .holds_challenge(&envelope.proof.nonce),
         Err(_) => true,
     };
-    match settings_request(&app, query, &headers, body).await {
+    match settings_request(&app, &headers, body).await {
         Ok(reply) => {
             let mut response = reply.into_response();
             if wants_next && let Ok(id) = device(&app, &headers) {
@@ -504,7 +503,6 @@ pub(super) async fn settings(
 
 async fn settings_request(
     app: &App,
-    query: Option<String>,
     headers: &HeaderMap,
     body: Result<Json<Envelope>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<Value>, ErrCode> {
@@ -1014,12 +1012,7 @@ async fn settings_request(
         let _slot = HELPERS
             .try_acquire()
             .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
-        let intervals = query.is_some_and(|query| {
-            query
-                .split('&')
-                .any(|param| param == "routine_intervals=true")
-        });
-        return super::project_edits::routine(&app, &id, request, intervals).await;
+        return super::project_edits::routine(&app, &id, request).await;
     }
     if let Ok(request) = serde_json::from_str::<super::project_edits::ProjectRequest>(text) {
         let _slot = HELPERS
@@ -1810,7 +1803,7 @@ mod lookup_tests {
     }
 
     async fn call(app: App, cookie: &str, envelope: Envelope) -> Result<Json<Value>, StatusCode> {
-        settings_request(&app, None, &headers(cookie), Ok(Json(envelope))).await
+        settings_request(&app, &headers(cookie), Ok(Json(envelope))).await
     }
 
     /// The whole endpoint, with the next-nonce header when `next`.
@@ -1819,14 +1812,7 @@ mod lookup_tests {
         if next {
             headers.insert(NEXT_NONCE_HEADER, HeaderValue::from_static("1"));
         }
-        settings(
-            Extract(app.clone()),
-            None,
-            RawQuery(None),
-            headers,
-            Ok(Json(envelope)),
-        )
-        .await
+        settings(Extract(app.clone()), None, headers, Ok(Json(envelope))).await
     }
 
     fn proof_over(key: &SigningKey, nonce: &str, request: &str) -> Envelope {
