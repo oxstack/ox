@@ -257,8 +257,18 @@ impl Worker {
                 if session.sequence != sequence || session.active.is_none() {
                     return Err(io::Error::other("This Oxa turn has already ended."));
                 }
+                if session.stop.is_some() {
+                    return Err(io::Error::other("This Oxa turn is already stopping."));
+                }
                 session.send(json!({"type":"abort", "id":key}))?;
                 session.stop = Some(key.into());
+                // The worker's abort response waits for the turn, and a permission
+                // dialog can keep the turn waiting even after abort was requested.
+                let pending = std::mem::take(&mut session.asks);
+                for (native, _) in pending.into_values() {
+                    session.cancel_dialog(&native)?;
+                }
+                session.publish(deliver);
             }
             Command::Answer(id, request, token, choice) => {
                 let session = self.start(id.parse().map_err(io::Error::other)?)?;
@@ -730,18 +740,22 @@ impl Session {
         }
     }
 
+    fn cancel_dialog(&mut self, native: &str) -> io::Result<()> {
+        self.send(json!({"type":"extension_ui_response", "id":native, "cancelled":true}))
+    }
+
     fn ask(&mut self, record: &Value, deliver: &dyn Fn(Event)) -> io::Result<()> {
         let Some(native) = record["id"].as_str() else {
             return Ok(());
         };
-        if record["method"] != "confirm" {
-            if matches!(
-                record["method"].as_str(),
-                Some("input" | "select" | "editor")
-            ) {
-                self.send(json!({"type":"extension_ui_response", "id":native, "cancelled":true}))?;
-            }
+        if !matches!(
+            record["method"].as_str(),
+            Some("confirm" | "input" | "select" | "editor")
+        ) {
             return Ok(());
+        }
+        if record["method"] != "confirm" || self.stop.is_some() {
+            return self.cancel_dialog(native);
         }
         let id = RequestId::Text(format!("{}/{native}", self.id));
         let ask = AskView {

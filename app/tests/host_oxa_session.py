@@ -142,7 +142,7 @@ class Provider(BaseHTTPRequestHandler):
             elif last["role"] == "user" and last["content"].splitlines()[0] == "preserve test exit":
                 delta = self.tool("pipeline", "bash", {"command": "false | cat"})
                 finish = "tool_calls"
-            elif last["role"] == "user" and last["content"].splitlines()[0] == "ask to read outside":
+            elif last["role"] == "user" and last["content"].splitlines()[0] in ("ask to read outside", "stop during approval"):
                 delta = self.tool("outside-read", "read", {"path": "../home/private.txt"})
                 finish = "tool_calls"
             elif last["role"] == "user" and last["content"].splitlines()[0] == "edit and verify":
@@ -769,6 +769,13 @@ reasoning_mandatory = true
             result(desktop, thread, "completed")
             provider.requests.get(timeout=10)
             provider.requests.get(timeout=10)
+            desktop.act(route, "pending-approval", {"send_text": [thread, "stop during approval"]})
+            desktop.until(lambda f: any(c["kind"] == "asks" and c["asks"] for c in f.get("changes", [])))
+            provider.requests.get(timeout=10)
+            desktop.act(route, "stop-approval", {"stop": thread})
+            result(desktop, thread, "stopped")
+            response(desktop, "stop-approval", ["ack"])
+            assert provider.requests.empty(), "a cancelled approval reached the provider"
             desktop.act(route, "hold", {"send_text": [thread, "hold for stop"]})
             provider.requests.get(timeout=10)
         with closing(Client(env["OX_HOST_SOCKET"], 10)) as phone:
