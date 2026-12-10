@@ -8,6 +8,7 @@ import queue
 import socket
 import statistics
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -69,6 +70,31 @@ class Provider(BaseHTTPRequestHandler):
             if last["role"] == "user" and last["content"].splitlines()[0] == "read the fixture":
                 delta = self.tool("read-fixture", "read", {"path": "fixture.txt"})
                 finish = "tool_calls"
+            elif last["role"] == "user" and last["content"].splitlines()[0] == "read both files":
+                delta = self.tool("read-batch", "read_many", {"paths": ["fixture.txt", "second.txt"]})
+                finish = "tool_calls"
+            elif last["role"] == "user" and last["content"].splitlines()[0] == "edit both files":
+                delta = self.tool("edit-batch", "edit_many", {"files": [
+                    {"path": "fixture.txt", "edits": [{"oldText": "sandbox tool fixture", "newText": "ready"}]},
+                    {"path": "second.txt", "edits": [{"oldText": "second fixture", "newText": "verified"}]},
+                ]})
+                finish = "tool_calls"
+            elif last["role"] == "user" and last["content"].splitlines()[0] == "reject an invalid batch":
+                delta = self.tool("bad-batch", "edit_many", {"files": [
+                    {"path": "fixture.txt", "edits": [{"oldText": "ready", "newText": "unexpected"}]},
+                    {"path": "second.txt", "edits": [{"oldText": "not in this file", "newText": "unexpected"}]},
+                ]})
+                finish = "tool_calls"
+            elif last["role"] == "user" and last["content"].splitlines()[0] == "verify in workspace":
+                delta = self.tool("workspace-check", "bash", {"command": (
+                    'test "$(cat fixture.txt)" = ready && test "$(cat second.txt)" = verified '
+                    '&& ! cat ../home/private.txt >/dev/null && ! touch ../home/outside '
+                    '&& printf "checks passed"'
+                )})
+                finish = "tool_calls"
+            elif last["role"] == "user" and last["content"].splitlines()[0] == "preserve test exit":
+                delta = self.tool("pipeline", "bash", {"command": "false | cat"})
+                finish = "tool_calls"
             elif last["role"] == "user" and last["content"].splitlines()[0] == "edit and verify":
                 delta = self.tool("write-fixture", "write", {"path": "written.txt", "content": "write succeeded\n"})
                 finish = "tool_calls"
@@ -82,6 +108,12 @@ class Provider(BaseHTTPRequestHandler):
                     assert "sandbox tool fixture" in last["content"], last
                 if last.get("tool_call_id") == "verify-fixture":
                     assert "verified write" in last["content"], last
+                if last.get("tool_call_id") == "read-batch":
+                    assert "sandbox tool fixture" in last["content"] and "second fixture" in last["content"], last
+                if last.get("tool_call_id") == "workspace-check":
+                    assert "checks passed" in last["content"], last
+                if last.get("tool_call_id") == "bad-batch":
+                    assert "No files changed." in last["content"], last
                 delta = {"role": "assistant", "content": "fixture done"}
                 finish = "stop"
             chunks = [
@@ -144,7 +176,7 @@ class Session:
             self.process.stdout.close()
 
 
-def run(bundle, samples):
+def run(bundle, samples, require_workspace_shell):
     metrics = collections.defaultdict(list)
     with tempfile.TemporaryDirectory(prefix="ox-oxa-fixture-") as work:
         with ThreadingHTTPServer(("127.0.0.1", 0), Provider) as provider:
@@ -156,7 +188,7 @@ def run(bundle, samples):
             thread = threading.Thread(target=provider.serve_forever, daemon=True)
             thread.start()
             try:
-                exercise(bundle, Path(work).resolve(), provider, samples, metrics)
+                exercise(bundle, Path(work).resolve(), provider, samples, metrics, require_workspace_shell)
                 assert provider.errors.empty(), list(provider.errors.queue)
                 assert provider.requests.empty(), list(provider.requests.queue)
             finally:
@@ -169,11 +201,13 @@ def run(bundle, samples):
         print(f"{name} n={len(timings)} p50={statistics.median(timings):.1f}ms p95={p95:.1f}ms")
 
 
-def exercise(bundle, root, provider, samples, metrics):
+def exercise(bundle, root, provider, samples, metrics, require_workspace_shell):
     home, codex, project, state = (root / name for name in ("home", "codex", "project", "state"))
     for path in (home, codex, project, state):
         path.mkdir(mode=0o700)
     (project / "fixture.txt").write_text("sandbox tool fixture\n")
+    (project / "second.txt").write_text("second fixture\n")
+    (home / "private.txt").write_text("private fixture\n")
     config = codex / "codeox.toml"
     config.write_text(f'''
 [providers.fixture]
@@ -200,6 +234,7 @@ reasoning_mandatory = true
         event = child.receive(lambda event: event["type"] == "host_ready")
         metrics["spawn_to_ready"].append(1000 * (event["_received_at"] - child.started_at))
         assert event["sessionId"] == launch["sessionId"] and event["access"] == launch["access"], event
+        child.ready = event
         assert provider.requests.empty(), "startup contacted the provider"
         return child
 
@@ -216,9 +251,12 @@ reasoning_mandatory = true
             metrics["cold_spawn_to_provider"].append(1000 * (first_at - child.started_at))
         if label == "first":
             assert len(body["messages"][-1]["content"].splitlines()) > 1, "lost the runtime environment note"
-        for name in tools:
+        for expected in tools:
+            name, failed = (expected, False) if isinstance(expected, str) else expected
             tool = child.receive(lambda event: event["type"] == "tool_execution_end")
-            assert tool["toolName"] == name and tool["isError"] is False, tool
+            assert tool["toolName"] == name and tool["isError"] is failed, tool
+            if name == "bash":
+                assert tool["result"]["details"]["exit"] == int(failed), tool
             second_at, following = provider.requests.get(timeout=10)
             assert following["messages"][-1]["role"] == "tool"
             metrics["tool_round_trip"].append(1000 * (second_at - first_at))
@@ -236,6 +274,7 @@ reasoning_mandatory = true
     child = start()
     try:
         turn(child, "read the fixture", "first", ("read",))
+        turn(child, "read both files", "read_batch", ("read_many",))
         for _ in range(samples):
             turn(child, "/help", "warm")
         child.send({"id": "permission-change", "type": "set_mode", "mode": "workspace"})
@@ -318,6 +357,23 @@ reasoning_mandatory = true
     finally:
         child.close()
 
+    launch.update(sessionId="fixture-workspace", access="workspace")
+    child = start()
+    try:
+        turn(child, "edit both files", "edit_batch", ("edit_many",))
+        turn(child, "reject an invalid batch", "edit_refusal", (("edit_many", True),))
+        assert (project / "fixture.txt").read_text() == "ready\n"
+        assert (project / "second.txt").read_text() == "verified\n"
+        if child.ready["bash"]:
+            turn(child, "verify in workspace", "verify_workspace", ("bash",))
+            turn(child, "preserve test exit", "pipeline", (("bash", True),))
+            assert not (home / "outside").exists()
+        else:
+            assert not require_workspace_shell, child.ready
+            assert child.ready["bashUnavailableReason"], child.ready
+    finally:
+        child.close()
+
     launch.update(sessionId="fixture-exhausted-credits", access="read")
     child = start()
     try:
@@ -338,5 +394,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("bundle", type=lambda path: Path(path).resolve(), help="directory with the three executables")
     parser.add_argument("--samples", type=int, default=5, help="number of cold and warm turns")
+    parser.add_argument("--require-workspace-shell", action="store_true")
     args = parser.parse_args()
-    run(args.bundle, args.samples)
+    run(args.bundle, args.samples, args.require_workspace_shell or sys.platform == "darwin")
