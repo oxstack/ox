@@ -439,12 +439,16 @@ impl Terminal {
                             Ok(runtime) => runtime,
                             Err(e) => return (Err(e), None),
                         };
-                        let (available, prepared) = runtime.block_on(async {
-                            tokio::join!(
-                                client.list_terminals(),
-                                client.prepare_terminal(request.clone(), Some(theme)),
-                            )
+                        let listing = runtime.spawn({
+                            let client = client.clone();
+                            async move { client.list_terminals().await }
                         });
+                        let prepared =
+                            runtime.block_on(client.prepare_terminal(request.clone(), Some(theme)));
+                        let available = runtime
+                            .block_on(listing)
+                            .map_err(io::Error::other)
+                            .and_then(|listed| listed);
                         let available = available.map(|sessions| {
                             sessions
                                 .into_iter()

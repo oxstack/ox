@@ -143,7 +143,13 @@ pub struct PairedClient {
     key: DeviceKey,
     cookie: header::HeaderValue,
     settings_slots: std::sync::Arc<tokio::sync::Semaphore>,
+    /// A terminal challenge fetched for a terminal that was prepared and
+    /// then not opened, and when it was issued. The next terminal uses it.
+    spare_terminal: std::sync::Arc<std::sync::Mutex<Option<(String, std::time::Instant)>>>,
 }
+/// How long a spare terminal challenge is used. The host keeps one for 60
+/// seconds; the margin is for the request's journey.
+const SPARE_CHALLENGE: Duration = Duration::from_secs(45);
 /// The byte stream under a socket: one QUIC stream to a host addressed by
 /// its key.
 pub(crate) type Wire = crate::iroh_link::Stream;
@@ -724,6 +730,7 @@ impl PairedClient {
             cookie,
             identity: built_identity(),
             settings_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
+            spare_terminal: Default::default(),
         })
     }
 
@@ -760,6 +767,10 @@ impl PairedClient {
         checked(sent.await, denied).await?.json()
     }
     pub(crate) async fn proof(&self, purpose: &str, request: Option<&str>) -> io::Result<Value> {
+        let nonce = self.challenge(purpose).await?;
+        self.sign(&nonce, request)
+    }
+    async fn challenge(&self, purpose: &str) -> io::Result<String> {
         let reply = self
             .post(
                 "challenge",
@@ -774,15 +785,35 @@ impl PairedClient {
                 Duration::from_secs(12),
             )
             .await?;
-        let nonce = reply["nonce"]
+        reply["nonce"]
             .as_str()
             .filter(|s| s.len() == 43)
-            .ok_or_else(|| io::Error::other("Invalid device challenge"))?;
+            .map(str::to_owned)
+            .ok_or_else(|| io::Error::other("Invalid device challenge"))
+    }
+    fn sign(&self, nonce: &str, request: Option<&str>) -> io::Result<Value> {
         let message = request.map_or_else(
             || nonce.to_owned(),
             |text| format!("{nonce}.{}", B64.encode(Sha256::digest(text.as_bytes()))),
         );
         Ok(json!({"nonce":nonce,"signature":self.key.sign(&message)?}))
+    }
+    /// A terminal challenge: the spare one a prepared terminal left, while
+    /// the host still holds it, or a new one.
+    async fn terminal_challenge(&self) -> io::Result<(String, std::time::Instant)> {
+        let spare = self
+            .spare_terminal
+            .lock()
+            .unwrap()
+            .take()
+            .filter(|(_, issued)| issued.elapsed() < SPARE_CHALLENGE);
+        match spare {
+            Some(spare) => Ok(spare),
+            None => {
+                let issued = std::time::Instant::now();
+                Ok((self.challenge("terminal").await?, issued))
+            }
+        }
     }
     pub async fn choose_project(
         &self,
@@ -973,7 +1004,8 @@ impl PairedClient {
         // overlaps the dial and the upgrade instead of preceding them.
         let socket = self
             .websocket_with("operator", async {
-                let proof = self.proof("terminal", Some(&request)).await?;
+                let (nonce, _) = self.terminal_challenge().await?;
+                let proof = self.sign(&nonce, Some(&request))?;
                 Ok(json!({"proof":proof,"request":request}))
             })
             .await?;
@@ -1020,7 +1052,8 @@ impl PairedClient {
     /// A caller that may still decide against this terminal, like a screen
     /// that first lists the sessions it could attach to instead, overlaps
     /// those round trips with its own. A prepared terminal that is dropped
-    /// leaves an unused challenge, which the host forgets after a minute.
+    /// keeps its challenge for the next terminal this client opens: the host
+    /// allows a device only a few outstanding challenges.
     pub async fn prepare_terminal(
         &self,
         request: OpenTerminal,
@@ -1031,13 +1064,29 @@ impl PairedClient {
             protocols: Offers::with_theme(theme),
             request,
         })?;
+        let mut nonce = None;
         let socket = self
             .websocket_ready("operator", async {
-                let proof = self.proof("terminal", Some(&request)).await?;
+                let (challenge, issued) = self.terminal_challenge().await?;
+                let proof = self.sign(&challenge, Some(&request))?;
+                nonce = Some((challenge, issued));
                 Ok(json!({"proof":proof,"request":request}))
             })
-            .await?;
-        Ok(PreparedTerminal { socket, review })
+            .await;
+        let socket = match socket {
+            Ok(socket) => socket,
+            Err(error) => {
+                // A challenge the host issued but nobody used is the next one's.
+                *self.spare_terminal.lock().unwrap() = nonce;
+                return Err(error);
+            }
+        };
+        Ok(PreparedTerminal {
+            socket: Some(socket),
+            review,
+            spare: self.spare_terminal.clone(),
+            nonce,
+        })
     }
 
     /// Adapt the paired session socket for the shared host protocol reader.
@@ -1113,14 +1162,29 @@ impl ReadySocket {
 
 /// An operator whose socket is open and whose request is signed but not sent.
 pub struct PreparedTerminal {
-    socket: ReadySocket,
+    socket: Option<ReadySocket>,
     review: bool,
+    spare: std::sync::Arc<std::sync::Mutex<Option<(String, std::time::Instant)>>>,
+    nonce: Option<(String, std::time::Instant)>,
 }
 impl PreparedTerminal {
     /// Send the request: the host starts or attaches the terminal now.
-    pub async fn open(self) -> io::Result<Operator> {
-        let (input, events) = terminal_channels(self.socket.send().await?);
+    pub async fn open(mut self) -> io::Result<Operator> {
+        self.nonce = None;
+        let socket = self
+            .socket
+            .take()
+            .expect("a prepared terminal has its socket");
+        let (input, events) = terminal_channels(socket.send().await?);
         Ok(Operator::with_review(input, events, self.review))
+    }
+}
+impl Drop for PreparedTerminal {
+    /// Not opened: its challenge was never sent, so the next terminal uses it.
+    fn drop(&mut self) {
+        if let Some(nonce) = self.nonce.take() {
+            *self.spare.lock().unwrap() = Some(nonce);
+        }
     }
 }
 

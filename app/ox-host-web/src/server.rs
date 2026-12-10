@@ -1881,7 +1881,8 @@ mod tests {
     /// opening one waits for one round trip to the host before the request
     /// goes out, not two. A prepared terminal costs the same and overlaps
     /// with a listing: a screen that lists first and then opens a new shell
-    /// waits for one round trip where it waited for four.
+    /// waits for one round trip where it waited for four, and a prepared
+    /// terminal it does not open costs the host no challenge.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_terminal_waits_for_one_round_trip_before_its_request() {
         use crate::{client, terminal_protocol::OpenTerminal};
@@ -1925,6 +1926,21 @@ mod tests {
                 .unwrap(),
             Some(crate::terminal_protocol::Event::Sessions { .. })
         ));
+
+        // A terminal prepared and then not opened, as when the phone shows
+        // its chooser, leaves its challenge to the next terminal. The host
+        // allows a device eight outstanding challenges, so without that the
+        // ninth chooser would fail.
+        crate::iroh_link::delay_streams(&origin, Duration::ZERO);
+        for _ in 0..10 {
+            drop(
+                paired
+                    .prepare_terminal(OpenTerminal::List, None)
+                    .await
+                    .unwrap(),
+            );
+        }
+        assert!(paired.list_terminals().await.unwrap().is_empty());
         listener.stop().await;
     }
 
