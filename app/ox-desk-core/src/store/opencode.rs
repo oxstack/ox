@@ -774,6 +774,9 @@ impl Store {
     }
 
     fn opencode_stream_text(&mut self, thread: String, part: String, delta: String) {
+        // Oxa snapshots and deltas are ordered by one stdio stream. OpenCode
+        // snapshots come from a separate poll and can already include a delta.
+        let ordered = self.profile.route.runtime == crate::runtime::Runtime::Oxa;
         let Some(turn) = self.opencode().timelines.get(&thread).and_then(|timeline| {
             let active = timeline.detail["active"].as_str()?;
             timeline
@@ -784,7 +787,7 @@ impl Store {
                     item.id == part
                         && item.role == "assistant"
                         && item.turn == active
-                        && item.text.is_empty()
+                        && (ordered || item.text.is_empty())
                 })
                 .map(|item| item.turn.clone())
         }) else {
@@ -1125,10 +1128,11 @@ impl Store {
         if self.can_send(Some(id)) {
             session
                 .capabilities
-                .extend(["send".into(), "attach_file".into(), "mention".into()]);
+                .extend(["send".into(), "attach_file".into()]);
             if self.profile.route.runtime == crate::runtime::Runtime::OpenCode {
                 session.capabilities.push("attach_image".into());
             }
+            session.capabilities.push("mention".into());
         }
         if self.state == Connection::Ready
             && matches!(session.status.as_str(), "running" | "needs_input")

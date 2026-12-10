@@ -391,15 +391,11 @@ impl Store {
         let mut caps = Vec::new();
         if self.is_opencode() {
             if self.can_send(None) {
-                caps.extend([
-                    "start".into(),
-                    "access".into(),
-                    "attach_file".into(),
-                    "mention".into(),
-                ]);
+                caps.extend(["start".into(), "access".into(), "attach_file".into()]);
                 if self.profile.route.runtime == crate::runtime::Runtime::OpenCode {
                     caps.push("attach_image".into());
                 }
+                caps.push("mention".into());
             }
             return caps;
         }

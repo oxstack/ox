@@ -72,6 +72,31 @@ class Provider(BaseHTTPRequestHandler):
                 self.server.finish_hold.wait(timeout=15)
                 self.close_connection = True
                 return
+            if last["role"] == "user" and last["content"].splitlines()[0] == "reply across a selection":
+                def chunk(delta, finish=None):
+                    return b"data: " + json.dumps({"choices": [
+                        {"index": 0, "delta": delta, "finish_reason": finish}
+                    ]}).encode() + b"\n\n"
+
+                first = chunk({"role": "assistant", "content": "First part."})
+                second = chunk({"content": " Second part."})
+                usage = json.dumps({"choices": [], "usage": {
+                    "prompt_tokens": 500, "completion_tokens": 8, "total_tokens": 508,
+                }}).encode()
+                end = chunk({}, "stop") + b"data: " + usage + b"\n\ndata: [DONE]\n\n"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(first) + len(second) + len(end)))
+                self.end_headers()
+                self.wfile.write(first)
+                self.wfile.flush()
+                assert self.server.selected_during_stream.wait(timeout=10), "no selection during stream"
+                self.wfile.write(second)
+                self.wfile.flush()
+                assert self.server.second_part_visible.wait(timeout=10), "second part missing while streaming"
+                self.wfile.write(end)
+                self.wfile.flush()
+                return
             if last["role"] == "user" and last["content"].splitlines()[0] == "read the fixture":
                 delta = self.tool("read-fixture", "read", {"path": "fixture.txt"})
                 finish = "tool_calls"
@@ -736,6 +761,9 @@ reasoning_mandatory = true
         client.until(both)
         return 1000 * (first_text - started) if started is not None else None
 
+    provider.selected_during_stream = threading.Event()
+    provider.second_part_visible = threading.Event()
+
     with session_host(root / "bin" / "ox-host", root, env, log=sys.stderr):
         with closing(Client(env["OX_HOST_SOCKET"], 10)) as missing:
             assert not any(r["runtime"] == "oxa" for r in missing.hello["routes"]), missing.hello
@@ -768,6 +796,15 @@ reasoning_mandatory = true
             response(desktop, "allow", ["ack"])
             result(desktop, thread, "completed")
             provider.requests.get(timeout=10)
+            provider.requests.get(timeout=10)
+            desktop.act(route, "split", {"send_text": [thread, "reply across a selection"]})
+            desktop.until(lambda frame: item_in(frame, "assistant", "First part."))
+            desktop.act(route, "select-active", {"select_thread": thread})
+            response(desktop, "select-active", ["ack"])
+            provider.selected_during_stream.set()
+            desktop.until(lambda frame: item_in(frame, "assistant", "Second part."))
+            provider.second_part_visible.set()
+            result(desktop, thread, "completed")
             provider.requests.get(timeout=10)
             desktop.act(route, "pending-approval", {"send_text": [thread, "stop during approval"]})
             desktop.until(lambda f: any(c["kind"] == "asks" and c["asks"] for c in f.get("changes", [])))
