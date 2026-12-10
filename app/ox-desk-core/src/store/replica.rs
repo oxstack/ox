@@ -197,6 +197,20 @@ impl Store {
     pub fn is_host_client(&self) -> bool {
         self.remote().is_some()
     }
+    /// The session switch for commands on linked hosts: `None` when it is not
+    /// offered (no host, or a YOLO session that needs no switch), otherwise
+    /// whether it is on. A switch that is on stays shown so it can be turned
+    /// off, whatever the session's mode is now.
+    pub fn linked_shell_grant(&self, id: &str) -> Option<bool> {
+        self.remote()?;
+        let granted = self
+            .session_mark(id, "linked_shell_grant")
+            .is_some_and(|v| v == true);
+        let yolo = self
+            .applied_access(Some(id))
+            .is_some_and(crate::runtime::Access::bypasses_permissions);
+        (granted || !yolo).then_some(granted)
+    }
     /// The host restore identity already applied for each thread, so a phone
     /// can keep them across a relaunch. Without them the first snapshot of the
     /// new process puts the same restored text back over what the user typed
@@ -1263,6 +1277,8 @@ impl Store {
             "yolo_grant",
             "yolo_grant_expires",
             "yolo_children",
+            "linked_shell_grant",
+            "linked_shell_grant_expires",
             "worker_model",
             "linked_workers",
             "memory_attachment",
@@ -2930,5 +2946,79 @@ mod local_command_tests {
             })
             .unwrap();
         assert!(!store.answering_ask(&ask_id));
+    }
+}
+
+#[cfg(test)]
+mod linked_shell_grant_tests {
+    use super::*;
+    use crate::{
+        host_protocol::{Cursor, Scope, ScopeState, Server, SessionView},
+        links::LinkEvent,
+        runtime::Runtime,
+        store::Profile,
+    };
+    use serde_json::json;
+
+    fn session(id: &str, detail: Value) -> SessionView {
+        SessionView {
+            id: id.into(),
+            title: id.into(),
+            parent: None,
+            status: "idle".into(),
+            updated_at: 0,
+            capabilities: vec!["access".into()],
+            detail,
+        }
+    }
+
+    #[test]
+    fn the_switch_is_offered_below_yolo_and_stays_while_on() {
+        let profile = Profile {
+            project: "/p".into(),
+            route: Runtime::Codex.route(None),
+            provider: "test".into(),
+        };
+        let mut store = Store::remote_client(profile, |_, _| Ok("request".into()));
+        store.drain(
+            vec![LinkEvent::Host(Box::new(Server::Snapshot {
+                cursor: Cursor {
+                    epoch: "e".into(),
+                    seq: 1,
+                },
+                scopes: vec![ScopeState {
+                    scope: Scope {
+                        project: "/p".into(),
+                        route: Runtime::Codex.route(None),
+                    },
+                    connection: "ready".into(),
+                    capabilities: vec!["access".into()],
+                    sessions: vec![
+                        session("write", json!({"access": "workspace"})),
+                        session("yolo", json!({"access": "yolo"})),
+                        session(
+                            "granted",
+                            json!({"access": "yolo", "linked_shell_grant": true}),
+                        ),
+                    ],
+                    asks: vec![],
+                    transcripts: Default::default(),
+                    detail: json!({}),
+                    synced: Default::default(),
+                }],
+            }))],
+            Instant::now(),
+        );
+        assert_eq!(store.linked_shell_grant("write"), Some(false));
+        assert_eq!(
+            store.linked_shell_grant("yolo"),
+            None,
+            "YOLO needs no switch"
+        );
+        assert_eq!(
+            store.linked_shell_grant("granted"),
+            Some(true),
+            "a switch that is on stays shown so it can be turned off"
+        );
     }
 }

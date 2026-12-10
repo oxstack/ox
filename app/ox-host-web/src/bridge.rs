@@ -310,7 +310,9 @@ impl Access {
         let message = match action {
             Action::StartWorker(start) => start.validate().err()?,
             Action::StartHandoff(start) => start.validate().err()?,
-            Action::YoloGrant(grant, _) if grant.is_empty() || grant.len() > 512 => {
+            Action::YoloGrant(grant, _) | Action::LinkedShellGrant(grant, _)
+                if grant.is_empty() || grant.len() > 512 =>
+            {
                 "This approval target is not valid. Reopen the session and try again.".into()
             }
             Action::Mention(_, Some(query)) if query.len() > 512 => {
@@ -538,7 +540,7 @@ impl Access {
                     Action::DismissError(id) => {
                         approval.is_none() && !id.is_empty() && id.len() <= 512
                     }
-                    Action::YoloGrant(id, _) => {
+                    Action::YoloGrant(id, _) | Action::LinkedShellGrant(id, _) => {
                         approval.is_none() && !id.is_empty() && id.len() <= 512
                     }
                     Action::Mention(_, query) => {

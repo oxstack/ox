@@ -157,45 +157,6 @@ impl Engine {
         };
         self.query_hosts(project, HostQuery::List(reply, true))
     }
-    /// One call on a shell of a linked host that granted this host commands.
-    /// The commands run there as that host's user, outside any sandbox of
-    /// this session, so the caller's verified mode must be YOLO.
-    pub(super) fn host_shell(
-        &mut self,
-        caller: &Caller,
-        host: String,
-        call: Value,
-        reply: Replier,
-    ) -> io::Result<()> {
-        if matches!(caller, Caller::Linked { .. }) {
-            return self.answer(
-                reply,
-                Err("Run commands on linked hosts from the parent host.".into()),
-            );
-        }
-        let level = match self.worker_source(caller, ox_desk_core::modes::ModeRequest::Inherit) {
-            Ok((_, _, level, _)) => level,
-            Err(error) => return self.answer(reply, Err(error)),
-        };
-        if level != Some(ox_desk_core::modes::Level::Yolo) {
-            return self.answer(
-                reply,
-                Err("Commands on a linked host run there unsandboxed, so this session must be in YOLO mode to use them.".into()),
-            );
-        }
-        let call: ox_host_web::host_shell::Call = match serde_json::from_value(call) {
-            Ok(call) => call,
-            Err(_) => return self.answer(reply, Err("Unknown shell request.".into())),
-        };
-        let registry = self.state_dir.join("worker-links.json");
-        let tx = self.tx.clone();
-        thread::spawn(move || {
-            let result = ox_host_web::host_shell::call(&registry, &host, &call)
-                .map_err(|error| error.to_string());
-            let _ = tx.send(Message::HostShellReply(reply, result));
-        });
-        Ok(())
-    }
     /// What an agent sees of the inventory: only the routes its project allows it to use.
     pub(super) fn agent_view(&self, project: &Path, list: &mut Value) {
         let rules = crate::project_workers::governing(&self.state_dir, project);
