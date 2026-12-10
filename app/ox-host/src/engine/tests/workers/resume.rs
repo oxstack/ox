@@ -416,6 +416,16 @@ fn a_resume_that_missed_nothing_gets_one_empty_delta_and_keeps_what_the_close_cl
 fn a_replay_longer_than_the_connection_queue_arrives_whole_for_scoped_and_scopeless_resumes() {
     let root = tempfile::tempdir().unwrap();
     let (mut engine, scope) = engine_with_lead(root.path());
+    // A scope whose snapshot outweighs the gap, so the scoped resume takes the
+    // replay wherever the test runs (the frames carry the temporary path).
+    let mut ask = ask_view(7, "lead");
+    ask.detail = "x".repeat(512 * 1024);
+    change(
+        &mut engine,
+        &scope,
+        2,
+        vec![Change::Asks { asks: vec![ask] }],
+    );
     let before = engine.replay.cursor.clone();
     // More missed frames than a connection's queue holds (256): queued one by one,
     // they evicted the client as a slow subscriber.
