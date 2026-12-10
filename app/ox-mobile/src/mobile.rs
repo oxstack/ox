@@ -8206,6 +8206,7 @@ impl Mobile {
             );
         column().pb_2()
             .child(host_bar)
+            .children(self.saved_home_note(cx))
             .children(self.needs_you_action(entity, window))
             .children(self.catalog_reconnect_action(entity, window))
             .when(self.browsing_unavailable, |view| {

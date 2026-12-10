@@ -150,28 +150,103 @@ impl LaunchCache {
         cache
     }
 
+    /// Save this for the next launch while `paired` says the pairing still
+    /// exists. A pairing removed while the file was being written takes the
+    /// file with it.
     #[cfg(any(target_os = "ios", target_os = "android"))]
-    pub(crate) fn save(&self, pairing: &str) -> io::Result<()> {
+    pub(crate) fn save(&self, pairing: &str, paired: impl Fn() -> bool) -> io::Result<()> {
+        if !paired() {
+            return Ok(());
+        }
         let directory = crate::storage::directory()?;
-        let path = self.save_in(&directory, pairing)?;
+        let Some(path) = self.save_in(&directory, pairing)? else {
+            return Ok(());
+        };
         if let Err(error) = crate::storage::protect(&path) {
             let _ = remove(&path);
             return Err(error);
         }
+        if !paired() {
+            let _ = remove(&path);
+        }
         Ok(())
     }
 
-    fn save_in(&self, directory: &Path, pairing: &str) -> io::Result<PathBuf> {
+    /// Write the file unless it already says the same. Returns where it was
+    /// written, or `None` when nothing changed. A Home too large to be read
+    /// back keeps its newest activity.
+    fn save_in(&self, directory: &Path, pairing: &str) -> io::Result<Option<PathBuf>> {
         let path = directory.join(file_name(pairing).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "The pairing reference is not a local pairing identifier.",
             )
         })?);
+        if let Some(saved) = Self::load_in(directory, pairing, &self.identity, &self.origin)
+            && saved.directory == self.directory
+            && saved.activity == self.activity
+        {
+            return Ok(None);
+        }
+        let mut fitted = std::borrow::Cow::Borrowed(self);
+        while serde_json::to_vec(fitted.as_ref())?.len() as u64 > MAX_FILE_BYTES {
+            let cache = fitted.to_mut();
+            if cache.activity.is_empty() {
+                return Err(io::Error::other("Home is too large to save."));
+            }
+            cache
+                .activity
+                .sort_by_key(|(_, row)| std::cmp::Reverse(row.updated_at));
+            cache.activity.truncate(cache.activity.len() * 3 / 4);
+        }
         // Written to a temporary file, which is private to this user (mode
         // 0600), and renamed into place.
-        ox_desk_core::state_file::write_json(&path, self)?;
-        Ok(path)
+        ox_desk_core::state_file::write_json(&path, fitted.as_ref())?;
+        Ok(Some(path))
+    }
+}
+
+/// How one of the host's replies stands since launch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Reply {
+    Waiting,
+    Arrived,
+    Failed,
+}
+
+/// The line under the host bar while Home shows the saved copy.
+pub(crate) fn note(age: &str, directory: Reply, history: Reply) -> String {
+    let state = match (directory, history) {
+        (Reply::Waiting, _) | (_, Reply::Waiting) => "Updating…",
+        (Reply::Failed, _) => "The host has not answered.",
+        (Reply::Arrived, _) => "Activity did not load from the host.",
+    };
+    format!("From your last visit, {age}. {state}")
+}
+
+/// The history read launch starts beside the directory read. The directory's
+/// arrival reads the history only when that read did not already, or failed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum LaunchHistory {
+    #[default]
+    None,
+    Reading,
+    Read,
+}
+
+impl LaunchHistory {
+    pub(crate) fn started(&mut self) {
+        *self = Self::Reading;
+    }
+
+    pub(crate) fn finished(&mut self, read: bool) {
+        *self = if read { Self::Read } else { Self::None };
+    }
+
+    /// The directory arrived: whether the history must be read now. Only the
+    /// first arrival after launch is answered by the launch's read.
+    pub(crate) fn directory_arrived(&mut self) -> bool {
+        std::mem::take(self) == Self::None
     }
 }
 
@@ -310,7 +385,7 @@ mod tests {
             &[(scope("/work/ox"), row("saved", "idle", 1))],
             vec![(scope("/work/ox"), row("live", "running", 2))],
         );
-        let path = cache.save_in(dir.path(), A).unwrap();
+        let path = cache.save_in(dir.path(), A).unwrap().unwrap();
         assert_eq!(
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
@@ -333,7 +408,7 @@ mod tests {
             None
         );
         assert!(!path.exists());
-        cache.save_in(dir.path(), A).unwrap();
+        cache.save_in(dir.path(), A).unwrap().unwrap();
         assert_eq!(
             LaunchCache::load_in(dir.path(), A, "phone-1", "iroh://other"),
             None
@@ -348,7 +423,7 @@ mod tests {
     fn an_unknown_version_or_a_damaged_file_is_ignored_and_removed() {
         let dir = tempfile::tempdir().unwrap();
         let cache = LaunchCache::new("phone", "iroh://host", 1, directory(), &[], Vec::new());
-        let path = cache.save_in(dir.path(), A).unwrap();
+        let path = cache.save_in(dir.path(), A).unwrap().unwrap();
         let mut value: serde_json::Value =
             serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         value["version"] = json!(VERSION + 1);
@@ -408,8 +483,8 @@ mod tests {
     fn unpairing_one_host_keeps_the_others_and_a_reset_removes_them_all() {
         let dir = tempfile::tempdir().unwrap();
         let cache = LaunchCache::new("phone", "iroh://host", 1, directory(), &[], Vec::new());
-        let a = cache.save_in(dir.path(), A).unwrap();
-        let b = cache.save_in(dir.path(), B).unwrap();
+        let a = cache.save_in(dir.path(), A).unwrap().unwrap();
+        let b = cache.save_in(dir.path(), B).unwrap().unwrap();
         let unrelated = dir.path().join("credentials.json");
         fs::write(&unrelated, b"{}").unwrap();
         clear_pairing_in(dir.path(), A);
@@ -434,7 +509,7 @@ mod tests {
             })
             .collect();
         let cache = LaunchCache::new("phone", "iroh://host", 1, directory(), &history, Vec::new());
-        let path = cache.save_in(dir.path(), A).unwrap();
+        let path = cache.save_in(dir.path(), A).unwrap().unwrap();
         let bytes = fs::metadata(&path).unwrap().len();
         let started = std::time::Instant::now();
         let read = LaunchCache::load_in(dir.path(), A, "phone", "iroh://host").unwrap();
@@ -442,5 +517,99 @@ mod tests {
         assert_eq!(read.activity.len(), 2000);
         eprintln!("saved Home: {bytes} bytes, read in {took:?}");
         assert!(bytes < 1 << 20, "{bytes}");
+    }
+
+    #[test]
+    fn an_unchanged_home_is_not_written_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = [(scope("/work/ox"), row("a", "idle", 1))];
+        let cache = LaunchCache::new("phone", "iroh://host", 1, directory(), &history, Vec::new());
+        assert!(cache.save_in(dir.path(), A).unwrap().is_some());
+        // Only the time differs.
+        let later = LaunchCache::new("phone", "iroh://host", 2, directory(), &history, Vec::new());
+        assert!(later.save_in(dir.path(), A).unwrap().is_none());
+        let changed = LaunchCache::new(
+            "phone",
+            "iroh://host",
+            3,
+            directory(),
+            &[(scope("/work/ox"), row("a", "idle", 4))],
+            Vec::new(),
+        );
+        assert!(changed.save_in(dir.path(), A).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_home_too_large_to_read_back_keeps_its_newest_activity() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut big = row("x", "idle", 0);
+        big.detail = json!({"note": "y".repeat(1 << 20)});
+        let history: Vec<_> = (0..24)
+            .map(|i| {
+                let mut row = big.clone();
+                row.id = format!("t{i}");
+                row.updated_at = i;
+                (scope("/work/ox"), row)
+            })
+            .collect();
+        let cache = LaunchCache::new("phone", "iroh://host", 1, directory(), &history, Vec::new());
+        let path = cache.save_in(dir.path(), A).unwrap().unwrap();
+        assert!(fs::metadata(&path).unwrap().len() <= MAX_FILE_BYTES);
+        let read = LaunchCache::load_in(dir.path(), A, "phone", "iroh://host").unwrap();
+        assert!(!read.activity.is_empty() && read.activity.len() < 24);
+        assert!(read.activity.iter().any(|(_, row)| row.id == "t23"));
+        assert!(!read.activity.iter().any(|(_, row)| row.id == "t0"));
+    }
+
+    #[test]
+    fn the_saved_line_says_which_reply_is_missing() {
+        use Reply::*;
+        let line = |directory, history| note("5 min ago", directory, history);
+        assert_eq!(
+            line(Waiting, Waiting),
+            "From your last visit, 5 min ago. Updating…"
+        );
+        assert_eq!(
+            line(Arrived, Waiting),
+            "From your last visit, 5 min ago. Updating…"
+        );
+        assert_eq!(
+            line(Failed, Waiting),
+            "From your last visit, 5 min ago. Updating…"
+        );
+        assert_eq!(
+            line(Failed, Failed),
+            "From your last visit, 5 min ago. The host has not answered."
+        );
+        assert_eq!(
+            line(Arrived, Failed),
+            "From your last visit, 5 min ago. Activity did not load from the host."
+        );
+    }
+
+    #[test]
+    fn a_failed_launch_history_read_is_retried_when_the_directory_arrives() {
+        // Both reads fail on a bad network, then a refresh brings the directory.
+        let mut history = LaunchHistory::default();
+        history.started();
+        history.finished(false);
+        assert!(history.directory_arrived());
+
+        // The launch's read is still running or has succeeded: not again.
+        let mut history = LaunchHistory::default();
+        history.started();
+        assert!(!history.directory_arrived());
+        // A later refresh reads it again, as every refresh did.
+        assert!(history.directory_arrived());
+        let mut history = LaunchHistory::default();
+        history.started();
+        history.finished(true);
+        assert!(!history.directory_arrived());
+        assert!(history.directory_arrived());
+
+        // Without a launch read, every arrival reads the history.
+        let mut history = LaunchHistory::default();
+        assert!(history.directory_arrived());
+        assert!(history.directory_arrived());
     }
 }

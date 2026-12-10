@@ -647,7 +647,7 @@ impl Catalog {
                     .update_in(cx, |app, _, cx| {
                         if app.catalog.receive(token, batch, cx) {
                             // The host's live rows are in: Home saves them for next time.
-                            app.save_home_soon(cx);
+                            app.catalog_arrived(cx);
                         }
                     })
                     .is_err()

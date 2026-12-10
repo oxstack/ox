@@ -224,9 +224,12 @@ pub(super) struct ProjectsUi {
     /// adopted. Until both have, Home shows what was saved.
     directory_fresh: bool,
     history_fresh: bool,
-    /// Launch asked for the history beside the directory, so the directory's
-    /// arrival does not ask a second time.
-    history_started: bool,
+    /// Launch asks for the history beside the directory, so the directory's
+    /// arrival does not ask a second time unless that read failed.
+    launch_history: crate::launch_cache::LaunchHistory,
+    /// Home was saved once the host's catalog was first in. Later catalog
+    /// restarts, as when leaving Home and coming back, do not save again.
+    catalog_saved: bool,
     saved_read: Option<Task<()>>,
     save: Option<Task<()>>,
 }
@@ -443,11 +446,11 @@ impl Mobile {
         self.projects_ui.health.listed(error);
         self.refresh_favorites(window, cx);
         self.watch_home_routines(window, cx);
-        let started = std::mem::take(&mut self.projects_ui.history_started);
+        let read = self.projects_ui.launch_history.directory_arrived();
         if !self.directory.support.projects {
             // This host keeps no history to wait for.
             self.projects_ui.history_fresh = true;
-        } else if !started {
+        } else if read {
             self.load_history(window, cx);
         }
     }
@@ -482,10 +485,12 @@ impl Mobile {
                         app.sessions_signature = None;
                         app.projects_ui.history_state = History::Ready;
                         app.projects_ui.history_fresh = true;
+                        app.projects_ui.launch_history.finished(true);
                         app.saved_home_progress(cx);
                     }
                     Err(error) => {
-                        app.projects_ui.history_state = History::Failed(error.to_string())
+                        app.projects_ui.history_state = History::Failed(error.to_string());
+                        app.projects_ui.launch_history.finished(false);
                     }
                 }
                 cx.notify();
@@ -3562,12 +3567,13 @@ impl Mobile {
                     app.projects_ui.replace_history(saved.activity);
                 }
                 app.projects_ui.saved_at = Some(saved.saved_at);
+                app.projects_ui.invalidate_lists();
                 app.catalog.invalidate_rows();
                 cx.notify();
             });
         }));
-        self.projects_ui.history_started = true;
         self.load_history(window, cx);
+        self.projects_ui.launch_history.started();
     }
 
     /// The simulator's saved Home: saved ten minutes ago, with the host's
@@ -3606,7 +3612,7 @@ impl Mobile {
 
     /// Save Home as it is shortly from now. A later call replaces an earlier
     /// one, so a burst of replies is saved once.
-    pub(crate) fn save_home_soon(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn save_home_soon(&mut self, cx: &mut Context<Self>) {
         let ui = &self.projects_ui;
         if !(ui.directory_fresh && ui.history_fresh) {
             return;
@@ -3637,24 +3643,26 @@ impl Mobile {
             };
             cx.background_spawn(async move {
                 // A pairing removed meanwhile is not written back.
-                let paired = crate::credentials::hosts()
-                    .is_ok_and(|hosts| hosts.iter().any(|host| host.pairing == pairing));
-                if paired {
-                    let cache = LaunchCache::new(
-                        &identity,
-                        &origin,
-                        now_millis(),
-                        directory,
-                        &history,
-                        live,
-                    );
-                    if let Err(error) = cache.save(&pairing) {
-                        eprintln!("OX Mobile could not save Home for the next launch: {error}");
-                    }
+                let paired = || {
+                    crate::credentials::hosts()
+                        .is_ok_and(|hosts| hosts.iter().any(|host| host.pairing == pairing))
+                };
+                let cache =
+                    LaunchCache::new(&identity, &origin, now_millis(), directory, &history, live);
+                if let Err(error) = cache.save(&pairing, paired) {
+                    eprintln!("OX Mobile could not save Home for the next launch: {error}");
                 }
             })
             .await;
         }));
+    }
+
+    /// The host's catalog is in for the first time since this host was
+    /// adopted: save Home with its rows.
+    pub(crate) fn catalog_arrived(&mut self, cx: &mut Context<Self>) {
+        if !std::mem::replace(&mut self.projects_ui.catalog_saved, true) {
+            self.save_home_soon(cx);
+        }
     }
 
     /// The host refused this device: nothing it showed before stays on screen
@@ -3664,6 +3672,8 @@ impl Mobile {
             crate::launch_cache::clear_pairing(pairing);
         }
         self.projects_ui.save = None;
+        // A saved read still in flight must not put the refused host back.
+        self.projects_ui.saved_read = None;
         if self.projects_ui.saved_at.take().is_some() {
             if !self.projects_ui.directory_fresh {
                 self.directory = remote::Directory::default();
@@ -3671,6 +3681,7 @@ impl Mobile {
             if !self.projects_ui.history_fresh {
                 self.projects_ui.replace_history(Vec::new());
             }
+            self.projects_ui.invalidate_lists();
             self.catalog.invalidate_rows();
         }
     }
@@ -3680,12 +3691,21 @@ impl Mobile {
         let saved_at = self.projects_ui.saved_at?;
         let palette = Palette::get(cx);
         let age = ox_desk_core::usage::overview::ago((now_millis() - saved_at) / 1000);
-        let updating = self.busy || matches!(self.projects_ui.history_state, History::Loading);
-        let text = if updating {
-            format!("From your last visit, {age}. Updating…")
+        use crate::launch_cache::Reply;
+        let ui = &self.projects_ui;
+        let directory = if ui.directory_fresh {
+            Reply::Arrived
+        } else if self.busy {
+            Reply::Waiting
         } else {
-            format!("From your last visit, {age}. The host has not answered.")
+            Reply::Failed
         };
+        let history = match ui.history_state {
+            _ if ui.history_fresh => Reply::Arrived,
+            History::Loading => Reply::Waiting,
+            _ => Reply::Failed,
+        };
+        let text = crate::launch_cache::note(&age, directory, history);
         Some(
             row()
                 .child(arcade::status_pill(palette, Tone::Muted, "SAVED", cx))
