@@ -711,13 +711,30 @@ reasoning_mandatory = true
                 return True
         return False
 
-    def result(client, thread, outcome):
-        return client.until(lambda frame: any(
-            row["id"] == thread and row.get("detail", {}).get("last_result", {}).get("outcome") == outcome
+    def result_in(frame, thread, outcome):
+        return any(
+            row["id"] == thread and row["status"] in ("idle", "failed")
+            and (row.get("detail", {}).get("last_result") or {}).get("outcome") == outcome
             for change in frame.get("changes", [])
             for row in change.get("sessions", [change["session"]] if "session" in change else [])
-            if row.get("detail", {}).get("last_result")
-        ))
+        )
+
+    def result(client, thread, outcome):
+        client.until(lambda frame: result_in(frame, thread, outcome))
+
+    def reply(client, thread, started=None):
+        first_text = None
+        settled = False
+
+        def both(frame):
+            nonlocal first_text, settled
+            if first_text is None and item_in(frame, "assistant", "fixture done"):
+                first_text = time.monotonic()
+            settled = settled or result_in(frame, thread, "completed")
+            return settled and first_text is not None
+
+        client.until(both)
+        return 1000 * (first_text - started) if started is not None else None
 
     with session_host(root / "bin" / "ox-host", root, env, log=sys.stderr):
         with closing(Client(env["OX_HOST_SOCKET"], 10)) as missing:
@@ -736,9 +753,7 @@ reasoning_mandatory = true
             before = time.monotonic()
             desktop.act(route, "edit", {"send_text": [None, "edit both files"]})
             thread = response(desktop, "edit", ["opened"])["thread"]
-            desktop.until(lambda frame: item_in(frame, "assistant", "fixture done"))
-            metrics["host_start_to_first_text_with_edit_and_check"].append(1000 * (time.monotonic() - before))
-            result(desktop, thread, "completed")
+            metrics["host_start_to_first_text_with_edit_and_check"].append(reply(desktop, thread, before))
             assert (project / "fixture.txt").read_text() == "ready\n"
             assert (project / "second.txt").read_text() == "verified\n"
             _, edit = provider.requests.get(timeout=10)
@@ -774,8 +789,7 @@ reasoning_mandatory = true
             phone.act(route, "reopen", {"select_thread": thread})
             phone.until(lambda frame: item_in(frame, "tool", "both checks passed"))
             phone.act(route, "continue", {"send_text": [thread, "after stop"]})
-            phone.until(lambda frame: item_in(frame, "assistant", "fixture done"))
-            result(phone, thread, "completed")
+            reply(phone, thread)
             _, payload = provider.requests.get(timeout=10)
             assert any(message["role"] == "tool" and "both checks passed" in message["content"]
                        for message in payload["messages"]), payload
@@ -787,9 +801,7 @@ reasoning_mandatory = true
                 other = response(phone, key, ["opened"])["thread"]
                 assert other not in seen
                 seen.add(other)
-                phone.until(lambda frame: item_in(frame, "assistant", "fixture done"))
-                metrics["host_cold_send_to_first_text"].append(1000 * (time.monotonic() - start))
-                result(phone, other, "completed")
+                metrics["host_cold_send_to_first_text"].append(reply(phone, other, start))
                 provider.requests.get(timeout=10)
 
 
