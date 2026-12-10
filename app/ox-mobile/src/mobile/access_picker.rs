@@ -694,6 +694,12 @@ impl Mobile {
                         ))
                         })
                         .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(p.muted))
+                                .child(ox_desk_core::store::LINKED_SHELL_SETUP.join(" ")),
+                        )
+                        .child(
                             button(
                                 "permission-linked-shell-grant",
                                 if on {

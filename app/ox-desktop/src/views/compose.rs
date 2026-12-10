@@ -455,6 +455,12 @@ impl Workbench {
                     } else {
                         "Without this, each request to run commands on a linked host asks you."
                     }))
+                    .item(PopupMenuItem::label(
+                        ox_desk_core::store::LINKED_SHELL_SETUP[0],
+                    ))
+                    .item(PopupMenuItem::label(
+                        ox_desk_core::store::LINKED_SHELL_SETUP[1],
+                    ))
                     .item(
                         crate::kit::menu_item(if on {
                             "Ask before commands on linked hosts"

@@ -458,7 +458,7 @@ pub(crate) async fn handle(
     let deny = || {
         failure(
             StatusCode::FORBIDDEN,
-            "This host does not let this link run commands. Its operator can allow it under the link's settings.",
+            "This host does not let this link run commands. Its operator can turn on Allow commands for the linking host under Settings → Hosts, or run ox host commands <device> on there.",
         )
     };
     let id = paired_identity(&app, &headers).map_err(|_| deny())?;
@@ -712,7 +712,9 @@ pub fn call(registry: &Path, selector: &str, call: &Call) -> io::Result<Value> {
         .ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
-                format!("No linked host named {wanted:?}. See list_ox_hosts."),
+                format!(
+                    "No linked host named {wanted:?}. See list_ox_hosts. To set one up: on the other host, open Settings → Remote access, choose Another OX host with Run commands on, and create the invitation (or run ox host pair --commands). Then link it on this host under Settings → Hosts."
+                ),
             )
         })?
         .clone();
