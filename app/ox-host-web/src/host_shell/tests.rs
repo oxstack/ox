@@ -88,6 +88,42 @@ fn the_idle_timeout_can_be_changed_or_turned_off() {
     assert_eq!(idle_timeout_from(Some("soon")), Some(IDLE_TIMEOUT));
 }
 
+#[test]
+fn the_shell_caps_can_be_raised_or_removed() {
+    assert_eq!(cap_from(None, SHELLS_PER_LINK), Some(SHELLS_PER_LINK));
+    assert_eq!(cap_from(Some(" "), SHELLS_PER_HOST), Some(SHELLS_PER_HOST));
+    assert_eq!(cap_from(Some("0"), SHELLS_PER_LINK), None);
+    assert_eq!(cap_from(Some(" 12 "), SHELLS_PER_LINK), Some(12));
+    assert_eq!(cap_from(Some("-1"), SHELLS_PER_LINK), Some(SHELLS_PER_LINK));
+    assert_eq!(
+        cap_from(Some("many"), SHELLS_PER_HOST),
+        Some(SHELLS_PER_HOST)
+    );
+}
+
+#[test]
+fn a_raised_cap_lets_more_shells_open_and_no_cap_never_refuses() {
+    let default = Caps {
+        per_link: Some(SHELLS_PER_LINK),
+        per_host: Some(SHELLS_PER_HOST),
+    };
+    let full = default.refuse(SHELLS_PER_LINK, SHELLS_PER_LINK).unwrap();
+    assert!(full.contains(SHELLS_PER_LINK_ENV), "{full}");
+    let raised = Caps {
+        per_link: cap_from(Some("8"), SHELLS_PER_LINK),
+        per_host: cap_from(Some("32"), SHELLS_PER_HOST),
+    };
+    assert_eq!(raised.refuse(SHELLS_PER_LINK, SHELLS_PER_HOST), None);
+    assert!(raised.refuse(8, 8).is_some());
+    let host_full = raised.refuse(1, 32).unwrap();
+    assert!(host_full.contains(SHELLS_PER_HOST_ENV), "{host_full}");
+    let open = Caps {
+        per_link: cap_from(Some("0"), SHELLS_PER_LINK),
+        per_host: cap_from(Some("0"), SHELLS_PER_HOST),
+    };
+    assert_eq!(open.refuse(10_000, 10_000), None);
+}
+
 struct Host {
     _dir: tempfile::TempDir,
     app: App,
@@ -293,6 +329,7 @@ async fn a_commands_only_link_runs_a_shell_and_loses_it_when_the_grant_goes() {
     let opened = ask(&host, &link, Call::Open { cwd: None }).await.unwrap();
     let shell = opened["shell"].as_str().unwrap().to_owned();
     assert_eq!(opened["limits"]["shells_per_link"], SHELLS_PER_LINK);
+    assert_eq!(opened["limits"]["shells_per_host"], SHELLS_PER_HOST);
     let output = run(&host, &link, &shell, "echo linked-$((40+2))", "linked-42").await;
     assert!(output.contains("linked-42"), "{output:?}");
     assert!(!output.contains('\x1b'), "{output:?}");

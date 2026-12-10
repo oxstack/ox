@@ -35,10 +35,62 @@ const LOG_ROTATE_BYTES: u64 = 4 * 1024 * 1024;
 /// How much of one input the record keeps.
 const LOG_INPUT_CHARS: usize = 4096;
 
-/// Open shells one link may hold at once.
+/// Open shells one link may hold at once by default. The caps keep a
+/// runaway agent from filling this host with shells. Set
+/// [`SHELLS_PER_LINK_ENV`] on the host to change it; `0` removes the cap.
 pub const SHELLS_PER_LINK: usize = 4;
-/// Open shells this host holds for all links together.
+/// Open shells this host holds for all links together by default. Set
+/// [`SHELLS_PER_HOST_ENV`] on the host to change it; `0` removes the cap.
 pub const SHELLS_PER_HOST: usize = 16;
+/// The host's environment variable for the per-link shell cap.
+pub const SHELLS_PER_LINK_ENV: &str = "OX_HOST_SHELLS_PER_LINK";
+/// The host's environment variable for the per-host shell cap.
+pub const SHELLS_PER_HOST_ENV: &str = "OX_HOST_SHELLS_PER_HOST";
+
+/// The shell caps in force; `None` is no cap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Caps {
+    per_link: Option<usize>,
+    per_host: Option<usize>,
+}
+
+/// A cap a setting gives: the default when unset or unreadable, none for `0`.
+fn cap_from(setting: Option<&str>, default: usize) -> Option<usize> {
+    match setting.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Some(default),
+        Some(text) => match text.parse::<usize>() {
+            Ok(0) => None,
+            Ok(cap) => Some(cap),
+            Err(_) => Some(default),
+        },
+    }
+}
+
+fn caps() -> Caps {
+    let read = |name: &str, default| cap_from(std::env::var(name).ok().as_deref(), default);
+    Caps {
+        per_link: read(SHELLS_PER_LINK_ENV, SHELLS_PER_LINK),
+        per_host: read(SHELLS_PER_HOST_ENV, SHELLS_PER_HOST),
+    }
+}
+
+impl Caps {
+    /// Why one more shell cannot open, given the shells this link and this
+    /// host already hold.
+    fn refuse(self, link_open: usize, host_open: usize) -> Option<String> {
+        if let Some(cap) = self.per_link.filter(|&cap| link_open >= cap) {
+            return Some(format!(
+                "This link already has {cap} shells open here, the most this host allows ({SHELLS_PER_LINK_ENV}). Close one first."
+            ));
+        }
+        if let Some(cap) = self.per_host.filter(|&cap| host_open >= cap) {
+            return Some(format!(
+                "This host already has {cap} linked shells open, the most it allows ({SHELLS_PER_HOST_ENV}). Try again later."
+            ));
+        }
+        None
+    }
+}
 /// A shell with no call and no output for this long is closed, so a shell an
 /// agent forgot does not hold one of the link's places forever. Set
 /// [`IDLE_MINUTES_ENV`] on the host to change it; `0` never closes one.
@@ -113,8 +165,10 @@ pub enum Call {
 
 /// The limits the receiving host applies, reported on `open` and `list`.
 pub fn limits() -> Value {
+    let caps = caps();
     json!({
-        "shells_per_link": SHELLS_PER_LINK,
+        "shells_per_link": caps.per_link,
+        "shells_per_host": caps.per_host,
         "idle_timeout_seconds": idle_timeout().map(|t| t.as_secs()),
         "max_input_bytes": MAX_INPUT_BYTES,
         "max_wait_ms": MAX_WAIT_MS,
@@ -450,17 +504,9 @@ pub(crate) async fn handle(
             };
             {
                 let shells = app.shells.0.lock().unwrap();
-                if shells.values().filter(|s| s.device == id).count() >= SHELLS_PER_LINK {
-                    return Err(failure(
-                        StatusCode::TOO_MANY_REQUESTS,
-                        "This link already has the most shells open here. Close one first.",
-                    ));
-                }
-                if shells.len() >= SHELLS_PER_HOST {
-                    return Err(failure(
-                        StatusCode::TOO_MANY_REQUESTS,
-                        "This host has the most linked shells open. Try again later.",
-                    ));
+                let link_open = shells.values().filter(|s| s.device == id).count();
+                if let Some(refusal) = caps().refuse(link_open, shells.len()) {
+                    return Err(failure(StatusCode::TOO_MANY_REQUESTS, &refusal));
                 }
             }
             let shell = crate::state::random();

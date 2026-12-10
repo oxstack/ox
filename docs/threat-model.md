@@ -112,7 +112,8 @@ install code that is not ours.
 - Every shell call is signed by the link's key with a fresh nonce and checks
   the grant again. Turning the grant off, revoking the link or the link
   expiring ends its open shells and refuses the next call. Limits: 4 shells
-  per link, 16 per host, 30 minutes idle, 32 KiB per input, 1 MiB buffered
+  per link and 16 per host (`OX_HOST_SHELLS_PER_LINK`,
+  `OX_HOST_SHELLS_PER_HOST`; `0` removes a cap), 30 minutes idle, 32 KiB per input, 1 MiB buffered
   output. The receiving host appends each open, input (first 4 KiB) and
   close, with the link, its source host and the time, to `host-commands.log`
   (mode 0600) in its state directory, rotated at 4 MiB; a command it cannot
