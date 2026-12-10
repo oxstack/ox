@@ -453,7 +453,7 @@ async fn register_kind(
     let result: io::Result<(String, Option<crate::Grants>, Option<String>)> = async {
         let (message, refusal) = if let Some(source) = source {
             (format!("{}.host.{source}", invite.code),
-             "Worker pairing was refused. The invitation does not allow a worker host, or it was used or expired. On the receiving host, run ox host pair --worker-host for a fresh one.")
+             "Host link was refused. The invitation does not link another host, or it was used or expired. On the receiving host, run ox host pair with --worker-host, --commands or both for a fresh one.")
         } else {
             (invite.code.clone(),
              "Pairing was refused. The invitation was used, expired or does not allow a device. Get a fresh one with ox host pair.")

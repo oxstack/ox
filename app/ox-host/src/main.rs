@@ -189,10 +189,11 @@ const USAGE: &str = "Usage: ox-host COMMAND [--socket PATH] [--state-dir PATH] [
   status                    show whether the host and its login service run
   stop                      stop the host now; running turns are interrupted
   restart [--timeout SECS]  finish running turns (default bound 600s), then start the installed host
-  pair [--terminal] [--worker-host]
+  pair [--terminal] [--worker-host] [--commands]
                             print a QR code, address and code for an invitation by this host's key;
                             --terminal adds terminal access, --worker-host lets another OX host
-                            launch workers here with the same invitation
+                            launch workers here with the same invitation, --commands lets its
+                            agents run commands here unattended
   pair --window             wait five minutes for a device with this host's address to ask to pair
   iroh [on|off]             show, start or stop remote access by this host's own key
   relay [use ox|public | set URL [--gate ORIGIN] [--token-stdin] | off]
@@ -213,6 +214,8 @@ const USAGE: &str = "Usage: ox-host COMMAND [--socket PATH] [--state-dir PATH] [
   memory-sync [<device> on|off]
                             sync non-local memories with workers, or change a worker link’s memory-sync grant
   moves <device> on|off     change whether a worker link may move sessions to this host
+  commands <device> on|off  let a linked host's agents run commands here, or stop them (off ends
+                            its open shells; every command is recorded in host-commands.log)
   revoke <device-id>        disconnect a paired device
   pending                   list devices waiting to pair through a window
   approve <request-id> [--terminal]
@@ -398,6 +401,9 @@ fn entry() -> io::Result<()> {
         }
         (Some("moves"), [id, setting]) if matches!(setting.as_str(), "on" | "off") => {
             pairing::session_moves(&paths, id, setting == "on").map_err(io::Error::other)
+        }
+        (Some("commands"), [id, setting]) if matches!(setting.as_str(), "on" | "off") => {
+            pairing::command_access(&paths, id, setting == "on").map_err(io::Error::other)
         }
         _ => Err(io::Error::other(USAGE)),
     }

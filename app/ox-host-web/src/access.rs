@@ -48,6 +48,9 @@ pub struct Report {
     pub host: Reply,
 }
 
+/// Shown when this machine's host service predates the command grant.
+pub const OLDER_HOST_COMMANDS: &str = "This host's OX service does not know command grants yet, so it made no invitation. Update OX on this host and try again.";
+
 /// What `ox host pair --worker-host` grants.
 pub use crate::admin::WORKER_HOST;
 
@@ -91,7 +94,15 @@ pub fn run(paths: &ox_host_service::Paths, op: Operation) -> Result<Report, Stri
     let mut host = match op {
         Operation::Status => return Ok(Report { host: prior }),
         Operation::Iroh(enabled) => request(Request::Iroh { enabled })?,
-        Operation::Pair(grants) => request(Request::pair(grants))?,
+        Operation::Pair(grants) => request(Request::pair(grants)).map_err(|error| {
+            // A host from before the command grant refuses the request
+            // rather than make an invitation without commands.
+            if grants.commands && error.contains("host_invitation") {
+                OLDER_HOST_COMMANDS.to_owned()
+            } else {
+                error
+            }
+        })?,
         Operation::PairWorker => request(Request::pair(WORKER_HOST))?,
         Operation::OpenWindow => request(Request::open_window())?,
         Operation::CloseWindow => request(Request::CloseWindow)?,
