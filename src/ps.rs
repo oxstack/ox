@@ -17,8 +17,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use unicode_width::UnicodeWidthStr;
 
-/// The protocol version this client speaks; the host's `hello` must match it.
-const PROTOCOL_VERSION: u64 = 1;
+/// The session host protocol this client speaks (`host_protocol::VERSION` in the app
+/// workspace). The host refuses an older one and selects no newer one.
+pub(crate) const PROTOCOL_VERSION: u64 = 10;
 const ROUTINE_INTERVAL_VERSION: u64 = 5;
 /// The host's own frame limit.
 pub(crate) const MAX_FRAME: u64 = 64 * 1024 * 1024;
@@ -465,7 +466,7 @@ impl Host {
     }
 
     pub(crate) fn connect_for_routines() -> Result<Option<Self>, RelayError> {
-        Self::connect_with_version(ROUTINE_INTERVAL_VERSION)
+        Self::connect_with_version(PROTOCOL_VERSION.max(ROUTINE_INTERVAL_VERSION))
     }
 
     fn connect_with_version(version: u64) -> Result<Option<Self>, RelayError> {

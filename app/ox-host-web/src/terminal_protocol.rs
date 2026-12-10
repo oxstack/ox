@@ -291,6 +291,14 @@ pub fn antigravity_login_url(line: &str) -> Option<&str> {
     .then_some(line)
 }
 
+/// A suggested command as it should wait at a shell prompt: without the
+/// surrounding blank lines, whose final newline would run it.
+pub fn prompt_text(text: &str) -> Option<String> {
+    let text = text.replace("\r\n", "\n");
+    let text = text.trim_matches(['\n', '\r']).trim_end();
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
 /// Convert native keyboard line breaks to terminal Return.
 pub fn normalize_keyboard_text(text: &str) -> std::borrow::Cow<'_, str> {
     if text.contains('\n') {
@@ -666,6 +674,16 @@ pub enum Event {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_suggested_command_waits_at_the_prompt_without_a_final_newline() {
+        assert_eq!(prompt_text("\nsudo id\r\n\n").as_deref(), Some("sudo id"));
+        assert_eq!(
+            prompt_text("cd demo\r\n  make \\\n    install\n").as_deref(),
+            Some("cd demo\n  make \\\n    install")
+        );
+        assert_eq!(prompt_text(" \n\n"), None);
+    }
 
     #[test]
     fn oversized_paste_frames_preserve_utf8_and_bound_json() {

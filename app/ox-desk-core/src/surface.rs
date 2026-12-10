@@ -18,6 +18,9 @@ pub const CAPABILITY: &str = "surface";
 pub const CODEX_CONTEXT_KEY: &str = "ox.sender";
 /// Where people find OX settings. One on-demand source keeps unrelated prompts short.
 pub const SETTINGS_HINT: &str = "For OX settings, run the installed CLI's `ox help settings`.";
+/// Desktop and the phone put a terminal action on a fenced shell block. An agent that
+/// names a command inline leaves the person to copy it into another window.
+pub const TERMINAL_HINT: &str = "If the user must run a command themselves, give it in a fenced `sh` block; OX can open it in a terminal in this conversation.";
 
 /// The interface a person is using. Declared by the desktop for itself, and by the
 /// authenticated phone bridge on behalf of the phone.
@@ -78,7 +81,7 @@ impl Sender {
         let session = session(route);
         match self {
             Self::Person { surface } => format!(
-                "This message was sent from {}. This session uses {session}. {SETTINGS_HINT}",
+                "This message was sent from {}. This session uses {session}. {SETTINGS_HINT} {TERMINAL_HINT}",
                 surface.label()
             ),
             Self::Unknown => {
@@ -140,13 +143,18 @@ mod tests {
                 surface: Surface::Desktop
             }
             .context(&codex),
-            "This message was sent from OX Desktop. This session uses Codex on the ChatGPT subscription. For OX settings, run the installed CLI's `ox help settings`."
+            "This message was sent from OX Desktop. This session uses Codex on the ChatGPT subscription. For OX settings, run the installed CLI's `ox help settings`. If the user must run a command themselves, give it in a fenced `sh` block; OX can open it in a terminal in this conversation."
         );
         let phone = Sender::from_client(Some(Surface::Phone)).context(&Runtime::Claude.route(None));
         assert!(phone.starts_with("This message was sent from the OX phone app."));
         assert!(phone.contains("Claude Code on the Claude subscription"));
+        assert!(phone.ends_with(TERMINAL_HINT));
         let legacy = Sender::from_client(None).context(&codex);
         assert!(!legacy.contains("Desktop") && !legacy.contains("phone"));
+        assert!(
+            !legacy.contains("terminal"),
+            "a client that declared no surface may have no terminal action"
+        );
         let worker = Sender::WorkerTask.context(&Route::codex_api("fable".into()));
         assert!(worker.contains("OX worker") && worker.contains("OX API route fable"));
         assert!(

@@ -1331,6 +1331,13 @@ impl State {
         );
         Some(nonce)
     }
+    /// Whether `nonce` is a challenge this host still holds, unexpired. A
+    /// proof with a nonce that is not held is refused before anything runs.
+    pub fn holds_challenge(&self, nonce: &str) -> bool {
+        self.challenges
+            .get(nonce)
+            .is_some_and(|challenge| challenge.expires > now())
+    }
     pub fn prove(&mut self, id: &str, purpose: Purpose, nonce: &str, sig: &str) -> bool {
         self.prove_message(id, purpose, nonce, sig, nonce)
     }

@@ -32,6 +32,18 @@ impl Engine {
 
     /// Answer `HostStatus` now, or once the read this starts has finished.
     pub(super) fn refresh_subscription_usage(&mut self, id: u64, force: bool) -> io::Result<()> {
+        self.read_subscription_usage_if_due(force);
+        if self.usage_reads.running {
+            self.usage_reads.waiting.push(id);
+            return Ok(());
+        }
+        let host = self.host_info();
+        self.reply(id, wire::Server::HostStatus { host })
+    }
+
+    /// Start a read of the stock clients when the last one is old enough and none
+    /// is running. A fleet summary asks this without waiting for the read.
+    pub(super) fn read_subscription_usage_if_due(&mut self, force: bool) {
         let every = Duration::from_secs(if force {
             overview::FORCED_READ_EVERY_SECS
         } else {
@@ -44,12 +56,6 @@ impl Engine {
             let config = self.config.clone();
             spawn_read(self.tx.clone(), move || config.read_subscription_usage());
         }
-        if self.usage_reads.running {
-            self.usage_reads.waiting.push(id);
-            return Ok(());
-        }
-        let host = self.host_info();
-        self.reply(id, wire::Server::HostStatus { host })
     }
 
     pub(super) fn subscription_usage_read(
@@ -221,6 +227,23 @@ mod tests {
         };
         assert_eq!(
             host.subscription_usage.unwrap().accounts[0].windows.len(),
+            4
+        );
+        assert_eq!(std::fs::read_to_string(&runs).unwrap(), "run\n");
+
+        // The fleet card's summary carries the same overview, the resources and
+        // the catalog's counts, without a read of its own this soon.
+        let Server::FleetSummary { id, summary } = ask(Client::FleetSummary { id: "f".into() })
+        else {
+            panic!("summary")
+        };
+        assert_eq!(id, "f");
+        assert_eq!(summary.activity, Default::default());
+        assert!(summary.resources.is_some());
+        assert_eq!(
+            summary.subscription_usage.unwrap().accounts[0]
+                .windows
+                .len(),
             4
         );
         assert_eq!(std::fs::read_to_string(&runs).unwrap(), "run\n");

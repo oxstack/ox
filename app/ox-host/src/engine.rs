@@ -438,6 +438,7 @@ pub(crate) struct Engine {
     worker_results: HashMap<u64, linked::ResultState>,
     worker_result_seq: u64,
     receipts: Receipts,
+    action_journal: crate::action_journal::Journal,
     notice_attempts: HashMap<u64, Instant>,
     notice_history: HashMap<u64, notices::HistoryPage>,
     /// Last project default read from the settings snapshot, kept for a failed read.
@@ -589,6 +590,7 @@ impl Engine {
             worker_results: Default::default(),
             worker_result_seq: 0,
             receipts: Receipts::default(),
+            action_journal: crate::action_journal::Journal::open(dir)?,
             notice_attempts: HashMap::new(),
             notice_history: HashMap::new(),
             yolo_projects: Vec::new(),
@@ -625,18 +627,33 @@ impl Engine {
     pub(crate) fn move_receiver(&self) -> ox_host_web::move_transport::Receiver {
         move_receive::receiver(self.state_dir.clone(), self.host_id, self.tx.clone())
     }
+    #[cfg(test)]
     pub(crate) fn serve(&mut self, rx: Receiver<Message>) -> io::Result<()> {
+        self.serve_when_ready(rx, || Ok(()))
+    }
+
+    pub(crate) fn serve_when_ready(
+        &mut self,
+        rx: Receiver<Message>,
+        ready: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
         self.recover_routines()?;
         self.recover_worker_results();
         self.advance_source_moves()?;
         self.drive_move_transfers()?;
+        ready()?;
         // Mailbox messages served in a row while a timer was already overdue.
         let mut overdue_streak = 0u32;
         let mut was_engine_idle = self.idle_blockers_without_terminals().is_none();
         loop {
             if let Some(at) = self.draining {
                 let running = self.running_turns();
-                if running == 0 || Instant::now() >= at {
+                let settled = if self.replacement.is_some() {
+                    self.work_blockers().is_none() && self.terminals.active_count() == 0
+                } else {
+                    running == 0
+                };
+                if settled || Instant::now() >= at {
                     crate::handover::record(&self.state_dir, "upgrade", running)?;
                     if running == 0 {
                         crate::transport::flush_outputs(
@@ -759,7 +776,15 @@ impl Engine {
                     self.advance_flows()?;
                     self.expire_shell_waits(now)?;
                 }
-                Some(Message::Replace(binary, _reservation)) => {
+                Some(Message::Replace(binary, reservation)) => {
+                    if reservation.is_none() {
+                        // A forced or overdue update gives outstanding operations
+                        // a short opportunity to finish after closing admission.
+                        self.replacement = Some(binary);
+                        let until = Instant::now() + Duration::from_secs(30);
+                        self.draining = Some(self.draining.map_or(until, |at| at.min(until)));
+                        continue;
+                    }
                     let running = self.running_turns();
                     crate::handover::record(&self.state_dir, "upgrade", running)?;
                     if running == 0 {
@@ -771,6 +796,7 @@ impl Engine {
                     break;
                 }
                 Some(Message::Stop) => {
+                    self.replacement = None;
                     crate::handover::record(&self.state_dir, "stop", self.running_turns())?;
                     break;
                 }
@@ -1218,6 +1244,23 @@ impl Engine {
                 let processes = self.processes();
                 self.reply(id, Server::Processes { id: key, processes })
             }
+            Client::FleetSummary { id: key } => {
+                self.read_subscription_usage_if_due(false);
+                let activity = ox_desk_core::live_catalog::activity_counts(
+                    self.running
+                        .values()
+                        .map(|live| &live.state)
+                        .chain(self.cold.values())
+                        .map(catalog_snapshot)
+                        .collect(),
+                );
+                let summary = wire::FleetSummary {
+                    activity,
+                    resources: Some(self.host_resources()),
+                    subscription_usage: Some(self.subscription_usage()),
+                };
+                self.reply(id, Server::FleetSummary { id: key, summary })
+            }
             Client::WatchHost => {
                 if !self.clients.values().any(|c| c.watch_resources) {
                     self.next_resources = Instant::now() + crate::resources::INTERVAL;
@@ -1565,6 +1608,27 @@ impl Engine {
                     }
                     _ => None,
                 };
+                let durable = crate::action_journal::needs_receipt(&action);
+                if durable {
+                    use crate::action_journal::Admission;
+                    match self.action_journal.claim(&scope, &key, hash) {
+                        Ok(Admission::New) => (),
+                        Ok(Admission::Accepted(thread)) => {
+                            if let Some(thread) = thread {
+                                self.reply(
+                                    id,
+                                    Server::Opened {
+                                        id: key.clone(),
+                                        scope: scope.clone(),
+                                        thread,
+                                    },
+                                )?;
+                            }
+                            return self.reply(id, Server::Ack { id: key });
+                        }
+                        Err(e) => return self.reply(id, fail(e.to_string())),
+                    }
+                }
                 let result = match self.act(id, &key, &scope, action, approval) {
                     Ok(()) => Server::Ack { id: key.clone() },
                     Err(e) => fail(e.to_string()),
@@ -1600,6 +1664,19 @@ impl Engine {
                     });
                 let waiting = awaiting_input
                     || (accepted && self.waiting_open_client(&scope, &key).is_some());
+                if durable {
+                    if !accepted {
+                        self.action_journal.refused(&scope, &key)?;
+                    } else if !waiting
+                        && !self.running.get(&scope).is_some_and(|live| {
+                            live.opening
+                                .as_ref()
+                                .is_some_and(|(_, opening)| opening == &key)
+                        })
+                    {
+                        self.action_journal.observe(&scope, &result)?;
+                    }
+                }
                 // Keep in-flight input outside the bounded completed-receipt cache.
                 if accepted && !awaiting_input {
                     self.receipts
@@ -3343,6 +3420,7 @@ impl Engine {
             live.fork_origin = None;
         }
         for (client, frame) in &created {
+            self.action_journal.observe(scope, frame)?;
             if *client == routines::ROUTINE_CLIENT {
                 match frame {
                     Server::Opened { id, thread, .. } => {
@@ -3569,6 +3647,10 @@ impl Engine {
         if self.draining.is_some() || self.update_reserved() {
             return Some("another update is in progress".into());
         }
+        self.work_blockers()
+    }
+
+    fn work_blockers(&self) -> Option<String> {
         let connected = |live: &Live| {
             !matches!(
                 live.store.state(),
@@ -6857,6 +6939,18 @@ mod tests {
                 codex_home: None,
                 stock_clients: None,
             }
+        }
+        #[test]
+        fn an_explicit_stop_during_forced_retirement_keeps_the_host_stopped() {
+            let root = tempfile::tempdir().unwrap();
+            let (tx, rx) = std::sync::mpsc::sync_channel(8);
+            let mut engine = Engine::open(config(root.path()), root.path(), tx.clone()).unwrap();
+            let _busy = engine.terminals.enter_starting().unwrap();
+            tx.send(Message::Replace("/unused".into(), None)).unwrap();
+            tx.send(Message::Stop).unwrap();
+            engine.serve(rx).unwrap();
+            assert!(engine.replacement.is_none());
+            assert_eq!(crate::handover::peek(root.path()).unwrap().reason, "stop");
         }
         fn view(scope: &Scope, id: &str, status: &str, access: &str) -> wire::SessionView {
             let row = ThreadRow {
