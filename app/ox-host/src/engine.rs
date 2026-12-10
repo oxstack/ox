@@ -32,6 +32,7 @@ use std::{
 
 pub(crate) enum Message {
     RoutineAgentReply(Replier, Result<Value, String>),
+    HostShellReply(Replier, Result<Value, String>),
     Connect(u64, Peer),
     Disconnect(u64),
     Request(u64, Box<Client>),
@@ -787,6 +788,7 @@ impl Engine {
                     self.record_worker_result(id, *result);
                 }
                 Some(Message::RoutineAgentReply(reply, result)) => self.answer(reply, result)?,
+                Some(Message::HostShellReply(reply, result)) => self.answer(reply, result)?,
                 Some(Message::LinkedJob(job, reply)) => self.linked_job(*job, reply)?,
                 Some(Message::MoveReceive(request)) => self.receive_move(*request),
                 Some(Message::MoveSend(outcome)) => self.move_outcome(*outcome)?,
@@ -806,6 +808,9 @@ impl Engine {
                         self.launch(caller, start, reply)?;
                     }
                     Gateway::Call(ParentCall::ListHosts) => self.list_hosts(&caller, reply)?,
+                    Gateway::Call(ParentCall::HostShell { host, call }) => {
+                        self.host_shell(&caller, host, call, reply)?
+                    }
                     Gateway::Call(call @ ParentCall::ReadThread { .. }) => {
                         self.read_thread(&caller, call, reply)?
                     }
@@ -1349,6 +1354,9 @@ impl Engine {
                     return self.list_hosts(&caller, reply);
                 }
                 match call {
+                    ParentCall::HostShell { host, call } => {
+                        self.host_shell(&caller, host, call, reply)
+                    }
                     ParentCall::Routine { host, request } => {
                         self.routine_agent(&caller, host, request, reply)
                     }
@@ -4230,6 +4238,9 @@ impl Engine {
                 };
             }
             ParentCall::ListHosts => unreachable!("host inventory is answered asynchronously"),
+            ParentCall::HostShell { .. } => {
+                unreachable!("linked shells are answered asynchronously")
+            }
             ParentCall::List => {
                 let mut jobs: Vec<u64> = self
                     .workers
@@ -4304,6 +4315,7 @@ impl Engine {
         match call {
             ParentCall::List
             | ParentCall::ListHosts
+            | ParentCall::HostShell { .. }
             | ParentCall::ListSessions
             | ParentCall::MessageSession { .. }
             | ParentCall::Bind { .. }
@@ -13833,6 +13845,73 @@ for line in sys.stdin:
                 panic!("expected worker launch");
             };
             assert_eq!(explicit_start.max_minutes, Some(15));
+        }
+
+        #[test]
+        fn a_linked_shell_needs_a_yolo_caller_and_a_saved_link() {
+            use ox_desk_core::modes::Level;
+            let root = tempfile::tempdir().unwrap();
+            let (tx, rx) = std::sync::mpsc::sync_channel(64);
+            let mut engine = Engine::open(config(root.path()), root.path(), tx).unwrap();
+            let caller = Caller::External(ExternalCaller {
+                project: root.path().to_owned(),
+                runtime: Runtime::Codex,
+                session: None,
+                launch: "cli-token".into(),
+            });
+            let open = json!({"action":"open"});
+            // A terminal agent runs at the terminal worker ceiling, Write by
+            // default: commands on another host run unsandboxed, so no.
+            crate::workers::with_terminal_ceiling(Level::Write, || {
+                let (reply, answer) = std::sync::mpsc::sync_channel(1);
+                engine
+                    .host_shell(
+                        &caller,
+                        "laptop".into(),
+                        open.clone(),
+                        Replier::Channel(reply),
+                    )
+                    .unwrap();
+                let error = answer.try_recv().unwrap().unwrap_err();
+                assert!(error.contains("YOLO"), "{error}");
+            });
+            // In YOLO the call reaches the saved links, where no laptop is.
+            crate::workers::with_terminal_ceiling(Level::Yolo, || {
+                let (reply, _answer) = std::sync::mpsc::sync_channel(1);
+                engine
+                    .host_shell(
+                        &caller,
+                        "laptop".into(),
+                        open.clone(),
+                        Replier::Channel(reply),
+                    )
+                    .unwrap();
+            });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                match rx.recv_timeout(left).expect("shell reply") {
+                    Message::HostShellReply(_, result) => {
+                        let error = result.unwrap_err();
+                        assert!(error.contains("laptop"), "{error}");
+                        break;
+                    }
+                    _ => continue,
+                }
+            }
+            // A request the receiving host would not know is refused here.
+            crate::workers::with_terminal_ceiling(Level::Yolo, || {
+                let (reply, answer) = std::sync::mpsc::sync_channel(1);
+                engine
+                    .host_shell(
+                        &caller,
+                        "laptop".into(),
+                        json!({"action":"exec","command":"ls"}),
+                        Replier::Channel(reply),
+                    )
+                    .unwrap();
+                assert!(answer.try_recv().unwrap().is_err());
+            });
         }
 
         #[test]

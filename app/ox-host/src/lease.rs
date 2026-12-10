@@ -288,7 +288,8 @@ fn serve(
                 Ok(
                     request @ Gateway::Call(
                         ox_desk_core::origin::ParentCall::ReadThread { .. }
-                        | ox_desk_core::origin::ParentCall::ListHosts,
+                        | ox_desk_core::origin::ParentCall::ListHosts
+                        | ox_desk_core::origin::ParentCall::HostShell { .. },
                     ),
                 ) => answer(&mut socket, &tx, caller, request, 45)?,
                 Ok(request) => answer(&mut socket, &tx, caller, request, 10)?,
