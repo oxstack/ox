@@ -297,8 +297,22 @@ enum InlinePanel {
 pub(super) struct InlineTerminal {
     panel: InlinePanel,
     host: String,
+    /// A shell the user opened, as opposed to one reviewed command.
+    shell: bool,
     expanded: bool,
     show_composer: bool,
+}
+
+impl InlineTerminal {
+    /// A shell that can still take a suggested command.
+    fn open_shell(&self, cx: &App) -> Option<Entity<terminal::PairedPanel>> {
+        match &self.panel {
+            InlinePanel::Paired(panel) if self.shell && !panel.read(cx).is_finished() => {
+                Some(panel.clone())
+            }
+            _ => None,
+        }
+    }
 }
 
 pub(super) struct Pending {
@@ -458,6 +472,7 @@ impl Workbench {
             InlineTerminal {
                 panel: InlinePanel::Local(panel),
                 host: "This computer".into(),
+                shell: false,
                 expanded: false,
                 show_composer: false,
             },
@@ -516,6 +531,76 @@ impl Workbench {
             InlineTerminal {
                 panel: InlinePanel::Paired(panel),
                 host: name,
+                shell: false,
+                expanded: false,
+                show_composer: false,
+            },
+        );
+        cx.notify();
+    }
+
+    /// Open a shell in the conversation, in the directory its agent works in.
+    /// `insert` waits at the prompt for the user's Enter. A shell that is
+    /// already open takes the text. A draft has no conversation to hold the
+    /// shell, so it opens the project's terminal workspace.
+    pub(in crate::views) fn open_shell_terminal(
+        &mut self,
+        directory: PathBuf,
+        insert: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(thread) = self
+            .store
+            .as_ref()
+            .and_then(|store| store.selected())
+            .map(str::to_owned)
+        else {
+            self.launch_error = self.link.open_shell(directory, cx).err();
+            cx.notify();
+            return;
+        };
+        if self
+            .pending_local_command
+            .as_ref()
+            .is_some_and(|pending| pending.thread == thread)
+        {
+            return;
+        }
+        if let Some(current) = self.inline_terminals.get_mut(&thread) {
+            if let Some(panel) = current.open_shell(cx) {
+                current.show_composer = false;
+                panel.update(cx, |panel, cx| match &insert {
+                    Some(text) => panel.insert(text, window, cx),
+                    None => {
+                        if let Some(focus) = panel.inline_focus() {
+                            focus.focus(window, cx);
+                        }
+                    }
+                });
+                cx.notify();
+                return;
+            }
+            if !current.shell {
+                self.launch_error =
+                    Some("Close the command review before opening a terminal.".into());
+                cx.notify();
+                return;
+            }
+        }
+        let host = self.link.remote().cloned();
+        let name = host
+            .as_ref()
+            .map_or_else(|| "This computer".into(), |host| host.name.clone());
+        let label = format!("{name} · {}", directory.display());
+        let panel = terminal::inline_shell(host, directory, insert, window, cx);
+        cx.observe(&panel, |_, _, cx| cx.notify()).detach();
+        self.inline_terminals.insert(
+            thread,
+            InlineTerminal {
+                panel: InlinePanel::Paired(panel),
+                host: label,
+                shell: true,
                 expanded: false,
                 show_composer: false,
             },
@@ -615,7 +700,15 @@ impl Workbench {
         let compose_thread = thread.clone();
         let expand_thread = thread.clone();
         let close = cx.listener(move |view, _, _, cx| {
-            view.inline_terminals.remove(&thread);
+            if let Some(InlineTerminal {
+                panel: InlinePanel::Paired(panel),
+                shell: true,
+                ..
+            }) = view.inline_terminals.remove(&thread)
+            {
+                // The host keeps a project shell until it is told to end it.
+                panel.update(cx, |panel, _| panel.end());
+            }
             view.focus_editor_for = Some(Some(thread.clone()));
             cx.notify();
         });
@@ -631,8 +724,13 @@ impl Workbench {
                 close,
             )
         };
-        let height = if expanded { px(440.) } else { px(255.) }
-            .min(window.viewport_size().height * if expanded { 0.63 } else { 0.43 });
+        let rest = if panel.shell { px(340.) } else { px(255.) };
+        let height = if expanded {
+            px(440.).max(rest + px(120.))
+        } else {
+            rest
+        }
+        .min(window.viewport_size().height * if expanded { 0.63 } else { 0.43 });
         Some(
             col()
                 .id("inline-command-terminal")

@@ -100,6 +100,9 @@ class Provider(BaseHTTPRequestHandler):
         elif "TERMINAL-REVIEW" in prompt and hasattr(self.server, "review_command"):
             output = [{"type":"tool_use","id":"toolu_"+uuid.uuid4().hex[:16],"name":"Bash",
                        "input":{"command":self.server.review_command,"description":"Verify local terminal handoff"}}]
+        elif "SHELL-BLOCK" in prompt and hasattr(self.server, "shell_block"):
+            output = [{"type": "text", "text":
+                       f"Run this yourself:\n\n```sh\n{self.server.shell_block}\n```\n"}]
         elif "APPROVAL" in prompt:
             output = [
                 {

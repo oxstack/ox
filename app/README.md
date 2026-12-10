@@ -68,7 +68,7 @@ prefix or unique name.
 
 Terminal processes keep the stock client configuration directories (`CODEX_HOME` and `CLAUDE_CONFIG_DIR`). Store API keys for resumed sessions in OX Settings. The host keeps its shell credentials and control socket out of the terminal environment.
 
-To use the laptop terminal from the desktop, open the command palette and choose **Open project terminal** to start the shell immediately. A suggested shell command can also offer **Review in terminal**. Check the command and directory, then explicitly start it. A native approval handoff first declines the original tool action so it runs only once. Input and output stay in the terminal.
+To use the laptop terminal from the desktop, open the command palette and choose **Open project terminal** to start the shell immediately in its own view with tabs and splits. **Terminal** in a conversation's header opens a shell [inside the conversation](#open-a-terminal-in-the-conversation). A native approval handoff first declines the original tool action so it runs only once. Input and output stay in the terminal.
 
 Drag across the terminal grid to select text, then press **⌘C** on macOS or **Ctrl+Shift+C**. The toolbar searches scrollback, jumps between shell prompts, and sets the terminal zoom and font family. OX bundles **Symbols Nerd Font Mono** for missing symbols. The macOS Option key inserts layout characters by default. Choose **Send Alt** under **Terminal Option key** in Settings to use it as terminal Meta.
 
@@ -147,6 +147,27 @@ Native session names appear in the sidebar. With automatic titles enabled, Deskt
 Use **Thread actions** to rename, fork, archive, or search a conversation. A fork opens as a separate thread in the same project and billing route. Archive asks for confirmation. The changes pane groups patches by file and shows the plan for the selected turn. Use its copy actions to take a single patch or the full diff.
 
 Right-click a message to copy its Markdown source or an individual code block. In **Find in transcript**, enter a phrase and move between matching rows with **Next** and **Previous**. The **Copy** menu also works from a search result. When the loaded history contains no match, **Next** continues into earlier pages. **Thread actions** also lets you expand or fold details and toggle thinking summaries.
+
+### Open a terminal in the conversation
+
+On Desktop, choose **Terminal** in the conversation header. On Mobile, open
+**Tools** and choose **Terminal in this conversation**. A shell starts below
+the transcript on the host that runs the session, in the directory the agent
+works in. It is a new shell and leaves the agent's own session alone. Type
+there as in any terminal, including a `sudo` password.
+
+When the agent suggests a command in an `sh`, `shell`, `bash`, `zsh` or
+`fish` code block, choose **Open in terminal** (**Terminal** on Mobile) on
+the block. OX opens the shell if needed and puts the command at its prompt.
+Edit it if you want and press Enter to run it. A shell without bracketed
+paste asks before it takes a command of several lines, because it would run
+them as they arrive.
+
+**Show composer** returns to the message box while the shell keeps running.
+**Stop and close** on Desktop or **Close terminal** on Mobile ends the shell.
+This works the same in Codex, Claude Code, OpenCode and Antigravity sessions.
+A paired device needs terminal access on the host. On a draft with no
+conversation yet, **Terminal** opens the project terminal view.
 
 ### Review and run a command in the conversation
 

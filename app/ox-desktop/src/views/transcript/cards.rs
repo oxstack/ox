@@ -3,7 +3,7 @@ use super::super::workbench::Workbench;
 use crate::appearance::{Palette, Step, mix};
 use gpui::{prelude::FluentBuilder, *};
 use gpui_component::{
-    ActiveTheme, Icon, IconName, Sizable as _, WindowExt,
+    ActiveTheme, Icon, IconName, Sizable as _,
     button::{Button, ButtonCustomVariant, ButtonVariants},
     text::{TextView, TextViewStyle},
 };
@@ -122,11 +122,6 @@ fn code_action_button(
         .border_color(rgb(style.border))
         .text_size(p.text(Step::Meta))
         .text_color(rgb(style.fg))
-        .hover(move |this| {
-            this.bg(rgb(style.hover_bg))
-                .border_color(rgb(style.hover_border))
-                .text_color(rgb(style.hover_fg))
-        })
         .icon(Icon::new(icon).size(px(icon_px)))
         .label(label)
         .accessibility_label(accessibility_label)
@@ -136,7 +131,6 @@ fn code_action_button(
 pub(super) fn markdown(
     view: TextView,
     scope: SharedString,
-    project: Option<std::path::PathBuf>,
     links: LinkContext,
     p: Palette,
 ) -> TextView {
@@ -150,8 +144,10 @@ pub(super) fn markdown(
         .max_h(px(360.));
     card.overflow.y = Some(Overflow::Scroll);
     card.overflow.x = Some(Overflow::Scroll);
-    let link_workbench = links.workbench;
-    let link_cwd = links.cwd;
+    let link_workbench = links.workbench.clone();
+    let link_cwd = links.cwd.clone();
+    let click_workbench = links.workbench;
+    let click_cwd = links.cwd;
     view.style(TextViewStyle::default().code_block(card))
         .on_link_click(move |url, event, window, cx| {
             let (activate, preview_local) = match event {
@@ -166,10 +162,10 @@ pub(super) fn markdown(
             if !activate {
                 return;
             }
-            let _ = link_workbench.update(cx, |workbench, cx| {
+            let _ = click_workbench.update(cx, |workbench, cx| {
                 workbench.activate_markdown_link(
                     url.as_ref(),
-                    &link_cwd,
+                    &click_cwd,
                     preview_local,
                     window,
                     cx,
@@ -180,13 +176,11 @@ pub(super) fn markdown(
             let code = block.code();
             let has_code = !code.is_empty();
             let lang = block.lang().filter(|lang| !lang.trim().is_empty());
-            let shell = match lang.as_deref() {
-                Some("sh" | "shell") => Some("/bin/sh"),
-                Some("bash") => Some("/bin/bash"),
-                Some("zsh") => Some("/bin/zsh"),
-                _ => None,
-            };
-            let review = has_code.then(|| project.clone().zip(shell)).flatten();
+            let shell = has_code
+                && matches!(
+                    lang.as_deref().map(str::trim),
+                    Some("sh" | "shell" | "bash" | "zsh" | "fish")
+                );
             let script = code.clone();
             let span = block.span.map(|span| (span.start, span.end));
             let key = code_copy_key(&scope, span, &code);
@@ -210,31 +204,42 @@ pub(super) fn markdown(
                             .child(lang),
                     )
                 })
-                .when_some(review, |bar, (dir, shell)| {
+                .when(shell, |bar| {
+                    let workbench = link_workbench.clone();
+                    let directory = link_cwd.clone();
+                    // The wrapper carries the window probe's mark: a button
+                    // with its own hover style cannot take the mark as a child.
                     bar.child(
-                        code_action_button(
-                            "review-shell-block",
-                            p,
-                            idle_style,
-                            pill_h,
-                            icon_px,
-                            IconName::SquareTerminal,
-                            "Review in terminal",
-                            "Review shell snippet in terminal",
-                            "Review this shell snippet before running it in the session directory",
-                            cx,
+                        crate::platform::layout_probe::mark_element(
+                            div().relative(),
+                            &"open-shell-block".into(),
+                            &"Open in terminal".into(),
+                            true,
                         )
-                        .on_click(move |_, window, cx| {
-                            let command = crate::terminal::TerminalCommand {
-                                program: shell.into(),
-                                args: vec!["-c".into(), script.as_ref().into()],
-                            };
-                            if let Err(message) =
-                                crate::terminal::open(dir.clone(), Some(command), |_, _| {}, cx)
-                            {
-                                window.push_notification(message, cx);
-                            }
-                        }),
+                        .child(
+                            code_action_button(
+                                "open-shell-block",
+                                p,
+                                idle_style,
+                                pill_h,
+                                icon_px,
+                                IconName::SquareTerminal,
+                                "Open in terminal",
+                                "Open command in the conversation terminal",
+                                "Put this command at the prompt of a terminal in this conversation",
+                                cx,
+                            )
+                            .on_click(move |_, window, cx| {
+                                let _ = workbench.update(cx, |workbench, cx| {
+                                    workbench.open_shell_terminal(
+                                        directory.clone(),
+                                        Some(script.to_string()),
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            }),
+                        ),
                     )
                 })
                 .when(has_code, |bar| {
