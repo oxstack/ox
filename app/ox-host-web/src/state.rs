@@ -1300,6 +1300,11 @@ impl State {
         self.signal();
         Ok(())
     }
+    /// Tests: the host forgets every challenge it issued, as it does after a minute.
+    #[cfg(test)]
+    pub(crate) fn forget_challenges(&mut self) {
+        self.challenges.clear();
+    }
     pub fn challenge(
         &mut self,
         id: &str,
