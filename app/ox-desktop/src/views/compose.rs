@@ -368,6 +368,8 @@ impl Workbench {
         // grant stays visible and revocable after the session drops back to Default.
         let grant_offer =
             key.is_some() && (granted || effective.is_some_and(Access::bypasses_permissions));
+        // Commands on linked hosts: offered below YOLO, and while on so it can be turned off.
+        let shell_grant = key.and_then(|id| store.linked_shell_grant(id));
         let access = crate::kit::chip(
             p,
             "access-preset",
@@ -441,6 +443,32 @@ impl Workbench {
                             ),
                         );
                 }
+            }
+            if let Some(on) = shell_grant {
+                let id = owner.clone();
+                let view = view.clone();
+                menu = menu
+                    .separator()
+                    .item(PopupMenuItem::label("Linked hosts"))
+                    .item(PopupMenuItem::label(if on {
+                        "This session runs commands on linked hosts without asking."
+                    } else {
+                        "Without this, each request to run commands on a linked host asks you."
+                    }))
+                    .item(
+                        crate::kit::menu_item(if on {
+                            "Ask before commands on linked hosts"
+                        } else {
+                            "Allow commands on linked hosts"
+                        })
+                        .on_click(move |_, _, cx| {
+                            let _ = view.update(cx, |s, cx| {
+                                if let Some(id) = &id {
+                                    s.action(cx, DeskAction::LinkedShellGrant(id.clone(), !on));
+                                }
+                            });
+                        }),
+                    );
             }
             menu
         });

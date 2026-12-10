@@ -6,7 +6,9 @@
 //! and only where the connected host advertised the matching capability.
 //! Applying is one explicit action, and the host keeps every server check,
 //! worker ceiling and YOLO rule. Standing session YOLO grants for workers and
-//! handoffs use `Action::YoloGrant`.
+//! handoffs use `Action::YoloGrant`; the session switch for commands on
+//! linked hosts uses `Action::LinkedShellGrant` and its state comes from
+//! `Store::linked_shell_grant`.
 use super::{Mobile, Screen, button};
 use crate::arcade::{self, Palette, Tone};
 use gpui::{
@@ -394,6 +396,7 @@ impl Mobile {
         let after_turn = session_target.is_some_and(|id| store.can_queue_access(id));
         let modes = choices(store, target, thread.as_deref());
         let grant_state = yolo_grant_state(store, target, thread.as_deref());
+        let shell_state = session_target.and_then(|id| store.linked_shell_grant(id));
         let waiting = self.access_picker.has_pending();
         let configured = queued.or(current);
         let selected = choice
@@ -668,6 +671,52 @@ impl Mobile {
                             ),
                     );
         }
+        if let (Some(on), Some(thread_id)) = (shell_state, thread.clone()) {
+            card = card
+                .child(arcade::section_rule(p, "LINKED HOSTS", cx))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .when(on, |box_view| {
+                            box_view.child(arcade::banner(
+                                p,
+                                Tone::Warning,
+                                "COMMANDS ALLOWED",
+                                "This session runs commands on linked hosts without asking.",
+                                cx,
+                            ))
+                        })
+                        .when(!on, |box_view| {
+                            box_view.child(div().text_xs().text_color(rgb(p.muted)).child(
+                            "Without this, each request to run commands on a linked host asks you.",
+                        ))
+                        })
+                        .child(
+                            button(
+                                "permission-linked-shell-grant",
+                                if on {
+                                    "Ask before commands on linked hosts"
+                                } else {
+                                    "Allow commands on linked hosts"
+                                },
+                            )
+                            .w_full()
+                            .disabled(waiting || store.state() != &Connection::Ready)
+                            .on_click(cx.listener(
+                                move |app, _, window, cx| {
+                                    app.toggle_session_linked_shell_grant(
+                                        thread_id.clone(),
+                                        !on,
+                                        window,
+                                        cx,
+                                    )
+                                },
+                            )),
+                        ),
+                );
+        }
         if waiting {
             card = card
                 .child(arcade::banner(
@@ -871,6 +920,52 @@ impl Mobile {
         cx.notify();
     }
 
+    /// Whether the sheet still shows this conversation's own permissions, so
+    /// a session switch applies to the session the operator is looking at.
+    fn session_grant_target(&mut self, thread: &str, cx: &mut Context<Self>) -> bool {
+        if self.access_picker.has_pending() {
+            return false;
+        }
+        let Some((scope, open_thread, target, _, _)) = self.access_picker.info() else {
+            return false;
+        };
+        if self.scope.as_ref() != Some(&scope)
+            || target != Target::Session
+            || open_thread.as_deref() != Some(thread)
+            || self.owner() != Some(thread)
+        {
+            self.access_picker.close();
+            cx.notify();
+            return false;
+        }
+        true
+    }
+
+    fn toggle_session_linked_shell_grant(
+        &mut self,
+        thread: String,
+        allow: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.session_grant_target(&thread, cx) {
+            return;
+        }
+        if self.action(Action::LinkedShellGrant(thread, allow), window, cx) {
+            arcade::haptics::trigger(if allow {
+                arcade::haptics::Haptic::Warning
+            } else {
+                arcade::haptics::Haptic::Light
+            });
+            self.access_picker.feedback = Some(if allow {
+                "This session may run commands on linked hosts without asking.".into()
+            } else {
+                "This session asks before running commands on linked hosts.".into()
+            });
+        }
+        cx.notify();
+    }
+
     fn toggle_session_yolo_grant(
         &mut self,
         thread: String,
@@ -878,19 +973,7 @@ impl Mobile {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.access_picker.has_pending() {
-            return;
-        }
-        let Some((scope, open_thread, target, _, _)) = self.access_picker.info() else {
-            return;
-        };
-        if self.scope.as_ref() != Some(&scope)
-            || target != Target::Session
-            || open_thread.as_deref() != Some(thread.as_str())
-            || self.owner() != Some(thread.as_str())
-        {
-            self.access_picker.close();
-            cx.notify();
+        if !self.session_grant_target(&thread, cx) {
             return;
         }
         if self.action(Action::YoloGrant(thread, allow), window, cx) {
