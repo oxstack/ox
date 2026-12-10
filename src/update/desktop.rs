@@ -474,11 +474,7 @@ async fn stage_for_caller(store: &Path, background: bool) -> Result<Option<Candi
         Err(_) if background => return Ok(None),
         Err(_) => None,
     };
-    if background
-        && prefs
-            .as_ref()
-            .is_some_and(|p| p.mode == preferences::Mode::Manual)
-    {
+    if background && preferences::mode(prefs.as_ref()) == preferences::Mode::Manual {
         return Ok(None);
     }
     if !active_caller(store)? {
