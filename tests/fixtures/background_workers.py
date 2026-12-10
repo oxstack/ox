@@ -137,6 +137,25 @@ def wait_for_job(call, job_id):
     raise AssertionError(f"Worker did not finish: {status}")
 
 
+def goal_tool_namespace(tools):
+    """Return where stock Codex offers update_goal: None at top level, else its namespace.
+
+    Codex 0.175 sends update_goal as a top-level function. From 0.176 it sends
+    it inside the `goals` namespace and expects a namespaced call back. Codex can
+    also defer goal tools behind native tool_search, but only for a model whose
+    catalog entry sets supports_search_tool; OX's relay catalog does not.
+    """
+    for tool in tools:
+        if tool.get("type") == "function" and tool.get("name") == "update_goal":
+            return None
+        if tool.get("type") == "namespace" and any(
+            child.get("name") == "update_goal" for child in tool.get("tools", [])
+        ):
+            return tool["name"]
+    offered = [tool.get("name") or tool.get("type") for tool in tools]
+    raise AssertionError(f"Codex did not offer update_goal for an active goal: {offered}")
+
+
 class Vendor(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
@@ -190,11 +209,13 @@ class Vendor(http.server.BaseHTTPRequestHandler):
             item = {"id":"msg_native", "type":"message", "role":"assistant", "status":"completed",
                     "content":[{"type":"output_text","text":"ChatGPT worker confirmed","annotations":[]}]}
         elif "call_finish_goal" not in inputs:
-            assert any(tool.get("name") == "update_goal" for tool in request["tools"])
+            namespace = goal_tool_namespace(request["tools"])
             time.sleep(HOLD_SECONDS)
             item = {"id": "fc_goal", "type": "function_call", "status": "completed",
                     "call_id": "call_finish_goal", "name": "update_goal",
                     "arguments": '{"status":"complete"}'}
+            if namespace:
+                item["namespace"] = namespace
         else:
             item = {"id": "msg_goal", "type": "message", "role": "assistant", "status": "completed",
                     "content": [{"type": "output_text", "text": "background goal complete", "annotations": []}]}
