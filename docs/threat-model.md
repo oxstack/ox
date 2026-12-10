@@ -83,8 +83,9 @@ install code that is not ours.
   five minute life, and the operator's acceptance of a window request remain
   the gate.
 - An invitation carries the grants the operator chose: a device by default,
-  terminal access with `--terminal`, and a worker-host link with
-  `--worker-host`. Each redemption names one role. The host refuses a role
+  terminal access with `--terminal`, a worker-host link with
+  `--worker-host`, and a host link that runs commands with `--commands`
+  (alone or with `--worker-host`). Each redemption names one role. The host refuses a role
   the invitation does not grant and sets terminal access only from the
   invitation.
 - A worker-host link never holds terminal access. Redeeming an invitation as
@@ -94,6 +95,33 @@ install code that is not ours.
   only if the operator grants that device one. Any way for a linked host to
   run commands here must be a separate grant the operator turns on for that
   link; workers and device pairing never imply it.
+- That grant is a host link's command grant (`may_run_commands`). It lets
+  agents on the linked host open interactive shells on this host, as this
+  host's user and outside any sandbox, through `/api/host-shell`, and run
+  commands in them with no further prompt, like a saved SSH key. The
+  "Confirm before starting remote terminals" setting is for people's
+  devices and does not apply. Only the receiving host's operator turns it
+  on: in the invitation (`ox host pair --commands`, or "Run commands" under
+  "Another OX host" in Desktop and Mobile), or later on the link
+  (`ox host commands <device> on`, or "Allow commands" on the incoming link).
+  A paired device may do either only while it holds terminal access here,
+  because commands here are what terminal access already gives it. A
+  pairing-window approval and a replacement key for the same source grant
+  no commands. Workers never imply commands and commands never imply
+  workers: a commands-only link has every worker grant off.
+- Every shell call is signed by the link's key with a fresh nonce and checks
+  the grant again. Turning the grant off, revoking the link or the link
+  expiring ends its open shells and refuses the next call. Limits: 4 shells
+  per link, 16 per host, 30 minutes idle, 32 KiB per input, 1 MiB buffered
+  output. The receiving host appends each open, input (first 4 KiB) and
+  close, with the link, its source host and the time, to `host-commands.log`
+  (mode 0600) in its state directory, rotated at 4 MiB; a command it cannot
+  record is not run. Output is not recorded. On the linked host, the agent
+  tools require the calling session's verified mode to be YOLO, because the
+  commands run unsandboxed there.
+- A host that predates the command grant refuses an invitation or a toggle
+  that carries it (`host_invitation`, `command_access`, `pair_device` with
+  `commands`), so it is never silently narrowed to an invitation without it.
 - Devices paired through Tailscale before OX dropped it are removed when the
   host loads its state. The host lists them so the operator and the client
   can show that the device must pair again. They are never accepted.

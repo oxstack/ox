@@ -960,6 +960,23 @@ Open **Start worker** on desktop or in the web UI. **Same as parent** is the def
 
 A new worker link starts with launches, memory sync and session moves on. The receiving host turns any of them off per link under **Worker host links**, or with `ox host memory-sync <device> off` and `ox host moves <device> off`. `ox host memory-sync` exchanges non-`local_only` memories with links that allow it. Links paired before these grants defaulted to on keep their saved setting, and a re-paired link keeps what the receiver turned off.
 
+### Let a linked host run commands
+
+A host link can also let the linking host's agents run commands on the receiving machine, without that machine being a worker host. Use it, for example, to let agents on a home server work on your laptop. The grant is separate from worker launches: a link can have workers, commands or both, and neither implies the other.
+
+On the machine that will run the commands, make the invitation with `ox host pair --commands`, adding `--worker-host` to allow workers too. In Desktop or on the phone, choose **Another OX host** under **Remote access** or **Paired devices** and turn on **Run commands**. On the other host, paste the invitation into **Add host** or **Worker host links**. Its desktop pairs as a device, as with any host invitation. A device can make this invitation, or turn the grant on later, only while it has terminal access on the receiving host.
+
+Once granted, it works like a saved SSH key. Agents on the linking host call `open_ox_shell`, `send_ox_shell`, `read_ox_shell`, `close_ox_shell` and `list_ox_shells`. `list_ox_hosts` shows `grant.may_run_commands` for each link. Each shell is an interactive login shell running as the receiving host's user, with no further prompt there. **Confirm before starting remote terminals** applies to people's devices, not to this grant. Because the commands run outside the calling session's sandbox, the calling session must be in YOLO mode. A terminal agent (`ox claude`, `ox codex`) counts as YOLO only when **Settings → Terminal worker permission ceiling** is YOLO.
+
+Limits on the receiving host:
+
+- 4 shells per link and 16 per host.
+- A shell closes after 30 minutes without a call.
+- Each send takes up to 32 KiB of input, and a call waits up to 20 seconds for output.
+- Each shell buffers up to 1 MiB of output, with escape sequences removed. A read returns up to 64 KiB. When the buffer overflows, the oldest output is dropped and the dropped byte count is reported. `screen` returns the visible 40×160 screen for full-screen programs.
+
+The receiving host keeps control. **Allow commands** on each incoming link, or `ox host commands <device> on|off`, turns the grant on or off. Turning it off, or revoking the link, ends the link's open shells at once. The host records each shell open, each input (its first 4 KiB) and each close in `host-commands.log` in its state directory (mode 0600, rotated at 4 MiB), and runs nothing it cannot record. Output is not recorded. `ox host devices` and `ox host doctor` show the grant per link. A host from before this grant refuses an invitation or toggle that carries it, and Desktop and the phone say to update it. [Pairing and devices](threat-model.md#pairing-and-devices)
+
 For a new lead conversation, **YOLO asks every time** proposes YOLO and waits
 for you to approve before sending the first message. You can choose the offered
 lower mode at the prompt, or set a lower mode in the draft before sending.
@@ -1264,7 +1281,7 @@ OX launches the unmodified `agy acp` binary over standard input and output on yo
 - **Models and thinking level.** Model selection and the `thought_level` config option appear in the composer when advertised. Routines and workers can pin an account model listed by `agy models`.
 - **Slash commands and native fork.** Slash commands advertised by `available_commands_update` (such as `/goal`, `/compact`, `/plan`, `/swarm`, `/boost`) appear in the composer, and **Fork** uses ACP `session/fork` when advertised. `/terminal` resumes the session with `agy --resume <session-id>`.
 - **Background workers.** Antigravity runs as both parent and worker (session or `/goal` mode) on the host or standalone CLI via `start_ox_worker` and `/worker antigravity[:<model>]`, obeying project worker rules and permission ceilings.
-- **MCP tools and OX Memory.** New, reopened and forked Antigravity sessions on an OX host receive `ox_workers` over ACP (`list_ox_hosts`, `start_ox_worker`, `read_ox_thread`, `recall_ox_memory`, `save_ox_memory`, `list_ox_sessions`, `message_ox_session`). When `agy` advertises `_meta.antigravity.systemPrompt.append`, OX appends session instructions and the budgeted Tier-1 pinned OX memory brief via ACP `_meta` on session creation, load and fork, keeping only per-turn sender context in `ox://turn-context`. Older builds fall back to `ox://turn-context` on the first turn. Antigravity’s Google account route can receive at most `private` memory.
+- **MCP tools and OX Memory.** New, reopened and forked Antigravity sessions on an OX host receive `ox_workers` over ACP (`list_ox_hosts`, `start_ox_worker`, `read_ox_thread`, `recall_ox_memory`, `save_ox_memory`, `list_ox_sessions`, `message_ox_session`, and the linked-host shell tools `open_ox_shell`, `send_ox_shell`, `read_ox_shell`, `close_ox_shell`, `list_ox_shells`). When `agy` advertises `_meta.antigravity.systemPrompt.append`, OX appends session instructions and the budgeted Tier-1 pinned OX memory brief via ACP `_meta` on session creation, load and fork, keeping only per-turn sender context in `ox://turn-context`. Older builds fall back to `ox://turn-context` on the first turn. Antigravity’s Google account route can receive at most `private` memory.
 - **Handoffs.** Carried `<ox-handoff>` history escapes slash commands inside quoted source turns so Antigravity does not execute old slash commands from the source transcript while still honoring any slash command in your new request. [Antigravity CLI and ACP setup](https://antigravity.google/docs/cli/acp/) · [ACP prompt content](https://agentclientprotocol.com/protocol/prompt-turn)
 
 ### Ask Antigravity for a design review
