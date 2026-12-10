@@ -265,6 +265,37 @@ fn log(host: &Host) -> String {
 }
 
 #[tokio::test]
+async fn a_read_returns_output_that_was_already_waiting() {
+    let host = host();
+    let link = link(&host, host_invitation(false, true).unwrap());
+    let opened = ask(&host, &link, Call::Open { cwd: None }).await.unwrap();
+    let shell = opened["shell"].as_str().unwrap().to_owned();
+    run(&host, &link, &shell, "echo ready", "ready").await;
+    // Output arrives and the shell goes quiet before anyone reads.
+    let held = host.app.shells.0.lock().unwrap()[&shell].clone();
+    held.output.lock().unwrap().push_bytes(b"already here\n");
+    tokio::time::sleep(QUIET * 2).await;
+    let began = Instant::now();
+    let reply = ask(
+        &host,
+        &link,
+        Call::Read {
+            shell: shell.clone(),
+            wait_ms: Some(MAX_WAIT_MS),
+            screen: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(reply["output"].as_str().unwrap().contains("already here"));
+    assert!(
+        began.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        began.elapsed()
+    );
+}
+
+#[tokio::test]
 async fn withdrawing_the_grant_ends_a_shell_a_call_is_still_waiting_on() {
     let host = host();
     let link = link(&host, host_invitation(false, true).unwrap());

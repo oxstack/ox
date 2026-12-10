@@ -643,7 +643,7 @@ pub(crate) async fn handle(
             if !sent {
                 return Err(gone());
             }
-            Ok(Json(read(&open, &shell, wait_ms, false).await))
+            Ok(Json(read(&open, &shell, wait_ms, false, true).await))
         }
         Call::Read {
             shell,
@@ -651,7 +651,7 @@ pub(crate) async fn handle(
             screen,
         } => {
             let open = find(&app, &id, &shell)?;
-            Ok(Json(read(&open, &shell, wait_ms, screen).await))
+            Ok(Json(read(&open, &shell, wait_ms, screen, false).await))
         }
         Call::Close { shell } => {
             let open = find(&app, &id, &shell)?;
@@ -699,13 +699,31 @@ fn find(app: &App, id: &str, shell: &str) -> Result<Arc<Shell>, (StatusCode, Jso
     Ok(open)
 }
 
-async fn read(shell: &Shell, id: &str, wait_ms: Option<u64>, screen: bool) -> Value {
+/// Read a shell's output. `after_input` is a read that follows a `send`: it
+/// waits for output the input causes, so output left unread before it does
+/// not end the wait.
+async fn read(
+    shell: &Shell,
+    id: &str,
+    wait_ms: Option<u64>,
+    screen: bool,
+    after_input: bool,
+) -> Value {
     let wait = Duration::from_millis(wait_ms.unwrap_or(0).min(MAX_WAIT_MS));
     if !wait.is_zero() {
         let deadline = Instant::now() + wait;
-        let start = shell.output.lock().unwrap().chunks;
+        // Output already waiting counts: a read returns it once the shell has
+        // been quiet, instead of waiting out `wait_ms` for more.
+        let (start, buffered, last) = {
+            let output = shell.output.lock().unwrap();
+            (
+                output.chunks,
+                !after_input && !output.text.is_empty(),
+                output.last,
+            )
+        };
         let mut seen = start;
-        let mut quiet_since = Instant::now();
+        let mut quiet_since = last.filter(|_| buffered).unwrap_or_else(Instant::now);
         loop {
             if Instant::now() >= deadline || shell.ended().is_some() || shell.closed() {
                 break;
@@ -715,7 +733,7 @@ async fn read(shell: &Shell, id: &str, wait_ms: Option<u64>, screen: bool) -> Va
             if now != seen {
                 seen = now;
                 quiet_since = Instant::now();
-            } else if seen != start && quiet_since.elapsed() >= QUIET {
+            } else if (seen != start || buffered) && quiet_since.elapsed() >= QUIET {
                 break;
             }
         }
