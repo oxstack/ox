@@ -1669,9 +1669,9 @@ mod process_monitor_tests {
     }
 
     #[test]
-    fn a_host_from_before_the_slim_timeline_is_named_for_restart() {
+    fn a_host_on_an_older_protocol_is_named_for_restart() {
         let (client, mut host) = UnixStream::pair().unwrap();
-        let old = ox_desk_core::host_protocol::SLIM_ITEMS_VERSION - 1;
+        let old = ox_desk_core::host_protocol::MIN_VERSION - 1;
         let peer = thread::spawn(move || {
             let mut line = String::new();
             BufReader::new(host.try_clone().unwrap())

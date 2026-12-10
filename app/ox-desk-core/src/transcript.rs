@@ -110,6 +110,8 @@ pub struct Transcript {
     pub(crate) host_paging: bool,
     /// On a replica: the host can load older history from the runtime.
     pub(crate) host_older: bool,
+    /// On a replica: the thread's detail, with every merge patch the host sent applied.
+    pub(crate) host_detail: serde_json::Value,
 }
 
 /// Which items changed since a reader last compared its copy, so that a streamed

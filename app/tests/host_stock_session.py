@@ -1,5 +1,6 @@
 """Two independent devices, actual stock Claude, local vendor, and SIGKILL recovery."""
 from contextlib import ExitStack
+import copy
 import uuid
 import json
 import os
@@ -15,7 +16,18 @@ from host_fixture import session_host
 
 
 # The protocol these fixtures speak: `VERSION` in app/ox-desk-core/src/host_protocol.rs.
-PROTOCOL = 7
+PROTOCOL = 8
+
+
+def merge(held, patch):
+    """A detail with a merge patch (app/ox-desk-core/src/host_protocol/patch.rs)
+    applied. A null is kept as a null, so the result reads like the host's detail."""
+    if not isinstance(patch, dict):
+        return patch
+    held = dict(held) if isinstance(held, dict) else {}
+    for key, value in patch.items():
+        held[key] = merge(held.get(key), value) if isinstance(value, dict) else value
+    return held
 
 
 def restore(item):
@@ -58,6 +70,8 @@ class Client:
         self.conn.settimeout(25)
         self.conn.connect(path)
         self.input = self.conn.makefile("rb")
+        # The scope and thread details this client holds, to which the host's patches apply.
+        self.details = {}
         self.send(type="hello", version=version)
         self.until(lambda f: f["type"] == "hello")
 
@@ -68,13 +82,34 @@ class Client:
     def send(self, **message):
         self.conn.sendall(json.dumps(message).encode() + b"\n")
 
+    def read(self):
+        """The next frame. Each detail in it reads whole, as the host holds it: the
+        patch it carries is merged into the detail this client holds."""
+        line = self.input.readline()
+        if not line:
+            raise RuntimeError("Host closed the socket")
+        frame = json.loads(line)
+        for state in frame.get("scopes", []) if frame["type"] == "snapshot" else []:
+            self.details[json.dumps(state["scope"], sort_keys=True)] = state["detail"]
+        scope = json.dumps(frame.get("scope"), sort_keys=True)
+        for update in frame.get("changes", []):
+            if update["kind"] == "transcript":
+                self.details[scope, update["thread"]] = update["timeline"]["detail"]
+                continue
+            if update["kind"] == "state":
+                key = scope
+            elif update["kind"] == "timeline_state":
+                key = scope, update["thread"]
+            else:
+                continue
+            self.details[key] = merge(self.details.get(key), update["detail"])
+            update["detail"] = copy.deepcopy(self.details[key])
+        return frame
+
     def until(self, condition):
         frames = []
         while True:
-            line = self.input.readline()
-            if not line:
-                raise RuntimeError("Host closed the socket")
-            frame = json.loads(line)
+            frame = self.read()
             frames.append(frame["type"])
             result = condition(frame)
             if result:

@@ -2163,6 +2163,16 @@ impl Engine {
             ox_desk_core::memory::store_path_for(&self.state_dir),
             self.host_id.to_string(),
         );
+        // The scope detail subscribers hold, which the new runtime's detail patches. A
+        // route closed while idle also told them why (`live_detail_after_drop`).
+        let held = self.running.get(scope).map_or_else(
+            || {
+                self.cold
+                    .get(scope)
+                    .map_or(Value::Null, live_detail_after_drop)
+            },
+            |live| live.state.detail.clone(),
+        );
         let previous = self.running.get_mut(scope);
         let prior = previous
             .as_ref()
@@ -2219,7 +2229,7 @@ impl Engine {
             Change::State {
                 connection: state.connection.clone(),
                 capabilities: state.capabilities.clone(),
-                detail: state.detail.clone(),
+                detail: wire::patch::diff(&held, &state.detail).unwrap_or_else(|| json!({})),
             },
             Change::Sessions {
                 sessions: state.sessions.clone(),
@@ -4769,12 +4779,14 @@ impl Engine {
         let mut recovered = SavedScope::from_state(&live.state).recover();
         self.ledger.data.worker_notices.apply_to(&mut recovered);
         forwarding::restore_roster(&self.ledger.data, &mut recovered);
+        let detail = wire::patch::diff(&live.state.detail, &live_detail_after_drop(&recovered))
+            .unwrap_or_else(|| json!({}));
         drop(live);
         let changes = vec![
             Change::State {
                 connection: recovered.connection.clone(),
                 capabilities: vec![],
-                detail: live_detail_after_drop(&recovered),
+                detail,
             },
             Change::Sessions {
                 sessions: recovered.sessions.clone(),
@@ -6097,7 +6109,7 @@ mod tests {
     }
 
     #[test]
-    fn a_client_from_before_the_slim_timeline_is_told_to_update() {
+    fn a_client_on_an_older_protocol_is_told_to_update() {
         let root = tempfile::tempdir().unwrap();
         let config = RuntimeConfig {
             ox: "/usr/bin/false".into(),
@@ -6125,7 +6137,7 @@ mod tests {
             },
         );
         // Such a client would read a snapshot without transcripts and slim items wrongly.
-        let old = wire::SLIM_ITEMS_VERSION - 1;
+        let old = wire::MIN_VERSION - 1;
         assert!(engine.request(1, Client::Hello { version: old }).is_err());
         let refused: Server = serde_json::from_slice(&rx.try_recv().unwrap()).unwrap();
         assert!(
@@ -9053,10 +9065,9 @@ mod tests {
             );
             status.store.use_host_policy(HostPolicy::AlwaysRead);
             // A chosen draft keeps `next_access` equal across the policy change;
-            // only `starting_default` moves while `starting_ceiling` stays null.
+            // only `starting_default` moves.
             status.store.set_next_access(Access::ReadOnly);
             status.state = status.store.host_snapshot(&scope);
-            assert_eq!(status.state.detail["starting_ceiling"], Value::Null);
             assert_eq!(status.state.detail["starting_default"], json!("read"));
             assert_eq!(status.state.detail["next_access"], json!("read_only"));
             engine.running.insert(scope.clone(), status);
@@ -9080,7 +9091,6 @@ mod tests {
             engine.refresh_mode_policy().unwrap();
 
             let state = engine.running[&scope].state.detail.clone();
-            assert_eq!(state["starting_ceiling"], Value::Null);
             assert_eq!(state["starting_default"], json!("write"));
             assert_eq!(
                 state["next_access"],
@@ -9096,16 +9106,69 @@ mod tests {
                     },
                 )
                 .collect::<Vec<_>>();
+            // The patch carries the default, which changed, and not the next mode.
             assert!(
                 changes.iter().any(|change| matches!(
                     change,
                     Change::State { detail, .. }
-                        if detail["starting_ceiling"].is_null()
-                            && detail["starting_default"] == json!("write")
-                            && detail["next_access"] == json!("read_only")
+                        if detail["starting_default"] == json!("write")
+                            && detail.get("next_access").is_none()
                 )),
                 "the changed default must be published: {changes:?}"
             );
+        }
+
+        #[test]
+        fn a_route_closed_while_idle_patches_the_detail_its_subscribers_hold() {
+            let root = tempfile::tempdir().unwrap();
+            let (tx, _rx) = std::sync::mpsc::sync_channel(64);
+            let mut engine = Engine::open(config(root.path()), root.path(), tx).unwrap();
+            let (scope, _, _) = routes(root.path());
+            let (status, _) = live(
+                &scope,
+                vec![view(&scope, "a", "idle", "read_only")],
+                &[],
+                vec![],
+            );
+            // A client holds the detail without its null members.
+            let mut held = Value::Null;
+            wire::patch::merge(&mut held, status.state.detail.clone());
+            assert!(!held["access_choices"].is_null());
+            engine.running.insert(scope.clone(), status);
+            let (peer, frames) = crate::transport::test_peer();
+            engine.clients.insert(
+                1,
+                ClientState {
+                    update_lease: None,
+                    peer,
+                    version: Some(wire::VERSION),
+                    prepared: None,
+                    subscription: Some(Some(scope.clone())),
+                    catalog: false,
+                    watch_resources: false,
+                    terminal: false,
+                    surface: None,
+                },
+            );
+            engine.reap_empty(&scope).unwrap();
+            let patch = frames
+                .try_iter()
+                .flat_map(
+                    |packet| match serde_json::from_slice::<Server>(&packet).unwrap() {
+                        Server::Delta { changes, .. } => changes,
+                        other => panic!("unexpected frame {other:?}"),
+                    },
+                )
+                .find_map(|change| match change {
+                    Change::State { detail, .. } => Some(detail),
+                    _ => None,
+                })
+                .expect("the closed route's state");
+            wire::patch::merge(&mut held, patch);
+            // The client reads what a client that subscribes now is sent, and why.
+            let mut sent = live_detail_after_drop(&engine.cold[&scope]);
+            sent.as_object_mut().unwrap().retain(|_, v| !v.is_null());
+            assert_eq!(held, sent);
         }
 
         #[test]

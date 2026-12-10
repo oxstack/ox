@@ -82,10 +82,10 @@ fn timeline_detail_without_reviews(t: &Transcript, prior: Option<&History>) -> V
     let older = t.has_older() || prior.is_some_and(|history| history.previous.is_some());
     json!({"guardian_review":t.is_guardian_review(),"active":t.active_turn(),"last_finished":t.last_finished,"interrupted":t.interrupted,"error":t.error(),"ready":t.is_ready(),"loading":t.is_loading(),"older":older,"access":t.access(),"reviews":null,"usage":t.usage,"command_notice":t.command_notice,"model":t.model,"effort":t.effort,"tier":t.tier,"unread":t.unread()})
 }
-/// The current full detail (kept on the host for snapshots and protocol downgrades),
-/// plus the wire detail to send in `Change::TimelineState` when anything changed.
+/// The current full detail (kept on the host for snapshots), plus the merge patch
+/// from `previous.detail` to send in `Change::TimelineState` when anything changed.
 /// Reviews that `previous` was already built from are moved across instead of being
-/// serialized and compared again, and omitted from the wire detail when unchanged.
+/// serialized and compared again.
 fn next_timeline_detail(
     t: &Transcript,
     prior: Option<&History>,
@@ -95,36 +95,15 @@ fn next_timeline_detail(
     if previous.synced.reviews == 0 || previous.synced.reviews != stamp {
         // A new stamp says the reviews may have changed, not that they did.
         previous.synced.reviews = stamp;
-        let mut detail = timeline_detail(t, prior);
-        if detail == previous.detail {
-            return (detail, None);
-        }
-        let reviews_changed = detail.get("reviews") != previous.detail.get("reviews");
-        let wire = if reviews_changed {
-            detail.clone()
-        } else {
-            let reviews = detail["reviews"].take();
-            let mut wire = detail.clone();
-            if let Value::Object(map) = &mut wire {
-                map.remove("reviews");
-            }
-            detail["reviews"] = reviews;
-            wire
-        };
-        return (detail, Some(wire));
+        let detail = timeline_detail(t, prior);
+        let patch = patch::diff(&previous.detail, &detail);
+        return (detail, patch);
     }
     let mut detail = timeline_detail_without_reviews(t, prior);
     let reviews = previous.detail["reviews"].take();
-    let changed = detail != previous.detail;
-    let wire = changed.then(|| {
-        let mut wire = detail.clone();
-        if let Value::Object(map) = &mut wire {
-            map.remove("reviews");
-        }
-        wire
-    });
+    let patch = patch::diff(&previous.detail, &detail);
     detail["reviews"] = reviews;
-    (detail, wire)
+    (detail, patch)
 }
 fn timeline(t: &Transcript, prior: Option<&History>) -> Timeline {
     Timeline {
@@ -422,7 +401,6 @@ impl Store {
             _ => None,
         };
         json!({"provider":self.profile.provider,"selected":self.selected(),"error":closed,"notice":self.notice(),
-           "starting_ceiling":Value::Null,
            "starting_default":self.host_start,
            "next_access":self.next_access(),"applied_draft_access":self.applied_access(None),"default_options":self.options(None),"schema":self.has_command_schema(),"loading_commands":self.commands_loading(),
            "commands":composer_schema(self.command_caps(None)),"usage":self.usage,"archived":self.archived_threads(),"mention":self.mention,
@@ -675,15 +653,16 @@ impl Store {
             let detail = self.host_detail();
             let capabilities = self.scope_caps();
             let connection = self.scope_status();
-            if detail != state.detail
+            let patch = patch::diff(&state.detail, &detail);
+            if patch.is_some()
                 || connection != state.connection
                 || capabilities != state.capabilities
             {
-                state.detail = detail.clone();
+                state.detail = detail;
                 state.capabilities = capabilities.clone();
                 state.connection = connection.clone();
                 out.push(Change::State {
-                    detail,
+                    detail: patch.unwrap_or_else(|| json!({})),
                     connection,
                     capabilities,
                 });
@@ -1572,8 +1551,11 @@ mod session_change_tests {
         let [Change::TimelineState { detail, .. }] = changes.as_slice() else {
             panic!("{changes:?}");
         };
-        assert!(detail["reviews"].to_string().contains("+c"));
-        assert_eq!(state.transcripts["lead"].detail, *detail);
+        // Only the changed diff goes out: a patch of the one turn's aggregate.
+        assert_eq!(
+            *detail,
+            json!({"reviews":{"turns":{"turn":{"aggregate":[{"path":"a","diff":diff.replace("+b", "+c")}]}}}})
+        );
         assert_eq!(
             state.transcripts["lead"].detail,
             timeline_detail(store.transcripts.get("lead").unwrap(), None)
@@ -2669,6 +2651,94 @@ mod session_change_tests {
             shown(&client),
             shown(store.transcripts.get("lead").unwrap())
         );
+    }
+
+    /// `value` without null members, at any depth: what a replica that merged
+    /// every patch holds.
+    fn without_nulls(value: &Value) -> Value {
+        match value {
+            Value::Object(map) => Value::Object(
+                map.iter()
+                    .filter(|(_, v)| !v.is_null())
+                    .map(|(k, v)| (k.clone(), without_nulls(v)))
+                    .collect(),
+            ),
+            other => other.clone(),
+        }
+    }
+
+    #[test]
+    fn details_go_out_as_patches_that_merge_back_to_the_whole_detail() {
+        let (mut store, scope) = long_lead(2);
+        let mut state = store.host_snapshot(&scope);
+        let mut client = replica_with(&state, "lead");
+        apply_remote(
+            &mut client,
+            vec![Change::State {
+                connection: state.connection.clone(),
+                capabilities: state.capabilities.clone(),
+                detail: state.detail.clone(),
+            }],
+        );
+        let len = |v: &Value| serde_json::to_vec(v).unwrap().len();
+        let (mut whole, mut sent) = (0, 0);
+        for step in 0..16 {
+            let t = store.transcripts.get_mut("lead").unwrap();
+            match step % 4 {
+                0 => t.reviews.turn(&format!("turn-{step}"), false).diff(format!(
+                    "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\n+{}\n",
+                    "x".repeat(4000)
+                )),
+                1 => {
+                    t.usage = Some(crate::usage::TokenUsage {
+                        total: Default::default(),
+                        last: crate::usage::TokenCounts {
+                            total_tokens: step,
+                            ..Default::default()
+                        },
+                        model_context_window: Some(200_000),
+                    })
+                }
+                2 => t.error = (step % 8 == 2).then(|| "The turn failed.".into()),
+                _ => t.model = Some(format!("model-{step}")),
+            }
+            store.notice = (step % 2 == 0).then(|| format!("Notice {step}"));
+            let mut changed = Changed::default();
+            changed.transcript("lead");
+            changed.mark(Changed::NOTICE);
+            let changes = store
+                .host_project_rows(&changed, &mut state, |_| {
+                    Ok::<_, std::convert::Infallible>(())
+                })
+                .unwrap();
+            for change in &changes {
+                match change {
+                    Change::TimelineState { detail, .. } => {
+                        sent += len(detail);
+                        whole += len(&state.transcripts["lead"].detail);
+                    }
+                    Change::State { detail, .. } => {
+                        sent += len(detail);
+                        whole += len(&state.detail);
+                    }
+                    _ => {}
+                }
+            }
+            apply_remote(&mut client, changes);
+            let held = client.transcript("lead").unwrap();
+            assert_eq!(
+                timeline_detail(held, None),
+                state.transcripts["lead"].detail,
+                "step {step}"
+            );
+            assert_eq!(
+                client.remote().unwrap().detail,
+                without_nulls(&state.detail),
+                "step {step}"
+            );
+        }
+        // Each change sends what changed: one turn's diff, not every turn's.
+        assert!(sent * 100 < whole * 15, "sent {sent} of {whole}");
     }
 
     /// A replica store that asked the host for `thread` and holds its tail.
