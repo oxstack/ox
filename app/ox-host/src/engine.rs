@@ -14016,6 +14016,17 @@ for line in sys.stdin:
                 "answered once"
             );
 
+            // Input too long to show whole is not offered for approval.
+            let long = shell(
+                &mut engine,
+                &caller,
+                json!({"action":"send","shell":"s1",
+                    "input":"x".repeat(linked_shell::REVIEWED_INPUT_BYTES + 1)}),
+            );
+            let error = long.try_recv().unwrap().unwrap_err();
+            assert!(error.contains("too long to show"), "{error}");
+            assert_eq!(engine.shell_asks.len(), 1, "no request for it");
+
             // Allow once on a request with two equal calls runs one of them.
             let read_job = *engine.shell_asks.keys().next().unwrap();
             let twin = shell(&mut engine, &caller, json!({"action":"read","shell":"s1"}));
