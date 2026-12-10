@@ -258,7 +258,7 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
         conn, _ = server.accept()
         with conn:
             if conn.recv(1024):
-                reply = dict(type="hello", version=1, capabilities=[], routes=[], projects=[],
+                reply = dict(type="hello", version=7, capabilities=[], routes=dict(aliases=[], runtimes=[]), projects=[],
                              host=dict(version="old-fixture", epoch="old"))
                 conn.sendall(json.dumps(reply).encode() + bytes([10]))
                 break
