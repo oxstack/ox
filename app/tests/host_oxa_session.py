@@ -73,6 +73,22 @@ class Provider(BaseHTTPRequestHandler):
             elif last["role"] == "user" and last["content"].splitlines()[0] == "read both files":
                 delta = self.tool("read-batch", "read_many", {"paths": ["fixture.txt", "second.txt"]})
                 finish = "tool_calls"
+            elif last["role"] == "user" and last["content"].splitlines()[0] == "capture long log":
+                delta = self.tool("capture-log", "read", {"path": "long-log.txt", "offset": 1})
+                finish = "tool_calls"
+            elif last["role"] == "user" and last["content"].startswith("Stop working on the task now."):
+                original = next(message for message in messages if message.get("tool_call_id") == "capture-log")
+                assert "Historical build event 041 " in original["content"], original
+                delta = {"role": "assistant", "content": "The earlier build log has been captured."}
+                finish = "stop"
+            elif last["role"] == "user" and last["content"].splitlines()[0] == "recover compacted log":
+                saved = next(message["content"] for message in messages if message.get("tool_call_id") == "capture-log")
+                marker, separator, saved_path = saved.partition("Use the read tool to open the recorded output at ")
+                assert separator and marker.startswith("[output elided at compaction:"), saved
+                delta = self.tool("recover-log", "read", {
+                    "path": saved_path.removesuffix(".]"), "offset": 42, "limit": 1,
+                })
+                finish = "tool_calls"
             elif last["role"] == "user" and last["content"].splitlines()[0] == "edit both files":
                 args = {"files": [
                     {"path": "fixture.txt", "edits": [{"oldText": "sandbox tool fixture", "newText": "ready"}]},
@@ -131,6 +147,8 @@ class Provider(BaseHTTPRequestHandler):
                     assert "verified write" in last["content"], last
                 if last.get("tool_call_id") == "read-batch":
                     assert "sandbox tool fixture" in last["content"] and "second fixture" in last["content"], last
+                if last.get("tool_call_id") == "recover-log":
+                    assert last["content"].startswith("Historical build event 041 recorded for this session."), last
                 if last.get("tool_call_id") == "workspace-check":
                     assert "checks passed" in last["content"], last
                 if last.get("tool_call_id") == "bad-batch":
@@ -585,6 +603,34 @@ reasoning_mandatory = true
         assert result["type"] == "agent_settled", result
         assert result["result"]["outcome"] == "blocked", result
         assert result["result"]["error_class"] == "budget_exhausted", result
+    finally:
+        child.close()
+
+    # Leave room for the manual cut to keep the long result in its recent tail.
+    config.write_text(config.read_text() + "\ncontext_window = 65536\n")
+    (state / "settings.json").write_text(json.dumps({
+        "compaction": {"keepRecentTokens": 3000},
+        "oxa": {"toolOutputCap": 16384},
+    }))
+    log = project / "long-log.txt"
+    log.write_text("".join(f"Historical build event {index:03d} recorded for this session.\n" for index in range(46)))
+    launch.update(sessionId="fixture-compact-log", resume=False)
+    child = start()
+    try:
+        turn(child, "earlier task", "before_long_log")
+        turn(child, "historical context " * 100 + "end", "pad_history")
+        turn(child, "capture long log", "capture_log", ("read",))
+        child.send({"id": "compact-log", "type": "compact"})
+        compacted = child.receive(lambda event: event.get("id") == "compact-log")
+        assert compacted["success"], (compacted, list(provider.errors.queue))
+        provider.requests.get_nowait()
+    finally:
+        child.close()
+    log.write_text("The current log has changed.\n")
+    launch["resume"] = True
+    child = start()
+    try:
+        turn(child, "recover compacted log", "recover_log", ("read",))
     finally:
         child.close()
 
