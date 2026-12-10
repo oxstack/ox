@@ -574,26 +574,6 @@ impl Access {
 /// client from this release asks; an older one has to be updated.
 pub(crate) const UPDATE_CLIENT: &str = "This host sends compressed sessions, which this version of OX does not read. Update OX on this device, then reconnect.";
 
-/// Compress one host frame as one message. A long frame is compressed a step
-/// at a time so other connections on this single-threaded server keep moving.
-async fn compress(
-    compressor: &mut crate::stream_compression::Compressor,
-    parts: &[&[u8]],
-) -> io::Result<Vec<u8>> {
-    use crate::stream_compression::STEP_BYTES;
-    let mut out = Vec::new();
-    for part in parts {
-        for step in part.chunks(STEP_BYTES) {
-            compressor.write(step, &mut out)?;
-            if step.len() == STEP_BYTES {
-                tokio::task::yield_now().await;
-            }
-        }
-    }
-    compressor.flush(&mut out)?;
-    Ok(out)
-}
-
 /// Every message to the device is the next piece of one zstd stream. It
 /// decodes to the local adapter's stream: newline-ended JSON frames, and
 /// history frames in [`history_stream`](ox_desk_core::host_protocol::history_stream) blocks.
@@ -678,13 +658,13 @@ pub(crate) async fn session(app: App, id: String, mut ws: WebSocket, compressed:
                     HostOutput::HistoryBlock(bytes) => {
                         let marker: &[u8] = if in_history { &[] } else { &[history_stream::MARKER] };
                         in_history = bytes.len() == BLOCK_BYTES;
-                        compress(&mut compressor, &[marker, &(bytes.len() as u32).to_be_bytes(), &bytes]).await
+                        compressor.message_in_steps(&[marker, &(bytes.len() as u32).to_be_bytes(), &bytes]).await
                     }
                     HostOutput::Line(bytes) => {
                         let Ok(declare)=access.host(&app,&bytes) else{break};
                         if let Some(declare)=declare
                             && (!app.state.lock().unwrap().alive(&id) || !matches!(timeout(Duration::from_secs(5),write(&mut w,&declare)).await,Ok(Ok(())))){break}
-                        compress(&mut compressor, &[&bytes, b"\n"]).await
+                        compressor.message_in_steps(&[&bytes, b"\n"]).await
                     }
                 };
                 let Ok(compressed)=compressed else{break};

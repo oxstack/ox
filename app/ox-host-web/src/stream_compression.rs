@@ -13,17 +13,21 @@ use zstd::stream::raw::{DParameter, Decoder, InBuffer, Operation, OutBuffer};
 /// it compresses, and refuses a client that does not ask.
 pub(crate) const HEADER: &str = "x-ox-compression";
 pub(crate) const ZSTD: &str = "zstd";
-/// A 4 MiB window. On a captured 4.8 MB snapshot with 6 minutes of deltas it
-/// gave 646 KB, against 717 KB with 2 MiB and 629 KB with 8 MiB, and it is
-/// the most either end keeps per socket.
-const WINDOW_LOG: u32 = 22;
-/// zstd's default level. Level 1 gave 900 KB on the same capture.
+/// A 1 MiB window. On frames captured from a real host it kept nearly all of
+/// what a 4 MiB window gave: 184 KB against 183 KB for six minutes of live
+/// deltas, 127 KB for both on 10.9 MB of terminal viewports, and 588 KB
+/// against 491 KB for a 4.8 MB snapshot. Measured after the first message at
+/// level 3, the host's compressor then holds 2.6 MB per socket (5.8 MB with a
+/// 4 MiB window) and the device's decompressor 1.5 MB (4.7 MB).
+const WINDOW_LOG: u32 = 20;
+/// zstd's default level. Level 1 compressed a snapshot with six minutes of
+/// deltas to 900 KB, level 3 to 646 KB, at about the same speed.
 #[cfg(any(feature = "server", test))]
 const LEVEL: i32 = 3;
-/// How much input one step compresses before the bridge lets other
-/// connections run. The session host's remote server is single-threaded.
-#[cfg(any(feature = "server", test))]
-pub(crate) const STEP_BYTES: usize = 256 * 1024;
+/// How much input one step compresses before other connections may run. The
+/// host's remote server is single-threaded.
+#[cfg(feature = "server")]
+const STEP_BYTES: usize = 256 * 1024;
 const SCRATCH_BYTES: usize = 64 * 1024;
 /// What the decoder asks for next at a block boundary inside a frame.
 const BLOCK_HEADER_BYTES: usize = 3;
@@ -78,6 +82,23 @@ impl Compressor {
         self.flush(&mut out)?;
         Ok(out)
     }
+
+    /// One whole message made of `parts`, compressed a step at a time so a
+    /// long one does not hold up the other connections on the server.
+    #[cfg(feature = "server")]
+    pub(crate) async fn message_in_steps(&mut self, parts: &[&[u8]]) -> io::Result<Vec<u8>> {
+        let mut out = Vec::new();
+        for part in parts {
+            for step in part.chunks(STEP_BYTES) {
+                self.write(step, &mut out)?;
+                if step.len() == STEP_BYTES {
+                    tokio::task::yield_now().await;
+                }
+            }
+        }
+        self.flush(&mut out)?;
+        Ok(out)
+    }
 }
 
 pub(crate) struct Decompressor {
@@ -116,7 +137,9 @@ impl Decompressor {
             // could produce from the input so far.
             if input.pos() == input.src.len() && written < self.scratch.len() {
                 // The sender flushed, so the next thing the decoder expects
-                // is a block header. Anything else is a cut message.
+                // is a block header. Anything else is a message cut inside a
+                // block. A cut exactly between two blocks is not detected
+                // here; WebSocket messages arrive whole.
                 if hint != BLOCK_HEADER_BYTES {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -174,7 +197,7 @@ mod tests {
     }
 
     #[test]
-    fn damaged_or_cut_input_is_an_error() {
+    fn damaged_input_or_a_message_cut_inside_a_block_is_an_error() {
         let mut compressor = Compressor::new().unwrap();
         let text = noise(20_000);
         let first = compressor.message(&text).unwrap();

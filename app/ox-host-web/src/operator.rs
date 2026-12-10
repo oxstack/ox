@@ -993,7 +993,7 @@ async fn attach(
                 if frame.len() > MAX_OUTPUT_BYTES || !allowed(app, grant) {
                     break;
                 }
-                let Ok(frame) = stream.message(&frame) else { break };
+                let Ok(frame) = stream.message_in_steps(&[&frame]).await else { break };
                 if frame.len() > MAX_OUTPUT_BYTES {
                     break;
                 }
