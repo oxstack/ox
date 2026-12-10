@@ -784,6 +784,7 @@ impl Engine {
                     break;
                 }
                 Some(Message::Stop) => {
+                    self.replacement = None;
                     crate::handover::record(&self.state_dir, "stop", self.running_turns())?;
                     break;
                 }
@@ -6732,6 +6733,18 @@ mod tests {
                 codex_home: None,
                 stock_clients: None,
             }
+        }
+        #[test]
+        fn an_explicit_stop_during_forced_retirement_keeps_the_host_stopped() {
+            let root = tempfile::tempdir().unwrap();
+            let (tx, rx) = std::sync::mpsc::sync_channel(8);
+            let mut engine = Engine::open(config(root.path()), root.path(), tx.clone()).unwrap();
+            let _busy = engine.terminals.enter_starting().unwrap();
+            tx.send(Message::Replace("/unused".into(), None)).unwrap();
+            tx.send(Message::Stop).unwrap();
+            engine.serve(rx).unwrap();
+            assert!(engine.replacement.is_none());
+            assert_eq!(crate::handover::peek(root.path()).unwrap().reason, "stop");
         }
         fn view(scope: &Scope, id: &str, status: &str, access: &str) -> wire::SessionView {
             let row = ThreadRow {
