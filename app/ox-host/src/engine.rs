@@ -1382,6 +1382,20 @@ impl Engine {
                     );
                 }
                 let action = match action {
+                    Action::ReadItems(thread, before) if approval.is_none() => {
+                        if let Some(changes) = self.read_items(&scope, &thread, before) {
+                            let cursor = self.replay.cursor.clone();
+                            self.reply(
+                                id,
+                                Server::Delta {
+                                    cursor,
+                                    scope,
+                                    changes,
+                                },
+                            )?;
+                        }
+                        return self.reply(id, Server::Ack { id: key });
+                    }
                     Action::MoveSession(start) if approval.is_none() => {
                         if self.draining.is_some() || self.update_reserved() {
                             return self.reply(id, fail(crate::handover::REFUSAL.into()));
@@ -1981,6 +1995,33 @@ impl Engine {
             }
         }
     }
+    /// What one client asked for of a thread the host holds: its tail, or the page
+    /// before the client's first item. The tail again when that item is gone.
+    fn read_items(
+        &self,
+        scope: &Scope,
+        thread: &str,
+        before: Option<(String, String)>,
+    ) -> Option<Vec<Change>> {
+        let state = self
+            .running
+            .get(scope)
+            .map(|live| &live.state)
+            .or_else(|| self.cold.get(scope))?;
+        let timeline = state.transcripts.get(thread)?;
+        let page = before.and_then(|(turn, item)| wire::slim::page_before(timeline, &turn, &item));
+        Some(vec![match page {
+            Some((items, hidden)) => Change::Older {
+                thread: thread.to_owned(),
+                items,
+                hidden,
+            },
+            None => Change::Transcript {
+                thread: thread.to_owned(),
+                timeline: wire::slim::tail(timeline),
+            },
+        }])
+    }
     fn subscribe(
         &mut self,
         id: u64,
@@ -2039,7 +2080,7 @@ impl Engine {
                 Some(wanted) => wanted == *s,
                 None => true,
             })
-            .map(|(_, s)| s.clone())
+            .map(|(_, s)| s.without_transcripts())
             .collect();
         self.reply(
             id,
@@ -4852,50 +4893,17 @@ impl Engine {
                 });
             }
         }
-        // A client on an older protocol version gets whole items, whole timelines, or
-        // full `TimelineState` (with `reviews`) instead. The translation reads the
-        // scope's state, which already holds these changes.
-        let min_version = wire::min_version_for_changes(&changes);
-        let mut translated: Vec<(u32, crate::transport::Packet)> = Vec::new();
-        if min_version > wire::MIN_VERSION
-            && let Some(live) = self.running.get(scope)
-        {
-            for c in self.clients.values() {
-                if let Some(version) = c.version
-                    && version < min_version
-                    && !translated.iter().any(|(v, _)| *v == version)
-                    && let Some(downgraded) =
-                        wire::changes_for_version(&changes, &live.state, version)
-                {
-                    translated.push((
-                        version,
-                        encode(&Server::Delta {
-                            cursor: self.replay.cursor.clone(),
-                            scope: scope.clone(),
-                            changes: downgraded,
-                        })?,
-                    ));
-                }
-            }
-        }
+        // Items go out slim, and a whole timeline as its tail.
+        let mut changes = changes;
+        changes.iter_mut().for_each(wire::slim::wire);
         let packet = encode(&Server::Delta {
             cursor: self.replay.cursor.clone(),
             scope: scope.clone(),
             changes,
         })?;
-        self.replay
-            .append(scope.clone(), packet.clone(), min_version);
+        self.replay.append(scope.clone(), packet.clone());
         let what = format!("{} {}", scope.project.display(), scope.route.label());
         self.clients.retain(|_, c| {
-            let packet = c
-                .version
-                .and_then(|version| {
-                    translated
-                        .iter()
-                        .find(|(v, _)| *v == version)
-                        .map(|(_, packet)| packet)
-                })
-                .unwrap_or(&packet);
             !c.supports_scope(scope)
                 || match c.subscription.as_ref() {
                     Some(Some(s)) if s == scope => c.peer.send_for(packet.clone(), &what),
@@ -5936,8 +5944,7 @@ mod tests {
     }
 
     #[test]
-    fn v1_subscriptions_keep_codex_and_claude_across_antigravity_activity() {
-        use ox_desk_core::runtime::Runtime;
+    fn a_client_reads_the_items_of_the_thread_it_opens_and_pages_back() {
         let root = tempfile::tempdir().unwrap();
         let config = RuntimeConfig {
             ox: "/usr/bin/false".into(),
@@ -5949,80 +5956,185 @@ mod tests {
         };
         let (tx, _rx) = std::sync::mpsc::sync_channel(8);
         let mut engine = Engine::open(config, root.path(), tx).unwrap();
-        let mut listeners = vec![];
-        for (id, version) in [(1, 1), (2, wire::VERSION)] {
-            let (peer, frames) = crate::transport::test_peer();
-            engine.clients.insert(
-                id,
-                ClientState {
-                    update_lease: None,
-                    peer,
-                    version: None,
-                    prepared: None,
-                    subscription: None,
-                    catalog: false,
-                    watch_resources: false,
-                    terminal: false,
-                    surface: None,
+        let scope = Scope {
+            project: root.path().canonicalize().unwrap(),
+            route: ox_desk_core::runtime::Route::CODEX_SUBSCRIPTION,
+        };
+        let item = |n: usize| wire::TimelineItem {
+            turn: "turn".into(),
+            id: format!("tool-{n}"),
+            role: "tool".into(),
+            text: format!("make\nbuilt {n}"),
+            revision: 1,
+            detail: json!({"item":{"CommandExecution":{"command":"make","status":"completed",
+                "aggregated_output":format!("built {n}"),"exit_code":0}},
+                "output":format!("built {n}"),"status":"completed","exit":0}),
+        };
+        let items: Vec<_> = (0..150).map(item).collect();
+        engine.cold.insert(
+            scope.clone(),
+            ScopeState {
+                scope: scope.clone(),
+                connection: "ready".into(),
+                capabilities: vec![],
+                sessions: vec![],
+                asks: vec![],
+                transcripts: [(
+                    "lead".to_owned(),
+                    wire::Timeline {
+                        items: items.clone(),
+                        detail: json!({"ready": true, "older": false}),
+                        ..Default::default()
+                    },
+                )]
+                .into(),
+                detail: json!({}),
+                synced: Default::default(),
+            },
+        );
+        let (peer, frames) = crate::transport::test_peer();
+        engine.clients.insert(
+            1,
+            ClientState {
+                update_lease: None,
+                peer,
+                version: None,
+                prepared: None,
+                subscription: None,
+                catalog: false,
+                watch_resources: false,
+                terminal: false,
+                surface: None,
+            },
+        );
+        let next = || serde_json::from_slice::<Server>(&frames.try_recv().unwrap()).unwrap();
+        engine
+            .request(
+                1,
+                Client::Hello {
+                    version: wire::VERSION,
                 },
-            );
-            engine.request(id, Client::Hello { version }).unwrap();
-            let hello = serde_json::from_slice::<Server>(&frames.try_recv().unwrap()).unwrap();
-            assert!(matches!(hello, Server::Hello { version: got, .. } if got == version));
+            )
+            .unwrap();
+        assert!(matches!(next(), Server::Hello { .. }));
+        let subscribe = Client::Subscribe {
+            scope: None,
+            after: None,
+            terminal: false,
+        };
+        engine.request(1, subscribe).unwrap();
+        let Server::Snapshot { scopes, .. } = next() else {
+            panic!("expected a snapshot")
+        };
+        assert!(
+            scopes.iter().all(|state| state.transcripts.is_empty()),
+            "{scopes:?}"
+        );
+        let mut read = |key: &str, before: Option<(String, String)>| {
             engine
                 .request(
-                    id,
-                    Client::Subscribe {
-                        scope: None,
-                        after: None,
-                        terminal: false,
+                    1,
+                    Client::Act {
+                        id: key.into(),
+                        scope: scope.clone(),
+                        action: Action::ReadItems("lead".into(), before),
+                        approval: None,
                     },
                 )
                 .unwrap();
-            let snapshot = serde_json::from_slice::<Server>(&frames.try_recv().unwrap()).unwrap();
-            let Server::Snapshot { cursor, .. } = snapshot else {
-                panic!("expected snapshot")
+            let Server::Delta { changes, .. } = next() else {
+                panic!("expected the items")
             };
-            listeners.push((id, cursor, frames));
-        }
-        for runtime in [Runtime::Codex, Runtime::Antigravity, Runtime::Claude] {
-            let scope = Scope {
-                project: root.path().into(),
-                route: runtime.route(None),
-            };
-            engine.broadcast(&scope, vec![]).unwrap();
-        }
-        for (id, cursor, frames) in listeners {
-            let expected = if id == 1 {
-                vec![Runtime::Codex, Runtime::Claude]
-            } else {
-                vec![Runtime::Codex, Runtime::Antigravity, Runtime::Claude]
-            };
-            let received = || {
-                frames
-                    .try_iter()
-                    .map(|packet| {
-                        let frame = serde_json::from_slice::<Server>(&packet).unwrap();
-                        let Server::Delta { scope, .. } = frame else {
-                            panic!("expected delta")
-                        };
-                        scope.route.runtime
-                    })
-                    .collect::<Vec<_>>()
-            };
-            assert_eq!(received(), expected);
-            engine
-                .request(
-                    id,
-                    Client::Subscribe {
-                        scope: None,
-                        after: Some(cursor),
-                        terminal: false,
-                    },
-                )
-                .unwrap();
-            assert_eq!(received(), expected);
-        }
+            assert!(matches!(next(), Server::Ack { id } if id == key));
+            changes
+        };
+        let opened = read("open", None);
+        let [Change::Transcript { timeline, .. }] = opened.as_slice() else {
+            panic!("expected the thread's tail")
+        };
+        assert_eq!(timeline.hidden, 50);
+        assert_eq!(timeline.items.len(), wire::TAIL_ITEMS);
+        assert_eq!(timeline.items[0].id, "tool-50");
+        // Each item's content once: no text beside the command, no output beside its own.
+        assert!(
+            timeline
+                .items
+                .iter()
+                .all(|i| i.text.is_empty() && i.detail.get("output").is_none())
+        );
+        let mut restored = timeline.items[0].clone();
+        restored.restore();
+        assert_eq!(restored, items[50]);
+        let before = Some(("turn".to_owned(), "tool-50".to_owned()));
+        let older = read("older", before);
+        let [
+            Change::Older {
+                items: page,
+                hidden: 0,
+                ..
+            },
+        ] = older.as_slice()
+        else {
+            panic!("expected the page before")
+        };
+        assert_eq!(page.len(), 50);
+        assert_eq!(page[0].id, "tool-0");
+        // A live change goes out slim as well.
+        engine
+            .broadcast(
+                &scope,
+                vec![Change::Items {
+                    thread: "lead".into(),
+                    items: vec![item(150)],
+                }],
+            )
+            .unwrap();
+        let Server::Delta { changes, .. } = next() else {
+            panic!("expected a delta")
+        };
+        assert!(matches!(changes.as_slice(), [Change::Items { items, .. }]
+            if items[0].text.is_empty() && items[0].detail.get("output").is_none()));
+    }
+
+    #[test]
+    fn a_client_from_before_the_slim_timeline_is_told_to_update() {
+        let root = tempfile::tempdir().unwrap();
+        let config = RuntimeConfig {
+            ox: "/usr/bin/false".into(),
+            path: "/bin".into(),
+            desktop: root.path().into(),
+            home: None,
+            codex_home: None,
+            stock_clients: None,
+        };
+        let (tx, _rx) = std::sync::mpsc::sync_channel(8);
+        let mut engine = Engine::open(config, root.path(), tx).unwrap();
+        let (peer, rx) = crate::transport::test_peer();
+        engine.clients.insert(
+            1,
+            ClientState {
+                update_lease: None,
+                peer,
+                version: None,
+                prepared: None,
+                subscription: None,
+                catalog: false,
+                watch_resources: false,
+                terminal: false,
+                surface: None,
+            },
+        );
+        // Such a client would read a snapshot without transcripts and slim items wrongly.
+        let old = wire::SLIM_ITEMS_VERSION - 1;
+        assert!(engine.request(1, Client::Hello { version: old }).is_err());
+        let refused: Server = serde_json::from_slice(&rx.try_recv().unwrap()).unwrap();
+        assert!(
+            matches!(&refused, Server::Error { id: None, message }
+                if *message == wire::version_mismatch(wire::VERSION, old)
+                    && message.contains("older than the session host")),
+            "{refused:?}"
+        );
+        assert!(engine.clients[&1].version.is_none());
     }
 
     #[test]

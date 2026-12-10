@@ -17,7 +17,7 @@ import tempfile
 from threading import Thread
 
 from host_fixture import session_host
-from host_stock_session import Client as SessionClient, ask, change
+from host_stock_session import PROTOCOL, Client as SessionClient, ask, change
 
 
 FIXTURES = Path(__file__).resolve().parents[1] / "ox-host/tests/fixtures"
@@ -33,7 +33,7 @@ LOCAL_MEMORY = "This pinned local-only fact must stay in OX."
 
 
 class Client(SessionClient):
-    def __init__(self, path, version=2):
+    def __init__(self, path, version=PROTOCOL):
         self.conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.conn.settimeout(25)
         self.conn.connect(path)
@@ -86,7 +86,7 @@ def scope(root, runtime):
 
 def snapshot(client, route):
     client.open(route)
-    return client.until(lambda frame: frame["type"] == "snapshot")["scopes"][0]
+    return client.with_transcripts(client.until(lambda frame: frame["type"] == "snapshot")["scopes"][0])
 
 
 def ready(client, route):
@@ -134,8 +134,6 @@ def run(root, host, helper, log):
             closing(Client(env["OX_HOST_SOCKET"])) as target:
         routes = source.hello["routes"]
         assert [r for r in routes if r["runtime"] == "antigravity"] == [target_scope["route"]], routes
-        with closing(Client(env["OX_HOST_SOCKET"], version=1)) as legacy:
-            assert all(r["runtime"] != "antigravity" for r in legacy.hello["routes"]), legacy.hello
         ready(source, source_scope)
         ready(target, target_scope)
         source.act(source_scope, "source", {"send_text": [None, SOURCE_PLAN]})
@@ -242,7 +240,7 @@ def switch_yolo(root, host, helper, log):
     install_fixture(root, "agy", "antigravity-acp.py")
     route = scope(root, "antigravity")
     marker = root / "expect-yolo"
-    with session_host(root / "bin/ox-host", root, env, log), closing(Client(env["OX_HOST_SOCKET"], version=4)) as phone:
+    with session_host(root / "bin/ox-host", root, env, log), closing(Client(env["OX_HOST_SOCKET"])) as phone:
         ready(phone, route)
         phone.act(route, "start", {"send_text": [None, "Start permission mode test"]})
         session = response(phone, "start", {"opened"})["thread"]
@@ -298,7 +296,7 @@ def steer(root, host, helper, log):
     env = setup(root, host, helper)
     install_fixture(root, "agy", "antigravity-acp.py")
     route = scope(root, "antigravity")
-    with session_host(root / "bin/ox-host", root, env, log), closing(Client(env["OX_HOST_SOCKET"], version=4)) as phone:
+    with session_host(root / "bin/ox-host", root, env, log), closing(Client(env["OX_HOST_SOCKET"])) as phone:
         phone.send(type="surface", surface="phone")
         ready(phone, route)
         phone.act(route, "start", {"send_images": [None, "Start the steering test", [UPLOAD]]})
@@ -698,7 +696,7 @@ def tail_pagination_and_resume(root, host, helper, log):
     install_fixture(root, "agy", "antigravity-acp.py")
     route = scope(root, "antigravity")
     frames_path = root / "agy.jsonl"
-    with session_host(root / "bin/ox-host", root, env, log), closing(Client(env["OX_HOST_SOCKET"], version=4)) as phone:
+    with session_host(root / "bin/ox-host", root, env, log), closing(Client(env["OX_HOST_SOCKET"])) as phone:
         ready(phone, route)
         phone.act(route, "start", {"send_text": [None, "Start permission mode test"]})
         session = response(phone, "start", {"opened"})["thread"]

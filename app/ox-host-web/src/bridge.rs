@@ -503,6 +503,7 @@ impl Access {
                     | Action::NativeCommand(..)
                     | Action::ModelOptions(..)
                     | Action::LoadOlder(_)
+                    | Action::ReadItems(..)
                     | Action::MoreThreads
                     | Action::Stop(_)
                     | Action::EndSession(_)

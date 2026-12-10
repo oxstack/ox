@@ -475,7 +475,39 @@ impl Store {
                 t.loading = true;
             }
         }
+        self.read_items(id);
         self.changed.transcript(id);
+    }
+    /// Ask the host for the thread's last items, unless they came already. The host
+    /// sends a thread's timeline to everyone only when it loads or replaces it.
+    fn read_items(&mut self, id: &str) {
+        if self.transcripts.get(id).is_some_and(|t| t.host_based) {
+            return;
+        }
+        if let Err(error) = self.forward(Action::ReadItems(id.to_owned(), None)) {
+            self.notice = Some(error.to_string());
+            self.changed.mark(Changed::NOTICE);
+        }
+    }
+    /// The thread's transcript, once the host sent its timeline.
+    fn based(&mut self, thread: &str) -> Option<&mut Transcript> {
+        self.transcripts.get_mut(thread).filter(|t| t.host_based)
+    }
+    /// Ask the host for the page before the first item held, when it has items
+    /// this replica was not sent. `false` when the runtime has to load them.
+    pub(super) fn read_older_items(&mut self, id: &str) -> io::Result<bool> {
+        let Some(t) = self.transcripts.get_mut(id).filter(|t| t.host_hidden > 0) else {
+            return Ok(false);
+        };
+        if t.host_paging {
+            return Ok(true);
+        }
+        let before = t
+            .first_key()
+            .map(|key| (key.turn.clone(), key.item.clone()));
+        t.host_paging = true;
+        self.forward(Action::ReadItems(id.to_owned(), before))?;
+        Ok(true)
     }
     pub(crate) fn dispatch_remote(&mut self, action: Action) -> io::Result<Effect> {
         match action {
@@ -566,6 +598,8 @@ impl Store {
             }
             Action::DismissNotice => self.dismiss_notice(),
             Action::DismissError(id) => self.dismiss_error(&id),
+            // Items the host holds come from it; only the rest from the runtime.
+            Action::LoadOlder(ref id) if self.read_older_items(id)? => {}
             Action::InjectHandoff(..) => {
                 let id = self.forward_id(action)?;
                 self.remote_mut().await_new = Some(id);
@@ -908,8 +942,15 @@ impl Store {
             self.remote_mut().restore = Some((before.max(kept), None));
         }
         self.apply_change(Change::Asks { asks: s.asks })?;
+        // A host sends no transcripts in a snapshot: ask again for the one on screen.
         for (thread, timeline) in s.transcripts {
             self.apply_change(Change::Transcript { thread, timeline })?;
+        }
+        if let Some(id) = self.selected.clone()
+            && !self.transcripts.get(&id).is_some_and(|t| t.host_based)
+        {
+            self.mark_loading(&id);
+            self.read_items(&id);
         }
         Ok(())
     }
@@ -1069,6 +1110,8 @@ impl Store {
                     apply_item(t, item)?;
                 }
                 t.host_history_replaced(old_len);
+                t.host_based = true;
+                t.host_hidden = timeline.hidden;
                 apply_meta(t, timeline.detail);
                 if old_len > 0 {
                     self.changed.replace_transcript(&thread);
@@ -1076,16 +1119,32 @@ impl Store {
                     self.changed.transcript(&thread);
                 }
             }
+            // Until the host sent a thread's timeline, its changes would build a
+            // partial history: the timeline that comes holds them.
             Change::TimelineState { thread, detail } => {
-                apply_meta(self.transcripts.entry(thread.clone()).or_default(), detail);
-                self.changed.transcript(&thread);
+                if let Some(t) = self.based(&thread) {
+                    apply_meta(t, detail);
+                    self.changed.transcript(&thread);
+                }
             }
             Change::Items { thread, items } => {
-                let t = self.transcripts.entry(thread.clone()).or_default();
-                for item in items {
-                    apply_item(t, item)?;
+                if let Some(t) = self.based(&thread) {
+                    for item in items {
+                        apply_item(t, item)?;
+                    }
+                    self.changed.transcript(&thread);
                 }
-                self.changed.transcript(&thread);
+            }
+            Change::Revised { thread, items } => {
+                if let Some(t) = self.based(&thread) {
+                    for item in items {
+                        // An item this replica lacks lies before the tail it was sent.
+                        if t.host_hidden == 0 || t.holds(&item_key(&item)) {
+                            apply_item(t, item)?;
+                        }
+                    }
+                    self.changed.transcript(&thread);
+                }
             }
             Change::Append {
                 thread,
@@ -1095,14 +1154,41 @@ impl Store {
                 revision,
                 target,
             } => {
-                let t = self.transcripts.entry(thread.clone()).or_default();
-                t.apply_host_append(turn, id, target, text, revision);
-                self.changed.transcript(&thread);
+                if let Some(t) = self.based(&thread) {
+                    let key = crate::transcript::ItemKey {
+                        turn: turn.clone(),
+                        item: id.clone(),
+                    };
+                    if t.host_hidden == 0 || t.holds(&key) {
+                        t.apply_host_append(turn, id, target, text, revision);
+                        self.changed.transcript(&thread);
+                    }
+                }
             }
             Change::Earlier { thread, items } => {
-                let t = self.transcripts.entry(thread.clone()).or_default();
-                prepend_items(t, items)?;
-                self.changed.transcript(&thread);
+                if let Some(t) = self.based(&thread) {
+                    if t.host_hidden == 0 {
+                        prepend_items(t, items)?;
+                        self.changed.transcript(&thread);
+                    } else {
+                        // They go in front of items this replica was never sent.
+                        let (hidden, older) = (t.host_hidden + items.len(), t.host_older);
+                        t.set_host_older(hidden, older);
+                    }
+                }
+            }
+            Change::Older {
+                thread,
+                items,
+                hidden,
+            } => {
+                if let Some(t) = self.based(&thread) {
+                    prepend_items(t, items)?;
+                    let older = t.host_older;
+                    t.set_host_older(hidden, older);
+                    t.host_paging = false;
+                    self.changed.transcript(&thread);
+                }
             }
             Change::Retired { thread } => {
                 self.transcripts.remove(&thread);
@@ -1295,7 +1381,8 @@ pub(super) fn apply_meta(t: &mut Transcript, mut d: Value) {
     t.verified = t.ready;
     t.loading = d["loading"] == true;
     t.error = bits(&d["error"]);
-    t.cursor = (d["older"] == true).then(String::new);
+    let hidden = t.host_hidden;
+    t.set_host_older(hidden, d["older"] == true);
     t.access = bits(&d["access"]);
     match &mut d {
         Value::Object(map) => {
@@ -1323,9 +1410,16 @@ pub(super) fn prepend_items(t: &mut Transcript, items: Vec<TimelineItem>) -> io:
 }
 /// A host timeline item as the transcript holds it: its key, the item, the
 /// output kept beside a tool's item, and the host's revision.
+fn item_key(i: &TimelineItem) -> crate::transcript::ItemKey {
+    crate::transcript::ItemKey {
+        turn: i.turn.clone(),
+        item: i.id.clone(),
+    }
+}
 fn timeline_item(
     mut i: TimelineItem,
 ) -> io::Result<(crate::transcript::ItemKey, Item, Option<String>, u64)> {
+    i.restore_output();
     // The item is owned: move its parts out. A long history carries every tool
     // output here, and copying each tree before reading it doubles that work.
     // Only a tool row keeps its output beside the item. Elsewhere the detail is
@@ -1365,20 +1459,24 @@ pub(super) fn apply_item(t: &mut Transcript, i: TimelineItem) -> io::Result<()> 
 #[cfg(test)]
 pub(crate) mod tests_support {
     use super::*;
+    /// The thread as a client that asked the host for it holds it.
     pub(crate) fn client(state: &ScopeState, thread: &str) -> Transcript {
         let mut t = Transcript::default();
-        let timeline = state.transcripts[thread].clone();
+        let timeline = crate::host_protocol::slim::tail(&state.transcripts[thread]);
         for item in timeline.items {
             apply_item(&mut t, item).unwrap();
         }
+        t.host_based = true;
+        t.host_hidden = timeline.hidden;
         apply_meta(&mut t, timeline.detail);
         t
     }
-    /// Apply timeline changes as `Replica` does.
+    /// Apply timeline changes as they go on the wire, as `Replica` does.
     pub(crate) fn apply(t: &mut Transcript, changes: Vec<Change>) {
-        for change in changes {
+        for mut change in changes {
+            crate::host_protocol::slim::wire(&mut change);
             match change {
-                Change::Items { items, .. } => {
+                Change::Items { items, .. } | Change::Revised { items, .. } => {
                     for item in items {
                         apply_item(t, item).unwrap();
                     }
@@ -1758,6 +1856,8 @@ mod local_command_tests {
             .start_error_report("Diagnostic prompt".into())
             .unwrap();
         assert!(store.start_error_report("Duplicate".into()).is_err());
+        let (read, _) = received.try_recv().unwrap();
+        assert!(matches!(read, Action::ReadItems(..)));
         let (action, approval) = received.try_recv().unwrap();
         assert!(matches!(action, Action::SendText(None, text) if text == "Diagnostic prompt"));
         assert!(approval.is_none());
@@ -2402,6 +2502,9 @@ mod local_command_tests {
             "",
             "pending, not in the composer"
         );
+        // Selecting the thread asked the host for its items first.
+        let (_, read) = rx.try_recv().expect("the items were asked for");
+        assert!(matches!(read, Action::ReadItems(..)));
         let (id, action) = rx.try_recv().expect("send was queued on the transport");
         assert!(matches!(action, Action::SendImages(..)));
         let mut frame = serde_json::to_vec(&(id, action)).unwrap();

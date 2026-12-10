@@ -1606,8 +1606,8 @@ mod process_monitor_tests {
 
     #[test]
     fn adjacent_releases_exchange_hello_then_session_frames_on_the_selected_protocol() {
-        // The previous release used v1 and returned no stable ID. A future release
-        // selects our maximum and may advertise new capabilities and metadata.
+        // A host without a stable ID speaks our protocol. A future release selects
+        // our maximum and may advertise new capabilities and metadata.
         let hosts = [
             (
                 None,
@@ -1632,7 +1632,7 @@ mod process_monitor_tests {
                 let Client::Hello { version } = read(&mut input) else {
                     panic!("expected hello")
                 };
-                let maximum = if id.is_some() { VERSION + 1 } else { 1 };
+                let maximum = if id.is_some() { VERSION + 1 } else { VERSION };
                 writeln!(
                     host,
                     "{}",
@@ -1669,6 +1669,33 @@ mod process_monitor_tests {
     }
 
     #[test]
+    fn a_host_from_before_the_slim_timeline_is_named_for_restart() {
+        let (client, mut host) = UnixStream::pair().unwrap();
+        let old = ox_desk_core::host_protocol::SLIM_ITEMS_VERSION - 1;
+        let peer = thread::spawn(move || {
+            let mut line = String::new();
+            BufReader::new(host.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            writeln!(
+                host,
+                "{}",
+                serde_json::json!({"type":"hello","version":old,"routes":[],"projects":[],"capabilities":[]})
+            )
+            .unwrap();
+        });
+        let Err(error) = handshake_stream(client, None) else {
+            panic!("an older host was accepted");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        assert_eq!(
+            error.to_string(),
+            ox_desk_core::host_protocol::version_mismatch(old, VERSION)
+        );
+        peer.join().unwrap();
+    }
+
+    #[test]
     fn polls_reuse_the_handshake_and_reconnect_after_host_exit() {
         let root = tempfile::tempdir().unwrap();
         let paths = Paths {
@@ -1692,7 +1719,7 @@ mod process_monitor_tests {
                 ));
                 writeln!(
                     out,
-                    r#"{{"type":"hello","version":1,"capabilities":[],"routes":[],"projects":[]}}"#
+                    r#"{{"type":"hello","version":{VERSION},"capabilities":[],"routes":[],"projects":[]}}"#
                 )
                 .unwrap();
                 for _ in 0..polls {

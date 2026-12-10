@@ -31,7 +31,7 @@ import uuid
 
 from claude_stock_session import setup
 from host_fixture import session_host
-from host_stock_session import Client, change, ask
+from host_stock_session import PROTOCOL, Client, change, ask
 
 
 def hello(path):
@@ -40,7 +40,7 @@ def hello(path):
     client.conn.settimeout(25)
     client.conn.connect(path)
     client.input = client.conn.makefile("rb")
-    client.send(type="hello", version=1)
+    client.send(type="hello", version=PROTOCOL)
     frame = client.until(lambda f: f["type"] == "hello")
     return client, frame
 

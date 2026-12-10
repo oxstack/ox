@@ -85,7 +85,7 @@ class Provider(RuntimeProvider):
 
 class DesktopClient(Client):
     def __init__(self, endpoint):
-        super().__init__(endpoint, 3)
+        super().__init__(endpoint)
         self.send(type="surface", surface="desktop")
 
     def open(self, scope, cursor=None):
@@ -249,7 +249,7 @@ def exercise(root, host, ox, stock, provider, network):
                 assert idle_switches == route_worker_switches(local.pid)
             # A client that declared no surface and takes no terminal, as a paired
             # phone does through the bridge, lists the route and opens it.
-            with closing(Client(env["OX_HOST_SOCKET"], 3)) as paired:
+            with closing(Client(env["OX_HOST_SOCKET"])) as paired:
                 assert route["route"] in paired.hello["routes"], paired.hello
                 assert "worker_runtime_opencode" in paired.hello["capabilities"], paired.hello
                 paired.send(type="discover", id="phone-projects", projects="list")
@@ -267,13 +267,6 @@ def exercise(root, host, ox, stock, provider, network):
                     "attach_image",
                     "mention",
                 ]
-            with closing(Client(env["OX_HOST_SOCKET"], 2)) as legacy:
-                assert "local_opencode_available" not in legacy.hello["capabilities"], legacy.hello
-                legacy.open(None)
-                old = legacy.until(lambda frame: frame["type"] == "snapshot")
-                assert all(s["scope"]["route"]["runtime"] != "opencode" for s in old["scopes"]), old
-                legacy.open(route)
-                assert "protocol version" in legacy.until(lambda frame: frame["type"] == "error")["message"]
 
             client.act(route, "new", {"send_text": [None, "reconnect"]})
             opened = response(client, "new", {"opened"})

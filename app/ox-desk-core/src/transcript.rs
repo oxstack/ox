@@ -101,6 +101,15 @@ pub struct Transcript {
     pub(crate) loaded_updated: i64,
     pub(crate) before_resume: Vec<crate::codex::activity::Activity>,
     items: std::sync::Mutex<ItemLog>,
+    /// On a replica: the host sent this thread's items (a timeline), so changes to
+    /// them apply. Until then they are ignored: they would build a partial history.
+    pub(crate) host_based: bool,
+    /// On a replica: how many items the host holds before the first one here.
+    pub(crate) host_hidden: usize,
+    /// On a replica: the page before the first item was asked for and has not come.
+    pub(crate) host_paging: bool,
+    /// On a replica: the host can load older history from the runtime.
+    pub(crate) host_older: bool,
 }
 
 /// Which items changed since a reader last compared its copy, so that a streamed
@@ -172,6 +181,27 @@ impl Transcript {
     }
     pub fn row(&self, ix: usize) -> Option<&Row> {
         self.order.get(ix)
+    }
+    /// The key of the first item held.
+    pub(crate) fn first_key(&self) -> Option<&ItemKey> {
+        match self.order.front()? {
+            Row::Message(key) => Some(key),
+            Row::Tools(group) => group.front(),
+        }
+    }
+    pub(crate) fn holds(&self, key: &ItemKey) -> bool {
+        self.entries.contains_key(key)
+    }
+    /// On a replica, the older cursor: one per page the host still holds before the
+    /// first item here, so a reader sees each page arrive, then the host's own.
+    pub(crate) fn set_host_older(&mut self, hidden: usize, older: bool) {
+        self.host_hidden = hidden;
+        self.host_older = older;
+        self.cursor = if hidden > 0 {
+            Some(format!("ox:host-items:{hidden}"))
+        } else {
+            older.then(String::new)
+        };
     }
     /// Anchor a finished turn's review to its final visible row, even if that
     /// row is a tool group. No additional virtual list row is needed.

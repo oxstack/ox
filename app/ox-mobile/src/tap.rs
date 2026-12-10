@@ -1036,7 +1036,7 @@ mod tests {
             .unwrap();
         assert_eq!(store.selected(), Some("thread"));
         assert!(
-            matches!(forwarded.lock().unwrap().as_slice(), [Action::SelectThread(id)] if id == "thread")
+            matches!(forwarded.lock().unwrap().as_slice(), [Action::SelectThread(id), Action::ReadItems(read, None)] if id == "thread" && read == id)
         );
     }
 
