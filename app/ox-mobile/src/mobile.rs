@@ -2432,6 +2432,7 @@ impl Mobile {
                         app.handoff_brokers.clear();
                         app.inline_terminals.clear();
                         let _ = DraftStorage::reset_all();
+                        crate::launch_cache::clear_all();
                         app.drafts.clear();
                         app.hosts.clear();
                         app.pairing = None;
@@ -2974,6 +2975,7 @@ impl Mobile {
             self.invitation_pending
                 .arm(target, self.origin.clone(), binding, self.pairing_epoch);
         }
+        self.open_saved_home(window, cx);
         self.refresh_projects(window, cx);
         #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
         self.tap.host_changed(&alert_pairing);
@@ -3554,11 +3556,14 @@ impl Mobile {
                 match result {
                     Ok(mut directory) => {
                         // A listing older than an edit this phone already saw
-                        // keeps the newer projects.
-                        if !crate::defined_projects::is_current(
-                            app.directory.projects_revision,
-                            directory.projects_revision,
-                        ) {
+                        // keeps the newer projects. A saved copy from the
+                        // last visit is no such edit.
+                        if !app.shows_saved_directory()
+                            && !crate::defined_projects::is_current(
+                                app.directory.projects_revision,
+                                directory.projects_revision,
+                            )
+                        {
                             directory.defined = app.directory.defined.take();
                             directory.projects_error = app.directory.projects_error.take();
                             directory.projects_revision = app.directory.projects_revision;
@@ -3566,8 +3571,14 @@ impl Mobile {
                         }
                         app.directory = directory;
                         app.projects_loaded(window, cx);
+                        app.directory_arrived(cx);
                     }
-                    Err(error) => app.failure(error, cx),
+                    Err(error) => {
+                        if error.kind() == io::ErrorKind::PermissionDenied {
+                            app.forget_saved_home();
+                        }
+                        app.failure(error, cx)
+                    }
                 }
                 let invitation = app.invitation_pending.after_directory(
                     app.busy,
@@ -5884,6 +5895,7 @@ impl Mobile {
                         app.inline_terminals.retain(|key, _| key.pairing != removed);
                         app.drafts.retain(|key, _| key.pairing != removed);
                         let _ = DraftStorage::clear_pairing(&removed);
+                        crate::launch_cache::clear_pairing(&removed);
                         app.hosts.retain(|host| host.pairing != removed);
                         app.client = None;
                         app.origin.clear();

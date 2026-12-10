@@ -128,6 +128,7 @@ pub(crate) fn hosts() -> io::Result<Vec<PairedHost>> {
 pub(crate) fn remove_tailscale(pairing: &str) -> io::Result<()> {
     crate::credentials::remove_tailscale(pairing)?;
     let _ = crate::drafts::DraftStorage::clear_pairing(pairing);
+    crate::launch_cache::clear_pairing(pairing);
     if let Ok(dir) = crate::storage::directory() {
         crate::handoff_history::prune_for_pairing(&dir, pairing);
     }
@@ -255,6 +256,9 @@ pub(crate) fn reset() -> io::Result<bool> {
     if removed && let Ok(dir) = crate::storage::directory() {
         crate::handoff_history::clear_all(&dir);
     }
+    if removed {
+        crate::launch_cache::clear_all();
+    }
     Ok(removed)
 }
 
@@ -263,6 +267,7 @@ pub(crate) fn discard_damaged(damaged: DamagedPairing) -> io::Result<bool> {
     let removed = crate::credentials::discard_damaged(&damaged.pairing, &damaged.identity)?;
     if removed {
         let _ = crate::drafts::DraftStorage::clear_pairing(&damaged.pairing);
+        crate::launch_cache::clear_pairing(&damaged.pairing);
         if let Ok(dir) = crate::storage::directory() {
             crate::handoff_history::prune_for_pairing(&dir, &damaged.pairing);
         }
@@ -331,6 +336,7 @@ pub(crate) fn remove(
 ) -> io::Result<(Option<String>, Option<String>)> {
     let revoked = client::runtime().and_then(|runtime| runtime.block_on(client.revoke_self()));
     let next = crate::credentials::remove(&pairing)?;
+    crate::launch_cache::clear_pairing(&pairing);
     if let Ok(dir) = crate::storage::directory() {
         crate::handoff_history::prune_for_pairing(&dir, &pairing);
     }
