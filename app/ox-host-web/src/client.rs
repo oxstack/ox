@@ -1077,13 +1077,16 @@ impl PairedClient {
             Ok(socket) => socket,
             Err(error) => {
                 // A challenge the host issued but nobody used is the next one's.
-                *self.spare_terminal.lock().unwrap() = nonce;
+                if nonce.is_some() {
+                    *self.spare_terminal.lock().unwrap() = nonce;
+                }
                 return Err(error);
             }
         };
         Ok(PreparedTerminal {
             socket: Some(socket),
             review,
+            request,
             spare: self.spare_terminal.clone(),
             nonce,
         })
@@ -1164,19 +1167,37 @@ impl ReadySocket {
 pub struct PreparedTerminal {
     socket: Option<ReadySocket>,
     review: bool,
+    /// The signed request, to sign again when its challenge got old.
+    request: String,
     spare: std::sync::Arc<std::sync::Mutex<Option<(String, std::time::Instant)>>>,
     nonce: Option<(String, std::time::Instant)>,
 }
 impl PreparedTerminal {
     /// Send the request: the host starts or attaches the terminal now.
     pub async fn open(mut self) -> io::Result<Operator> {
-        self.nonce = None;
-        let socket = self
+        let issued = self.nonce.take().map(|(_, issued)| issued);
+        let mut socket = self
             .socket
             .take()
             .expect("a prepared terminal has its socket");
+        // A challenge the host may forget before the request reaches it is
+        // replaced: the host would close the socket without a word.
+        if issued.is_none_or(|issued| issued.elapsed() >= SPARE_CHALLENGE) {
+            let nonce = socket.client.challenge("terminal").await?;
+            let proof = socket.client.sign(&nonce, Some(&self.request))?;
+            socket.first = json!({"proof":proof,"request":self.request});
+        }
         let (input, events) = terminal_channels(socket.send().await?);
         Ok(Operator::with_review(input, events, self.review))
+    }
+}
+#[cfg(test)]
+impl PreparedTerminal {
+    /// Tests: make its challenge `by` older.
+    pub(crate) fn age(&mut self, by: Duration) {
+        if let Some((_, issued)) = &mut self.nonce {
+            *issued -= by;
+        }
     }
 }
 impl Drop for PreparedTerminal {

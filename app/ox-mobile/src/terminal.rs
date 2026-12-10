@@ -431,54 +431,54 @@ impl Terminal {
                 // The list and the new terminal's socket and signed request
                 // are fetched together. Nothing starts on the host until the
                 // request is sent, which happens only when there is nothing
-                // to choose from.
+                // to choose from, and from a separate step: closing or
+                // reopening this screen drops this task, so a terminal
+                // prepared meanwhile is never opened.
                 let target = request.clone();
                 let (available, prepared) = executor
                     .spawn(async move {
-                        let runtime = match ox_host_web::client::runtime() {
-                            Ok(runtime) => runtime,
-                            Err(e) => return (Err(e), None),
-                        };
+                        let runtime = ox_host_web::client::runtime()?;
                         let listing = runtime.spawn({
                             let client = client.clone();
                             async move { client.list_terminals().await }
                         });
                         let prepared =
-                            runtime.block_on(client.prepare_terminal(request.clone(), Some(theme)));
+                            runtime.block_on(client.prepare_terminal(request, Some(theme)));
                         let available = runtime
                             .block_on(listing)
                             .map_err(io::Error::other)
                             .and_then(|listed| listed);
-                        let available = available.map(|sessions| {
-                            sessions
-                                .into_iter()
-                                .filter(|session| {
-                                    matches!(target, OpenTerminal::HostShell)
-                                        || session.matches(&target)
-                                })
-                                .collect::<Vec<_>>()
-                        });
-                        if available.as_ref().is_ok_and(|a| !a.is_empty()) {
-                            return (available, None);
-                        }
-                        let opened = match prepared {
-                            Ok(prepared) => runtime.block_on(prepared.open()),
-                            Err(e) => Err(e),
-                        };
-                        (available, Some(opened))
+                        io::Result::Ok((available, prepared))
                     })
-                    .await;
+                    .await
+                    .unwrap_or_else(|e| (Err(io::Error::other(e.to_string())), Err(e)));
+                let available = available.map(|sessions| {
+                    sessions
+                        .into_iter()
+                        .filter(|session| {
+                            matches!(target, OpenTerminal::HostShell) || session.matches(&target)
+                        })
+                        .collect::<Vec<_>>()
+                });
+                if let Ok(available) = available
+                    && !available.is_empty()
+                {
+                    let _ = this.update_in(cx, |terminal, _, cx| {
+                        terminal.available = available;
+                        terminal.phase = Phase::Choosing;
+                        cx.notify();
+                    });
+                    return;
+                }
                 match prepared {
-                    Some(opened) => opened,
-                    None => {
-                        let available = available.unwrap_or_default();
-                        let _ = this.update_in(cx, |terminal, _, cx| {
-                            terminal.available = available;
-                            terminal.phase = Phase::Choosing;
-                            cx.notify();
-                        });
-                        return;
+                    Ok(prepared) => {
+                        executor
+                            .spawn(async move {
+                                ox_host_web::client::runtime()?.block_on(prepared.open())
+                            })
+                            .await
                     }
+                    Err(e) => Err(e),
                 }
             } else {
                 executor

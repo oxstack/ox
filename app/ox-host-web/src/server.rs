@@ -1941,6 +1941,22 @@ mod tests {
             );
         }
         assert!(paired.list_terminals().await.unwrap().is_empty());
+
+        // A prepared terminal whose challenge the host may have forgotten
+        // by the time it is opened signs its request with a new one.
+        let mut prepared = paired
+            .prepare_terminal(OpenTerminal::List, None)
+            .await
+            .unwrap();
+        prepared.age(Duration::from_secs(50));
+        live.app.state.lock().unwrap().forget_challenges();
+        let operator = prepared.open().await.unwrap();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(5), operator.next())
+                .await
+                .unwrap(),
+            Some(crate::terminal_protocol::Event::Sessions { .. })
+        ));
         listener.stop().await;
     }
 
