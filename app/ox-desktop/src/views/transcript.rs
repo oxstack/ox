@@ -443,12 +443,15 @@ impl Workbench {
             && !transcript.is_paging()
         {
             find.paging = false;
+            // A page arrived when the history now begins elsewhere, even if it only
+            // joined the first tool group and added no row: search it and go on.
+            let paged = inserted > 0 || transcript.older_cursor() != find.paged_from.as_deref();
             let owner = id.clone();
             let workbench = cx.weak_entity();
             cx.defer(move |cx| {
                 let _ = workbench.update(cx, |s, cx| {
                     if s.store.as_ref().and_then(|store| store.selected()) == Some(&owner) {
-                        s.search_transcript(if inserted == 0 { 0 } else { 1 }, cx);
+                        s.search_transcript(if paged { 1 } else { 0 }, cx);
                     }
                 });
             });
