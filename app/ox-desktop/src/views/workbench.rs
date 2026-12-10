@@ -572,7 +572,14 @@ impl Workbench {
         })
         .detach();
         let (wake, pump) = if front {
-            Self::connection(link.clone(), project.clone(), route.clone(), window, cx)
+            Self::connection(
+                link.clone(),
+                project.clone(),
+                route.clone(),
+                None,
+                window,
+                cx,
+            )
         } else {
             let (wake, _) = flume::bounded(1);
             (wake, Task::ready(()))
@@ -666,6 +673,10 @@ impl Workbench {
         link: HostLink,
         directory: PathBuf,
         billing: Route,
+        resume: Option<(
+            ox_desk_core::host_protocol::Scope,
+            ox_desk_core::host_protocol::Cursor,
+        )>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> (flume::Sender<()>, Task<()>) {
@@ -676,7 +687,7 @@ impl Workbench {
         });
         let input = inbox.clone();
         let start = cx.background_spawn(async move {
-            link.open_store(directory, billing, move |event| input.push(event))
+            link.open_store(directory, billing, resume, move |event| input.push(event))
         });
         let pump = cx.spawn_in(window, async move |view, cx| {
             let result = start.await;
@@ -1007,10 +1018,13 @@ impl Workbench {
         self.launch_error = None;
         self.dismissed_connection_error = None;
         self.dismissed_sign_in = false;
+        // A replica whose link closed continues from where it stopped.
+        let resume = self.store.as_ref().and_then(Store::resume_point);
         (self.wake, self._pump) = Self::connection(
             self.link.clone(),
             self.project.clone(),
             self.route.clone(),
+            resume,
             window,
             cx,
         );

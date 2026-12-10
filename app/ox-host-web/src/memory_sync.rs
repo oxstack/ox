@@ -322,6 +322,7 @@ mod tests {
             may_sync_memory,
             may_manage_routines: false,
             may_accept_moves: false,
+            may_run_commands: false,
             ceiling: ox_desk_core::modes::Level::Yolo,
         };
         assert!(!sync_granted(None, "host-a"));

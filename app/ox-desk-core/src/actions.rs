@@ -57,6 +57,8 @@ macro_rules! actions {
     }
 }
 // `YoloGrant` stores or revokes a session's grant for its workers and handoffs.
+// `LinkedShellGrant` lets a session, and the workers it starts, use shells on
+// linked hosts without asking, or turns that off.
 // `InjectHandoff` is host-internal: it opens a session with carried handoff
 // context. Clients cannot send it; the host builds it from a validated handoff.
 actions! {
@@ -85,6 +87,7 @@ actions! {
     CheckMove(String)=>Target::Host,
     RetryMove(String)=>Target::Host,
     YoloGrant(String,bool)=>Target::Host,
+    LinkedShellGrant(String,bool)=>Target::Host,
     InjectHandoff(String,Vec<serde_json::Value>)=>Target::Runtime(Operation::Submit),
     DismissNotice=>Target::Local,
     DismissError(String)=>Target::Local,
@@ -179,7 +182,10 @@ impl Store {
             Action::PaletteCommand(id, text) => {
                 return self.run_command(id.as_deref(), Some(&text));
             }
-            Action::StartWorker(_) | Action::StartHandoff(_) | Action::YoloGrant(..) => {
+            Action::StartWorker(_)
+            | Action::StartHandoff(_)
+            | Action::YoloGrant(..)
+            | Action::LinkedShellGrant(..) => {
                 return Err(io::Error::other(
                     "Workers and handoffs start through the OX session host.",
                 ));

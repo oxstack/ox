@@ -56,11 +56,9 @@ impl LinkEdit {
         let text = Secret::from(text);
         let address = text.expose().trim();
         let invite = Invitation::parse(address, "")
-            .map_err(|_| "Copy a full worker invitation from the receiving host and try again.")?;
+            .map_err(|_| "Copy a full host invitation from the receiving host and try again.")?;
         if invite.target().is_some() {
-            return Err(
-                "Copy a worker invitation from the receiving host, without a conversation.",
-            );
+            return Err("Copy a host invitation from the receiving host, without a conversation.");
         }
         Ok(Self::Add {
             address: Secret::from(address.to_owned()),
@@ -88,7 +86,9 @@ impl LinkEdit {
                 if reply["origin"].as_str() == Some(origin.as_str())
                     && link.as_ref().is_some_and(|link| inventory.contains(link))
                 {
-                    return Ok("Worker host linked.");
+                    return Ok(
+                        "Host linked. It may use what the invitation granted: workers, commands or both.",
+                    );
                 }
             }
             Self::Remove(link)
@@ -137,6 +137,10 @@ struct Grant {
     may_accept_moves: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     may_manage_routines: bool,
+    /// The host compares the whole grant, so this is kept even though only
+    /// the commands switch changes it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    may_run_commands: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -146,6 +150,7 @@ enum GrantKind {
     Memory,
     Moves,
     Routines,
+    Commands,
 }
 
 /// Exact incoming registration and the full receiver-side grant the user saw.
@@ -201,11 +206,18 @@ impl GrantEdit {
             GrantKind::Memory => !self.before.may_sync_memory,
             GrantKind::Moves => !self.before.may_accept_moves,
             GrantKind::Routines => !self.before.may_manage_routines,
+            GrantKind::Commands => !self.before.may_run_commands,
         }
     }
 
     fn request(&self) -> Value {
         match self.kind {
+            GrantKind::Commands => json!({
+                "action":"command_access",
+                "id":self.id,
+                "before":self.before,
+                "enabled":self.enabled()
+            }),
             GrantKind::Routines => json!({
                 "action":"routine_access",
                 "id":self.id,
@@ -253,6 +265,7 @@ impl GrantEdit {
             GrantKind::Memory => applied.before.may_sync_memory = self.enabled(),
             GrantKind::Moves => applied.before.may_accept_moves = self.enabled(),
             GrantKind::Routines => applied.before.may_manage_routines = self.enabled(),
+            GrantKind::Commands => applied.before.may_run_commands = self.enabled(),
         }
         inventory.matches(&applied)
     }
@@ -276,7 +289,11 @@ mod tests {
         let row = json!({"id":SOURCE, "origin":origin, "name":"Builder"});
         let view: Inventory =
             serde_json::from_value(json!({"hosts":[row], "incoming":[]})).unwrap();
-        assert_eq!(edit.verified(&row, &view), Ok("Worker host linked."));
+        assert!(
+            edit.verified(&row, &view)
+                .unwrap()
+                .starts_with("Host linked.")
+        );
         assert!(edit.verified(&row, &inventory(vec![])).is_err());
         let different = json!({"id":REPLACEMENT, "origin":origin, "name":"Other"});
         assert!(edit.verified(&different, &view).is_err());
@@ -396,6 +413,35 @@ mod tests {
         updated["worker"]["may_manage_routines"] = json!(true);
         assert!(edit.verified(&inventory(vec![updated])));
         assert!(!edit.verified(&view));
+    }
+
+    #[test]
+    fn the_commands_switch_sends_its_own_request_and_keeps_the_whole_grant() {
+        let mut commands = row();
+        commands["worker"]["may_run_commands"] = json!(true);
+        let view = inventory(vec![commands.clone()]);
+        // Every other edit keeps the command grant in `before`, which the
+        // host compares whole.
+        let launch = view.incoming[0].grant_edit(GrantKind::Launch).unwrap();
+        assert_eq!(launch.request()["before"]["may_run_commands"], true);
+        let off = view.incoming[0].grant_edit(GrantKind::Commands).unwrap();
+        assert_eq!(
+            off.request(),
+            json!({
+                "action": "command_access", "id": "registered-device",
+                "before": off.before, "enabled": false
+            })
+        );
+        let mut updated = commands.clone();
+        updated["worker"]["may_run_commands"] = json!(false);
+        assert!(off.verified(&inventory(vec![updated.clone()])));
+        assert!(!off.verified(&view));
+        // Off, the field is left out, as a host without commands sends it.
+        let on = inventory(vec![updated]).incoming[0]
+            .grant_edit(GrantKind::Commands)
+            .unwrap();
+        assert!(on.request()["before"].get("may_run_commands").is_none());
+        assert_eq!(on.request()["enabled"], true);
     }
 
     #[test]

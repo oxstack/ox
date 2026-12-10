@@ -730,6 +730,53 @@ fn unreachable(error: impl std::fmt::Display) -> io::Error {
     )
 }
 
+/// Dial, and ask the relay gate for admission beside it. When admission
+/// comes through while the first dial is still going, a second dial starts
+/// next to it and whichever connects first is used: the first may be about to
+/// succeed on a direct path or a relay that already admits this key, and
+/// starting over would throw that away. A dial that fails is retried once
+/// admission has been asked for, if it was given.
+async fn race_admission<C, Fut>(
+    dial: impl Fn() -> Fut,
+    admission: impl Future<Output = bool>,
+) -> io::Result<C>
+where
+    Fut: Future<Output = io::Result<C>>,
+{
+    let first = dial();
+    tokio::pin!(admission, first);
+    tokio::select! {
+        biased;
+        dialed = &mut first => match dialed {
+            Ok(connection) => Ok(connection),
+            Err(e) => {
+                if !admission.await {
+                    return Err(e);
+                }
+                dial().await
+            }
+        },
+        admitted = &mut admission => {
+            if !admitted {
+                return first.await;
+            }
+            let second = dial();
+            tokio::pin!(second);
+            tokio::select! {
+                biased;
+                dialed = &mut first => match dialed {
+                    Ok(connection) => Ok(connection),
+                    Err(_) => second.await,
+                },
+                dialed = &mut second => match dialed {
+                    Ok(connection) => Ok(connection),
+                    Err(_) => first.await,
+                },
+            }
+        }
+    }
+}
+
 async fn connect(id: EndpointId, first_contact: bool) -> io::Result<Connection> {
     let endpoint = endpoint().await?;
     // Driven on the client runtime: when the caller gives up first, a
@@ -757,25 +804,7 @@ async fn connect(id: EndpointId, first_contact: bool) -> io::Result<Connection> 
                 .await
                 .unwrap_or(false)
         };
-        let first = dial();
-        tokio::pin!(admission, first);
-        let connection = tokio::select! {
-            biased;
-            admitted = &mut admission => if admitted {
-                dial().await?
-            } else {
-                first.await?
-            },
-            dialed = &mut first => match dialed {
-                Ok(connection) => connection,
-                Err(e) => {
-                    if !admission.await {
-                        return Err(e);
-                    }
-                    dial().await?
-                }
-            },
-        };
+        let connection = race_admission(dial, admission).await?;
         LIVE.lock()
             .unwrap()
             .get_or_insert_default()
@@ -810,8 +839,30 @@ pub(crate) async fn open(origin: &str) -> io::Result<Stream> {
     open_for(origin, false).await
 }
 
+/// Tests: make every request to this host pay `delay` once, as a round trip
+/// on a slow path would. Each request opens its own stream, so the time a
+/// sequence of requests takes counts the round trips it waited for.
+#[cfg(test)]
+pub(crate) fn delay_streams(origin: &str, delay: Duration) {
+    DELAYS
+        .lock()
+        .unwrap()
+        .get_or_insert_default()
+        .insert(origin.to_owned(), delay);
+}
+#[cfg(test)]
+static DELAYS: Mutex<Option<HashMap<String, Duration>>> = Mutex::new(None);
+#[cfg(test)]
+fn test_delay(origin: &str) -> Option<Duration> {
+    DELAYS.lock().unwrap().as_ref()?.get(origin).copied()
+}
+
 /// `first_contact` is a pairing: this device is new to the host and its relay.
 async fn open_for(origin: &str, first_contact: bool) -> io::Result<Stream> {
+    #[cfg(test)]
+    if let Some(delay) = test_delay(origin) {
+        tokio::time::sleep(delay).await;
+    }
     let id = id(origin)?;
     if let Some(connection) = live(id)
         && let Ok((send, recv)) = connection.open_bi().await
@@ -1175,6 +1226,67 @@ mod tests {
 
         host.muted.store(false, Ordering::Relaxed);
         assert_ne!(open(&host.origin).await.unwrap().connection(), first);
+    }
+
+    /// A dial that admission at the relay gate overtook is not thrown away:
+    /// it races the dial made after admission, and whichever connects first
+    /// is used. Dials are real; a dead path is a socket that never answers.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dial_overtaken_by_admission_still_wins_when_it_connects_first() {
+        let host = host().await;
+        let reachable = address(host.id);
+        let dead = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let unanswered = EndpointAddr::new(iroh::SecretKey::from_bytes(&[7; 32]).public())
+            .with_ip_addr(dead.local_addr().unwrap());
+        let endpoint = builder().bind().await.unwrap();
+        const ADMITTED: Duration = Duration::from_millis(200);
+        const SLOW: Duration = Duration::from_millis(1500);
+        // Each dial is (how long before it starts, where it goes).
+        let race = |plan: [(Duration, EndpointAddr); 2]| {
+            let dials = AtomicUsize::new(0);
+            let endpoint = &endpoint;
+            let admission = async {
+                tokio::time::sleep(ADMITTED).await;
+                true
+            };
+            async move {
+                let started = Instant::now();
+                let dial = || {
+                    let (wait, to) = plan[dials.fetch_add(1, Ordering::Relaxed)].clone();
+                    async move {
+                        tokio::time::sleep(wait).await;
+                        tokio::time::timeout(Duration::from_secs(8), endpoint.connect(to, ALPN))
+                            .await
+                            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+                            .map_err(unreachable)
+                    }
+                };
+                let connection = race_admission(dial, admission).await;
+                (connection, started.elapsed(), dials.load(Ordering::Relaxed))
+            }
+        };
+
+        // The first dial is slow but gets through; the one after admission
+        // would hang. Before, the first was dropped once admission came
+        // through, and the connection waited for the second to time out.
+        let (connection, took, dials) = race([
+            (SLOW, reachable.clone()),
+            (Duration::ZERO, unanswered.clone()),
+        ])
+        .await;
+        assert_eq!(connection.unwrap().remote_id(), host.id);
+        assert_eq!(dials, 2);
+        assert!(
+            took >= SLOW && took < SLOW + Duration::from_secs(2),
+            "{took:?}"
+        );
+
+        // The first dial hangs; the one after admission gets through.
+        let (connection, took, _) =
+            race([(Duration::ZERO, unanswered), (Duration::ZERO, reachable)]).await;
+        assert_eq!(connection.unwrap().remote_id(), host.id);
+        assert!(took >= ADMITTED && took < SLOW, "{took:?}");
+        drop(dead);
     }
 
     #[tokio::test(flavor = "multi_thread")]

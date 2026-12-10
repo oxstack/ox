@@ -920,6 +920,13 @@ impl Service {
                     }
                 }
                 Some("list_ox_hosts") => tool_result(self.list_hosts(thread).await),
+                Some(
+                    tool @ ("open_ox_shell" | "send_ox_shell" | "read_ox_shell" | "close_ox_shell"
+                    | "list_ox_shells"),
+                ) => match shell_call(tool, &params["arguments"]) {
+                    Ok((host, call)) => tool_result(self.host_shell(host, call, thread).await),
+                    Err(message) => return rpc_error(id.clone(), -32602, message),
+                },
                 Some("list_ox_workers") => tool_result(self.list_jobs(thread).await),
                 Some("read_ox_thread") => {
                     match serde_json::from_value::<ReadThread>(
@@ -1332,6 +1339,25 @@ impl Service {
         self.host_call(json!({"op":"list_hosts"}), thread).await
     }
 
+    /// One call on a shell of a linked host that granted this host commands.
+    /// The session host checks this session's mode and signs the call.
+    async fn host_shell(
+        &self,
+        host: String,
+        mut call: Value,
+        thread: Option<&str>,
+    ) -> Result<Value, String> {
+        if crate::host_lifetime::HostLink::find(&self.cwd, self.host_policy)?.is_none() {
+            return Err("Commands on linked hosts need the OX session host.".into());
+        }
+        if let Some(input) = call["input"].as_str() {
+            let secrets = self.worker_secrets().await?;
+            call["input"] = crate::upstream::redact(input, &secrets).into_owned().into();
+        }
+        self.host_call(json!({"op":"host_shell","host":host,"call":call}), thread)
+            .await
+    }
+
     async fn list_jobs(&self, thread: Option<&str>) -> Result<Value, String> {
         let mut local = self.jobs.lock().unwrap().list();
         if crate::host_lifetime::HostLink::find(&self.cwd, self.host_policy)?.is_some() {
@@ -1560,7 +1586,7 @@ fn initialize(params: &Value, tools: Tools) -> Value {
             "For an Antigravity design consultation, find the requested model using list_ox_models, pass its exact ID and relevant excerpts to ask_ox_antigravity, and summarize its advice here. Report unavailable models before choosing another. {guidance}"
         ),
         Tools::All | Tools::Hosted => format!(
-            "For an ordinary implementation worker, omit permission_mode to inherit the verified hosted parent mode and pass checkout for a separate workspace. Without a host, inherit is read; request write for edits. Answer requests for your own assessment directly. Suggest a second reviewer when it would resolve a concrete uncertainty. A request for a second opinion authorizes one read-only review. Use the established model and billing preference or clarify if the choice changes who pays. Consult list_ox_models, pass subscription_model for a named Claude subscription model or model for an API alias, and report unavailability before choosing another. A how-to question calls for an explanation. Use list_ox_hosts to discover the parent host and paired worker hosts before choosing a target. Pass host for a named host, needs for capability requirements, or placement for a named project rule. If the project reports background_placement, use that named rule for long-running workers that can run from the checkout without the parent machine's desktop, services, hardware, or frequent interaction. Follow the user's explicit destination and keep work needing the parent machine on that host. If the background rule cannot run, report the reason before changing destinations. Hosted parent sessions receive worker outcomes and open worker requests at a turn boundary. Answer a request marked parent_may_answer with answer_ox_worker when it serves the task; leave the rest to the user. Use ox_worker_status for full results or to check a job from a terminal session. Summarize the results. For an Antigravity consultation, use list_ox_models to find the requested model or list the host account’s choices, select an offered antigravity_models ID, and use ask_ox_antigravity with the relevant plan or excerpts. Return its advice in this thread. Use delegate_to_ox_model for a short text-only API request. For handoffs use read_ox_thread to recover omitted source messages. {guidance}"
+            "For an ordinary implementation worker, omit permission_mode to inherit the verified hosted parent mode and pass checkout for a separate workspace. Without a host, inherit is read; request write for edits. Answer requests for your own assessment directly. Suggest a second reviewer when it would resolve a concrete uncertainty. A request for a second opinion authorizes one read-only review. Use the established model and billing preference or clarify if the choice changes who pays. Consult list_ox_models, pass subscription_model for a named Claude subscription model or model for an API alias, and report unavailability before choosing another. A how-to question calls for an explanation. Use list_ox_hosts to discover the parent host and paired worker hosts before choosing a target. A linked host whose grant shows may_run_commands lets you run commands there with open_ox_shell, send_ox_shell, read_ox_shell and close_ox_shell; use them when the user asks for work on that machine itself. Outside YOLO they ask the operator unless the operator allowed them for this session. Pass host for a named host, needs for capability requirements, or placement for a named project rule. If the project reports background_placement, use that named rule for long-running workers that can run from the checkout without the parent machine's desktop, services, hardware, or frequent interaction. Follow the user's explicit destination and keep work needing the parent machine on that host. If the background rule cannot run, report the reason before changing destinations. Hosted parent sessions receive worker outcomes and open worker requests at a turn boundary. Answer a request marked parent_may_answer with answer_ox_worker when it serves the task; leave the rest to the user. Use ox_worker_status for full results or to check a job from a terminal session. Summarize the results. For an Antigravity consultation, use list_ox_models to find the requested model or list the host account’s choices, select an offered antigravity_models ID, and use ask_ox_antigravity with the relevant plan or excerpts. Return its advice in this thread. Use delegate_to_ox_model for a short text-only API request. For handoffs use read_ox_thread to recover omitted source messages. {guidance}"
         ),
     };
     json!({
@@ -1674,6 +1700,54 @@ fn tools() -> Value {
                 "annotations":{"readOnlyHint":true,"openWorldHint":false}
             },
             {
+                "name":"open_ox_shell",
+                "description":"Open an interactive shell on a linked OX host that lets this host run commands (list_ox_hosts shows grant.may_run_commands). The shell runs as that host's user, outside this session's permission mode. In YOLO this and the other shell tools run without asking. Otherwise the operator either allowed commands on linked hosts for this session, or the call asks them and waits up to 40 seconds: if they decline, the call fails; if they have not answered, call again after they do. Allow once covers this call and a shell it opens. The receiving host records every input. Returns a shell ID for send_ox_shell, read_ox_shell and close_ox_shell. A shell untouched for 30 minutes closes; close it when done.",
+                "inputSchema":{"type":"object","properties":{
+                    "host":{"type":"string","description":"The linked host's ID or name from list_ox_hosts."},
+                    "cwd":{"type":"string","description":"Absolute directory on that host to start in. Default: the user's home directory."}
+                },"required":["host"],"additionalProperties":false},
+                "annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":false,"openWorldHint":true}
+            },
+            {
+                "name":"send_ox_shell",
+                "description":"Type input into a shell on a linked host, exactly as given: end a command with \\n to run it, send \\u0003 for Ctrl-C or \\u0004 for Ctrl-D. Then waits up to wait_ms (default 2000, at most 20000) for output and returns it like read_ox_shell. Up to 32 KiB per call.",
+                "inputSchema":{"type":"object","properties":{
+                    "host":{"type":"string"},
+                    "shell":{"type":"string"},
+                    "input":{"type":"string"},
+                    "wait_ms":{"type":"integer","minimum":0,"maximum":20000}
+                },"required":["host","shell","input"],"additionalProperties":false},
+                "annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":false,"openWorldHint":true}
+            },
+            {
+                "name":"read_ox_shell",
+                "description":"Read a linked host's shell output since the last read, with terminal escape sequences removed, up to 64 KiB (more:true means call again). wait_ms waits up to that long for output to arrive and settle. running:false and exit_code mean the shell ended; dropped_bytes counts output lost past the 1 MiB buffer. screen:true also returns the visible 40x160 screen, for full-screen programs.",
+                "inputSchema":{"type":"object","properties":{
+                    "host":{"type":"string"},
+                    "shell":{"type":"string"},
+                    "wait_ms":{"type":"integer","minimum":0,"maximum":20000},
+                    "screen":{"type":"boolean"}
+                },"required":["host","shell"],"additionalProperties":false},
+                "annotations":{"readOnlyHint":true,"openWorldHint":true}
+            },
+            {
+                "name":"close_ox_shell",
+                "description":"End a shell on a linked host and every process it started.",
+                "inputSchema":{"type":"object","properties":{
+                    "host":{"type":"string"},
+                    "shell":{"type":"string"}
+                },"required":["host","shell"],"additionalProperties":false},
+                "annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":true,"openWorldHint":true}
+            },
+            {
+                "name":"list_ox_shells",
+                "description":"List the shells this host has open on a linked host, with their directory and idle time, and that host's shell limits.",
+                "inputSchema":{"type":"object","properties":{
+                    "host":{"type":"string"}
+                },"required":["host"],"additionalProperties":false},
+                "annotations":{"readOnlyHint":true,"openWorldHint":true}
+            },
+            {
                 "name":"list_ox_workers",
                 "description":"List workers started by this session or OX launch and their current status. Workers owned by the OX session host keep running after this launch ends.",
                 "inputSchema":{"type":"object","properties":{},"additionalProperties":false},
@@ -1738,6 +1812,62 @@ fn tools() -> Value {
             },
         ]
     })
+}
+
+/// The linked host and the receiving host's shell request for one shell tool.
+fn shell_call(tool: &str, arguments: &Value) -> Result<(String, Value), &'static str> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Arguments {
+        host: String,
+        #[serde(default)]
+        shell: Option<String>,
+        #[serde(default)]
+        cwd: Option<String>,
+        #[serde(default)]
+        input: Option<String>,
+        #[serde(default)]
+        wait_ms: Option<u64>,
+        #[serde(default)]
+        screen: Option<bool>,
+    }
+    const USAGE: &str =
+        "Name the linked host, and the shell ID from open_ox_shell for send, read and close.";
+    let a: Arguments = serde_json::from_value(arguments.clone()).map_err(|_| USAGE)?;
+    if a.host.trim().is_empty() || a.host.len() > 256 {
+        return Err(USAGE);
+    }
+    let shell = || {
+        a.shell
+            .clone()
+            .filter(|s| !s.is_empty() && s.len() <= 64)
+            .ok_or(USAGE)
+    };
+    let call = match tool {
+        "open_ox_shell" => json!({"action":"open","cwd":a.cwd}),
+        "send_ox_shell" => {
+            let input = a
+                .input
+                .clone()
+                .ok_or("Give the input to send, such as a command followed by \\n.")?;
+            json!({"action":"send","shell":shell()?,"input":input,"wait_ms":a.wait_ms.unwrap_or(2_000)})
+        }
+        "read_ox_shell" => {
+            json!({"action":"read","shell":shell()?,"wait_ms":a.wait_ms,"screen":a.screen.unwrap_or(false)})
+        }
+        "close_ox_shell" => json!({"action":"close","shell":shell()?}),
+        _ => json!({"action":"list"}),
+    };
+    // The receiving host refuses unknown fields; leave out those not set.
+    let call = Value::Object(
+        call.as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(_, v)| !v.is_null())
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+    );
+    Ok((a.host, call))
 }
 
 fn tool_result(result: Result<Value, String>) -> Value {
@@ -1830,6 +1960,79 @@ mod tests {
     /// streamable-HTTP server as a fatal worker error. The gateway issues no
     /// `Mcp-Session-Id` and offers no SSE stream, so a GET or DELETE on its
     /// endpoint must be 405 with `Allow: POST`, never 404.
+    #[test]
+    fn shell_tools_map_to_the_receiving_hosts_shell_calls() {
+        let call = |tool: &str, args: Value| shell_call(tool, &args);
+        assert_eq!(
+            call("open_ox_shell", json!({"host":"laptop"})).unwrap(),
+            ("laptop".to_owned(), json!({"action":"open"}))
+        );
+        assert_eq!(
+            call("open_ox_shell", json!({"host":"laptop","cwd":"/tmp"}))
+                .unwrap()
+                .1,
+            json!({"action":"open","cwd":"/tmp"})
+        );
+        assert_eq!(
+            call(
+                "send_ox_shell",
+                json!({"host":"laptop","shell":"s1","input":"ls\n"})
+            )
+            .unwrap()
+            .1,
+            json!({"action":"send","shell":"s1","input":"ls\n","wait_ms":2000})
+        );
+        assert_eq!(
+            call(
+                "read_ox_shell",
+                json!({"host":"laptop","shell":"s1","screen":true})
+            )
+            .unwrap()
+            .1,
+            json!({"action":"read","shell":"s1","screen":true})
+        );
+        assert_eq!(
+            call("close_ox_shell", json!({"host":"laptop","shell":"s1"}))
+                .unwrap()
+                .1,
+            json!({"action":"close","shell":"s1"})
+        );
+        assert_eq!(
+            call("list_ox_shells", json!({"host":"laptop"})).unwrap().1,
+            json!({"action":"list"})
+        );
+        // Each call reads on the receiving host, which refuses unknown fields.
+        for (tool, args) in [
+            ("send_ox_shell", json!({"host":"laptop","input":"ls\n"})),
+            ("send_ox_shell", json!({"host":"laptop","shell":"s1"})),
+            ("read_ox_shell", json!({"host":"laptop"})),
+            ("open_ox_shell", json!({"host":""})),
+            ("open_ox_shell", json!({"host":"laptop","user":"root"})),
+        ] {
+            assert!(call(tool, args.clone()).is_err(), "{tool} {args}");
+        }
+        // Every shell tool is listed and served wherever workers are.
+        let listed = tools();
+        for name in [
+            "open_ox_shell",
+            "send_ox_shell",
+            "read_ox_shell",
+            "close_ox_shell",
+            "list_ox_shells",
+        ] {
+            assert!(
+                listed["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|t| t["name"] == name),
+                "{name}"
+            );
+            assert!(Tools::All.allows(name) && Tools::Hosted.allows(name));
+            assert!(!Tools::Consultation.allows(name) && !Tools::Memory.allows(name));
+        }
+    }
+
     #[tokio::test]
     async fn the_gateway_answers_stock_mcp_transport_requests_rmcp_accepts() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();

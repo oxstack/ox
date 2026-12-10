@@ -21,6 +21,13 @@ pub struct Grants {
     pub terminal: bool,
     /// A worker host link: another OX host may launch workers here.
     pub worker: bool,
+    /// A host link whose agents may open shells and run commands here,
+    /// unattended. Separate from `worker` and from a device's `terminal`:
+    /// neither implies it, and it implies neither. A host of the previous
+    /// release does not know it, so an invitation with it is sent in a
+    /// request that host refuses (see `admin::Request::pair`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub commands: bool,
 }
 impl Default for Grants {
     fn default() -> Self {
@@ -32,35 +39,46 @@ impl Grants {
         device: true,
         terminal: false,
         worker: false,
+        commands: false,
     };
     pub const NONE: Self = Self {
         device: false,
         terminal: false,
         worker: false,
+        commands: false,
     };
     /// A device invitation, with or without terminal access: what the
     /// previous release's administration socket expresses without `grants`.
     pub fn legacy_device(&self) -> bool {
-        self.device && !self.worker
+        self.device && !self.host_link()
+    }
+    /// Whether this grants a link to another OX host: workers, commands or
+    /// both. Such a link is redeemed with [`Role::Worker`].
+    pub fn host_link(self) -> bool {
+        self.worker || self.commands
     }
     /// Whether this grants `role`.
     pub fn allows(self, role: Role) -> bool {
         match role {
             Role::Device => self.device,
-            Role::Worker => self.worker,
+            Role::Worker => self.host_link(),
         }
     }
-    /// The same grants with `role` added.
+    /// The same grants with `role` added. Used to record which roles of an
+    /// invitation were redeemed, so a host link marks both of its grants.
     pub fn with(mut self, role: Role) -> Self {
         match role {
             Role::Device => self.device = true,
-            Role::Worker => self.worker = true,
+            Role::Worker => {
+                self.worker = true;
+                self.commands = true;
+            }
         }
         self
     }
     /// At least one role, and terminal access only for a device.
     pub fn valid(self) -> bool {
-        (self.device || self.worker) && (!self.terminal || self.device)
+        (self.device || self.host_link()) && (!self.terminal || self.device)
     }
 }
 
@@ -70,7 +88,9 @@ impl Grants {
 pub enum Role {
     /// A phone or desktop that operates the host.
     Device,
-    /// Another OX host that launches workers on this one.
+    /// Another OX host linked to this one: it launches workers here, runs
+    /// commands here, or both, as the invitation granted. The wire name stays
+    /// `worker` because hosts of earlier releases know only that one.
     Worker,
 }
 

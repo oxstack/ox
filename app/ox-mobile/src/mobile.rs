@@ -2434,6 +2434,7 @@ impl Mobile {
                         app.handoff_brokers.clear();
                         app.inline_terminals.clear();
                         let _ = DraftStorage::reset_all();
+                        crate::launch_cache::clear_all();
                         app.drafts.clear();
                         app.hosts.clear();
                         app.pairing = None;
@@ -2978,6 +2979,7 @@ impl Mobile {
             self.invitation_pending
                 .arm(target, self.origin.clone(), binding, self.pairing_epoch);
         }
+        self.open_saved_home(window, cx);
         self.refresh_projects(window, cx);
         #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
         self.tap.host_changed(&alert_pairing);
@@ -3559,11 +3561,14 @@ impl Mobile {
                 match result {
                     Ok(mut directory) => {
                         // A listing older than an edit this phone already saw
-                        // keeps the newer projects.
-                        if !crate::defined_projects::is_current(
-                            app.directory.projects_revision,
-                            directory.projects_revision,
-                        ) {
+                        // keeps the newer projects. A saved copy from the
+                        // last visit is no such edit.
+                        if !app.shows_saved_directory()
+                            && !crate::defined_projects::is_current(
+                                app.directory.projects_revision,
+                                directory.projects_revision,
+                            )
+                        {
                             directory.defined = app.directory.defined.take();
                             directory.projects_error = app.directory.projects_error.take();
                             directory.projects_revision = app.directory.projects_revision;
@@ -3571,8 +3576,14 @@ impl Mobile {
                         }
                         app.directory = directory;
                         app.projects_loaded(window, cx);
+                        app.directory_arrived(cx);
                     }
-                    Err(error) => app.failure(error, cx),
+                    Err(error) => {
+                        if error.kind() == io::ErrorKind::PermissionDenied {
+                            app.forget_saved_home();
+                        }
+                        app.failure(error, cx)
+                    }
                 }
                 let invitation = app.invitation_pending.after_directory(
                     app.busy,
@@ -3749,6 +3760,10 @@ impl Mobile {
         }
         let from_catalog = matches!(&intent, SessionOpen::Catalog(_));
         let recovering = matches!(intent, SessionOpen::Recover);
+        // A replica whose link closed continues from where it stopped.
+        let resume = recovering
+            .then(|| self.store().and_then(Store::resume_point))
+            .flatten();
         let executor = cx.background_executor().clone();
         let subscribing = scope.clone();
         let target = match &intent {
@@ -3780,12 +3795,12 @@ impl Mobile {
             }
             #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
             if exact_session_tap {
-                return remote::resubscribe(&client, subscribing)
+                return remote::resubscribe(&client, subscribing, None)
                     .map(|subscription| (subscription, None));
             }
             if recovering {
                 return remote::read_with_retry(executor, || {
-                    remote::resubscribe(&client, subscribing.clone())
+                    remote::resubscribe(&client, subscribing.clone(), resume.clone())
                 })
                 .await
                 .map(|subscription| (subscription, None));
@@ -5889,6 +5904,7 @@ impl Mobile {
                         app.inline_terminals.retain(|key, _| key.pairing != removed);
                         app.drafts.retain(|key, _| key.pairing != removed);
                         let _ = DraftStorage::clear_pairing(&removed);
+                        crate::launch_cache::clear_pairing(&removed);
                         app.hosts.retain(|host| host.pairing != removed);
                         app.client = None;
                         app.origin.clear();
@@ -8199,6 +8215,7 @@ impl Mobile {
             );
         column().pb_2()
             .child(host_bar)
+            .children(self.saved_home_note(cx))
             .children(self.needs_you_action(entity, window))
             .children(self.catalog_reconnect_action(entity, window))
             .when(self.browsing_unavailable, |view| {

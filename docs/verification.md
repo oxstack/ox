@@ -121,7 +121,7 @@ The mobile lane runs on every pull request that changes the phone app or what it
 
 | Screen | iOS | Android |
 | --- | --- | --- |
-| Pairing, Settings, approval notice, Find and Project Hub, Sessions and transcript, list alignment (`home`, `empty-home`, `activity`) | `launch`, `settings`, `approval-notice`, `find-navigation`, `sessions-scroll`, `transcript-reader`, `alignment-*` | not captured |
+| Pairing, Settings, approval notice, Find and Project Hub, Sessions and transcript, list alignment (`home`, `saved-home`, `empty-home`, `activity`) | `launch`, `settings`, `approval-notice`, `find-navigation`, `sessions-scroll`, `transcript-reader`, `alignment-*` | not captured |
 | Arcade gallery: projects, conversation, permissions, dark, light, largest text ([`gallery.rs`](../app/ox-mobile/src/arcade/gallery.rs)) | `gallery-*` | not captured |
 | Terminal grid | `terminal-grid` | `terminal-grid` |
 | Paired host terminal and file preview ([`paired_terminal.py`](../app/ox-mobile/tests/fixtures/paired_terminal.py)) | `paired-terminal/ready`, `input-ok`, `file-preview/*` | the same names |

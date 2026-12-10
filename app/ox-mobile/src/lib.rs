@@ -69,6 +69,8 @@ mod ios_qr;
 mod key_transfer;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod keyboard_dismiss;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod launch_cache;
 mod linked_worker_open;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod markdown_cache;

@@ -55,12 +55,16 @@ enum DeviceAction {
     },
     Devices,
     /// Invite another device. A device always; terminal access only from a
-    /// device that has it; a worker link too when `worker` is set.
+    /// device that has it; a worker link too when `worker` is set; a host link
+    /// that runs commands when `commands` is set, only from a device with
+    /// terminal access. A host of the previous release refuses `commands`.
     PairDevice {
         #[serde(default)]
         terminal: bool,
         #[serde(default)]
         worker: bool,
+        #[serde(default)]
+        commands: bool,
     },
     InviteWorkerHost,
     OpenPairingWindow,
@@ -129,6 +133,13 @@ enum DeviceAction {
         may_accept_moves: Option<bool>,
     },
     RoutineAccess {
+        id: String,
+        before: crate::admin::WorkerGrant,
+        enabled: bool,
+    },
+    /// Turn a host link's command grant on or off. Only a device with
+    /// terminal access may turn it on. Off ends the link's open shells.
+    CommandAccess {
         id: String,
         before: crate::admin::WorkerGrant,
         enabled: bool,
@@ -755,7 +766,11 @@ async fn settings_request(
                     }
                     None
                 }
-                DeviceAction::PairDevice { terminal, worker } => Some(
+                DeviceAction::PairDevice {
+                    terminal,
+                    worker,
+                    commands,
+                } => Some(
                     serde_json::to_value(
                         state
                             .device_invite(
@@ -764,6 +779,7 @@ async fn settings_request(
                                     device: true,
                                     terminal: *terminal,
                                     worker: *worker,
+                                    commands: *commands,
                                 },
                             )
                             .map_err(|e| {
@@ -813,6 +829,24 @@ async fn settings_request(
                     }
                     Err(_) => return Err(StatusCode::CONFLICT),
                 }),
+                DeviceAction::CommandAccess {
+                    id: target,
+                    before,
+                    enabled,
+                } => {
+                    if *enabled && state.terminal_generation(&id).is_none() {
+                        return Err(DENY);
+                    }
+                    // The host's shell watcher ends the link's shells on
+                    // the change this signals.
+                    Some(match state.command_access(target, before, *enabled) {
+                        Ok(()) => json!({"status":"applied"}),
+                        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                            json!({"error": error.to_string()})
+                        }
+                        Err(_) => return Err(StatusCode::CONFLICT),
+                    })
+                }
                 DeviceAction::RenameDevice { id: target, label } => {
                     Some(match state.rename_device(target, label) {
                         Ok(()) => json!({"status":"applied"}),
@@ -1740,6 +1774,7 @@ mod lookup_tests {
             inventory: Default::default(),
             discovered: Default::default(),
             terminals: Default::default(),
+            shells: Default::default(),
             push_relay: None,
         }
     }
