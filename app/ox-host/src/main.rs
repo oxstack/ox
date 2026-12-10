@@ -274,7 +274,7 @@ fn entry() -> io::Result<()> {
     // Keep its helper and runner in this host's package generation.
     if op == "--oxa-stdio-v1" && args.next().is_none() {
         use std::os::unix::process::CommandExt;
-        let relay = env::current_exe()?.with_file_name("ox");
+        let relay = env::current_exe()?.canonicalize()?.with_file_name("ox");
         return Err(std::process::Command::new(relay)
             .arg("--ox-oxa-host-v1")
             .exec());

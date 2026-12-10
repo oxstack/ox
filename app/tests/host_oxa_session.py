@@ -418,7 +418,11 @@ def run(bundle, samples, require_workspace_shell):
         for wire in ("anthropic_messages", "responses"):
             exercise_native(bundle, Path(work).resolve() / wire, wire)
     size = (bundle / "oxa-host").stat().st_size
-    print(f"oxa-host installed bytes={size}")
+    licenses = bundle.parent / "Resources" / "oxa-licenses" if sys.platform == "darwin" else bundle / "oxa-licenses"
+    revision = (licenses / "SOURCE-REVISION").read_text().strip()
+    assert len(revision) == 40 and all(c in "0123456789abcdef" for c in revision), revision
+    assert revision == os.environ.get("OX_OXA_REVISION", revision), revision
+    print(f"oxa-host installed bytes={size} source={revision}")
     for name, timings in metrics.items():
         p95 = sorted(timings)[max(0, (95 * len(timings) + 99) // 100 - 1)]
         print(f"{name} n={len(timings)} p50={statistics.median(timings):.1f}ms p95={p95:.1f}ms")
