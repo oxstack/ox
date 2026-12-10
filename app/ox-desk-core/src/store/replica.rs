@@ -521,6 +521,9 @@ impl Store {
         if self.transcripts.get(id).is_some_and(|t| t.host_based) {
             return;
         }
+        // A thread whose state came without its items shows as loading until they do.
+        self.transcripts.entry(id.to_owned()).or_default().loading = true;
+        self.changed.transcript(id);
         if let Err(error) = self.forward(Action::ReadItems(id.to_owned(), None)) {
             self.notice = Some(error.to_string());
             self.changed.mark(Changed::NOTICE);
@@ -609,6 +612,17 @@ impl Store {
             t.host_paging = false;
             self.changed.transcript(&thread);
         }
+    }
+    /// A thread's state from the host. A thread whose items have not come keeps no
+    /// history, and the one on screen keeps waiting for them.
+    fn apply_thread_state(&mut self, thread: &str, detail: Value) {
+        let waiting = self.selected.as_deref() == Some(thread);
+        let t = self.transcripts.entry(thread.to_owned()).or_default();
+        apply_meta(t, detail);
+        if !t.host_based && waiting {
+            t.loading = true;
+        }
+        self.changed.transcript(thread);
     }
     /// The thread's transcript, once the host sent its timeline.
     fn based(&mut self, thread: &str) -> Option<&mut Transcript> {
@@ -1093,9 +1107,14 @@ impl Store {
             self.remote_mut().restore = Some((before.max(kept), None));
         }
         self.apply_change(Change::Asks { asks: s.asks })?;
-        // A host sends no transcripts in a snapshot: ask again for the one on screen.
+        // A host's snapshot carries each thread's state but no items: ask again for
+        // the items of the one on screen. A timeline with items is taken whole.
         for (thread, timeline) in s.transcripts {
-            self.apply_change(Change::Transcript { thread, timeline })?;
+            if timeline.items.is_empty() {
+                self.apply_thread_state(&thread, timeline.detail);
+            } else {
+                self.apply_change(Change::Transcript { thread, timeline })?;
+            }
         }
         if let Some(id) = self.selected.clone()
             && !self.transcripts.get(&id).is_some_and(|t| t.host_based)
@@ -1275,13 +1294,10 @@ impl Store {
                     self.changed.transcript(&thread);
                 }
             }
-            // Until the host sent a thread's timeline, its changes would build a
-            // partial history: the timeline that comes holds them.
+            // A thread's state (running, error, unread) is kept for every thread,
+            // whether or not the host sent its items: its row shows it.
             Change::TimelineState { thread, detail } => {
-                if let Some(t) = self.based(&thread) {
-                    apply_meta(t, detail);
-                    self.changed.transcript(&thread);
-                }
+                self.apply_thread_state(&thread, detail);
             }
             Change::Items { thread, items } => {
                 if let Some(t) = self.based(&thread) {

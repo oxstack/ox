@@ -4680,7 +4680,7 @@
           "additionalProperties": {
             "$ref": "#/$defs/Timeline"
           },
-          "description": "Every loaded thread in the host's own copy; empty on the wire, where a client\nasks for the threads it shows with `Action::ReadItems`.",
+          "description": "Every loaded thread. In a snapshot each one carries its detail without its\nreviews and no items: `hidden` counts them, and a client asks for the threads\nit shows with `Action::ReadItems`.",
           "type": "object"
         }
       },
