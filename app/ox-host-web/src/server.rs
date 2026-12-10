@@ -1877,6 +1877,57 @@ mod tests {
         listener.stop().await;
     }
 
+    /// A terminal's challenge is fetched while its socket is upgraded, so
+    /// opening one waits for one round trip to the host before the request
+    /// goes out, not two. A prepared terminal costs the same and overlaps
+    /// with a listing: a screen that lists first and then opens a new shell
+    /// waits for one round trip where it waited for four.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_terminal_waits_for_one_round_trip_before_its_request() {
+        use crate::{client, terminal_protocol::OpenTerminal};
+        let live = live::start().await;
+        let (origin, listener) = key_listener(&live).await;
+        let invite = live
+            .app
+            .state
+            .lock()
+            .unwrap()
+            .invite(crate::admin::Grants {
+                terminal: true,
+                ..crate::admin::Grants::DEVICE
+            })
+            .unwrap();
+        let invitation = client::Invitation::parse(&invite.url, "").unwrap();
+        let credential = client::register(invitation, "Phone").await.unwrap();
+        let paired = client::PairedClient::new(&origin, &credential).unwrap();
+        // The connection is up; from here only requests pay the delay.
+        assert!(paired.list_terminals().await.unwrap().is_empty());
+        const TRIP: Duration = Duration::from_millis(700);
+        crate::iroh_link::delay_streams(&origin, TRIP);
+
+        let started = std::time::Instant::now();
+        assert!(paired.list_terminals().await.unwrap().is_empty());
+        let took = started.elapsed();
+        assert!(took >= TRIP && took < 2 * TRIP, "{took:?}");
+
+        let started = std::time::Instant::now();
+        let (listed, prepared) = tokio::join!(
+            paired.list_terminals(),
+            paired.prepare_terminal(OpenTerminal::List, None),
+        );
+        assert!(listed.unwrap().is_empty());
+        let operator = prepared.unwrap().open().await.unwrap();
+        let took = started.elapsed();
+        assert!(took >= TRIP && took < 2 * TRIP, "{took:?}");
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(5), operator.next())
+                .await
+                .unwrap(),
+            Some(crate::terminal_protocol::Event::Sessions { .. })
+        ));
+        listener.stop().await;
+    }
+
     /// The host key is public, so a key that has not paired gets a small
     /// room it cannot stay in, and a device that pairs leaves it.
     #[tokio::test(flavor = "multi_thread")]

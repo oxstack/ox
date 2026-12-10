@@ -427,38 +427,60 @@ impl Terminal {
                     return;
                 }
             }
-            if choose {
-                let listing_client = client.clone();
+            let result = if choose {
+                // The list and the new terminal's socket and signed request
+                // are fetched together. Nothing starts on the host until the
+                // request is sent, which happens only when there is nothing
+                // to choose from.
                 let target = request.clone();
-                let available = executor
+                let (available, prepared) = executor
                     .spawn(async move {
-                        ox_host_web::client::runtime()?
-                            .block_on(listing_client.list_terminals())
-                            .map(|sessions| {
-                                sessions
-                                    .into_iter()
-                                    .filter(|session| {
-                                        matches!(target, OpenTerminal::HostShell)
-                                            || session.matches(&target)
-                                    })
-                                    .collect::<Vec<_>>()
-                            })
+                        let runtime = match ox_host_web::client::runtime() {
+                            Ok(runtime) => runtime,
+                            Err(e) => return (Err(e), None),
+                        };
+                        let (available, prepared) = runtime.block_on(async {
+                            tokio::join!(
+                                client.list_terminals(),
+                                client.prepare_terminal(request.clone(), Some(theme)),
+                            )
+                        });
+                        let available = available.map(|sessions| {
+                            sessions
+                                .into_iter()
+                                .filter(|session| {
+                                    matches!(target, OpenTerminal::HostShell)
+                                        || session.matches(&target)
+                                })
+                                .collect::<Vec<_>>()
+                        });
+                        if available.as_ref().is_ok_and(|a| !a.is_empty()) {
+                            return (available, None);
+                        }
+                        let opened = match prepared {
+                            Ok(prepared) => runtime.block_on(prepared.open()),
+                            Err(e) => Err(e),
+                        };
+                        (available, Some(opened))
                     })
                     .await;
-                if let Ok(available) = available
-                    && !available.is_empty()
-                {
-                    let _ = this.update_in(cx, |terminal, _, cx| {
-                        terminal.available = available;
-                        terminal.phase = Phase::Choosing;
-                        cx.notify();
-                    });
-                    return;
+                match prepared {
+                    Some(opened) => opened,
+                    None => {
+                        let available = available.unwrap_or_default();
+                        let _ = this.update_in(cx, |terminal, _, cx| {
+                            terminal.available = available;
+                            terminal.phase = Phase::Choosing;
+                            cx.notify();
+                        });
+                        return;
+                    }
                 }
-            }
-            let result = executor
-                .spawn(async move { remote::operator(client, request, theme) })
-                .await;
+            } else {
+                executor
+                    .spawn(async move { remote::operator(client, request, theme) })
+                    .await
+            };
             let _ = this.update_in(cx, |terminal, window, cx| {
                 terminal.attach(result, window, cx)
             });

@@ -869,6 +869,7 @@ impl PairedClient {
         }
         Ok(response)
     }
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
     pub(crate) async fn websocket(&self, path: &str, first: Value) -> io::Result<Socket> {
         self.websocket_with(path, async { Ok(first) }).await
     }
@@ -880,6 +881,28 @@ impl PairedClient {
         path: &str,
         first: impl Future<Output = io::Result<Value>>,
     ) -> io::Result<Socket> {
+        self.websocket_ready(path, first).await?.send().await
+    }
+    /// Open a socket and make its first message, without sending it yet:
+    /// the caller decides later whether the socket is wanted.
+    async fn websocket_ready(
+        &self,
+        path: &str,
+        first: impl Future<Output = io::Result<Value>>,
+    ) -> io::Result<ReadySocket> {
+        let (connected, first) = tokio::join!(self.upgrade(path), first);
+        let first = first?;
+        let (socket, since) = connected?;
+        Ok(ReadySocket {
+            client: self.clone(),
+            path: path.to_owned(),
+            socket,
+            since,
+            first,
+        })
+    }
+    /// Dial (or reuse the connection), open a stream and upgrade it.
+    async fn upgrade(&self, path: &str) -> io::Result<(Socket, std::time::Instant)> {
         let authority = self.origin.trim_start_matches(crate::pairing::IROH_SCHEME);
         // A stream to a host key is already encrypted to that key, so the
         // socket on it is plain.
@@ -911,41 +934,21 @@ impl PairedClient {
         #[cfg(any(test, feature = "fixture-transport"))]
         fixture_transport::register(&self.origin);
         let used = std::sync::atomic::AtomicUsize::new(0);
-        let connect = || async {
-            let connect = async {
-                let stream = crate::iroh_link::open(&self.origin).await?;
-                used.store(stream.connection(), std::sync::atomic::Ordering::Relaxed);
-                let (socket, _) = tokio_tungstenite::client_async_tls_with_config(
-                    req.clone(),
-                    stream,
-                    config,
-                    None,
-                )
-                .await?;
-                Ok::<_, WebSocketError>((socket, std::time::Instant::now()))
-            };
-            let connected = tokio::time::timeout(Duration::from_secs(12), connect).await;
-            if !matches!(connected, Ok(Ok(_))) {
-                crate::iroh_link::forget(
-                    &self.origin,
-                    used.load(std::sync::atomic::Ordering::Relaxed),
-                );
-            }
-            connected?.map_err(websocket_error)
+        let connect = async {
+            let stream = crate::iroh_link::open(&self.origin).await?;
+            used.store(stream.connection(), std::sync::atomic::Ordering::Relaxed);
+            let (socket, _) =
+                tokio_tungstenite::client_async_tls_with_config(req, stream, config, None).await?;
+            Ok::<_, WebSocketError>((socket, std::time::Instant::now()))
         };
-        let (connected, first) = tokio::join!(connect(), first);
-        let first = first?;
-        let (mut socket, since) = connected?;
-        // The host waits for the first message only so long. A message that
-        // took longer to make goes on a socket opened for it now.
-        if since.elapsed() > FIRST_MESSAGE {
-            socket = connect().await?.0;
+        let connected = tokio::time::timeout(Duration::from_secs(12), connect).await;
+        if !matches!(connected, Ok(Ok(_))) {
+            crate::iroh_link::forget(
+                &self.origin,
+                used.load(std::sync::atomic::Ordering::Relaxed),
+            );
         }
-        socket
-            .send(Message::text(first.to_string()))
-            .await
-            .map_err(websocket_error)?;
-        Ok(socket)
+        connected?.map_err(websocket_error)
     }
 
     /// Dropping the input detaches from a host-owned session and ends a provider login.
@@ -965,9 +968,14 @@ impl PairedClient {
             protocols: Offers::with_theme(theme),
             request,
         })?;
-        let proof = self.proof("terminal", Some(&request)).await?;
+        // The host reads the signed request after the upgrade (it waits five
+        // seconds, as for the session socket), so the challenge round trip
+        // overlaps the dial and the upgrade instead of preceding them.
         let socket = self
-            .websocket("operator", json!({"proof":proof,"request":request}))
+            .websocket_with("operator", async {
+                let proof = self.proof("terminal", Some(&request)).await?;
+                Ok(json!({"proof":proof,"request":request}))
+            })
             .await?;
         Ok(terminal_channels(socket))
     }
@@ -1002,9 +1010,34 @@ impl PairedClient {
         request: OpenTerminal,
         theme: Option<ClientTheme>,
     ) -> io::Result<Operator> {
-        let review = !request.is_shell() && !matches!(request, OpenTerminal::Attach { .. });
+        let review = operator_review(&request);
         let (input, events) = self.terminal_with_theme(request, theme).await?;
         Ok(Operator::with_review(input, events, review))
+    }
+
+    /// Open the socket for an operator and sign its request, without sending
+    /// the request: nothing starts on the host until [`PreparedTerminal::open`].
+    /// A caller that may still decide against this terminal, like a screen
+    /// that first lists the sessions it could attach to instead, overlaps
+    /// those round trips with its own. A prepared terminal that is dropped
+    /// leaves an unused challenge, which the host forgets after a minute.
+    pub async fn prepare_terminal(
+        &self,
+        request: OpenTerminal,
+        theme: Option<ClientTheme>,
+    ) -> io::Result<PreparedTerminal> {
+        let review = operator_review(&request);
+        let request = serde_json::to_string(&VersionedOpenTerminal {
+            protocols: Offers::with_theme(theme),
+            request,
+        })?;
+        let socket = self
+            .websocket_ready("operator", async {
+                let proof = self.proof("terminal", Some(&request)).await?;
+                Ok(json!({"proof":proof,"request":request}))
+            })
+            .await?;
+        Ok(PreparedTerminal { socket, review })
     }
 
     /// Adapt the paired session socket for the shared host protocol reader.
@@ -1046,6 +1079,48 @@ impl PairedClient {
             tokio::select! { _ = outgoing => (), _ = incoming => () }
         });
         Ok(desktop)
+    }
+}
+
+fn operator_review(request: &OpenTerminal) -> bool {
+    !request.is_shell() && !matches!(request, OpenTerminal::Attach { .. })
+}
+
+/// An upgraded socket and the first message it is waiting for.
+pub(crate) struct ReadySocket {
+    client: PairedClient,
+    path: String,
+    socket: Socket,
+    since: std::time::Instant,
+    first: Value,
+}
+impl ReadySocket {
+    async fn send(self) -> io::Result<Socket> {
+        let mut socket = self.socket;
+        // The host waits for the first message only so long. A message that
+        // took longer to make, or a socket that waited longer to be wanted,
+        // goes on a socket opened for it now.
+        if self.since.elapsed() > FIRST_MESSAGE {
+            socket = self.client.upgrade(&self.path).await?.0;
+        }
+        socket
+            .send(Message::text(self.first.to_string()))
+            .await
+            .map_err(websocket_error)?;
+        Ok(socket)
+    }
+}
+
+/// An operator whose socket is open and whose request is signed but not sent.
+pub struct PreparedTerminal {
+    socket: ReadySocket,
+    review: bool,
+}
+impl PreparedTerminal {
+    /// Send the request: the host starts or attaches the terminal now.
+    pub async fn open(self) -> io::Result<Operator> {
+        let (input, events) = terminal_channels(self.socket.send().await?);
+        Ok(Operator::with_review(input, events, self.review))
     }
 }
 
