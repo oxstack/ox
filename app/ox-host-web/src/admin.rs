@@ -88,6 +88,13 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         login: Option<String>,
     },
+    /// An invitation whose grants include commands for a linked host. A
+    /// host of the previous release reads `grants` without `commands`, so it
+    /// would narrow such an invitation silently; it refuses this request
+    /// instead. Build it with [`Request::pair`].
+    HostInvitation {
+        grants: Grants,
+    },
     WorkerLinks {
         command: WorkerLinkAction,
     },
@@ -106,6 +113,14 @@ pub enum Request {
     },
     #[cfg(feature = "client")]
     RoutineAccess {
+        id: String,
+        before: WorkerGrant,
+        enabled: bool,
+    },
+    /// Turn a host link's command grant on or off. Off ends its open shells.
+    /// A host of the previous release refuses this request.
+    #[cfg(feature = "client")]
+    CommandAccess {
         id: String,
         before: WorkerGrant,
         enabled: bool,
@@ -163,7 +178,20 @@ pub const WORKER_HOST: Grants = Grants {
     device: true,
     terminal: false,
     worker: true,
+    commands: false,
 };
+
+/// What an invitation for another OX host grants: a device, so the same
+/// invitation also pairs that machine's desktop, and a link with workers,
+/// commands or both. `None` when it would grant neither.
+pub fn host_invitation(workers: bool, commands: bool) -> Option<Grants> {
+    (workers || commands).then_some(Grants {
+        device: true,
+        terminal: false,
+        worker: workers,
+        commands,
+    })
+}
 
 impl Request {
     /// An invitation that grants `grants`, in the shape both this release and
@@ -172,6 +200,9 @@ impl Request {
         let login = Some(KEY_LOGIN.to_owned());
         if grants == WORKER_HOST {
             return Self::WorkerInvitation { login };
+        }
+        if grants.commands {
+            return Self::HostInvitation { grants };
         }
         Self::Pair {
             grants,
@@ -581,6 +612,92 @@ mod previous_release_tests {
             grants(read(json!({"type":"worker_invitation"}))),
             WORKER_HOST
         );
+    }
+
+    /// The current release's invitation requests: it reads `grants`, but
+    /// without `commands`, and ignores fields of `grants` it does not know.
+    #[derive(Debug, Deserialize)]
+    #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+    enum GrantsRelease {
+        Pair {
+            #[serde(default)]
+            #[allow(dead_code)]
+            grants: GrantsReleaseGrants,
+            #[serde(default)]
+            #[allow(dead_code)]
+            terminal: bool,
+            #[serde(default)]
+            #[allow(dead_code)]
+            login: Option<String>,
+        },
+        WorkerInvitation {
+            #[serde(default)]
+            #[allow(dead_code)]
+            login: Option<String>,
+        },
+    }
+    #[derive(Debug, Default, Deserialize)]
+    #[serde(default)]
+    #[allow(dead_code)]
+    struct GrantsReleaseGrants {
+        device: bool,
+        terminal: bool,
+        worker: bool,
+    }
+
+    #[test]
+    fn a_host_that_knows_no_commands_refuses_an_invitation_with_them() {
+        let read = |request: Request| {
+            serde_json::from_value::<GrantsRelease>(serde_json::to_value(request).unwrap())
+        };
+        // What it can express still reads there.
+        assert!(read(Request::pair(Grants::DEVICE)).is_ok());
+        assert!(read(Request::pair(WORKER_HOST)).is_ok());
+        // Commands, alone or with workers, are refused, never narrowed.
+        for (workers, commands) in [(false, true), (true, true)] {
+            let grants = host_invitation(workers, commands).unwrap();
+            assert!(read(Request::pair(grants)).is_err(), "{grants:?}");
+        }
+        assert_eq!(host_invitation(false, false), None);
+        assert_eq!(host_invitation(true, false), Some(WORKER_HOST));
+        // This release reads its own command invitation back whole.
+        let grants = host_invitation(false, true).unwrap();
+        let wire = serde_json::to_value(Request::pair(grants)).unwrap();
+        assert_eq!(wire["type"], "host_invitation");
+        match serde_json::from_value::<Request>(wire).unwrap() {
+            Request::HostInvitation { grants: read } => assert_eq!(read, grants),
+            _ => panic!("not a host invitation"),
+        }
+    }
+
+    #[test]
+    fn grants_without_commands_keep_their_previous_wire_shape() {
+        let wire = serde_json::to_value(WORKER_HOST).unwrap();
+        assert_eq!(
+            wire,
+            json!({"device": true, "terminal": false, "worker": true})
+        );
+        let read: Grants = serde_json::from_value(json!({"device": true})).unwrap();
+        assert_eq!(read, Grants::DEVICE);
+        // A host link with commands only is valid; terminal access is still
+        // a device's alone, and nothing at all is no invitation.
+        assert!(host_invitation(false, true).unwrap().valid());
+        assert!(
+            Grants {
+                commands: true,
+                ..Grants::NONE
+            }
+            .valid()
+        );
+        assert!(
+            !Grants {
+                commands: true,
+                terminal: true,
+                ..Grants::NONE
+            }
+            .valid()
+        );
+        assert!(Grants::NONE.with(Role::Worker).allows(Role::Worker));
     }
 
     #[test]

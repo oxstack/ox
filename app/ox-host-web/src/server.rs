@@ -80,6 +80,8 @@ pub(crate) struct App {
     pub inventory: Arc<crate::inventory::Cache>,
     pub slots: Arc<Semaphore>,
     pub(crate) terminals: operator::Registry,
+    /// Shells linked hosts opened here under their command grant.
+    pub(crate) shells: crate::host_shell::Registry,
     pub jobs: Option<crate::linked_jobs::Dispatch>,
     pub moves: Option<crate::move_transport::Receiver>,
     pub discovered: Arc<Mutex<DiscoveredScopes>>,
@@ -169,6 +171,7 @@ async fn serve(
         inventory: Default::default(),
         discovered: Default::default(),
         terminals: Default::default(),
+        shells: Default::default(),
         push_relay: Some(Arc::new(crate::push_relay::service::Service::new(
             dir.clone(),
         ))),
@@ -208,6 +211,7 @@ async fn serve(
     tokio::spawn(crate::live_activity::watch(app.clone()));
     tokio::spawn(crate::push_relay::service::watch(app.clone()));
     tokio::spawn(crate::relay::watch(app.clone()));
+    crate::host_shell::watch(app.clone());
     loop {
         let mut stream = match admin.accept().await {
             Ok((stream, _)) => stream,
@@ -357,6 +361,19 @@ async fn administer(
                 .unwrap()
                 .routine_access(&id, &before, enabled)?;
         }
+        Request::CommandAccess {
+            id,
+            before,
+            enabled,
+        } => {
+            app.state
+                .lock()
+                .unwrap()
+                .command_access(&id, &before, enabled)?;
+            if !enabled {
+                app.shells.end_denied(&app.state);
+            }
+        }
         Request::Update { .. } | Request::WorkerLinks { .. } | Request::HostService { .. } => {
             unreachable!("handled before remote access administration")
         }
@@ -410,7 +427,9 @@ async fn administer(
             }
             app.state.lock().unwrap().set_iroh(None)?;
         }
-        Request::Pair { .. } | Request::WorkerInvitation { .. } => {
+        Request::Pair { .. }
+        | Request::WorkerInvitation { .. }
+        | Request::HostInvitation { .. } => {
             if iroh.is_none() {
                 return Err(io::Error::other(
                     "Turn on remote access before making an invitation",
@@ -424,6 +443,7 @@ async fn administer(
                     terminal: grants.terminal || terminal,
                     ..grants
                 },
+                Request::HostInvitation { grants } => grants,
                 _ => crate::admin::WORKER_HOST,
             };
             pairing = Some(app.state.lock().unwrap().invite(grants)?);
@@ -446,7 +466,10 @@ async fn administer(
         Request::DismissLegacyPairing { id } => {
             app.state.lock().unwrap().dismiss_legacy_pairing(&id)?
         }
-        Request::Revoke { id } => app.state.lock().unwrap().revoke(&id)?,
+        Request::Revoke { id } => {
+            app.state.lock().unwrap().revoke(&id)?;
+            app.shells.end_denied(&app.state);
+        }
     }
     let mut reply = device_reply(app, pairing).await;
     reply.enabled = iroh.is_some();
@@ -469,6 +492,10 @@ fn routes() -> Router<App> {
         .route("/api/pair/window/cancel", post(pair_window_cancel))
         .route("/api/challenge", post(challenge))
         .route("/api/worker-link", post(worker_link))
+        .route(
+            "/api/host-shell",
+            post(crate::host_shell::handle).layer(DefaultBodyLimit::max(128 * 1024)),
+        )
         .route(
             "/api/worker-job",
             post(crate::linked_jobs::handle).layer(DefaultBodyLimit::max(256 * 1024)),
@@ -999,6 +1026,7 @@ mod tests {
                 inventory: Default::default(),
                 discovered: Default::default(),
                 terminals: Default::default(),
+                shells: Default::default(),
                 push_relay: Some(Arc::new(crate::push_relay::service::Service::new(
                     dir.path().to_path_buf(),
                 ))),

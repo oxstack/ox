@@ -614,6 +614,14 @@ impl State {
                 "This device has no terminal access to pass on",
             ));
         }
+        // Commands on this host are what terminal access gives a device, so
+        // only a device that may run them itself can let another host do so.
+        if grants.commands && !self.disk.devices[id].device.terminal {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Only a device with terminal access can invite a host to run commands",
+            ));
+        }
         self.create_invite(Some(id.to_owned()), grants)
     }
     /// A worker-only invitation a paired operator device asks for, so the
@@ -652,7 +660,7 @@ impl State {
     fn create_invite(&mut self, issuer: Option<String>, grants: Grants) -> io::Result<Pairing> {
         if !grants.valid() {
             return Err(io::Error::other(
-                "An invitation grants device access, worker access or both, and terminal access only with device access",
+                "An invitation grants device access, a host link (workers, commands or both) or both, and terminal access only with device access",
             ));
         }
         let origin = self.door()?.clone();
@@ -749,7 +757,7 @@ impl State {
         let (message, worker) = match source {
             Some(source) => (
                 format!("{code}.host.{source}"),
-                Some(self.worker_grant_for(source)?),
+                Some(self.worker_grant_for(source, invitation.grants)?),
             ),
             None => (code.to_owned(), None),
         };
@@ -770,7 +778,7 @@ impl State {
         invitation.used = invitation.used.with(role);
         let granted = invitation.grants;
         let used = invitation.used;
-        if (!granted.device || used.device) && (!granted.worker || used.worker) {
+        if (!granted.device || used.device) && (!granted.host_link() || used.host_link()) {
             self.invites.remove(&h);
         }
         Some(token)
@@ -857,14 +865,22 @@ impl State {
         self.approve_pending_with_terminal(id, false)
     }
     /// Approve a pending pairing request, optionally granting terminal access
-    /// to an operator device (worker hosts never receive terminal access).
+    /// to an operator device. A host link approved here may launch workers
+    /// but never holds terminal access or runs commands: the operator turns
+    /// commands on for the link afterwards.
     pub fn approve_pending_with_terminal(&mut self, id: &str, terminal: bool) -> Option<()> {
         let entry = self.pending.get(id).filter(|p| p.expires > now())?;
         if entry.token.is_some() {
             return Some(());
         }
         let worker = match &entry.source {
-            Some(source) => Some(self.worker_grant_for(source)?),
+            Some(source) => Some(self.worker_grant_for(
+                source,
+                Grants {
+                    worker: true,
+                    ..Grants::NONE
+                },
+            )?),
             None => None,
         };
         let (key, label, class) = (entry.key.clone(), entry.label.clone(), entry.class);
@@ -920,37 +936,46 @@ impl State {
         }
         PollState::Pending
     }
-    /// The grant a worker link starts with, narrowed by what the receiver
-    /// already allows this source host.
-    fn worker_grant_for(&self, source: &str) -> Option<crate::admin::WorkerGrant> {
+    /// The grant a host link starts with: the worker grants when `granted`
+    /// includes workers, narrowed by what the receiver already allows this
+    /// source host, and commands exactly when `granted` includes them.
+    fn worker_grant_for(&self, source: &str, granted: Grants) -> Option<crate::admin::WorkerGrant> {
         if !crate::paired_hosts::valid_id(source)
             || self.host_id().ok()?.eq_ignore_ascii_case(source)
+            || !granted.host_link()
         {
             return None;
         }
+        let workers = granted.worker;
         let mut grant = crate::admin::WorkerGrant {
             source: source.to_ascii_lowercase(),
+            may_launch: workers,
+            may_sync_memory: workers,
+            may_accept_moves: workers,
             // Routine definitions can contain private instructions and can
             // launch unattended turns, so the owner grants access separately.
-            may_launch: true,
-            may_sync_memory: true,
-            may_accept_moves: true,
-            may_manage_routines: self.disk.devices.values().any(|r| {
-                r.device
-                    .worker
-                    .as_ref()
-                    .is_some_and(|prior| prior.source == source && prior.may_manage_routines)
-            }),
+            may_manage_routines: workers
+                && self.disk.devices.values().any(|r| {
+                    r.device
+                        .worker
+                        .as_ref()
+                        .is_some_and(|prior| prior.source == source && prior.may_manage_routines)
+                }),
+            // Never carried over from an earlier link of the same source:
+            // only this invitation, or the operator later, turns it on.
+            may_run_commands: granted.commands,
             ceiling: ox_desk_core::modes::Level::Yolo,
         };
         // A replacement key keeps restrictions the receiver already set for
-        // this source, even while the new key is still being persisted.
+        // this source, even while the new key is still being persisted. A
+        // link that only ever ran commands holds no worker grant to restrict
+        // with: its worker grants are off because they were never given.
         for prior in self
             .disk
             .devices
             .values()
             .filter_map(|r| r.device.worker.as_ref())
-            .filter(|w| w.source == grant.source)
+            .filter(|w| w.source == grant.source && !commands_only(w))
         {
             grant.may_launch &= prior.may_launch;
             grant.may_sync_memory &= prior.may_sync_memory;
@@ -1033,6 +1058,9 @@ impl State {
         let expiry = self.disk.inactive_expiry_secs;
         self.iroh.is_some() && self.disk.devices.get(id).is_some_and(|r| r.current(expiry))
     }
+    pub(crate) fn device_label(&self, id: &str) -> Option<String> {
+        Some(self.disk.devices.get(id)?.device.label.clone())
+    }
     pub fn device_class(&self, id: &str) -> Option<DeviceClass> {
         Some(self.disk.devices.get(id)?.device.class)
     }
@@ -1093,6 +1121,34 @@ impl State {
         self.update(|disk| disk.devices.get_mut(id).unwrap().device.worker = Some(grant))?;
         self.signal();
         Ok(())
+    }
+    /// Turn the link's command grant on or off. Turning it off, like
+    /// revoking the link, ends the shells it has open (see `host_shell`).
+    pub(crate) fn command_access(
+        &mut self,
+        id: &str,
+        before: &crate::admin::WorkerGrant,
+        enabled: bool,
+    ) -> io::Result<()> {
+        let mut grant = self
+            .worker_grant(id)
+            .ok_or_else(|| io::Error::other("Unknown worker link"))?
+            .clone();
+        if &grant != before {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "Host link access changed. Refresh this link before saving.",
+            ));
+        }
+        grant.may_run_commands = enabled;
+        self.update(|disk| disk.devices.get_mut(id).unwrap().device.worker = Some(grant))?;
+        self.signal();
+        Ok(())
+    }
+    /// Whether the link `id` may run commands here now, for `source`.
+    pub(crate) fn may_run_commands(&self, id: &str, source: Option<&str>) -> bool {
+        self.worker_grant(id)
+            .is_some_and(|g| g.may_run_commands && source.is_none_or(|s| g.source == s))
     }
     /// Record the endpoint key a current device connected with. A new or
     /// changed key wakes the relay vouching.
@@ -1382,6 +1438,15 @@ impl State {
             .is_some_and(|registration| registration.push_preferences.fcm_session_alerts())
     }
 }
+/// A host link with commands and none of the worker grants: what a
+/// commands-only invitation registers.
+fn commands_only(grant: &crate::admin::WorkerGrant) -> bool {
+    grant.may_run_commands
+        && !grant.may_launch
+        && !grant.may_sync_memory
+        && !grant.may_accept_moves
+        && !grant.may_manage_routines
+}
 fn verify(key: &str, challenge: &str, sig: &str) -> bool {
     let (Ok(k), Ok(s)) = (B64.decode(key), B64.decode(sig)) else {
         return false;
@@ -1466,6 +1531,7 @@ mod tests {
             device: true,
             terminal: false,
             worker: true,
+            commands: false,
         };
         let pairing = s.invite(grants).unwrap();
         assert_eq!(pairing.grants, grants);
@@ -1590,11 +1656,14 @@ mod tests {
                 .is_some()
         );
 
-        // Terminal access goes to the device, never to the worker link.
+        // Terminal access goes to the device, never to the host link, even
+        // when the link may run commands: that is its own grant, served by
+        // the host shell service, never a device terminal.
         let all = Grants {
             device: true,
             terminal: true,
             worker: true,
+            commands: true,
         };
         let code = long_code(&s.invite(all).unwrap());
         let phone = s
@@ -1615,6 +1684,10 @@ mod tests {
         let host = s.identity(&host).unwrap();
         assert!(s.terminal_generation(&host).is_none());
         assert!(s.challenge(&host, Purpose::Terminal, None).is_none());
+        assert!(s.may_run_commands(&host, Some(SOURCE)));
+        assert!(!s.may_run_commands(&phone, None));
+        // The terminal grant of a device cannot be given to a host link.
+        assert!(s.terminal_grant(&host, true).is_err());
 
         // Nothing, or terminal access without a device, is not an invitation.
         assert!(s.invite(Grants::NONE).is_err());
@@ -1630,6 +1703,7 @@ mod tests {
                 terminal: true,
                 worker: true,
                 device: false,
+                commands: false,
             })
             .is_err()
         );
@@ -1946,6 +2020,7 @@ mod tests {
                     may_sync_memory: true,
                     may_manage_routines: false,
                     may_accept_moves: true,
+                    may_run_commands: false,
                     ceiling: ox_desk_core::modes::Level::Yolo,
                 }),
                 terminal: false,
@@ -2426,17 +2501,25 @@ mod tests {
             grant.ceiling = Level::Read;
         })
         .unwrap();
-        let same = s.worker_grant_for(SOURCE).unwrap();
+        let same = s
+            .worker_grant_for(SOURCE, crate::admin::WORKER_HOST)
+            .unwrap();
         assert!(!same.may_launch && !same.may_sync_memory && same.may_accept_moves);
         assert_eq!(same.ceiling, Level::Read);
         // Another source host starts from the defaults.
         let other = s
-            .worker_grant_for("11111111-1111-4111-8111-111111111111")
+            .worker_grant_for(
+                "11111111-1111-4111-8111-111111111111",
+                crate::admin::WORKER_HOST,
+            )
             .unwrap();
         assert!(other.may_launch && other.may_sync_memory && other.may_accept_moves);
         assert_eq!(other.ceiling, Level::Yolo);
         // This host is never its own worker source.
-        assert!(s.worker_grant_for(HOST_ID).is_none());
+        assert!(
+            s.worker_grant_for(HOST_ID, crate::admin::WORKER_HOST)
+                .is_none()
+        );
     }
     #[test]
     fn worker_links_keep_their_own_role_and_grant_through_restart_and_repair() {
@@ -2855,5 +2938,117 @@ mod tests {
         assert!(again.identity(&host).is_some());
         state.set_iroh(Some(address())).unwrap();
         assert!(state.identity(&host).is_some());
+    }
+
+    /// Commands are a third grant of a host link, beside workers and apart
+    /// from a device's terminal access: neither implies the other.
+    #[test]
+    fn a_host_link_runs_commands_only_when_its_invitation_or_operator_says_so() {
+        use crate::admin::{WORKER_HOST, host_invitation};
+        let dir = private();
+        let mut s = open(dir.path());
+        let (key, public) = device_key();
+        let link = |s: &mut State, grants: Grants| {
+            let code = long_code(&s.invite(grants).unwrap());
+            let message = format!("{code}.host.{SOURCE}");
+            let token = s
+                .pair(&code, &public, &sign(&key, &message), "Laptop", worker())
+                .unwrap();
+            (code, s.identity(&token).unwrap())
+        };
+        // A commands-only invitation: the desktop pairs as a device with no
+        // terminal, the host link gets commands and no workers.
+        let commands = host_invitation(false, true).unwrap();
+        let (code, host) = link(&mut s, commands);
+        let grant = s.worker_grant(&host).unwrap().clone();
+        assert!(grant.may_run_commands);
+        assert!(!grant.may_launch && !grant.may_sync_memory && !grant.may_accept_moves);
+        assert!(!grant.may_manage_routines);
+        assert!(s.terminal_generation(&host).is_none());
+        assert!(s.may_run_commands(&host, Some(SOURCE)));
+        assert!(!s.may_run_commands(&host, Some(HOST_ID)));
+        assert_eq!(
+            s.invitation_grants(&code),
+            Some(commands),
+            "device role left"
+        );
+        let desktop = s
+            .pair(
+                &code,
+                &public,
+                &sign(&key, &code),
+                "Laptop",
+                DeviceClass::Desktop,
+            )
+            .and_then(|token| s.identity(&token))
+            .unwrap();
+        assert!(s.terminal_generation(&desktop).is_none());
+        assert!(s.worker_grant(&desktop).is_none());
+        assert_eq!(s.invitation_grants(&code), None, "every role redeemed");
+
+        // A worker invitation gives no commands, and a later replacement key
+        // for the same source does not inherit them.
+        let (_, workers) = link(&mut s, WORKER_HOST);
+        let grant = s.worker_grant(&workers).unwrap().clone();
+        assert!(grant.may_launch && !grant.may_run_commands);
+        // Both: launches and commands.
+        let (_, both) = link(&mut s, host_invitation(true, true).unwrap());
+        let grant = s.worker_grant(&both).unwrap();
+        assert!(grant.may_launch && grant.may_run_commands);
+
+        // The receiving operator turns commands off and on per link.
+        let before = s.worker_grant(&host).unwrap().clone();
+        s.command_access(&host, &before, false).unwrap();
+        assert!(!s.may_run_commands(&host, None));
+        let stale = s.command_access(&host, &before, true).unwrap_err();
+        assert_eq!(stale.kind(), io::ErrorKind::AlreadyExists);
+        let off = s.worker_grant(&host).unwrap().clone();
+        s.command_access(&host, &off, true).unwrap();
+        assert!(s.may_run_commands(&host, None));
+        // It survives a restart, and a revoked link holds nothing.
+        drop(s);
+        let mut s = open(dir.path());
+        assert!(s.may_run_commands(&host, Some(SOURCE)));
+        s.revoke(&host).unwrap();
+        assert!(!s.may_run_commands(&host, None));
+        // A device never has a command grant, terminal or not.
+        assert!(!s.may_run_commands(&desktop, None));
+        let device = s.worker_grant(&desktop).cloned();
+        assert!(device.is_none());
+        assert!(s.command_access(&desktop, &off, true).is_err());
+    }
+
+    #[test]
+    fn a_window_approval_and_a_device_without_a_terminal_grant_no_commands() {
+        let dir = private();
+        let mut s = open(dir.path());
+        let (key, public) = device_key();
+        s.open_window().unwrap();
+        let pending = s.request_window(&public, "Studio", worker()).unwrap();
+        s.approve_pending(&pending.id).unwrap();
+        let PollState::Approved(token) = s.poll_window(&pending.id) else {
+            panic!("approved");
+        };
+        let host = s.identity(&token).unwrap();
+        let grant = s.worker_grant(&host).unwrap();
+        assert!(grant.may_launch && !grant.may_run_commands);
+
+        // A device passes on commands only when it holds terminal access.
+        let code = long_code(&s.invite(Grants::DEVICE).unwrap());
+        let phone = s
+            .pair(
+                &code,
+                &public,
+                &sign(&key, &code),
+                "Phone",
+                DeviceClass::Phone,
+            )
+            .and_then(|token| s.identity(&token))
+            .unwrap();
+        let commands = crate::admin::host_invitation(false, true).unwrap();
+        let refused = s.device_invite(&phone, commands).err().unwrap();
+        assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+        s.terminal_grant(&phone, true).unwrap();
+        assert_eq!(s.device_invite(&phone, commands).unwrap().grants, commands);
     }
 }

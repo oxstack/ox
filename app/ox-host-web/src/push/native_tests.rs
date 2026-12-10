@@ -165,6 +165,7 @@ fn app(dir: &Path, state: State, service: Arc<Service>) -> App {
         inventory: Default::default(),
         discovered: Default::default(),
         terminals: Default::default(),
+        shells: Default::default(),
         push_relay: Some(service),
     }
 }

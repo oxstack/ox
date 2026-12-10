@@ -451,6 +451,7 @@ fn a_vouch_names_the_host_its_devices_and_its_linked_hosts() {
         inventory: Default::default(),
         discovered: Default::default(),
         terminals: Default::default(),
+        shells: Default::default(),
         push_relay: None,
     };
     let ids = known_ids(&app);

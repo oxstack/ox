@@ -696,6 +696,41 @@ impl PairedClient {
         )
         .await
     }
+    /// One call on the receiving host's shell service, under this link's
+    /// command grant. `name` is how the caller knows that host, for errors.
+    pub async fn host_shell(&self, request: &str, name: &str) -> io::Result<Value> {
+        let proof = self.proof("worker", Some(request)).await?;
+        let answer = send(
+            &self.origin,
+            "host-shell",
+            Some(&self.cookie),
+            &json!({"request":request,"proof":proof}),
+            // The receiver waits up to 20 s for output (`host_shell::MAX_WAIT_MS`).
+            Some(Duration::from_secs(40)),
+            None,
+        )
+        .await?;
+        let status = answer.status;
+        let body: Value = answer.json().unwrap_or(Value::Null);
+        if status.is_success() {
+            return Ok(body);
+        }
+        let said = body["error"].as_str().map(str::to_owned);
+        Err(match status {
+            // A host from before the command grant has no such route.
+            reqwest::StatusCode::NOT_FOUND if said.is_none() => io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("Update OX on {name} to run commands there."),
+            ),
+            reqwest::StatusCode::FORBIDDEN => io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                said.unwrap_or_else(|| {
+                    format!("{name} does not let this host run commands there.")
+                }),
+            ),
+            _ => io::Error::other(said.unwrap_or_else(|| format!("{name} answered {status}."))),
+        })
+    }
     pub async fn revoke_self(&self) -> io::Result<()> {
         let devices = self.settings(json!({"action":"devices"})).await?;
         let id = devices["self"]
