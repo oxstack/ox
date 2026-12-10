@@ -739,6 +739,12 @@ async fn attach(
 ) {
     let screen = &session.screen;
     let mut updates = session.changed.subscribe();
+    // Viewports are one compressed stream for the life of this socket.
+    let Ok(mut stream) = crate::stream_compression::Compressor::new() else {
+        ws.send_error("The host could not start or continue this terminal.")
+            .await;
+        return;
+    };
     let mut last = None;
     let mut sequence = 0u64;
     let mut announced_running = false;
@@ -985,6 +991,10 @@ async fn attach(
                 }
                 let frame = frame.encode();
                 if frame.len() > MAX_OUTPUT_BYTES || !allowed(app, grant) {
+                    break;
+                }
+                let Ok(frame) = stream.message(&frame) else { break };
+                if frame.len() > MAX_OUTPUT_BYTES {
                     break;
                 }
                 // A client stalled on a large viewport must not delay revocation.
