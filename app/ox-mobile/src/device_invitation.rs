@@ -80,23 +80,69 @@ impl PairingCode {
     }
 }
 
-/// The grants an invitation asks for, as `(terminal, worker)`. A code for
-/// another OX host is the worker-host one, so it never carries terminal access.
-#[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
-pub(crate) fn asked(host: bool, terminal: bool, this_has_terminal: bool) -> (bool, bool) {
-    (!host && terminal && this_has_terminal, host)
+/// What one pairing code asks the host to grant.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Asked {
+    pub(crate) terminal: bool,
+    pub(crate) worker: bool,
+    pub(crate) commands: bool,
 }
 
-/// The host refuses terminal access this phone does not have itself. A grant
-/// is named only when it is on, so a host of the previous release, which
-/// knows no grants, still issues a plain invitation.
-pub(crate) fn pair_device_request(terminal: bool, worker: bool) -> serde_json::Value {
+/// What the form asks for. A code for a desktop or phone may add terminal
+/// access; a code for another OX host never does, and links it for workers,
+/// commands or both. Terminal access and commands need this phone to hold
+/// terminal access itself. `None` when a host code would grant neither.
+#[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
+pub(crate) fn asked(
+    host: bool,
+    terminal: bool,
+    workers: bool,
+    commands: bool,
+    this_has_terminal: bool,
+) -> Option<Asked> {
+    if !host {
+        return Some(Asked {
+            terminal: terminal && this_has_terminal,
+            ..Asked::default()
+        });
+    }
+    let commands = commands && this_has_terminal;
+    (workers || commands).then_some(Asked {
+        terminal: false,
+        worker: workers,
+        commands,
+    })
+}
+
+/// What the host part of the form says under its two switches.
+#[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
+pub(crate) fn host_note(workers: bool, commands: bool, this_has_terminal: bool) -> &'static str {
+    match (workers, commands) {
+        (false, false) => "Choose at least one: start workers or run commands.",
+        (_, true) => {
+            "Run commands lets agents on that host open shells here and run commands as you, with no further prompt, like a saved SSH key. This host records every command; turn it off or revoke the link under Worker hosts at any time."
+        }
+        (true, false) if !this_has_terminal => {
+            "Only a phone with terminal access on this host can let another host run commands here."
+        }
+        (true, false) => "Workers only: that host cannot run commands here.",
+    }
+}
+
+/// The host refuses terminal access or commands this phone does not have
+/// itself. A grant is named only when it is on, so a host of the previous
+/// release, which knows no grants, still issues a plain invitation, and one
+/// that knows no commands refuses a code with them rather than drop them.
+pub(crate) fn pair_device_request(asked: Asked) -> serde_json::Value {
     let mut request = serde_json::json!({"action":"pair_device"});
-    if terminal {
+    if asked.terminal {
         request["terminal"] = true.into();
     }
-    if worker {
+    if asked.worker {
         request["worker"] = true.into();
+    }
+    if asked.commands {
+        request["commands"] = true.into();
     }
     request
 }
@@ -106,29 +152,99 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn grants(terminal: bool, worker: bool, commands: bool) -> Option<Asked> {
+        Some(Asked {
+            terminal,
+            worker,
+            commands,
+        })
+    }
+
     #[test]
-    fn a_host_code_grants_workers_and_never_a_terminal() {
-        assert_eq!(asked(false, false, true), (false, false));
-        assert_eq!(asked(false, true, true), (true, false));
+    fn a_host_code_grants_workers_commands_or_both_and_never_a_terminal() {
+        assert_eq!(
+            asked(false, false, true, true, true),
+            grants(false, false, false)
+        );
+        assert_eq!(
+            asked(false, true, true, true, true),
+            grants(true, false, false)
+        );
         // A phone without terminal access cannot pass it on.
-        assert_eq!(asked(false, true, false), (false, false));
-        assert_eq!(asked(true, true, true), (false, true));
+        assert_eq!(
+            asked(false, true, false, false, false),
+            grants(false, false, false)
+        );
+        assert_eq!(
+            asked(true, true, true, false, true),
+            grants(false, true, false)
+        );
+        assert_eq!(
+            asked(true, true, false, true, true),
+            grants(false, false, true)
+        );
+        assert_eq!(
+            asked(true, false, true, true, true),
+            grants(false, true, true)
+        );
+        // Neither is no host code; commands need this phone's terminal access.
+        assert_eq!(asked(true, false, false, false, true), None);
+        assert_eq!(asked(true, false, false, true, false), None);
+        assert_eq!(
+            asked(true, false, true, true, false),
+            grants(false, true, false)
+        );
     }
 
     #[test]
     fn an_invitation_request_names_only_the_grants_that_are_on() {
         assert_eq!(
-            pair_device_request(false, false),
+            pair_device_request(Asked::default()),
             json!({"action":"pair_device"})
         );
         assert_eq!(
-            pair_device_request(true, true),
+            pair_device_request(grants(true, true, false).unwrap()),
             json!({"action":"pair_device","terminal":true,"worker":true})
         );
         assert_eq!(
-            pair_device_request(false, true),
+            pair_device_request(grants(false, true, false).unwrap()),
             json!({"action":"pair_device","worker":true})
         );
+        assert_eq!(
+            pair_device_request(grants(false, false, true).unwrap()),
+            json!({"action":"pair_device","commands":true})
+        );
+    }
+
+    #[test]
+    fn the_host_note_says_what_the_link_may_do() {
+        assert!(host_note(false, false, true).contains("at least one"));
+        assert!(host_note(true, true, true).contains("records every command"));
+        assert!(host_note(false, true, true).contains("no further prompt"));
+        assert!(host_note(true, false, false).contains("terminal access"));
+        assert!(host_note(true, false, true).starts_with("Workers only"));
+    }
+
+    /// A host that knows no commands reads `pair_device` with exactly these
+    /// fields and refuses any other, so it never makes a code without them.
+    #[test]
+    fn a_host_without_commands_refuses_a_code_that_asks_for_them() {
+        #[derive(serde::Deserialize)]
+        #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+        enum Previous {
+            PairDevice {
+                #[serde(default)]
+                #[allow(dead_code)]
+                terminal: bool,
+                #[serde(default)]
+                #[allow(dead_code)]
+                worker: bool,
+            },
+        }
+        let read = |asked| serde_json::from_value::<Previous>(pair_device_request(asked));
+        assert!(read(grants(true, true, false).unwrap()).is_ok());
+        assert!(read(grants(false, false, true).unwrap()).is_err());
+        assert!(read(grants(false, true, true).unwrap()).is_err());
     }
 
     const ONE: &str = "iroh://1111111111111111111111111111111111111111111111111111111111111111";
