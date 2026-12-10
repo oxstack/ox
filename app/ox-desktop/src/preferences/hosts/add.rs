@@ -1,10 +1,12 @@
-//! Add host: pair this desktop with a host, and with the same invitation let
-//! this computer's own host run workers there.
+//! Add host: pair this desktop with a host, and with the same invitation link
+//! this computer's own host to it, for workers, commands or both, as the
+//! invitation grants.
 use ox_host_web::Grants;
 use std::io;
 
-/// Shown when the invitation did not allow a worker host link.
-pub(super) const WORKER_HINT: &str = "Run ox host pair --worker-host on that host to allow this";
+/// Shown when the invitation did not allow a host link.
+pub(super) const WORKER_HINT: &str =
+    "Run ox host pair --worker-host, --commands or both on that host to allow this";
 
 /// What was typed in the one Add host field: an invitation link, a host
 /// address waiting in a pairing window, or an address followed by its code.
@@ -28,8 +30,8 @@ impl Entry {
 }
 
 /// Pair the device first. When `link_workers` is set and the invitation
-/// grants a worker host (or the host is too old to say), redeem the worker
-/// role of the same invitation on this computer's host. The device pairing
+/// grants a host link, for workers, commands or both (or the host is too old
+/// to say), redeem that role of the same invitation on this computer's host. The device pairing
 /// stands even when that second step fails; the returned notice says why.
 pub(super) fn add<T>(
     link_workers: bool,
@@ -40,18 +42,33 @@ pub(super) fn add<T>(
     if !link_workers {
         return Ok((host, None));
     }
-    if grants.is_some_and(|grants| !grants.worker) {
+    if grants.is_some_and(|grants| !grants.host_link()) {
         return Ok((
             host,
             Some(format!(
-                "Host added. This invitation does not allow worker hosts. {WORKER_HINT}."
+                "Host added. This invitation does not link another host. {WORKER_HINT}."
             )),
         ));
     }
-    let notice = link_worker()
-        .err()
-        .map(|error| format!("Host added; worker link failed: {error}"));
+    let notice = match link_worker() {
+        Err(error) => Some(format!("Host added; host link failed: {error}")),
+        Ok(()) => grants.and_then(linked),
+    };
     Ok((host, notice))
+}
+
+/// What a host link made from `grants` lets this computer do there, when it
+/// is not the usual worker link.
+fn linked(grants: Grants) -> Option<String> {
+    match (grants.worker, grants.commands) {
+        (true, true) => {
+            Some("Host added. Agents here may start workers and run commands there.".into())
+        }
+        (false, true) => {
+            Some("Host added. Agents here may run commands there; it does not take workers.".into())
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -63,6 +80,7 @@ mod tests {
         device: true,
         terminal: false,
         worker: true,
+        commands: false,
     };
 
     fn run(
@@ -97,7 +115,7 @@ mod tests {
             result.unwrap(),
             (
                 "studio",
-                Some("Host added; worker link failed: refused".into())
+                Some("Host added; host link failed: refused".into())
             )
         );
     }
@@ -108,6 +126,25 @@ mod tests {
         assert!(!linked);
         let notice = result.unwrap().1.unwrap();
         assert!(notice.contains(WORKER_HINT), "{notice}");
+    }
+
+    #[test]
+    fn a_commands_invitation_links_this_computer_and_says_what_it_allows() {
+        let commands = ox_host_web::admin::host_invitation(false, true).unwrap();
+        let (result, linked) = run(true, Some(commands), Ok(()));
+        assert!(linked);
+        let notice = result.unwrap().1.unwrap();
+        assert!(notice.contains("run commands") && notice.contains("does not take workers"));
+        let both = ox_host_web::admin::host_invitation(true, true).unwrap();
+        let (result, linked) = run(true, Some(both), Ok(()));
+        assert!(linked);
+        assert!(
+            result
+                .unwrap()
+                .1
+                .unwrap()
+                .contains("start workers and run commands")
+        );
     }
 
     #[test]
@@ -126,7 +163,7 @@ mod tests {
                 .unwrap()
                 .1
                 .unwrap()
-                .starts_with("Host added; worker link failed")
+                .starts_with("Host added; host link failed")
         );
     }
 

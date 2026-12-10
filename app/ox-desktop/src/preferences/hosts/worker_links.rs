@@ -24,6 +24,11 @@ pub(super) struct Directory {
     mode_policy: Option<HostPolicy>,
 }
 
+/// What the command grant of an incoming link means.
+pub(super) const COMMANDS_TOOLTIP: &str = "Let this host's agents open shells and run commands here as you, with no further prompt, like a saved SSH key. Every command is recorded in host-commands.log. Off ends its open shells.";
+/// Shown when the host predates the command grant.
+const OLDER_HOST_COMMANDS: &str = "Update OX on this host to let linked hosts run commands here.";
+
 fn local(request: admin::Request) -> io::Result<admin::Reply> {
     let paths = ox_host_service::Paths::discover()?;
     ox_host_web::access::status(&paths).map_err(io::Error::other)?;
@@ -143,6 +148,54 @@ impl Hosts {
             directory(selected.as_ref())
         }, |s, links, _| { s.links = Some(links); });
     }
+    /// Turn an incoming link's command grant on or off. Off ends its shells.
+    fn command_access(
+        &mut self,
+        id: String,
+        before: WorkerGrant,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let selected = self.selected.clone();
+        self.work(
+            cx,
+            move || {
+                match selected.as_ref() {
+                    Some(host) => {
+                        let result = host
+                            .settings(json!({"action":"command_access", "id":id, "before":before, "enabled":enabled}))
+                            .map_err(|e| {
+                                match e.kind() {
+                                    io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported => {
+                                        io::Error::other(OLDER_HOST_COMMANDS)
+                                    }
+                                    io::ErrorKind::PermissionDenied if enabled => io::Error::other(
+                                        "Only a device with terminal access on that host can let a linked host run commands there.",
+                                    ),
+                                    _ => e,
+                                }
+                            })?;
+                        if let Some(error) = result["error"].as_str() {
+                            return Err(io::Error::other(error));
+                        }
+                    }
+                    None => {
+                        local(admin::Request::CommandAccess { id, before, enabled }).map_err(
+                            |e| {
+                                if e.to_string().contains("command_access") {
+                                    io::Error::other(OLDER_HOST_COMMANDS)
+                                } else {
+                                    e
+                                }
+                            },
+                        )?;
+                    }
+                }
+                directory(selected.as_ref())
+            },
+            |s, links, _| s.links = Some(links),
+        );
+    }
     fn revoke_incoming(&mut self, id: String, cx: &mut Context<Self>) {
         let selected = self.selected.clone();
         self.work(
@@ -211,7 +264,7 @@ impl Hosts {
                 div()
                     .flex()
                     .flex_col()
-                    .child(format!("{} · Linked for workers", name(host, cx)))
+                    .child(format!("{} · Linked", name(host, cx)))
                     .child(
                         div()
                             .text_size(p.text(crate::appearance::Step::Label))
@@ -233,7 +286,7 @@ impl Hosts {
         section = section
             .child(crate::preferences::layout::field(
                 p,
-                "Worker invitation",
+                "Host invitation",
                 crate::preferences::rail::form_input(&self.worker_address, self.busy),
             ))
             .child(crate::preferences::layout::field(
@@ -311,6 +364,27 @@ impl Hosts {
                         )
                     }),
                 ));
+            {
+                let id = incoming.id.clone();
+                let grant = before.clone();
+                section = section.child(
+                    kit::choice_button(
+                        p,
+                        ("worker-commands", i),
+                        if grant.may_run_commands {
+                            "Allow commands · On"
+                        } else {
+                            "Allow commands · Off"
+                        },
+                        grant.may_run_commands,
+                        !self.busy,
+                        cx.listener(move |s, _, _, cx| {
+                            s.command_access(id.clone(), grant.clone(), !grant.may_run_commands, cx)
+                        }),
+                    )
+                    .tooltip(COMMANDS_TOOLTIP),
+                );
+            }
             if links.supports_session_moves {
                 let id = incoming.id.clone();
                 let grant = before.clone();

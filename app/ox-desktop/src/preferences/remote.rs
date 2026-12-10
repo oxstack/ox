@@ -44,6 +44,9 @@ pub(super) struct Remote {
     /// Who the next invitation is for, and what a device invitation adds.
     audience: Audience,
     terminal: bool,
+    /// What a host invitation's link may do: at least one of the two.
+    host_workers: bool,
+    host_commands: bool,
     rename: Option<(String, Entity<InputState>)>,
     own_relay: Option<OwnRelayForm>,
 }
@@ -70,6 +73,8 @@ impl Remote {
             search_pairing: None,
             audience: Audience::Device,
             terminal: false,
+            host_workers: true,
+            host_commands: false,
             rename: None,
             own_relay: None,
         };
@@ -122,9 +127,13 @@ impl Remote {
             self.audience
         }
     }
-    fn grants(&self) -> Grants {
-        self.audience()
-            .grants(self.terminal && self.self_has_terminal())
+    fn grants(&self) -> Option<Grants> {
+        let can_grant = self.self_has_terminal();
+        self.audience().grants(
+            self.terminal && can_grant,
+            self.host_workers,
+            self.host_commands && can_grant,
+        )
     }
     fn submit(&mut self, op: Operation, cx: &mut Context<Self>) {
         let renamed = matches!(op, Operation::RenameDevice(..));
@@ -300,6 +309,46 @@ impl Remote {
                     }),
                 ))
         });
+        // A host link may start workers here, run commands here, or both.
+        let link = (audience == Audience::Host).then(|| {
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .items_center()
+                .child("Its agents may")
+                .child(crate::kit::choice_button(
+                    p,
+                    "remote-host-workers",
+                    if self.host_workers {
+                        "Start workers · On"
+                    } else {
+                        "Start workers · Off"
+                    },
+                    self.host_workers,
+                    !self.busy,
+                    cx.listener(|s, _, _, cx| {
+                        s.host_workers = !s.host_workers;
+                        cx.notify();
+                    }),
+                ))
+                .child(crate::kit::choice_button(
+                    p,
+                    "remote-host-commands",
+                    if self.host_commands && can_grant_terminal {
+                        "Run commands · On"
+                    } else {
+                        "Run commands · Off"
+                    },
+                    self.host_commands && can_grant_terminal,
+                    !self.busy && can_grant_terminal,
+                    cx.listener(|s, _, _, cx| {
+                        s.host_commands = !s.host_commands;
+                        cx.notify();
+                    }),
+                ))
+        });
+        let grants = self.grants();
         div()
             .flex()
             .flex_col()
@@ -317,6 +366,11 @@ impl Remote {
             .child(choices)
             .child(Self::note(p, audience.includes()))
             .children(optional)
+            .children(link)
+            .children(
+                (audience == Audience::Host)
+                    .then(|| Self::note(p, commands_note(grants, can_grant_terminal))),
+            )
             .child(Self::note(p, audience.terminal_note(can_grant_terminal)))
             .child(button(
                 p,
@@ -327,10 +381,11 @@ impl Remote {
                     audience.action()
                 },
                 true,
-                !self.busy,
+                !self.busy && grants.is_some(),
                 cx.listener(|s, _, _, cx| {
-                    let grants = s.grants();
-                    s.submit(Operation::Pair(grants), cx)
+                    if let Some(grants) = s.grants() {
+                        s.submit(Operation::Pair(grants), cx)
+                    }
                 }),
             ))
     }
@@ -826,7 +881,7 @@ impl Audience {
         match self {
             Self::Device => "Always included: open and run sessions on this computer.",
             Self::Host => {
-                "Always included: agents on that host start workers here, and the desktop on that machine opens sessions on this computer."
+                "Always included: the desktop on that machine opens sessions on this computer. Choose what agents on that host may do here: start workers, run commands, or both."
             }
         }
     }
@@ -843,15 +898,31 @@ impl Audience {
             }
         }
     }
-    /// Terminal access belongs to a device invitation only.
-    fn grants(self, terminal: bool) -> Grants {
+    /// Terminal access belongs to a device invitation only; workers and
+    /// commands to a host invitation only, which needs at least one of them.
+    fn grants(self, terminal: bool, workers: bool, commands: bool) -> Option<Grants> {
         match self {
-            Self::Device => Grants {
-                device: true,
+            Self::Device => Some(Grants {
                 terminal,
-                worker: false,
-            },
-            Self::Host => ox_host_web::access::WORKER_HOST,
+                ..Grants::DEVICE
+            }),
+            Self::Host => ox_host_web::admin::host_invitation(workers, commands),
+        }
+    }
+}
+
+/// What a host invitation's link may do here, or why it cannot be made.
+fn commands_note(grants: Option<Grants>, can_grant: bool) -> &'static str {
+    match grants {
+        None => "Choose at least one: start workers or run commands.",
+        Some(grants) if grants.commands => {
+            "Run commands lets agents on that host open shells here and run commands as you, with no further prompt, like a saved SSH key. This computer records every command, and you can turn it off or revoke the link under Hosts at any time."
+        }
+        Some(_) if !can_grant => {
+            "Only a device with terminal access on this host can let another host run commands here."
+        }
+        Some(_) => {
+            "Workers only: that host cannot run commands here. Turn on Run commands to allow it."
         }
     }
 }
@@ -866,8 +937,11 @@ fn granted(grants: Grants) -> String {
             "a device"
         });
     }
-    if grants.worker {
-        parts.push("a worker host");
+    match (grants.worker, grants.commands) {
+        (true, true) => parts.push("a host that starts workers and runs commands"),
+        (true, false) => parts.push("a worker host"),
+        (false, true) => parts.push("a host that runs commands"),
+        (false, false) => {}
     }
     format!("This invitation adds {}.", parts.join(" and "))
 }
@@ -1166,23 +1240,46 @@ mod tests {
             granted(Grants {
                 device: true,
                 terminal: true,
-                worker: true
+                worker: true,
+                commands: false,
             }),
             "This invitation adds a device with terminal access and a worker host."
+        );
+        assert_eq!(
+            granted(ox_host_web::admin::host_invitation(false, true).unwrap()),
+            "This invitation adds a device and a host that runs commands."
         );
     }
 
     #[::core::prelude::v1::test]
     fn the_audience_decides_which_grants_an_invitation_can_carry() {
-        assert_eq!(Audience::Device.grants(false), Grants::DEVICE);
-        assert!(Audience::Device.grants(true).terminal);
-        assert!(!Audience::Device.grants(true).worker);
-        // A host invitation is the worker-host one and never carries a terminal.
+        assert_eq!(
+            Audience::Device.grants(false, true, true),
+            Some(Grants::DEVICE)
+        );
+        let device = Audience::Device.grants(true, true, true).unwrap();
+        assert!(device.terminal && !device.worker && !device.commands);
+        // A host invitation never carries a terminal, and carries workers,
+        // commands or both: never neither.
         for terminal in [false, true] {
-            let host = Audience::Host.grants(terminal);
+            let host = Audience::Host.grants(terminal, true, false).unwrap();
             assert_eq!(host, ox_host_web::access::WORKER_HOST);
-            assert!(host.worker && host.device && !host.terminal);
+            let commands = Audience::Host.grants(terminal, false, true).unwrap();
+            assert!(commands.commands && commands.device && !commands.worker);
+            assert!(!commands.terminal);
+            let both = Audience::Host.grants(terminal, true, true).unwrap();
+            assert!(both.worker && both.commands && !both.terminal);
+            assert_eq!(Audience::Host.grants(terminal, false, false), None);
         }
+        assert!(commands_note(None, true).contains("at least one"));
+        assert!(
+            commands_note(Audience::Host.grants(false, true, true), true)
+                .contains("records every command")
+        );
+        assert!(
+            commands_note(Audience::Host.grants(false, true, false), false)
+                .contains("terminal access")
+        );
     }
 
     #[::core::prelude::v1::test]
