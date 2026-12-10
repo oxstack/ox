@@ -470,6 +470,10 @@ pub(crate) struct Engine {
     draining: Option<Instant>,
     state_dir: PathBuf,
     host_dir: PathBuf,
+    session_owner: Option<(
+        crate::rolling::ownership::Ownership,
+        crate::rolling::ownership::Slot,
+    )>,
     idle: Duration,
     next_reap: Instant,
     /// When a move that waits on this host is looked at again.
@@ -624,6 +628,24 @@ impl Engine {
             draining: None,
             state_dir: dir.to_owned(),
             host_dir: host_dir.to_owned(),
+            session_owner: if std::env::current_exe()
+                .ok()
+                .as_deref()
+                .and_then(ox_host_service::managed_install::generation_dir)
+                .is_some()
+            {
+                use crate::rolling::ownership::{Ownership, Slot};
+                Some((
+                    Ownership::open(host_dir)?,
+                    if dir == host_dir {
+                        Slot::Primary
+                    } else {
+                        Slot::Secondary
+                    },
+                ))
+            } else {
+                None
+            },
             idle,
             next_reap: Instant::now() + REAP_EVERY,
             next_move_check: Instant::now(),
@@ -3012,6 +3034,9 @@ impl Engine {
             live.terminal = None;
         }
         let opened = live.store.take_opened();
+        if let (Some(thread), Some((owners, slot))) = (&opened, &self.session_owner) {
+            owners.ensure_writer(scope, thread, *slot)?;
+        }
         // A new session from a worker launch or a worker fork receives its stamp
         // before it is first published, so no client sees it unstamped.
         let mut launched = None;

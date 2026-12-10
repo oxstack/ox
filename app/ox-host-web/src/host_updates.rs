@@ -456,6 +456,18 @@ mod controller {
                 let _ = self.publish_snapshot(&s);
             }
         }
+        /// Admit conversations to a staged package under the same revision as its download.
+        pub fn while_current<T>(
+            &self,
+            rev: u64,
+            apply: impl FnOnce() -> io::Result<T>,
+        ) -> io::Result<Option<T>> {
+            let state = self.state.lock().unwrap();
+            if state.revision != rev {
+                return Ok(None);
+            }
+            apply().map(Some)
+        }
         /// Serialize the final package switch with an operator's channel or mode change.
         pub fn finish<T>(
             &self,

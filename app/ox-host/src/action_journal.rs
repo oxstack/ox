@@ -63,6 +63,10 @@ impl Journal {
         Ok(Self { root })
     }
 
+    pub(crate) fn exists(state: &Path, scope: &Scope, id: &str) -> io::Result<bool> {
+        key_path(&state.join("action-receipts-v1"), scope, id)?.try_exists()
+    }
+
     pub(crate) fn claim(&self, scope: &Scope, id: &str, digest: [u8; 32]) -> io::Result<Admission> {
         let path = key_path(&self.root, scope, id)?;
         let record = Record {

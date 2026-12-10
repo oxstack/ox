@@ -23,7 +23,7 @@ const IDLE_POLL_BASE: Duration = Duration::from_secs(2);
 const IDLE_POLL_MAX: Duration = Duration::from_secs(5);
 const RECHECK_WHILE_WAITING: Duration = Duration::from_secs(1800);
 
-enum IdleProbe {
+pub(crate) enum IdleProbe {
     Reserved(UnixStream),
     Busy(Option<String>),
 }
@@ -63,7 +63,7 @@ fn retirement_due(mode: Mode, deadline: Option<u64>, now: std::time::SystemTime)
         })
 }
 
-fn verify_replacement(binary: &Path, state: &Path, version: &str) -> io::Result<()> {
+pub(crate) fn verify_replacement(binary: &Path, state: &Path, version: &str) -> io::Result<()> {
     let output = Command::new(binary)
         .arg("check-update-state")
         .arg("--state-dir")
@@ -84,6 +84,7 @@ fn verify_replacement(binary: &Path, state: &Path, version: &str) -> io::Result<
 /// The package store this host runs from, and the Desktop state directory whose
 /// preferences allow background updates.
 struct Install {
+    pool: Option<std::sync::Arc<crate::rolling::Pool>>,
     store: PathBuf,
     desktop: PathBuf,
 }
@@ -114,29 +115,36 @@ pub fn start(
         .set(controller)
         .map_err(|_| io::Error::other("Update service already initialized"))?;
     let Some(store) = store else { return Ok(()) };
-    let install = Install { store, desktop };
+    let install = Install {
+        store,
+        desktop,
+        pool,
+    };
     thread::Builder::new()
         .name("ox-host-updates".into())
         .spawn(move || {
             let controller = UPDATES.get().unwrap();
             let (initial, prefs) = controller.current();
-            if !prefs.scheduled {
+            if !prefs.scheduled
+                && !paths
+                    .state_dir
+                    .join("finish-generation-update.json")
+                    .exists()
+            {
                 controller.wait(initial, Duration::from_secs(60));
             }
             loop {
                 let (rev, prefs, immediate) = controller.current_request();
+                if let Some(pool) = &install.pool
+                    && let Err(e) = pool.finish_forced_update()
+                {
+                    controller.message(rev, format!("Could not finish the requested update: {e}"));
+                    controller.wait(rev, Duration::from_secs(15));
+                    continue;
+                }
                 let mut delay = Duration::from_secs(1800);
                 if prefs.scheduled || (prefs.mode != Mode::Manual && install.background_allowed()) {
-                    match check(
-                        controller,
-                        &install,
-                        &paths,
-                        rev,
-                        prefs,
-                        immediate,
-                        &tx,
-                        pool.as_deref(),
-                    ) {
+                    match check(controller, &install, &paths, rev, prefs, immediate, &tx) {
                         Ok(CheckOutcome::Replaced) => break,
                         Ok(CheckOutcome::Done) => (),
                         Ok(CheckOutcome::RetrySoon) => delay = Duration::from_secs(3),
@@ -176,8 +184,8 @@ fn check(
     prefs: Preferences,
     immediate: bool,
     tx: &SyncSender<Message>,
-    pool: Option<&crate::rolling::Pool>,
 ) -> io::Result<CheckOutcome> {
+    let pool = install.pool.as_deref();
     controller.message(
         rev,
         format!("Checking the {} channel", prefs.channel.name()),
@@ -207,6 +215,21 @@ fn check(
         serde_json::from_slice(&out.stdout)?
     };
     if pending.is_none() && !already_switched {
+        if let Some(pool) = pool
+            && (prefs.mode == Mode::Automatic || prefs.scheduled)
+            && !pool.converge(
+                &running,
+                crate::handover::version(),
+                immediate,
+                prefs.mode == Mode::Automatic,
+            )?
+        {
+            controller.message(
+                rev,
+                "Waiting for older conversations to finish on the other host release".into(),
+            );
+            return Ok(CheckOutcome::RetrySoon);
+        }
         controller.finish(rev, "Up to date", || Ok(()))?;
         return Ok(CheckOutcome::Done);
     }
@@ -222,9 +245,19 @@ fn check(
     if immediate {
         controller.message(rev, format!("Installing {version} now"));
     } else {
-        controller.message(rev, format!("Waiting for idle to install {version}"));
+        controller.message(rev, format!("Preparing {version}"));
     }
-    let retire_by = pending.as_ref().and_then(|c| c.retire_by);
+    let mut retire_by = pending.as_ref().and_then(|c| c.retire_by);
+    if let Some(pool) = pool {
+        retire_by = Some(pool.deadline("primary", &running, retire_by)?);
+    }
+    let target = match &pending {
+        Some(candidate) => candidate.host_binary(&install.store)?,
+        None => active.canonicalize()?,
+    };
+    if let Some(pool) = pool {
+        pool.note_secondary_candidate(&target, retire_by, immediate)?;
+    }
     let staged_at = Instant::now();
     let mut retry = IDLE_POLL_BASE;
     let mut error_retry = IDLE_POLL_BASE;
@@ -243,11 +276,7 @@ fn check(
                 }
                 Ok(IdleProbe::Busy(reason)) => {
                     if let Some(pool) = pool {
-                        let target = match &pending {
-                            Some(candidate) => candidate.host_binary(&install.store)?,
-                            None => active.canonicalize()?,
-                        };
-                        pool.stage(&target, &version)?;
+                        pool.stage(&target, &version, retire_by, rev)?;
                     }
                     error_retry = IDLE_POLL_BASE;
                     let status = match reason {
@@ -284,10 +313,6 @@ fn check(
         // A deadline can interrupt work. Prove that the successor understands
         // this host's actual ownership ledger before taking that step. The
         // probe never binds the live endpoint, opens a runtime or writes state.
-        let target = match &pending {
-            Some(candidate) => candidate.host_binary(&install.store)?,
-            None => active.canonicalize()?,
-        };
         if expired {
             verify_replacement(&target, &paths.state_dir, &version)?;
         }
@@ -321,7 +346,7 @@ fn check(
         });
         match result {
             Ok(Some(())) => {
-                tx.send(Message::Replace(target, reservation))
+                tx.send(Message::Replace(target.clone(), reservation))
                     .map_err(|_| io::Error::other("Host stopped"))?;
                 return Ok(CheckOutcome::Replaced);
             }
@@ -353,7 +378,7 @@ fn failure(out: &std::process::Output) -> io::Error {
         detail.trim().chars().take(500).collect()
     })
 }
-fn reserve(paths: &Paths) -> io::Result<IdleProbe> {
+pub(crate) fn reserve(paths: &Paths) -> io::Result<IdleProbe> {
     let mut socket = UnixStream::connect(&paths.socket)?;
     crate::transport::same_user(&socket)?;
     socket.set_read_timeout(Some(Duration::from_secs(10)))?;

@@ -156,7 +156,7 @@ fn serve(
         }
     }
     let pool = if host_dir.is_none() {
-        rolling::Pool::open(&paths)?
+        rolling::Pool::open(paths)?
     } else {
         None
     };
@@ -185,10 +185,10 @@ fn serve(
                 let bound = control::drain_bound(&drain_bound);
                 let _ = signals.send(Message::Drain(bound));
             } else {
-                if let Some(pool) = &stopping_pool {
-                    if let Err(error) = pool.stop() {
-                        eprintln!("Could not stop session host generation: {error}");
-                    }
+                if let Some(pool) = &stopping_pool
+                    && let Err(error) = pool.stop()
+                {
+                    eprintln!("Could not stop session host generation: {error}");
                 }
                 let _ = signals.send(Message::Stop);
                 break;

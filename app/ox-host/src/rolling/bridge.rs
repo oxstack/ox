@@ -23,7 +23,8 @@ use std::{
     time::Duration,
 };
 
-enum Event {
+pub(super) enum Event {
+    Selection,
     Request(Client),
     Reply(bool, Server),
     Closed,
@@ -119,45 +120,53 @@ fn serve(pool: Arc<Pool>, mut streams: Streams) -> io::Result<()> {
     let mut subscription: Option<Subscription> = None;
     let mut selected: Option<Arc<Backend>> = None;
     let mut views = Views::new();
+    let listener = Arc::new(tx.clone());
+    {
+        let mut listeners = pool.listeners.lock().unwrap_or_else(|p| p.into_inner());
+        listeners.retain(|weak| weak.strong_count() > 0);
+        listeners.push(Arc::downgrade(&listener));
+    }
     for event in rx {
-        match event {
-            Event::Closed => break,
-            Event::Request(mut request) => {
-                if selected.is_none()
-                    && version.is_some()
-                    && matches!(
-                        &request,
-                        Client::Act { .. }
-                            | Client::Subscribe { .. }
-                            | Client::WatchCatalog
-                            | Client::ReadLiveActivity { .. }
+        if let Some(protocol) = version {
+            let latest = pool
+                .selected
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            if let Some(generation) = latest
+                && selected
+                    .as_ref()
+                    .is_none_or(|current| !Arc::ptr_eq(current, &generation))
+            {
+                // Reconnect through Hello after a private engine is replaced, so its
+                // previous reader cannot publish packets in the new cursor epoch.
+                if selected.is_some() {
+                    break;
+                }
+                let mut remote = generation.connect()?;
+                write_frame(&mut remote, &Client::Hello { version: protocol })?;
+                if let Some(surface) = surface {
+                    write_frame(&mut remote, &Client::Surface { surface })?;
+                }
+                if let Some(sub) = &subscription
+                    && !matches!(
+                        &event,
+                        Event::Request(Client::Subscribe { .. } | Client::WatchCatalog)
                     )
                 {
-                    let latest = pool
-                        .selected
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .clone();
-                    if let Some(generation) = latest {
-                        let mut remote = generation.connect()?;
-                        write_frame(
-                            &mut remote,
-                            &Client::Hello {
-                                version: version.unwrap(),
-                            },
-                        )?;
-                        if let Some(surface) = surface {
-                            write_frame(&mut remote, &Client::Surface { surface })?;
-                        }
-                        if let Some(sub) = &subscription {
-                            write_frame(&mut remote, &sub.frame())?;
-                            write_frame(&mut streams.local, &sub.frame())?;
-                        }
-                        reader(&remote, tx.clone(), |r| Event::Reply(true, r))?;
-                        streams.remote = Some(remote);
-                        selected = Some(generation);
-                    }
+                    views.subscribe();
+                    write_frame(&mut remote, &sub.frame())?;
+                    write_frame(&mut streams.local, &sub.frame())?;
                 }
+                reader(&remote, tx.clone(), |r| Event::Reply(true, r))?;
+                streams.remote = Some(remote);
+                selected = Some(generation);
+            }
+        }
+        match event {
+            Event::Closed => break,
+            Event::Selection => (),
+            Event::Request(mut request) => {
                 match &request {
                     Client::Hello { version: v } => {
                         version = Some(*v);
@@ -173,31 +182,47 @@ fn serve(pool: Arc<Pool>, mut streams: Streams) -> io::Result<()> {
                 if let Some(backend) = &selected {
                     let remote = streams.remote.as_mut().unwrap();
                     match &mut request {
-                        Client::Surface { .. } | Client::WatchCatalog => {
-                            write_frame(remote, &request)?
+                        Client::Surface { .. } => write_frame(remote, &request)?,
+                        Client::ListProcesses { id } => {
+                            views.request_processes(id);
+                            write_frame(remote, &request)?;
+                        }
+                        Client::WatchCatalog => {
+                            views.subscribe();
+                            write_frame(remote, &request)?;
                         }
                         Client::Subscribe { after, .. } => {
+                            views.subscribe();
                             *after = None;
                             write_frame(remote, &request)?;
                         }
                         Client::Act {
-                            scope, action, id, ..
+                            scope,
+                            action,
+                            id,
+                            approval,
                         } => {
                             let scope = crate::runtime::canonical_scope(scope.clone())?;
-                            let owner = destination(&pool, Some(backend), &scope, action, id)?;
+                            let owner = destination(
+                                &pool,
+                                Some(backend),
+                                &scope,
+                                action,
+                                id,
+                                approval.as_deref(),
+                            )?;
                             if owner == Slot::Secondary {
                                 write_frame(remote, &request)?;
                                 continue;
                             }
-                            if owner != Slot::Primary {
-                                return Err(io::Error::other(
-                                    "Conversation belongs to an unavailable host release",
-                                ));
-                            }
                         }
                         Client::ReadLiveActivity { scope, thread }
-                            if pool.owners.owner(scope, "native", thread)?
-                                == Some(Slot::Secondary) =>
+                        | Client::TerminalPreview { scope, thread, .. }
+                            if pool.owners.owner(
+                                &crate::runtime::canonical_scope(scope.clone())?,
+                                "native",
+                                thread,
+                            )? == Some(Slot::Secondary) =>
                         {
                             write_frame(remote, &request)?;
                             continue;
@@ -205,21 +230,25 @@ fn serve(pool: Arc<Pool>, mut streams: Streams) -> io::Result<()> {
                         _ => (),
                     }
                 } else if let Client::Act {
-                    scope, action, id, ..
+                    scope,
+                    action,
+                    id,
+                    approval,
                 } = &mut request
+                    && must_pin(action)
                 {
-                    if must_pin(action) {
-                        let scope = crate::runtime::canonical_scope(scope.clone())?;
-                        if destination(&pool, None, &scope, action, id)? != Slot::Primary {
-                            return Err(io::Error::other("The conversation owner is reconnecting"));
-                        }
+                    let scope = crate::runtime::canonical_scope(scope.clone())?;
+                    if destination(&pool, None, &scope, action, id, approval.as_deref())?
+                        != Slot::Primary
+                    {
+                        return Err(io::Error::other("The conversation owner is reconnecting"));
                     }
                 }
                 write_frame(&mut streams.local, &request)?;
             }
             Event::Reply(remote, frame) => {
                 if let Some(backend) = &selected {
-                    if let Some(public) = views.incoming(&pool, backend, remote, frame)? {
+                    for public in views.incoming(&pool, backend, remote, frame)? {
                         write_frame(&mut streams.public, &public)?;
                     }
                 } else {
@@ -255,8 +284,12 @@ fn destination(
     scope: &Scope,
     action: &mut Action,
     id: &str,
+    approval: Option<&str>,
 ) -> io::Result<Slot> {
     let new = backend.map_or(Slot::Primary, |b| b.admission);
+    if must_pin(action) && crate::action_journal::Journal::exists(&pool.state, scope, id)? {
+        return pool.owners.bind(scope, "request", id, Slot::Primary);
+    }
     let preferred = match ownership::target(action) {
         Target::Draft => new,
         Target::Scope => Slot::Primary,
@@ -264,17 +297,24 @@ fn destination(
             .owners
             .owner(scope, "native", thread)?
             .unwrap_or(Slot::Primary),
-        Target::Approval(ask) => match views::native_id(ask) {
-            None => Slot::Primary,
-            Some(native) => {
-                match action {
-                    Action::AnswerAsk(ask, _)
-                    | Action::AnswerQuestions(ask, _)
-                    | Action::AnswerOpenCodeQuestions(ask, _) => *ask = native,
-                    _ => unreachable!(),
+        Target::Approval(ask) => match approval
+            .map(|t| pool.owners.owner(scope, "approval", t))
+            .transpose()?
+            .flatten()
+        {
+            Some(Slot::Secondary) => match views::native_id(ask) {
+                None => Slot::Primary,
+                Some(native) => {
+                    match action {
+                        Action::AnswerAsk(ask, _)
+                        | Action::AnswerQuestions(ask, _)
+                        | Action::AnswerOpenCodeQuestions(ask, _) => *ask = native,
+                        _ => unreachable!(),
+                    }
+                    Slot::Secondary
                 }
-                Slot::Secondary
-            }
+            },
+            _ => Slot::Primary,
         },
     };
     if must_pin(action) {

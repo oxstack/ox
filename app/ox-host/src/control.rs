@@ -239,6 +239,25 @@ pub(crate) fn restart_if_updated(paths: &Paths) -> io::Result<()> {
     Ok(())
 }
 
+/// Retire a privately supervised engine. Only the supervisor starts its replacement.
+pub(crate) fn retire_generation(paths: &Paths, bound: Duration) -> io::Result<()> {
+    let Some(host) = probe(paths)? else {
+        return Ok(());
+    };
+    fs::write(
+        paths.state_dir.join(BOUND_FILE),
+        bound.as_secs().to_string(),
+    )?;
+    signal(host.pid, libc::SIGUSR1)?;
+    if wait_stopped(paths, host.pid, bound + Duration::from_secs(15))? {
+        Ok(())
+    } else {
+        Err(io::Error::other(
+            "The old session engine has not released its native processes",
+        ))
+    }
+}
+
 pub(crate) fn restart(paths: &Paths, bound: Duration) -> io::Result<()> {
     match probe(paths)? {
         None => println!("OX host was not running."),

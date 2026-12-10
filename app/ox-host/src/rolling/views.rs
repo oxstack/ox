@@ -2,7 +2,7 @@
 //! Keep each sender's rows before projecting one list onto the public socket.
 use super::{Backend, Pool, ownership::Slot};
 use ox_desk_core::{
-    host_protocol::{AskView, Change, Cursor, Scope, ScopeState, Server, SessionView},
+    host_protocol::{AskView, Change, Cursor, ProcessView, Scope, ScopeState, Server, SessionView},
     runtime::RequestId,
 };
 use std::{collections::HashMap, io};
@@ -15,6 +15,9 @@ struct Rows {
 pub(super) struct Views {
     rows: [HashMap<Scope, Rows>; 2],
     snapshots: [Option<Vec<ScopeState>>; 2],
+    pending: Option<Vec<(bool, Server)>>,
+    pending_bytes: usize,
+    processes: HashMap<String, (String, Option<Vec<ProcessView>>)>,
     seq: u64,
     epoch: String,
 }
@@ -24,6 +27,9 @@ impl Views {
         Self {
             rows: Default::default(),
             snapshots: [None, None],
+            pending: None,
+            pending_bytes: 0,
+            processes: HashMap::new(),
             seq: 0,
             epoch: uuid::Uuid::new_v4().to_string(),
         }
@@ -62,7 +68,57 @@ impl Views {
             .collect()
     }
 
+    pub fn request_processes(&mut self, id: &mut String) {
+        let key = uuid::Uuid::new_v4().to_string();
+        let original = std::mem::replace(id, key.clone());
+        self.processes.insert(key, (original, None));
+    }
+
+    pub fn subscribe(&mut self) {
+        self.snapshots = [None, None];
+        self.pending = Some(Vec::new());
+        self.pending_bytes = 0;
+    }
+
     pub fn incoming(
+        &mut self,
+        pool: &Pool,
+        backend: &Backend,
+        remote: bool,
+        frame: Server,
+    ) -> io::Result<Vec<Server>> {
+        if matches!(&frame, Server::Delta { .. })
+            && let Some(pending) = &mut self.pending
+        {
+            if self.snapshots[usize::from(remote)].is_some() {
+                self.pending_bytes += serde_json::to_vec(&frame)?.len();
+                if self.pending_bytes > 16 * 1024 * 1024 {
+                    return Err(io::Error::other(
+                        "Reconnect to refresh the conversation snapshot",
+                    ));
+                }
+                pending.push((remote, frame));
+            }
+            return Ok(vec![]);
+        }
+        let Some(public) = self.project(pool, backend, remote, frame)? else {
+            return Ok(vec![]);
+        };
+        if matches!(&public, Server::Snapshot { .. })
+            && let Some(pending) = self.pending.take()
+        {
+            let mut frames = vec![public];
+            for (remote, frame) in pending {
+                if let Some(delta) = self.project(pool, backend, remote, frame)? {
+                    frames.push(delta);
+                }
+            }
+            return Ok(frames);
+        }
+        Ok(vec![public])
+    }
+
+    fn project(
         &mut self,
         pool: &Pool,
         backend: &Backend,
@@ -89,6 +145,8 @@ impl Views {
                 for s in scopes.iter_mut() {
                     if remote {
                         for ask in &mut s.asks {
+                            pool.owners
+                                .bind(&s.scope, "approval", &ask.token, Slot::Secondary)?;
                             ask.id = public_id(&ask.id)?;
                         }
                     }
@@ -138,8 +196,32 @@ impl Views {
                 changes,
                 cursor,
             } => {
-                for change in changes.iter_mut() {
-                    match change {
+                let source = if remote {
+                    Slot::Secondary
+                } else {
+                    Slot::Primary
+                };
+                let mut kept = Vec::with_capacity(changes.len());
+                for mut change in std::mem::take(changes) {
+                    let thread = match &change {
+                        Change::Transcript { thread, .. }
+                        | Change::Items { thread, .. }
+                        | Change::Append { thread, .. }
+                        | Change::Earlier { thread, .. }
+                        | Change::TimelineState { thread, .. }
+                        | Change::Retired { thread }
+                        | Change::Notification { thread, .. } => Some(thread),
+                        Change::Session { session } => Some(&session.id),
+                        Change::State { .. } if source != backend.admission => continue,
+                        _ => None,
+                    };
+                    if let Some(id) = thread
+                        && let Some(owner) = pool.owners.owner(scope, "native", id)?
+                        && owner != source
+                    {
+                        continue;
+                    }
+                    match &mut change {
                         Change::Sessions { sessions } => {
                             self.rows[side].entry(scope.clone()).or_default().sessions =
                                 std::mem::take(sessions);
@@ -157,6 +239,12 @@ impl Views {
                         Change::Asks { asks } => {
                             if remote {
                                 for ask in asks.iter_mut() {
+                                    pool.owners.bind(
+                                        scope,
+                                        "approval",
+                                        &ask.token,
+                                        Slot::Secondary,
+                                    )?;
                                     ask.id = public_id(&ask.id)?;
                                 }
                             }
@@ -169,8 +257,26 @@ impl Views {
                         } if remote => a.id = public_id(&a.id)?,
                         _ => (),
                     }
+                    kept.push(change);
                 }
+                if kept.is_empty() {
+                    return Ok(None);
+                }
+                *changes = kept;
                 *cursor = self.cursor();
+            }
+            Processes { id, processes } => {
+                if let Some((original, first)) = self.processes.remove(id) {
+                    let Some(mut other) = first else {
+                        self.processes
+                            .insert(id.clone(), (original, Some(std::mem::take(processes))));
+                        return Ok(None);
+                    };
+                    other.append(processes);
+                    other.sort_by_key(|p| std::cmp::Reverse(p.started_at));
+                    *processes = other;
+                    *id = original;
+                }
             }
             Hello { .. } if remote => return Ok(None),
             _ => (),

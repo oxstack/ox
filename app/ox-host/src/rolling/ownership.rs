@@ -10,7 +10,7 @@ use std::{
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum Slot {
+pub(crate) enum Slot {
     Primary,
     Secondary,
 }
@@ -76,6 +76,14 @@ impl Ownership {
         Ok(Self { directory })
     }
 
+    pub fn ensure_writer(&self, scope: &Scope, thread: &str, slot: Slot) -> io::Result<()> {
+        if self.bind(scope, "native", thread, slot)? != slot {
+            return Err(io::Error::other(
+                "The conversation is active on another OX host release",
+            ));
+        }
+        Ok(())
+    }
     fn path(&self, scope: &Scope, kind: &str, id: &str) -> io::Result<PathBuf> {
         let mut hash = Sha256::new();
         serde_json::to_writer(&mut hash, &(kind, scope, id))?;

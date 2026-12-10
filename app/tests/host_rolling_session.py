@@ -4,8 +4,9 @@ Run on Linux with two ox-host binaries, an ox helper, and stock Claude Code.
 The provider and both installations are disposable. The launcher records the
 actual host executable in its process ancestry when it starts native Claude.
 """
+
 from contextlib import ExitStack
-import os
+import json
 from pathlib import Path
 import shlex
 import shutil
@@ -25,11 +26,17 @@ def install(store, name, host, ox, trace):
     bin_dir = generation / "ox-desktop"
     bin_dir.mkdir(parents=True)
     shutil.copy2(host, bin_dir / "ox-host")
-    version = subprocess.check_output([host, "--version"], text=True).strip().split()[-1]
+    version = (
+        subprocess.check_output([host, "--version"], text=True).strip().split()[-1]
+    )
     (generation / ".ready").write_text(version)
     (generation / ".in-use").touch()
     helper = bin_dir / "ox"
     helper.write_text(f"""#!/bin/sh
+if [ "$1 $2" = 'update --stage-host-update' ]; then
+    printf '%s\\n' null
+    exit 0
+fi
 if [ "$1" = claude ]; then
     pid=$PPID
     while [ "$pid" -gt 1 ]; do
@@ -46,79 +53,231 @@ exec {shlex.quote(str(ox))} "$@"
     return bin_dir / "ox-host"
 
 
-def run(root, before, after, ox, claude, private):
+def run(root, before, after, ox, claude, third=None):
     with ExitStack() as resources:
         provider, env = setup(root, claude, resources)
-        env.update(XDG_STATE_HOME=str(root / "state"), OX_NO_BACKGROUND_UPDATE="1",
-                   ENABLE_TOOL_SEARCH="false")
+        env.update(
+            XDG_STATE_HOME=str(root / "state"),
+            OX_NO_BACKGROUND_UPDATE="1",
+            ENABLE_TOOL_SEARCH="false",
+        )
         store = root / ".ox-desktop"
         launches = root / "launches"
-        old = install(store, "release-" + "a"*64, before, ox, launches)
-        new = install(store, "release-" + "b"*64, after, ox, launches)
+        old = install(store, "release-" + "a" * 64, before, ox, launches)
+        new = install(store, "release-" + "b" * 64, after, ox, launches)
+        latest = install(store, "release-" + "c" * 64, third or after, ox, launches)
         (store / "headless").touch()
         (store / "current").symlink_to(old.parent.parent)
         (root / "bin/ox").symlink_to(ox)
         held, release, second = threading.Event(), threading.Event(), threading.Event()
+
+        release_second = threading.Event()
+        deliveries = []
 
         def respond(body, prompt):
             if prompt.startswith("FIRST-RELEASE"):
                 held.set()
                 release.wait(90)
             if prompt.startswith("SECOND-RELEASE"):
+                deliveries.append(prompt)
                 second.set()
+                release_second.wait(90)
             return [{"type": "text", "text": "completed " + prompt[:20]}]
 
         provider.script = respond
-        scope = {"project": str(root / "Beta"), "route": {"runtime": "claude", "billing": {"api": "fixture/demo"}}}
+        scope = {
+            "project": str(root / "Beta"),
+            "route": {"runtime": "claude", "billing": {"api": "fixture/demo"}},
+        }
         log = resources.enter_context((root / "host.log").open("w"))
-        with session_host(old, root, env, log):
+        with session_host(old, root, env, log) as primary:
             resources.callback(release.set)
+            resources.callback(release_second.set)
             client, identity = hello(env["OX_HOST_SOCKET"])
             ready(client, scope)
-            client.act(scope, "first", {"send_text": [None, "FIRST-RELEASE hold this reply"]})
-            first_id = client.until(lambda f: f.get("id") == "first" and f["type"] == "opened")["thread"]
+            client.act(
+                scope, "first", {"send_text": [None, "FIRST-RELEASE hold this reply"]}
+            )
+            first_id = client.until(
+                lambda f: f.get("id") == "first" and f["type"] == "opened"
+            )["thread"]
             assert held.wait(30), "first turn never reached the provider"
             assert str(old) in launches.read_text().splitlines()
             (store / "previous").symlink_to(old.parent.parent)
             (store / "selected").symlink_to(new.parent.parent)
             (store / "selected").replace(store / "current")
+
             def command(*args):
-                return subprocess.check_output([old, "update", "--socket", env["OX_HOST_SOCKET"],
-                      "--state-dir", env["OX_HOST_STATE_DIR"], *args], env=env, text=True, timeout=10)
+                return subprocess.check_output(
+                    [
+                        old,
+                        "update",
+                        "--socket",
+                        env["OX_HOST_SOCKET"],
+                        "--state-dir",
+                        env["OX_HOST_STATE_DIR"],
+                        *args,
+                    ],
+                    env=env,
+                    text=True,
+                    timeout=10,
+                )
+
             command("when-idle")
             deadline = time.monotonic() + 15
-            while "Waiting" not in (status := command("status")) and "new conversations" not in status.lower():
-                assert time.monotonic() < deadline, status
-                time.sleep(.1)
+            state_dir = Path(env["OX_HOST_STATE_DIR"])
+            selection = state_dir / "session-generation.json"
+            while not selection.exists():
+                assert time.monotonic() < deadline, command("status")
+                time.sleep(0.05)
             previous_launches = len(launches.read_text().splitlines())
             endpoint = env["OX_HOST_SOCKET"]
-            if private:
-                endpoint = str(Path(endpoint).with_name("generation.sock"))
-                proc = subprocess.Popen([new, "session-generation", "--socket", endpoint, "--state-dir", env["OX_HOST_STATE_DIR"]], env=env, stderr=log)
-                def stop_private():
-                    if proc.poll() is None:
-                        proc.terminate()
-                    proc.wait(timeout=10)
-                resources.callback(stop_private)
-                until = time.monotonic() + 10
-                while not Path(endpoint).exists():
-                    assert proc.poll() is None and time.monotonic() < until
-                    time.sleep(.01)
             phone, successor = hello(endpoint)
             assert identity["host"]["id"] == successor["host"]["id"]
             ready(phone, scope)
             try:
-                phone.act(scope, "second", {"send_text": [None, "SECOND-RELEASE start immediately"]})
-                response = phone.until(lambda f: f.get("id") == "second" and f["type"] in ("opened", "error"))
-                assert response["type"] == "opened" and response["thread"] != first_id, response
-                assert second.wait(20), "second conversation waited for the first turn to finish"
+                phone.act(
+                    scope,
+                    "second",
+                    {"send_text": [None, "SECOND-RELEASE start immediately"]},
+                )
+                response = phone.until(
+                    lambda f: (
+                        f.get("id") == "second" and f["type"] in ("opened", "error")
+                    )
+                )
+                assert (
+                    response["type"] == "opened" and response["thread"] != first_id
+                ), response
+                assert second.wait(20), (
+                    "second conversation waited for the first turn to finish"
+                )
                 native_hosts = launches.read_text().splitlines()[previous_launches:]
-                assert str(new) in native_hosts and str(old) not in native_hosts, (new, native_hosts)
-                print("Second conversation ran on the new release before the first completed", flush=True)
+                assert str(new) in native_hosts and str(old) not in native_hosts, (
+                    new,
+                    native_hosts,
+                )
+                print(
+                    "Second conversation ran on the new release before the first completed",
+                    flush=True,
+                )
+
+                def sees_second(frame):
+                    if frame["type"] == "snapshot":
+                        return any(
+                            row["id"] == response["thread"]
+                            for state in frame["scopes"]
+                            for row in state["sessions"]
+                        )
+                    return any(
+                        change.get("session", {}).get("id") == response["thread"]
+                        or any(
+                            row["id"] == response["thread"]
+                            for row in change.get("sessions", [])
+                        )
+                        for change in frame.get("changes", [])
+                    )
+
+                client.until(sees_second)
+                phone.send(type="list_processes", id="all-generations")
+                processes = phone.until(lambda f: f.get("id") == "all-generations")[
+                    "processes"
+                ]
+                threads = {
+                    thread for process in processes for thread in process["threads"]
+                }
+                assert {first_id, response["thread"]}.issubset(threads), threads
                 release.set()
                 finish(client, scope)
                 print("First conversation completed on the old release", flush=True)
+                until = time.monotonic() + 25
+                while Path(f"/proc/{primary.pid}/exe").resolve() != new:
+                    assert time.monotonic() < until, (
+                        "The primary never moved to the new release"
+                    )
+                    time.sleep(0.05)
+                while True:
+                    try:
+                        again, new_hello = hello(env["OX_HOST_SOCKET"])
+                        break
+                    except (
+                        FileNotFoundError,
+                        ConnectionRefusedError,
+                        ConnectionResetError,
+                    ):
+                        assert time.monotonic() < until
+                        time.sleep(0.05)
+                try:
+                    assert new_hello["host"]["id"] == identity["host"]["id"]
+                    state = ready(again, scope)
+                    ids = {row["id"] for row in state["sessions"]}
+                    assert {first_id, response["thread"]}.issubset(ids), ids
+                    again.act(
+                        scope,
+                        "second",
+                        {"send_text": [None, "SECOND-RELEASE start immediately"]},
+                    )
+                    replay = again.until(
+                        lambda f: (
+                            f.get("id") == "second" and f["type"] in ("opened", "error")
+                        )
+                    )
+                    assert replay.get("thread") == response["thread"], replay
+                    (store / "next-previous").symlink_to(new.parent.parent)
+                    (store / "next-previous").replace(store / "previous")
+                    (store / "selected").symlink_to(latest.parent.parent)
+                    (store / "selected").replace(store / "current")
+                    command("when-idle")
+                    until = time.monotonic() + 30
+                    while Path(f"/proc/{primary.pid}/exe").resolve() != latest:
+                        assert time.monotonic() < until, "Third release did not start"
+                        time.sleep(0.05)
+                    while True:
+                        try:
+                            third_client, _ = hello(endpoint)
+                            break
+                        except (
+                            FileNotFoundError,
+                            ConnectionResetError,
+                            ConnectionRefusedError,
+                        ):
+                            assert time.monotonic() < until
+                            time.sleep(0.05)
+                    try:
+                        ready(third_client, scope)
+                        start_count = len(launches.read_text().splitlines())
+                        third_client.act(
+                            scope, "third", {"send_text": [None, "THIRD-RELEASE reply"]}
+                        )
+                        third_client.until(
+                            lambda f: f.get("id") == "third" and f["type"] == "opened"
+                        )
+                        finish(third_client, scope)
+                        assert (
+                            str(latest)
+                            in launches.read_text().splitlines()[start_count:]
+                        )
+                        release_second.set()
+                        finish(third_client, scope)
+                        command("when-idle")
+                        until = time.monotonic() + 30
+                        while (
+                            Path(json.loads(selection.read_text())["generation"])
+                            != latest.parent.parent
+                        ):
+                            assert time.monotonic() < until, command("status")
+                            time.sleep(0.05)
+                    finally:
+                        third_client.close()
+                    assert len(deliveries) == 1, deliveries
+                    print(
+                        "The new turn survived the primary update and retry, with both conversations visible",
+                        flush=True,
+                    )
+                finally:
+                    again.close()
             finally:
+                release_second.set()
                 release.set()
                 phone.close()
                 client.close()
@@ -126,8 +285,4 @@ def run(root, before, after, ox, claude, private):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="ox-rolling-") as directory:
-        args = list(sys.argv[1:])
-        private = "--private" in args
-        if private:
-            args.remove("--private")
-        run(Path(directory), *(Path(arg).resolve() for arg in args), private=private)
+        run(Path(directory), *(Path(arg).resolve() for arg in sys.argv[1:]))
