@@ -245,7 +245,35 @@ mod gpui_impl {
                 format!("Could not copy {target_name}"),
             ),
         };
-        let group_name = SharedString::from(format!("pill-{copy_key}"));
+        action_pill(
+            id,
+            colors,
+            icon,
+            label,
+            accessibility_label,
+            format!("pill-{copy_key}"),
+            corner_aligned,
+            cx,
+        )
+        .on_click(move |_, _, cx| {
+            copy_text(copy_key.clone(), &text, cx);
+        })
+    }
+
+    /// The pill and touch target of [`copy_pill`] for another action on the
+    /// same card. `group` must be unique among the pills on screen.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn action_pill(
+        id: impl Into<gpui::ElementId>,
+        colors: PillColors,
+        icon: IconName,
+        label: &'static str,
+        accessibility_label: String,
+        group: String,
+        corner_aligned: bool,
+        cx: &App,
+    ) -> Button {
+        let group_name = SharedString::from(group);
         let pill = div()
             .id("pill")
             .min_h(px(PILL_HEIGHT))
@@ -296,14 +324,11 @@ mod gpui_impl {
             .group(group_name)
             .accessibility_label(accessibility_label)
             .child(wrapper)
-            .on_click(move |_, _, cx| {
-                copy_text(copy_key.clone(), &text, cx);
-            })
     }
 }
 
 #[cfg(any(target_os = "ios", target_os = "android"))]
-pub(crate) use gpui_impl::{copy_pill, copy_text, state};
+pub(crate) use gpui_impl::{action_pill, copy_pill, copy_text, state};
 
 #[cfg(test)]
 mod tests {

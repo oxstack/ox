@@ -60,8 +60,41 @@ pub(crate) fn inline(
     cx.new(|cx| Panel::new(Host::Paired(host), request, false, true, window, cx))
 }
 
+/// A shell opened in a conversation. Text sent to it waits at the prompt for
+/// the user's Enter.
+pub(crate) fn inline_shell(
+    host: Option<SavedHost>,
+    project: std::path::PathBuf,
+    insert: Option<String>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<Panel> {
+    let host = host.map_or(Host::Local, Host::Paired);
+    cx.new(|cx| {
+        let mut panel = Panel::new(
+            host,
+            OpenTerminal::Shell { project },
+            false,
+            true,
+            window,
+            cx,
+        );
+        panel.focus_on_start = true;
+        panel.insert = insert.and_then(|text| super::prompt_text(&text));
+        panel
+    })
+}
+
+/// How long a shell gets to announce bracketed paste before text is typed as is.
+const PROMPT_WAIT: std::time::Duration = std::time::Duration::from_millis(1200);
+
 pub(crate) struct Panel {
     inline: bool,
+    /// Take the keyboard when the process starts without a review step.
+    focus_on_start: bool,
+    /// Text to place at the prompt once the shell can take it.
+    insert: Option<String>,
+    insert_deadline: Option<Task<()>>,
     focus: FocusHandle,
     session: Option<String>,
     finished: bool,
@@ -104,6 +137,9 @@ impl Panel {
         };
         let mut panel = Self {
             inline,
+            focus_on_start: false,
+            insert: None,
+            insert_deadline: None,
             focus: cx.focus_handle(),
             input: None,
             session,
@@ -139,6 +175,53 @@ impl Panel {
 
     pub(crate) fn inline_focus(&self) -> Option<FocusHandle> {
         self.is_running().then(|| self.focus.clone())
+    }
+
+    pub(crate) fn is_finished(&self) -> bool {
+        self.finished
+    }
+
+    /// End the host's process. A project shell otherwise outlives this view.
+    pub(crate) fn end(&mut self) {
+        self.send(Input::Close);
+    }
+
+    /// Place text at the prompt of this shell without running it.
+    pub(crate) fn insert(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(text) = super::prompt_text(text) else {
+            return;
+        };
+        self.insert = Some(text);
+        self.pending_paste = None;
+        self.flush_insert(self.running && self.insert_deadline.is_none(), cx);
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    /// A shell that reports bracketed paste holds the text at its prompt. One
+    /// that never does gets a single line typed as is, and is asked before
+    /// several lines, which it would run.
+    fn flush_insert(&mut self, waited: bool, cx: &mut Context<Self>) {
+        if !self.running || self.insert.is_none() {
+            return;
+        }
+        let bracketed = self
+            .grid
+            .as_ref()
+            .is_some_and(|grid| grid.presentation.bracketed_paste);
+        if !bracketed && !waited {
+            return;
+        }
+        let Some(text) = self.insert.take() else {
+            return;
+        };
+        self.insert_deadline = None;
+        if bracketed || !text.contains('\n') {
+            self.paste(text, cx);
+        } else {
+            self.pending_paste = Some(text);
+            cx.notify();
+        }
     }
 
     fn connect(
@@ -201,6 +284,17 @@ impl Panel {
                                 if running {
                                     s.preview = None;
                                     s.cancels_turn = false;
+                                    if s.focus_on_start {
+                                        s.focus.focus(window, cx);
+                                    }
+                                    let wait = cx.background_executor().timer(PROMPT_WAIT);
+                                    s.insert_deadline = Some(cx.spawn(async move |this, cx| {
+                                        wait.await;
+                                        let _ = this.update(cx, |s, cx| {
+                                            s.insert_deadline = None;
+                                            s.flush_insert(true, cx);
+                                        });
+                                    }));
                                 }
                                 s.status.clear();
                                 s.report_focus(
@@ -211,6 +305,7 @@ impl Panel {
                             Event::Viewport(viewport) => {
                                 s.grid_sequence = viewport.sequence;
                                 s.grid = Some(viewport.grid);
+                                s.flush_insert(false, cx);
                             }
                             Event::Error { error } => s.status = error,
                             Event::Exit { exit } => {

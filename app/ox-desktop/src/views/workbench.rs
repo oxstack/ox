@@ -1810,11 +1810,13 @@ impl Workbench {
                     "open-terminal",
                     "Terminal",
                     true,
-                    cx.listener(move |s, _, _, cx| {
-                        if let Err(error) = s.link.open_shell(project.clone(), cx) {
-                            s.launch_error = Some(error);
-                            cx.notify();
-                        }
+                    cx.listener(move |s, _, window, cx| {
+                        let directory = s
+                            .store
+                            .as_ref()
+                            .and_then(|store| store.catalog_row(store.selected()?))
+                            .map_or_else(|| project.clone(), |row| row.cwd.clone());
+                        s.open_shell_terminal(directory, None, window, cx);
                     }),
                 )
                 .icon(gpui_component::IconName::SquareTerminal)

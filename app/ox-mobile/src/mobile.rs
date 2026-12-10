@@ -12370,6 +12370,9 @@ impl Mobile {
             return column().flex_1().min_h_0().child(sheet);
         }
         let inline_terminal = self.inline_terminal_is_current();
+        // A reviewed command stands in for its approval. A shell does not, so
+        // a request that arrives while one is open stays answerable.
+        let inline_review = inline_terminal && !self.inline_shell_is_current(cx);
         let store = self.store();
         let owner = self.owner();
         let transcript = owner.and_then(|id| store?.transcript(id));
@@ -12617,6 +12620,7 @@ impl Mobile {
                     );
             let edit_rows = self.session_edit_rows(cx);
             let terminal_row = self.session_terminal_row(cx);
+            let shell_row = self.conversation_shell_row(cx);
             if let Some(binding) = self.turn_review_binding(None) {
                 let entry = button("conversation-changes-plan", "Changes & plan")
                     .w_full()
@@ -12639,6 +12643,7 @@ impl Mobile {
             // The drawer already carries Rename, Fork, Archive and the session
             // terminal, so the old "Actions" entry would duplicate them.
             let workers_section = terminal_row.is_some()
+                || shell_row.is_some()
                 || self.can_start_worker()
                 || (owner.is_some() && !self.creating);
             let workspace_section =
@@ -12668,6 +12673,7 @@ impl Mobile {
                 .when(workers_section, |drawer| {
                     drawer
                         .child(arcade::section_rule(palette, "WORKERS & TERMINAL", cx))
+                        .children(shell_row)
                         .children(terminal_row)
                         .when(worker_count > 0, |drawer| {
                             drawer.child(
@@ -12974,7 +12980,7 @@ impl Mobile {
                 self.inline_command_terminal(window, cx),
                 |view, terminal| view.child(terminal),
             )
-            .when_some(self.ask().filter(|_| !inline_terminal), |view, ask| {
+            .when_some(self.ask().filter(|_| !inline_review), |view, ask| {
                 view.child(self.approval(ask, window, cx))
             })
             .children({
@@ -15178,6 +15184,8 @@ impl Mobile {
         let owner = self.owner().unwrap_or_default().to_owned();
         let turn = key.turn.clone();
         let item = key.item.clone();
+        let terminal_app = app.clone();
+        let terminal_cwd = cwd.clone();
         let view = TextView::new(&cached.state)
             .w_full()
             .min_w_0()
@@ -15203,6 +15211,11 @@ impl Mobile {
                 let code = block.code();
                 let has_code = !code.is_empty();
                 let lang = block.lang().filter(|lang| !lang.trim().is_empty());
+                let shell = has_code
+                    && matches!(
+                        lang.as_deref().map(str::trim),
+                        Some("sh" | "shell" | "bash" | "zsh" | "fish")
+                    );
                 let span = block.span.map(|span| (span.start, span.end));
                 let copy_key = code_copy::scoped_key(&origin, &owner, &turn, &item, span, &code);
                 let palette = Palette::get(cx);
@@ -15223,6 +15236,37 @@ impl Mobile {
                                 .text_xs()
                                 .text_color(rgb(palette.muted))
                                 .child(lang),
+                        )
+                    })
+                    .when(shell, |bar| {
+                        let app = terminal_app.clone();
+                        let directory = terminal_cwd.clone();
+                        let script = code.clone();
+                        bar.child(
+                            code_copy::action_pill(
+                                "open-shell-block",
+                                code_copy::pill_colors(
+                                    palette,
+                                    palette.panel,
+                                    code_copy::CopyState::Idle,
+                                ),
+                                gpui_component::IconName::SquareTerminal,
+                                "Terminal",
+                                "Open command in the conversation terminal".into(),
+                                format!("pill-terminal-{copy_key}"),
+                                true,
+                                cx,
+                            )
+                            .on_click(move |_, window, cx| {
+                                let _ = app.update(cx, |app, cx| {
+                                    app.open_inline_shell(
+                                        directory.clone(),
+                                        Some(script.to_string()),
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            }),
                         )
                     })
                     .when(has_code, |bar| {

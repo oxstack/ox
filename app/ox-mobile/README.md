@@ -1000,6 +1000,8 @@ marks, use **Previous prompt**, **Next prompt**, or select part of a command’s
 output and tap **Copy command output**. **New shell here** opens another
 terminal in the working directory reported by the current shell.
 
+In a conversation, **Tools → Terminal in this conversation** opens a shell below the transcript in the agent's directory, and **Terminal** on a suggested shell command puts that command at its prompt. [Details](../README.md#open-a-terminal-in-the-conversation)
+
 Enter `/terminal` in an idle conversation to continue it in the stock client.
 Review the command and working directory, then tap **Run** to hand off the
 session.
