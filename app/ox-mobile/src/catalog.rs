@@ -495,6 +495,22 @@ impl Catalog {
         out
     }
 
+    /// The rows listed now, for Home's saved copy. Empty until the host's
+    /// catalog has arrived.
+    pub(crate) fn live_rows(&self) -> Vec<(Scope, SessionView)> {
+        if !matches!(self.state, State::Ready) {
+            return Vec::new();
+        }
+        self.sessions
+            .iter()
+            .flat_map(|(scope, rows)| {
+                rows.values()
+                    .filter(|row| !self.archived_id(scope, &row.id))
+                    .map(|row| (scope.clone(), row.clone()))
+            })
+            .collect()
+    }
+
     pub(crate) fn archived_id(&self, scope: &Scope, id: &str) -> bool {
         self.archived
             .get(scope)
@@ -628,7 +644,12 @@ impl Catalog {
                 let mut batch = vec![first];
                 batch.extend(incoming.try_iter().take(255));
                 if this
-                    .update_in(cx, |app, _, cx| app.catalog.receive(token, batch, cx))
+                    .update_in(cx, |app, _, cx| {
+                        if app.catalog.receive(token, batch, cx) {
+                            // The host's live rows are in: Home saves them for next time.
+                            app.catalog_arrived(cx);
+                        }
+                    })
                     .is_err()
                 {
                     break;
@@ -640,9 +661,10 @@ impl Catalog {
         cx.notify();
     }
 
-    fn receive(&mut self, token: u64, batch: Vec<CatalogEvent>, cx: &mut Context<Mobile>) {
+    /// Returns whether this batch made the catalog ready.
+    fn receive(&mut self, token: u64, batch: Vec<CatalogEvent>, cx: &mut Context<Mobile>) -> bool {
         if token != self.token {
-            return;
+            return false;
         }
         self.data_revision = self.data_revision.wrapping_add(1);
         self.invalidate_rows();
@@ -656,11 +678,13 @@ impl Catalog {
             }
         }
         self.approval_count = self.count_approvals();
-        if matches!(self.state, State::Loading) {
+        let ready = matches!(self.state, State::Loading);
+        if ready {
             self.state = State::Ready;
             self.dismissed_disconnect = None;
         }
         cx.notify();
+        ready
     }
 
     #[cfg(all(target_os = "ios", target_abi = "sim"))]
@@ -669,7 +693,7 @@ impl Catalog {
         event: LiveCatalogEvent,
         cx: &mut Context<Mobile>,
     ) {
-        self.receive(self.token, vec![CatalogEvent::Live(Box::new(event))], cx);
+        let _ = self.receive(self.token, vec![CatalogEvent::Live(Box::new(event))], cx);
     }
 
     #[cfg(all(target_os = "ios", target_abi = "sim"))]

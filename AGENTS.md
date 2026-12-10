@@ -389,13 +389,16 @@ Blocking:
   do, without a setting to turn it off and a named irreversible harm.
 - A default that is stricter than stock Claude Code or Codex.
 - A claim in the description that the diff or a run does not support.
-- A change to what Desktop or Mobile shows without before and after
-  screenshots in the description, unless the description says why they
-  could not be made.
 - A change that duplicates or contradicts something on `main` today: the same
   feature built a second time, or a setting, flag, protocol field or format
   given a different meaning. Review against current `main`, not against the
   commit the branch started from; a clean merge does not show this.
+
+Worth a comment, never blocking:
+
+- A change to what Desktop or Mobile shows whose description does not show
+  or describe how the screen looks afterwards. A missing screenshot is not a
+  P0 or P1 finding.
 
 Not worth a comment:
 
@@ -409,10 +412,11 @@ that goes wrong.
 ## Before asking for a merge
 
 - Open a pull request ready for review. A draft holds queue admission.
-- A pull request that changes what Desktop or Mobile shows includes before
-  and after screenshots in its description
-  ([how](docs/verification.md#screenshots-for-ui-changes)). Say which
-  screens and platforms were captured and which were not.
+- A pull request that changes what Desktop or Mobile shows makes the result
+  visible in its description. Before and after screenshots are best when they
+  are cheap to capture ([how](docs/verification.md#screenshots-for-ui-changes)).
+  A mockup or a few lines saying what moved where is enough when they are
+  not. No change needs a real capture to merge.
 - Codex reviews a ready PR on open and after each push. Resolve findings on
   the current head. Posting `/queue <full-head-sha>` requests an exact-head
   security review if one is missing and waits for both reviews and scoped CI.

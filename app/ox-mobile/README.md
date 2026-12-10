@@ -1060,6 +1060,8 @@ open **Worker links** and tap **Pair from clipboard**. The linked host then
 appears under **Outgoing links**. Access follows the receiving host's grants
 and mode policy.
 
+To let the source host's agents run commands on the receiving host instead of, or as well as, starting workers, make the invitation with `ox host pair --commands`, or with **Run commands** on for an **Another OX host** code under **Paired devices**. On the receiving host, **Worker links** shows **Allow commands** for each incoming link. Turning it off ends that link's open shells. [Let a linked host run commands](../../docs/configuration.md#let-a-linked-host-run-commands)
+
 Use **Remove link** to disconnect that outgoing link. If the receiving host
 was unavailable, revoke the incoming grant on that host when it is reachable.
 

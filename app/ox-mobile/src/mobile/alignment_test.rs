@@ -18,10 +18,12 @@ pub(super) fn start(app: &mut Mobile, cx: &mut Context<Mobile>) -> bool {
     else {
         return false;
     };
-    let populated = fixture == "home";
+    // `saved-home` is Home painted from the copy saved at the last visit,
+    // while the host has not answered yet.
+    let populated = matches!(fixture.as_str(), "home" | "saved-home");
     let last = match fixture.as_str() {
         // Home includes a section heading before each group.
-        "home" => 5,
+        "home" | "saved-home" => 5,
         "empty-home" => 3,
         "activity" => 2,
         _ => panic!("unknown alignment fixture {fixture}"),
@@ -69,6 +71,9 @@ pub(super) fn start(app: &mut Mobile, cx: &mut Context<Mobile>) -> bool {
         ox_desk_core::live_catalog::LiveCatalogEvent::Replace(scope, rows),
         cx,
     );
+    if fixture == "saved-home" {
+        app.show_fixture_saved_home(cx);
+    }
     LAST_FIXTURE_ROW.set(Some(last));
     true
 }

@@ -609,6 +609,7 @@ async fn serve(app: App, grant: Grant, mut ws: Transport, request: Request) {
             hooks,
             line_matcher: login_matcher,
             interactive_shell,
+            output: None,
         },
     );
     let Ok((pty, screen, events)) = started else {
@@ -741,6 +742,12 @@ async fn attach(
 ) {
     let screen = &session.screen;
     let mut updates = session.changed.subscribe();
+    // Viewports are one compressed stream for the life of this socket.
+    let Ok(mut stream) = crate::stream_compression::Compressor::new() else {
+        ws.send_error("The host could not start or continue this terminal.")
+            .await;
+        return;
+    };
     let mut last = None;
     let mut sequence = 0u64;
     let mut announced_running = false;
@@ -989,6 +996,10 @@ async fn attach(
                 if frame.len() > MAX_OUTPUT_BYTES || !allowed(app, grant) {
                     break;
                 }
+                let Ok(frame) = stream.message_in_steps(&[&frame]).await else { break };
+                if frame.len() > MAX_OUTPUT_BYTES {
+                    break;
+                }
                 // A client stalled on a large viewport must not delay revocation.
                 let revoked_access = async {
                     while allowed(app, grant) && revoked.changed().await.is_ok() {}
@@ -1226,6 +1237,7 @@ mod tests {
             discovered: Default::default(),
             push_relay: None,
             terminals: Registry::default(),
+            shells: Default::default(),
         };
         (directory, path, app)
     }

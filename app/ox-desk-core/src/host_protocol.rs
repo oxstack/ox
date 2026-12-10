@@ -19,7 +19,12 @@ pub const ROUTINE_INTERVAL_VERSION: u32 = 5;
 /// From this version a client applies `AppendTarget::{Plan, File, Thinking}` and
 /// preserves existing turn reviews when `Change::TimelineState` omits `"reviews"`.
 pub const COMPACT_TIMELINE_DELTAS_VERSION: u32 = 6;
-pub const VERSION: u32 = COMPACT_TIMELINE_DELTAS_VERSION;
+/// From this version a host ends a successful scoped `Subscribe { after }` replay with
+/// an empty `Server::Delta` at its current cursor, so a resuming client always gets a
+/// first frame: deltas when the host replayed, a `Server::Snapshot` when it could not.
+/// A client sends `after` for a scope only on this version or later.
+pub const SUBSCRIBE_RESUME_VERSION: u32 = 7;
+pub const VERSION: u32 = SUBSCRIBE_RESUME_VERSION;
 pub const MIN_VERSION: u32 = 1;
 const ANTIGRAVITY_VERSION: u32 = 2;
 /// From this version a client applies a suffix to a command's output and a page

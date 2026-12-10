@@ -399,6 +399,7 @@ impl Engine {
 
     /// Drop the grants a session gave: they end with the session.
     pub(super) fn drop_grant(&mut self, scope: &Scope, session: &str) -> io::Result<()> {
+        self.end_linked_shells(scope, session)?;
         if self
             .ledger
             .data

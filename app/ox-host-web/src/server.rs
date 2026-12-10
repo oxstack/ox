@@ -80,6 +80,8 @@ pub(crate) struct App {
     pub inventory: Arc<crate::inventory::Cache>,
     pub slots: Arc<Semaphore>,
     pub(crate) terminals: operator::Registry,
+    /// Shells linked hosts opened here under their command grant.
+    pub(crate) shells: crate::host_shell::Registry,
     pub jobs: Option<crate::linked_jobs::Dispatch>,
     pub moves: Option<crate::move_transport::Receiver>,
     pub discovered: Arc<Mutex<DiscoveredScopes>>,
@@ -169,6 +171,7 @@ async fn serve(
         inventory: Default::default(),
         discovered: Default::default(),
         terminals: Default::default(),
+        shells: Default::default(),
         push_relay: Some(Arc::new(crate::push_relay::service::Service::new(
             dir.clone(),
         ))),
@@ -208,6 +211,7 @@ async fn serve(
     tokio::spawn(crate::live_activity::watch(app.clone()));
     tokio::spawn(crate::push_relay::service::watch(app.clone()));
     tokio::spawn(crate::relay::watch(app.clone()));
+    crate::host_shell::watch(app.clone());
     loop {
         let mut stream = match admin.accept().await {
             Ok((stream, _)) => stream,
@@ -357,6 +361,19 @@ async fn administer(
                 .unwrap()
                 .routine_access(&id, &before, enabled)?;
         }
+        Request::CommandAccess {
+            id,
+            before,
+            enabled,
+        } => {
+            app.state
+                .lock()
+                .unwrap()
+                .command_access(&id, &before, enabled)?;
+            if !enabled {
+                app.shells.end_denied(&app.state);
+            }
+        }
         Request::Update { .. } | Request::WorkerLinks { .. } | Request::HostService { .. } => {
             unreachable!("handled before remote access administration")
         }
@@ -410,7 +427,9 @@ async fn administer(
             }
             app.state.lock().unwrap().set_iroh(None)?;
         }
-        Request::Pair { .. } | Request::WorkerInvitation { .. } => {
+        Request::Pair { .. }
+        | Request::WorkerInvitation { .. }
+        | Request::HostInvitation { .. } => {
             if iroh.is_none() {
                 return Err(io::Error::other(
                     "Turn on remote access before making an invitation",
@@ -424,6 +443,7 @@ async fn administer(
                     terminal: grants.terminal || terminal,
                     ..grants
                 },
+                Request::HostInvitation { grants } => grants,
                 _ => crate::admin::WORKER_HOST,
             };
             pairing = Some(app.state.lock().unwrap().invite(grants)?);
@@ -446,7 +466,10 @@ async fn administer(
         Request::DismissLegacyPairing { id } => {
             app.state.lock().unwrap().dismiss_legacy_pairing(&id)?
         }
-        Request::Revoke { id } => app.state.lock().unwrap().revoke(&id)?,
+        Request::Revoke { id } => {
+            app.state.lock().unwrap().revoke(&id)?;
+            app.shells.end_denied(&app.state);
+        }
     }
     let mut reply = device_reply(app, pairing).await;
     reply.enabled = iroh.is_some();
@@ -469,6 +492,10 @@ fn routes() -> Router<App> {
         .route("/api/pair/window/cancel", post(pair_window_cancel))
         .route("/api/challenge", post(challenge))
         .route("/api/worker-link", post(worker_link))
+        .route(
+            "/api/host-shell",
+            post(crate::host_shell::handle).layer(DefaultBodyLimit::max(128 * 1024)),
+        )
         .route(
             "/api/worker-job",
             post(crate::linked_jobs::handle).layer(DefaultBodyLimit::max(256 * 1024)),
@@ -871,16 +898,21 @@ async fn upgrade(
         .clone()
         .try_acquire_owned()
         .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
-    let history_blocks = h
-        .get(crate::client::HISTORY_BLOCKS_HEADER)
-        .is_some_and(|v| v == "1");
-    Ok(ws
+    use crate::stream_compression::{HEADER, ZSTD};
+    let compressed = h.get(HEADER).is_some_and(|v| v == ZSTD);
+    let mut response = ws
         .max_frame_size(crate::bridge::MAX_CLIENT_MESSAGE_BYTES)
         .max_message_size(crate::bridge::MAX_CLIENT_MESSAGE_BYTES)
         .on_upgrade(move |socket| async move {
             let _slot = slot;
-            bridge::session(app, id, socket, history_blocks).await
-        }))
+            bridge::session(app, id, socket, compressed).await
+        });
+    if compressed {
+        response
+            .headers_mut()
+            .insert(HEADER, axum::http::HeaderValue::from_static(ZSTD));
+    }
+    Ok(response)
 }
 
 #[cfg(test)]
@@ -999,6 +1031,7 @@ mod tests {
                 inventory: Default::default(),
                 discovered: Default::default(),
                 terminals: Default::default(),
+                shells: Default::default(),
                 push_relay: Some(Arc::new(crate::push_relay::service::Service::new(
                     dir.path().to_path_buf(),
                 ))),
@@ -1877,6 +1910,89 @@ mod tests {
         listener.stop().await;
     }
 
+    /// A terminal's challenge is fetched while its socket is upgraded, so
+    /// opening one waits for one round trip to the host before the request
+    /// goes out, not two. A prepared terminal costs the same and overlaps
+    /// with a listing: a screen that lists first and then opens a new shell
+    /// waits for one round trip where it waited for four, and a prepared
+    /// terminal it does not open costs the host no challenge.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_terminal_waits_for_one_round_trip_before_its_request() {
+        use crate::{client, terminal_protocol::OpenTerminal};
+        let live = live::start().await;
+        let (origin, listener) = key_listener(&live).await;
+        let invite = live
+            .app
+            .state
+            .lock()
+            .unwrap()
+            .invite(crate::admin::Grants {
+                terminal: true,
+                ..crate::admin::Grants::DEVICE
+            })
+            .unwrap();
+        let invitation = client::Invitation::parse(&invite.url, "").unwrap();
+        let credential = client::register(invitation, "Phone").await.unwrap();
+        let paired = client::PairedClient::new(&origin, &credential).unwrap();
+        // The connection is up; from here only requests pay the delay.
+        assert!(paired.list_terminals().await.unwrap().is_empty());
+        const TRIP: Duration = Duration::from_millis(700);
+        crate::iroh_link::delay_streams(&origin, TRIP);
+
+        let started = std::time::Instant::now();
+        assert!(paired.list_terminals().await.unwrap().is_empty());
+        let took = started.elapsed();
+        assert!(took >= TRIP && took < 2 * TRIP, "{took:?}");
+
+        let started = std::time::Instant::now();
+        let (listed, prepared) = tokio::join!(
+            paired.list_terminals(),
+            paired.prepare_terminal(OpenTerminal::List, None),
+        );
+        assert!(listed.unwrap().is_empty());
+        let operator = prepared.unwrap().open().await.unwrap();
+        let took = started.elapsed();
+        assert!(took >= TRIP && took < 2 * TRIP, "{took:?}");
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(5), operator.next())
+                .await
+                .unwrap(),
+            Some(crate::terminal_protocol::Event::Sessions { .. })
+        ));
+
+        // A terminal prepared and then not opened, as when the phone shows
+        // its chooser, leaves its challenge to the next terminal. The host
+        // allows a device eight outstanding challenges, so without that the
+        // ninth chooser would fail.
+        crate::iroh_link::delay_streams(&origin, Duration::ZERO);
+        for _ in 0..10 {
+            drop(
+                paired
+                    .prepare_terminal(OpenTerminal::List, None)
+                    .await
+                    .unwrap(),
+            );
+        }
+        assert!(paired.list_terminals().await.unwrap().is_empty());
+
+        // A prepared terminal whose challenge the host may have forgotten
+        // by the time it is opened signs its request with a new one.
+        let mut prepared = paired
+            .prepare_terminal(OpenTerminal::List, None)
+            .await
+            .unwrap();
+        prepared.age(Duration::from_secs(50));
+        live.app.state.lock().unwrap().forget_challenges();
+        let operator = prepared.open().await.unwrap();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(5), operator.next())
+                .await
+                .unwrap(),
+            Some(crate::terminal_protocol::Event::Sessions { .. })
+        ));
+        listener.stop().await;
+    }
+
     /// The host key is public, so a key that has not paired gets a small
     /// room it cannot stay in, and a device that pairs leaves it.
     #[tokio::test(flavor = "multi_thread")]
@@ -2192,6 +2308,66 @@ mod tests {
             && d.worker.is_none()));
     }
 
+    /// A client from before compression gets one text error it shows as the
+    /// reason, and the socket closes without reaching the session host.
+    #[tokio::test]
+    async fn a_session_socket_without_compression_is_told_to_update() {
+        use live::{Req, send, start};
+        let mut live = start().await;
+        let cookie = live.cookie.clone();
+        let upgrade = Req {
+            path: "/api/socket",
+            cookie: Some(&cookie),
+            extra: &[
+                ("connection", "Upgrade"),
+                ("upgrade", "websocket"),
+                ("sec-websocket-version", "13"),
+                ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="),
+                ("x-ox-history-blocks", "1"),
+            ],
+            ..Req::default()
+        };
+        let (status, ws) = send(live.addr, upgrade, false).await;
+        assert_eq!(status, 101);
+        let mut socket = tokio_tungstenite::WebSocketStream::from_raw_socket(
+            ws,
+            tokio_tungstenite::tungstenite::protocol::Role::Client,
+            None,
+        )
+        .await;
+        use futures_util::{SinkExt as _, StreamExt as _};
+        use tokio_tungstenite::tungstenite::Message;
+        // What such a client sends: its proof, then its hello.
+        socket
+            .send(Message::text(live::proof(&live)))
+            .await
+            .unwrap();
+        socket
+            .send(Message::text(r#"{"type":"hello","version":6}"#))
+            .await
+            .unwrap();
+        let frame = tokio::time::timeout(Duration::from_secs(5), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let Message::Text(text) = frame else {
+            panic!("expected a text error, got {frame:?}");
+        };
+        assert!(matches!(
+            serde_json::from_str::<ox_desk_core::host_protocol::Server>(&text).unwrap(),
+            ox_desk_core::host_protocol::Server::Error { id: None, message }
+                if message == crate::bridge::UPDATE_CLIENT
+        ));
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(5), socket.next())
+                .await
+                .unwrap(),
+            None | Some(Ok(Message::Close(_))) | Some(Err(_))
+        ));
+        assert!(live.host_connected.try_recv().is_err());
+    }
+
     #[tokio::test]
     async fn revoking_a_device_closes_its_live_socket_immediately() {
         use live::{Req, send, start, text_frame};
@@ -2205,6 +2381,7 @@ mod tests {
                 ("upgrade", "websocket"),
                 ("sec-websocket-version", "13"),
                 ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="),
+                ("x-ox-compression", "zstd"),
             ],
             ..Req::default()
         };
