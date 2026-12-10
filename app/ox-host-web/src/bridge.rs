@@ -316,7 +316,9 @@ impl Access {
         let message = match action {
             Action::StartWorker(start) => start.validate().err()?,
             Action::StartHandoff(start) => start.validate().err()?,
-            Action::YoloGrant(grant, _) if grant.is_empty() || grant.len() > 512 => {
+            Action::YoloGrant(grant, _) | Action::LinkedShellGrant(grant, _)
+                if grant.is_empty() || grant.len() > 512 =>
+            {
                 "This approval target is not valid. Reopen the session and try again.".into()
             }
             Action::Mention(_, Some(query)) if query.len() > 512 => {
@@ -544,7 +546,7 @@ impl Access {
                     Action::DismissError(id) => {
                         approval.is_none() && !id.is_empty() && id.len() <= 512
                     }
-                    Action::YoloGrant(id, _) => {
+                    Action::YoloGrant(id, _) | Action::LinkedShellGrant(id, _) => {
                         approval.is_none() && !id.is_empty() && id.len() <= 512
                     }
                     Action::Mention(_, query) => {
@@ -802,6 +804,7 @@ mod tests {
             inventory: Default::default(),
             discovered: Default::default(),
             terminals: Default::default(),
+            shells: Default::default(),
             push_relay: None,
         };
         let hello = |capabilities: Vec<String>| {
@@ -884,6 +887,7 @@ mod tests {
             inventory: Default::default(),
             discovered: Default::default(),
             terminals: Default::default(),
+            shells: Default::default(),
             push_relay: None,
         };
         let hello = serde_json::to_vec(&Server::Hello {
@@ -965,6 +969,7 @@ mod tests {
             inventory: Default::default(),
             discovered: Default::default(),
             terminals: Default::default(),
+            shells: Default::default(),
             push_relay: None,
         };
         let mut a = Access::default();
@@ -1125,6 +1130,7 @@ mod tests {
             inventory: Default::default(),
             discovered: Default::default(),
             terminals: Default::default(),
+            shells: Default::default(),
             push_relay: None,
         };
         let route = Route::CODEX_SUBSCRIPTION;
@@ -1295,6 +1301,7 @@ mod tests {
             inventory: Default::default(),
             discovered: Default::default(),
             terminals: Default::default(),
+            shells: Default::default(),
             push_relay: None,
         };
         let route = Route::CODEX_SUBSCRIPTION;
@@ -1379,6 +1386,7 @@ mod tests {
             inventory: Default::default(),
             discovered: Default::default(),
             terminals: Default::default(),
+            shells: Default::default(),
             push_relay: None,
         };
         let route = Route::CODEX_SUBSCRIPTION;
@@ -1408,6 +1416,15 @@ mod tests {
         };
         a.host(&app, &serde_json::to_vec(&hello).unwrap()).unwrap();
         assert!(a.permit(&app, &subscribe(&scope)));
+        // A resuming phone's cursor is permitted, and `session` writes the parsed
+        // `Client` back out with `write`: re-serializing it keeps the cursor.
+        let cursor = serde_json::json!({"epoch": "boot", "seq": 42});
+        let resume: Client = serde_json::from_value(serde_json::json!({
+            "type": "subscribe", "scope": scope, "after": cursor,
+        }))
+        .unwrap();
+        assert!(a.permit(&app, &resume));
+        assert_eq!(serde_json::to_value(&resume).unwrap()["after"], cursor);
 
         // A scope outside the hello is refused with a reason that carries no request id.
         let req = subscribe(&unlisted);
@@ -1445,6 +1462,7 @@ mod tests {
             inventory: Default::default(),
             discovered: Default::default(),
             terminals: Default::default(),
+            shells: Default::default(),
             push_relay: None,
         };
         let route = Route::CODEX_SUBSCRIPTION;
@@ -1545,6 +1563,7 @@ mod tests {
             inventory: Default::default(),
             discovered: Default::default(),
             terminals: Default::default(),
+            shells: Default::default(),
             push_relay: None,
         };
         (dir, app)

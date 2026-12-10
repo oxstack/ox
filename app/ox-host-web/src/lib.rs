@@ -12,6 +12,8 @@ pub mod client;
 pub mod devices;
 pub mod host_profile;
 pub mod host_service;
+#[cfg(all(feature = "server", not(any(target_os = "ios", target_os = "android"))))]
+pub mod host_shell;
 pub mod host_updates;
 #[cfg(all(feature = "server", not(any(target_os = "ios", target_os = "android"))))]
 pub mod inventory;

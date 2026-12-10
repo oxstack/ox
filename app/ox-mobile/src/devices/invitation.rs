@@ -24,6 +24,10 @@ pub(super) struct State {
     host: bool,
     /// What a device invitation adds. A host never receives terminal access.
     terminal: bool,
+    /// What a host code's link may do: workers (on unless turned off),
+    /// commands (off unless turned on), at least one.
+    workers_off: bool,
+    commands: bool,
 }
 
 impl State {
@@ -47,13 +51,10 @@ fn is_current(owner: &Owner, app: &Mobile) -> bool {
 async fn issue(
     client: PairedClient,
     origin: String,
-    terminal: bool,
-    worker: bool,
+    asked: crate::device_invitation::Asked,
 ) -> Option<PairingCode> {
     let reply = client
-        .settings(crate::device_invitation::pair_device_request(
-            terminal, worker,
-        ))
+        .settings(crate::device_invitation::pair_device_request(asked))
         .await
         .ok()?;
     PairingCode::from_reply(
@@ -82,13 +83,22 @@ fn create(app: &mut Mobile, owner: Owner, window: &mut Window, cx: &mut Context<
         .snapshot
         .as_ref()
         .is_some_and(super::Reply::this_has_terminal);
-    let (terminal, worker) =
-        crate::device_invitation::asked(state.host, state.terminal, this_has_terminal);
+    let Some(asked) = crate::device_invitation::asked(
+        state.host,
+        state.terminal,
+        !state.workers_off,
+        state.commands,
+        this_has_terminal,
+    ) else {
+        state.notice = Some("Choose at least one: start workers or run commands.");
+        cx.notify();
+        return;
+    };
     state.notice = None;
     let request = cx.background_spawn(async move {
         client::runtime()
             .ok()?
-            .block_on(issue(client, origin, terminal, worker))
+            .block_on(issue(client, origin, asked))
     });
     state.request = Some(cx.spawn_in(window, async move |view, cx| {
         let code = request.await;
@@ -126,6 +136,10 @@ fn create(app: &mut Mobile, owner: Owner, window: &mut Window, cx: &mut Context<
             } else if state.terminal && !state.host {
                 state.notice = Some(
                     "Could not create a pairing code on this host. Only a device with terminal access can pass it on.",
+                );
+            } else if state.commands && state.host {
+                state.notice = Some(
+                    "Could not create a pairing code on this host. Letting a host run commands needs an updated OX on this host and terminal access on this phone.",
                 );
             } else {
                 state.notice = Some("Could not create a pairing code on this host.");
@@ -251,17 +265,61 @@ pub(super) fn controls(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoEleme
                     }),
             ))
             .child(div().text_xs().text_color(rgb(p.muted)).child(if state.host {
-                "Always included: agents on that host start workers here, and the desktop on that machine opens sessions on this host."
+                "Always included: the desktop on that machine opens sessions on this host. Choose what agents on that host may do here: start workers, run commands, or both."
             } else {
                 "Always included: open and run sessions on this host."
             }));
         if state.host {
-            card = card.child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(p.muted))
-                    .child("A host never receives terminal access. To give that machine's desktop a terminal, allow it under Paired devices after it pairs."),
-            );
+            let commands = state.commands && this_has_terminal;
+            card = card
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .min_h(gpui::px(arcade::TOUCH_TARGET))
+                        .child(
+                            Switch::new("pairing-host-workers")
+                                .label("Start workers here")
+                                .checked(!state.workers_off)
+                                .disabled(locked)
+                                .on_change(cx.listener(|app, on: &bool, _, cx| {
+                                    app.devices.invitation.workers_off = !*on;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .min_h(gpui::px(arcade::TOUCH_TARGET))
+                        .child(
+                            Switch::new("pairing-host-commands")
+                                .label("Run commands here")
+                                .checked(commands)
+                                .disabled(locked || !this_has_terminal)
+                                .on_change(cx.listener(|app, on: &bool, _, cx| {
+                                    app.devices.invitation.commands = *on;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(p.muted))
+                        .child(crate::device_invitation::host_note(
+                            !state.workers_off,
+                            commands,
+                            this_has_terminal,
+                        )),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(p.muted))
+                        .child("A host never receives terminal access. To give that machine's desktop a terminal, allow it under Paired devices after it pairs."),
+                );
         } else if this_has_terminal {
             card = card.child(
                 div()

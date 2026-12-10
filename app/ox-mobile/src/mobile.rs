@@ -3744,6 +3744,10 @@ impl Mobile {
         }
         let from_catalog = matches!(&intent, SessionOpen::Catalog(_));
         let recovering = matches!(intent, SessionOpen::Recover);
+        // A replica whose link closed continues from where it stopped.
+        let resume = recovering
+            .then(|| self.store().and_then(Store::resume_point))
+            .flatten();
         let executor = cx.background_executor().clone();
         let subscribing = scope.clone();
         let target = match &intent {
@@ -3775,12 +3779,12 @@ impl Mobile {
             }
             #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
             if exact_session_tap {
-                return remote::resubscribe(&client, subscribing)
+                return remote::resubscribe(&client, subscribing, None)
                     .map(|subscription| (subscription, None));
             }
             if recovering {
                 return remote::read_with_retry(executor, || {
-                    remote::resubscribe(&client, subscribing.clone())
+                    remote::resubscribe(&client, subscribing.clone(), resume.clone())
                 })
                 .await
                 .map(|subscription| (subscription, None));

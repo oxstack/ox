@@ -607,6 +607,7 @@ async fn serve(app: App, grant: Grant, mut ws: Transport, request: Request) {
             hooks,
             line_matcher: login_matcher,
             interactive_shell,
+            output: None,
         },
     );
     let Ok((pty, screen, events)) = started else {
@@ -1234,6 +1235,7 @@ mod tests {
             discovered: Default::default(),
             push_relay: None,
             terminals: Registry::default(),
+            shells: Default::default(),
         };
         (directory, path, app)
     }
