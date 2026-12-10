@@ -468,6 +468,7 @@ pub(crate) struct Engine {
     in_flows: bool,
     draining: Option<Instant>,
     state_dir: PathBuf,
+    host_dir: PathBuf,
     idle: Duration,
     next_reap: Instant,
     /// When a move that waits on this host is looked at again.
@@ -534,8 +535,17 @@ impl Engine {
         dir: &Path,
         tx: SyncSender<Message>,
     ) -> io::Result<Self> {
+        Self::open_generation(config, dir, dir, tx)
+    }
+
+    pub(crate) fn open_generation(
+        config: RuntimeConfig,
+        dir: &Path,
+        host_dir: &Path,
+        tx: SyncSender<Message>,
+    ) -> io::Result<Self> {
         let mut ledger = Ledger::open(dir)?;
-        let host_id = crate::identity::load(dir)?;
+        let host_id = crate::identity::load(host_dir)?;
         let seq = ledger.data.reserved;
         let mut workers = Registry::default();
         for saved in &ledger.data.scopes {
@@ -611,12 +621,13 @@ impl Engine {
             in_flows: false,
             draining: None,
             state_dir: dir.to_owned(),
+            host_dir: host_dir.to_owned(),
             idle,
             next_reap: Instant::now() + REAP_EVERY,
             next_move_check: Instant::now(),
             routine_clock: routines::RoutineClock::default(),
             held_alerts: Vec::new(),
-            last_mode_policy: HostPolicy::read(dir).ok(),
+            last_mode_policy: HostPolicy::read(host_dir).ok(),
             schema_reader: Default::default(),
         };
         let engine = engine.recover_move_targets()?;
@@ -2188,10 +2199,10 @@ impl Engine {
         // Opening the route also subscribes it for stop, approval and recovery.
         // Actual launches read the policy again and report an unreadable file.
         store.use_host_policy(
-            HostPolicy::read(&self.state_dir).unwrap_or(HostPolicy::FollowInterface),
+            HostPolicy::read(&self.host_dir).unwrap_or(HostPolicy::FollowInterface),
         );
         store.enable_memory(
-            ox_desk_core::memory::store_path_for(&self.state_dir),
+            ox_desk_core::memory::store_path_for(&self.host_dir),
             self.host_id.to_string(),
         );
         let previous = self.running.get_mut(scope);
@@ -2620,7 +2631,7 @@ impl Engine {
         let live = self.running.get_mut(scope).expect("validated live scope");
         let mut fork_restore = None;
         if may_open {
-            let policy = HostPolicy::read(&self.state_dir)?;
+            let policy = HostPolicy::read(&self.host_dir)?;
             live.store.use_host_policy(policy);
             let resume = target.as_deref().filter(|t| {
                 (operator_turn || resume_command)
@@ -3590,11 +3601,11 @@ impl Engine {
     }
     fn host_info(&mut self) -> wire::HostInfo {
         let profile =
-            ox_host_web::host_profile::HostProfile::read(&self.state_dir).unwrap_or_default();
+            ox_host_web::host_profile::HostProfile::read(&self.host_dir).unwrap_or_default();
         wire::HostInfo {
             subscription_limits: self.subscription_limits.current(now_unix()),
             subscription_usage: Some(self.subscription_usage()),
-            mode_policy: HostPolicy::read(&self.state_dir).ok(),
+            mode_policy: HostPolicy::read(&self.host_dir).ok(),
             id: Some(self.host_id.to_string()),
             name: Some(if profile.name.is_empty() {
                 self.host_name.clone()
@@ -3793,7 +3804,7 @@ impl Engine {
         if matches!(caller, Caller::Linked { .. }) {
             return Ok(None);
         }
-        crate::project_workers::governing(&self.state_dir, parent_project)
+        crate::project_workers::governing(&self.host_dir, parent_project)
     }
     /// Applies the project's guardrails to a launch an agent requested: refuses a route
     /// it does not allow or a mode above its `max_permission`, and returns that maximum.
@@ -3838,7 +3849,7 @@ impl Engine {
             start.mode_request(),
             start.runtime,
         )?;
-        let policy = HostPolicy::read(&self.state_dir)
+        let policy = HostPolicy::read(&self.host_dir)
             .map_err(|e| format!("Could not read the host mode policy: {e}"))?;
         let ceiling = source.unwrap_or_else(|| self.terminal_ceiling());
         let ceiling = max.map_or(ceiling, |m| ceiling.min(m));
@@ -4038,7 +4049,7 @@ impl Engine {
             None if origin.linked.is_none() => &origin.parent.project,
             None => return worker_approvals(&self.config.desktop),
         };
-        match crate::project_workers::governing(&self.state_dir, project) {
+        match crate::project_workers::governing(&self.host_dir, project) {
             Ok(rules) => rules
                 .and_then(|g| g.approvals())
                 .unwrap_or_else(|| worker_approvals(&self.config.desktop)),

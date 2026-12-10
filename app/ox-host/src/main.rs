@@ -21,6 +21,7 @@ mod projects;
 mod receipts;
 mod replay;
 mod resources;
+mod rolling;
 mod routines;
 mod runtime;
 mod scratch;
@@ -80,6 +81,10 @@ fn report_staged_update() {
 }
 
 fn run(paths: Paths) -> io::Result<()> {
+    run_engine(paths, None)
+}
+
+fn run_engine(paths: Paths, host_dir: Option<PathBuf>) -> io::Result<()> {
     ox_host_service::configure_allocator();
     let guard = SocketGuard::bind(&paths)?;
     ox_host_service::errlog::init(&paths.state_dir);
@@ -95,7 +100,10 @@ fn run(paths: Paths) -> io::Result<()> {
         env::set_var("OX_HOST_LIFETIME_SOCKET", &lease.path);
     }
     let runtime = runtime::RuntimeConfig::discover()?;
-    let mut engine = Engine::open(runtime.clone(), &paths.state_dir, tx.clone())?;
+    let mut engine = match &host_dir {
+        Some(host) => Engine::open_generation(runtime.clone(), &paths.state_dir, host, tx.clone())?,
+        None => Engine::open(runtime.clone(), &paths.state_dir, tx.clone())?,
+    };
     let (mut signal_input, signal_output) = UnixStream::pair()?;
     signal_output.set_nonblocking(true)?;
     SIGNAL_FD.store(signal_output.as_raw_fd(), Ordering::Relaxed);
@@ -110,6 +118,27 @@ fn run(paths: Paths) -> io::Result<()> {
             }
         }
     }
+    let pool = if host_dir.is_none() {
+        rolling::Pool::open(&paths)?
+    } else {
+        None
+    };
+    let stopping_pool = pool.clone();
+    if host_dir.is_some() {
+        let expected = env::var("OX_SESSION_SUPERVISOR_PID")
+            .ok()
+            .and_then(|p| p.parse::<i32>().ok())
+            .unwrap_or_else(|| unsafe { libc::getppid() });
+        let stop = tx.clone();
+        thread::Builder::new()
+            .name("session-supervisor".into())
+            .spawn(move || {
+                while expected > 1 && unsafe { libc::getppid() } == expected {
+                    thread::sleep(std::time::Duration::from_millis(250));
+                }
+                let _ = stop.send(Message::Stop);
+            })?;
+    }
     let signals = tx.clone();
     let drain_bound = paths.state_dir.clone();
     thread::spawn(move || {
@@ -119,49 +148,67 @@ fn run(paths: Paths) -> io::Result<()> {
                 let bound = control::drain_bound(&drain_bound);
                 let _ = signals.send(Message::Drain(bound));
             } else {
+                if let Some(pool) = &stopping_pool {
+                    if let Err(error) = pool.stop() {
+                        eprintln!("Could not stop session host generation: {error}");
+                    }
+                }
                 let _ = signals.send(Message::Stop);
                 break;
             }
         }
     });
-    updates::start(paths.clone(), runtime.desktop.clone(), tx.clone())?;
+    if host_dir.is_none() {
+        updates::start(
+            paths.clone(),
+            runtime.desktop.clone(),
+            tx.clone(),
+            pool.clone(),
+        )?;
+    }
     lease.listen(tx.clone(), runtime)?;
     let jobs = tx.clone();
+    let flush_pool = pool.clone();
     let listener = guard.listener.try_clone()?;
     thread::spawn(move || {
         for (id, next) in listener.incoming().enumerate() {
             match next {
                 Ok(stream) => {
-                    let _ = transport::attach(stream, id as u64, tx.clone());
+                    let _ = match &pool {
+                        Some(pool) => pool.attach(stream, id as u64, tx.clone()),
+                        None => transport::attach(stream, id as u64, tx.clone()),
+                    };
                 }
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                 Err(_) => break,
             }
         }
     });
-    let web_paths = paths.clone();
-    let moves = engine.move_receiver();
-    thread::spawn(move || {
-        let dispatch = std::sync::Arc::new(move |job| {
-            let (reply, response) = mpsc::sync_channel(1);
-            jobs.send(Message::LinkedJob(
-                Box::new(job),
-                engine::Replier::Channel(reply),
-            ))
-            .map_err(|_| "The target host stopped.".to_owned())?;
-            response
-                .recv()
-                .map_err(|_| "The target worker engine stopped.".to_owned())?
+    if host_dir.is_none() {
+        let web_paths = paths.clone();
+        let moves = engine.move_receiver();
+        thread::spawn(move || {
+            let dispatch = std::sync::Arc::new(move |job| {
+                let (reply, response) = mpsc::sync_channel(1);
+                jobs.send(Message::LinkedJob(
+                    Box::new(job),
+                    engine::Replier::Channel(reply),
+                ))
+                .map_err(|_| "The target host stopped.".to_owned())?;
+                response
+                    .recv()
+                    .map_err(|_| "The target worker engine stopped.".to_owned())?
+            });
+            if let Err(e) = ox_host_web::run_with_receivers(
+                web_paths.state_dir,
+                web_paths.socket,
+                Some(dispatch),
+                Some(moves),
+            ) {
+                ox_host_service::errlog::record(&format!("OX remote service: {e}"));
+            }
         });
-        if let Err(e) = ox_host_web::run_with_receivers(
-            web_paths.state_dir,
-            web_paths.socket,
-            Some(dispatch),
-            Some(moves),
-        ) {
-            ox_host_service::errlog::record(&format!("OX remote service: {e}"));
-        }
-    });
+    }
     let result = engine.serve(rx);
     SIGNAL_FD.store(-1, Ordering::Relaxed);
     if let Err(e) = &result {
@@ -171,6 +218,9 @@ fn run(paths: Paths) -> io::Result<()> {
     if let Some(binary) = engine.replacement.take() {
         use std::os::unix::process::CommandExt;
         drop(engine);
+        if let Some(pool) = flush_pool {
+            pool.flush();
+        }
         drop(lease);
         drop(guard);
         return Err(std::process::Command::new(binary)
@@ -266,6 +316,14 @@ fn entry() -> io::Result<()> {
     }
     match (op.to_str(), rest.as_slice()) {
         (Some("run"), []) => run(paths),
+        (Some("session-generation"), []) => {
+            let host_dir = paths.state_dir.canonicalize()?;
+            let paths = Paths {
+                state_dir: host_dir.join("session-generations/secondary"),
+                socket: paths.socket,
+            };
+            run_engine(paths, Some(host_dir))
+        }
         (Some("install"), []) => ox_host_service::manage("install", &paths),
         (Some("status"), []) => {
             ox_host_service::manage("status", &paths)?;

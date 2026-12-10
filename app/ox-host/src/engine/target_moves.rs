@@ -57,7 +57,7 @@ impl Engine {
         let operation = owned.plan.id.to_string();
         let live = self.running.get_mut(scope).expect("live scope");
         live.store
-            .use_host_policy(HostPolicy::read(&self.state_dir)?);
+            .use_host_policy(HostPolicy::read(&self.host_dir)?);
         match live.store.prepare_claude_move_writer(&operation) {
             Ok(native) if native == thread => (),
             Ok(_) => return Err(io::Error::other("The reserved Claude writer changed.")),
@@ -268,7 +268,7 @@ impl Engine {
                 return Ok(());
             }
         }
-        let policy = HostPolicy::read(&self.state_dir)?;
+        let policy = HostPolicy::read(&self.host_dir)?;
         live.store.use_host_policy(policy);
         let runtime = scope.route.runtime;
         let access = match live.store.move_start_access(None) {

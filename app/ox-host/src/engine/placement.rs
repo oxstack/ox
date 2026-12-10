@@ -159,7 +159,7 @@ impl Engine {
     }
     /// What an agent sees of the inventory: only the routes its project allows it to use.
     pub(super) fn agent_view(&self, project: &Path, list: &mut Value) {
-        let rules = crate::project_workers::governing(&self.state_dir, project);
+        let rules = crate::project_workers::governing(&self.host_dir, project);
         if let Ok(Some(rules)) = rules
             && let Some(allowed) = &rules.workers.allowed_routes
         {
@@ -174,8 +174,8 @@ impl Engine {
         self.host_queries.insert(project.clone(), vec![query]);
         let host = self.host_info();
         let config = self.config.clone();
-        let registry = self.state_dir.join("worker-links.json");
-        let state_dir = self.state_dir.clone();
+        let registry = self.host_dir.join("worker-links.json");
+        let state_dir = self.host_dir.clone();
         let tx = self.tx.clone();
         thread::spawn(move || {
             let runtimes = config.installed_runtimes();

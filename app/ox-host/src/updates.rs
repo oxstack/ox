@@ -57,7 +57,12 @@ impl Install {
 }
 
 /// `desktop` is the Desktop state directory (`RuntimeConfig::desktop`).
-pub fn start(paths: Paths, desktop: PathBuf, tx: SyncSender<Message>) -> io::Result<()> {
+pub fn start(
+    paths: Paths,
+    desktop: PathBuf,
+    tx: SyncSender<Message>,
+    pool: Option<std::sync::Arc<crate::rolling::Pool>>,
+) -> io::Result<()> {
     let store = env::current_exe().ok().and_then(|p| package_store(&p));
     let controller = Controller::open(
         &paths.state_dir,
@@ -81,7 +86,16 @@ pub fn start(paths: Paths, desktop: PathBuf, tx: SyncSender<Message>) -> io::Res
                 let (rev, prefs, immediate) = controller.current_request();
                 let mut delay = Duration::from_secs(1800);
                 if prefs.scheduled || (prefs.mode != Mode::Manual && install.background_allowed()) {
-                    match check(controller, &install, &paths, rev, prefs, immediate, &tx) {
+                    match check(
+                        controller,
+                        &install,
+                        &paths,
+                        rev,
+                        prefs,
+                        immediate,
+                        &tx,
+                        pool.as_deref(),
+                    ) {
                         Ok(CheckOutcome::Replaced) => break,
                         Ok(CheckOutcome::Done) => (),
                         Ok(CheckOutcome::RetrySoon) => delay = Duration::from_secs(3),
@@ -121,6 +135,7 @@ fn check(
     prefs: Preferences,
     immediate: bool,
     tx: &SyncSender<Message>,
+    pool: Option<&crate::rolling::Pool>,
 ) -> io::Result<CheckOutcome> {
     controller.message(
         rev,
@@ -184,6 +199,23 @@ fn check(
                     Some(socket)
                 }
                 Ok(IdleProbe::Busy(reason)) => {
+                    if let Some(pool) = pool {
+                        let target = match &pending {
+                            Some(candidate)
+                                if candidate.digest.len() == 64
+                                    && candidate.digest.bytes().all(|b| b.is_ascii_hexdigit()) =>
+                            {
+                                install
+                                    .store
+                                    .join(format!("release-{}", candidate.digest))
+                                    .join(ox_host_service::managed_install::BIN_DIR)
+                                    .join("ox-host")
+                            }
+                            Some(_) => return Err(io::Error::other("Invalid selected package")),
+                            None => active.canonicalize()?,
+                        };
+                        pool.stage(&target, &version)?;
+                    }
                     error_retry = IDLE_POLL_BASE;
                     let status = match reason {
                         Some(detail) => format!("Waiting to install {version} ({detail})"),

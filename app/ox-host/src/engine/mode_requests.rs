@@ -74,7 +74,7 @@ impl Engine {
         self.reply(client, frame)
     }
     pub(super) fn refresh_mode_policy(&mut self) -> io::Result<()> {
-        let Ok(policy) = HostPolicy::read(&self.state_dir) else {
+        let Ok(policy) = HostPolicy::read(&self.host_dir) else {
             // Mode-changing entry points report the invalid file. Keep stop and
             // approval traffic usable while the operator repairs it.
             return Ok(());
@@ -435,7 +435,7 @@ impl Engine {
         if approved || Level::of(scope.route.runtime, mode) != Some(Level::Yolo) {
             return Ok(false);
         }
-        if HostPolicy::read(&self.state_dir)? != HostPolicy::YoloAsksEveryTime {
+        if HostPolicy::read(&self.host_dir)? != HostPolicy::YoloAsksEveryTime {
             return Ok(false);
         }
         self.ask_activation(scope, Activation::Session(owner.to_owned()))?;

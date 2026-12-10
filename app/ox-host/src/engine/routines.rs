@@ -448,7 +448,7 @@ impl Engine {
             .project
             .as_ref()
             .map(|id| {
-                crate::projects::read(&self.state_dir)
+                crate::projects::read(&self.host_dir)
                     .map_err(|e| e.to_string())?
                     .into_iter()
                     .find(|project| &project.id == id)
@@ -565,7 +565,7 @@ impl Engine {
             self.routine_mode(route)?;
             if is_agent_revision(&entry.definition.updated_by)
                 && let Some(rules) =
-                    crate::project_workers::governing(&self.state_dir, &scope.project)?
+                    crate::project_workers::governing(&self.host_dir, &scope.project)?
             {
                 rules.check_route(&route.route)?;
                 if let Some(level) = Level::of(route.route.runtime, route.access) {
@@ -640,7 +640,7 @@ impl Engine {
     }
 
     pub(super) fn routine_mode(&self, route: &RoutineRoute) -> Result<(), String> {
-        let policy = HostPolicy::read(&self.state_dir).map_err(|e| e.to_string())?;
+        let policy = HostPolicy::read(&self.host_dir).map_err(|e| e.to_string())?;
         if policy == HostPolicy::YoloAsksEveryTime && route.access.bypasses_permissions() {
             return Err("The routine's access mode conflicts with the owner's session policy. Choose a mode the host can start unattended.".into());
         }
@@ -1022,7 +1022,7 @@ impl Engine {
         {
             return Ok(false);
         }
-        let registered = crate::projects::read(&self.state_dir).unwrap_or_default();
+        let registered = crate::projects::read(&self.host_dir).unwrap_or_default();
         let project = ox_desk_core::projects::owner(&registered, &notice.scope.project)
             .map(|project| project.id.clone());
         let lead = self

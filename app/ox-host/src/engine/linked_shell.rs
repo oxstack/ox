@@ -271,7 +271,7 @@ impl Engine {
     /// Run a call on the receiving host off the engine thread. With `remember`,
     /// the shell an allowed-once `open` starts stays usable by that session.
     fn run_shell(&self, host: String, call: Call, reply: Replier, remember: Option<Asker>) {
-        let registry = self.state_dir.join("worker-links.json");
+        let registry = self.host_dir.join("worker-links.json");
         let tx = self.tx.clone();
         thread::spawn(move || {
             let result = ox_host_web::host_shell::call(&registry, &host, &call)

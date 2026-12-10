@@ -211,7 +211,7 @@ impl Engine {
         level: Option<Level>,
         identity: String,
     ) -> Result<(AgentScope, String), String> {
-        let projects = crate::projects::read(&self.state_dir).map_err(|error| error.to_string())?;
+        let projects = crate::projects::read(&self.host_dir).map_err(|error| error.to_string())?;
         Ok((
             AgentScope {
                 level,
@@ -311,7 +311,7 @@ impl Engine {
         request: RoutineRequest,
         agent: Option<(AgentScope, String)>,
     ) -> Result<(SavedHost, JobRequest), String> {
-        let hosts = paired_hosts::worker_links(&self.state_dir.join("worker-links.json"))
+        let hosts = paired_hosts::worker_links(&self.host_dir.join("worker-links.json"))
             .map_err(|e| e.to_string())?;
         let host = if let Some(host) = hosts.iter().find(|host| host.id == target) {
             host.clone()
@@ -377,7 +377,7 @@ impl Engine {
             return serialize(self.routine_request(request.clone(), &identity));
         };
         let identity = linked_routine_identity(&job.request.source, &job.device, agent, true);
-        let projects = crate::projects::read(&self.state_dir).map_err(|e| e.to_string())?;
+        let projects = crate::projects::read(&self.host_dir).map_err(|e| e.to_string())?;
         let mut matching = projects
             .into_iter()
             .filter(|project| project.repository_id.as_ref() == Some(repository));
