@@ -87,6 +87,13 @@ install code that is not ours.
   `--worker-host`. Each redemption names one role. The host refuses a role
   the invitation does not grant and sets terminal access only from the
   invitation.
+- A worker-host link never holds terminal access. Redeeming an invitation as
+  a worker host registers no terminal grant, whatever else the invitation
+  carries, and approving a host through a pairing window grants none either.
+  The desktop on that machine pairs as its own device and has a terminal
+  only if the operator grants that device one. Any way for a linked host to
+  run commands here must be a separate grant the operator turns on for that
+  link; workers and device pairing never imply it.
 - Devices paired through Tailscale before OX dropped it are removed when the
   host loads its state. The host lists them so the operator and the client
   can show that the device must pair again. They are never accepted.
