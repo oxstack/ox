@@ -422,13 +422,21 @@ async fn infer_translated(
             context.vendor.key, context.upstream_model
         );
     }
-    let upstream = match context.vendor.wire {
+    let source = match context.vendor.wire {
         Wire::Responses => {
             prepare_responses_canonical(&context, &mut canonical);
-            responses_upstream(client, &context, canonical).await
+            let upstream = responses_upstream(client, &context, canonical).await;
+            if !upstream.status().is_success() {
+                return messages_from_relay_error(upstream, &context.secrets).await;
+            }
+            MessagesSource::ResponsesSse {
+                upstream: Box::pin(relay_body_stream(upstream.into_body())),
+                framer: SseFramer::new(MAX_EVENT_BYTES),
+                remaining_bytes: MAX_MESSAGES_STREAM_BYTES,
+            }
         }
         Wire::ChatCompletions => {
-            upstream::translated(
+            match upstream::translated_events(
                 client,
                 Translation {
                     vendor: context.vendor,
@@ -443,23 +451,25 @@ async fn infer_translated(
                 canonical,
             )
             .await
+            {
+                Ok(events) => MessagesSource::Translated(Box::new(events)),
+                Err(error_response) => {
+                    return messages_from_relay_error(error_response, &context.secrets).await;
+                }
+            }
         }
         Wire::AnthropicMessages => unreachable!("native Anthropic requests are not translated"),
     };
-    if !upstream.status().is_success() {
-        return messages_from_relay_error(upstream, &context.secrets).await;
-    }
 
-    let stream: ByteStream = Box::pin(relay_body_stream(upstream.into_body()));
     if wants_stream {
-        stream_messages(
-            stream,
+        stream_messages_from(
+            source,
             &requested_model,
             context.secrets,
             KEEPALIVE_INTERVAL,
         )
     } else {
-        collect_message(stream, &requested_model, &context.secrets).await
+        collect_message_from(source, &requested_model, &context.secrets).await
     }
 }
 
@@ -565,73 +575,115 @@ async fn responses_upstream(
     crate::stream_response(upstream)
 }
 
-/// Answers a non-streaming Messages request from the converted SSE stream's
-/// terminal message.
+#[cfg(test)]
 async fn collect_message(
     stream: ByteStream,
     requested_model: &str,
     secrets: &[String],
 ) -> Response<crate::RelayBody> {
-    let mut converter = MessagesStream::new(requested_model);
-    let mut framer = SseFramer::new(MAX_EVENT_BYTES);
-    let mut remaining = MAX_MESSAGES_STREAM_BYTES;
-    let mut error_detail = None;
-    let mut stream = stream;
+    collect_message_from(
+        MessagesSource::ResponsesSse {
+            upstream: stream,
+            framer: SseFramer::new(MAX_EVENT_BYTES),
+            remaining_bytes: MAX_MESSAGES_STREAM_BYTES,
+        },
+        requested_model,
+        secrets,
+    )
+    .await
+}
 
-    while let Some(chunk) = stream.next().await {
-        let chunk = match chunk {
-            Ok(chunk) => chunk,
-            Err(_) => {
-                return messages_error(
-                    StatusCode::BAD_GATEWAY,
-                    "api_error",
-                    "the upstream stream ended with a transport error",
-                );
-            }
-        };
-        let Some(left) = remaining.checked_sub(chunk.len()) else {
-            return messages_error(
-                StatusCode::BAD_GATEWAY,
-                "api_error",
-                "the upstream stream exceeded the relay's response limit",
-            );
-        };
-        remaining = left;
-        let frames = match framer.feed(&chunk) {
-            Ok(frames) => frames,
-            Err(message) => {
-                return messages_error(
-                    StatusCode::BAD_GATEWAY,
-                    "api_error",
-                    &safe_message(&message, secrets),
-                );
-            }
-        };
-        for frame in frames {
-            let event = frame.event.as_deref().unwrap_or("");
-            match converter.push(event, &frame.data) {
-                Ok(events) => record_error_detail(&events, &mut error_detail),
-                Err(message) => {
+/// Answers a non-streaming Messages request from the converted event stream's
+/// terminal message.
+async fn collect_message_from(
+    mut source: MessagesSource,
+    requested_model: &str,
+    secrets: &[String],
+) -> Response<crate::RelayBody> {
+    let mut converter = MessagesStream::new(requested_model);
+    let mut error_detail = None;
+
+    match &mut source {
+        MessagesSource::ResponsesSse {
+            upstream,
+            framer,
+            remaining_bytes,
+        } => {
+            while let Some(chunk) = upstream.next().await {
+                let chunk = match chunk {
+                    Ok(chunk) => chunk,
+                    Err(_) => {
+                        return messages_error(
+                            StatusCode::BAD_GATEWAY,
+                            "api_error",
+                            "the upstream stream ended with a transport error",
+                        );
+                    }
+                };
+                let Some(left) = remaining_bytes.checked_sub(chunk.len()) else {
                     return messages_error(
                         StatusCode::BAD_GATEWAY,
                         "api_error",
-                        &safe_message(&message, secrets),
+                        "the upstream stream exceeded the relay's response limit",
                     );
+                };
+                *remaining_bytes = left;
+                let frames = match framer.feed(&chunk) {
+                    Ok(frames) => frames,
+                    Err(message) => {
+                        return messages_error(
+                            StatusCode::BAD_GATEWAY,
+                            "api_error",
+                            &safe_message(&message, secrets),
+                        );
+                    }
+                };
+                for frame in frames {
+                    let event = frame.event.as_deref().unwrap_or("");
+                    match converter.push(event, &frame.data) {
+                        Ok(events) => record_error_detail(&events, &mut error_detail),
+                        Err(message) => {
+                            return messages_error(
+                                StatusCode::BAD_GATEWAY,
+                                "api_error",
+                                &safe_message(&message, secrets),
+                            );
+                        }
+                    }
+                    if converter.is_terminal() {
+                        break;
+                    }
+                }
+                if converter.is_terminal() {
+                    break;
                 }
             }
-            if converter.is_terminal() {
-                break;
-            }
         }
-        if converter.is_terminal() {
-            break;
+        MessagesSource::Translated(events) => {
+            while let Some(event) = events.next_event().await {
+                match converter.push_value("", event) {
+                    Ok(out) => record_error_detail(&out, &mut error_detail),
+                    Err(message) => {
+                        return messages_error(
+                            StatusCode::BAD_GATEWAY,
+                            "api_error",
+                            &safe_message(&message, secrets),
+                        );
+                    }
+                }
+                if converter.is_terminal() {
+                    break;
+                }
+            }
         }
     }
 
     if converter.is_terminal() {
-        upstream::recycle(stream);
+        source.recycle();
     } else {
-        if let Err(message) = framer.finish() {
+        if let MessagesSource::ResponsesSse { framer, .. } = &mut source
+            && let Err(message) = framer.finish()
+        {
             return messages_error(
                 StatusCode::BAD_GATEWAY,
                 "api_error",
@@ -692,20 +744,37 @@ fn record_error_detail(events: &[Value], detail: &mut Option<String>) {
 }
 
 /// Incrementally convert Responses SSE into Messages SSE.
+#[cfg(test)]
 fn stream_messages(
     upstream: ByteStream,
     requested_model: &str,
     secrets: Arc<Vec<String>>,
     idle_interval: Duration,
 ) -> Response<crate::RelayBody> {
+    stream_messages_from(
+        MessagesSource::ResponsesSse {
+            upstream,
+            framer: SseFramer::new(MAX_EVENT_BYTES),
+            remaining_bytes: MAX_MESSAGES_STREAM_BYTES,
+        },
+        requested_model,
+        secrets,
+        idle_interval,
+    )
+}
+
+fn stream_messages_from(
+    source: MessagesSource,
+    requested_model: &str,
+    secrets: Arc<Vec<String>>,
+    idle_interval: Duration,
+) -> Response<crate::RelayBody> {
     let converter = MessagesStream::new(requested_model);
     let state = MessagesState {
-        upstream,
-        framer: SseFramer::new(MAX_EVENT_BYTES),
+        source,
         converter,
         secrets,
         queue: VecDeque::new(),
-        remaining_bytes: MAX_MESSAGES_STREAM_BYTES,
         done: false,
         terminal_sent: false,
         failed: false,
@@ -739,13 +808,32 @@ fn stream_messages(
     response
 }
 
+enum MessagesSource {
+    ResponsesSse {
+        upstream: ByteStream,
+        framer: SseFramer,
+        remaining_bytes: usize,
+    },
+    Translated(Box<upstream::TranslatedEvents>),
+}
+
+impl MessagesSource {
+    fn recycle(&mut self) {
+        match self {
+            Self::ResponsesSse { upstream, .. } => {
+                let empty: ByteStream = Box::pin(stream::empty());
+                upstream::recycle(std::mem::replace(upstream, empty));
+            }
+            Self::Translated(events) => events.recycle(),
+        }
+    }
+}
+
 struct MessagesState {
-    upstream: ByteStream,
-    framer: SseFramer,
+    source: MessagesSource,
     converter: MessagesStream,
     secrets: Arc<Vec<String>>,
     queue: VecDeque<Bytes>,
-    remaining_bytes: usize,
     done: bool,
     terminal_sent: bool,
     failed: bool,
@@ -758,42 +846,61 @@ impl MessagesState {
             self.done = true;
             return;
         }
-        match self.upstream.next().await {
-            None => self.finish_upstream(),
-            Some(Err(_)) => self.fail("the upstream stream ended with a transport error"),
-            Some(Ok(chunk)) => {
-                let Some(remaining) = self.remaining_bytes.checked_sub(chunk.len()) else {
-                    self.fail("the upstream stream exceeded the relay's response limit");
-                    return;
-                };
-                self.remaining_bytes = remaining;
-                let frames = match self.framer.feed(&chunk) {
-                    Ok(frames) => frames,
-                    Err(message) => {
-                        self.fail(&message);
+        match &mut self.source {
+            MessagesSource::ResponsesSse {
+                upstream,
+                framer,
+                remaining_bytes,
+            } => match upstream.next().await {
+                None => self.finish_upstream(),
+                Some(Err(_)) => self.fail("the upstream stream ended with a transport error"),
+                Some(Ok(chunk)) => {
+                    let Some(remaining) = remaining_bytes.checked_sub(chunk.len()) else {
+                        self.fail("the upstream stream exceeded the relay's response limit");
                         return;
-                    }
-                };
-                for frame in frames {
-                    let event = frame.event.as_deref().unwrap_or("");
-                    match self.converter.push(event, &frame.data) {
-                        Ok(events) => {
-                            self.emit(events);
-                            if self.converter.is_terminal() {
-                                self.terminal_sent = true;
-                                self.done = true;
-                                let upstream: ByteStream = Box::pin(stream::empty());
-                                upstream::recycle(std::mem::replace(&mut self.upstream, upstream));
-                                return;
-                            }
-                        }
+                    };
+                    *remaining_bytes = remaining;
+                    let frames = match framer.feed(&chunk) {
+                        Ok(frames) => frames,
                         Err(message) => {
                             self.fail(&message);
                             return;
                         }
+                    };
+                    for frame in frames {
+                        let event = frame.event.as_deref().unwrap_or("");
+                        match self.converter.push(event, &frame.data) {
+                            Ok(events) => {
+                                self.emit(events);
+                                if self.converter.is_terminal() {
+                                    self.terminal_sent = true;
+                                    self.done = true;
+                                    self.source.recycle();
+                                    return;
+                                }
+                            }
+                            Err(message) => {
+                                self.fail(&message);
+                                return;
+                            }
+                        }
                     }
                 }
-            }
+            },
+            MessagesSource::Translated(events) => match events.next_event().await {
+                None => self.finish_upstream(),
+                Some(event) => match self.converter.push_value("", event) {
+                    Ok(out) => {
+                        self.emit(out);
+                        if self.converter.is_terminal() {
+                            self.terminal_sent = true;
+                            self.done = true;
+                            self.source.recycle();
+                        }
+                    }
+                    Err(message) => self.fail(&message),
+                },
+            },
         }
     }
 
@@ -801,7 +908,9 @@ impl MessagesState {
         if self.terminal_sent || self.failed {
             return;
         }
-        if let Err(message) = self.framer.finish() {
+        if let MessagesSource::ResponsesSse { framer, .. } = &mut self.source
+            && let Err(message) = framer.finish()
+        {
             self.fail(&message);
             return;
         }

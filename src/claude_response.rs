@@ -102,6 +102,14 @@ impl MessagesStream {
         }
         let value: Value = serde_json::from_str(data)
             .map_err(|error| format!("invalid Responses SSE data for event {event:?}: {error}"))?;
+        self.push_value(event, value)
+    }
+
+    /// Push one already-parsed Responses event object directly in memory.
+    pub(crate) fn push_value(&mut self, event: &str, value: Value) -> Result<Vec<Value>, String> {
+        if self.terminal {
+            return Ok(Vec::new());
+        }
         let object = value.as_object().ok_or_else(|| {
             format!("Responses SSE data for event {event:?} must be a JSON object")
         })?;

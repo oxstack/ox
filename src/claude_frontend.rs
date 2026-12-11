@@ -112,43 +112,56 @@ impl App {
         }
         match (request.method(), request.uri().path()) {
             (&Method::GET, "/v1/models") => {
-                let data: Vec<_> = self
-                    .visible_models()
-                    .map(|entry| {
-                        let mut model = json!({
-                            "id": entry["slug"],
-                            "display_name": entry["display_name"],
-                            "description": entry["description"],
-                            "type": "model",
-                            "created_at": "1970-01-01T00:00:00Z",
-                        });
-                        if let Some(window) = entry["context_window"].as_u64() {
-                            model["max_input_tokens"] = json!(window);
-                            if window >= 1_000_000 {
-                                model["supports_1m"] = json!(true);
+                let build_payload = || {
+                    let data: Vec<_> = self
+                        .visible_models()
+                        .map(|entry| {
+                            let mut model = json!({
+                                "id": entry["slug"],
+                                "display_name": entry["display_name"],
+                                "description": entry["description"],
+                                "type": "model",
+                                "created_at": "1970-01-01T00:00:00Z",
+                            });
+                            if let Some(window) = entry["context_window"].as_u64() {
+                                model["max_input_tokens"] = json!(window);
+                                if window >= 1_000_000 {
+                                    model["supports_1m"] = json!(true);
+                                }
                             }
-                        }
-                        if let Some(limit) = entry["max_output_tokens"].as_u64() {
-                            model["max_tokens"] = json!(limit);
-                        }
-                        if let Some(tier) = entry["slug"]
-                            .as_str()
-                            .and_then(|alias| self.claude_family_tier(alias))
-                        {
-                            model["anthropic_family_tier"] = json!(tier);
-                        }
-                        model
-                    })
-                    .collect();
-                json_response(
-                    StatusCode::OK,
+                            if let Some(limit) = entry["max_output_tokens"].as_u64() {
+                                model["max_tokens"] = json!(limit);
+                            }
+                            if let Some(tier) = entry["slug"]
+                                .as_str()
+                                .and_then(|alias| self.claude_family_tier(alias))
+                            {
+                                model["anthropic_family_tier"] = json!(tier);
+                            }
+                            model
+                        })
+                        .collect();
                     json!({
                         "first_id": data.first().map(|entry| &entry["id"]),
                         "last_id": data.last().map(|entry| &entry["id"]),
                         "data": data,
                         "has_more": false,
-                    }),
-                )
+                    })
+                };
+                if let Mode::Codeox {
+                    claude_models_bytes,
+                    ..
+                } = &self.mode
+                {
+                    let bytes = claude_models_bytes.get_or_init(|| {
+                        hyper::body::Bytes::from(
+                            serde_json::to_vec(&build_payload()).unwrap_or_default(),
+                        )
+                    });
+                    crate::bytes_response(StatusCode::OK, bytes.clone(), "application/json")
+                } else {
+                    json_response(StatusCode::OK, build_payload())
+                }
             }
             (&Method::POST, "/v1/messages" | "/v1/messages/count_tokens") => {
                 self.messages_inference(request).await
