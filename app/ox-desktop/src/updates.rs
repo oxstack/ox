@@ -70,13 +70,19 @@ impl Updates {
         std::mem::replace(&mut self.state, State::Checking)
     }
 
+    /// Returns whether the result may be scheduled for an automatic relaunch. Only a
+    /// package the background check itself offered qualifies: it refuses a release that
+    /// failed to start the host, which a manual check still offers. A held package the
+    /// background check declined or rejected stays available for manual action.
     fn finish_check(
         &mut self,
         previous: State,
         manual: bool,
         result: Result<Option<Candidate>, String>,
-    ) {
+    ) -> bool {
+        let offered = matches!(result, Ok(Some(_)));
         self.state = after_check(previous, manual, result);
+        !manual && offered
     }
 }
 
@@ -267,9 +273,10 @@ fn check(manual: bool, cx: &mut App) {
             .background_spawn(async move { versions::stage(!manual) })
             .await;
         cx.update(|cx| {
-            cx.global_mut::<Updates>()
+            let automatic = cx
+                .global_mut::<Updates>()
                 .finish_check(previous, manual, result);
-            if !manual {
+            if automatic {
                 wait_for_idle(true, cx);
             }
         });
@@ -668,6 +675,34 @@ mod tests {
         let previous = u.begin_check(false);
         u.finish_check(previous, false, result);
         u
+    }
+
+    #[test]
+    fn rejected_background_check_keeps_the_package_without_scheduling_it() {
+        // A manual check offered a release that failed to start the host before. The
+        // background check refuses it, so it must not restart automatically.
+        let staged = package("1.2.0", "abc");
+        let mut u = Updates {
+            state: State::Ready(staged.clone()),
+            ..Default::default()
+        };
+        let previous = u.begin_check(false);
+        let schedule = u.finish_check(
+            previous,
+            false,
+            Err("OX 1.2.0 failed to start previously.".into()),
+        );
+        assert!(!schedule);
+        assert_eq!(u.state, State::Ready(staged.clone()));
+
+        let previous = u.begin_check(false);
+        assert!(!u.finish_check(previous, false, Ok(None)));
+        assert_eq!(u.state, State::Ready(staged.clone()));
+
+        let previous = u.begin_check(false);
+        assert!(u.finish_check(previous, false, Ok(Some(staged.clone()))));
+        let previous = u.begin_check(true);
+        assert!(!u.finish_check(previous, true, Ok(Some(staged))));
     }
 
     #[test]
