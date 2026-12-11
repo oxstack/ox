@@ -156,6 +156,8 @@ pub(super) struct Discovery {
     /// Locate historical routes without scanning the full catalog for each sidebar row.
     historical_by_id: Vec<usize>,
     hosted: Vec<Hosted>,
+    /// Index into `hosted` by thread ID so `route_status` and `archived` avoid O(H) linear scans.
+    hosted_by_id: HashMap<String, Vec<usize>>,
     pub pinned_cache: Vec<Saved>,
     // Cold host rows carry worker updates even before native discovery supplies their titles.
     worker_notices: HashMap<ox_desk_core::host_protocol::Scope, HashMap<String, String>>,
@@ -685,6 +687,7 @@ impl Discovery {
                 self.worker_notices.clear();
                 self.archived.clear();
                 self.hosted.clear();
+                self.hosted_by_id.clear();
                 changed
             }
             CatalogEvent::Archived(scope, ids) => {
@@ -718,6 +721,7 @@ impl Discovery {
                 }
                 self.hosted.retain(|r| !matches(r));
                 self.hosted.extend(rows);
+                self.index_hosted();
                 true
             }
             CatalogEvent::Update(scope, view) => {
@@ -747,10 +751,24 @@ impl Discovery {
                     }
                     *old = row;
                 } else {
-                    self.hosted.push(row)
+                    let index = self.hosted.len();
+                    self.hosted_by_id
+                        .entry(row.saved.row.id.clone())
+                        .or_default()
+                        .push(index);
+                    self.hosted.push(row);
                 }
                 true
             }
+        }
+    }
+    fn index_hosted(&mut self) {
+        self.hosted_by_id.clear();
+        for (i, h) in self.hosted.iter().enumerate() {
+            self.hosted_by_id
+                .entry(h.saved.row.id.clone())
+                .or_default()
+                .push(i);
         }
     }
     fn index_history(&mut self) {
@@ -791,12 +809,16 @@ impl Discovery {
         scope: Scope,
         row: &ThreadRow,
     ) -> Option<(Route, Option<&'static str>)> {
-        let h = self.hosted.iter().find(|h| {
-            h.saved.scope == scope
-                && h.saved.row.cwd == project
-                && h.saved.row.id == row.id
-                && h.saved.row.model_provider == row.model_provider
-        })?;
+        let indices = self.hosted_by_id.get(&row.id)?;
+        let h = indices
+            .iter()
+            .filter_map(|&i| self.hosted.get(i))
+            .find(|h| {
+                h.saved.scope == scope
+                    && h.saved.row.cwd == project
+                    && h.saved.row.id == row.id
+                    && h.saved.row.model_provider == row.model_provider
+            })?;
         let status = match h.status.as_str() {
             "needs_input" => Some("Needs you"),
             "running" => Some("Running"),
@@ -1046,8 +1068,13 @@ impl Host {
         self.discovery.archived.iter().any(|(origin, ids)| {
             origin.project == project && scope.matches(&origin.route) && ids.contains(id)
         }) || (self.discovery.removed(project, scope, id)
-            && !self.discovery.hosted.iter().any(|h| {
-                h.saved.row.id == id && h.saved.scope == scope && h.saved.row.cwd == project
+            && !self.discovery.hosted_by_id.get(id).is_some_and(|indices| {
+                indices
+                    .iter()
+                    .filter_map(|&i| self.discovery.hosted.get(i))
+                    .any(|h| {
+                        h.saved.row.id == id && h.saved.scope == scope && h.saved.row.cwd == project
+                    })
             }))
             || self.panes.iter().any(|p| {
                 let p = p.read(cx);

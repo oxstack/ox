@@ -14,15 +14,12 @@ pub const MERGE_PATCH_VERSION: u32 = 12;
 /// Objects are compared key by key, at any depth; any other value that differs is
 /// sent whole. A key that is gone, or now null, is sent as null.
 pub fn diff(old: &Value, new: &Value) -> Option<Value> {
-    if old == new {
-        return None;
-    }
-    let (Value::Object(old), Value::Object(new)) = (old, new) else {
-        return Some(new.clone());
+    let (Value::Object(old_map), Value::Object(new_map)) = (old, new) else {
+        return (old != new).then(|| new.clone());
     };
     let mut patch = Map::new();
-    for (key, value) in new {
-        match old.get(key) {
+    for (key, value) in new_map {
+        match old_map.get(key) {
             None if value.is_null() => {}
             None => {
                 patch.insert(key.clone(), value.clone());
@@ -34,20 +31,20 @@ pub fn diff(old: &Value, new: &Value) -> Option<Value> {
             }
         }
     }
-    for (key, before) in old {
-        if !before.is_null() && !new.contains_key(key) {
+    for (key, before) in old_map {
+        if !before.is_null() && !new_map.contains_key(key) {
             patch.insert(key.clone(), Value::Null);
         }
     }
-    Some(Value::Object(patch))
+    (!patch.is_empty()).then_some(Value::Object(patch))
 }
 
 /// A member's patch. Null clears it, so a new object is merged into nothing and
 /// keeps only its non-null members, which reads the same.
 fn diff_member(old: &Value, new: &Value) -> Option<Value> {
     match (old, new) {
-        _ if old == new => None,
         (Value::Object(_), Value::Object(_)) => diff(old, new),
+        _ if old == new => None,
         _ => Some(new.clone()),
     }
 }
@@ -121,5 +118,14 @@ mod tests {
         let mut held = json!(null);
         merge(&mut held, diff(&json!(null), &new).unwrap());
         assert_eq!(held, without_nulls(&new));
+    }
+
+    #[test]
+    fn dropping_a_null_member_produces_no_empty_patch() {
+        assert_eq!(diff(&json!({"a": null}), &json!({})), None);
+        assert_eq!(
+            diff(&json!({"nested": {"a": null}}), &json!({"nested": {}})),
+            None
+        );
     }
 }

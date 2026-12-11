@@ -57,6 +57,7 @@ pub(super) struct FilePreview {
     is_local: bool,
     local_exists: bool,
     state: LoadState,
+    rendered_text: SharedString,
     view_mode: ViewMode,
     window_start: usize,
     window_len: usize,
@@ -109,6 +110,11 @@ impl FilePreview {
         };
         self.window_start = start;
         self.window_len = end.saturating_sub(start).max(PAGE_LINES);
+        self.rendered_text = file
+            .content
+            .as_deref()
+            .map(SharedString::new)
+            .unwrap_or_default();
         self.state = if let Some(image) = image {
             #[cfg(test)]
             crate::platform::layout_probe::observe_preview_pixels(&image);
@@ -369,6 +375,7 @@ impl Workbench {
                     is_local: true,
                     local_exists: true,
                     state: LoadState::Loading,
+                    rendered_text: SharedString::default(),
                     view_mode: ViewMode::Source,
                     window_start: 0,
                     window_len: PAGE_LINES,
@@ -387,6 +394,7 @@ impl Workbench {
                 is_local: true,
                 local_exists: false,
                 state: LoadState::Error("File not found on this host.".into()),
+                rendered_text: SharedString::default(),
                 view_mode: ViewMode::Source,
                 window_start: 0,
                 window_len: PAGE_LINES,
@@ -414,6 +422,7 @@ impl Workbench {
             is_local: false,
             local_exists: false,
             state: LoadState::Loading,
+            rendered_text: SharedString::default(),
             view_mode: ViewMode::Source,
             window_start: 0,
             window_len: PAGE_LINES,
@@ -788,7 +797,7 @@ impl Workbench {
                     .into_any_element()
             }
             LoadState::Loaded(file) if preview.view_mode == ViewMode::Rendered => {
-                let text = file.content.clone().unwrap_or_default();
+                let text = preview.rendered_text.clone();
                 let base_dir = file
                     .path
                     .parent()

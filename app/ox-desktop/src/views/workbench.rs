@@ -709,11 +709,13 @@ impl Workbench {
                                 {
                                     s.pending_selection = Some((row.clone(), false));
                                 }
-                                store.recover_from(previous);
+                                let resumed = store.recover_from(previous);
                                 s.answer_fields.clear();
                                 s.focused_ask = None;
-                                s.transcript_views.clear();
-                                s.transcript_view_order.clear();
+                                if !resumed {
+                                    s.transcript_views.clear();
+                                    s.transcript_view_order.clear();
+                                }
                                 let selected_id = store.selected().map(str::to_owned);
                                 let pending_id =
                                     s.pending_selection.as_ref().map(|(row, _)| row.id.clone());

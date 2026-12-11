@@ -308,7 +308,19 @@ impl Workspace {
         }
         let host = self.host.clone();
         let panel = cx.new(|cx| Panel::new(host, request, self.persisted(), false, window, cx));
-        cx.observe(&panel, |_, _, cx| cx.notify()).detach();
+        let mut last_meta = {
+            let p = panel.read(cx);
+            (p.session.clone(), p.title.clone(), p.running, p.finished)
+        };
+        cx.observe(&panel, move |_, panel, cx| {
+            let p = panel.read(cx);
+            let next_meta = (p.session.clone(), p.title.clone(), p.running, p.finished);
+            if next_meta != last_meta {
+                last_meta = next_meta;
+                cx.notify();
+            }
+        })
+        .detach();
         self.tabs.push(panel);
         self.available.clear();
         self.select(self.tabs.len() - 1, window, cx);

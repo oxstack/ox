@@ -126,7 +126,7 @@ impl Remote {
     }
 }
 fn bits<T: DeserializeOwned>(value: &Value) -> Option<T> {
-    serde_json::from_value(value.clone()).ok()
+    T::deserialize(value).ok()
 }
 pub fn row(view: &SessionView) -> Option<ThreadRow> {
     let mut row: ThreadRow = bits(&view.detail["row"])?;
@@ -1147,6 +1147,16 @@ impl Store {
                 let next_access = patch.get("next_access").map(bits);
                 let starting_default = patch.get("starting_default").cloned();
                 let mut detail = std::mem::take(&mut self.remote_mut().detail);
+                let replace_all = !detail.is_object() || !patch.is_object();
+                let changed_keys: HashSet<String> = if replace_all {
+                    HashSet::new()
+                } else {
+                    patch
+                        .as_object()
+                        .map(|map| map.keys().cloned().collect())
+                        .unwrap_or_default()
+                };
+                let touched = |key: &str| replace_all || changed_keys.contains(key);
                 patch::merge(&mut detail, patch);
                 self.state = match connection.as_str() {
                     "ready" => Connection::Ready,
@@ -1157,17 +1167,25 @@ impl Store {
                     }
                     _ => Connection::Connecting,
                 };
-                self.profile.provider = bits(&detail["provider"]).unwrap_or_default();
-                if detail["next_sending"] == true {
-                    self.remote_mut().sending.insert(String::new());
-                } else {
-                    self.remote_mut().sending.remove("");
+                if touched("provider") {
+                    self.profile.provider = bits(&detail["provider"]).unwrap_or_default();
                 }
-                self.next_options = bits(&detail["default_options"]);
+                if touched("next_sending") {
+                    if detail["next_sending"] == true {
+                        self.remote_mut().sending.insert(String::new());
+                    } else {
+                        self.remote_mut().sending.remove("");
+                    }
+                }
+                if touched("default_options") {
+                    self.next_options = bits(&detail["default_options"]);
+                }
                 if let Some(next) = next_access {
                     self.remote_mut().next_access = Some(next);
                 }
-                self.next_preset = bits(&detail["next_access"]);
+                if touched("next_access") {
+                    self.next_preset = bits(&detail["next_access"]);
+                }
                 match starting_default {
                     // Until the host publishes the default live, keep the one its
                     // signed Hello advertised.
@@ -1179,29 +1197,53 @@ impl Store {
                         }
                     }
                 }
-                self.notice = bits(&detail["notice"]);
-                self.commands.schema = bits(&detail["commands"]);
-                self.commands.loading = detail["loading_commands"] == true;
-                self.usage = bits(&detail["usage"]).unwrap_or_default();
-                self.mention = bits(&detail["mention"]).unwrap_or_default();
-                self.archived_threads = bits(&detail["archived"]).unwrap_or_default();
-                if self
-                    .selected
-                    .as_ref()
-                    .is_some_and(|id| self.archived_threads.contains(id))
+                if touched("notice") {
+                    self.notice = bits(&detail["notice"]);
+                }
+                if touched("commands") {
+                    self.commands.schema = bits(&detail["commands"]);
+                }
+                if touched("loading_commands") {
+                    self.commands.loading = detail["loading_commands"] == true;
+                }
+                if touched("usage") {
+                    self.usage = bits(&detail["usage"]).unwrap_or_default();
+                }
+                if touched("mention") {
+                    self.mention = bits(&detail["mention"]).unwrap_or_default();
+                }
+                if touched("archived") {
+                    self.archived_threads = bits(&detail["archived"]).unwrap_or_default();
+                    if self
+                        .selected
+                        .as_ref()
+                        .is_some_and(|id| self.archived_threads.contains(id))
+                    {
+                        self.selected = None;
+                    }
+                }
+                if touched("more") {
+                    self.cursor = (detail["more"] == true).then(String::new);
+                }
+                if touched("palette_query")
+                    || touched("palette_more")
+                    || touched("palette_error")
+                    || touched("palette_rows")
                 {
-                    self.selected = None;
+                    self.palette_search.query = bits(&detail["palette_query"]).unwrap_or_default();
+                    self.palette_search.cursor = (detail["palette_more"] == true).then(String::new);
+                    self.palette_search.error = bits(&detail["palette_error"]);
+                    self.palette_search.rows.clear();
+                    for row in bits::<Vec<ThreadRow>>(&detail["palette_rows"]).unwrap_or_default() {
+                        self.palette_search.rows.insert(row);
+                    }
                 }
-                self.cursor = (detail["more"] == true).then(String::new);
-                self.palette_search.query = bits(&detail["palette_query"]).unwrap_or_default();
-                self.palette_search.cursor = (detail["palette_more"] == true).then(String::new);
-                self.palette_search.error = bits(&detail["palette_error"]);
-                self.palette_search.rows.clear();
-                for row in bits::<Vec<ThreadRow>>(&detail["palette_rows"]).unwrap_or_default() {
-                    self.palette_search.rows.insert(row);
+                if touched("applied_draft_access") {
+                    self.remote_mut().draft_access = bits(&detail["applied_draft_access"]);
                 }
-                self.remote_mut().draft_access = bits(&detail["applied_draft_access"]);
-                self.remote_mut().schema = detail["schema"] == true;
+                if touched("schema") {
+                    self.remote_mut().schema = detail["schema"] == true;
+                }
                 let remote = self.remote_mut();
                 remote.scope_caps = capabilities;
                 remote.detail = detail;
@@ -1605,9 +1647,7 @@ fn meta(t: &mut Transcript, mut patch: Value, whole: bool) {
         None if whole => t.replace_reviews(Default::default()),
         None => {}
         Some(patch @ Value::Object(_)) => {
-            let mut current = serde_json::to_value(&t.reviews).unwrap_or_default();
-            patch::merge(&mut current, patch);
-            t.replace_reviews(serde_json::from_value(current).unwrap_or_default());
+            t.apply_reviews_patch(patch);
         }
         Some(_) => t.replace_reviews(Default::default()),
     }
@@ -3468,6 +3508,77 @@ mod linked_shell_grant_tests {
             store.linked_shell_grant("ended"),
             Some(false),
             "a grant past its end reads as off"
+        );
+    }
+
+    #[test]
+    fn palette_query_only_patch_restores_unchanged_palette_rows_after_local_reset() {
+        let profile = Profile {
+            project: "/p".into(),
+            route: Runtime::Claude.route(None),
+            provider: "test".into(),
+        };
+        let row = json!({
+            "id": "sess-1",
+            "preview": "feature branch",
+            "cwd": "/p",
+            "modelProvider": "test",
+            "updatedAt": 2,
+        });
+        let mut store = Store::remote_client(profile, |_, _| Ok("request".into()));
+        let scope = Scope {
+            project: "/p".into(),
+            route: Runtime::Claude.route(None),
+        };
+        store.drain(
+            vec![LinkEvent::Host(Box::new(Server::Snapshot {
+                cursor: Cursor {
+                    epoch: "e".into(),
+                    seq: 1,
+                },
+                scopes: vec![ScopeState {
+                    scope: scope.clone(),
+                    connection: "ready".into(),
+                    capabilities: vec![],
+                    sessions: vec![],
+                    asks: vec![],
+                    transcripts: Default::default(),
+                    detail: json!({
+                        "palette_query": "feat",
+                        "palette_rows": [row],
+                    }),
+                    synced: Default::default(),
+                }],
+            }))],
+            Instant::now(),
+        );
+        assert_eq!(store.palette_search.rows.rows.len(), 1);
+
+        // Refining the query clears local rows until the host replies.
+        store.palette_search("feature").unwrap();
+        assert!(store.palette_search.rows.rows.is_empty());
+
+        // Host returns the same rows, so its merge patch carries only `palette_query`.
+        store.drain(
+            vec![LinkEvent::Host(Box::new(Server::Delta {
+                cursor: Cursor {
+                    epoch: "e".into(),
+                    seq: 2,
+                },
+                scope,
+                changes: vec![Change::State {
+                    connection: "ready".into(),
+                    capabilities: vec![],
+                    detail: json!({"palette_query": "feature"}),
+                }],
+            }))],
+            Instant::now(),
+        );
+        assert_eq!(store.palette_search.query, "feature");
+        assert_eq!(
+            store.palette_search.rows.rows.len(),
+            1,
+            "unchanged palette_rows in merged detail must be restored when palette_query updates"
         );
     }
 }

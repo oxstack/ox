@@ -866,8 +866,15 @@ impl Workbench {
                 let expanded = view.all_expanded ^ view.expanded.contains(&key);
                 let binding = key.clone();
                 let group_size = keys.len();
-                let shown_all = view.show_all.clone();
                 let visible = view.tool_limits.get(&key).copied().unwrap_or(cards::PAGE);
+                let shown_flags: Vec<bool> = if expanded {
+                    keys.iter()
+                        .take(visible)
+                        .map(|item_key| view.show_all.contains(item_key))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 let mut group = col()
                     .id(("tool-card", index))
                     .min_w_0()
@@ -913,7 +920,7 @@ impl Workbench {
                             .then(|| super::terminal_review::Review::failed(entry, &self.project))
                             .flatten()
                             .filter(super::terminal_review::Review::local_available);
-                            let show_all = shown_all.contains(item_key);
+                            let show_all = shown_flags.get(offset).copied().unwrap_or(false);
                             let view = cx.weak_entity();
                             let (id, item) = (owner.clone(), item_key.clone());
                             let toggle_all = {

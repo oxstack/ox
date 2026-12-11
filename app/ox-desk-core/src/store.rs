@@ -388,10 +388,11 @@ impl Store {
         Ok(())
     }
     /// Revalidate thread identity and billing before restoring a subscription.
-    pub fn recover_from(&mut self, previous: &mut Self) {
+    /// Returns `true` when the replica resumed from its previous cursor in place.
+    pub fn recover_from(&mut self, previous: &mut Self) -> bool {
         if self.is_host_client() && previous.is_host_client() {
             if self.resume_replica(previous) {
-                return;
+                return true;
             }
             if self.profile.project == previous.profile.project
                 && self.profile.route == previous.profile.route
@@ -401,15 +402,15 @@ impl Store {
                 self.query.clone_from(&previous.query);
                 self.recover_replica(previous);
             }
-            return;
+            return false;
         }
         if self.profile != previous.profile {
-            return;
+            return false;
         }
         if self.is_opencode() {
             self.drafts = std::mem::take(&mut previous.drafts);
             self.selected.clone_from(&previous.selected);
-            return;
+            return false;
         }
         self.child_threads = std::mem::take(&mut previous.child_threads);
         self.terminal_threads = std::mem::take(&mut previous.terminal_threads);
@@ -458,6 +459,7 @@ impl Store {
         if self.is_session_scoped() && self.state == Connection::Ready {
             self.reopen_claude_history();
         }
+        false
     }
 
     pub fn runtime_name(&self) -> &'static str {

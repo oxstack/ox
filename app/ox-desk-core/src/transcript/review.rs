@@ -12,6 +12,13 @@ pub struct Reviews {
     /// reviews, so a reader can tell "unchanged" without comparing every diff.
     #[serde(skip, default = "fresh_stamp")]
     stamp: u64,
+    /// Per-turn mutation stamps so projections can serialize and diff only turns
+    /// touched since a subscriber's previous `stamp`.
+    #[serde(skip)]
+    turn_stamps: HashMap<String, u64>,
+    /// Last stamp at which `order` changed (or `u64::MAX` when deserialized).
+    #[serde(skip, default = "fresh_stamp")]
+    order_stamp: u64,
 }
 
 fn fresh_stamp() -> u64 {
@@ -26,6 +33,7 @@ pub struct Step {
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct TurnReview {
     aggregate: Option<Vec<FileChange>>,
     // Multiple edits to one path are kept in request order.
@@ -73,10 +81,14 @@ impl ChangeSummary {
 
 impl Reviews {
     pub(crate) fn clone_for_fork(&self) -> Self {
+        let stamp = fresh_stamp();
+        let turn_stamps = self.turns.keys().map(|k| (k.clone(), stamp)).collect();
         Self {
             order: self.order.clone(),
             turns: self.turns.clone(),
-            stamp: fresh_stamp(),
+            stamp,
+            turn_stamps,
+            order_stamp: stamp,
         }
     }
 
@@ -86,15 +98,23 @@ impl Reviews {
 
     pub(crate) fn turn(&mut self, id: &str, history: bool) -> &mut TurnReview {
         // The caller can change the turn through the reference.
-        self.stamp = fresh_stamp();
-        self.turns.entry(id.to_owned()).or_insert_with(|| {
+        let stamp = fresh_stamp();
+        self.stamp = stamp;
+        let mut inserted = false;
+        let review = self.turns.entry(id.to_owned()).or_insert_with(|| {
+            inserted = true;
             if history {
                 self.order.push_back(id.to_owned());
             } else {
                 self.order.push_front(id.to_owned());
             }
             TurnReview::default()
-        })
+        });
+        if inserted {
+            self.order_stamp = stamp;
+        }
+        self.turn_stamps.insert(id.to_owned(), stamp);
+        review
     }
 
     pub(crate) fn initial_history_order<'a>(
@@ -104,9 +124,173 @@ impl Reviews {
         // Live notifications can mention an older turn while the first page is in flight.
         // History establishes their relative order. Newly streamed turns absent from it stay first.
         let included: HashSet<&str> = page.clone().collect();
-        self.stamp = fresh_stamp();
+        let stamp = fresh_stamp();
+        self.stamp = stamp;
+        self.order_stamp = stamp;
         self.order.retain(|id| !included.contains(id.as_str()));
         self.order.extend(page.map(str::to_owned));
+    }
+
+    /// Update a previously-serialized `reviews` JSON object in place for only the
+    /// turns modified since `since_stamp`, returning the RFC 7386 merge patch if
+    /// anything changed.
+    pub(crate) fn diff_since(
+        &self,
+        since_stamp: u64,
+        cached: &mut serde_json::Value,
+    ) -> Option<serde_json::Value> {
+        let Some(cached_obj) = cached.as_object_mut() else {
+            let fresh = serde_json::json!(self);
+            let patch = crate::host_protocol::patch::diff(cached, &fresh);
+            *cached = fresh;
+            return patch;
+        };
+        let mut patch = serde_json::Map::new();
+        if self.order_stamp > since_stamp || !cached_obj.contains_key("order") {
+            let next_order = serde_json::json!(&self.order);
+            let changed = cached_obj.get("order") != Some(&next_order);
+            if changed {
+                cached_obj.insert("order".into(), next_order.clone());
+                patch.insert("order".into(), next_order);
+            }
+        }
+        let cached_turns = cached_obj
+            .entry("turns".to_owned())
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+        if !cached_turns.is_object() {
+            *cached_turns = serde_json::Value::Object(serde_json::Map::new());
+        }
+        let cached_turns = cached_turns.as_object_mut().expect("object inserted above");
+        let mut turns_patch = serde_json::Map::new();
+        // Remove turns that no longer exist.
+        let removed: Vec<String> = cached_turns
+            .keys()
+            .filter(|id| !self.turns.contains_key(id.as_str()))
+            .cloned()
+            .collect();
+        for id in removed {
+            cached_turns.remove(&id);
+            turns_patch.insert(id, serde_json::Value::Null);
+        }
+        // Only serialize and diff turns whose stamp advanced past `since_stamp`
+        // (or that were deserialized without a per-turn stamp or missing from cache).
+        for (id, review) in &self.turns {
+            let turn_stamp = self.turn_stamps.get(id).copied().unwrap_or(self.stamp);
+            if turn_stamp <= since_stamp && cached_turns.contains_key(id) {
+                continue;
+            }
+            let next_val = serde_json::json!(review);
+            match cached_turns.get(id) {
+                Some(prev_val) => {
+                    if let Some(turn_diff) = crate::host_protocol::patch::diff(prev_val, &next_val)
+                    {
+                        cached_turns.insert(id.clone(), next_val);
+                        turns_patch.insert(id.clone(), turn_diff);
+                    }
+                }
+                None => {
+                    cached_turns.insert(id.clone(), next_val.clone());
+                    turns_patch.insert(id.clone(), next_val);
+                }
+            }
+        }
+        if !turns_patch.is_empty() {
+            patch.insert("turns".into(), serde_json::Value::Object(turns_patch));
+        }
+        (!patch.is_empty()).then_some(serde_json::Value::Object(patch))
+    }
+
+    /// Apply an RFC 7386 merge patch directly to `self` without re-serializing
+    /// untouched turns. Returns the set of turn IDs whose file changes were modified.
+    pub(crate) fn apply_merge_patch(&mut self, patch: serde_json::Value) -> HashSet<String> {
+        let mut changed_files = HashSet::new();
+        let serde_json::Value::Object(mut obj) = patch else {
+            return changed_files;
+        };
+        let stamp = fresh_stamp();
+        self.stamp = stamp;
+        if let Some(order_val) = obj.remove("order") {
+            self.order = serde_json::from_value(order_val).unwrap_or_default();
+            self.order_stamp = stamp;
+        }
+        if let Some(turns_val) = obj.remove("turns") {
+            match turns_val {
+                serde_json::Value::Null => {
+                    for (id, review) in self.turns.drain() {
+                        if review.file_patches().next().is_some() {
+                            changed_files.insert(id);
+                        }
+                    }
+                    self.turn_stamps.clear();
+                }
+                serde_json::Value::Object(turn_patches) => {
+                    for (id, turn_patch) in turn_patches {
+                        if turn_patch.is_null() {
+                            if let Some(removed) = self.turns.remove(&id)
+                                && removed.file_patches().next().is_some()
+                            {
+                                changed_files.insert(id.clone());
+                            }
+                            self.turn_stamps.remove(&id);
+                            continue;
+                        }
+                        self.turn_stamps.insert(id.clone(), stamp);
+                        let Some(existing) = self.turns.get_mut(&id) else {
+                            let added: TurnReview =
+                                serde_json::from_value(turn_patch).unwrap_or_default();
+                            if added.file_patches().next().is_some() {
+                                changed_files.insert(id.clone());
+                            }
+                            self.turns.insert(id, added);
+                            continue;
+                        };
+                        // Fast path: if the turn patch only touches scalar/plan fields
+                        // (`plan_text`, `explanation`, `steps`), mutate in place with zero
+                        // serialization of the turn's file diffs.
+                        let serde_json::Value::Object(mut fields) = turn_patch else {
+                            let replaced: TurnReview =
+                                serde_json::from_value(turn_patch).unwrap_or_default();
+                            if !existing.file_patches().eq(replaced.file_patches()) {
+                                changed_files.insert(id);
+                            }
+                            *existing = replaced;
+                            continue;
+                        };
+                        let touches_files = fields
+                            .keys()
+                            .any(|k| !matches!(k.as_str(), "plan_text" | "explanation" | "steps"));
+                        if !touches_files {
+                            if let Some(plan) = fields.remove("plan_text") {
+                                existing.plan_text =
+                                    serde_json::from_value(plan).unwrap_or_default();
+                            }
+                            if let Some(explanation) = fields.remove("explanation") {
+                                existing.explanation =
+                                    serde_json::from_value(explanation).unwrap_or_default();
+                            }
+                            if let Some(steps) = fields.remove("steps") {
+                                existing.steps = serde_json::from_value(steps).unwrap_or_default();
+                            }
+                        } else {
+                            let mut current = serde_json::to_value(&*existing).unwrap_or_default();
+                            crate::host_protocol::patch::merge(
+                                &mut current,
+                                serde_json::Value::Object(fields),
+                            );
+                            let updated: TurnReview =
+                                serde_json::from_value(current).unwrap_or_default();
+                            if !existing.file_patches().eq(updated.file_patches()) {
+                                changed_files.insert(id);
+                            }
+                            *existing = updated;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.order.retain(|id| self.turns.contains_key(id));
+        changed_files
     }
 
     pub fn turns(&self) -> impl Iterator<Item = (&str, &TurnReview)> {
@@ -687,5 +871,74 @@ mod ordering_tests {
             sections.iter().map(|x| x.diff.as_ref()).collect::<String>(),
             patch
         );
+    }
+
+    #[test]
+    fn incremental_review_diff_and_merge_patch_match_full_round_trip() {
+        let mut host = Reviews::default();
+        host.turn("t1", false)
+            .diff("--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-old\n+new\n".into());
+        host.turn("t2", false).plan_text = "Step 1".into();
+
+        let mut cached = serde_json::json!(&host);
+        let stamp_after_init = host.stamp();
+        let mut client: Reviews = serde_json::from_value(cached.clone()).unwrap();
+
+        // Stream plan text on t2 only: t1 must not appear in patch and changed_files is empty.
+        host.turn("t2", false).plan_text.push_str("\nStep 2");
+        let plan_patch = host
+            .diff_since(stamp_after_init, &mut cached)
+            .expect("plan patch");
+        assert!(plan_patch.get("order").is_none());
+        let turns_obj = plan_patch["turns"].as_object().unwrap();
+        assert_eq!(turns_obj.len(), 1);
+        assert!(turns_obj.contains_key("t2"));
+        assert!(!turns_obj.contains_key("t1"));
+        let changed_files = client.apply_merge_patch(plan_patch);
+        assert!(changed_files.is_empty());
+        assert_eq!(client.get("t2").unwrap().plan_text, "Step 1\nStep 2");
+        assert!(
+            client
+                .get("t1")
+                .unwrap()
+                .file_patches()
+                .eq(host.get("t1").unwrap().file_patches())
+        );
+
+        // Edit file on t2: changed_files reports t2 and files match.
+        let stamp_after_plan = host.stamp();
+        host.turn("t2", false)
+            .diff("--- a/b.rs\n+++ b/b.rs\n@@ -1 +1 @@\n-x\n+y\n".into());
+        let diff_patch = host
+            .diff_since(stamp_after_plan, &mut cached)
+            .expect("diff patch");
+        let changed_files = client.apply_merge_patch(diff_patch);
+        assert!(changed_files.contains("t2"));
+        assert!(!changed_files.contains("t1"));
+        assert!(
+            client
+                .get("t2")
+                .unwrap()
+                .file_patches()
+                .eq(host.get("t2").unwrap().file_patches())
+        );
+
+        // No further changes produces no patch.
+        assert_eq!(host.diff_since(host.stamp(), &mut cached), None);
+
+        // Removing a turn or receiving a partial/null patch keeps `order` and `turns` consistent
+        // so iterating `turns()` never panics.
+        let removed_files = client.apply_merge_patch(serde_json::json!({
+            "turns": { "t2": null }
+        }));
+        assert!(removed_files.contains("t2"));
+        assert_eq!(client.turns().count(), 1);
+        assert!(client.get("t2").is_none());
+
+        let cleared_files = client.apply_merge_patch(serde_json::json!({
+            "turns": null
+        }));
+        assert!(cleared_files.contains("t1"));
+        assert_eq!(client.turns().count(), 0);
     }
 }
