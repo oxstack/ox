@@ -200,8 +200,11 @@ impl Link {
         let stderr_capture = Arc::clone(&stderr_tail);
         let (stderr_done_tx, stderr_done_rx) = mpsc::channel();
         thread::spawn(move || {
-            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                let trimmed = line.trim();
+            let mut reader = BufReader::new(stderr);
+            let mut raw = Vec::new();
+            while read_bounded_stderr_line(&mut reader, &mut raw) {
+                let text = String::from_utf8_lossy(&raw);
+                let trimmed = text.trim();
                 if trimmed.is_empty() {
                     continue;
                 }
@@ -333,9 +336,14 @@ fn read_messages(
     deliver: impl Fn(Event),
 ) -> io::Result<()> {
     const FRAME_LIMIT: u64 = 64 * 1024 * 1024;
+    const RETAIN_BUFFER_MAX: usize = 256 * 1024;
+    const RETAIN_BUFFER_TARGET: usize = 64 * 1024;
     let mut bytes = Vec::new();
     loop {
         bytes.clear();
+        if bytes.capacity() > RETAIN_BUFFER_MAX {
+            bytes.shrink_to(RETAIN_BUFFER_TARGET);
+        }
         let count = output
             .by_ref()
             .take(FRAME_LIMIT + 1)
@@ -406,6 +414,36 @@ fn read_message(
     };
     deliver(Event::Reply { id, result });
     Ok(())
+}
+
+const STDERR_LINE_LIMIT: u64 = 16 * 1024;
+
+/// Read up to `STDERR_LINE_LIMIT` bytes of one stderr line, discarding any
+/// trailing bytes of an overlong line so a single huge line cannot grow memory
+/// and invalid UTF-8 never closes the stderr drain early.
+fn read_bounded_stderr_line(stream: &mut impl BufRead, bytes: &mut Vec<u8>) -> bool {
+    bytes.clear();
+    let n = Read::by_ref(stream)
+        .take(STDERR_LINE_LIMIT)
+        .read_until(b'\n', bytes)
+        .unwrap_or(0);
+    if n == 0 {
+        return false;
+    }
+    if n as u64 == STDERR_LINE_LIMIT && bytes.last() != Some(&b'\n') {
+        let mut discard = Vec::new();
+        loop {
+            discard.clear();
+            let skipped = Read::by_ref(stream)
+                .take(STDERR_LINE_LIMIT)
+                .read_until(b'\n', &mut discard)
+                .unwrap_or(0);
+            if skipped == 0 || discard.last() == Some(&b'\n') {
+                break;
+            }
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -601,5 +639,22 @@ os._exit(7)
                 .get_args()
                 .eq(["acp", "--dangerously-skip-permissions"])
         );
+    }
+
+    #[test]
+    fn bounded_stderr_tolerates_non_utf8_and_huge_lines() {
+        let mut input = Vec::new();
+        input.extend_from_slice(b"bad \xff\xfe bytes\n");
+        input.extend_from_slice(&vec![b'a'; (STDERR_LINE_LIMIT as usize) + 512]);
+        input.extend_from_slice(b"\nafter\n");
+        let mut reader = BufReader::new(input.as_slice());
+        let mut raw = Vec::new();
+        assert!(read_bounded_stderr_line(&mut reader, &mut raw));
+        assert!(String::from_utf8_lossy(&raw).contains("bad "));
+        assert!(read_bounded_stderr_line(&mut reader, &mut raw));
+        assert_eq!(raw.len(), STDERR_LINE_LIMIT as usize);
+        assert!(read_bounded_stderr_line(&mut reader, &mut raw));
+        assert_eq!(raw, b"after\n");
+        assert!(!read_bounded_stderr_line(&mut reader, &mut raw));
     }
 }

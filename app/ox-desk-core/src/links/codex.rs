@@ -80,6 +80,9 @@ impl Link {
                 let mut bytes = Vec::new();
                 loop {
                     bytes.clear();
+                    if bytes.capacity() > 256 * 1024 {
+                        bytes.shrink_to(64 * 1024);
+                    }
                     let n = Read::by_ref(&mut output)
                         .take(STDOUT_LINE_LIMIT + 1)
                         .read_until(b'\n', &mut bytes)?;

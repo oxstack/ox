@@ -58,6 +58,9 @@ impl Process {
             let result = (|| -> io::Result<()> {
                 loop {
                     line.clear();
+                    if line.capacity() > 256 * 1024 {
+                        line.shrink_to(64 * 1024);
+                    }
                     const LIMIT: u64 = 64 * 1024 * 1024;
                     let n = Read::by_ref(&mut out)
                         .take(LIMIT + 1)

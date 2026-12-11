@@ -17,12 +17,13 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     fs::{self, DirBuilder},
-    io::{self, BufRead, BufReader, Write},
-    os::unix::fs::DirBuilderExt,
+    io::{self, BufRead, BufReader, BufWriter, Read, Write},
+    os::unix::{fs::DirBuilderExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Stdio},
     sync::mpsc,
     thread,
+    time::{Duration, Instant},
 };
 use uuid::Uuid;
 
@@ -351,9 +352,13 @@ fn native_access(access: Access) -> io::Result<&'static str> {
     }
 }
 
+const OXA_FRAME_LIMIT: u64 = 64 * 1024 * 1024;
+const OXA_EOF_GRACE: Duration = Duration::from_millis(250);
+const OXA_TERM_GRACE: Duration = Duration::from_millis(250);
+
 struct Process {
     child: Option<Child>,
-    input: Option<ChildStdin>,
+    input: Option<BufWriter<ChildStdin>>,
     generation: u64,
 }
 
@@ -375,13 +380,14 @@ impl Process {
             .env("PATH", &config.path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
+            .process_group(0)
             .spawn()?;
         let output = child
             .stdout
             .take()
             .ok_or_else(|| io::Error::other("Missing Oxa output"))?;
         let mut process = Self {
-            input: child.stdin.take(),
+            input: child.stdin.take().map(BufWriter::new),
             child: Some(child),
             generation,
         };
@@ -389,9 +395,18 @@ impl Process {
         thread::Builder::new()
             .name("ox-oxa-output".into())
             .spawn(move || {
-                for line in BufReader::new(output).lines() {
-                    let record =
-                        line.and_then(|line| serde_json::from_str(&line).map_err(io::Error::from));
+                let mut reader = BufReader::new(output);
+                let mut bytes = Vec::new();
+                loop {
+                    bytes.clear();
+                    if bytes.capacity() > 256 * 1024 {
+                        bytes.shrink_to(64 * 1024);
+                    }
+                    let record = match read_oxa_record(&mut reader, &mut bytes) {
+                        Ok(Some(record)) => Ok(record),
+                        Ok(None) => break,
+                        Err(err) => Err(err),
+                    };
                     let failed = record.is_err();
                     if events.send(Input::Record(id, generation, record)).is_err() || failed {
                         return;
@@ -416,13 +431,18 @@ impl Process {
             .as_mut()
             .ok_or_else(|| io::Error::other("Missing Oxa input"))?;
         serde_json::to_writer(&mut *pipe, &record)?;
-        pipe.write_all(b"\n")
+        pipe.write_all(b"\n")?;
+        pipe.flush()
     }
 
     fn close(mut self) -> io::Result<()> {
         self.input.take();
-        if let Some(mut child) = self.child.take() {
-            child.wait()?;
+        if let Some(child) = self.child.take() {
+            // Reap off the route thread with bounded EOF -> SIGTERM -> SIGKILL
+            // escalation so a hung worker or tool subprocess cannot stall the route.
+            let _ = thread::Builder::new()
+                .name("ox-oxa-reap".into())
+                .spawn(move || reap_process_group(child));
         }
         Ok(())
     }
@@ -431,13 +451,61 @@ impl Process {
 impl Drop for Process {
     fn drop(&mut self) {
         self.input.take();
-        if let Some(mut child) = self.child.take() {
+        if let Some(child) = self.child.take() {
             // EOF withdraws the worker's authority and cancels pending dialogs.
-            thread::spawn(move || {
-                let _ = child.wait();
-            });
+            let _ = thread::Builder::new()
+                .name("ox-oxa-reap".into())
+                .spawn(move || reap_process_group(child));
         }
     }
+}
+
+fn read_oxa_record(reader: &mut impl BufRead, bytes: &mut Vec<u8>) -> io::Result<Option<Value>> {
+    let n = Read::by_ref(reader)
+        .take(OXA_FRAME_LIMIT + 1)
+        .read_until(b'\n', bytes)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if n as u64 > OXA_FRAME_LIMIT {
+        return Err(io::Error::other(
+            "Oxa output exceeded the 64 MiB frame limit",
+        ));
+    }
+    serde_json::from_slice(bytes)
+        .map(Some)
+        .map_err(io::Error::from)
+}
+
+fn wait_for_exit(child: &mut Child, grace: Duration) -> bool {
+    let deadline = Instant::now() + grace;
+    loop {
+        if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn reap_process_group(mut child: Child) {
+    if wait_for_exit(&mut child, OXA_EOF_GRACE) {
+        return;
+    }
+    let pgid = child.id() as i32;
+    if pgid > 0 {
+        unsafe { libc::kill(-pgid, libc::SIGTERM) };
+    }
+    if wait_for_exit(&mut child, OXA_TERM_GRACE) {
+        return;
+    }
+    if pgid > 0 {
+        unsafe { libc::kill(-pgid, libc::SIGKILL) };
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 #[derive(Serialize, Deserialize)]
@@ -968,4 +1036,31 @@ fn history_items(messages: &Value) -> Vec<TimelineItem> {
         }
     }
     items
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reap_process_group_terminates_hung_child_ignoring_sigterm() {
+        let child = std::process::Command::new("/bin/sh")
+            .args(["-c", "trap '' TERM; sleep 60"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        let started = Instant::now();
+        reap_process_group(child);
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "reap took too long: {:?}",
+            started.elapsed()
+        );
+        // Process must be dead and reaped (ESRCH).
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+    }
 }
