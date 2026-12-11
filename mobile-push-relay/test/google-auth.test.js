@@ -233,3 +233,73 @@ test('the FCM adapter reuses one provider token across sends', async () => {
   assert.equal(sent.length, 2);
   assert.ok(sent.every((spec) => spec.accessToken === ACCESS_TOKEN));
 });
+
+test('invalidate drops only the matching cached token and forces a fresh authorize', async () => {
+  let now = NOW;
+  let refreshes = 0;
+  const instance = provider({
+    now: () => now,
+    authorize: async () => {
+      refreshes += 1;
+      return { access_token: `${ACCESS_TOKEN}-${refreshes}`, expiry_date: now + 3_600_000 };
+    },
+  });
+
+  const first = await instance.getAccessToken();
+  assert.equal(refreshes, 1);
+
+  // Invalidating a different token leaves the cached one intact.
+  instance.invalidate('ya29.other-token');
+  const stillCached = await instance.getAccessToken();
+  assert.equal(stillCached.accessToken, first.accessToken);
+  assert.equal(refreshes, 1);
+
+  // Invalidating the matching token clears the cache so the next call refreshes.
+  instance.invalidate(first.accessToken);
+  const refreshed = await instance.getAccessToken();
+  assert.notEqual(refreshed.accessToken, first.accessToken);
+  assert.equal(refreshes, 2);
+});
+
+test('the FCM adapter invalidates a rejected OAuth token on 401/403 so retries refresh', async () => {
+  let now = NOW;
+  let refreshes = 0;
+  const accessTokenProvider = provider({
+    now: () => now,
+    authorize: async () => {
+      refreshes += 1;
+      return { access_token: `${ACCESS_TOKEN}-${refreshes}`, expiry_date: now + 3_600_000 };
+    },
+  });
+  let attempt = 0;
+  const seenTokens = [];
+  const adapter = new FcmPushAdapter({
+    projectId: PROJECT_ID,
+    accessTokenProvider,
+    now: () => now,
+    transport: {
+      async send(spec) {
+        attempt += 1;
+        seenTokens.push(spec.accessToken);
+        if (attempt === 1) {
+          return { status: 401, headers: {}, bodyText: '{"error":{"status":"UNAUTHENTICATED"}}' };
+        }
+        return {
+          status: 200,
+          headers: {},
+          bodyText: JSON.stringify({ name: `projects/${PROJECT_ID}/messages/2` }),
+        };
+      },
+    },
+  });
+
+  const request = {
+    routingToken: `fcm-${'b'.repeat(40)}`,
+    approvalRef: 'AbCdEfGhIjKlMnOpQrStUvWx',
+    expiresAt: NOW + 600_000,
+  };
+  assert.equal((await adapter.send(request)).status, 'provider_auth');
+  assert.equal((await adapter.send(request)).status, 'delivered');
+  assert.equal(refreshes, 2);
+  assert.notEqual(seenTokens[0], seenTokens[1]);
+});

@@ -151,6 +151,11 @@ export function createFirebaseAccessTokenProvider({
       const token = await pending;
       return { accessToken: token.accessToken, expiresAtMs: token.expiresAtMs };
     },
+    invalidate(token) {
+      if (cached !== null && (token === undefined || cached.accessToken === token)) {
+        cached = null;
+      }
+    },
   });
 }
 

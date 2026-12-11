@@ -239,3 +239,139 @@ test('a peer reset before headers is a transient transport failure', async (t) =
   });
   await assert.rejects(apnsSend(transport), TransportError);
 });
+
+test('APNs transport replaces a blackholed HTTP/2 session after a failed PING probe', async () => {
+  let connectCount = 0;
+  let blackholedSession = null;
+  const transport = createApnsHttp2Transport({
+    timeoutMs: 25,
+    pingTimeoutMs: 20,
+    connect: () => {
+      connectCount += 1;
+      if (connectCount === 1) {
+        const { session } = fakeSession(null);
+        // Simulate a half-open socket: PING never receives an ACK.
+        session.ping = () => true;
+        blackholedSession = session;
+        return session;
+      }
+      const { session } = fakeSession(OK);
+      session.ping = (cb) => {
+        setImmediate(() => cb(null, 1, Buffer.alloc(8)));
+        return true;
+      };
+      return session;
+    },
+  });
+
+  await assert.rejects(apnsSend(transport), (error) => {
+    assert.ok(error instanceof TransportError);
+    assert.equal(error.code, 'timeout');
+    return true;
+  });
+
+  // The retry detects the failed PING probe, drops the dead session, and reconnects.
+  const retry = await apnsSend(transport);
+  assert.equal(retry.status, 200);
+  assert.equal(blackholedSession.destroyed, true);
+  assert.equal(connectCount, 2);
+});
+
+test('APNs transport probes an idle session before sending and reconnects if dead', async () => {
+  let clock = 1_000_000;
+  let connectCount = 0;
+  let staleSession = null;
+  let pings = 0;
+  const transport = createApnsHttp2Transport({
+    now: () => clock,
+    idlePingMs: 60_000,
+    pingTimeoutMs: 20,
+    connect: () => {
+      connectCount += 1;
+      if (connectCount === 1) {
+        const { session } = fakeSession(OK);
+        session.ping = () => {
+          pings += 1;
+          return true; // Never answers
+        };
+        staleSession = session;
+        return session;
+      }
+      return fakeSession(OK).session;
+    },
+  });
+
+  assert.equal((await apnsSend(transport)).status, 200);
+  clock += 61_000;
+  assert.equal((await apnsSend(transport)).status, 200);
+  assert.equal(pings, 1);
+  assert.equal(staleSession.destroyed, true);
+  assert.equal(connectCount, 2);
+});
+
+test('APNs transport bounds each caller independently when joining an in-flight PING probe', async () => {
+  let releasePing;
+  const { session, requests } = fakeSession(OK);
+  session.ping = (cb) => {
+    releasePing = () => cb(null, 1, Buffer.alloc(8));
+    return true;
+  };
+  let clock = 1_000_000;
+  const transport = createApnsHttp2Transport({
+    now: () => clock,
+    idlePingMs: 60_000,
+    pingTimeoutMs: 500,
+    connect: () => session,
+  });
+
+  assert.equal((await apnsSend(transport)).status, 200);
+  clock += 61_000;
+
+  // Caller A starts the shared idle PING probe with a generous deadline;
+  // caller B joins with a short deadline and must time out without sending.
+  const callerA = apnsSend(transport, { timeoutMs: 500 });
+  const callerB = apnsSend(transport, { timeoutMs: 25 });
+
+  await assert.rejects(callerB, (error) => {
+    assert.ok(error instanceof TransportError);
+    assert.equal(error.code, 'timeout');
+    return true;
+  });
+  // Only the first request ran before the probe; caller B never opened a stream.
+  assert.equal(requests.length, 1);
+
+  releasePing();
+  assert.equal((await callerA).status, 200);
+  assert.equal(requests.length, 2);
+});
+
+test('a short-lived timed-out send does not shorten the shared PING health check', async () => {
+  let finishSecond;
+  const { session } = fakeSession((request) => {
+    if (request.headers[':path'].endsWith('/slow-ok')) {
+      finishSecond = () => {
+        request.emit('response', { ':status': 200 });
+        request.emit('data', '{}');
+        request.emit('end');
+      };
+    }
+  });
+  session.ping = (cb) => {
+    setTimeout(() => cb(null, 50, Buffer.alloc(8)), 55);
+    return true;
+  };
+  const transport = createApnsHttp2Transport({
+    pingTimeoutMs: 250,
+    connect: () => session,
+  });
+
+  const shortSend = apnsSend(transport, { deviceToken: 'short-expiry', timeoutMs: 15 });
+  const longSend = apnsSend(transport, { deviceToken: 'slow-ok', timeoutMs: 1_000 });
+
+  await assert.rejects(shortSend, (error) => error instanceof TransportError && error.code === 'timeout');
+  // Wait past 2x shortSend's timeout (30ms) while the PING (55ms) is still healthy.
+  await new Promise((resolve) => setTimeout(resolve, 75));
+  assert.equal(session.destroyed, false);
+  finishSecond();
+  assert.equal((await longSend).status, 200);
+});
