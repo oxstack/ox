@@ -1225,16 +1225,14 @@ impl Store {
                 if touched("more") {
                     self.cursor = (detail["more"] == true).then(String::new);
                 }
-                if touched("palette_query") {
+                if touched("palette_query")
+                    || touched("palette_more")
+                    || touched("palette_error")
+                    || touched("palette_rows")
+                {
                     self.palette_search.query = bits(&detail["palette_query"]).unwrap_or_default();
-                }
-                if touched("palette_more") {
                     self.palette_search.cursor = (detail["palette_more"] == true).then(String::new);
-                }
-                if touched("palette_error") {
                     self.palette_search.error = bits(&detail["palette_error"]);
-                }
-                if touched("palette_rows") {
                     self.palette_search.rows.clear();
                     for row in bits::<Vec<ThreadRow>>(&detail["palette_rows"]).unwrap_or_default() {
                         self.palette_search.rows.insert(row);
@@ -3510,6 +3508,77 @@ mod linked_shell_grant_tests {
             store.linked_shell_grant("ended"),
             Some(false),
             "a grant past its end reads as off"
+        );
+    }
+
+    #[test]
+    fn palette_query_only_patch_restores_unchanged_palette_rows_after_local_reset() {
+        let profile = Profile {
+            project: "/p".into(),
+            route: Runtime::Claude.route(None),
+            provider: "test".into(),
+        };
+        let row = json!({
+            "id": "sess-1",
+            "preview": "feature branch",
+            "cwd": "/p",
+            "modelProvider": "test",
+            "updatedAt": 2,
+        });
+        let mut store = Store::remote_client(profile, |_, _| Ok("request".into()));
+        let scope = Scope {
+            project: "/p".into(),
+            route: Runtime::Claude.route(None),
+        };
+        store.drain(
+            vec![LinkEvent::Host(Box::new(Server::Snapshot {
+                cursor: Cursor {
+                    epoch: "e".into(),
+                    seq: 1,
+                },
+                scopes: vec![ScopeState {
+                    scope: scope.clone(),
+                    connection: "ready".into(),
+                    capabilities: vec![],
+                    sessions: vec![],
+                    asks: vec![],
+                    transcripts: Default::default(),
+                    detail: json!({
+                        "palette_query": "feat",
+                        "palette_rows": [row],
+                    }),
+                    synced: Default::default(),
+                }],
+            }))],
+            Instant::now(),
+        );
+        assert_eq!(store.palette_search.rows.rows.len(), 1);
+
+        // Refining the query clears local rows until the host replies.
+        store.palette_search("feature").unwrap();
+        assert!(store.palette_search.rows.rows.is_empty());
+
+        // Host returns the same rows, so its merge patch carries only `palette_query`.
+        store.drain(
+            vec![LinkEvent::Host(Box::new(Server::Delta {
+                cursor: Cursor {
+                    epoch: "e".into(),
+                    seq: 2,
+                },
+                scope,
+                changes: vec![Change::State {
+                    connection: "ready".into(),
+                    capabilities: vec![],
+                    detail: json!({"palette_query": "feature"}),
+                }],
+            }))],
+            Instant::now(),
+        );
+        assert_eq!(store.palette_search.query, "feature");
+        assert_eq!(
+            store.palette_search.rows.rows.len(),
+            1,
+            "unchanged palette_rows in merged detail must be restored when palette_query updates"
         );
     }
 }
