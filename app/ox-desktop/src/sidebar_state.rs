@@ -235,12 +235,24 @@ impl SidebarState {
         state
     }
 
-    pub fn save_at(path: &Path, state: Self) -> io::Result<()> {
-        crate::workspace_state::update_preference_at(path, Self::default, move |_| {
-            let mut next = state;
-            next.migrate();
-            next
-        })
+    pub fn save_at(path: &Path, mut state: Self) -> io::Result<()> {
+        state.migrate();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        // Serialize concurrent writers with the same lock file as update_preference_at,
+        // without wasting a full read+parse on state we are replacing outright (and so
+        // a corrupted sidebar.json self-heals on the next save).
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path.with_extension("lock"))?;
+        lock.lock()?;
+        let result = crate::workspace_state::write_json(path, &state);
+        let _ = lock.unlock();
+        result
     }
 
     pub fn migrate(&mut self) {
@@ -877,5 +889,21 @@ mod tests {
         state.step_project_order(&list3, &p_b, 1);
         assert!(!state.is_project_starred(&p_b));
         assert!(state.project_order(&p_a) < state.project_order(&p_b));
+    }
+
+    #[test]
+    fn save_at_replaces_corrupt_sidebar_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sidebar.json");
+        std::fs::write(&path, "{not valid json").unwrap();
+        let state = SidebarState {
+            pinned_collapsed: true,
+            ..SidebarState::default()
+        };
+        SidebarState::save_at(&path, state).unwrap();
+        let reloaded: SidebarState =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(reloaded.pinned_collapsed);
+        assert_eq!(reloaded.version, CURRENT_VERSION);
     }
 }

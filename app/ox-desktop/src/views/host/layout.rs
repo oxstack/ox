@@ -114,7 +114,7 @@ impl SavedLayouts {
     }
 }
 impl Layout {
-    fn active_project(&self) -> Option<&Path> {
+    pub(crate) fn active_project(&self) -> Option<&Path> {
         Some(&self.panes.get(self.active)?.project)
     }
 

@@ -157,6 +157,10 @@ pub struct Preferences {
     new_threads: new_threads::NewThreads,
     /// Ask before removing a worktree that holds files Git would delete with it.
     confirm_worktree_removal: bool,
+    confirm_worktree_persisted: bool,
+    confirm_worktree_seq: u64,
+    notifications_persisted: Option<crate::app::notifications::Settings>,
+    notifications_save_seq: u64,
 }
 
 impl Preferences {
@@ -262,8 +266,25 @@ impl Preferences {
             detected_endpoints: HashMap::new(),
             model_filter,
             new_threads: Default::default(),
-            confirm_worktree_removal: crate::workspace_state::confirm_worktree_removal(),
+            confirm_worktree_removal: true,
+            confirm_worktree_persisted: true,
+            confirm_worktree_seq: 0,
+            notifications_persisted: None,
+            notifications_save_seq: 0,
         };
+        let load_confirm =
+            cx.background_spawn(async { crate::workspace_state::confirm_worktree_removal() });
+        cx.spawn(async move |this, cx| {
+            let confirm = load_confirm.await;
+            let _ = this.update(cx, |s, cx| {
+                s.confirm_worktree_persisted = confirm;
+                if s.confirm_worktree_seq == 0 && s.confirm_worktree_removal != confirm {
+                    s.confirm_worktree_removal = confirm;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
         // All operations sharing `saving` notify the view on completion.
         // Drain a queued star edit once, even after a provider test or reload.
         cx.observe_in(&cx.entity(), window, |s, _, window, cx| {
