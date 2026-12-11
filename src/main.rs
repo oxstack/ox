@@ -96,10 +96,6 @@ const POOL_MAX_IDLE_PER_HOST: usize = 16;
 const TCP_KEEPALIVE: Duration = Duration::from_secs(30);
 const HTTP2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 const HTTP2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
-/// Upper bound on reading a downstream client request body.
-const REQUEST_BODY_TIMEOUT: Duration = Duration::from_secs(60);
-/// Cap on simultaneous accepted HTTP connections on the local relay listener.
-const MAX_CONCURRENT_CONNECTIONS: usize = 256;
 /// Maximum initial Vec pre-allocation from a declared Content-Length.
 const MAX_PREALLOC_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ECHOED_MODEL_CHARS: usize = 120;
@@ -1780,14 +1776,6 @@ async fn read_bounded(
     body: impl Body<Data = Bytes> + Unpin,
     limit: usize,
 ) -> Result<Bytes, Response<RelayBody>> {
-    read_bounded_with_timeout(body, limit, REQUEST_BODY_TIMEOUT).await
-}
-
-async fn read_bounded_with_timeout(
-    body: impl Body<Data = Bytes> + Unpin,
-    limit: usize,
-    timeout: Duration,
-) -> Result<Bytes, Response<RelayBody>> {
     let hint = body.size_hint();
     if hint.upper().is_some_and(|upper| upper > limit as u64) {
         return Err(too_large(limit));
@@ -1796,36 +1784,26 @@ async fn read_bounded_with_timeout(
         .exact()
         .and_then(|length| usize::try_from(length).ok())
         .map_or(0, |length| length.min(limit).min(MAX_PREALLOC_BYTES));
-    let read = async move {
-        let mut collected = Vec::with_capacity(capacity);
-        let mut body = body;
-        while let Some(frame) = body.frame().await {
-            let frame = match frame {
-                Ok(frame) => frame,
-                Err(_) => {
-                    return Err(error_response(
-                        StatusCode::BAD_REQUEST,
-                        "Could not read the request body",
-                    ));
-                }
-            };
-            if let Ok(data) = frame.into_data() {
-                if data.len() > limit - collected.len() {
-                    return Err(too_large(limit));
-                }
-                collected.extend_from_slice(&data);
+    let mut collected = Vec::with_capacity(capacity);
+    let mut body = body;
+    while let Some(frame) = body.frame().await {
+        let frame = match frame {
+            Ok(frame) => frame,
+            Err(_) => {
+                return Err(error_response(
+                    StatusCode::BAD_REQUEST,
+                    "Could not read the request body",
+                ));
             }
+        };
+        if let Ok(data) = frame.into_data() {
+            if data.len() > limit - collected.len() {
+                return Err(too_large(limit));
+            }
+            collected.extend_from_slice(&data);
         }
-        Ok(Bytes::from(collected))
-    };
-    tokio::time::timeout(timeout, read)
-        .await
-        .unwrap_or_else(|_| {
-            Err(error_response(
-                StatusCode::REQUEST_TIMEOUT,
-                "Timed out reading the request body",
-            ))
-        })
+    }
+    Ok(Bytes::from(collected))
 }
 
 fn too_large(limit: usize) -> Response<RelayBody> {
@@ -1886,28 +1864,20 @@ where
     F: Fn(Request<Incoming>) -> Fut + Clone + Send + 'static,
     Fut: Future<Output = Response<RelayBody>> + Send + 'static,
 {
-    let connections = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
     loop {
-        let Ok(permit) = Arc::clone(&connections).acquire_owned().await else {
-            return Ok(());
-        };
         let socket = match accept_connection(&listener).await {
             Ok(socket) => socket,
-            Err(err) => {
-                drop(permit);
-                match accept_error_action(&err) {
-                    AcceptAction::RetryNow => continue,
-                    AcceptAction::Backoff => {
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                        continue;
-                    }
-                    AcceptAction::Fatal => return Err(err),
+            Err(err) => match accept_error_action(&err) {
+                AcceptAction::RetryNow => continue,
+                AcceptAction::Backoff => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
                 }
-            }
+                AcceptAction::Fatal => return Err(err),
+            },
         };
         let handle = handle.clone();
         tokio::spawn(async move {
-            let _permit = permit;
             let service = service_fn(move |request| {
                 let response = handle(request);
                 async move { Ok::<_, std::convert::Infallible>(response.await) }
@@ -5750,17 +5720,6 @@ env_key = "BRAVE_SEARCH_API_KEY"
         assert!(text.contains("[redacted]"), "{text}");
         assert!(text.contains("401"), "{text}");
         assert!(text.contains("authentication_error"), "{text}");
-    }
-
-    #[tokio::test]
-    async fn read_bounded_times_out_stalled_request_bodies_with_408() {
-        let pending_body = http_body_util::StreamBody::new(futures_util::stream::pending::<
-            Result<hyper::body::Frame<Bytes>, RelayError>,
-        >());
-        let err = read_bounded_with_timeout(pending_body, 1024, Duration::from_millis(25))
-            .await
-            .expect_err("stalled body should time out");
-        assert_eq!(err.status(), StatusCode::REQUEST_TIMEOUT);
     }
 
     #[tokio::test]
