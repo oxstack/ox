@@ -25,6 +25,7 @@ mod help;
 mod host_lifetime;
 mod managed_install;
 mod memory_cli;
+mod model_cache;
 mod native;
 mod opencode;
 mod opencode_host_protocol;
@@ -394,9 +395,10 @@ async fn launch(args: impl Iterator<Item = OsString>) -> Result<u8, RelayError> 
         }
     };
 
+    let explicit_model = clients::explicit_model(&args).map(str::to_owned);
     let mut app = match config {
         LaunchConfig::Codeox(config) => {
-            App::codeox_with(
+            App::codeox_with_options(
                 config,
                 bundled,
                 &token,
@@ -405,6 +407,8 @@ async fn launch(args: impl Iterator<Item = OsString>) -> Result<u8, RelayError> 
                 env,
                 search,
                 Catalog::For(client_kind),
+                model_cache::DiscoveryCache::Use(&codex_home),
+                explicit_model.as_deref(),
             )
             .await?
         }
@@ -415,7 +419,7 @@ async fn launch(args: impl Iterator<Item = OsString>) -> Result<u8, RelayError> 
         .as_deref()
         .map(|mode| app.client_classifier(mode))
         .transpose()?;
-    if let Some(requested) = clients::explicit_model(&args) {
+    if let Some(requested) = explicit_model.as_deref() {
         app.check_launch_model(requested)?;
     }
     if interactive && args.is_empty() && matches!(&app.mode, Mode::Codeox { .. }) {
@@ -728,6 +732,27 @@ fn client_launch_error(client: &str, error: std::io::Error) -> RelayError {
     }
 }
 
+fn target_vendor_for_model<'a>(config: &'a CodeoxConfig, requested: &str) -> Option<&'a str> {
+    for vendor in &config.vendors {
+        for entry in &vendor.models {
+            if entry.alias.as_deref() == Some(requested) {
+                return Some(vendor.key.as_str());
+            }
+            if let Ok(alias) = provider::alias_for(&vendor.key, &entry.id, entry.alias.as_deref())
+                && alias == requested
+            {
+                return Some(vendor.key.as_str());
+            }
+        }
+    }
+    if let Some((prefix, _)) = requested.split_once('/')
+        && let Some(vendor) = config.vendors.iter().find(|v| v.key == prefix)
+    {
+        return Some(vendor.key.as_str());
+    }
+    None
+}
+
 impl App {
     fn legacy(
         provider: provider::Provider,
@@ -784,6 +809,36 @@ impl App {
         .await
     }
 
+    /// Like [`App::codeox`], but uses the on-disk `/models` cache and optional
+    /// explicit-model fast path.
+    #[allow(clippy::too_many_arguments)]
+    async fn codeox_cached(
+        config: CodeoxConfig,
+        bundled: BundledModels,
+        token: &str,
+        client: Client,
+        max_request_bytes: usize,
+        env: &Env<'_>,
+        search: Option<BraveSearch>,
+        catalog: Catalog,
+        cache: model_cache::DiscoveryCache<'_>,
+        explicit_model: Option<&str>,
+    ) -> Result<Self, RelayError> {
+        Self::codeox_with_options(
+            config,
+            std::future::ready(Ok(bundled)),
+            token,
+            client,
+            max_request_bytes,
+            env,
+            search,
+            catalog,
+            cache,
+            explicit_model,
+        )
+        .await
+    }
+
     /// Like [`App::codeox`], but the bundled Codex catalog is still loading.
     /// It is awaited concurrently with provider model discovery so a launch
     /// waits for the slower of the two instead of their sum.
@@ -798,8 +853,39 @@ impl App {
         search: Option<BraveSearch>,
         catalog: Catalog,
     ) -> Result<Self, RelayError> {
+        Self::codeox_with_options(
+            config,
+            bundled,
+            token,
+            client,
+            max_request_bytes,
+            env,
+            search,
+            catalog,
+            model_cache::DiscoveryCache::Off,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn codeox_with_options(
+        config: CodeoxConfig,
+        bundled: impl Future<Output = Result<BundledModels, RelayError>>,
+        token: &str,
+        client: Client,
+        max_request_bytes: usize,
+        env: &Env<'_>,
+        search: Option<BraveSearch>,
+        catalog: Catalog,
+        cache: model_cache::DiscoveryCache<'_>,
+        explicit_model: Option<&str>,
+    ) -> Result<Self, RelayError> {
         let client_kind = catalog.client_kind();
         let harness = catalog.harness();
+        let target_vendor = explicit_model
+            .and_then(|requested| target_vendor_for_model(&config, requested))
+            .map(str::to_owned);
         let vendors = config.vendors;
         let mut secrets = Vec::new();
         let auths: Vec<_> = vendors
@@ -825,22 +911,54 @@ impl App {
         let discovery = async {
             let client = &client;
             let deadline = tokio::time::Instant::now() + CATALOG_TIMEOUT;
-            let requests: Vec<_> = vendors
-                .iter()
-                .zip(&auths)
-                .enumerate()
-                .filter_map(|(index, (vendor, auth))| {
-                    let key = auth.as_ref().filter(|_| vendor.discovery)?;
-                    Some(async move {
-                        (
-                            index,
-                            discover(client, vendor, key, deadline, harness).await,
-                        )
-                    })
-                })
-                .collect();
-            let mut requests = futures_util::stream::iter(requests).buffer_unordered(4);
-            while let Some((index, result)) = requests.next().await {
+            let mut disk_cache = cache.home().map(model_cache::ModelsCache::load);
+            let reads_cache = cache.reads_cache();
+            let mut pending = Vec::new();
+            for (index, (vendor, auth)) in vendors.iter().zip(&auths).enumerate() {
+                let Some(key) = auth.as_ref().filter(|_| vendor.discovery) else {
+                    continue;
+                };
+                let cache_key = disk_cache
+                    .as_ref()
+                    .map(|_| model_cache::ModelsCache::vendor_key(vendor, key, harness));
+                let is_non_target_sibling = target_vendor
+                    .as_deref()
+                    .is_some_and(|target| target != vendor.key);
+                if is_non_target_sibling {
+                    // Explicit-model fast path: populate sibling models from disk cache
+                    // when available so mid-session `/model` switching stays rich, but
+                    // never block launch on live network discovery for unrelated vendors.
+                    if reads_cache
+                        && let (Some(disk), Some(ck)) = (disk_cache.as_ref(), cache_key.as_deref())
+                        && let Some(mut models) = disk.get_any(ck)
+                    {
+                        if vendor.is_openrouter() {
+                            models.retain_wire(vendor.wire);
+                        }
+                        discovered[index] = Some(models);
+                    }
+                    continue;
+                }
+                if reads_cache
+                    && let (Some(disk), Some(ck)) = (disk_cache.as_ref(), cache_key.as_deref())
+                    && let Some(mut models) = disk.get_fresh(ck)
+                {
+                    if vendor.is_openrouter() {
+                        models.retain_wire(vendor.wire);
+                    }
+                    discovered[index] = Some(models);
+                    continue;
+                }
+                pending.push(async move {
+                    (
+                        index,
+                        cache_key,
+                        discover(client, vendor, key, deadline, harness).await,
+                    )
+                });
+            }
+            let mut requests = futures_util::stream::iter(pending).buffer_unordered(4);
+            while let Some((index, cache_key, result)) = requests.next().await {
                 match result {
                     Ok(mut models) => {
                         if vendors[index].is_openrouter() {
@@ -848,6 +966,9 @@ impl App {
                             // wire (for example OpenRouter's `:batch` rows).
                             let wire = vendors[index].wire;
                             models.retain_wire(wire);
+                        }
+                        if let (Some(disk), Some(ck)) = (disk_cache.as_mut(), cache_key) {
+                            disk.put(ck, models.specs().to_vec());
                         }
                         discovered[index] = Some(models);
                     }
@@ -868,6 +989,9 @@ impl App {
                         }
                     }
                 }
+            }
+            if let Some(disk) = disk_cache.as_ref() {
+                disk.save_if_dirty();
             }
             Ok::<(), RelayError>(())
         };
@@ -2094,8 +2218,18 @@ async fn bundled_catalog(
     let mut offered = false;
     loop {
         let codex = setup::find_on_path("codex", std::env::var_os("PATH").as_deref());
+        if let Some(exe) = codex.as_deref()
+            && let Some(cached) = model_cache::load_bundled(codex_home, exe)
+        {
+            return Ok(cached);
+        }
         let (why, stderr) = match read_bundled_catalog(codex_home, strip).await? {
-            Ok(models) => return Ok(models),
+            Ok(models) => {
+                if let Some(exe) = codex.as_deref() {
+                    model_cache::save_bundled(codex_home, exe, &models);
+                }
+                return Ok(models);
+            }
             Err(failure) => failure,
         };
         let version = codex_version(strip).await;
@@ -3097,6 +3231,141 @@ env_key = "ALPHA_KEY"
             .filter_map(|entry| entry["slug"].as_str())
             .collect();
         assert!(slugs.contains(&"alpha/discovered"), "{slugs:?}");
+    }
+
+    #[tokio::test]
+    async fn cached_discovery_skips_network_on_warm_launch_and_refresh_updates_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let mock = spawn_mock(Ok(models_body(&["m-v1"])), None).await;
+        let environment = |name: &str| (name == "ALPHA_KEY").then(|| "alpha-secret".to_owned());
+
+        // 1. Cold launch populates the disk cache with one live `/models` request.
+        let first = App::codeox_cached(
+            CodeoxConfig::load_from_str(&one_vendor_config(&mock.base)).unwrap(),
+            bundled_fixture(),
+            RELAY_TOKEN,
+            test_client(),
+            1 << 20,
+            &environment,
+            None,
+            Catalog::For(ClientKind::Codex),
+            model_cache::DiscoveryCache::Use(dir.path()),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(mock.hits.lock().unwrap().len(), 1);
+        assert!(
+            first
+                .visible_models()
+                .any(|entry| entry["slug"].as_str() == Some("alpha/m-v1"))
+        );
+
+        // 2. Warm launch resolves from disk cache with zero HTTP hits.
+        let second = App::codeox_cached(
+            CodeoxConfig::load_from_str(&one_vendor_config(&mock.base)).unwrap(),
+            bundled_fixture(),
+            RELAY_TOKEN,
+            test_client(),
+            1 << 20,
+            &environment,
+            None,
+            Catalog::For(ClientKind::Codex),
+            model_cache::DiscoveryCache::Use(dir.path()),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            mock.hits.lock().unwrap().len(),
+            1,
+            "warm launch must not re-fetch /models from upstream"
+        );
+        assert!(
+            second
+                .visible_models()
+                .any(|entry| entry["slug"].as_str() == Some("alpha/m-v1"))
+        );
+
+        // 3. Explicit Refresh bypasses read cache and hits upstream live.
+        let _third = App::codeox_cached(
+            CodeoxConfig::load_from_str(&one_vendor_config(&mock.base)).unwrap(),
+            bundled_fixture(),
+            RELAY_TOKEN,
+            test_client(),
+            1 << 20,
+            &environment,
+            None,
+            Catalog::For(ClientKind::Codex),
+            model_cache::DiscoveryCache::Refresh(dir.path()),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            mock.hits.lock().unwrap().len(),
+            2,
+            "DiscoveryCache::Refresh must fetch live from upstream"
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_model_fast_path_never_blocks_on_stalled_sibling_vendor() {
+        let dir = tempfile::tempdir().unwrap();
+        let good = spawn_mock(Ok(models_body(&["fast-model"])), None).await;
+        // Stalled sibling never answers on its own (2-party barrier with 1 request).
+        let stalled = spawn_mock_behavior(Behavior {
+            models: Ok(models_body(&["never-reached"])),
+            catalog_barrier: Some(tokio::sync::Barrier::new(2)),
+            ..Behavior::default()
+        })
+        .await;
+        let toml = format!(
+            r#"
+[providers.good]
+name = "Good"
+base_url = "{}"
+env_key = "GOOD_KEY"
+
+[providers.stalled]
+name = "Stalled"
+base_url = "{}"
+env_key = "STALLED_KEY"
+"#,
+            good.base, stalled.base
+        );
+        let environment = |name: &str| match name {
+            "GOOD_KEY" => Some("good-secret".to_owned()),
+            "STALLED_KEY" => Some("stalled-secret".to_owned()),
+            _ => None,
+        };
+
+        let app = tokio::time::timeout(
+            Duration::from_secs(3),
+            App::codeox_cached(
+                CodeoxConfig::load_from_str(&toml).unwrap(),
+                bundled_fixture(),
+                RELAY_TOKEN,
+                test_client(),
+                1 << 20,
+                &environment,
+                None,
+                Catalog::For(ClientKind::Codex),
+                model_cache::DiscoveryCache::Use(dir.path()),
+                Some("good/fast-model"),
+            ),
+        )
+        .await
+        .expect("explicit-model launch must not wait for stalled sibling vendor")
+        .unwrap();
+
+        assert_eq!(good.hits.lock().unwrap().len(), 1);
+        assert_eq!(
+            stalled.hits.lock().unwrap().len(),
+            0,
+            "stalled sibling vendor must not be contacted"
+        );
+        assert!(app.check_launch_model("good/fast-model").is_ok());
     }
 
     #[tokio::test]

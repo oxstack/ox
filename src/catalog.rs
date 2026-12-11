@@ -8,7 +8,7 @@
 
 use std::collections::HashSet;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::provider::ModelEntry;
@@ -62,6 +62,18 @@ pub struct ProviderModels {
 }
 
 impl ProviderModels {
+    pub fn from_specs(data: Vec<ModelSpec>) -> Self {
+        Self {
+            data,
+            has_more: Value::Null,
+            last_id: Value::Null,
+        }
+    }
+
+    pub fn specs(&self) -> &[ModelSpec] {
+        &self.data
+    }
+
     pub fn next_cursor(&self) -> Option<&str> {
         self.last_id.as_str().filter(|cursor| {
             self.has_more.as_bool() == Some(true) && !cursor.is_empty() && cursor.len() <= 1024
@@ -106,7 +118,7 @@ impl ProviderModels {
     }
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 pub struct BundledModels {
     models: Vec<Value>,
 }
@@ -124,7 +136,7 @@ where
 /// A model after discovery and static overrides, still identified by its
 /// upstream ID. The alias is resolved separately so routing and catalog
 /// rendering use exactly the same string.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ModelSpec {
     pub id: String,
     pub alias: Option<String>,

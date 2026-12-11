@@ -734,7 +734,7 @@ impl Service {
                 let result = async {
                     let config = CodeoxConfig::load(&CodeoxConfig::path(&self.home))?;
                     let keys = SavedKeys::for_config(&self.home, &config)?;
-                    App::codeox(
+                    App::codeox_cached(
                         config,
                         Default::default(),
                         &self.token,
@@ -743,6 +743,8 @@ impl Service {
                         &|name| keys.get(name),
                         None,
                         crate::Catalog::Shared,
+                        crate::model_cache::DiscoveryCache::Use(&self.home),
+                        None,
                     )
                     .await
                 }

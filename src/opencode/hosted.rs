@@ -60,12 +60,12 @@ pub(crate) async fn run(home: &Path) -> Result<u8, RelayError> {
         .custom_flags(libc::O_NOFOLLOW)
         .open(launch.profile.join("owner.lock"))?;
     profile_lock.try_lock()?;
+    let model = launch.model.as_str();
     let Gateway {
         mut relay,
         env_refs,
         token,
-    } = load(home).await?;
-    let model = launch.model.as_str();
+    } = load(home, false, Some(model)).await?;
     if !relay
         .launch_models()
         .iter()
