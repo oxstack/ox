@@ -129,7 +129,7 @@ async fn probe(home: &Path) -> Result<(Option<String>, Vec<PickerModel>), String
     let mut input = process.child.stdin.take().expect("probe stdin is piped");
     let mut lines = super::jobs::BoundedLines::new(
         process.child.stdout.take().expect("probe stdout is piped"),
-        MAX_PROBE_LINE_BYTES,
+        super::jobs::stdout_line_limit(MAX_PROBE_LINE_BYTES),
     );
     let request = claude_models::initialize_request(PROBE_ID).to_string() + "\n";
     input
