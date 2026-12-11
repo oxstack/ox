@@ -265,6 +265,9 @@ pub(crate) fn attach(stream: UnixStream, id: u64, events: SyncSender<Message>) -
         let mut bytes = Vec::new();
         loop {
             bytes.clear();
+            if bytes.capacity() > 256 * 1024 {
+                bytes.shrink_to(64 * 1024);
+            }
             match Read::by_ref(&mut input)
                 .take((MAX_FRAME + 1) as u64)
                 .read_until(b'\n', &mut bytes)
