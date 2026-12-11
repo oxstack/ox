@@ -1001,79 +1001,99 @@ impl Store {
             .timelines
             .remove(&id)
             .unwrap_or_default();
-        if old != timeline {
-            let moved = self.moved_history.contains_key(&id);
-            let t = self.transcripts.entry(id.clone()).or_default();
-            let same_order = old.items.len() <= timeline.items.len()
-                && old
-                    .items
+        let detail_changed = old.detail != timeline.detail;
+        let same_order = old.items.len() <= timeline.items.len()
+            && old
+                .items
+                .iter()
+                .zip(&timeline.items)
+                .all(|(a, b)| a.id == b.id && a.turn == b.turn);
+        let prepended =
+            if !same_order && !old.items.is_empty() && timeline.items.len() > old.items.len() {
+                let added = timeline.items.len() - old.items.len();
+                timeline.items[added..]
                     .iter()
-                    .zip(&timeline.items)
-                    .all(|(a, b)| a.id == b.id && a.turn == b.turn);
-            let prepended =
-                if !same_order && !old.items.is_empty() && timeline.items.len() > old.items.len() {
-                    let added = timeline.items.len() - old.items.len();
-                    timeline.items[added..]
-                        .iter()
-                        .zip(&old.items)
-                        .all(|(a, b)| a.id == b.id && a.turn == b.turn)
-                        .then_some(added)
-                } else {
-                    None
-                };
-            let prepare = |item: &crate::host_protocol::TimelineItem, t: &Transcript| {
-                let mut update = item.clone();
-                // A moved session's first turn carried the conversation it
-                // continues, which the moved history above it already shows.
-                if moved
-                    && update.role == "user"
-                    && let Some((_, request)) = crate::handoff::split_claude_turn(&update.text)
-                {
-                    let request = request.to_owned();
-                    update.detail = json!(crate::transcript::item::Item::UserMessage {
-                        content: vec![crate::transcript::item::Content {
-                            text: Some(request.clone()),
-                            path: None,
-                        }],
-                    });
-                    update.text = request;
-                }
-                let key = crate::transcript::ItemKey {
-                    turn: update.turn.clone(),
-                    item: update.id.clone(),
-                };
-                update.revision = t.entry(&key).map_or(1, |old| old.revision + 1);
-                update
-            };
-            if let Some(added) = prepended {
-                let earlier: Vec<_> = timeline.items[..added]
-                    .iter()
-                    .map(|item| prepare(item, t))
-                    .collect();
-                replica::prepend_items(t, earlier)?;
-                for (index, item) in timeline.items[added..].iter().enumerate() {
-                    if old.items.get(index) != Some(item) {
-                        let update = prepare(item, t);
-                        replica::apply_item(t, update)?;
-                    }
-                }
+                    .zip(&old.items)
+                    .all(|(a, b)| a.id == b.id && a.turn == b.turn)
+                    .then_some(added)
             } else {
-                let old_len = t.len();
-                if !same_order {
-                    *t = Transcript::default();
-                    self.changed.replace_transcript(&id);
-                }
-                for (index, item) in timeline.items.iter().enumerate() {
-                    if !same_order || old.items.get(index) != Some(item) {
-                        let update = prepare(item, t);
-                        replica::apply_item(t, update)?;
-                    }
-                }
-                if !same_order {
-                    t.host_history_replaced(old_len);
+                None
+            };
+        let moved = self.moved_history.contains_key(&id);
+        let prepare = |item: &crate::host_protocol::TimelineItem, t: &Transcript| {
+            let mut update = item.clone();
+            // A moved session's first turn carried the conversation it
+            // continues, which the moved history above it already shows.
+            if moved
+                && update.role == "user"
+                && let Some((_, request)) = crate::handoff::split_claude_turn(&update.text)
+            {
+                let request = request.to_owned();
+                update.detail = json!(crate::transcript::item::Item::UserMessage {
+                    content: vec![crate::transcript::item::Content {
+                        text: Some(request.clone()),
+                        path: None,
+                    }],
+                });
+                update.text = request;
+            }
+            let key = crate::transcript::ItemKey {
+                turn: update.turn.clone(),
+                item: update.id.clone(),
+            };
+            update.revision = t.entry(&key).map_or(1, |old| old.revision + 1);
+            update
+        };
+        let mut changed_timeline = detail_changed;
+        if let Some(added) = prepended {
+            changed_timeline = true;
+            let t = self.transcripts.entry(id.clone()).or_default();
+            let earlier: Vec<_> = timeline.items[..added]
+                .iter()
+                .map(|item| prepare(item, t))
+                .collect();
+            replica::prepend_items(t, earlier)?;
+            for (index, item) in timeline.items[added..].iter().enumerate() {
+                if old.items.get(index) != Some(item) {
+                    let update = prepare(item, t);
+                    replica::apply_item(t, update)?;
                 }
             }
+            if detail_changed {
+                replica::apply_meta(t, timeline.detail.clone());
+            }
+        } else if !same_order {
+            changed_timeline = true;
+            let t = self.transcripts.entry(id.clone()).or_default();
+            let old_len = t.len();
+            *t = Transcript::default();
+            self.changed.replace_transcript(&id);
+            for item in &timeline.items {
+                let update = prepare(item, t);
+                replica::apply_item(t, update)?;
+            }
+            t.host_history_replaced(old_len);
             replica::apply_meta(t, timeline.detail.clone());
+        } else {
+            // Single pass over `timeline.items`: avoid the redundant top-level
+            // `old != timeline` deep comparison when only tail items changed.
+            let mut items_changed = false;
+            for (index, item) in timeline.items.iter().enumerate() {
+                if old.items.get(index) != Some(item) {
+                    items_changed = true;
+                    let t = self.transcripts.entry(id.clone()).or_default();
+                    let update = prepare(item, t);
+                    replica::apply_item(t, update)?;
+                }
+            }
+            changed_timeline |= items_changed;
+            if changed_timeline && detail_changed {
+                let t = self.transcripts.entry(id.clone()).or_default();
+                replica::apply_meta(t, timeline.detail.clone());
+            }
+        }
+        if changed_timeline {
+            let t = self.transcripts.entry(id.clone()).or_default();
             t.last_result = last_result;
             self.changed.transcript(&id);
         } else if let Some(t) = self.transcripts.get_mut(&id)

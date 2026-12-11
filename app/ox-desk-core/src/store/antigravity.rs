@@ -256,6 +256,7 @@ struct Stream {
     chunk: Option<(Chunk, String)>,
     user: String,
     user_images: usize,
+    pending_user: Option<(String, String)>,
     tools: HashMap<String, ToolUpdate>,
 }
 
@@ -291,7 +292,7 @@ struct SavedSession {
 
 fn saved_sessions(index: &Path) -> io::Result<Vec<SavedSession>> {
     match File::open(index) {
-        Ok(file) => serde_json::from_reader(file).map_err(io::Error::other),
+        Ok(file) => serde_json::from_reader(io::BufReader::new(file)).map_err(io::Error::other),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(vec![]),
         Err(e) => Err(e),
     }
@@ -1626,7 +1627,16 @@ impl Store {
                         .bind_session(session.owner.as_deref().expect("open session"));
                 }
                 session.acp_opened = true;
-                match session.local_history {
+                let owner = session.owner.clone();
+                let local_history = session.local_history;
+                let pending_user = session.stream.take_pending_user();
+                if let Some((turn, item, text, images)) = pending_user
+                    && let Some(owner) = owner
+                    && let Some(t) = self.transcripts.get_mut(&owner)
+                {
+                    t.observe_item(turn, item, user_item(text, images), true, None);
+                }
+                match local_history {
                     LocalHistory::Pending => return Ok(()),
                     LocalHistory::NeedsLoad => return self.antigravity_fallback_load(generation),
                     LocalHistory::Unavailable | LocalHistory::Loaded => {}
@@ -2093,7 +2103,7 @@ impl Store {
                 let observed = if let Some(t) = self.transcripts.get_mut(&id)
                     && (replay || t.active_turn().is_some())
                 {
-                    stream.observe(t, update, replay);
+                    stream.observe(t, update, replay, opening);
                     // Buffer session/load replay chunks until Pending::Open completes
                     // so host projection does not re-serialize O(M^2) frames mid-load.
                     if !opening {
@@ -2190,13 +2200,15 @@ impl Store {
         if ids.is_empty() {
             return;
         }
+        let mut removed = std::collections::HashSet::with_capacity(ids.len());
         for (key, wire) in ids {
             if send_cancel && let Some(session) = self.agy().sessions.get(&generation) {
                 let _ = session.link.reply(&wire, cancelled());
             }
             self.agy_mut().permissions.remove(&key);
-            self.asks.retain(|ask| ask.id != key);
+            removed.insert(key);
         }
+        self.asks.retain(|ask| !removed.contains(&ask.id));
         self.changed.mark(Changed::ASK | Changed::THREADS);
     }
 }
@@ -2224,12 +2236,32 @@ fn cancelled() -> Value {
 }
 
 impl Stream {
-    fn observe(&mut self, t: &mut Transcript, update: wire::Update, replay: bool) {
+    fn take_pending_user(&mut self) -> Option<(String, String, String, usize)> {
+        let (turn, item) = self.pending_user.take()?;
+        let text = std::mem::take(&mut self.user);
+        let images = std::mem::take(&mut self.user_images);
+        Some((turn, item, text, images))
+    }
+
+    fn flush_user(&mut self, t: &mut Transcript) {
+        if let Some((turn, item, text, images)) = self.take_pending_user() {
+            t.observe_item(turn, item, user_item(text, images), true, None);
+        }
+    }
+
+    fn observe(
+        &mut self,
+        t: &mut Transcript,
+        update: wire::Update,
+        replay: bool,
+        defer_user: bool,
+    ) {
         use wire::Update;
         match update {
             Update::UserContent { message_id, text } if replay => {
-                if !matches!(&self.chunk, Some((Chunk::User, id)) if message_id.as_ref().is_none_or(|message| *id == format!("User:{message}")))
+                if !matches!(&self.chunk, Some((Chunk::User, id)) if message_id.as_ref().is_none_or(|message| id.strip_prefix("User:") == Some(message.as_str())))
                 {
+                    self.flush_user(t);
                     self.turn += 1;
                     self.user.clear();
                     self.user_images = 0;
@@ -2241,24 +2273,35 @@ impl Stream {
                 } else {
                     self.user_images += 1;
                 }
-                t.observe_item(
-                    turn,
-                    item,
-                    user_item(self.user.clone(), self.user_images),
-                    true,
-                    None,
-                );
+                if defer_user {
+                    self.pending_user = Some((turn, item));
+                } else {
+                    self.pending_user = None;
+                    t.observe_item(
+                        turn,
+                        item,
+                        user_item(self.user.clone(), self.user_images),
+                        true,
+                        None,
+                    );
+                }
             }
             Update::AgentText { message_id, text } => {
+                self.flush_user(t);
                 let (turn, item) = self.chunk(Chunk::Agent, message_id);
                 t.observe_delta(turn, item, DeltaTarget::Agent, text);
             }
             Update::Thought { message_id, text } => {
+                self.flush_user(t);
                 let (turn, item) = self.chunk(Chunk::Thought, message_id);
                 t.observe_delta(turn, item, DeltaTarget::Summary(0), text);
             }
-            Update::Plan(text) => self.observe_plan(t, text),
+            Update::Plan(text) => {
+                self.flush_user(t);
+                self.observe_plan(t, text);
+            }
             Update::Tool(update) => {
+                self.flush_user(t);
                 self.chunk = None;
                 let id = update.id().to_owned();
                 let plan = update.plan();
@@ -2283,7 +2326,9 @@ impl Stream {
                     );
                 }
             }
-            _ => {}
+            _ => {
+                self.flush_user(t);
+            }
         }
     }
 
@@ -2599,5 +2644,54 @@ mod image_tests {
             super::super::opencode::PROVIDER
         );
         assert_eq!(oc.command_caps(None).model, "openrouter/fast");
+    }
+
+    #[test]
+    fn deferred_user_replay_flushes_on_transition_and_explicit_flush() {
+        let mut stream = Stream::default();
+        let mut transcript = Transcript::default();
+        stream.observe(
+            &mut transcript,
+            wire::Update::UserContent {
+                message_id: Some("u1".into()),
+                text: Some("hello ".into()),
+            },
+            true,
+            true,
+        );
+        stream.observe(
+            &mut transcript,
+            wire::Update::UserContent {
+                message_id: Some("u1".into()),
+                text: Some("world".into()),
+            },
+            true,
+            true,
+        );
+        // Buffered until the next update kind or Pending::Open completion.
+        assert_eq!(transcript.len(), 0);
+        stream.observe(
+            &mut transcript,
+            wire::Update::AgentText {
+                message_id: Some("a1".into()),
+                text: "reply".into(),
+            },
+            true,
+            true,
+        );
+        assert_eq!(transcript.len(), 2);
+        // Trailing user prompt flushes on explicit flush_user (Pending::Open end).
+        stream.observe(
+            &mut transcript,
+            wire::Update::UserContent {
+                message_id: Some("u2".into()),
+                text: Some("tail".into()),
+            },
+            true,
+            true,
+        );
+        assert_eq!(transcript.len(), 2);
+        stream.flush_user(&mut transcript);
+        assert_eq!(transcript.len(), 3);
     }
 }
