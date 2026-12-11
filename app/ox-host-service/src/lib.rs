@@ -242,6 +242,27 @@ impl HostLock {
         Ok(Self(Some(file)))
     }
 
+    /// Acquire an exclusive file lock with an upper bound, unlocking explicitly on drop.
+    pub(crate) fn acquire_bounded(path: &Path, timeout: Duration) -> io::Result<Self> {
+        let file = lock_file(path)?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Self(Some(file))),
+                Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(50));
+                }
+                Err(fs::TryLockError::WouldBlock) => {
+                    return Err(io::Error::new(
+                        ErrorKind::WouldBlock,
+                        "Another OX host service operation is already in progress. Try again shortly.",
+                    ));
+                }
+                Err(fs::TryLockError::Error(err)) => return Err(err),
+            }
+        }
+    }
+
     /// Transfer lock ownership to the update installer through its stdin.
     pub fn into_file(mut self) -> File {
         self.0.take().expect("lock is owned")
@@ -356,7 +377,18 @@ fn binary() -> io::Result<PathBuf> {
             )
         })
 }
-fn start_detached(paths: &Paths) -> io::Result<()> {
+struct DetachedChild(Option<std::process::Child>);
+impl Drop for DetachedChild {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+    }
+}
+
+fn start_detached(paths: &Paths) -> io::Result<DetachedChild> {
     let mut command = Command::new(binary()?);
     command
         .arg("run")
@@ -378,33 +410,43 @@ fn start_detached(paths: &Paths) -> io::Result<()> {
             }
         });
     }
-    let mut child = command.spawn()?;
-    thread::spawn(move || {
-        let _ = child.wait();
-    });
-    Ok(())
+    Ok(DetachedChild(Some(command.spawn()?)))
 }
 
+const STARTUP_LOCK_TIMEOUT: Duration = Duration::from_secs(35);
+
+/// Connect to the running host, launching it first if needed, without an extra probe connection.
 /// Call from a background worker. Simultaneous clients launch at most one host.
-pub fn ensure_running(paths: &Paths) -> io::Result<()> {
+pub fn connect_or_start(paths: &Paths) -> io::Result<UnixStream> {
     paths.prepare()?;
-    if is_running(paths)? {
-        return Ok(());
+    if let Some(stream) = connect_running(paths)? {
+        return Ok(stream);
     }
-    let lock = lock_file(&paths.state_dir.join("startup.lock"))?;
-    lock.lock()?;
-    if is_running(paths)? {
-        return Ok(());
+    let _lock =
+        HostLock::acquire_bounded(&paths.state_dir.join("startup.lock"), STARTUP_LOCK_TIMEOUT)?;
+    if let Some(stream) = connect_running(paths)? {
+        return Ok(stream);
     }
-    if manager::installed()? {
+    let mut spawned = if manager::installed()? {
         manager::start()?;
+        None
     } else {
-        start_detached(paths)?;
-    }
+        Some(start_detached(paths)?)
+    };
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {
-        if is_running(paths)? {
-            return Ok(());
+        if let Some(stream) = connect_running(paths)? {
+            return Ok(stream);
+        }
+        if let Some(detached) = spawned.as_mut()
+            && let Some(child) = detached.0.as_mut()
+            && let Some(status) = child.try_wait()?
+        {
+            detached.0 = None;
+            return Err(io::Error::other(format!(
+                "OX host exited before opening {} ({status}). Run ox host status.",
+                paths.socket.display()
+            )));
         }
         if Instant::now() >= deadline {
             return Err(io::Error::new(
@@ -417,6 +459,11 @@ pub fn ensure_running(paths: &Paths) -> io::Result<()> {
         }
         thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// Call from a background worker. Simultaneous clients launch at most one host.
+pub fn ensure_running(paths: &Paths) -> io::Result<()> {
+    connect_or_start(paths).map(|_| ())
 }
 
 #[cfg(test)]
