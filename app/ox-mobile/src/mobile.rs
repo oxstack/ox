@@ -1336,6 +1336,7 @@ impl Mobile {
                 // background. A connection that died there is found and
                 // closed now, which starts the recovery below.
                 ox_host_web::iroh_link::network_changed();
+                remote::close_standby_links(None);
                 for broker in app.handoff_brokers.values() {
                     broker.resume();
                 }
@@ -1352,6 +1353,7 @@ impl Mobile {
                 {
                     app.retry_catalog(window, cx);
                 }
+                app.warm_session_link_if_picking(cx);
                 #[cfg(all(target_os = "ios", feature = "live-activity"))]
                 app.start_live_activity_refresh(window, cx, true);
                 cx.notify();
@@ -2760,6 +2762,7 @@ impl Mobile {
             }
         }
         self.screen = screen;
+        self.warm_session_link_if_picking(cx);
         if screen == Screen::Projects && from != Screen::Projects {
             self.watch_home_routines(window, cx);
         } else if from == Screen::Projects && screen != Screen::Projects {
@@ -3191,6 +3194,7 @@ impl Mobile {
         self.pairing = Some(pairing);
         self.origin = origin;
         self.client = Some(client);
+        self.warm_session_link_if_picking(cx);
         self.sync_handoff_brokers(window, cx);
         if self.screen == Screen::Settings {
             self.refresh_preview_access(window, cx);
@@ -3204,6 +3208,22 @@ impl Mobile {
         }
         self.pair_back = None;
         self.unreadable_storage = false;
+    }
+
+    fn warm_session_link_if_picking(&self, cx: &mut Context<Self>) {
+        if !matches!(
+            self.screen,
+            Screen::Projects | Screen::Project | Screen::Catalog | Screen::Routes | Screen::Folders
+        ) {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        cx.background_spawn(async move {
+            remote::warm_session_link(client);
+        })
+        .detach();
     }
 
     fn draft_key(&self, scope: Scope) -> Option<DraftKey> {
