@@ -103,7 +103,7 @@ async fn run(
         if bytes.len() > MAX_REPLY_BYTES {
             return Err("Antigravity output exceeded the worker reply limit.".into());
         }
-        let status = process.child.wait().await.map_err(|e| e.to_string())?;
+        let status = process.wait().await.map_err(|e| e.to_string())?;
         Ok((status.success(), bytes))
     })
     .await

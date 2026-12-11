@@ -843,6 +843,21 @@ impl WorkerProcess {
     fn output(&mut self) -> Lines<BufReader<ChildStdout>> {
         BufReader::new(self.child.stdout.take().expect("worker stdout is piped")).lines()
     }
+
+    /// Reap the direct child and clear `group` so `Drop` never sends `SIGKILL`
+    /// to a recycled PID after the child has already been reaped.
+    pub(super) async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        let status = self.child.wait().await?;
+        self.group = None;
+        Ok(status)
+    }
+
+    pub(super) async fn wait_with_timeout(
+        &mut self,
+        timeout: Duration,
+    ) -> Option<std::io::Result<std::process::ExitStatus>> {
+        tokio::time::timeout(timeout, self.wait()).await.ok()
+    }
 }
 
 impl Drop for WorkerProcess {
@@ -997,9 +1012,8 @@ async fn run_claude(
         request.claude_contract()?.check_workflow(used_workflow)?;
     }
     // Closing input lets the client flush its final session state before leaving the process group.
-    if let Ok(status) = tokio::time::timeout(Duration::from_secs(5), process.child.wait()).await {
+    if let Some(status) = process.wait_with_timeout(Duration::from_secs(5)).await {
         let status = status?;
-        process.group = None;
         if !status.success() {
             return Err("Claude Code exited with an error after its result.".into());
         }
@@ -1233,9 +1247,9 @@ async fn run_codex(
         }
     };
     // Closing input lets the app-server flush its final session state before the
-    // process group is killed on drop. Wait briefly, then let drop kill it.
+    // process group is killed on drop. Wait briefly, clearing `group` if reaped.
     drop(input);
-    let _ = tokio::time::timeout(CODEX_FLUSH_GRACE, process.child.wait()).await;
+    let _ = process.wait_with_timeout(CODEX_FLUSH_GRACE).await;
     Ok(status)
 }
 
@@ -1423,7 +1437,14 @@ async fn run_antigravity(
                         match update["sessionUpdate"].as_str() {
                             Some("agent_message_chunk") => {
                                 if let Some(text) = update["content"]["text"].as_str() {
-                                    answer.push_str(text);
+                                    // Bound accumulated reply memory while leaving ample headroom
+                                    // for leading whitespace and secret redaction before `clean()`.
+                                    let max_buf = MAX_TEXT.saturating_mul(4);
+                                    if answer.len() < max_buf {
+                                        let room = max_buf - answer.len();
+                                        let end = text.floor_char_boundary(room);
+                                        answer.push_str(&text[..end]);
+                                    }
                                 }
                             }
                             Some("tool_call" | "tool_call_update") => {
@@ -1501,7 +1522,7 @@ async fn run_antigravity(
         }
     };
     drop(input);
-    let _ = tokio::time::timeout(CODEX_FLUSH_GRACE, process.child.wait()).await;
+    let _ = process.wait_with_timeout(CODEX_FLUSH_GRACE).await;
     Ok(status)
 }
 
@@ -2381,6 +2402,24 @@ for line in sys.stdin:
         assert_eq!(
             state.lock().unwrap().result.as_deref(),
             Some("Large task received.")
+        );
+    }
+
+    #[tokio::test]
+    async fn worker_process_wait_clears_group_after_reaping() {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "exit 0"]).process_group(0);
+        let mut process = WorkerProcess::spawn(command).unwrap();
+        assert!(process.group.is_some());
+        let status = process
+            .wait_with_timeout(Duration::from_secs(5))
+            .await
+            .expect("process should exit within timeout")
+            .expect("wait should succeed");
+        assert!(status.success());
+        assert!(
+            process.group.is_none(),
+            "reaped WorkerProcess must clear process group to avoid PID-reuse SIGKILL on drop"
         );
     }
 }
