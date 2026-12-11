@@ -399,7 +399,7 @@ impl MessagesStream {
                 "text done arrived for content index {content_index} without an open text block"
             )
         })?;
-        let current = self.text_of(block).unwrap_or_default();
+        let current = self.text_of(block).unwrap_or("");
         if !text.is_empty() {
             if current.is_empty() {
                 events.extend(self.append_text(block, text)?);
@@ -821,7 +821,7 @@ impl MessagesStream {
         if let Some(block) = self.part_block(position, content_index) {
             let mut events = Vec::new();
             if !initial.is_empty() {
-                let current = self.text_of(block).unwrap_or_default();
+                let current = self.text_of(block).unwrap_or("");
                 if current.is_empty() {
                     if self.blocks[block].closed {
                         return Err(format!(
@@ -903,9 +903,9 @@ impl MessagesStream {
         }
     }
 
-    fn text_of(&self, block: usize) -> Option<String> {
+    fn text_of(&self, block: usize) -> Option<&str> {
         match &self.blocks[block].kind {
-            BlockKind::Text { text } => Some(text.clone()),
+            BlockKind::Text { text } => Some(text.as_str()),
             BlockKind::Tool { .. } | BlockKind::Thinking { .. } => None,
         }
     }
@@ -952,24 +952,35 @@ impl MessagesStream {
         if final_arguments.is_empty() {
             return Ok(Vec::new());
         }
-        let (name, current) = match &self.blocks[block].kind {
+        enum Action {
+            Append,
+            Match,
+            Mismatch(String),
+        }
+        let action = match &self.blocks[block].kind {
             BlockKind::Tool {
                 name, arguments, ..
-            } => (name.clone(), arguments.clone()),
+            } => {
+                if arguments.is_empty() {
+                    Action::Append
+                } else if arguments == final_arguments {
+                    Action::Match
+                } else {
+                    Action::Mismatch(name.clone())
+                }
+            }
             BlockKind::Text { .. } | BlockKind::Thinking { .. } => {
                 return Err(format!(
                     "tool arguments arrived for content block {block}, which is text"
                 ));
             }
         };
-        if current.is_empty() {
-            self.append_tool_arguments(block, final_arguments)
-        } else if current == final_arguments {
-            Ok(Vec::new())
-        } else {
-            Err(format!(
+        match action {
+            Action::Append => self.append_tool_arguments(block, final_arguments),
+            Action::Match => Ok(Vec::new()),
+            Action::Mismatch(name) => Err(format!(
                 "tool \"{name}\" final arguments disagree with the streamed fragments"
-            ))
+            )),
         }
     }
 
@@ -977,19 +988,25 @@ impl MessagesStream {
         if self.blocks[block].closed {
             return Ok(Vec::new());
         }
-        let (name, arguments, input) = match &self.blocks[block].kind {
+        let parsed = match &self.blocks[block].kind {
             BlockKind::Tool {
                 name,
                 arguments,
                 input,
                 ..
-            } => (name.clone(), arguments.clone(), input.clone()),
+            } => {
+                if input.is_none() {
+                    Some(parse_tool_input(name, arguments))
+                } else {
+                    None
+                }
+            }
             BlockKind::Text { .. } | BlockKind::Thinking { .. } => {
                 return Err(format!("content block {block} is text, not a tool call"));
             }
         };
-        if input.is_none() {
-            match parse_tool_input(&name, &arguments) {
+        if let Some(result) = parsed {
+            match result {
                 Ok(parsed) => {
                     if let BlockKind::Tool { input, .. } = &mut self.blocks[block].kind {
                         *input = Some(parsed);

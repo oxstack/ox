@@ -92,7 +92,12 @@ const CATALOG_TIMEOUT: Duration = Duration::from_secs(20);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long an unused provider connection stays open for the next request.
 const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+const POOL_MAX_IDLE_PER_HOST: usize = 16;
 const TCP_KEEPALIVE: Duration = Duration::from_secs(30);
+const HTTP2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+const HTTP2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Maximum initial Vec pre-allocation from a declared Content-Length.
+const MAX_PREALLOC_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ECHOED_MODEL_CHARS: usize = 120;
 
 struct App {
@@ -1301,7 +1306,10 @@ impl App {
                     .await;
                 match upstream {
                     Ok(response) => responses_response(response, &self.secrets).await,
-                    Err(_) => error_response(StatusCode::BAD_GATEWAY, "Inference request failed"),
+                    Err(err) => {
+                        let (status, message) = upstream::transport_failure_parts(&err);
+                        error_response(status, message)
+                    }
                 }
             }
             Mode::Codeox {
@@ -1463,11 +1471,9 @@ impl App {
                         .await;
                     let upstream = match upstream {
                         Ok(response) => response,
-                        Err(_) => {
-                            return error_response(
-                                StatusCode::BAD_GATEWAY,
-                                "Inference request failed",
-                            );
+                        Err(err) => {
+                            let (status, message) = upstream::transport_failure_parts(&err);
+                            return error_response(status, message);
                         }
                     };
                     if !upstream.status().is_client_error()
@@ -1534,7 +1540,11 @@ fn upstream_client() -> Result<Client, reqwest::Error> {
         .connect_timeout(CONNECT_TIMEOUT)
         .read_timeout(Duration::from_secs(300))
         .pool_idle_timeout(POOL_IDLE_TIMEOUT)
-        .tcp_keepalive(TCP_KEEPALIVE);
+        .pool_max_idle_per_host(POOL_MAX_IDLE_PER_HOST)
+        .tcp_keepalive(TCP_KEEPALIVE)
+        .http2_keep_alive_interval(HTTP2_KEEPALIVE_INTERVAL)
+        .http2_keep_alive_timeout(HTTP2_KEEPALIVE_TIMEOUT)
+        .http2_keep_alive_while_idle(true);
     if http1_only(std::env::var_os("OX_HTTP1").as_deref()) {
         builder.http1_only().build()
     } else {
@@ -1743,17 +1753,18 @@ async fn collect_model_pages(
 }
 
 async fn read_upstream(response: reqwest::Response, limit: usize) -> Result<Bytes, String> {
-    if response
-        .content_length()
-        .is_some_and(|length| length > limit as u64)
-    {
+    let declared = response.content_length();
+    if declared.is_some_and(|length| length > limit as u64) {
         return Err("model catalog is too large".to_owned());
     }
+    let capacity = declared
+        .and_then(|length| usize::try_from(length).ok())
+        .map_or(0, |length| length.min(limit).min(MAX_PREALLOC_BYTES));
     let mut stream = response.bytes_stream();
-    let mut buffer = Vec::new();
+    let mut buffer = Vec::with_capacity(capacity);
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|_| "model catalog request failed".to_owned())?;
-        if buffer.len() + chunk.len() > limit {
+        if chunk.len() > limit - buffer.len() {
             return Err("model catalog is too large".to_owned());
         }
         buffer.extend_from_slice(&chunk);
@@ -1765,14 +1776,15 @@ async fn read_bounded(
     body: impl Body<Data = Bytes> + Unpin,
     limit: usize,
 ) -> Result<Bytes, Response<RelayBody>> {
-    if body
-        .size_hint()
-        .upper()
-        .is_some_and(|upper| upper > limit as u64)
-    {
+    let hint = body.size_hint();
+    if hint.upper().is_some_and(|upper| upper > limit as u64) {
         return Err(too_large(limit));
     }
-    let mut collected = Vec::new();
+    let capacity = hint
+        .exact()
+        .and_then(|length| usize::try_from(length).ok())
+        .map_or(0, |length| length.min(limit).min(MAX_PREALLOC_BYTES));
+    let mut collected = Vec::with_capacity(capacity);
     let mut body = body;
     while let Some(frame) = body.frame().await {
         let frame = match frame {
@@ -1785,7 +1797,7 @@ async fn read_bounded(
             }
         };
         if let Ok(data) = frame.into_data() {
-            if collected.len() + data.len() > limit {
+            if data.len() > limit - collected.len() {
                 return Err(too_large(limit));
             }
             collected.extend_from_slice(&data);
@@ -5700,13 +5712,14 @@ env_key = "BRAVE_SEARCH_API_KEY"
         let config = translated_config(&mock.base, "anthropic_messages", "");
         let relay = start_relay(&config, &[("ALPHA_KEY", "alpha-secret-key")], 1 << 20).await;
         let response = post(&relay, request_base("alpha/upstream-model")).await;
-        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
         assert!(response.headers().get(AUTHORIZATION).is_none());
         assert!(response.headers().get("x-api-key").is_none());
         let text = response.text().await.unwrap();
         assert!(!text.contains("alpha-secret-key"), "{text}");
         assert!(text.contains("[redacted]"), "{text}");
         assert!(text.contains("401"), "{text}");
+        assert!(text.contains("authentication_error"), "{text}");
     }
 
     #[tokio::test]

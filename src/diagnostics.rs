@@ -4,7 +4,7 @@ use std::ffi::OsString;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use reqwest::header::{ACCEPT, CONTENT_TYPE};
+use reqwest::header::ACCEPT;
 use serde_json::{Value, json};
 
 use crate::provider::{CodeoxConfig, Env, MaxTokensField, RelayError, SavedKeys, Vendor, Wire};
@@ -138,12 +138,7 @@ async fn probe(
         };
         return Err(format!("provider returned HTTP {status}. {hint}").into());
     }
-    if !response
-        .headers()
-        .get(CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.starts_with("text/event-stream"))
-    {
+    if !crate::upstream::is_event_stream(response.headers()) {
         return Err("provider returned a response without an event stream".into());
     }
 

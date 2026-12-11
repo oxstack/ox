@@ -71,13 +71,18 @@ impl SseFramer {
             );
             offset = end + 1;
             search = offset;
-            if result.is_err() {
+            if let Err(err) = result {
                 self.partial.clear();
                 self.poisoned = true;
-                return Err(format!(
-                    "the upstream sent an SSE event larger than {} bytes",
-                    self.max_event_bytes
-                ));
+                return Err(match err {
+                    PushError::SizeLimit => format!(
+                        "the upstream sent an SSE event larger than {} bytes",
+                        self.max_event_bytes
+                    ),
+                    PushError::InvalidUtf8 => {
+                        "the upstream SSE stream contained invalid UTF-8".to_owned()
+                    }
+                });
             }
         }
         if offset > 0 {
@@ -107,13 +112,18 @@ impl SseFramer {
     }
 }
 
+enum PushError {
+    SizeLimit,
+    InvalidUtf8,
+}
+
 fn push_line(
     mut line: &[u8],
     max_event_bytes: usize,
     event: &mut Option<String>,
     data: &mut Option<String>,
     events: &mut Vec<SseEvent>,
-) -> Result<(), ()> {
+) -> Result<(), PushError> {
     if line.last() == Some(&b'\r') {
         line = &line[..line.len() - 1];
     }
@@ -134,19 +144,20 @@ fn push_line(
         }
         None => (line, &b""[..]),
     };
-    let value = std::str::from_utf8(value).map_err(|_| ())?;
     match field {
         b"event" => {
             if value.len() > max_event_bytes {
-                return Err(());
+                return Err(PushError::SizeLimit);
             }
+            let value = std::str::from_utf8(value).map_err(|_| PushError::InvalidUtf8)?;
             *event = Some(value.to_owned());
         }
         b"data" => {
             let prefix = data.as_ref().map_or(0, |d| d.len() + 1);
             if prefix.saturating_add(value.len()) > max_event_bytes {
-                return Err(());
+                return Err(PushError::SizeLimit);
             }
+            let value = std::str::from_utf8(value).map_err(|_| PushError::InvalidUtf8)?;
             match data.as_mut() {
                 Some(existing) => {
                     existing.push('\n');
@@ -166,7 +177,7 @@ fn dispatch(
     event: &mut Option<String>,
     data: &mut Option<String>,
     events: &mut Vec<SseEvent>,
-) -> Result<(), ()> {
+) -> Result<(), PushError> {
     let event = event.take();
     let Some(data) = data.take() else {
         // A bare blank line is a keepalive, not an event.
@@ -265,5 +276,20 @@ mod tests {
         assert!(bounded.feed(&vec![b'x'; 512]).unwrap().is_empty());
         assert!(bounded.feed(b"x").is_err());
         assert!(bounded.feed(b"\n\n").is_err());
+    }
+
+    #[test]
+    fn non_utf8_in_ignored_fields_is_ignored_and_in_data_reports_utf8_error() {
+        let mut framer = SseFramer::default();
+        let events = framer
+            .feed(b"id: \xff\xfe\nunknown: \x80\ndata: ok\n\n")
+            .unwrap();
+        assert_eq!(events, [frame(None, "ok")]);
+        framer.finish().unwrap();
+
+        let mut bad = SseFramer::default();
+        let err = bad.feed(b"data: \xff\n\n").unwrap_err();
+        assert!(err.contains("UTF-8"), "unexpected error: {err}");
+        assert!(!err.contains("larger than"), "misclassified error: {err}");
     }
 }
