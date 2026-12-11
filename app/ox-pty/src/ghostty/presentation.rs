@@ -91,6 +91,8 @@ impl Engine {
             ghostty_grid_ref_hyperlink_uri(&reference, uri.as_mut_ptr(), uri.len(), &mut len)
         })?;
         uri.truncate(len);
-        Ok(Some(String::from_utf8_lossy(&uri).into_owned()))
+        Ok(Some(String::from_utf8(uri).unwrap_or_else(|e| {
+            String::from_utf8_lossy(e.as_bytes()).into_owned()
+        })))
     }
 }

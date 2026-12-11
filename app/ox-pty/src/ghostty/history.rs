@@ -207,13 +207,20 @@ impl Engine {
     }
 
     fn matches_across_wraps(&self, row: usize, lines: &[&str], query: &str) -> bool {
+        if row + 1 >= lines.len() {
+            return false;
+        }
+        let mut row_is_wrapped = None;
         for (split, _) in query
             .char_indices()
             .skip(1)
             .take_while(|(split, _)| *split <= lines[row].len())
         {
-            if !lines[row].ends_with(&query[..split]) || !self.row_wraps(row) {
+            if !lines[row].ends_with(&query[..split]) {
                 continue;
+            }
+            if !*row_is_wrapped.get_or_insert_with(|| self.row_wraps(row)) {
+                return false;
             }
             let mut remaining = &query[split..];
             for (offset, line) in lines[row + 1..].iter().enumerate() {
@@ -266,29 +273,27 @@ impl Engine {
             },
             |cursor| cursor.row,
         );
-        let mut first = None;
-        let mut last = None;
-        let mut next = None;
-        let mut previous = None;
         let lines: Vec<_> = text.split('\n').collect();
-        for (row, line) in lines.iter().enumerate() {
-            if !line.contains(query) && !self.matches_across_wraps(row, &lines, query) {
-                continue;
-            }
-            first.get_or_insert(row);
-            last = Some(row);
-            if row < boundary {
-                previous = Some(row);
-            }
-            if row > boundary || current.is_none() && row == boundary {
-                next.get_or_insert(row);
-            }
-        }
-        let Some(row) = (if backwards {
-            previous.or(last)
+        let len = lines.len();
+        let matches = |row: usize| {
+            lines[row].contains(query) || self.matches_across_wraps(row, &lines, query)
+        };
+        let row = if backwards {
+            let split = boundary.min(len);
+            (0..split)
+                .rev()
+                .chain((split..len).rev())
+                .find(|&row| matches(row))
         } else {
-            next.or(first)
-        }) else {
+            let start = if current.is_some() {
+                boundary.saturating_add(1)
+            } else {
+                boundary
+            }
+            .min(len);
+            (start..len).chain(0..start).find(|&row| matches(row))
+        };
+        let Some(row) = row else {
             return Ok(false);
         };
         let mut value = ScrollValue { padding: [0; 2] };

@@ -91,6 +91,7 @@ pub(crate) struct Engine {
     history_match: Option<history::SearchCursor>,
     mouse: Option<mouse::MouseInput>,
     viewport_reset: bool,
+    scratch: Vec<u8>,
 }
 
 struct Effects {
@@ -182,6 +183,7 @@ impl Engine {
             cells: null_mut(),
             history_match: None,
             mouse: None,
+            scratch: vec![0; 32],
             effects: NonNull::from(Box::leak(Box::new(Effects {
                 replies: Vec::new(),
                 suppress_pty_reply: false,
@@ -343,60 +345,76 @@ impl Engine {
             )?;
             let height = read(ghostty_render_state_get, self.render, RENDER_ROWS)?;
             let width = read(ghostty_render_state_get, self.render, RENDER_COLS)?;
-            let palette = self.palette()?;
-            let mut rows = Vec::new();
-            let mut dirty = Vec::new();
-            let mut scratch = vec![0; 32];
-            let mut y = 0;
-            while if full {
-                ghostty_render_state_row_iterator_next(self.rows)
+            let mut palette: Option<[Rgb; 256]> = None;
+            let mut rows = if full {
+                Vec::with_capacity(usize::from(height))
             } else {
-                ghostty_render_state_row_iterator_next_dirty(self.rows, &mut y)
-            } {
-                let raw = read(ghostty_render_state_row_get, self.rows, ROW_RAW)?;
-                let mut wrapped = false;
-                checked(
-                    "row wrap",
-                    ghostty_row_get(raw, ROW_WRAP, from_mut(&mut wrapped).cast()),
-                )?;
-                checked(
-                    "cell iterator",
-                    ghostty_render_state_row_get(
-                        self.rows,
-                        ROW_CELLS,
-                        from_mut(&mut self.cells).cast(),
-                    ),
-                )?;
-                let mut prompt = 0;
-                checked(
-                    "row prompt",
-                    ghostty_row_get(raw, ROW_PROMPT, from_mut(&mut prompt).cast()),
-                )?;
-                let prompt = match prompt {
-                    1 => PromptMark::Prompt,
-                    2 => PromptMark::Continuation,
-                    _ => PromptMark::None,
-                };
-                let mut cells = Vec::with_capacity(usize::from(width));
-                while ghostty_render_state_row_cells_next(self.cells) {
-                    cells.push(self.cell(
-                        &mut scratch,
-                        &palette,
-                        if full { rows.len() as u16 } else { y },
-                        cells.len() as u16,
-                    )?);
-                }
-                let row = Row {
-                    cells,
-                    wrapped,
-                    prompt,
-                };
-                if full {
-                    rows.push(row);
-                } else {
-                    dirty.push((y, row));
-                }
+                Vec::new()
+            };
+            let mut dirty = Vec::new();
+            let mut scratch = std::mem::take(&mut self.scratch);
+            if scratch.len() < 32 {
+                scratch.resize(32, 0);
             }
+            let mut y = 0;
+            let read_result: io::Result<()> = (|| {
+                while if full {
+                    ghostty_render_state_row_iterator_next(self.rows)
+                } else {
+                    ghostty_render_state_row_iterator_next_dirty(self.rows, &mut y)
+                } {
+                    let raw = read(ghostty_render_state_row_get, self.rows, ROW_RAW)?;
+                    let mut wrapped = false;
+                    checked(
+                        "row wrap",
+                        ghostty_row_get(raw, ROW_WRAP, from_mut(&mut wrapped).cast()),
+                    )?;
+                    checked(
+                        "cell iterator",
+                        ghostty_render_state_row_get(
+                            self.rows,
+                            ROW_CELLS,
+                            from_mut(&mut self.cells).cast(),
+                        ),
+                    )?;
+                    let mut prompt = 0;
+                    checked(
+                        "row prompt",
+                        ghostty_row_get(raw, ROW_PROMPT, from_mut(&mut prompt).cast()),
+                    )?;
+                    let prompt = match prompt {
+                        1 => PromptMark::Prompt,
+                        2 => PromptMark::Continuation,
+                        _ => PromptMark::None,
+                    };
+                    let mut cells = Vec::with_capacity(usize::from(width));
+                    while ghostty_render_state_row_cells_next(self.cells) {
+                        cells.push(self.cell(
+                            &mut scratch,
+                            &mut palette,
+                            if full { rows.len() as u16 } else { y },
+                            cells.len() as u16,
+                        )?);
+                    }
+                    let row = Row {
+                        cells,
+                        wrapped,
+                        prompt,
+                    };
+                    if full {
+                        rows.push(row);
+                    } else {
+                        dirty.push((y, row));
+                    }
+                }
+                Ok(())
+            })();
+            if scratch.capacity() > 256 {
+                scratch.truncate(32);
+                scratch.shrink_to(32);
+            }
+            self.scratch = scratch;
+            read_result?;
             let size = (height, width);
             let presentation = ox_terminal_grid::GridPresentation {
                 cursor_shape: match read::<c_int>(
@@ -438,7 +456,7 @@ impl Engine {
     unsafe fn cell(
         &self,
         scratch: &mut Vec<u8>,
-        palette: &[Rgb; 256],
+        palette: &mut Option<[Rgb; 256]>,
         row: u16,
         column: u16,
     ) -> io::Result<Cell> {
@@ -508,7 +526,13 @@ impl Engine {
                 _ => Underline::None,
             },
             underline_color: match style.underline {
-                [1, index, _, _] => Some(palette[usize::from(index)]),
+                [1, index, _, _] => {
+                    let colors = match palette {
+                        Some(colors) => colors,
+                        None => palette.insert(self.palette()?),
+                    };
+                    Some(colors[usize::from(index)])
+                }
                 [2, r, g, b] => Some([r, g, b]),
                 _ => None,
             },
