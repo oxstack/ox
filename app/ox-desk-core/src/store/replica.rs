@@ -11,7 +11,7 @@ use super::*;
 use crate::{
     actions::{Action, Effect},
     asks::Decision,
-    host_protocol::{Change, ScopeState, Server, SessionResult, SessionView, TimelineItem},
+    host_protocol::{Change, ScopeState, Server, SessionResult, SessionView, TimelineItem, patch},
     runtime::{Access, RequestId, Route},
     slash::Capabilities,
     transcript::item::Item,
@@ -38,9 +38,10 @@ pub struct Remote {
     /// The modes the host negotiated for one live session (Antigravity).
     pub(super) access_choices: HashMap<String, Vec<Access>>,
     /// The effective next mode the host last published in its scope detail.
-    /// `Some(None)` is an explicit host "none"; a missing detail key keeps the
-    /// older local clamp for a host that never sends it.
+    /// `Some(None)` is the host's "none"; `None` until the host published one.
     pub(super) next_access: Option<Option<Access>>,
+    /// The scope's detail, with every merge patch the host sent applied.
+    pub(super) detail: Value,
     pub(super) changing: HashSet<String>,
     pub(super) unconfirmed_options: HashMap<String, String>,
     pub(super) commands: HashMap<String, Capabilities>,
@@ -159,6 +160,7 @@ impl Store {
             resume_access: HashMap::new(),
             access_choices: HashMap::new(),
             next_access: None,
+            detail: Value::Null,
             commands: HashMap::new(),
             changing: HashSet::new(),
             unconfirmed_options: HashMap::new(),
@@ -613,12 +615,17 @@ impl Store {
             self.changed.transcript(&thread);
         }
     }
-    /// A thread's state from the host. A thread whose items have not come keeps no
-    /// history, and the one on screen keeps waiting for them.
-    fn apply_thread_state(&mut self, thread: &str, detail: Value) {
+    /// A thread's state from the host: its whole detail, or a patch of the one held.
+    /// A thread whose items have not come keeps no history, and the one on screen
+    /// keeps waiting for them.
+    fn apply_thread_state(&mut self, thread: &str, detail: Value, whole: bool) {
         let waiting = self.selected.as_deref() == Some(thread);
         let t = self.transcripts.entry(thread.to_owned()).or_default();
-        apply_meta(t, detail);
+        if whole {
+            apply_meta(t, detail);
+        } else {
+            merge_meta(t, detail);
+        }
         if !t.host_based {
             // Not ready to show or send to until its items come.
             t.ready = false;
@@ -1097,6 +1104,8 @@ impl Store {
             self.changed.replace_transcript(id);
         }
         self.transcripts.clear();
+        // A snapshot's detail is whole: it replaces the one patches were merged into.
+        self.remote_mut().detail = Value::Null;
         self.apply_change(Change::State {
             connection: s.connection,
             capabilities: s.capabilities,
@@ -1114,7 +1123,7 @@ impl Store {
         // the items of the one on screen. A timeline with items is taken whole.
         for (thread, timeline) in s.transcripts {
             if timeline.items.is_empty() {
-                self.apply_thread_state(&thread, timeline.detail);
+                self.apply_thread_state(&thread, timeline.detail, true);
             } else {
                 self.apply_change(Change::Transcript { thread, timeline })?;
             }
@@ -1132,8 +1141,13 @@ impl Store {
             Change::State {
                 connection,
                 capabilities,
-                detail,
+                detail: patch,
             } => {
+                // What the host published for these two, when this patch changes them.
+                let next_access = patch.get("next_access").map(bits);
+                let starting_default = patch.get("starting_default").cloned();
+                let mut detail = std::mem::take(&mut self.remote_mut().detail);
+                patch::merge(&mut detail, patch);
                 self.state = match connection.as_str() {
                     "ready" => Connection::Ready,
                     "sign_in_required" => Connection::SignInRequired,
@@ -1150,21 +1164,17 @@ impl Store {
                     self.remote_mut().sending.remove("");
                 }
                 self.next_options = bits(&detail["default_options"]);
-                if detail.get("next_access").is_some() {
-                    let next = bits(&detail["next_access"]);
+                if let Some(next) = next_access {
                     self.remote_mut().next_access = Some(next);
                 }
                 self.next_preset = bits(&detail["next_access"]);
-                match detail
-                    .get("starting_default")
-                    .or_else(|| detail.get("starting_ceiling"))
-                {
-                    // An old host does not publish the default live; keep the
-                    // one its signed Hello advertised.
+                match starting_default {
+                    // Until the host publishes the default live, keep the one its
+                    // signed Hello advertised.
                     None => {}
                     Some(Value::Null) => self.host_start = None,
                     Some(value) => {
-                        if let Some(level) = bits(value) {
+                        if let Some(level) = bits(&value) {
                             self.host_start = Some(level);
                         }
                     }
@@ -1192,7 +1202,9 @@ impl Store {
                 }
                 self.remote_mut().draft_access = bits(&detail["applied_draft_access"]);
                 self.remote_mut().schema = detail["schema"] == true;
-                self.remote_mut().scope_caps = capabilities;
+                let remote = self.remote_mut();
+                remote.scope_caps = capabilities;
+                remote.detail = detail;
                 self.changed.mark(Changed::CONNECTION | Changed::NOTICE);
             }
             Change::Sessions { sessions } => {
@@ -1300,7 +1312,7 @@ impl Store {
             // A thread's state (running, error, unread) is kept for every thread,
             // whether or not the host sent its items: its row shows it.
             Change::TimelineState { thread, detail } => {
-                self.apply_thread_state(&thread, detail);
+                self.apply_thread_state(&thread, detail, false);
             }
             Change::Items { thread, items } => {
                 if let Some(t) = self.based(&thread) {
@@ -1550,7 +1562,24 @@ impl Store {
         }
     }
 }
-pub(super) fn apply_meta(t: &mut Transcript, mut d: Value) {
+/// The whole detail the host sent with a thread's timeline.
+pub(super) fn apply_meta(t: &mut Transcript, detail: Value) {
+    t.host_detail = Value::Null;
+    meta(t, detail, true);
+}
+/// Merge a patch of a thread's detail into the one the replica holds.
+pub(super) fn merge_meta(t: &mut Transcript, patch: Value) {
+    meta(t, patch, false);
+}
+/// The reviews, which hold every loaded turn's diffs, are kept only as the
+/// transcript's own and rebuilt when the detail or patch touches them.
+fn meta(t: &mut Transcript, mut patch: Value, whole: bool) {
+    let reviews = match &mut patch {
+        Value::Object(map) => map.remove("reviews"),
+        _ => Some(Value::Null),
+    };
+    let mut d = std::mem::take(&mut t.host_detail);
+    patch::merge(&mut d, patch);
     t.guardian_review = d["guardian_review"] == true;
     t.set_active_turn(bits(&d["active"]));
     t.last_finished = bits(&d["last_finished"]);
@@ -1562,20 +1591,26 @@ pub(super) fn apply_meta(t: &mut Transcript, mut d: Value) {
     let hidden = t.host_hidden;
     t.set_host_older(hidden, d["older"] == true);
     t.access = bits(&d["access"]);
-    match &mut d {
-        Value::Object(map) => {
-            if let Some(reviews) = map.remove("reviews") {
-                t.replace_reviews(serde_json::from_value(reviews).unwrap_or_default());
-            }
-        }
-        _ => t.replace_reviews(Default::default()),
-    }
     t.usage = bits(&d["usage"]);
     t.command_notice = bits(&d["command_notice"]);
     t.model = bits(&d["model"]);
     t.effort = bits(&d["effort"]);
     t.tier = bits(&d["tier"]);
     t.unread = d["unread"] == true;
+    t.host_detail = d;
+    match reviews {
+        Some(reviews) if whole => {
+            t.replace_reviews(serde_json::from_value(reviews).unwrap_or_default())
+        }
+        None if whole => t.replace_reviews(Default::default()),
+        None => {}
+        Some(patch @ Value::Object(_)) => {
+            let mut current = serde_json::to_value(&t.reviews).unwrap_or_default();
+            patch::merge(&mut current, patch);
+            t.replace_reviews(serde_json::from_value(current).unwrap_or_default());
+        }
+        Some(_) => t.replace_reviews(Default::default()),
+    }
 }
 /// Put a page of earlier items, oldest first, in front of what the thread holds.
 pub(super) fn prepend_items(t: &mut Transcript, items: Vec<TimelineItem>) -> io::Result<()> {
@@ -1670,7 +1705,7 @@ pub(crate) mod tests_support {
                     t.apply_host_append(turn, id, target, text, revision);
                 }
                 Change::Earlier { items, .. } => prepend_items(t, items).unwrap(),
-                Change::TimelineState { detail, .. } => apply_meta(t, detail),
+                Change::TimelineState { detail, .. } => merge_meta(t, detail),
                 other => panic!("not a timeline change: {other:?}"),
             }
         }
@@ -1713,8 +1748,8 @@ mod local_command_tests {
             .get("first")
             .and_then(|r| r.change_summary())
             .expect("review summary");
-        // An object omitting "reviews" preserves existing reviews without remeasuring.
-        apply_meta(&mut transcript, serde_json::json!({"unread": true}));
+        // A patch without "reviews" keeps the reviews without remeasuring.
+        merge_meta(&mut transcript, serde_json::json!({"unread": true}));
         assert!(transcript.take_remeasure().is_empty());
         assert_eq!(
             transcript
@@ -1724,9 +1759,9 @@ mod local_command_tests {
             Some(summary)
         );
         assert!(transcript.unread());
-        apply_meta(&mut transcript, details);
+        merge_meta(&mut transcript, details);
         assert!(transcript.take_remeasure().is_empty());
-        apply_meta(&mut transcript, Value::Null);
+        merge_meta(&mut transcript, serde_json::json!({"reviews": null}));
         assert_eq!(transcript.take_remeasure(), vec![0]);
     }
 
@@ -2389,7 +2424,6 @@ mod local_command_tests {
             connection: "ready".into(),
             capabilities: vec!["start".into(), "access".into()],
             detail: serde_json::json!({
-                "starting_ceiling": Value::Null,
                 "starting_default": default_level,
                 "next_access": next
             }),
@@ -2429,23 +2463,32 @@ mod local_command_tests {
         assert_eq!(store.starting_ceiling(), None);
         assert_eq!(store.next_access(), Some(Access::AutoReview));
 
-        // An old host that does not publish either optional field keeps what
-        // its signed Hello said for the default without clamping next_access.
-        store.set_host_start(Some(Level::Read));
+        // A patch that leaves both out keeps them.
+        store
+            .apply_change(state(serde_json::json!("read"), serde_json::json!("yolo")))
+            .unwrap();
         store
             .apply_change(Change::State {
                 connection: "ready".into(),
                 capabilities: vec!["start".into()],
-                detail: serde_json::json!({"next_access": "yolo"}),
+                detail: serde_json::json!({"notice": "saved"}),
             })
             .unwrap();
         assert_eq!(store.starting_default(), Some(Level::Read));
         assert_eq!(store.starting_ceiling(), None);
-        assert_eq!(
-            store.next_access(),
-            Some(Access::Yolo),
-            "an old host's published next mode is not clamped by its Hello default"
-        );
+        assert_eq!(store.next_access(), Some(Access::Yolo));
+        // A null clears the default; leaving it out of the next patch keeps it cleared.
+        store
+            .apply_change(state(Value::Null, serde_json::json!("yolo")))
+            .unwrap();
+        store
+            .apply_change(Change::State {
+                connection: "ready".into(),
+                capabilities: vec!["start".into()],
+                detail: serde_json::json!({"notice": null}),
+            })
+            .unwrap();
+        assert_eq!(store.starting_default(), None);
     }
 
     #[test]

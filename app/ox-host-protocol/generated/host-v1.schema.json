@@ -1252,6 +1252,7 @@
           "type": "object"
         },
         {
+          "description": "A merge patch ([`patch`]) of the thread's detail.",
           "properties": {
             "detail": true,
             "kind": {
@@ -1270,6 +1271,7 @@
           "type": "object"
         },
         {
+          "description": "The scope's connection and capabilities, and a merge patch ([`patch`]) of its\ndetail.",
           "properties": {
             "capabilities": {
               "items": {

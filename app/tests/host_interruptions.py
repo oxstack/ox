@@ -434,15 +434,14 @@ class Pipe:
     def read(self):
         while True:
             try:
-                line = self.client.input.readline()
-            except (OSError, ValueError):
-                line = b""
+                frame = self.client.read()
+            except (OSError, ValueError, RuntimeError):
+                frame = None
             with self.cond:
-                if not line:
+                if frame is None:
                     self.frames.append({"type": "eof"})
                     self.cond.notify_all()
                     return
-                frame = json.loads(line)
                 self.frames.append(frame)
                 self.cond.notify_all()
             self.handle(frame)

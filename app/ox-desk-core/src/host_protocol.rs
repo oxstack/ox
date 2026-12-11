@@ -8,10 +8,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeMap, path::PathBuf};
 
+pub mod patch;
 pub mod route_sets;
 pub mod slim;
 mod workspace_png;
 mod workspace_read;
+pub use patch::MERGE_PATCH_VERSION;
 pub use slim::{SLIM_ITEMS_VERSION, TAIL_ITEMS};
 pub use workspace_png::WorkspacePng;
 pub use workspace_read::read_workspace_file;
@@ -35,10 +37,11 @@ pub const FLEET_SUMMARY_VERSION: u32 = 9;
 pub const OXA_VERSION: u32 = 10;
 /// Version 11 sends each timeline item's content once ([`slim`]), no transcripts in a
 /// snapshot, and the last [`TAIL_ITEMS`] items of a thread a client asks for with
-/// `Action::ReadItems`. Clients and hosts update together: an older peer is refused
-/// with [`version_mismatch`].
-pub const VERSION: u32 = SLIM_ITEMS_VERSION;
-pub const MIN_VERSION: u32 = SLIM_ITEMS_VERSION;
+/// `Action::ReadItems`. Version 12 sends scope and timeline details as merge patches
+/// ([`patch`]). Clients and hosts update together: an older peer is refused with
+/// [`version_mismatch`].
+pub const VERSION: u32 = MERGE_PATCH_VERSION;
+pub const MIN_VERSION: u32 = MERGE_PATCH_VERSION;
 /// The first protocol version. The version gates below count from it.
 pub const FIRST_VERSION: u32 = 1;
 const ANTIGRAVITY_VERSION: u32 = 2;
@@ -1317,10 +1320,13 @@ pub enum Change {
         items: Vec<TimelineItem>,
         hidden: usize,
     },
+    /// A merge patch ([`patch`]) of the thread's detail.
     TimelineState {
         thread: String,
         detail: Value,
     },
+    /// The scope's connection and capabilities, and a merge patch ([`patch`]) of its
+    /// detail.
     State {
         connection: String,
         capabilities: Vec<String>,

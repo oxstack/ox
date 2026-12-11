@@ -1,5 +1,6 @@
 """Two independent devices, actual stock Claude, local vendor, and SIGKILL recovery."""
 from contextlib import ExitStack
+import copy
 import uuid
 import json
 import os
@@ -15,7 +16,7 @@ from host_fixture import session_host
 
 
 # The session host protocol this harness speaks (`host_protocol::VERSION`).
-PROTOCOL = 11
+PROTOCOL = 12
 
 
 def expand_routes(grouped):
@@ -52,6 +53,17 @@ def assert_refuses_older(path):
     """A client older than the oldest protocol the host speaks is told to update."""
     reply = hello_reply(path, PROTOCOL - 1)
     assert reply["type"] == "error" and "Update OX" in reply["message"], reply
+
+
+def merge(held, patch):
+    """A detail with a merge patch (app/ox-desk-core/src/host_protocol/patch.rs)
+    applied. A null is kept as a null, so the result reads like the host's detail."""
+    if not isinstance(patch, dict):
+        return patch
+    held = dict(held) if isinstance(held, dict) else {}
+    for key, value in patch.items():
+        held[key] = merge(held.get(key), value) if isinstance(value, dict) else value
+    return held
 
 
 def restore(item):
@@ -104,13 +116,41 @@ class Client:
     def send(self, **message):
         self.conn.sendall(json.dumps(message).encode() + b"\n")
 
+    def read(self):
+        """The next frame. Each detail in it reads whole, as the host holds it: the
+        patch it carries is merged into the detail this client holds."""
+        line = self.input.readline()
+        if not line:
+            raise RuntimeError("Host closed the socket")
+        frame = plain_routes(json.loads(line))
+        # The scope and thread details this client holds, to which the host's patches
+        # apply. Set here, so a subclass's or a bare client's constructor need not.
+        details = self.__dict__.setdefault("details", {})
+        for state in frame.get("scopes", []) if frame["type"] == "snapshot" else []:
+            key = json.dumps(state["scope"], sort_keys=True)
+            details[key] = state["detail"]
+            # Each thread's detail without its reviews, which come with its items.
+            for thread, timeline in state.get("transcripts", {}).items():
+                details[key, thread] = timeline["detail"]
+        scope = json.dumps(frame.get("scope"), sort_keys=True)
+        for update in frame.get("changes", []):
+            if update["kind"] == "transcript":
+                details[scope, update["thread"]] = update["timeline"]["detail"]
+                continue
+            if update["kind"] == "state":
+                key = scope
+            elif update["kind"] == "timeline_state":
+                key = scope, update["thread"]
+            else:
+                continue
+            details[key] = merge(details.get(key), update["detail"])
+            update["detail"] = copy.deepcopy(details[key])
+        return frame
+
     def until(self, condition):
         frames = []
         while True:
-            line = self.input.readline()
-            if not line:
-                raise RuntimeError("Host closed the socket")
-            frame = plain_routes(json.loads(line))
+            frame = self.read()
             frames.append(frame["type"])
             result = condition(frame)
             if result:
