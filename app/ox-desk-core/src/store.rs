@@ -489,6 +489,42 @@ impl Store {
     pub fn asks(&self) -> &[Ask] {
         &self.asks
     }
+    /// What an ask would do, beyond its own detail: the diff of the file changes
+    /// it applies, or the command of the item it names when the detail lacks it.
+    /// The item comes from the thread's transcript; a replica that was not sent the
+    /// thread's items uses the file changes the host sent with the ask.
+    pub fn ask_preview(&self, ask: &Ask) -> Option<String> {
+        let join = |changes: &mut dyn Iterator<Item = (&str, &str)>| {
+            changes
+                .map(|(path, diff)| format!("{path}\n{diff}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        if let (Some(thread), Some(turn), Some(item)) = (&ask.thread, &ask.turn, &ask.item)
+            && let Some(entry) = self.transcript(thread).and_then(|t| {
+                t.entry(&crate::transcript::ItemKey {
+                    turn: turn.clone(),
+                    item: item.clone(),
+                })
+            })
+        {
+            return match &entry.item {
+                crate::transcript::item::Item::FileChange { changes, .. } => Some(join(
+                    &mut changes.iter().map(|c| (c.path.as_str(), &*c.diff)),
+                )),
+                crate::transcript::item::Item::CommandExecution { command, .. }
+                    if !ask.detail.contains(command.as_str()) =>
+                {
+                    Some(command.clone())
+                }
+                _ => None,
+            };
+        }
+        let changes = self.remote()?.ask_changes.get(&ask.id)?;
+        Some(join(
+            &mut changes.iter().map(|c| (c.path.as_str(), c.diff.as_str())),
+        ))
+    }
     pub fn answer(&mut self, id: &RequestId, index: usize) -> io::Result<()> {
         if self.remote().is_some() {
             return self.forward(crate::actions::Action::AnswerAsk(id.clone(), index));

@@ -1,6 +1,7 @@
 """Run a bundled Oxa tool turn and reopen it through the actual host launcher."""
 import argparse
 import collections
+import copy
 from contextlib import closing
 import json
 import os
@@ -16,8 +17,9 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from host_antigravity_session import Client, ready, response, setup
+from host_antigravity_session import Client, ready, response, setup, timeline_detail
 from host_fixture import session_host
+from host_stock_session import PROTOCOL, assert_refuses_older, restore
 
 
 class Provider(BaseHTTPRequestHandler):
@@ -730,6 +732,7 @@ reasoning_mandatory = true
             if role == "assistant" and change["kind"] == "append" and text in change["text"]:
                 return True
             items = change.get("items", change.get("timeline", {}).get("items", []))
+            items = [restore(copy.deepcopy(item)) for item in items]
             if any(item["role"] == role and
                    (text in item["text"] or text in (item.get("detail") or {}).get("output", ""))
                    for item in items):
@@ -780,20 +783,16 @@ reasoning_mandatory = true
     provider.second_part_visible = threading.Event()
 
     with session_host(root / "bin" / "ox-host", root, env, log=sys.stderr):
-        with closing(Client(env["OX_HOST_SOCKET"], 10)) as missing:
+        with closing(Client(env["OX_HOST_SOCKET"], PROTOCOL)) as missing:
             assert not any(r["runtime"] == "oxa" for r in missing.hello["routes"]), missing.hello
             missing.send(type="surface", surface="desktop")
             missing.send(type="local_opencode_available", project=str(project))
             readiness = missing.until(lambda frame: frame["type"] == "local_opencode_available")
             assert not readiness.get("oxa", False), readiness
         shutil.copy2(bundle / "oxa-host", root / "bin" / "oxa-host")
-        for version in (8, 9):
-            with closing(Client(env["OX_HOST_SOCKET"], version)) as old:
-                assert route["route"] not in old.hello["routes"], old.hello
-                old.send(type="discover", id="old-routes", projects={"checkout": str(project)})
-                directory = old.until(lambda frame: frame.get("id") == "old-routes")["directory"]
-                assert route["route"] not in directory["routes"], directory
-        with closing(Client(env["OX_HOST_SOCKET"], 10)) as desktop:
+        # Clients and hosts update together: one older than this host never sees Oxa.
+        assert_refuses_older(env["OX_HOST_SOCKET"])
+        with closing(Client(env["OX_HOST_SOCKET"], PROTOCOL)) as desktop:
             assert route["route"] in desktop.hello["routes"], desktop.hello
             assert not any(r["runtime"] == "oxa" and r["billing"] == "subscription"
                            for r in desktop.hello["routes"]), desktop.hello
@@ -841,7 +840,7 @@ reasoning_mandatory = true
             assert provider.requests.empty(), "a cancelled approval reached the provider"
             desktop.act(route, "hold", {"send_text": [thread, "hold for stop"]})
             provider.requests.get(timeout=10)
-        with closing(Client(env["OX_HOST_SOCKET"], 10)) as phone:
+        with closing(Client(env["OX_HOST_SOCKET"], PROTOCOL)) as phone:
             phone.send(type="surface", surface="phone")
             phone.open(route)
             state = phone.until(lambda f: f["type"] == "snapshot")["scopes"][0]
@@ -853,11 +852,24 @@ reasoning_mandatory = true
             provider.finish_hold.set()
 
     with session_host(root / "bin" / "ox-host", root, env, log=sys.stderr):
-        with closing(Client(env["OX_HOST_SOCKET"], 10)) as phone:
+        with closing(Client(env["OX_HOST_SOCKET"], PROTOCOL)) as phone:
             phone.send(type="surface", surface="phone")
             ready(phone, route)
             phone.act(route, "reopen", {"select_thread": thread})
-            phone.until(lambda frame: item_in(frame, "tool", "both checks passed"))
+            reopen_seen = set()
+
+            def reopened(frame):
+                if frame.get("id") == "reopen" and frame["type"] == "ack":
+                    reopen_seen.add("ack")
+                if (t := timeline_detail(frame, thread)) and t.get("ready") and not t.get("loading"):
+                    reopen_seen.add("ready")
+                return reopen_seen == {"ack", "ready"}
+            phone.until(reopened)
+            # A client is sent a thread's items when it asks for them.
+            timeline = phone.read_items(route, thread)
+            assert any(item["role"] == "tool" and "both checks passed" in
+                       item["text"] + (item["detail"].get("output") or "")
+                       for item in timeline["items"]), timeline
             phone.act(route, "continue", {"send_text": [thread, "after stop"]})
             reply(phone, thread)
             _, payload = provider.requests.get(timeout=10)

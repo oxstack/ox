@@ -400,8 +400,9 @@ mod tests {
         store.apply(first);
         assert_eq!(store.selected(), Some(target.thread.as_str()));
         assert_eq!(store.draft(Some(&target.thread)), "already restored text");
+        // Each snapshot replaces the transcripts, so each asks for the open thread's items.
         assert!(
-            matches!(actions.lock().unwrap().as_slice(), [Action::SelectThread(thread)] if thread == &target.thread)
+            matches!(actions.lock().unwrap().as_slice(), [Action::SelectThread(thread), Action::ReadItems(first, None), Action::ReadItems(second, None)] if thread == &target.thread && first == thread && second == thread)
         );
     }
 

@@ -636,6 +636,7 @@ pub(super) fn asks(
                 .entry(request.clone())
                 .or_insert_with(Uuid::new_v4);
             let mut view = AskView {
+                changes: Vec::new(),
                 command: None,
                 id: RequestId::Text(request),
                 token: token.to_string(),

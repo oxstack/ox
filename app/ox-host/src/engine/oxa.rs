@@ -772,6 +772,8 @@ impl Session {
             questions: Vec::new(),
             held_for_parent: false,
             lock_screen: None,
+            // An Oxa approval names no item, so it carries no file changes.
+            changes: Vec::new(),
         };
         self.asks.insert(id, (native.into(), ask));
         self.publish(deliver);

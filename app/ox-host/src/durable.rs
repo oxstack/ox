@@ -910,6 +910,7 @@ mod tests {
             detail: serde_json::json!({"owned":true,"authorization":"live-token","last_result":result}),
         };
         let ask = AskView {
+            changes: Vec::new(),
             command: None,
             id: RequestId::Number(22),
             turn: None,

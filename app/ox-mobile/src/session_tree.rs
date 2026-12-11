@@ -1691,7 +1691,11 @@ mod tests {
                 provider: "openai".into(),
             },
             |action, _| {
-                assert!(matches!(action, Action::OpenCatalogRow(row) if row.id == "lead"));
+                assert!(match &action {
+                    Action::OpenCatalogRow(row) => row.id == "lead",
+                    Action::ReadItems(thread, None) => thread == "lead",
+                    _ => false,
+                });
                 Ok("request".into())
             },
         );
