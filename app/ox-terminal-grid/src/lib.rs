@@ -182,6 +182,10 @@ pub struct ViewportState {
 }
 
 impl ViewportState {
+    pub fn grid(&self) -> Option<&Grid> {
+        self.current.as_ref().map(|(_, grid)| grid)
+    }
+
     pub fn apply(&mut self, sequence: u64, update: ViewportUpdate) -> Option<&Grid> {
         if sequence == 0
             || self

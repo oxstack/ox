@@ -40,6 +40,9 @@ pub(crate) struct Panel {
     on_exit: Option<OnExit>,
     focus: FocusHandle,
     screen: Option<Arc<Mutex<pty::Screen>>>,
+    viewport: pty::ViewportState,
+    viewport_seq: u64,
+    find_seq: u64,
     terminal: Option<pty::Terminal>,
     status: Option<String>,
     display: display::Display,
@@ -384,6 +387,9 @@ impl Panel {
             on_exit,
             focus: cx.focus_handle(),
             screen: None,
+            viewport: pty::ViewportState::default(),
+            viewport_seq: 0,
+            find_seq: 0,
             terminal: None,
             status: None,
             display: display::Display::default(),
@@ -411,7 +417,7 @@ impl Panel {
             echo: self
                 .screen
                 .as_ref()
-                .and_then(|screen| screen.lock().unwrap().echo),
+                .and_then(|screen| screen.lock().unwrap_or_else(|e| e.into_inner()).echo),
         }
     }
 
@@ -493,13 +499,22 @@ impl Panel {
                 }
                 self.terminal = Some(terminal);
                 self.screen = Some(screen.clone());
+                self.viewport = pty::ViewportState::default();
+                self.viewport_seq = 0;
                 if focus {
                     self.focus.focus(window, cx);
                 }
                 let callback = self.on_exit.take();
                 cx.spawn(async move |view, cx| {
                     while updates.recv_async().await.is_ok() {
-                        let outcome = screen.lock().unwrap().outcome.clone();
+                        // Drain coalesced notifications so a burst of PTY chunks
+                        // does not queue stale wakeups after output settles.
+                        while updates.try_recv().is_ok() {}
+                        let outcome = screen
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .outcome
+                            .clone();
                         if let Some(outcome) = outcome {
                             let code = outcome.clone().ok().flatten();
                             let _ = view.update(cx, |s, cx| {
@@ -547,21 +562,43 @@ impl Panel {
             return;
         }
         if let Some(screen) = &self.screen {
-            let mut screen = screen.lock().unwrap();
             match action {
                 DisplayAction::FindMatch(backwards) => {
                     if let Some(query) = self.display.query(cx) {
-                        let found = screen.find_history(&query, backwards).unwrap_or(false);
-                        self.status = (!found).then(|| "No match in scrollback.".into());
+                        self.find_seq = self.find_seq.wrapping_add(1);
+                        let seq = self.find_seq;
+                        let screen = Arc::clone(screen);
+                        let task = cx.background_spawn(async move {
+                            screen
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .find_history(&query, backwards)
+                                .unwrap_or(false)
+                        });
+                        cx.spawn(async move |view, cx| {
+                            let found = task.await;
+                            let _ = view.update(cx, |s, cx| {
+                                if s.find_seq == seq {
+                                    s.status = (!found).then(|| "No match in scrollback.".into());
+                                    cx.notify();
+                                }
+                            });
+                        })
+                        .detach();
                     }
                 }
                 DisplayAction::Prompt(backwards) => {
-                    let _ = screen.jump_prompt(backwards);
+                    let _ = screen
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .jump_prompt(backwards);
                 }
                 DisplayAction::CopyOutput => {
                     if let Some(position) = self.display.selection_origin()
-                        && let Ok(Some(text)) =
-                            screen.command_output(position.row as u16, position.column as u16)
+                        && let Ok(Some(text)) = screen
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .command_output(position.row as u16, position.column as u16)
                     {
                         cx.write_to_clipboard(ClipboardItem::new_string(text));
                     }
@@ -577,11 +614,8 @@ impl Panel {
             return;
         }
         if display::Display::copy_shortcut(event) {
-            let grid = self
-                .screen
-                .as_ref()
-                .and_then(|screen| screen.lock().unwrap().grid().ok());
-            self.display.copy(grid.as_ref(), cx);
+            self.refresh_viewport();
+            self.display.copy(self.viewport.grid(), cx);
             cx.stop_propagation();
             return;
         }
@@ -595,15 +629,19 @@ impl Panel {
         match input::key(event, behavior.terminal_option_as_alt, false, false) {
             input::Input::Paste => self.paste_clipboard(cx),
             input::Input::Key(key) => {
-                let bytes = screen.lock().unwrap().encode_key(pty::KeyEvent {
-                    key: &key.name,
-                    utf8: key.text.as_deref(),
-                    shift: key.shift,
-                    control: key.control,
-                    alt: key.alt,
-                    platform: false,
-                    repeat: key.repeat,
-                });
+                let bytes =
+                    screen
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .encode_key(pty::KeyEvent {
+                            key: &key.name,
+                            utf8: key.text.as_deref(),
+                            shift: key.shift,
+                            control: key.control,
+                            alt: key.alt,
+                            platform: false,
+                            repeat: key.repeat,
+                        });
                 match bytes {
                     Ok(bytes) if !bytes.is_empty() => self.send(bytes, false, cx),
                     _ => return,
@@ -614,6 +652,27 @@ impl Panel {
         cx.stop_propagation();
     }
 
+    fn refresh_viewport(&mut self) {
+        let Some(screen) = &self.screen else {
+            return;
+        };
+        let mut screen = screen.lock().unwrap_or_else(|e| e.into_inner());
+        let full = self.viewport.grid().is_none();
+        if let Ok(update) = screen.viewport_update(full) {
+            let next_seq = self.viewport_seq.saturating_add(1);
+            if self.viewport.apply(next_seq, update).is_some() {
+                self.viewport_seq = next_seq;
+                return;
+            }
+            if !full
+                && let Ok(full_update) = screen.viewport_update(true)
+                && self.viewport.apply(next_seq, full_update).is_some()
+            {
+                self.viewport_seq = next_seq;
+            }
+        }
+    }
+
     fn paste_clipboard(&mut self, cx: &mut Context<Self>) {
         let (Some(_), Some(screen), Some(text)) =
             (&self.terminal, &self.screen, input::clipboard(cx))
@@ -621,7 +680,11 @@ impl Panel {
             return;
         };
         let behavior = cx.global::<crate::preferences::behavior::Active>().0;
-        let bracketed = screen.lock().unwrap().input_modes().bracketed_paste;
+        let bracketed = screen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .input_modes()
+            .bracketed_paste;
         if input::confirm_paste(behavior.terminal_confirm_multiline_paste, bracketed, &text) {
             self.pending_paste = Some(text);
             cx.notify();
@@ -633,7 +696,11 @@ impl Panel {
 
     fn paste(&mut self, text: &str, cx: &mut Context<Self>) {
         let Some(screen) = &self.screen else { return };
-        let bytes = screen.lock().unwrap().input_modes().encode_paste(text);
+        let bytes = screen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .input_modes()
+            .encode_paste(text);
         self.send(bytes, true, cx);
     }
 
@@ -648,7 +715,10 @@ impl Panel {
         };
         if accepted {
             self.display.clear_selection();
-            let _ = screen.lock().unwrap().scroll_to_bottom();
+            let _ = screen
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .scroll_to_bottom();
             self.scroll_remainder = 0.;
         } else {
             self.status = Some("Terminal input is full. Try again.".into());
@@ -677,7 +747,12 @@ impl Render for Panel {
                 cursor: Some(palette.cursor),
                 palette: Some(palette.palette()),
             };
-            if screen.lock().unwrap().set_theme(&theme).is_ok() {
+            if screen
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .set_theme(&theme)
+                .is_ok()
+            {
                 self.theme = Some(palette);
             }
         }
@@ -687,9 +762,9 @@ impl Render for Panel {
             .bg(rgb(p.bg))
             .text_color(rgb(p.fg))
             .overflow_hidden();
-        if let Some(screen) = &self.screen {
+        if self.screen.is_some() {
             let (font, font_size, cells) = terminal_metrics(&self.display, p, window, cx);
-            let grid = screen.lock().unwrap().grid().ok();
+            self.refresh_viewport();
             let header = if self.inline {
                 if let Some(status) = self.status.clone() {
                     crate::kit::banner_tone_dismiss(
@@ -789,7 +864,7 @@ impl Render for Panel {
                                 if rows == 0 {
                                     return;
                                 }
-                                let mut screen = screen.lock().unwrap();
+                                let mut screen = screen.lock().unwrap_or_else(|e| e.into_inner());
                                 let (height, width) = screen.size();
                                 let position = pty::MousePosition {
                                     x: f32::from(width / 2),
@@ -827,7 +902,7 @@ impl Render for Panel {
                                 }
                             });
                         }))
-                        .children(grid.as_ref().map(|grid| {
+                        .children(self.viewport.grid().map(|grid| {
                             self.display.view(
                                 grid,
                                 [p.fg, p.bg, p.accent],
