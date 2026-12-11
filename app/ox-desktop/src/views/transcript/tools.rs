@@ -85,11 +85,18 @@ fn matches(
                     return false;
                 }
                 let sig = signature(entry);
-                let cached = cache.entry(k.clone()).or_default();
-                if cached.0 != sig || cached.1.is_empty() {
-                    *cached = (sig, entry_text(entry).to_lowercase());
-                }
-                cached.1.contains(&query)
+                let lowered = match cache.entry(k.clone()) {
+                    std::collections::hash_map::Entry::Occupied(mut slot) => {
+                        if slot.get().0 != sig {
+                            *slot.get_mut() = (sig, entry_text(entry).to_lowercase());
+                        }
+                        slot.into_mut()
+                    }
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        slot.insert((sig, entry_text(entry).to_lowercase()))
+                    }
+                };
+                lowered.1.contains(&query)
             })
         };
         let key = match t.row(index) {
@@ -100,6 +107,9 @@ fn matches(
         if let Some(key) = key {
             found.push((index, key.clone()))
         }
+    }
+    if cache.len() > t.len().saturating_mul(2).saturating_add(64) {
+        cache.retain(|k, _| t.entry(k).is_some());
     }
     found
 }

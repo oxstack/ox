@@ -58,10 +58,21 @@ pub(super) struct FilePreview {
     local_exists: bool,
     state: LoadState,
     rendered_text: SharedString,
+    line_ranges: Vec<(usize, usize)>,
     view_mode: ViewMode,
     window_start: usize,
     window_len: usize,
     _task: Option<Task<()>>,
+}
+
+fn compute_line_ranges(text: &str) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let base = text.as_ptr() as usize;
+    for line in text.lines() {
+        let start = line.as_ptr() as usize - base;
+        ranges.push((start, start + line.len()));
+    }
+    ranges
 }
 
 /// Decode once on the existing reader task. A preview owns its texture so
@@ -93,10 +104,11 @@ impl FilePreview {
             self.link.line = None;
             self.link.path = file.path.clone();
         }
-        let total_lines = file
+        let line_ranges = file
             .content
             .as_deref()
-            .map_or(0, |text| text.lines().count());
+            .map_or_else(Vec::new, compute_line_ranges);
+        let total_lines = line_ranges.len();
         let (start, end) = preview_window(total_lines, self.link.line.as_ref(), PAGE_LINES);
         self.resolved_path = file.path.clone();
         self.view_mode = if !file.is_directory
@@ -110,6 +122,7 @@ impl FilePreview {
         };
         self.window_start = start;
         self.window_len = end.saturating_sub(start).max(PAGE_LINES);
+        self.line_ranges = line_ranges;
         self.rendered_text = file
             .content
             .as_deref()
@@ -376,6 +389,7 @@ impl Workbench {
                     local_exists: true,
                     state: LoadState::Loading,
                     rendered_text: SharedString::default(),
+                    line_ranges: Vec::new(),
                     view_mode: ViewMode::Source,
                     window_start: 0,
                     window_len: PAGE_LINES,
@@ -395,6 +409,7 @@ impl Workbench {
                 local_exists: false,
                 state: LoadState::Error("File not found on this host.".into()),
                 rendered_text: SharedString::default(),
+                line_ranges: Vec::new(),
                 view_mode: ViewMode::Source,
                 window_start: 0,
                 window_len: PAGE_LINES,
@@ -423,6 +438,7 @@ impl Workbench {
             local_exists: false,
             state: LoadState::Loading,
             rendered_text: SharedString::default(),
+            line_ranges: Vec::new(),
             view_mode: ViewMode::Source,
             window_start: 0,
             window_len: PAGE_LINES,
@@ -853,8 +869,7 @@ impl Workbench {
             }
             LoadState::Loaded(file) => {
                 let text = file.content.as_deref().unwrap_or("");
-                let all_lines: Vec<&str> = text.lines().collect();
-                let total_lines = all_lines.len();
+                let total_lines = preview.line_ranges.len();
                 let start = preview.window_start.min(total_lines);
                 let end = (start + preview.window_len).min(total_lines);
                 let target_line = preview.link.line.as_ref();
@@ -871,14 +886,17 @@ impl Workbench {
                     .font_family(mono.clone())
                     .text_size(p.text(Step::Meta));
 
-                if all_lines.is_empty() {
+                if total_lines == 0 {
                     well = well.child(div().text_color(rgb(p.muted)).child(if file.is_directory {
                         "Empty folder."
                     } else {
                         "Empty file."
                     }));
                 } else {
-                    for (offset, line) in all_lines[start..end].iter().enumerate() {
+                    for (offset, &(line_start, line_end)) in
+                        preview.line_ranges[start..end].iter().enumerate()
+                    {
+                        let line = &text[line_start..line_end];
                         let line_no = start + offset + 1;
                         let highlighted = show_numbers
                             && target_line.is_some_and(|range| range.contains(line_no));
@@ -902,7 +920,7 @@ impl Workbench {
                                 .flex_1()
                                 .min_w_0()
                                 .text_color(rgb(p.fg))
-                                .child((*line).to_owned()),
+                                .child(line.to_owned()),
                         );
                         well = well.child(line_row);
                     }
@@ -969,14 +987,10 @@ impl Workbench {
             }
         };
 
-        let copy_content = match &preview.state {
-            LoadState::Loaded(file) => file
-                .content
-                .as_ref()
-                .filter(|content| !content.is_empty())
-                .cloned(),
-            _ => None,
-        };
+        let has_copy_content = matches!(
+            &preview.state,
+            LoadState::Loaded(file) if file.content.as_deref().is_some_and(|content| !content.is_empty())
+        );
         let content_copy_key = SharedString::from(format!("file-content:{}", preview.generation));
         let content_copied = crate::kit::copied_recently(&content_copy_key);
         let open_path =
@@ -1053,7 +1067,7 @@ impl Workbench {
                     crate::kit::mark_copied(path_key_for_click.clone(), cx);
                 },
             ))
-            .when_some(copy_content, |r, text| {
+            .when(has_copy_content, |r| {
                 let key = content_copy_key.clone();
                 r.child(button(
                     p,
@@ -1065,10 +1079,16 @@ impl Workbench {
                     },
                     false,
                     true,
-                    move |_, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-                        crate::kit::mark_copied(key.clone(), cx);
-                    },
+                    cx.listener(move |s, _, _, cx| {
+                        if let Some(preview) = &s.file_preview
+                            && let LoadState::Loaded(file) = &preview.state
+                            && let Some(text) = file.content.as_deref()
+                            && !text.is_empty()
+                        {
+                            cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+                            crate::kit::mark_copied(key.clone(), cx);
+                        }
+                    }),
                 ))
             });
 

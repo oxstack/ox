@@ -1030,16 +1030,27 @@ impl Host {
                             let mut page = groups.remove(&(runtime, api)).unwrap_or_default();
                             // A failed source must not erase previously visible histories.
                             if !errors.is_empty() {
+                                let seen: HashSet<_> = page
+                                    .iter()
+                                    .map(|r| {
+                                        (
+                                            r.row.cwd.clone(),
+                                            r.scope,
+                                            r.row.id.clone(),
+                                            r.available_route.clone(),
+                                        )
+                                    })
+                                    .collect();
                                 for saved in &s.discovery.rows {
                                     let belongs = saved.scope.runtime == runtime
                                         && api.is_none_or(|api| saved.scope.api == api);
                                     if belongs
-                                        && !page.iter().any(|r| {
-                                            r.row.cwd == saved.row.cwd
-                                                && r.scope == saved.scope
-                                                && r.row.id == saved.row.id
-                                                && r.available_route == saved.available_route
-                                        })
+                                        && !seen.contains(&(
+                                            saved.row.cwd.clone(),
+                                            saved.scope,
+                                            saved.row.id.clone(),
+                                            saved.available_route.clone(),
+                                        ))
                                     {
                                         page.push(saved.clone());
                                     }
