@@ -144,6 +144,19 @@ impl Views {
         self.resubscribe = None;
     }
 
+    /// The engine whose detail of `scope` the client holds.
+    pub fn detail_side(&self, scope: &Scope) -> Option<Slot> {
+        let side = self.details.get(scope).or_else(|| {
+            let canonical = crate::runtime::canonical_scope(scope.clone()).ok()?;
+            self.details.get(&canonical)
+        })?;
+        Some(if *side == 1 {
+            Slot::Secondary
+        } else {
+            Slot::Primary
+        })
+    }
+
     /// Take over a closed connection's numbering when `after` is one of its
     /// public cursors and the same engines serve. The engine cursors to resume
     /// each side from, `None` for a side that has to send a snapshot.

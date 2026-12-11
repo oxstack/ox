@@ -754,6 +754,9 @@ fn a_scope_detail_follows_the_engine_whose_detail_the_client_holds() {
     let socket = root.path().join("new.sock");
     let remote = engine(UnixListener::bind(&socket).unwrap(), hello());
     let pool = pool(root.path(), Some(backend(&socket, Slot::Secondary)));
+    for dir in ["both", "old"] {
+        std::fs::create_dir(root.path().join(dir)).unwrap();
+    }
     let both = scope(&root.path().join("both"));
     let old = scope(&root.path().join("old"));
     let state = |scope: &Scope, detail: &str| ScopeState {
@@ -843,4 +846,17 @@ fn a_scope_detail_follows_the_engine_whose_detail_the_client_holds() {
             ),
         ]
     );
+    // Palette search results arrive in that detail, so the search goes there too.
+    use ox_desk_core::actions::Action;
+    send(
+        &mut c.public,
+        &act("old", &old, Action::PaletteSearch("model".into())),
+    );
+    assert_eq!(line(&mut c.local)["id"], "old");
+    send(
+        &mut c.public,
+        &act("both", &both, Action::PaletteSearch("model".into())),
+    );
+    let (asked, _) = remote.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(asked["id"], "both");
 }

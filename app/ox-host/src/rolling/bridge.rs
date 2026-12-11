@@ -638,11 +638,20 @@ pub(super) fn route(
         _ => (),
     }
     // While the second engine is unreachable, a new conversation starts here.
-    let new = if connected {
+    let mut new = if connected {
         backend.admission
     } else {
         Slot::Primary
     };
+    // The palette, search results, notices and limits show in the scope detail
+    // the client holds, so a request for them goes to the engine that sent it.
+    if connected
+        && let Client::Act { scope, action, .. } = &*request
+        && matches!(ownership::target(action), Target::Scope)
+        && let Some(side) = views.detail_side(scope)
+    {
+        new = side;
+    }
     Ok(match owner(pool, new, request)?.unwrap_or(Slot::Primary) {
         Slot::Primary => Route::Local,
         Slot::Secondary if connected => Route::Remote,
@@ -811,8 +820,7 @@ fn destination(
     }
     let preferred = match ownership::target(action) {
         Target::Draft => new,
-        // The palette, search results, notices and limits show in the scope detail
-        // of the engine where new conversations start.
+        // The engine whose scope detail the client holds; see `route`.
         Target::Scope => new,
         Target::Move(operation) => move_owner(pool, operation),
         Target::Host => Slot::Primary,
