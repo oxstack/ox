@@ -90,6 +90,7 @@ fn next_timeline_detail(
     t: &Transcript,
     prior: Option<&History>,
     previous: &mut Timeline,
+    synced_plan_turns: &std::collections::HashSet<&str>,
 ) -> (Value, Option<Value>) {
     let stamp = t.reviews.stamp();
     if previous.synced.reviews == 0 {
@@ -103,7 +104,8 @@ fn next_timeline_detail(
     let mut reviews = previous.detail["reviews"].take();
     let reviews_patch = if prev_stamp != stamp {
         previous.synced.reviews = stamp;
-        t.reviews.diff_since(prev_stamp, &mut reviews)
+        t.reviews
+            .diff_since_with_synced_plans(prev_stamp, &mut reviews, synced_plan_turns)
     } else {
         None
     };
@@ -346,6 +348,27 @@ struct ComposerSchema {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     goal_choices: Vec<(String, String)>,
 }
+pub(super) struct CachedCommands {
+    caps: crate::slash::Capabilities,
+    value: Value,
+}
+
+fn capabilities_ptr_eq(a: &crate::slash::Capabilities, b: &crate::slash::Capabilities) -> bool {
+    std::sync::Arc::ptr_eq(&a.methods, &b.methods)
+        && match (&a.session_commands, &b.session_commands) {
+            (Some(x), Some(y)) => std::sync::Arc::ptr_eq(x, y),
+            (None, None) => true,
+            _ => false,
+        }
+        && std::sync::Arc::ptr_eq(&a.models, &b.models)
+        && std::sync::Arc::ptr_eq(&a.catalog, &b.catalog)
+        && a.goals == b.goals
+        && a.speed == b.speed
+        && a.model == b.model
+        && a.tier == b.tier
+        && a.provider == b.provider
+}
+
 fn composer_schema(caps: crate::slash::Capabilities) -> ComposerSchema {
     let choices = crate::slash::completions("/", &caps);
     let goal_choices = if caps.supports_goal() {
@@ -449,7 +472,7 @@ impl Store {
         }
         caps
     }
-    fn host_detail(&self) -> Value {
+    fn host_detail_without_commands(&self) -> Value {
         let closed = match self.state() {
             Connection::Closed(e) => Some(e),
             _ => None,
@@ -457,9 +480,27 @@ impl Store {
         json!({"provider":self.profile.provider,"selected":self.selected(),"error":closed,"notice":self.notice(),
            "starting_default":self.host_start,
            "next_access":self.next_access(),"applied_draft_access":self.applied_access(None),"default_options":self.options(None),"schema":self.has_command_schema(),"loading_commands":self.commands_loading(),
-           "commands":composer_schema(self.command_caps(None)),"usage":self.usage,"archived":self.archived_threads(),"mention":self.mention,
+           "commands":null,"usage":self.usage,"archived":self.archived_threads(),"mention":self.mention,
            "palette_query":self.palette_query(),"palette_more":self.palette_has_more(),"palette_error":self.palette_search_error(),"palette_rows":self.palette_rows(),
            "more":self.has_more(),"next_sending":self.sending(None),"author":self.runtime_name(),"access_choices":crate::runtime::Access::choices(self.profile.route.runtime)})
+    }
+    fn with_cached_scope_commands<R>(&self, f: impl FnOnce(&Value) -> R) -> R {
+        let caps = self.command_caps(None);
+        let mut cache = self.commands_cache.lock().unwrap();
+        let entry = match cache.as_ref() {
+            Some(cached) if capabilities_ptr_eq(&cached.caps, &caps) => cached,
+            _ => {
+                let value =
+                    serde_json::to_value(composer_schema(caps.clone())).unwrap_or(Value::Null);
+                cache.insert(CachedCommands { caps, value })
+            }
+        };
+        f(&entry.value)
+    }
+    fn host_detail(&self) -> Value {
+        let mut detail = self.host_detail_without_commands();
+        detail["commands"] = self.with_cached_scope_commands(Clone::clone);
+        detail
     }
     fn host_asks(&self) -> Vec<AskView> {
         self.asks()
@@ -726,12 +767,35 @@ impl Store {
         mut decorate: impl FnMut(&mut SessionView) -> Result<(), E>,
     ) -> Result<Vec<Change>, E> {
         let mut out = Vec::new();
+        let mut ask_dirty_threads: Vec<String> = Vec::new();
         let scopes_changed = changed.surfaces() != 0;
         if scopes_changed {
-            let detail = self.host_detail();
+            let mut detail = self.host_detail_without_commands();
+            let prev_commands = state.detail["commands"].take();
+            let (next_commands, commands_patch) = self.with_cached_scope_commands(|cached| {
+                if prev_commands == *cached {
+                    (prev_commands, None)
+                } else {
+                    let diff = patch::diff(&prev_commands, cached);
+                    (cached.clone(), diff)
+                }
+            });
             let capabilities = self.scope_caps();
             let connection = self.scope_status();
-            let patch = patch::diff(&state.detail, &detail);
+            let mut patch = patch::diff(&state.detail, &detail);
+            if let Some(commands_patch) = commands_patch {
+                match patch.as_mut().and_then(Value::as_object_mut) {
+                    Some(map) => {
+                        map.insert("commands".into(), commands_patch);
+                    }
+                    None => {
+                        let mut map = serde_json::Map::new();
+                        map.insert("commands".into(), commands_patch);
+                        patch = Some(Value::Object(map));
+                    }
+                }
+            }
+            detail["commands"] = next_commands;
             if patch.is_some()
                 || connection != state.connection
                 || capabilities != state.capabilities
@@ -744,6 +808,8 @@ impl Store {
                     connection,
                     capabilities,
                 });
+            } else {
+                state.detail["commands"] = detail["commands"].take();
             }
             let asks = self.host_asks();
             if asks.len() != state.asks.len()
@@ -758,6 +824,13 @@ impl Store {
                         || a.changes != b.changes
                 })
             {
+                for ask in state.asks.iter().chain(&asks) {
+                    if let Some(thread) = ask.thread.as_ref()
+                        && !ask_dirty_threads.iter().any(|t| t == thread)
+                    {
+                        ask_dirty_threads.push(thread.clone());
+                    }
+                }
                 for ask in &asks {
                     if !state.asks.iter().any(|a| a.id == ask.id)
                         && let Some(thread) = ask.thread.as_ref()
@@ -808,7 +881,17 @@ impl Store {
             state.synced.catalog = catalog_stamp;
             state.synced.unpublished = unpublished_stamp;
         } else {
-            for id in changed.dirty_catalog_rows() {
+            let mut single_rows: Vec<&str> = changed
+                .dirty_catalog_rows()
+                .iter()
+                .map(String::as_str)
+                .collect();
+            for id in &ask_dirty_threads {
+                if !single_rows.iter().any(|existing| existing == &id.as_str()) {
+                    single_rows.push(id.as_str());
+                }
+            }
+            for id in single_rows {
                 if self.move_writer_is_unpublished(id) {
                     continue;
                 }
@@ -849,6 +932,7 @@ impl Store {
             };
             if !refresh_sessions
                 && !changed.catalog_row_dirty(id)
+                && !ask_dirty_threads.iter().any(|t| t == id)
                 && (changed.session_row_dirty(id) || !state.transcripts.contains_key(id))
                 && let Some(row) = self.catalog_row(id)
                 && let Some((idx, _)) = find_projected_session(&self.catalog, &state.sessions, id)
@@ -893,22 +977,10 @@ impl Store {
                 t.items_read();
                 continue;
             }
-            let (detail, wire_detail) = next_timeline_detail(t, prior, previous);
-            if previous.detail["last_finished"] != detail["last_finished"]
-                && !detail["last_finished"].is_null()
-            {
-                out.extend(self.finish_note(id, t));
-            }
-            previous.detail = detail;
-            if let Some(wire_detail) = wire_detail {
-                out.push(Change::TimelineState {
-                    thread: id.clone(),
-                    detail: wire_detail,
-                });
-            }
             let prior_items = prior.map_or(0, |history| history.items.len());
             let mut items = Vec::new();
             let mut revised = Vec::new();
+            let mut item_changes = Vec::new();
             let listed = t.items_changed_since(previous.synced.items).filter(|_| {
                 previous.synced.prior == prior_items && previous.items.len() >= prior_items
             });
@@ -927,7 +999,7 @@ impl Store {
                         .rfind(|old| old.turn == k.turn && old.id == k.item)
                     {
                         Some(old) if old.revision != entry.revision => {
-                            update_item(id, old, k, entry, &mut out, &mut revised)
+                            update_item(id, old, k, entry, &mut item_changes, &mut revised)
                         }
                         Some(_) => (),
                         None => {
@@ -937,58 +1009,96 @@ impl Store {
                         }
                     }
                 }
-                push_items(&mut out, id, revised, items, previous);
-                continue;
-            }
-            let mut count = prior_items;
-            let mut reset = false;
-            // A page of earlier history puts new items in front of the ones already
-            // sent. Send that page alone; the items after it are compared below.
-            // A client puts such a page in front of everything it holds, which is
-            // the wrong place after a moved thread's archived source history.
-            let earlier = if prior_items == 0 {
-                earlier_items(t, &previous.items)
+                push_items(&mut item_changes, id, revised, items, previous);
             } else {
-                Vec::new()
-            };
-            if !earlier.is_empty() {
-                previous.items.splice(0..0, earlier.iter().cloned());
-                out.push(Change::Earlier {
-                    thread: id.clone(),
-                    items: earlier,
-                });
-            }
-            for k in keys(t) {
-                let Some(entry) = t.entry(k) else {
-                    continue;
+                let mut count = prior_items;
+                let mut reset = false;
+                // A page of earlier history puts new items in front of the ones already
+                // sent. Send that page alone; the items after it are compared below.
+                // A client puts such a page in front of everything it holds, which is
+                // the wrong place after a moved thread's archived source history.
+                let earlier = if prior_items == 0 {
+                    earlier_items(t, &previous.items)
+                } else {
+                    Vec::new()
                 };
-                match previous.items.get_mut(count) {
-                    Some(old) if old.turn != k.turn || old.id != k.item => {
-                        reset = true;
-                        break;
-                    }
-                    Some(old) if old.revision != entry.revision => {
-                        update_item(id, old, k, entry, &mut out, &mut revised)
-                    }
-                    Some(_) => (),
-                    None => {
-                        let item = item_view(k, entry);
-                        previous.items.push(item.clone());
-                        items.push(item);
-                    }
+                if !earlier.is_empty() {
+                    previous.items.splice(0..0, earlier.iter().cloned());
+                    item_changes.push(Change::Earlier {
+                        thread: id.clone(),
+                        items: earlier,
+                    });
                 }
-                count += 1;
+                for k in keys(t) {
+                    let Some(entry) = t.entry(k) else {
+                        continue;
+                    };
+                    match previous.items.get_mut(count) {
+                        Some(old) if old.turn != k.turn || old.id != k.item => {
+                            reset = true;
+                            break;
+                        }
+                        Some(old) if old.revision != entry.revision => {
+                            update_item(id, old, k, entry, &mut item_changes, &mut revised)
+                        }
+                        Some(_) => (),
+                        None => {
+                            let item = item_view(k, entry);
+                            previous.items.push(item.clone());
+                            items.push(item);
+                        }
+                    }
+                    count += 1;
+                }
+                if reset || count < previous.items.len() {
+                    let timeline = timeline(t, prior);
+                    if previous.detail["last_finished"] != timeline.detail["last_finished"]
+                        && !timeline.detail["last_finished"].is_null()
+                    {
+                        out.extend(self.finish_note(id, t));
+                    }
+                    *previous = timeline.clone();
+                    out.push(Change::Transcript {
+                        thread: id.clone(),
+                        timeline,
+                    });
+                    continue;
+                }
+                push_items(&mut item_changes, id, revised, items, previous);
             }
-            if reset || count < previous.items.len() {
-                let timeline = timeline(t, prior);
-                *previous = timeline.clone();
-                out.push(Change::Transcript {
+            let mut synced_plan_turns: std::collections::HashSet<&str> =
+                std::collections::HashSet::new();
+            for change in &item_changes {
+                if let Change::Append {
+                    turn,
+                    target: AppendTarget::Plan,
+                    text,
+                    ..
+                } = change
+                    && t.reviews.sync_appended_plan_text(
+                        turn,
+                        text,
+                        &mut previous.detail["reviews"],
+                    )
+                {
+                    synced_plan_turns.insert(turn.as_str());
+                }
+            }
+            let (detail, wire_detail) =
+                next_timeline_detail(t, prior, previous, &synced_plan_turns);
+            if previous.detail["last_finished"] != detail["last_finished"]
+                && !detail["last_finished"].is_null()
+            {
+                out.extend(self.finish_note(id, t));
+            }
+            previous.detail = detail;
+            if let Some(wire_detail) = wire_detail {
+                out.push(Change::TimelineState {
                     thread: id.clone(),
-                    timeline,
+                    detail: wire_detail,
                 });
-            } else {
-                push_items(&mut out, id, revised, items, previous);
             }
+            out.extend(item_changes);
         }
         Ok(out)
     }
@@ -2439,10 +2549,11 @@ mod session_change_tests {
         );
         let plan_changes = project_lead(&mut store, &mut state);
         assert!(
-            plan_changes.iter().any(
-                |c| matches!(c, Change::Append { text, target: AppendTarget::Plan, .. } if text == "\n2. Fix")
+            matches!(
+                plan_changes.as_slice(),
+                [Change::Append { text, target: AppendTarget::Plan, .. }] if text == "\n2. Fix"
             ),
-            "{plan_changes:?}"
+            "subsequent plan deltas should emit only AppendTarget::Plan with no redundant TimelineState: {plan_changes:?}"
         );
         crate::store::replica::tests_support::apply(&mut client, plan_changes);
         assert_eq!(
@@ -2709,6 +2820,60 @@ mod session_change_tests {
             changes
                 .iter()
                 .any(|c| matches!(c, Change::Session { session } if session.id == "thread-new")),
+            "{changes:?}"
+        );
+
+        // 4. Adding and resolving an ask updates only the 1 affected thread in O(1).
+        store.changed = Changed::default();
+        store.asks.push(crate::asks::Ask {
+            reply_as_message: false,
+            elicit_fields: Vec::new(),
+            command: None,
+            id: crate::codex::frame::RequestId::Number(99),
+            thread: Some("thread-998".into()),
+            turn: None,
+            item: None,
+            title: "Run command".into(),
+            detail: String::new(),
+            questions: vec![],
+            decisions: vec![crate::asks::Decision::new("Allow once", json!({}))],
+            lock_screen: None,
+        });
+        store.changed.mark(Changed::ASK);
+        assert!(!store.changed.affects_all_sessions());
+        assert!(store.changed.affects_catalog());
+        decorate_calls = 0;
+        let changes = store
+            .host_project_rows(&store.changed, &mut state, |_| {
+                decorate_calls += 1;
+                Ok::<_, std::convert::Infallible>(())
+            })
+            .unwrap();
+        assert_eq!(
+            decorate_calls, 1,
+            "adding an ask must decorate only the affected row"
+        );
+        assert!(
+            changes.iter().any(|c| matches!(c, Change::Session { session } if session.id == "thread-998" && session.status == "needs_input")),
+            "{changes:?}"
+        );
+
+        store.changed = Changed::default();
+        store.asks.clear();
+        store.changed.mark(Changed::ASK);
+        decorate_calls = 0;
+        let changes = store
+            .host_project_rows(&store.changed, &mut state, |_| {
+                decorate_calls += 1;
+                Ok::<_, std::convert::Infallible>(())
+            })
+            .unwrap();
+        assert_eq!(
+            decorate_calls, 1,
+            "clearing an ask must decorate only the affected row"
+        );
+        assert!(
+            changes.iter().any(|c| matches!(c, Change::Session { session } if session.id == "thread-998" && session.status == "idle")),
             "{changes:?}"
         );
     }

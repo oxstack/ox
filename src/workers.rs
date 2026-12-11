@@ -407,13 +407,15 @@ fn recall_ceiling(local_only: Option<&str>, cap: Option<&str>) -> ox_memory::Sen
         .map_or(assumed, |cap| assumed.min(cap))
 }
 
+const MAX_STDIO_IN_FLIGHT: usize = 64;
+
 /// The OX host connects this server's stdio to an ACP gateway connection.
 pub(crate) async fn antigravity_stdio(home: &Path) -> Result<u8, RelayError> {
     if !crate::host_lifetime::hosted() || std::env::var_os("OX_HOST_HELPER_TOKEN").is_none() {
         return Err("Antigravity MCP requires an OX session host.".into());
     }
     crate::host_lifetime::supervise()?;
-    let service = Service::new(
+    let service = Arc::new(Service::new(
         None,
         crate::random_token()?,
         String::new(),
@@ -422,31 +424,59 @@ pub(crate) async fn antigravity_stdio(home: &Path) -> Result<u8, RelayError> {
         None,
         None,
         Tools::All,
-    )?;
+    )?);
+    serve_stdio(service, tokio::io::stdin(), tokio::io::stdout()).await
+}
+
+async fn serve_stdio<R, W>(service: Arc<Service>, input: R, output: W) -> Result<u8, RelayError>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
-    let mut input = BufReader::new(tokio::io::stdin());
-    let mut output = tokio::io::stdout();
+    let mut input = BufReader::new(input);
+    let output = Arc::new(tokio::sync::Mutex::new(output));
+    let permits = Arc::new(Semaphore::new(MAX_STDIO_IN_FLIGHT));
+    let mut tasks: tokio::task::JoinSet<Result<(), RelayError>> = tokio::task::JoinSet::new();
     let mut bytes = Vec::new();
     loop {
+        while let Some(finished) = tasks.try_join_next() {
+            finished.map_err(|e| format!("Antigravity MCP task failed: {e}"))??;
+        }
         bytes.clear();
         let count = (&mut input)
             .take(MAX_CALL_BYTES as u64 + 1)
             .read_until(b'\n', &mut bytes)
             .await?;
         if count == 0 {
+            while let Some(finished) = tasks.join_next().await {
+                finished.map_err(|e| format!("Antigravity MCP task failed: {e}"))??;
+            }
             return Ok(0);
         }
         if count > MAX_CALL_BYTES {
             return Err("Antigravity MCP input exceeded the frame limit.".into());
         }
-        let reply = service.rpc(&bytes, None).await;
-        if reply.status() != StatusCode::ACCEPTED {
-            let body = reply.into_body().collect().await?.to_bytes();
-            output.write_all(&body).await?;
-            output.write_all(b"\n").await?;
-            output.flush().await?;
-        }
+        let permit = Arc::clone(&permits)
+            .acquire_owned()
+            .await
+            .map_err(|_| "Antigravity MCP closed.")?;
+        let service = Arc::clone(&service);
+        let output = Arc::clone(&output);
+        let frame = bytes.clone();
+        tasks.spawn(async move {
+            let _permit = permit;
+            let reply = service.rpc(&frame, None).await;
+            if reply.status() != StatusCode::ACCEPTED {
+                let body = reply.into_body().collect().await?.to_bytes();
+                let mut out = output.lock().await;
+                out.write_all(&body).await?;
+                out.write_all(b"\n").await?;
+                out.flush().await?;
+            }
+            Ok(())
+        });
     }
 }
 
@@ -1207,25 +1237,34 @@ impl Service {
             let program = antigravity::executable().ok_or(
                 "Install the official Antigravity CLI (agy) on this host and run agy acp --login. Nothing was started.",
             )?;
-            let Ok(rows) = antigravity::models(&program, "").await else {
-                // If listing fails transiently, the ACP process still checks the pin before turn 1.
-                return Ok(());
-            };
-            let offered: Vec<&str> = rows
-                .iter()
-                .filter_map(|row| row["model"].as_str())
-                .collect();
-            let prefix = format!("{model}-");
-            if offered.is_empty()
-                || offered
-                    .iter()
-                    .any(|id| *id == model || id.starts_with(&prefix))
-            {
-                return Ok(());
+            let mut last_offered = Vec::new();
+            for refresh in [false, true] {
+                match antigravity::models(&self.home, &program, "", refresh).await {
+                    Ok(rows) => {
+                        let offered: Vec<String> = rows
+                            .iter()
+                            .filter_map(|row| row["model"].as_str().map(str::to_owned))
+                            .collect();
+                        let prefix = format!("{model}-");
+                        if offered.is_empty()
+                            || offered
+                                .iter()
+                                .any(|id| id == model || id.starts_with(&prefix))
+                        {
+                            return Ok(());
+                        }
+                        last_offered = offered;
+                    }
+                    Err(_) if !refresh => {}
+                    Err(_) => {
+                        // If listing fails transiently, the ACP process still checks the pin before turn 1.
+                        return Ok(());
+                    }
+                }
             }
             return Err(format!(
                 "This Antigravity account did not advertise {model}. Nothing was started. Choose one of: {}.",
-                offered.join(", ")
+                last_offered.join(", ")
             ));
         }
         if !crate::native::has_saved_account(ClientKind::Claude, &self.home) {
@@ -1410,10 +1449,12 @@ impl Service {
         let agy_installed = agy_program.is_some();
         let agy_fut = async {
             match agy_program.as_deref() {
-                Some(program) => match antigravity::models(program, &query).await {
-                    Ok(rows) => (rows, None),
-                    Err(error) => (Vec::new(), Some(error)),
-                },
+                Some(program) => {
+                    match antigravity::models(&self.home, program, &query, false).await {
+                        Ok(rows) => (rows, None),
+                        Err(error) => (Vec::new(), Some(error)),
+                    }
+                }
                 None => (
                     Vec::new(),
                     Some("Antigravity CLI is not installed on this host.".into()),
@@ -2767,6 +2808,91 @@ mod tests {
             "worker_secrets must not trigger network /models discovery"
         );
         assert!(service.app.get().is_none());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn serve_stdio_handles_concurrent_requests_without_head_of_line_blocking() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let home = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let started_srv = Arc::clone(&started);
+        let release_srv = Arc::clone(&release);
+        let server = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await;
+                started_srv.notify_one();
+                release_srv.notified().await;
+                let body = r#"{"data":[{"id":"demo-model"}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+        let config = format!(
+            "[providers.mock]\nbase_url = \"http://{addr}/v1\"\nmodels_url = \"http://{addr}/v1/models\"\nwire = \"chat_completions\"\nenv_key = \"OX_TEST_STDIO_CONC_KEY\"\n"
+        );
+        std::fs::write(CodeoxConfig::path(home.path()), config).unwrap();
+        let _guard = EnvGuard::set("OX_TEST_STDIO_CONC_KEY", "sk-stdio-conc-1234").await;
+        let service = Arc::new(
+            Service::new(
+                None,
+                "tok".into(),
+                "http://127.0.0.1:1".into(),
+                home.path(),
+                home.path().to_path_buf(),
+                None,
+                None,
+                Tools::All,
+            )
+            .unwrap(),
+        );
+
+        let (mut client_in, server_in) = tokio::io::duplex(8192);
+        let (server_out, client_out) = tokio::io::duplex(8192);
+        let serve_task = tokio::spawn(serve_stdio(service, server_in, server_out));
+
+        // Send a slow request (triggers blocked /v1/models fetch) first, then a fast ping.
+        let slow = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_ox_models","arguments":{}}}"#;
+        let fast = r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#;
+        client_in.write_all(slow.as_bytes()).await.unwrap();
+        client_in.write_all(b"\n").await.unwrap();
+        client_in.flush().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), started.notified())
+            .await
+            .expect("slow request should reach mock server");
+
+        client_in.write_all(fast.as_bytes()).await.unwrap();
+        client_in.write_all(b"\n").await.unwrap();
+        client_in.flush().await.unwrap();
+
+        let mut reader = BufReader::new(client_out);
+        let mut first_line = String::new();
+        tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut first_line))
+            .await
+            .expect("fast ping must not be blocked behind slow request")
+            .unwrap();
+        let first_json: Value = serde_json::from_str(&first_line).unwrap();
+        assert_eq!(first_json["id"], 2);
+
+        // Now release the slow request and close stdin; server should emit id=1 and exit cleanly.
+        release.notify_one();
+        drop(client_in);
+        let mut second_line = String::new();
+        tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut second_line))
+            .await
+            .expect("slow request should finish after release")
+            .unwrap();
+        let second_json: Value = serde_json::from_str(&second_line).unwrap();
+        assert_eq!(second_json["id"], 1);
+        assert_eq!(serve_task.await.unwrap().unwrap(), 0);
         server.abort();
     }
 

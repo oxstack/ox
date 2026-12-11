@@ -931,18 +931,34 @@ impl Transcript {
                 self.observe_delta(turn, id, DeltaTarget::Summary(index), text);
             }
             AppendTarget::Plan => {
-                let entry = self.live_entry(key.clone(), || Item::Plan {
-                    text: String::new(),
-                });
-                if let Item::Plan { text: body } = &mut entry.item {
-                    body.push_str(&text);
-                    let synced = body.clone();
-                    if self
-                        .reviews
-                        .get(&turn)
-                        .is_none_or(|review| review.plan_text != synced)
-                    {
-                        self.reviews.turn(&turn, false).plan_text = synced;
+                let (prev_len, next_len) = {
+                    let entry = self.live_entry(key.clone(), || Item::Plan {
+                        text: String::new(),
+                    });
+                    if let Item::Plan { text: body } = &mut entry.item {
+                        let prev_len = body.len();
+                        body.push_str(&text);
+                        (Some(prev_len), body.len())
+                    } else {
+                        (None, 0)
+                    }
+                };
+                if let Some(prev_len) = prev_len {
+                    match self.reviews.get(&turn) {
+                        Some(review) if review.plan_text.len() == prev_len => {
+                            self.reviews.turn(&turn, false).plan_text.push_str(&text);
+                        }
+                        Some(review)
+                            if review.plan_text.len() == next_len
+                                && review.plan_text.ends_with(&text) => {}
+                        _ => {
+                            if let Some(Item::Plan { text: body }) =
+                                self.entries.get(&key).map(|e| &e.item)
+                            {
+                                let synced = body.clone();
+                                self.reviews.turn(&turn, false).plan_text = synced;
+                            }
+                        }
                     }
                 }
             }
