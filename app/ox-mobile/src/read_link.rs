@@ -458,6 +458,29 @@ impl<H> Pool<H> {
         }
     }
 
+    /// Drop `key`'s cached link when `should_retire` matches its handshake,
+    /// without closing the socket: active borrowers finish their reads and the
+    /// last `Arc<ReadLink<H>>` drop closes it.
+    pub(crate) fn retire_if(&self, key: &str, should_retire: impl FnOnce(&H) -> bool) {
+        let slot = self
+            .slots
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|slots| slots.get(key))
+            .cloned();
+        if let Some(slot) = slot {
+            let mut state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state
+                .link
+                .as_ref()
+                .is_some_and(|link| should_retire(&link.hello))
+            {
+                state.link = None;
+            }
+        }
+    }
+
     /// Close `key`'s link, as when its pairing is removed.
     pub(crate) fn close(&self, key: &str) {
         let slot = self
@@ -929,5 +952,55 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         }
         assert!(started.elapsed() >= Duration::from_millis(150));
+    }
+
+    #[test]
+    fn retire_if_lets_active_reads_finish_and_refreshes_next_read() {
+        let pool = Pool::<usize>::new();
+        let opened = AtomicUsize::new(0);
+        let open = || {
+            let generation = opened.fetch_add(1, Ordering::Relaxed) + 1;
+            let delay = if generation == 1 {
+                Duration::from_millis(250)
+            } else {
+                Duration::ZERO
+            };
+            let (socket, input) = host(delay);
+            ReadLink::start(socket, input, generation)
+        };
+        // Warm slot with generation 1.
+        let first_gen = pool
+            .with("host", true, open, |link| {
+                list(link, "warm")?;
+                Ok(link.hello)
+            })
+            .unwrap();
+        assert_eq!(first_gen, 1);
+
+        // Non-matching predicate keeps generation 1 in the pool.
+        pool.retire_if("host", |generation| *generation != 1);
+
+        thread::scope(|scope| {
+            let in_flight = scope.spawn(|| {
+                pool.with("host", false, open, |link| {
+                    let answer = list(link, "in-flight")?;
+                    Ok((link.hello, answer))
+                })
+            });
+            thread::sleep(Duration::from_millis(75));
+            // Retire generation 1 while the slow read is still active.
+            pool.retire_if("host", |generation| *generation == 1);
+            // A subsequent read opens generation 2 without aborting generation 1.
+            let fresh_gen = pool
+                .with("host", false, open, |link| {
+                    list(link, "fresh")?;
+                    Ok(link.hello)
+                })
+                .unwrap();
+            assert_eq!(fresh_gen, 2);
+            // The in-flight read on generation 1 still completes cleanly.
+            assert_eq!(in_flight.join().unwrap().unwrap(), (1, "in-flight".into()));
+        });
+        assert_eq!(opened.load(Ordering::Relaxed), 2);
     }
 }

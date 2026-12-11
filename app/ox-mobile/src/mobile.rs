@@ -14124,11 +14124,14 @@ impl Mobile {
                         .into_any_element()
                 }
                 Item::Reasoning { summary } => {
-                    let body = reasoning_parts(summary).collect::<Vec<_>>().join("\n\n");
-                    let md = self.conversation_markdown(
+                    let md = self.conversation_markdown_with(
                         key,
                         entry.revision,
-                        &body,
+                        || {
+                            std::borrow::Cow::Owned(
+                                reasoning_parts(summary).collect::<Vec<_>>().join("\n\n"),
+                            )
+                        },
                         link_app,
                         link_cwd,
                         layout,
@@ -15249,24 +15252,59 @@ impl Mobile {
         layout: MarkdownLayout,
         cx: &mut App,
     ) -> TextView {
+        self.conversation_markdown_with(
+            key,
+            revision,
+            || std::borrow::Cow::Borrowed(text),
+            app,
+            cwd,
+            layout,
+            cx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn conversation_markdown_with<'a>(
+        &self,
+        key: &ItemKey,
+        revision: u64,
+        text: impl FnOnce() -> std::borrow::Cow<'a, str>,
+        app: WeakEntity<Self>,
+        cwd: PathBuf,
+        layout: MarkdownLayout,
+        cx: &mut App,
+    ) -> TextView {
         let style = StyleKey {
             dark: cx.theme().is_dark(),
             font_bits: f32::from(cx.theme().font_size).to_bits(),
         };
         let existing = self.markdown_cache.borrow_mut().take(style, key);
-        let mut cached = existing.unwrap_or_else(|| CachedMarkdown {
-            key: key.clone(),
-            revision,
-            scrollable: false,
-            state: cx.new(|cx| TextViewState::markdown(text, cx)),
-        });
-        if cached.revision != revision {
-            cached
-                .state
-                .update(cx, |state, cx| state.set_text(text, cx));
-            cached.revision = revision;
-        }
-        let scrollable = MarkdownCache::<Entity<TextViewState>>::should_scroll(text.len());
+        let (mut cached, scrollable) = match existing {
+            Some(cached) if cached.revision == revision => {
+                let scrollable = cached.scrollable;
+                (cached, scrollable)
+            }
+            existing => {
+                let text = text();
+                let scrollable = MarkdownCache::<Entity<TextViewState>>::should_scroll(text.len());
+                let cached = match existing {
+                    Some(mut cached) => {
+                        cached
+                            .state
+                            .update(cx, |state, cx| state.set_text(text.as_ref(), cx));
+                        cached.revision = revision;
+                        cached
+                    }
+                    None => CachedMarkdown {
+                        key: key.clone(),
+                        revision,
+                        scrollable: false,
+                        state: cx.new(|cx| TextViewState::markdown(text.as_ref(), cx)),
+                    },
+                };
+                (cached, scrollable)
+            }
+        };
         if scrollable && !cached.scrollable && layout.following_tail {
             cached
                 .state

@@ -848,20 +848,41 @@ fn read_project<T>(
     project: &std::path::Path,
     run: impl Fn(&read_link::ReadLink<Hello>) -> io::Result<T>,
 ) -> io::Result<T> {
-    let listed = read(client, true, |link| {
-        Ok(link
+    if let Some(result) = read(client, true, |link| {
+        if link
             .hello
             .directory
             .projects
             .iter()
-            .any(|known| known == project))
-    })?;
-    if listed {
-        return read(client, true, run);
+            .any(|known| known == project)
+        {
+            run(link).map(Some)
+        } else {
+            Ok(None)
+        }
+    })? {
+        return Ok(result);
     }
     let once = open_read_link(client)?;
+    let now_listed = once
+        .hello
+        .directory
+        .projects
+        .iter()
+        .any(|known| known == project);
     let result = run(&once);
     once.close();
+    if now_listed {
+        // The host now lists this project, so retire any cached link whose
+        // handshake predates it without aborting active borrowers.
+        READ_LINKS.retire_if(client.local_pairing_id(), |hello| {
+            !hello
+                .directory
+                .projects
+                .iter()
+                .any(|known| known == project)
+        });
+    }
     result
 }
 
@@ -2224,17 +2245,23 @@ fn handoff_call(
         ));
     }
     let timeout = if key == "history" { 60 } else { 300 };
+    let mut deadline = Some(Instant::now() + Duration::from_secs(timeout));
     link.socket
         .set_read_timeout(Some(Duration::from_secs(timeout)))?;
     write_frame(&mut link.socket, &request)?;
     loop {
-        match read_frame(&mut link.input)? {
+        let frame = match deadline {
+            Some(until) => read_frame_until(link, until)?,
+            None => read_frame(&mut link.input)?,
+        };
+        match frame {
             Server::WorkerReply {
                 id,
                 result: Some(result),
                 ..
             } if id == key => {
                 if key == "receive-handoff" && result["awaiting_approval"] == true {
+                    deadline = None;
                     link.socket.set_read_timeout(None)?;
                     on_approval();
                 } else {
