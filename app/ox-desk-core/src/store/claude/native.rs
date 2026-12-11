@@ -133,6 +133,15 @@ impl Store {
                 continue;
             }
             let Ok(raw) = stock_id(key) else { continue };
+            if processes.contains(raw) {
+                found.insert(key.clone());
+                continue;
+            }
+            // When the client's process registry is authoritative, journal age
+            // is never consulted, so skip per-session `stat()` calls entirely.
+            if registry {
+                continue;
+            }
             // A recent write means "someone else" when the journal's last row came from a
             // client other than OX's headless one. OX's own earlier runs (before an
             // upgrade) left `sdk-cli` on the last row. A session OX drove in this run is
@@ -152,15 +161,14 @@ impl Store {
                 .get(key)
                 .and_then(|s| s.viewer.as_ref())
                 .and_then(|v| v.last_child_write);
-            let fresh = !registry
-                && moved_since_ox
+            let fresh = moved_since_ox
                 && (modified.is_some_and(|m| live::is_fresh(m, now))
                     || child_write.is_some_and(|m| live::is_fresh(m, now)))
                 && profiles
                     .last_entrypoint(&self.profile.project, raw, origin)
                     .as_deref()
                     != Some(live::HEADLESS_ENTRYPOINT);
-            if fresh || processes.contains(raw) {
+            if fresh {
                 found.insert(key.clone());
             }
         }

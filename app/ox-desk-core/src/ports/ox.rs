@@ -6,11 +6,12 @@ use crate::settings_protocol::{
 use serde::de::DeserializeOwned;
 use std::{
     collections::{BTreeSet, HashMap},
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     io::{Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::{Duration, Instant},
+    sync::{Mutex, OnceLock},
+    time::{Duration, Instant, SystemTime},
 };
 
 const LOCAL_SETTINGS_TIMEOUT: Duration = Duration::from_secs(15);
@@ -41,7 +42,25 @@ pub fn request_ref<T: DeserializeOwned>(
     path: &OsStr,
     request: &Request,
 ) -> Result<T, String> {
-    request_ref_with_timeout(ox, path, request, request_timeout(request))
+    let result = request_ref_with_timeout(ox, path, request, request_timeout(request));
+    if result.is_ok() && !is_read_only_request(request) {
+        invalidate_credential_env_keys_cache();
+    }
+    result
+}
+
+fn is_read_only_request(request: &Request) -> bool {
+    matches!(
+        request,
+        Request::ReadRows
+            | Request::Models
+            | Request::ProviderModels { .. }
+            | Request::DiscoverProviderModels { .. }
+            | Request::ProbeProvider { .. }
+            | Request::TestProvider { .. }
+            | Request::ModelContexts
+            | Request::ModelEfforts
+    )
 }
 fn request_ref_with_timeout<T: DeserializeOwned>(
     ox: &Path,
@@ -181,12 +200,85 @@ pub fn model_efforts_from_snapshot(settings: &Snapshot) -> HashMap<String, Model
     out
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct CredentialKeysFingerprint {
+    ox: PathBuf,
+    path: OsString,
+    ox_meta: Option<(u64, Option<SystemTime>)>,
+    codex_home: Option<OsString>,
+    home: Option<OsString>,
+    config_files: [Option<(u64, Option<SystemTime>)>; 3],
+}
+
+fn file_stamp(path: &Path) -> Option<(u64, Option<SystemTime>)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()))
+}
+
+fn credential_keys_fingerprint(ox: &Path, path: &OsStr) -> CredentialKeysFingerprint {
+    let codex_home = std::env::var_os("CODEX_HOME");
+    let home = std::env::var_os("HOME");
+    let dir = codex_home
+        .as_ref()
+        .map(PathBuf::from)
+        .or_else(|| home.as_ref().map(|h| PathBuf::from(h).join(".codex")));
+    let config_files = match dir {
+        Some(dir) => [
+            file_stamp(&dir.join("codeox.toml")),
+            file_stamp(&dir.join("config.toml")),
+            file_stamp(&dir.join("ox-keys.json")),
+        ],
+        None => [None, None, None],
+    };
+    CredentialKeysFingerprint {
+        ox: ox.to_path_buf(),
+        path: path.to_os_string(),
+        ox_meta: file_stamp(ox),
+        codex_home,
+        home,
+        config_files,
+    }
+}
+
+type CredentialKeysCache = Option<(CredentialKeysFingerprint, Instant, Vec<String>)>;
+
+const CREDENTIAL_KEYS_TTL: Duration = Duration::from_secs(30);
+
+static CREDENTIAL_KEYS_CACHE: OnceLock<Mutex<CredentialKeysCache>> = OnceLock::new();
+
+fn credential_keys_cache() -> &'static Mutex<CredentialKeysCache> {
+    CREDENTIAL_KEYS_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn invalidate_credential_env_keys_cache() {
+    if let Ok(mut guard) = credential_keys_cache().lock() {
+        *guard = None;
+    }
+}
+
 /// Every credential environment variable name OX manages (saved keys, provider
 /// `env_key`s, search `env_key`, and legacy `env_key`), obtained via the typed
 /// OX settings port rather than opening Codex-owned files directly.
+///
+/// Results are cached in memory for a short window and invalidated immediately
+/// when `ox`, `PATH`, `CODEX_HOME`/`HOME` config files change, or any mutating
+/// settings request succeeds, avoiding spawning `ox --ox-desktop-settings-v1`
+/// on every Antigravity session open/resume/fork.
 pub fn managed_credential_env_keys(ox: &Path, path: &OsStr) -> Result<Vec<String>, String> {
+    let fingerprint = credential_keys_fingerprint(ox, path);
+    if let Ok(guard) = credential_keys_cache().lock()
+        && let Some((cached_fp, cached_at, cached_keys)) = guard.as_ref()
+        && cached_at.elapsed() < CREDENTIAL_KEYS_TTL
+        && cached_fp == &fingerprint
+    {
+        return Ok(cached_keys.clone());
+    }
     let settings = snapshot(ox, path)?;
-    Ok(credential_env_keys_from_snapshot(&settings))
+    let keys = credential_env_keys_from_snapshot(&settings);
+    if let Ok(mut guard) = credential_keys_cache().lock() {
+        *guard = Some((fingerprint, Instant::now(), keys.clone()));
+    }
+    Ok(keys)
 }
 
 fn credential_env_keys_from_snapshot(settings: &Snapshot) -> Vec<String> {
@@ -305,5 +397,53 @@ mod tests {
             "stalled helper must be killed promptly, took {:?}",
             start.elapsed()
         );
+    }
+
+    #[test]
+    fn managed_credential_env_keys_caches_repeated_calls_and_invalidates_on_helper_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let ox = dir.path().join("counting-ox");
+        let count_file = dir.path().join("hits");
+        let payload = serde_json::to_string(&Snapshot {
+            version: VERSION,
+            credentials: vec![Credential {
+                name: "CACHED_KEY".into(),
+                scope: "s".into(),
+                saved: true,
+                environment: false,
+                configured: true,
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+        let payload_file = dir.path().join("snapshot.json");
+        std::fs::write(&payload_file, payload).unwrap();
+        let script = format!(
+            "#!/bin/sh\necho x >> \"{}\"\ncat >/dev/null\ncat \"{}\"\n",
+            count_file.display(),
+            payload_file.display(),
+        );
+        crate::executable::write(&ox, &script);
+        let path = OsStr::new("/usr/bin:/bin");
+
+        let first = managed_credential_env_keys(&ox, path).unwrap();
+        let second = managed_credential_env_keys(&ox, path).unwrap();
+        assert_eq!(first, vec!["CACHED_KEY"]);
+        assert_eq!(second, vec!["CACHED_KEY"]);
+        let hits = std::fs::read_to_string(&count_file)
+            .unwrap()
+            .lines()
+            .count();
+        assert_eq!(hits, 1, "second call should hit in-memory cache");
+
+        // Explicit invalidation forces a fresh helper invocation.
+        invalidate_credential_env_keys_cache();
+        let third = managed_credential_env_keys(&ox, path).unwrap();
+        assert_eq!(third, vec!["CACHED_KEY"]);
+        let hits = std::fs::read_to_string(&count_file)
+            .unwrap()
+            .lines()
+            .count();
+        assert_eq!(hits, 2, "invalidated cache must re-query helper");
     }
 }

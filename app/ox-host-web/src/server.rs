@@ -319,10 +319,23 @@ async fn read_request(stream: &mut BufReader<UnixStream>) -> io::Result<Request>
     }
     Ok(serde_json::from_slice(&bytes)?)
 }
+/// Run a synchronous `State` operation (typically involving `write_registry`
+/// fsyncs) on Tokio's blocking pool so the single-threaded remote reactor stays
+/// responsive to live iroh and HTTP streams.
+async fn run_state<T: Send + 'static>(
+    app: &App,
+    f: impl FnOnce(&mut State) -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
+    let state = Arc::clone(&app.state);
+    tokio::task::spawn_blocking(move || f(&mut state.lock().unwrap()))
+        .await
+        .map_err(|_| io::Error::other("Remote state task stopped"))?
+}
+
 /// Start answering on the host key and record its address.
 async fn start_iroh(app: &App) -> io::Result<iroh_serve::Listener> {
     let (origin, listener) = iroh_serve::start(app.clone()).await?;
-    let saved = app.state.lock().unwrap().set_iroh(Some(origin));
+    let saved = run_state(app, move |s| s.set_iroh(Some(origin))).await;
     if let Err(e) = saved {
         listener.stop().await;
         return Err(e);
@@ -343,33 +356,32 @@ async fn administer(
             ceiling,
             may_sync_memory,
             may_accept_moves,
-        } => app.state.lock().unwrap().edit_worker(
-            &id,
-            &before,
-            may_launch,
-            ceiling,
-            may_sync_memory,
-            may_accept_moves,
-        )?,
+        } => {
+            run_state(app, move |s| {
+                s.edit_worker(
+                    &id,
+                    &before,
+                    may_launch,
+                    ceiling,
+                    may_sync_memory,
+                    may_accept_moves,
+                )
+            })
+            .await?
+        }
         Request::RoutineAccess {
             id,
             before,
             enabled,
         } => {
-            app.state
-                .lock()
-                .unwrap()
-                .routine_access(&id, &before, enabled)?;
+            run_state(app, move |s| s.routine_access(&id, &before, enabled)).await?;
         }
         Request::CommandAccess {
             id,
             before,
             enabled,
         } => {
-            app.state
-                .lock()
-                .unwrap()
-                .command_access(&id, &before, enabled)?;
+            run_state(app, move |s| s.command_access(&id, &before, enabled)).await?;
             if !enabled {
                 app.shells.end_denied(&app.state);
             }
@@ -378,21 +390,27 @@ async fn administer(
             unreachable!("handled before remote access administration")
         }
         Request::HostProfile { edit } => {
-            let state = app.state.lock().unwrap();
-            let mut reply = state.reply(None);
-            reply.profile = Some(state.host_profile(edit)?);
-            return Ok(reply);
+            return run_state(app, move |s| {
+                let mut reply = s.reply(None);
+                reply.profile = Some(s.host_profile(edit)?);
+                Ok(reply)
+            })
+            .await;
         }
         Request::PushService { edit } => {
-            let state = app.state.lock().unwrap();
-            let mut reply = state.reply(None);
-            reply.push_service = Some(state.push_service(edit)?);
-            return Ok(reply);
+            return run_state(app, move |s| {
+                let mut reply = s.reply(None);
+                reply.push_service = Some(s.push_service(edit)?);
+                Ok(reply)
+            })
+            .await;
         }
         Request::Relay { edit } => {
             if let Some(edit) = edit {
                 let dir = app.state.lock().unwrap().dir().to_owned();
-                crate::relay::apply(&dir, edit)?;
+                tokio::task::spawn_blocking(move || crate::relay::apply(&dir, edit))
+                    .await
+                    .map_err(|_| io::Error::other("Relay settings task stopped"))??;
                 // The listener's relays and address record follow the
                 // setting without a restart, so paired devices stay connected.
                 crate::relay::wake();
@@ -406,15 +424,16 @@ async fn administer(
                     "Turn on remote access before opening a pairing window",
                 ));
             }
-            app.state.lock().unwrap().open_window()?;
+            run_state(app, |s| s.open_window()).await?;
         }
         Request::CloseWindow => app.state.lock().unwrap().close_window(),
-        Request::ApprovePending { id, terminal } => app
-            .state
-            .lock()
-            .unwrap()
-            .approve_pending_with_terminal(&id, terminal)
-            .ok_or_else(|| io::Error::other("That pairing request expired."))?,
+        Request::ApprovePending { id, terminal } => {
+            run_state(app, move |s| {
+                s.approve_pending_with_terminal(&id, terminal)
+                    .ok_or_else(|| io::Error::other("That pairing request expired."))
+            })
+            .await?;
+        }
         Request::DenyPending { id } => app.state.lock().unwrap().deny_pending(&id),
         Request::Iroh { enabled: true } => {
             if iroh.is_none() {
@@ -425,7 +444,7 @@ async fn administer(
             if let Some(active) = iroh.take() {
                 active.stop().await;
             }
-            app.state.lock().unwrap().set_iroh(None)?;
+            run_state(app, |s| s.set_iroh(None)).await?;
         }
         Request::Pair { .. }
         | Request::WorkerInvitation { .. }
@@ -446,28 +465,25 @@ async fn administer(
                 Request::HostInvitation { grants } => grants,
                 _ => crate::admin::WORKER_HOST,
             };
-            pairing = Some(app.state.lock().unwrap().invite(grants)?);
+            pairing = Some(run_state(app, move |s| s.invite(grants)).await?);
         }
         Request::TerminalGrant { id, enabled } => {
-            app.state.lock().unwrap().terminal_grant(&id, enabled)?
+            run_state(app, move |s| s.terminal_grant(&id, enabled)).await?
         }
         Request::ConfirmTerminalStart { enabled } => {
-            app.state
-                .lock()
-                .unwrap()
-                .set_confirm_terminal_start(enabled)?;
+            run_state(app, move |s| s.set_confirm_terminal_start(enabled)).await?;
         }
         Request::PairingExpiry { days } => {
-            app.state.lock().unwrap().set_inactive_expiry_days(days)?;
+            run_state(app, move |s| s.set_inactive_expiry_days(days)).await?;
         }
         Request::RenameDevice { id, label } => {
-            app.state.lock().unwrap().rename_device(&id, &label)?
+            run_state(app, move |s| s.rename_device(&id, &label)).await?
         }
         Request::DismissLegacyPairing { id } => {
-            app.state.lock().unwrap().dismiss_legacy_pairing(&id)?
+            run_state(app, move |s| s.dismiss_legacy_pairing(&id)).await?
         }
         Request::Revoke { id } => {
-            app.state.lock().unwrap().revoke(&id)?;
+            run_state(app, move |s| s.revoke(&id)).await?;
             app.shells.end_denied(&app.state);
         }
     }
