@@ -896,7 +896,7 @@ fn a_scope_detail_follows_the_engine_whose_detail_the_client_holds() {
 /// OpenCode keeps one controller per project partition: opening an OpenCode
 /// project during an update must leave the second engine nothing to hand over.
 #[test]
-fn an_opencode_project_stays_with_the_primary_during_an_update() {
+fn an_opencode_project_opened_during_an_update_stays_with_the_primary_and_the_takeover_completes() {
     use ox_desk_core::actions::Action;
     let root = tempfile::tempdir().unwrap();
     let socket = root.path().join("new.sock");
@@ -962,4 +962,115 @@ fn an_opencode_project_stays_with_the_primary_during_an_update() {
         remote.recv_timeout(Duration::from_millis(500)).is_err(),
         "the second engine opened an OpenCode route"
     );
+    // The primary holds the project's OpenCode partition and the second engine
+    // none, so the takeover has nothing to refuse.
+    let partition = root.path().join("opencode/key/state");
+    std::fs::create_dir_all(&partition).unwrap();
+    std::fs::write(partition.join("opencode.db"), "primary").unwrap();
+    let other = root.path().join(super::absorb::SECONDARY);
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(
+        other.join(crate::durable::LEDGER),
+        json!({"scopes": [{"scope": scope, "sessions": [], "pending": []}], "reserved": 4096})
+            .to_string(),
+    )
+    .unwrap();
+    super::absorb::check(root.path(), &other).unwrap();
+    super::absorb::merge(root.path(), &other).unwrap();
+    assert!(!other.join("opencode").exists());
+    assert_eq!(
+        std::fs::read_to_string(partition.join("opencode.db")).unwrap(),
+        "primary"
+    );
+}
+
+/// A merged client keeps its connection when the engines disagree, sees every
+/// engine's row updates, and a send to a known conversation leaves no record.
+#[test]
+fn a_merged_connection_survives_a_conflict_and_shows_every_row_update() {
+    use ox_desk_core::actions::Action;
+    let root = tempfile::tempdir().unwrap();
+    let socket = root.path().join("new.sock");
+    let remote = engine(UnixListener::bind(&socket).unwrap(), hello());
+    let pool = pool(root.path(), Some(backend(&socket, Slot::Secondary)));
+    let scope = scope(root.path());
+    let cursor = wire::Cursor {
+        epoch: "e".into(),
+        seq: 1,
+    };
+    let mut c = merged(pool.clone());
+    send(
+        &mut c.public,
+        &serde_json::to_value(Client::Subscribe {
+            scope: None,
+            after: None,
+            terminal: false,
+        })
+        .unwrap(),
+    );
+    let (_, mut writer) = remote.recv_timeout(Duration::from_secs(10)).unwrap();
+    line(&mut c.local);
+    let empty = serde_json::to_value(Server::Snapshot {
+        cursor: cursor.clone(),
+        scopes: vec![],
+    })
+    .unwrap();
+    send(&mut writer, &empty);
+    send(&mut c.local_writer, &empty);
+    assert_eq!(line(&mut c.reader)["type"], "snapshot");
+
+    // A send to a conversation the primary owns goes there with no new record.
+    pool.owners
+        .bind(&scope, "native", "known", Slot::Primary)
+        .unwrap();
+    send(
+        &mut c.public,
+        &act(
+            "again",
+            &scope,
+            Action::SendText(Some("known".into()), "more".into()),
+        ),
+    );
+    assert_eq!(line(&mut c.local)["id"], "again");
+    assert_eq!(pool.owners.owner(&scope, "request", "again").unwrap(), None);
+
+    // The second engine reports opening the primary's conversation: that request
+    // fails, and the connection stays.
+    send(
+        &mut writer,
+        &serde_json::to_value(Server::Opened {
+            id: "clash".into(),
+            scope: scope.clone(),
+            thread: "known".into(),
+        })
+        .unwrap(),
+    );
+    let error = line(&mut c.reader);
+    assert_eq!(error["type"], "error", "{error}");
+    assert_eq!(error["id"], "clash");
+
+    // A row update for a conversation no engine has claimed still shows.
+    let row = wire::SessionView {
+        id: "fresh".into(),
+        title: "fresh".into(),
+        parent: None,
+        status: "running".into(),
+        updated_at: 1,
+        capabilities: vec![],
+        detail: json!({}),
+    };
+    send(
+        &mut writer,
+        &serde_json::to_value(Server::Delta {
+            cursor: wire::Cursor {
+                epoch: "e".into(),
+                seq: 2,
+            },
+            scope: scope.clone(),
+            changes: vec![wire::Change::Session { session: row }],
+        })
+        .unwrap(),
+    );
+    let delta = line(&mut c.reader);
+    assert_eq!(delta["changes"][0]["session"]["id"], "fresh", "{delta}");
 }

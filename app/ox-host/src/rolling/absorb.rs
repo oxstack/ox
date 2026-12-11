@@ -283,6 +283,37 @@ mod tests {
                        "submitted": false, "announced": false}]},
                    "reserved": 8192}),
         );
+        // A YOLO request the second engine was asking.
+        let asking = ox_desk_core::origin::Origin {
+            linked: None,
+            relation: ox_desk_core::origin::Relation::Worker,
+            parent: ox_desk_core::origin::ParentRef {
+                project: "/b".into(),
+                scope: None,
+                session: Some("g2".into()),
+                runtime: None,
+            },
+            launch: "helper:test".into(),
+            by_operator: false,
+            runtime: ox_desk_core::runtime::Runtime::Codex,
+            route: ox_desk_core::runtime::Route::CODEX_SUBSCRIPTION,
+            mode: ox_desk_core::origin::WorkerMode::Session,
+            job_id: 41,
+            requested: ox_desk_core::origin::Ceiling::Read,
+            ceiling: ox_desk_core::origin::Ceiling::Read,
+            source: None,
+            started: None,
+            decided: None,
+            yolo: None,
+            handoff: None,
+            requested_model: None,
+            pinned_model: None,
+        };
+        let mut data: Value =
+            serde_json::from_str(&fs::read_to_string(other.join(crate::durable::LEDGER)).unwrap())
+                .unwrap();
+        data["asking"] = json!([asking]);
+        ledger(&other, data);
         fs::create_dir_all(other.join("action-receipts-v1")).unwrap();
         fs::write(other.join("action-receipts-v1/abc"), "receipt").unwrap();
         fs::write(
@@ -303,6 +334,7 @@ mod tests {
         );
         let data = serde_json::to_value(&Ledger::open(state).unwrap().data).unwrap();
         assert_eq!(data["grants"].as_array().unwrap().len(), 1);
+        assert_eq!(data["asking"], json!([asking]));
         let pending = data["worker_notices"]["pending"].as_array().unwrap();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0]["job"], 77);
