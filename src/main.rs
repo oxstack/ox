@@ -92,7 +92,16 @@ const CATALOG_TIMEOUT: Duration = Duration::from_secs(20);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long an unused provider connection stays open for the next request.
 const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+const POOL_MAX_IDLE_PER_HOST: usize = 16;
 const TCP_KEEPALIVE: Duration = Duration::from_secs(30);
+const HTTP2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+const HTTP2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Upper bound on reading a downstream client request body.
+const REQUEST_BODY_TIMEOUT: Duration = Duration::from_secs(60);
+/// Cap on simultaneous accepted HTTP connections on the local relay listener.
+const MAX_CONCURRENT_CONNECTIONS: usize = 256;
+/// Maximum initial Vec pre-allocation from a declared Content-Length.
+const MAX_PREALLOC_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ECHOED_MODEL_CHARS: usize = 120;
 
 struct App {
@@ -1301,7 +1310,10 @@ impl App {
                     .await;
                 match upstream {
                     Ok(response) => responses_response(response, &self.secrets).await,
-                    Err(_) => error_response(StatusCode::BAD_GATEWAY, "Inference request failed"),
+                    Err(err) => {
+                        let (status, message) = upstream::transport_failure_parts(&err);
+                        error_response(status, message)
+                    }
                 }
             }
             Mode::Codeox {
@@ -1463,11 +1475,9 @@ impl App {
                         .await;
                     let upstream = match upstream {
                         Ok(response) => response,
-                        Err(_) => {
-                            return error_response(
-                                StatusCode::BAD_GATEWAY,
-                                "Inference request failed",
-                            );
+                        Err(err) => {
+                            let (status, message) = upstream::transport_failure_parts(&err);
+                            return error_response(status, message);
                         }
                     };
                     if !upstream.status().is_client_error()
@@ -1534,7 +1544,11 @@ fn upstream_client() -> Result<Client, reqwest::Error> {
         .connect_timeout(CONNECT_TIMEOUT)
         .read_timeout(Duration::from_secs(300))
         .pool_idle_timeout(POOL_IDLE_TIMEOUT)
-        .tcp_keepalive(TCP_KEEPALIVE);
+        .pool_max_idle_per_host(POOL_MAX_IDLE_PER_HOST)
+        .tcp_keepalive(TCP_KEEPALIVE)
+        .http2_keep_alive_interval(HTTP2_KEEPALIVE_INTERVAL)
+        .http2_keep_alive_timeout(HTTP2_KEEPALIVE_TIMEOUT)
+        .http2_keep_alive_while_idle(true);
     if http1_only(std::env::var_os("OX_HTTP1").as_deref()) {
         builder.http1_only().build()
     } else {
@@ -1743,17 +1757,18 @@ async fn collect_model_pages(
 }
 
 async fn read_upstream(response: reqwest::Response, limit: usize) -> Result<Bytes, String> {
-    if response
-        .content_length()
-        .is_some_and(|length| length > limit as u64)
-    {
+    let declared = response.content_length();
+    if declared.is_some_and(|length| length > limit as u64) {
         return Err("model catalog is too large".to_owned());
     }
+    let capacity = declared
+        .and_then(|length| usize::try_from(length).ok())
+        .map_or(0, |length| length.min(limit).min(MAX_PREALLOC_BYTES));
     let mut stream = response.bytes_stream();
-    let mut buffer = Vec::new();
+    let mut buffer = Vec::with_capacity(capacity);
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|_| "model catalog request failed".to_owned())?;
-        if buffer.len() + chunk.len() > limit {
+        if chunk.len() > limit - buffer.len() {
             return Err("model catalog is too large".to_owned());
         }
         buffer.extend_from_slice(&chunk);
@@ -1765,33 +1780,52 @@ async fn read_bounded(
     body: impl Body<Data = Bytes> + Unpin,
     limit: usize,
 ) -> Result<Bytes, Response<RelayBody>> {
-    if body
-        .size_hint()
-        .upper()
-        .is_some_and(|upper| upper > limit as u64)
-    {
+    read_bounded_with_timeout(body, limit, REQUEST_BODY_TIMEOUT).await
+}
+
+async fn read_bounded_with_timeout(
+    body: impl Body<Data = Bytes> + Unpin,
+    limit: usize,
+    timeout: Duration,
+) -> Result<Bytes, Response<RelayBody>> {
+    let hint = body.size_hint();
+    if hint.upper().is_some_and(|upper| upper > limit as u64) {
         return Err(too_large(limit));
     }
-    let mut collected = Vec::new();
-    let mut body = body;
-    while let Some(frame) = body.frame().await {
-        let frame = match frame {
-            Ok(frame) => frame,
-            Err(_) => {
-                return Err(error_response(
-                    StatusCode::BAD_REQUEST,
-                    "Could not read the request body",
-                ));
+    let capacity = hint
+        .exact()
+        .and_then(|length| usize::try_from(length).ok())
+        .map_or(0, |length| length.min(limit).min(MAX_PREALLOC_BYTES));
+    let read = async move {
+        let mut collected = Vec::with_capacity(capacity);
+        let mut body = body;
+        while let Some(frame) = body.frame().await {
+            let frame = match frame {
+                Ok(frame) => frame,
+                Err(_) => {
+                    return Err(error_response(
+                        StatusCode::BAD_REQUEST,
+                        "Could not read the request body",
+                    ));
+                }
+            };
+            if let Ok(data) = frame.into_data() {
+                if data.len() > limit - collected.len() {
+                    return Err(too_large(limit));
+                }
+                collected.extend_from_slice(&data);
             }
-        };
-        if let Ok(data) = frame.into_data() {
-            if collected.len() + data.len() > limit {
-                return Err(too_large(limit));
-            }
-            collected.extend_from_slice(&data);
         }
-    }
-    Ok(Bytes::from(collected))
+        Ok(Bytes::from(collected))
+    };
+    tokio::time::timeout(timeout, read)
+        .await
+        .unwrap_or_else(|_| {
+            Err(error_response(
+                StatusCode::REQUEST_TIMEOUT,
+                "Timed out reading the request body",
+            ))
+        })
 }
 
 fn too_large(limit: usize) -> Response<RelayBody> {
@@ -1852,20 +1886,28 @@ where
     F: Fn(Request<Incoming>) -> Fut + Clone + Send + 'static,
     Fut: Future<Output = Response<RelayBody>> + Send + 'static,
 {
+    let connections = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
     loop {
+        let Ok(permit) = Arc::clone(&connections).acquire_owned().await else {
+            return Ok(());
+        };
         let socket = match accept_connection(&listener).await {
             Ok(socket) => socket,
-            Err(err) => match accept_error_action(&err) {
-                AcceptAction::RetryNow => continue,
-                AcceptAction::Backoff => {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                    continue;
+            Err(err) => {
+                drop(permit);
+                match accept_error_action(&err) {
+                    AcceptAction::RetryNow => continue,
+                    AcceptAction::Backoff => {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                    AcceptAction::Fatal => return Err(err),
                 }
-                AcceptAction::Fatal => return Err(err),
-            },
+            }
         };
         let handle = handle.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             let service = service_fn(move |request| {
                 let response = handle(request);
                 async move { Ok::<_, std::convert::Infallible>(response.await) }
@@ -5700,13 +5742,25 @@ env_key = "BRAVE_SEARCH_API_KEY"
         let config = translated_config(&mock.base, "anthropic_messages", "");
         let relay = start_relay(&config, &[("ALPHA_KEY", "alpha-secret-key")], 1 << 20).await;
         let response = post(&relay, request_base("alpha/upstream-model")).await;
-        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
         assert!(response.headers().get(AUTHORIZATION).is_none());
         assert!(response.headers().get("x-api-key").is_none());
         let text = response.text().await.unwrap();
         assert!(!text.contains("alpha-secret-key"), "{text}");
         assert!(text.contains("[redacted]"), "{text}");
         assert!(text.contains("401"), "{text}");
+        assert!(text.contains("authentication_error"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn read_bounded_times_out_stalled_request_bodies_with_408() {
+        let pending_body = http_body_util::StreamBody::new(futures_util::stream::pending::<
+            Result<hyper::body::Frame<Bytes>, RelayError>,
+        >());
+        let err = read_bounded_with_timeout(pending_body, 1024, Duration::from_millis(25))
+            .await
+            .expect_err("stalled body should time out");
+        assert_eq!(err.status(), StatusCode::REQUEST_TIMEOUT);
     }
 
     #[tokio::test]

@@ -547,16 +547,12 @@ impl EventRewriter {
                             )
                         })
                         .unwrap_or_default();
-                    let sequence = self.sequence();
                     let mut done = custom_event(
                         "response.custom_tool_call_input.done",
                         &item_id,
                         "input",
                         &input,
                     );
-                    if let Some(object) = done.as_object_mut() {
-                        object.insert("sequence_number".into(), json!(sequence));
-                    }
                     copy_output_index(&event, &mut done);
                     vec![done, event]
                 } else {
@@ -595,16 +591,12 @@ impl EventRewriter {
                         return Ok(Vec::new());
                     }
                     let input = custom_argument_input(arguments)?;
-                    let sequence = self.sequence();
                     let mut delta = custom_event(
                         "response.custom_tool_call_input.delta",
                         &item_id,
                         "delta",
                         &input,
                     );
-                    if let Some(object) = delta.as_object_mut() {
-                        object.insert("sequence_number".into(), json!(sequence));
-                    }
                     copy_output_index(&event, &mut delta);
                     vec![delta]
                 } else {
@@ -1131,5 +1123,34 @@ mod tests {
             .filter_map(|item| item["call_id"].as_str())
             .collect();
         assert_eq!(calls, [ids[0].as_str(), ids[1].as_str()]);
+    }
+
+    #[test]
+    fn custom_tool_call_rewriting_keeps_contiguous_sequence_numbers() {
+        let mut request = json!({
+            "model": "m",
+            "input": [],
+            "tools": [{"type": "custom", "name": "apply_patch", "description": "patch"}],
+        });
+        let normalized = normalize_request(&mut request).unwrap();
+        let mut rewriter = EventRewriter::new(normalized.map);
+        let input_events = [
+            json!({"type": "response.created", "response": {"id": "r", "status": "in_progress"}}),
+            json!({"type": "response.output_item.added", "output_index": 0, "item": {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "apply_patch", "arguments": "", "status": "in_progress"}}),
+            json!({"type": "response.function_call_arguments.delta", "item_id": "fc_1", "output_index": 0, "delta": "{\"input\":\"hi\"}"}),
+            json!({"type": "response.function_call_arguments.done", "item_id": "fc_1", "output_index": 0, "arguments": "{\"input\":\"hi\"}"}),
+            json!({"type": "response.output_item.done", "output_index": 0, "item": {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "apply_patch", "arguments": "{\"input\":\"hi\"}", "status": "completed"}}),
+            json!({"type": "response.completed", "response": {"id": "r", "status": "completed", "output": [{"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "apply_patch", "arguments": "{\"input\":\"hi\"}", "status": "completed"}]}}),
+        ];
+        let mut emitted = Vec::new();
+        for event in input_events {
+            emitted.extend(rewriter.rewrite(event).unwrap());
+        }
+        let seqs: Vec<u64> = emitted
+            .iter()
+            .map(|event| event["sequence_number"].as_u64().unwrap())
+            .collect();
+        let expected: Vec<u64> = (0..emitted.len() as u64).collect();
+        assert_eq!(seqs, expected, "sequence numbers had gaps: {seqs:?}");
     }
 }

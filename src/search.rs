@@ -575,17 +575,18 @@ fn status_error(status: u16) -> SearchError {
 }
 
 async fn read_body(response: reqwest::Response, limit: usize) -> Result<Vec<u8>, SearchError> {
-    if response
-        .content_length()
-        .is_some_and(|length| length > limit as u64)
-    {
+    let declared = response.content_length();
+    if declared.is_some_and(|length| length > limit as u64) {
         return Err(SearchError::BodyTooLarge);
     }
+    let capacity = declared
+        .and_then(|length| usize::try_from(length).ok())
+        .map_or(0, |length| length.min(limit));
     let mut stream = response.bytes_stream();
-    let mut body = Vec::new();
+    let mut body = Vec::with_capacity(capacity);
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(request_error)?;
-        if body.len() + chunk.len() > limit {
+        if chunk.len() > limit - body.len() {
             return Err(SearchError::BodyTooLarge);
         }
         body.extend_from_slice(&chunk);

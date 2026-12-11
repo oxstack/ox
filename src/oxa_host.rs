@@ -310,6 +310,7 @@ impl Route {
         let Ok(mut payload) = serde_json::from_slice::<Value>(&bytes) else {
             return error_response(StatusCode::BAD_REQUEST, "expected an inference request");
         };
+        drop(bytes);
         if payload["model"].as_str() != Some(&self.alias)
             || payload["stream"].as_bool() != Some(true)
         {
@@ -318,20 +319,37 @@ impl Route {
                 "expected streaming for the assigned Oxa model",
             );
         }
-        let headers = match self.prepare_request(&mut payload, &parts.headers) {
+        let mut headers = match self.prepare_request(&mut payload, &parts.headers) {
             Ok(headers) => headers,
             Err(message) => return error_response(StatusCode::BAD_REQUEST, &message.to_string()),
         };
+        let encoded = match serde_json::to_vec(&payload) {
+            Ok(encoded) => encoded,
+            Err(_) => {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "request body could not be encoded",
+                );
+            }
+        };
+        drop(payload);
+        headers.insert(
+            hyper::header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
         match self
             .client
             .post(upstream_endpoint(&self.vendor))
             .headers(headers)
-            .json(&payload)
+            .body(encoded)
             .send()
             .await
         {
             Ok(response) => responses_response(response, &self.secrets).await,
-            Err(_) => error_response(StatusCode::BAD_GATEWAY, "inference request failed"),
+            Err(err) => {
+                let (status, message) = crate::upstream::transport_failure_parts(&err);
+                error_response(status, message)
+            }
         }
     }
 

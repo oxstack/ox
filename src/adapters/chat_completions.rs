@@ -1054,13 +1054,17 @@ impl ResponseTranslator {
             events.push(self.response_event("response.created", "in_progress", None));
             events.push(self.response_event("response.in_progress", "in_progress", None));
         }
-        if let Some(usage) = chunk.get("usage").filter(|usage| !usage.is_null()) {
+        let has_usage = if let Some(usage) = chunk.get("usage").filter(|usage| !usage.is_null()) {
             self.usage = Some(translate_usage(usage)?);
-        }
-        let choices = chunk
-            .get("choices")
-            .and_then(Value::as_array)
-            .ok_or("a chat completion chunk is missing the choices array")?;
+            true
+        } else {
+            false
+        };
+        let choices: &[Value] = match chunk.get("choices") {
+            Some(Value::Array(choices)) => choices.as_slice(),
+            Some(Value::Null) | None if has_usage => &[],
+            _ => return Err("a chat completion chunk is missing the choices array".into()),
+        };
         for choice in choices {
             let choice = choice
                 .as_object()
@@ -1459,18 +1463,20 @@ impl ResponseTranslator {
                         part_done.insert("part".into(), part.kind.part(&part.text));
                         events.push(self.event("response.content_part.done", part_done));
                     }
+                    let completed = message.value("completed");
                     let mut item_done = Map::new();
                     item_done.insert("output_index".into(), json!(message.output_index));
-                    item_done.insert("item".into(), message.value("completed"));
+                    item_done.insert("item".into(), completed.clone());
                     events.push(self.event("response.output_item.done", item_done));
-                    self.output.push(message.value("completed"));
+                    self.output.push(completed);
                 }
                 StreamItem::Reasoning(reasoning) => {
+                    let completed = reasoning.value("completed");
                     let mut item_done = Map::new();
                     item_done.insert("output_index".into(), json!(reasoning.output_index));
-                    item_done.insert("item".into(), reasoning.value("completed"));
+                    item_done.insert("item".into(), completed.clone());
                     events.push(self.event("response.output_item.done", item_done));
-                    self.output.push(reasoning.value("completed"));
+                    self.output.push(completed);
                 }
                 StreamItem::Tool(tool) => {
                     let mut done = Map::new();
@@ -1478,11 +1484,12 @@ impl ResponseTranslator {
                     done.insert("output_index".into(), json!(tool.output_index));
                     done.insert("arguments".into(), json!(tool.arguments));
                     events.push(self.event("response.function_call_arguments.done", done));
+                    let completed = tool.value("completed", &tool.arguments);
                     let mut item_done = Map::new();
                     item_done.insert("output_index".into(), json!(tool.output_index));
-                    item_done.insert("item".into(), tool.value("completed", &tool.arguments));
+                    item_done.insert("item".into(), completed.clone());
                     events.push(self.event("response.output_item.done", item_done));
-                    self.output.push(tool.value("completed", &tool.arguments));
+                    self.output.push(completed);
                 }
             }
         }
@@ -1667,5 +1674,44 @@ mod tool_call_id_tests {
         let call_id = added[0]["item"]["call_id"].as_str().unwrap();
         assert!(call_id.starts_with("call_resp_c_"), "{call_id}");
         assert_eq!(done[0]["item"]["call_id"], call_id);
+    }
+
+    #[test]
+    fn usage_only_chunks_without_choices_or_with_null_choices_are_accepted() {
+        let mut translator = ResponseTranslator::new("resp_usage", "m", 0);
+        let text = json!({
+            "choices": [{"index": 0, "delta": {"content": "hello"}, "finish_reason": null}]
+        })
+        .to_string();
+        translator.push_event("", &text).unwrap();
+        let finish = finish_chunk();
+        translator.push_event("", &finish).unwrap();
+
+        let usage_missing = json!({
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+        })
+        .to_string();
+        assert!(
+            translator
+                .push_event("", &usage_missing)
+                .unwrap()
+                .is_empty()
+        );
+
+        let usage_null = json!({
+            "choices": null,
+            "usage": {"prompt_tokens": 11, "completion_tokens": 6, "total_tokens": 17}
+        })
+        .to_string();
+        assert!(translator.push_event("", &usage_null).unwrap().is_empty());
+
+        let bad = json!({"choices": "invalid"}).to_string();
+        assert!(translator.push_event("", &bad).is_err());
+
+        let events = translator.push_event("", "[DONE]").unwrap();
+        let completed = of_type(&events, "response.completed");
+        assert_eq!(completed.len(), 1);
+        assert_eq!(completed[0]["response"]["usage"]["input_tokens"], 11);
+        assert_eq!(completed[0]["response"]["usage"]["output_tokens"], 6);
     }
 }

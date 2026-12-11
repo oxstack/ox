@@ -203,9 +203,12 @@ async fn infer_native(
         context
             .vendor
             .decorate_openrouter(&mut payload, session.as_deref());
+        context.adapt.apply_known(
+            context.vendor.key.as_str(),
+            context.upstream_model,
+            &mut payload,
+        );
     }
-    let encoded = payload.to_string();
-    drop(payload);
 
     let suffix = if count_tokens {
         "/messages/count_tokens"
@@ -216,19 +219,97 @@ async fn infer_native(
     if beta && context.vendor.is_direct_anthropic() {
         url.set_query(Some("beta=true"));
     }
-    let mut request = client.post(url).headers(headers).body(encoded);
-    if count_tokens {
-        request = request.timeout(COUNT_TOKENS_TIMEOUT);
-    }
-    let upstream = request.send().await;
-    let upstream = match upstream {
-        Ok(response) => response,
-        Err(_) => {
-            return messages_error(
-                StatusCode::BAD_GATEWAY,
-                "api_error",
-                "the upstream request failed",
-            );
+    let upstream = if count_tokens {
+        let encoded = payload.to_string();
+        drop(payload);
+        let upstream = client
+            .post(url)
+            .headers(headers)
+            .body(encoded)
+            .timeout(COUNT_TOKENS_TIMEOUT)
+            .send()
+            .await;
+        match upstream {
+            Ok(response) => response,
+            Err(err) => {
+                let (status, message) = upstream::transport_failure_parts(&err);
+                return messages_error(status, kind_for_status(status), message);
+            }
+        }
+    } else {
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let encoded = payload.to_string();
+            let upstream = client
+                .post(url.clone())
+                .headers(headers.clone())
+                .body(encoded)
+                .send()
+                .await;
+            let upstream = match upstream {
+                Ok(response) => response,
+                Err(err) => {
+                    let (status, message) = upstream::transport_failure_parts(&err);
+                    return messages_error(status, kind_for_status(status), message);
+                }
+            };
+            if !upstream::is_http_failure(&upstream) {
+                drop(payload);
+                break upstream;
+            }
+            let status = upstream.status();
+            if matches!(status.as_u16(), 400 | 422) && attempt < crate::adapt::MAX_ATTEMPTS {
+                let retry_after = upstream
+                    .headers()
+                    .get(RETRY_AFTER)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.parse::<u32>().ok());
+                let metadata = native_response_metadata(upstream.headers(), &context.secrets);
+                let bytes = tokio::time::timeout(
+                    upstream::ERROR_BODY_TIMEOUT,
+                    crate::read_upstream(upstream, MAX_UPSTREAM_ERROR_BYTES),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok);
+                let body = bytes
+                    .as_deref()
+                    .and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok());
+                let action = body
+                    .as_ref()
+                    .and_then(upstream::extract_error_message)
+                    .and_then(|message| crate::adapt::classify(status.as_u16(), message, &payload));
+                if let Some(action) = action
+                    && crate::adapt::apply(action, &mut payload)
+                {
+                    if context.adapt.learn(
+                        context.vendor.key.as_str(),
+                        context.upstream_model,
+                        action,
+                    ) {
+                        eprintln!(
+                            "ox: provider {:?}: model {:?}: {} because the provider rejected it\n  fix: {}",
+                            context.vendor.key,
+                            context.upstream_model,
+                            action.label(),
+                            action.advice()
+                        );
+                    }
+                    continue;
+                }
+                return messages_http_failure_parts(
+                    status,
+                    retry_after,
+                    Some(metadata),
+                    bytes,
+                    body,
+                    &context.secrets,
+                    true,
+                );
+            }
+            drop(payload);
+            return messages_http_failure(upstream, &context.secrets, true).await;
         }
     };
     if upstream::is_http_failure(&upstream) {
@@ -244,7 +325,7 @@ async fn infer_native(
 
     // Trust the response, not only the request flag: a vendor that does return
     // SSE must be streamed, and one that returned JSON is relayed as JSON.
-    if !count_tokens && is_event_stream(upstream.headers()) {
+    if !count_tokens && upstream::is_event_stream(upstream.headers()) {
         return crate::stream_response(upstream);
     }
     if wants_stream {
@@ -273,17 +354,23 @@ async fn infer_native(
             );
         }
     };
-    match serde_json::from_slice::<Value>(&bytes) {
-        Ok(value) if !count_tokens || value["input_tokens"].as_u64().is_some() => {
-            let mut response = crate::json_response(status, value);
-            response.headers_mut().extend(metadata);
-            response
-        }
-        _ => messages_error(
+    let valid = if count_tokens {
+        serde_json::from_slice::<Value>(&bytes)
+            .ok()
+            .is_some_and(|value| value["input_tokens"].as_u64().is_some())
+    } else {
+        serde_json::from_slice::<serde::de::IgnoredAny>(&bytes).is_ok()
+    };
+    if valid {
+        let mut response = crate::bytes_response(status, bytes, "application/json");
+        response.headers_mut().extend(metadata);
+        response
+    } else {
+        messages_error(
             StatusCode::BAD_GATEWAY,
             "api_error",
             "the upstream returned an invalid response body",
-        ),
+        )
     }
 }
 
@@ -314,6 +401,7 @@ async fn infer_translated(
             );
         }
     };
+    drop(payload);
     let mut canonical = canonical;
     if !canonical.is_object() {
         return messages_error(
@@ -404,11 +492,6 @@ async fn responses_upstream(
     headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
 
     let mut payload = payload;
-    context.adapt.apply_known(
-        context.vendor.key.as_str(),
-        context.upstream_model,
-        &mut payload,
-    );
     let mut attempt = 0;
     let upstream = loop {
         attempt += 1;
@@ -420,12 +503,9 @@ async fn responses_upstream(
             .await;
         let upstream = match upstream {
             Ok(response) => response,
-            Err(_) => {
-                return messages_error(
-                    StatusCode::BAD_GATEWAY,
-                    "api_error",
-                    "the upstream request failed",
-                );
+            Err(err) => {
+                let (status, message) = upstream::transport_failure_parts(&err);
+                return messages_error(status, kind_for_status(status), message);
             }
         };
         if !upstream::is_http_failure(&upstream) {
@@ -468,7 +548,7 @@ async fn responses_upstream(
         }
         return messages_http_failure(upstream, &context.secrets, false).await;
     };
-    if !is_event_stream(upstream.headers()) {
+    if !upstream::is_event_stream(upstream.headers()) {
         let detail = read_upstream_detail(upstream, &context.secrets).await;
         return messages_error(
             StatusCode::BAD_GATEWAY,
@@ -567,13 +647,14 @@ async fn collect_message(
     match converter.message() {
         Some(message) => {
             let encoded = redact(&message.to_string(), secrets).into_owned();
-            match serde_json::from_str::<Value>(&encoded) {
-                Ok(value) => crate::json_response(StatusCode::OK, value),
-                Err(_) => messages_error(
+            if serde_json::from_str::<serde::de::IgnoredAny>(&encoded).is_ok() {
+                crate::bytes_response(StatusCode::OK, Bytes::from(encoded), "application/json")
+            } else {
+                messages_error(
                     StatusCode::BAD_GATEWAY,
                     "api_error",
                     "the relay could not encode the translated message",
-                ),
+                )
             }
         }
         None => {
@@ -914,12 +995,28 @@ async fn messages_http_failure(
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<u32>().ok());
     let metadata = native.then(|| native_response_metadata(response.headers(), secrets));
-    let bytes = crate::read_upstream(response, MAX_UPSTREAM_ERROR_BYTES)
-        .await
-        .ok();
+    let bytes = tokio::time::timeout(
+        upstream::ERROR_BODY_TIMEOUT,
+        crate::read_upstream(response, MAX_UPSTREAM_ERROR_BYTES),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok);
     let body = bytes
         .as_deref()
         .and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok());
+    messages_http_failure_parts(status, retry_after, metadata, bytes, body, secrets, native)
+}
+
+fn messages_http_failure_parts(
+    status: StatusCode,
+    retry_after: Option<u32>,
+    metadata: Option<HeaderMap>,
+    bytes: Option<Bytes>,
+    body: Option<Value>,
+    secrets: &[String],
+    native: bool,
+) -> Response<crate::RelayBody> {
     let mut downstream = if native
         && let Some(body) = &body
         && body["type"] == "error"
@@ -1050,22 +1147,14 @@ fn kind_for_status(status: StatusCode) -> &'static str {
     }
 }
 
-fn is_event_stream(headers: &HeaderMap) -> bool {
-    headers
-        .get(CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| {
-            value
-                .trim_start()
-                .to_ascii_lowercase()
-                .starts_with("text/event-stream")
-        })
-}
-
 async fn read_upstream_error(response: reqwest::Response) -> Option<Value> {
-    let bytes = crate::read_upstream(response, MAX_UPSTREAM_ERROR_BYTES)
-        .await
-        .ok()?;
+    let bytes = tokio::time::timeout(
+        upstream::ERROR_BODY_TIMEOUT,
+        crate::read_upstream(response, MAX_UPSTREAM_ERROR_BYTES),
+    )
+    .await
+    .ok()?
+    .ok()?;
     serde_json::from_slice(&bytes).ok()
 }
 
@@ -2194,5 +2283,97 @@ mod tests {
             collected.extend_from_slice(&chunk.unwrap());
         }
         assert_eq!(collected, br#"{"ok":true}"#);
+    }
+
+    #[tokio::test]
+    async fn translated_chat_preserves_http_status_and_kind_instead_of_collapsing_to_502() {
+        for (status, body, expected_kind) in [
+            (
+                400,
+                r#"{"error":{"type":"invalid_request_error","code":"context_length_exceeded","message":"context too long"}}"#,
+                "invalid_request_error",
+            ),
+            (
+                401,
+                r#"{"error":{"type":"authentication_error","message":"bad key"}}"#,
+                "authentication_error",
+            ),
+            (
+                413,
+                r#"{"error":{"type":"request_too_large","message":"payload too large"}}"#,
+                "request_too_large",
+            ),
+        ] {
+            let mock = MockUpstream::spawn(status, "application/json", body);
+            let vendor = vendor_at(&mock.base, Wire::ChatCompletions);
+            let key = SecretKey::new("sk-vendor-key".to_owned());
+            let secrets = Arc::new(vec!["sk-vendor-key".to_owned()]);
+            let response = infer(
+                &Client::new(),
+                context(&vendor, &key, &secrets),
+                json!({"model": "vendor/upstream-model", "max_tokens": 128, "messages": [{"role": "user", "content": "hi"}]}),
+                false,
+            )
+            .await;
+            assert_eq!(response.status().as_u16(), status);
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            let parsed: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(parsed["error"]["type"], expected_kind);
+        }
+    }
+
+    #[tokio::test]
+    async fn native_messages_adapts_rejected_thinking_disabled_and_retries() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_task = Arc::clone(&hits);
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let hits = Arc::clone(&hits_task);
+                tokio::spawn(async move {
+                    let service = hyper::service::service_fn(
+                        move |req: hyper::Request<hyper::body::Incoming>| {
+                            let hits = Arc::clone(&hits);
+                            async move {
+                                let body = req.into_body().collect().await.unwrap().to_bytes();
+                                let parsed: Value = serde_json::from_slice(&body).unwrap();
+                                let n = hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                if n == 0 {
+                                    assert_eq!(parsed["thinking"]["type"], "disabled");
+                                    Ok::<_, std::convert::Infallible>(crate::json_response(
+                                        StatusCode::BAD_REQUEST,
+                                        json!({"type": "error", "error": {"type": "invalid_request_error", "message": "unknown field `thinking`"}}),
+                                    ))
+                                } else {
+                                    assert!(parsed.get("thinking").is_none());
+                                    Ok(crate::json_response(
+                                        StatusCode::OK,
+                                        json!({"id": "msg_ok", "type": "message", "role": "assistant", "content": [{"type": "text", "text": "ok"}], "model": "upstream-model", "stop_reason": "end_turn", "usage": {"input_tokens": 1, "output_tokens": 1}}),
+                                    ))
+                                }
+                            }
+                        },
+                    );
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                        .await;
+                });
+            }
+        });
+        let vendor = vendor_at(&format!("http://{addr}"), Wire::AnthropicMessages);
+        let key = SecretKey::new("sk-vendor-key".to_owned());
+        let secrets = Arc::new(vec!["sk-vendor-key".to_owned()]);
+        let response = infer(
+            &Client::new(),
+            context(&vendor, &key, &secrets),
+            json!({"model": "vendor/upstream-model", "max_tokens": 128, "thinking": {"type": "disabled"}, "messages": [{"role": "user", "content": "hi"}]}),
+            false,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+        server.abort();
     }
 }

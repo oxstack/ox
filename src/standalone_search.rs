@@ -143,18 +143,23 @@ impl<'a> SearchEndpoint<'a> {
             query.apply_policy(&policy);
         }
 
-        let mut output = String::new();
-        let mut results = Vec::new();
-        let mut next_ref = 0_usize;
-        for query in &queries {
+        let responses = futures_util::future::try_join_all(queries.iter().map(|query| {
             let mut brave = SearchRequest::new(query.brave.clone());
             brave.freshness = query.freshness.map(str::to_string);
             brave.country = policy.country.clone();
-            let mut response = self
-                .search
-                .search(&brave)
-                .await
-                .map_err(BridgeError::Upstream)?;
+            async move {
+                self.search
+                    .search(&brave)
+                    .await
+                    .map_err(BridgeError::Upstream)
+            }
+        }))
+        .await?;
+
+        let mut output = String::new();
+        let mut results = Vec::new();
+        let mut next_ref = 0_usize;
+        for (query, mut response) in queries.iter().zip(responses) {
             if !query.domains.is_empty() || !policy.allowed_domains.is_empty() {
                 response.results.retain(|result| {
                     reqwest::Url::parse(&result.url)
@@ -940,5 +945,124 @@ mod tests {
         let cut = cut_bytes(&long, MAX_OUTPUT_BYTES);
         assert!(cut.len() <= MAX_OUTPUT_BYTES);
         assert!(cut.is_char_boundary(cut.len()));
+    }
+
+    #[tokio::test]
+    async fn multiple_queries_run_concurrently_and_preserve_order() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let in_flight_srv = Arc::clone(&in_flight);
+        let max_srv = Arc::clone(&max_in_flight);
+        let server = tokio::spawn(async move {
+            for _ in 0..4 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let in_flight = Arc::clone(&in_flight_srv);
+                let max_seen = Arc::clone(&max_srv);
+                tokio::spawn(async move {
+                    let service = hyper::service::service_fn(
+                        move |req: hyper::Request<hyper::body::Incoming>| {
+                            let in_flight = Arc::clone(&in_flight);
+                            let max_seen = Arc::clone(&max_seen);
+                            async move {
+                                let cur = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                                max_seen.fetch_max(cur, Ordering::SeqCst);
+                                let q = req
+                                    .uri()
+                                    .query()
+                                    .and_then(|q| {
+                                        q.split('&').find_map(|pair| pair.strip_prefix("q="))
+                                    })
+                                    .unwrap_or("unknown")
+                                    .to_owned();
+                                tokio::time::sleep(Duration::from_millis(120)).await;
+                                in_flight.fetch_sub(1, Ordering::SeqCst);
+                                let body = serde_json::json!({
+                                    "grounding": {
+                                        "generic": [{
+                                            "title": format!("Title {q}"),
+                                            "url": format!("https://example.com/{q}"),
+                                            "snippets": [format!("Snippet {q}")]
+                                        }]
+                                    },
+                                    "web": {
+                                        "results": [{
+                                            "title": format!("Title {q}"),
+                                            "url": format!("https://example.com/{q}"),
+                                            "description": format!("Snippet {q}")
+                                        }]
+                                    }
+                                });
+                                let bytes =
+                                    hyper::body::Bytes::from(serde_json::to_vec(&body).unwrap());
+                                let response = hyper::Response::builder()
+                                    .status(hyper::StatusCode::OK)
+                                    .header(hyper::header::CONTENT_TYPE, "application/json")
+                                    .body(http_body_util::Full::new(bytes))
+                                    .unwrap();
+                                Ok::<_, std::convert::Infallible>(response)
+                            }
+                        },
+                    );
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                        .await;
+                });
+            }
+        });
+
+        let search = BraveSearch::new(
+            "test-key",
+            crate::search::SearchConfig {
+                base_url: format!("http://{addr}"),
+                ..crate::search::SearchConfig::default()
+            },
+        )
+        .unwrap();
+        let endpoint = SearchEndpoint::new(&search);
+        let body = serde_json::json!({
+            "settings": {
+                "external_web_access": true
+            },
+            "commands": {
+                "search_query": [
+                    {"q": "alpha"},
+                    {"q": "beta"},
+                    {"q": "gamma"},
+                    {"q": "delta"}
+                ]
+            }
+        });
+        let started = Instant::now();
+        let response = endpoint.handle(&serde_json::to_vec(&body).unwrap()).await;
+        let elapsed = started.elapsed();
+        assert_eq!(
+            response.status,
+            200,
+            "unexpected reply: {}",
+            String::from_utf8_lossy(&response.body)
+        );
+        assert!(
+            max_in_flight.load(Ordering::SeqCst) >= 2,
+            "expected concurrent queries, max in-flight was {}",
+            max_in_flight.load(Ordering::SeqCst)
+        );
+        assert!(
+            elapsed < Duration::from_millis(400),
+            "4x120ms queries took {elapsed:?} instead of running concurrently"
+        );
+        let parsed = response.json().unwrap();
+        let output = parsed["output"].as_str().unwrap();
+        let pos_a = output.find("alpha").unwrap();
+        let pos_b = output.find("beta").unwrap();
+        let pos_g = output.find("gamma").unwrap();
+        let pos_d = output.find("delta").unwrap();
+        assert!(pos_a < pos_b && pos_b < pos_g && pos_g < pos_d);
+        server.abort();
     }
 }

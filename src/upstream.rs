@@ -30,6 +30,10 @@ use crate::translate::{EventRewriter, ToolMap, normalize_request};
 
 /// Largest upstream error body read for its message.
 const MAX_ERROR_BODY: usize = 64 * 1024;
+/// Bound on reading an upstream error body so a stalled error stream never waits for `read_timeout`.
+pub(crate) const ERROR_BODY_TIMEOUT: Duration = Duration::from_secs(10);
+/// Keepalive cadence for silent reasoning phases on translated Responses streams.
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 /// Largest single upstream SSE event.
 const MAX_EVENT_BYTES: usize = 1024 * 1024;
 /// Bounds the cumulative text, tool arguments, and events a translator may retain.
@@ -95,12 +99,18 @@ pub async fn translated(
                 .await;
             let upstream = match upstream {
                 Ok(response) => response,
-                Err(_) => return bad_gateway("the upstream request failed"),
+                Err(err) => {
+                    let (status, message) = transport_failure_parts(&err);
+                    return crate::error_response(status, message);
+                }
             };
             if upstream.status().is_success() {
                 break upstream;
             }
             let status = upstream.status();
+            if status.is_redirection() {
+                return bad_gateway("provider returned an unexpected redirect");
+            }
             let retry_after = upstream
                 .headers()
                 .get(RETRY_AFTER)
@@ -129,18 +139,10 @@ pub async fn translated(
                 }
                 continue;
             }
-            let message =
-                upstream_error(status.as_u16(), error_body.as_ref(), &translation.secrets);
-            return upstream_failure(status, retry_after, &message, &translation.secrets);
+            return http_failure_parts(status, retry_after, error_body, &translation.secrets);
         }
     };
-    let content_type = upstream
-        .headers()
-        .get(CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_default()
-        .to_owned();
-    if !content_type.starts_with("text/event-stream") {
+    if !is_event_stream(upstream.headers()) {
         let body = read_error_body(upstream).await;
         let detail = body
             .as_ref()
@@ -183,6 +185,7 @@ pub async fn translated(
         finish_deadline: None,
     };
     let body = stream::unfold(state, |mut state| async move {
+        let deadline = tokio::time::Instant::now() + KEEPALIVE_INTERVAL;
         loop {
             if let Some(chunk) = state.queue.pop_front() {
                 return Some((Ok::<_, RelayError>(Frame::data(chunk)), state));
@@ -190,7 +193,13 @@ pub async fn translated(
             if state.done {
                 return None;
             }
-            state.pump().await;
+            if tokio::time::timeout_at(deadline, state.pump())
+                .await
+                .is_err()
+            {
+                let keepalive = Bytes::from_static(b": keepalive\n\n");
+                return Some((Ok::<_, RelayError>(Frame::data(keepalive)), state));
+            }
         }
     });
     let mut response = Response::new(StreamBody::new(body).boxed_unsync());
@@ -574,23 +583,59 @@ impl SseState {
     }
 }
 
+pub(crate) fn is_event_stream(headers: &reqwest::header::HeaderMap) -> bool {
+    headers
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            value
+                .trim_start()
+                .to_ascii_lowercase()
+                .starts_with("text/event-stream")
+        })
+}
+
+/// Map a `reqwest::Error` to a secret-free HTTP status and diagnostic message.
+pub(crate) fn transport_failure_parts(err: &reqwest::Error) -> (StatusCode, &'static str) {
+    if err.is_timeout() {
+        (
+            StatusCode::GATEWAY_TIMEOUT,
+            "the upstream request timed out",
+        )
+    } else if err.is_connect() {
+        (
+            StatusCode::BAD_GATEWAY,
+            "could not connect to the upstream provider",
+        )
+    } else {
+        (StatusCode::BAD_GATEWAY, "the upstream request failed")
+    }
+}
+
 pub(crate) async fn read_error_body(response: reqwest::Response) -> Option<Value> {
-    if response
-        .content_length()
-        .is_some_and(|length| length > MAX_ERROR_BODY as u64)
-    {
+    let declared = response.content_length();
+    if declared.is_some_and(|length| length > MAX_ERROR_BODY as u64) {
         return None;
     }
-    let mut stream = response.bytes_stream();
-    let mut buffer = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.ok()?;
-        if buffer.len() + chunk.len() > MAX_ERROR_BODY {
-            return None;
+    let capacity = declared
+        .and_then(|length| usize::try_from(length).ok())
+        .map_or(0, |length| length.min(MAX_ERROR_BODY));
+    let read = async {
+        let mut stream = response.bytes_stream();
+        let mut buffer = Vec::with_capacity(capacity);
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.ok()?;
+            if chunk.len() > MAX_ERROR_BODY - buffer.len() {
+                return None;
+            }
+            buffer.extend_from_slice(&chunk);
         }
-        buffer.extend_from_slice(&chunk);
-    }
-    serde_json::from_slice(&buffer).ok()
+        serde_json::from_slice(&buffer).ok()
+    };
+    tokio::time::timeout(ERROR_BODY_TIMEOUT, read)
+        .await
+        .ok()
+        .flatten()
 }
 
 pub(crate) fn upstream_error(status: u16, body: Option<&Value>, secrets: &[String]) -> String {
@@ -657,20 +702,6 @@ fn bad_request(message: &str) -> Response<crate::RelayBody> {
 
 fn bad_gateway(message: &str) -> Response<crate::RelayBody> {
     crate::error_response(hyper::StatusCode::BAD_GATEWAY, message)
-}
-
-fn upstream_failure(
-    status: StatusCode,
-    retry_after: Option<u32>,
-    message: &str,
-    secrets: &[String],
-) -> Response<crate::RelayBody> {
-    if status != StatusCode::TOO_MANY_REQUESTS {
-        return bad_gateway(message);
-    }
-    let mut response = crate::error_response(status, message);
-    forward_retry_after(&mut response, status, retry_after, secrets);
-    response
 }
 
 /// A native Responses status that must be reduced before it reaches Codex.
@@ -1025,11 +1056,11 @@ mod tests {
     #[test]
     fn translates_rate_limits_with_numeric_retry_after() {
         let status = StatusCode::TOO_MANY_REQUESTS;
-        let response = upstream_failure(status, Some(7), "rate limited", &[]);
+        let response = http_failure_parts(status, Some(7), None, &[]);
         assert_eq!(response.status(), status);
         assert_eq!(response.headers()[RETRY_AFTER], "7");
 
-        let response = upstream_failure(status, Some(1234), "rate limited", &["1234".to_owned()]);
+        let response = http_failure_parts(status, Some(1234), None, &["1234".to_owned()]);
         assert!(!response.headers().contains_key(RETRY_AFTER));
     }
 
@@ -1052,5 +1083,21 @@ mod tests {
     fn truncation_is_char_safe() {
         let long = "é".repeat(MAX_ERROR_CHARS + 5);
         assert_eq!(truncate(&long).chars().count(), MAX_ERROR_CHARS + 1);
+    }
+
+    #[test]
+    fn event_stream_header_check_is_case_insensitive() {
+        for value in [
+            "text/event-stream",
+            "Text/Event-Stream; charset=utf-8",
+            "  TEXT/EVENT-STREAM",
+        ] {
+            let mut headers = reqwest::header::HeaderMap::new();
+            headers.insert(CONTENT_TYPE, HeaderValue::from_str(value).unwrap());
+            assert!(is_event_stream(&headers), "rejected {value:?}");
+        }
+        let mut json_headers = reqwest::header::HeaderMap::new();
+        json_headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        assert!(!is_event_stream(&json_headers));
     }
 }
