@@ -29,6 +29,37 @@ const MAX_MESSAGE_BYTES: usize = 16 * 1024;
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const CODEX_FLUSH_GRACE: Duration = Duration::from_secs(2);
 
+pub(super) struct PreparedStart {
+    request: Start,
+    writes: bool,
+    cwd: std::path::PathBuf,
+    command: Command,
+    home: std::path::PathBuf,
+}
+
+impl PreparedStart {
+    /// Resolve the checkout and build the worker command off the `Jobs` mutex
+    /// and off the Tokio async worker thread.
+    pub(super) fn prepare(
+        request: Start,
+        writes: bool,
+        home: &Path,
+        cwd: &Path,
+    ) -> Result<Self, String> {
+        let cwd = crate::worker_checkout::resolve(cwd, request.checkout.as_deref(), false)?;
+        let command = request
+            .command(home, &cwd)
+            .map_err(|error| error.to_string())?;
+        Ok(Self {
+            request,
+            writes,
+            cwd,
+            command,
+            home: home.to_owned(),
+        })
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Jobs {
     entries: BTreeMap<u64, Job>,
@@ -388,20 +419,24 @@ impl Jobs {
                 >= cap as usize
         })
     }
-    pub(super) fn start(
+    pub(super) fn slots_full_for_env(&self) -> bool {
+        self.slots_full(env_limit("OX_WORKER_MAX_PER_PARENT"))
+    }
+    pub(super) fn start_prepared(
         &mut self,
-        request: Start,
-        home: &Path,
-        cwd: &Path,
+        prepared: PreparedStart,
         secrets: Arc<Vec<String>>,
     ) -> Result<Value, String> {
-        request.validate()?;
-        request.writes()?;
-        if self.slots_full(env_limit("OX_WORKER_MAX_PER_PARENT")) {
+        let PreparedStart {
+            request,
+            writes,
+            cwd,
+            command,
+            home,
+        } = prepared;
+        if self.slots_full_for_env() {
             return Err("All background worker slots are in use. Wait for one to finish or cancel one. The limit is OX_WORKER_MAX_PER_PARENT.".into());
         }
-        let writes = request.writes()?;
-        let cwd = crate::worker_checkout::resolve(cwd, request.checkout.as_deref(), false)?;
         let warning = self.write_overlap(writes, &cwd);
         let max_minutes = request
             .max_minutes
@@ -416,9 +451,6 @@ impl Jobs {
         {
             self.entries.remove(&id);
         }
-        let command = request
-            .command(home, &cwd)
-            .map_err(|error| error.to_string())?;
         // Worker IDs appear in archived transcripts. Never recycle a small counter on reconnect.
         let id = loop {
             let candidate = next_random_job_id()?;
@@ -460,7 +492,6 @@ impl Jobs {
             .unwrap()
             .record("user", &clean(&request.task, &secrets));
         let initial = state.lock().unwrap().snapshot(id);
-        let home = home.to_owned();
         let handle = tokio::spawn({
             let state = Arc::clone(&state);
             async move {

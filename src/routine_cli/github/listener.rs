@@ -29,14 +29,34 @@ pub(super) async fn run(port: u16) -> Result<u8, RelayError> {
     }
 }
 
-async fn forward(mut requests: mpsc::Receiver<Message>) -> Result<(), RelayError> {
-    let mut input = BufReader::new(tokio::io::stdin());
-    let mut output = tokio::io::stdout();
+async fn forward(requests: mpsc::Receiver<Message>) -> Result<(), RelayError> {
+    forward_io(
+        BufReader::new(tokio::io::stdin()),
+        tokio::io::stdout(),
+        requests,
+    )
+    .await
+}
+
+async fn forward_io<R, W>(
+    input: R,
+    mut output: W,
+    mut requests: mpsc::Receiver<Message>,
+) -> Result<(), RelayError>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    // `Lines::next_line` is cancel-safe in Tokio, unlike `read_line`, so a
+    // cancelled select branch never leaves partial bytes in the reply buffer.
+    let mut lines = input.lines();
     loop {
-        let mut reply = String::new();
         let request = tokio::select! {
-            result = input.read_line(&mut reply) => {
-                return if result? == 0 { Ok(()) } else { Err("Unexpected response from the webhook broker.".into()) };
+            result = lines.next_line() => {
+                return match result? {
+                    None => Ok(()),
+                    Some(_) => Err("Unexpected response from the webhook broker.".into()),
+                };
             }
             request = requests.recv() => request,
         };
@@ -45,9 +65,9 @@ async fn forward(mut requests: mpsc::Receiver<Message>) -> Result<(), RelayError
         };
         output.write_all(line.as_bytes()).await?;
         output.flush().await?;
-        if input.read_line(&mut reply).await? == 0 {
+        let Some(reply) = lines.next_line().await? else {
             return Ok(());
-        }
+        };
         let status = reply
             .trim()
             .parse::<u16>()
@@ -134,4 +154,45 @@ async fn receive(request: Request<Incoming>, broker: &mpsc::Sender<Message>) -> 
         return StatusCode::SERVICE_UNAVAILABLE;
     }
     status.await.unwrap_or(StatusCode::SERVICE_UNAVAILABLE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn forward_io_routes_requests_and_replies_cancel_safely() {
+        let (broker_tx, listener_rx) = tokio::io::duplex(256);
+        let (listener_tx, mut broker_rx) = tokio::io::duplex(256);
+        let (tx, rx) = mpsc::channel(4);
+
+        let task =
+            tokio::spawn(
+                async move { forward_io(BufReader::new(listener_rx), listener_tx, rx).await },
+            );
+
+        let broker = tokio::spawn(async move {
+            let mut broker_tx = broker_tx;
+            let mut lines = BufReader::new(&mut broker_rx).lines();
+            for code in ["202\n", "200\n"] {
+                let got = lines.next_line().await.unwrap().unwrap();
+                assert!(got.starts_with("{\"id\":"));
+                broker_tx.write_all(code.as_bytes()).await.unwrap();
+                broker_tx.flush().await.unwrap();
+            }
+            drop(broker_tx);
+        });
+
+        let (reply1_tx, reply1_rx) = oneshot::channel();
+        tx.send(("{\"id\":1}\n".into(), reply1_tx)).await.unwrap();
+        assert_eq!(reply1_rx.await.unwrap(), StatusCode::ACCEPTED);
+
+        let (reply2_tx, reply2_rx) = oneshot::channel();
+        tx.send(("{\"id\":2}\n".into(), reply2_tx)).await.unwrap();
+        assert_eq!(reply2_rx.await.unwrap(), StatusCode::OK);
+
+        drop(tx);
+        broker.await.unwrap();
+        task.await.unwrap().unwrap();
+    }
 }

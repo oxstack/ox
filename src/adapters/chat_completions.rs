@@ -551,8 +551,7 @@ fn message_content(
         Some(Value::String(text)) => Ok(Some(json!(text))),
         Some(Value::Array(parts)) => {
             let mut texts = Vec::new();
-            let mut chat_parts = Vec::new();
-            let mut has_image = false;
+            let mut chat_parts: Option<Vec<Value>> = None;
             for part in parts {
                 let part = part.as_object().ok_or_else(|| {
                     format!("input item {position} has a content part that is not an object")
@@ -565,8 +564,11 @@ fn message_content(
                         let text = part.get("text").and_then(Value::as_str).ok_or_else(|| {
                             format!("the {kind} content part in input item {position} needs text")
                         })?;
-                        texts.push(text);
-                        chat_parts.push(json!({"type": "text", "text": text}));
+                        if let Some(chat_parts) = chat_parts.as_mut() {
+                            chat_parts.push(json!({"type": "text", "text": text}));
+                        } else {
+                            texts.push(text);
+                        }
                     }
                     "input_image" => {
                         let url = part.get("image_url").and_then(Value::as_str).ok_or_else(|| {
@@ -580,9 +582,15 @@ fn message_content(
                         {
                             image.insert("detail".into(), detail.clone());
                         }
+                        let chat_parts = chat_parts.get_or_insert_with(|| {
+                            let mut seeded = Vec::with_capacity(parts.len());
+                            for prev in texts.drain(..) {
+                                seeded.push(json!({"type": "text", "text": prev}));
+                            }
+                            seeded
+                        });
                         chat_parts
                             .push(json!({"type": "image_url", "image_url": Value::Object(image)}));
-                        has_image = true;
                     }
                     other => {
                         return Err(format!(
@@ -591,15 +599,17 @@ fn message_content(
                     }
                 }
             }
-            if has_image {
+            if let Some(chat_parts) = chat_parts {
                 if role != "user" {
                     return Err(format!(
                         "{role} messages cannot carry image content in the chat completions adapter"
                     ));
                 }
                 Ok(Some(Value::Array(chat_parts)))
+            } else if texts.len() == 1 {
+                Ok(Some(Value::String(texts[0].to_owned())))
             } else {
-                Ok(Some(json!(texts.concat())))
+                Ok(Some(Value::String(texts.concat())))
             }
         }
         Some(_) => Err(format!(

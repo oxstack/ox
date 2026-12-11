@@ -1170,10 +1170,19 @@ impl Service {
         if remote {
             return Err("Starting a worker on another host requires the parent's OX host. Start OX Desktop or run ox host install.".into());
         }
-        self.jobs
-            .lock()
-            .unwrap()
-            .start(request, &self.home, &self.cwd, secrets)
+        request.validate()?;
+        let writes = request.writes()?;
+        if self.jobs.lock().unwrap().slots_full_for_env() {
+            return Err("All background worker slots are in use. Wait for one to finish or cancel one. The limit is OX_WORKER_MAX_PER_PARENT.".into());
+        }
+        let home = self.home.clone();
+        let cwd = self.cwd.clone();
+        let prepared = tokio::task::spawn_blocking(move || {
+            jobs::PreparedStart::prepare(request, writes, &home, &cwd)
+        })
+        .await
+        .map_err(|e| format!("Could not prepare worker command: {e}"))??;
+        self.jobs.lock().unwrap().start_prepared(prepared, secrets)
     }
 
     /// Refuse a subscription model the account's picker does not offer, before
@@ -1395,9 +1404,11 @@ impl Service {
 
     async fn list_models(&self, filters: ListModels) -> Result<Value, String> {
         let query = filters.query.trim().to_lowercase();
+        let agy_program = antigravity::executable();
+        let agy_installed = agy_program.is_some();
         let agy_fut = async {
-            match antigravity::executable() {
-                Some(program) => match antigravity::models(&program, &query).await {
+            match agy_program.as_deref() {
+                Some(program) => match antigravity::models(program, &query).await {
                     Ok(rows) => (rows, None),
                     Err(error) => (Vec::new(), Some(error)),
                 },
@@ -1448,11 +1459,15 @@ impl Service {
         // Every listed model can run. The user's starred models come first, in
         // star order, so agents see the preferred choices on the first page.
         let favorites = crate::picker::read_favorites(&self.home).unwrap_or_default();
-        let rank = |alias: &str| favorites.iter().position(|f| f == alias);
+        let favorite_ranks: std::collections::HashMap<&str, usize> = favorites
+            .iter()
+            .enumerate()
+            .map(|(idx, alias)| (alias.as_str(), idx))
+            .collect();
         let contexts: std::collections::HashMap<String, u64> =
             app.into_iter().flat_map(App::model_contexts).collect();
         let mut catalog = app.map(App::launch_models).unwrap_or_default();
-        catalog.sort_by_key(|(alias, _)| rank(alias).unwrap_or(usize::MAX));
+        catalog.sort_by_key(|(alias, _)| favorite_ranks.get(alias).copied().unwrap_or(usize::MAX));
         for (alias, provider) in catalog {
             if !alias.to_lowercase().contains(&query) && !provider.to_lowercase().contains(&query) {
                 continue;
@@ -1463,7 +1478,7 @@ impl Service {
                     "provider": provider,
                     "auth": "api_key",
                     "billing": format!("API key · {provider}"),
-                    "starred": rank(alias).is_some(),
+                    "starred": favorite_ranks.contains_key(alias),
                     "context_window": contexts.get(alias),
                 }));
             }
@@ -1492,11 +1507,7 @@ impl Service {
             }))
         })
         .collect();
-        if antigravity::installed()
-            && "google antigravity subscription"
-                .to_lowercase()
-                .contains(&query)
-        {
+        if agy_installed && "google antigravity subscription".contains(&query) {
             subscriptions.push(json!({
                 "name": "Google Antigravity",
                 "provider": "google",
