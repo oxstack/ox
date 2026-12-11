@@ -28,6 +28,21 @@ match another harness. Antigravity can impose stricter limits. When a difference
 is unavoidable, document which workflows are available in each harness and
 cover the supported paths with harness-specific tests.
 
+## Mixed OX releases
+
+Desktop windows, mobile clients, paired hosts and running agents can update at
+different times. Negotiate the capability an operation needs. Exercise an old
+client with the new host and a new client with an old host, including releases
+skipped by the updater. Keep existing message shapes readable, and preserve
+unrecognised persisted fields when older components write shared state.
+
+An update must preserve the owner of an in-flight operation. Route steering,
+approvals and worker results to that owner until a durable handoff completes.
+Give retried operations stable identities. After an interrupted external action
+whose outcome is unknown, surface that uncertainty before any retry. For changes
+to handoff or activation, test a crash during the switch and rollback using the
+actual pair of storage and protocol versions involved.
+
 ## External tool versions
 
 - Use the executable already installed on the host when it supports the

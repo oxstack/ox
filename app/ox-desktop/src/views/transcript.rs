@@ -85,7 +85,6 @@ impl TranscriptView {
         key: &ItemKey,
         revision: u64,
         text: &str,
-        project: Option<std::path::PathBuf>,
         links: cards::LinkContext,
         cx: &mut App,
     ) -> TextView {
@@ -120,15 +119,9 @@ impl TranscriptView {
         cached.scrollable = scrollable;
         let height = self.document_height;
         let scope = SharedString::from(format!("{owner}/{}/{}", key.turn, key.item));
-        let element = cards::markdown(
-            TextView::new(&cached.state),
-            scope,
-            project,
-            links,
-            Palette::get(cx),
-        )
-        .selectable(true)
-        .when(scrollable, |view| view.scrollable(true).h(height));
+        let element = cards::markdown(TextView::new(&cached.state), scope, links, Palette::get(cx))
+            .selectable(true)
+            .when(scrollable, |view| view.scrollable(true).h(height));
         self.markdown.push_front(cached);
         self.markdown.truncate(48);
         element
@@ -450,12 +443,15 @@ impl Workbench {
             && !transcript.is_paging()
         {
             find.paging = false;
+            // A page arrived when the history now begins elsewhere, even if it only
+            // joined the first tool group and added no row: search it and go on.
+            let paged = inserted > 0 || transcript.older_cursor() != find.paged_from.as_deref();
             let owner = id.clone();
             let workbench = cx.weak_entity();
             cx.defer(move |cx| {
                 let _ = workbench.update(cx, |s, cx| {
                     if s.store.as_ref().and_then(|store| store.selected()) == Some(&owner) {
-                        s.search_transcript(if inserted == 0 { 0 } else { 1 }, cx);
+                        s.search_transcript(if paged { 1 } else { 0 }, cx);
                     }
                 });
             });
@@ -828,23 +824,7 @@ impl Workbench {
                             .pb(px(if *is_update { SPACE_S } else { SPACE_L }))
                             .gap(px(SPACE_S))
                             .child(byline)
-                            .child(view.message(
-                                id,
-                                key,
-                                entry.revision,
-                                text,
-                                (self.link.remote().is_none() && t.active_turn().is_none()).then(
-                                    || {
-                                        store
-                                            .catalog_row(id)
-                                            .map(|r| &r.cwd)
-                                            .unwrap_or(&self.project)
-                                            .clone()
-                                    },
-                                ),
-                                links.clone(),
-                                cx,
-                            ))
+                            .child(view.message(id, key, entry.revision, text, links.clone(), cx))
                     }
                     Item::Plan { text } => frame.child(small(p, "Plan")).child(markdown(
                         id,
@@ -1252,13 +1232,7 @@ fn markdown(
     p: Palette,
 ) -> impl IntoElement {
     let scope = SharedString::from(format!("{owner}/{}/{}", key.turn, key.item));
-    cards::markdown(
-        TextView::markdown(scope.clone(), text),
-        scope,
-        None,
-        links,
-        p,
-    )
+    cards::markdown(TextView::markdown(scope.clone(), text), scope, links, p)
 }
 
 #[cfg(test)]

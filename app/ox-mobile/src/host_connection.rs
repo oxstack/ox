@@ -78,8 +78,7 @@ pub(crate) fn refresh(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mo
             match result {
                 Ok(overview) => app.host_connection.overview = Some(overview),
                 Err(error) => {
-                    app.host_connection.error =
-                        Some(host_status::connection_error(error.kind()).to_owned());
+                    app.host_connection.error = Some(host_status::read_failure(&error));
                 }
             }
             cx.notify();

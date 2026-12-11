@@ -18,6 +18,7 @@ case "$phase" in ''|build|assemble) ;; *) echo "OX_PACKAGE_PHASE is build or ass
 if [ "$phase" != assemble ]; then
     cargo build --release --locked --manifest-path app/Cargo.toml -p ox-desktop -p ox-host "$@"
     cargo build --release --locked --bin ox
+    bash app/ci/build-oxa.sh "$build"
 fi
 if [ "$phase" = build ]; then exit 0; fi
 mkdir -p "$out"
@@ -30,6 +31,10 @@ version=${cli_version#ox }
     exit 1
 }
 [ "$("$build/release/ox-host" --version)" = "ox-host $version" ] || { echo "Cannot package a mismatched session host." >&2; exit 1; }
+case $("$build/release/oxa-host" --version) in
+    'oxa-host '*) ;;
+    *) echo 'Cannot start the bundled Oxa runtime.' >&2; exit 1 ;;
+esac
 arch=$(uname -m)
 case "$(uname -s)" in
     Darwin)
@@ -48,8 +53,9 @@ case "$(uname -s)" in
         done
         iconutil -c icns "$iconset" -o "$bundle/Contents/Resources/OX.icns"
         cp app/packaging/Ghostty-LICENSES.txt "$bundle/Contents/Resources/"
+        cp -R "$build/release/oxa-licenses" "$bundle/Contents/Resources/"
         cp app/packaging/Info.plist "$bundle/Contents/"
-        cp "$build/release/ox-desktop" "$build/release/ox-host" "$build/release/ox" "$bundle/Contents/MacOS/"
+        cp "$build/release/ox-desktop" "$build/release/ox-host" "$build/release/ox" "$build/release/oxa-host" "$bundle/Contents/MacOS/"
         plutil -replace CFBundleShortVersionString -string "${version%%-*}" "$bundle/Contents/Info.plist"
         plutil -replace CFBundleVersion -string "${GITHUB_RUN_NUMBER:-1}" "$bundle/Contents/Info.plist"
         plutil -lint "$bundle/Contents/Info.plist"
@@ -58,10 +64,11 @@ case "$(uname -s)" in
         ;;
     Linux)
         mkdir "$stage/ox-desktop"
-        cp "$build/release/ox-desktop" "$build/release/ox-host" "$build/release/ox" "$stage/ox-desktop/"
+        cp "$build/release/ox-desktop" "$build/release/ox-host" "$build/release/ox" "$build/release/oxa-host" "$stage/ox-desktop/"
         cp app/packaging/dev.ox.desktop.desktop app/packaging/ox-desktop.png "$stage/ox-desktop/"
         cp app/packaging/Ghostty-LICENSES.txt "$stage/ox-desktop/"
-        (cd "$stage/ox-desktop" && ldd ./ox-desktop && ldd ./ox-host && ldd ./ox) > "$stage/linked"
+        cp -R "$build/release/oxa-licenses" "$stage/ox-desktop/"
+        (cd "$stage/ox-desktop" && ldd ./ox-desktop && ldd ./ox-host && ldd ./ox && ldd ./oxa-host) > "$stage/linked"
         if grep -q 'not found' "$stage/linked"; then cat "$stage/linked" >&2; exit 1; fi
         awk '/=>/ {print $1}' "$stage/linked" | LC_ALL=C sort -u > "$stage/ox-desktop/shared-libraries.txt"
         tar -czf "$out/ox-desktop-linux-$arch.tar.gz" -C "$stage" ox-desktop

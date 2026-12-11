@@ -44,8 +44,7 @@ pub(super) async fn run(command: &[&str]) -> Result<u8, RelayError> {
 }
 
 fn host(request: Value) -> Result<(), RelayError> {
-    let mut connection =
-        crate::ps::Host::connect_for_routines()?.ok_or("OX host is not running.")?;
+    let mut connection = crate::ps::Host::connect()?.ok_or("OX host is not running.")?;
     if !connection.supports_github_webhooks() {
         return Err("Update the OX host to configure and verify GitHub webhooks.".into());
     }
@@ -57,8 +56,7 @@ fn host(request: Value) -> Result<(), RelayError> {
 }
 
 async fn serve(project: &str, port: u16, isolated: bool) -> Result<u8, RelayError> {
-    if crate::ps::Host::connect_for_routines()?.is_none_or(|host| !host.supports_github_webhooks())
-    {
+    if crate::ps::Host::connect()?.is_none_or(|host| !host.supports_github_webhooks()) {
         return Err("Update and start the OX host before starting the webhook receiver.".into());
     }
     let mut child = sandbox::command(port, isolated)?

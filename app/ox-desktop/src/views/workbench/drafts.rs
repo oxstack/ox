@@ -14,6 +14,14 @@ const ACTIVE_TYPING_GRACE: std::time::Duration = std::time::Duration::from_secs(
 /// drafts never block an update; only unsent image attachments, in-flight sends,
 /// or active typing during an automatic background restart pause it.
 pub(crate) fn block_reason(cx: &App, automatic: bool) -> Option<&'static str> {
+    // A focused window may be reading a transcript or editing a settings field
+    // outside the composer. A background restart can wait for focus to leave OX.
+    if automatic && cx.active_window().is_some() {
+        return Some("Desktop window in use");
+    }
+    if crate::terminal::has_live_panel(cx) {
+        return Some("local terminal session");
+    }
     let panes = cx.try_global::<OpenPanes>()?;
     let mut unsent_image = false;
     let mut active_typing = false;
@@ -43,12 +51,13 @@ pub(crate) fn block_reason(cx: &App, automatic: bool) -> Option<&'static str> {
     }
 }
 
-pub(crate) fn save_all(cx: &App) {
+pub(crate) fn save_all(cx: &App) -> io::Result<()> {
     if let Some(panes) = cx.try_global::<OpenPanes>() {
         for pane in panes.0.iter().filter_map(WeakEntity::upgrade) {
-            pane.read(cx).save_drafts();
+            pane.read(cx).write_drafts()?;
         }
     }
+    Ok(())
 }
 
 pub(super) fn track(cx: &mut Context<Workbench>) {
@@ -118,10 +127,15 @@ impl Workbench {
             let _ = pane.update(cx, |s, _| s.save_drafts());
         }));
     }
+    fn write_drafts(&self) -> io::Result<()> {
+        if let (Some(saved), Some(store)) = (&self.saved_drafts, &self.store) {
+            saved.save(store)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn save_drafts(&self) {
-        if let (Some(saved), Some(store)) = (&self.saved_drafts, &self.store)
-            && let Err(error) = saved.save(store)
-        {
+        if let Err(error) = self.write_drafts() {
             eprintln!("ox-desktop: could not save composer drafts: {error}");
         }
     }

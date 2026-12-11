@@ -78,6 +78,49 @@ pub fn decode_snapshot<E>(
     Ok(())
 }
 
+/// How many sessions a catalog shows running and how many wait for an approval,
+/// as a host's fleet card counts them. Archived sessions are left out; a draft
+/// waiting for its first approval counts once for its scope.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ActivityCounts {
+    pub approvals: usize,
+    pub running: usize,
+}
+
+/// Count a catalog snapshot's scopes for [`ActivityCounts`]. The host answers
+/// `Client::FleetSummary` with this; a client reading an older host counts its
+/// `WatchCatalog` snapshot the same way.
+pub fn activity_counts(scopes: Vec<ScopeState>) -> ActivityCounts {
+    let mut counts = ActivityCounts::default();
+    let mut archived = HashSet::new();
+    let mut waiting = HashSet::new();
+    let Ok(()) = decode_snapshot(scopes, |event| {
+        match event {
+            LiveCatalogEvent::Archived(_, ids) => archived = ids,
+            LiveCatalogEvent::Waiting(_, ids) => waiting = ids,
+            LiveCatalogEvent::DraftWaiting(_, pending) => counts.approvals += usize::from(pending),
+            LiveCatalogEvent::Replace(_, sessions) => {
+                for session in sessions {
+                    if !archived.contains(&session.id) {
+                        if waiting.contains(&session.id) {
+                            counts.approvals += 1;
+                        }
+                        if session.status == "running" {
+                            counts.running += 1;
+                        }
+                    }
+                }
+                archived.clear();
+                waiting.clear();
+            }
+            _ => {}
+        }
+        Ok::<_, std::convert::Infallible>(())
+    });
+    counts
+}
+
 /// Decode a `Server::Delta` and emit its events in change order.
 ///
 /// A `State` change emits only the keys it carries; a missing key leaves that

@@ -438,6 +438,7 @@ pub(crate) struct Engine {
     worker_results: HashMap<u64, linked::ResultState>,
     worker_result_seq: u64,
     receipts: Receipts,
+    action_journal: crate::action_journal::Journal,
     notice_attempts: HashMap<u64, Instant>,
     notice_history: HashMap<u64, notices::HistoryPage>,
     /// Last project default read from the settings snapshot, kept for a failed read.
@@ -489,6 +490,7 @@ mod move_receive;
 mod move_send;
 mod notices;
 mod opencode;
+mod oxa;
 mod routine_access;
 mod routines;
 mod session_messages;
@@ -589,6 +591,7 @@ impl Engine {
             worker_results: Default::default(),
             worker_result_seq: 0,
             receipts: Receipts::default(),
+            action_journal: crate::action_journal::Journal::open(dir)?,
             notice_attempts: HashMap::new(),
             notice_history: HashMap::new(),
             yolo_projects: Vec::new(),
@@ -625,18 +628,33 @@ impl Engine {
     pub(crate) fn move_receiver(&self) -> ox_host_web::move_transport::Receiver {
         move_receive::receiver(self.state_dir.clone(), self.host_id, self.tx.clone())
     }
+    #[cfg(test)]
     pub(crate) fn serve(&mut self, rx: Receiver<Message>) -> io::Result<()> {
+        self.serve_when_ready(rx, || Ok(()))
+    }
+
+    pub(crate) fn serve_when_ready(
+        &mut self,
+        rx: Receiver<Message>,
+        ready: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
         self.recover_routines()?;
         self.recover_worker_results();
         self.advance_source_moves()?;
         self.drive_move_transfers()?;
+        ready()?;
         // Mailbox messages served in a row while a timer was already overdue.
         let mut overdue_streak = 0u32;
         let mut was_engine_idle = self.idle_blockers_without_terminals().is_none();
         loop {
             if let Some(at) = self.draining {
                 let running = self.running_turns();
-                if running == 0 || Instant::now() >= at {
+                let settled = if self.replacement.is_some() {
+                    self.work_blockers().is_none() && self.terminals.active_count() == 0
+                } else {
+                    running == 0
+                };
+                if settled || Instant::now() >= at {
                     crate::handover::record(&self.state_dir, "upgrade", running)?;
                     if running == 0 {
                         crate::transport::flush_outputs(
@@ -759,7 +777,15 @@ impl Engine {
                     self.advance_flows()?;
                     self.expire_shell_waits(now)?;
                 }
-                Some(Message::Replace(binary, _reservation)) => {
+                Some(Message::Replace(binary, reservation)) => {
+                    if reservation.is_none() {
+                        // A forced or overdue update gives outstanding operations
+                        // a short opportunity to finish after closing admission.
+                        self.replacement = Some(binary);
+                        let until = Instant::now() + Duration::from_secs(30);
+                        self.draining = Some(self.draining.map_or(until, |at| at.min(until)));
+                        continue;
+                    }
                     let running = self.running_turns();
                     crate::handover::record(&self.state_dir, "upgrade", running)?;
                     if running == 0 {
@@ -771,6 +797,7 @@ impl Engine {
                     break;
                 }
                 Some(Message::Stop) => {
+                    self.replacement = None;
                     crate::handover::record(&self.state_dir, "stop", self.running_turns())?;
                     break;
                 }
@@ -1152,7 +1179,7 @@ impl Engine {
             } => {
                 let scope = canonical_scope(scope)?;
                 let result=self.running.get(&scope)
-                    .filter(|_| scope.route.runtime != Runtime::OpenCode)
+                    .filter(|_| !scope.route.runtime.api_only())
                     .filter(|_|client.subscription.as_ref()==Some(&Some(scope.clone())) && !key.is_empty() && key.len()<=256)
                     .filter(|l|l.store.can_send(Some(&thread)) && !l.store.in_terminal(&thread)
                         && l.store.transcript(&thread).is_some_and(|t|t.active_turn().is_none())
@@ -1218,6 +1245,23 @@ impl Engine {
                 let processes = self.processes();
                 self.reply(id, Server::Processes { id: key, processes })
             }
+            Client::FleetSummary { id: key } => {
+                self.read_subscription_usage_if_due(false);
+                let activity = ox_desk_core::live_catalog::activity_counts(
+                    self.running
+                        .values()
+                        .map(|live| &live.state)
+                        .chain(self.cold.values())
+                        .map(catalog_snapshot)
+                        .collect(),
+                );
+                let summary = wire::FleetSummary {
+                    activity,
+                    resources: Some(self.host_resources()),
+                    subscription_usage: Some(self.subscription_usage()),
+                };
+                self.reply(id, Server::FleetSummary { id: key, summary })
+            }
             Client::WatchHost => {
                 if !self.clients.values().any(|c| c.watch_resources) {
                     self.next_resources = Instant::now() + crate::resources::INTERVAL;
@@ -1269,14 +1313,22 @@ impl Engine {
                 self.subscribe(id, scope, after)
             }
             Client::LocalOpenCodeAvailable { project } => {
-                // A same-user socket can ask this before Hello. The bridge denies it,
-                // and this boolean projects unchanged at every wire version.
-                let available = (client.version.is_none()
+                // A same-user socket can ask this before Hello. The bridge denies it.
+                let local_project = (client.version.is_none()
                     || client.surface == Some(ox_desk_core::surface::Surface::Desktop))
                     && project.is_absolute()
-                    && project.is_dir()
-                    && self.config.installed(Runtime::OpenCode);
-                self.reply(id, Server::LocalOpenCodeAvailable { available })
+                    && project.is_dir();
+                self.reply(
+                    id,
+                    Server::LocalOpenCodeAvailable {
+                        available: local_project && self.config.installed(Runtime::OpenCode),
+                        oxa: local_project
+                            && client
+                                .version
+                                .is_none_or(|version| version >= wire::OXA_VERSION)
+                            && self.config.installed(Runtime::Oxa),
+                    },
+                )
             }
             Client::WatchHandoffReads { proof } => {
                 if self.clients.get(&id).is_some_and(|c| {
@@ -1565,6 +1617,27 @@ impl Engine {
                     }
                     _ => None,
                 };
+                let durable = crate::action_journal::needs_receipt(&action);
+                if durable {
+                    use crate::action_journal::Admission;
+                    match self.action_journal.claim(&scope, &key, hash) {
+                        Ok(Admission::New) => (),
+                        Ok(Admission::Accepted(thread)) => {
+                            if let Some(thread) = thread {
+                                self.reply(
+                                    id,
+                                    Server::Opened {
+                                        id: key.clone(),
+                                        scope: scope.clone(),
+                                        thread,
+                                    },
+                                )?;
+                            }
+                            return self.reply(id, Server::Ack { id: key });
+                        }
+                        Err(e) => return self.reply(id, fail(e.to_string())),
+                    }
+                }
                 let result = match self.act(id, &key, &scope, action, approval) {
                     Ok(()) => Server::Ack { id: key.clone() },
                     Err(e) => fail(e.to_string()),
@@ -1577,9 +1650,9 @@ impl Engine {
                 // Only accepted actions are receipts. A refusal is often transient, so a corrected
                 // retry with the same key must run again rather than replay the refusal.
                 let awaiting_input = accepted
-                    && (scope.route.runtime == Runtime::OpenCode || input_thread.is_some())
+                    && (scope.route.runtime.api_only() || input_thread.is_some())
                     && self.running.get_mut(&scope).is_some_and(|live| {
-                        let waiting = if scope.route.runtime == Runtime::OpenCode {
+                        let waiting = if scope.route.runtime.api_only() {
                             live.store.opencode_has_pending(&key)
                         } else {
                             input_thread
@@ -1600,6 +1673,19 @@ impl Engine {
                     });
                 let waiting = awaiting_input
                     || (accepted && self.waiting_open_client(&scope, &key).is_some());
+                if durable {
+                    if !accepted {
+                        self.action_journal.refused(&scope, &key)?;
+                    } else if !waiting
+                        && !self.running.get(&scope).is_some_and(|live| {
+                            live.opening
+                                .as_ref()
+                                .is_some_and(|(_, opening)| opening == &key)
+                        })
+                    {
+                        self.action_journal.observe(&scope, &result)?;
+                    }
+                }
                 // Keep in-flight input outside the bounded completed-receipt cache.
                 if accepted && !awaiting_input {
                     self.receipts
@@ -2240,8 +2326,7 @@ impl Engine {
             }
         });
         let into = inbox.clone();
-        let opencode = scope.route.runtime == Runtime::OpenCode;
-        let mut store = if opencode {
+        let mut store = if scope.route.runtime == Runtime::OpenCode {
             opencode::open(
                 scope,
                 self.host_id.to_string(),
@@ -2249,6 +2334,10 @@ impl Engine {
                 &self.config,
                 move |event| into.push(event),
             )?
+        } else if scope.route.runtime == Runtime::Oxa {
+            oxa::open(scope, &self.state_dir, &self.config, move |event| {
+                into.push(event)
+            })?
         } else {
             self.config
                 .open(scope, prepared, move |event| into.push(event))?
@@ -2297,7 +2386,7 @@ impl Engine {
             .cold
             .remove(scope)
             .or(prior)
-            .filter(|_| !opencode)
+            .filter(|_| !scope.route.runtime.api_only())
             .map(|old| old.sessions)
             .unwrap_or_default();
         // Threads the host had no process for stay resumable by a send.
@@ -2478,7 +2567,7 @@ impl Engine {
                 "Approval was already resolved or belongs to an earlier runtime",
             ));
         }
-        if scope.route.runtime == Runtime::OpenCode {
+        if scope.route.runtime.api_only() {
             // Its route worker answers later, under the key of the client's action.
             live.store.opencode_key(key);
         }
@@ -2739,7 +2828,7 @@ impl Engine {
                         Action::Submit(owner) => {
                             let draft = live.store.draft(owner.as_deref()).to_owned();
                             let images = live.store.draft_images(owner.as_deref()).to_vec();
-                            if scope.route.runtime == Runtime::OpenCode {
+                            if scope.route.runtime.api_only() {
                                 submitted_draft = Some((draft.clone(), images.clone()));
                             }
                             Action::SendImages(owner.clone(), draft, images)
@@ -3222,7 +3311,7 @@ impl Engine {
             });
         }
         let mut created = Vec::new();
-        if scope.route.runtime == Runtime::OpenCode {
+        if scope.route.runtime.api_only() {
             for (key, result) in live.store.take_opencode_completions() {
                 let Some(input) = live.awaiting_input.remove(&key) else {
                     // Approval-held starts have a receipt but reach the native queue only
@@ -3248,7 +3337,10 @@ impl Engine {
                             }
                             Ok(None) => Server::Error {
                                 id: Some(key.clone()),
-                                message: "OpenCode did not report the opened session.".into(),
+                                message: format!(
+                                    "{} did not report the opened session.",
+                                    scope.route.runtime.name()
+                                ),
                             },
                             Err(message) => Server::Error {
                                 id: Some(key.clone()),
@@ -3353,6 +3445,7 @@ impl Engine {
             live.fork_origin = None;
         }
         for (client, frame) in &created {
+            self.action_journal.observe(scope, frame)?;
             if *client == routines::ROUTINE_CLIENT {
                 match frame {
                     Server::Opened { id, thread, .. } => {
@@ -3579,6 +3672,10 @@ impl Engine {
         if self.draining.is_some() || self.update_reserved() {
             return Some("another update is in progress".into());
         }
+        self.work_blockers()
+    }
+
+    fn work_blockers(&self) -> Option<String> {
         let connected = |live: &Live| {
             !matches!(
                 live.store.state(),
@@ -4680,6 +4777,7 @@ impl Engine {
                         ox_desk_core::runtime::Runtime::Claude => "claude",
                         ox_desk_core::runtime::Runtime::Antigravity => "antigravity",
                         ox_desk_core::runtime::Runtime::OpenCode => "opencode",
+                        ox_desk_core::runtime::Runtime::Oxa => "oxa",
                     }
                 }
                 .into(),
@@ -5085,7 +5183,6 @@ fn catalog_row(view: &wire::SessionView) -> wire::SessionView {
         "owned",
         "route",
         "origin",
-        "worker_marks",
         "worker_model",
         "worker_notice",
         "last_result",
@@ -5094,6 +5191,11 @@ fn catalog_row(view: &wire::SessionView) -> wire::SessionView {
     ]
     .into_iter()
     .filter_map(|k| Some((k.to_owned(), view.detail.get(k)?.clone())))
+    .chain(
+        view.detail
+            .get("worker_marks")
+            .map(|marks| ("worker_marks".to_owned(), catalog_worker_marks(marks))),
+    )
     .chain(
         catalog_linked_workers(&view.detail["linked_workers"])
             .map(|jobs| ("linked_workers".to_owned(), jobs)),
@@ -5114,6 +5216,17 @@ fn catalog_row(view: &wire::SessionView) -> wire::SessionView {
             .collect(),
         detail,
     }
+}
+/// Worker marks without the finished run's answer. `last.result` holds a
+/// worker's whole final message, and on a busy host it was three quarters of
+/// the catalog. No list reads it: a parent reads the answer through the worker
+/// tools, and a person reads it in the worker's own transcript.
+fn catalog_worker_marks(marks: &serde_json::Value) -> serde_json::Value {
+    let mut marks = marks.clone();
+    if let Some(last) = marks.get_mut("last").and_then(|l| l.as_object_mut()) {
+        last.remove("result");
+    }
+    marks
 }
 /// The linked-worker roster a sidebar needs to nest remote workers under their
 /// lead: identity, host, title, route, status and target session. Ceilings,
@@ -6281,6 +6394,55 @@ mod tests {
     }
 
     #[test]
+    fn a_client_older_than_grouped_routes_is_told_to_update() {
+        let root = tempfile::tempdir().unwrap();
+        let config = RuntimeConfig {
+            ox: "/usr/bin/false".into(),
+            path: "/bin".into(),
+            desktop: root.path().into(),
+            home: None,
+            codex_home: None,
+            stock_clients: None,
+        };
+        let (tx, _rx) = std::sync::mpsc::sync_channel(8);
+        let mut engine = Engine::open(config, root.path(), tx).unwrap();
+        for (id, version) in [(1, wire::COMPACT_ROUTES_VERSION - 1), (2, wire::VERSION)] {
+            let (peer, frames) = crate::transport::test_peer();
+            engine.clients.insert(
+                id,
+                ClientState {
+                    update_lease: None,
+                    peer,
+                    version: None,
+                    prepared: None,
+                    subscription: None,
+                    catalog: false,
+                    watch_resources: false,
+                    terminal: false,
+                    surface: None,
+                },
+            );
+            let answer = engine.request(id, Client::Hello { version });
+            let packet = frames.try_recv().unwrap();
+            let raw: serde_json::Value = serde_json::from_slice(&packet).unwrap();
+            if version < wire::MIN_VERSION {
+                assert!(answer.is_err());
+                let message = wire::version_mismatch(wire::VERSION, version);
+                assert!(message.contains("Update OX"), "{message}");
+                assert!(matches!(serde_json::from_value::<Server>(raw).unwrap(),
+                        Server::Error { message: got, .. } if got == message));
+            } else {
+                answer.unwrap();
+                assert!(raw["routes"]["runtimes"].is_array(), "{raw}");
+                assert!(matches!(
+                    serde_json::from_value::<Server>(raw).unwrap(),
+                    Server::Hello { version: got, .. } if got == version
+                ));
+            }
+        }
+    }
+
+    #[test]
     fn a_connection_declares_its_surface_once_after_a_hello_that_offers_it() {
         use ox_desk_core::surface::{CAPABILITY, Surface};
         let root = tempfile::tempdir().unwrap();
@@ -6515,6 +6677,43 @@ mod tests {
                 .iter()
                 .any(|c| matches!(c, Change::Transcript { .. }))
         );
+    }
+
+    #[test]
+    fn a_catalog_row_keeps_how_a_worker_ended_but_not_its_answer() {
+        let answer = "A long final answer. ".repeat(500);
+        let marks = json!({
+            "cancelled": false,
+            "started_at": 1,
+            "run_started_at": 1,
+            "actual_model": "model-a",
+            "last": {"status": "completed", "result": answer, "model": "model-a"},
+        });
+        let view = wire::SessionView {
+            id: "worker".into(),
+            title: "Worker".into(),
+            parent: None,
+            status: "idle".into(),
+            updated_at: 1,
+            capabilities: vec![],
+            detail: json!({
+                "owned": true,
+                "worker_marks": marks,
+                "last_result": {"turn": "t1", "completed_at": 2, "outcome": "completed"},
+            }),
+        };
+        let row = catalog_row(&view);
+        let mut expected = marks.clone();
+        expected["last"].as_object_mut().unwrap().remove("result");
+        assert_eq!(row.detail["worker_marks"], expected);
+        assert_eq!(row.detail["last_result"], view.detail["last_result"]);
+        assert!(
+            !serde_json::to_string(&row)
+                .unwrap()
+                .contains("final answer")
+        );
+        // The host's own row, which it saves and restores marks from, is untouched.
+        assert_eq!(view.detail["worker_marks"]["last"]["result"], answer);
     }
 
     #[test]
@@ -6870,6 +7069,18 @@ mod tests {
                 stock_clients: None,
             }
         }
+        #[test]
+        fn an_explicit_stop_during_forced_retirement_keeps_the_host_stopped() {
+            let root = tempfile::tempdir().unwrap();
+            let (tx, rx) = std::sync::mpsc::sync_channel(8);
+            let mut engine = Engine::open(config(root.path()), root.path(), tx.clone()).unwrap();
+            let _busy = engine.terminals.enter_starting().unwrap();
+            tx.send(Message::Replace("/unused".into(), None)).unwrap();
+            tx.send(Message::Stop).unwrap();
+            engine.serve(rx).unwrap();
+            assert!(engine.replacement.is_none());
+            assert_eq!(crate::handover::peek(root.path()).unwrap().reason, "stop");
+        }
         fn view(scope: &Scope, id: &str, status: &str, access: &str) -> wire::SessionView {
             let row = ThreadRow {
                 worker: false,
@@ -6952,13 +7163,26 @@ mod tests {
                     capabilities: vec!["start".into()],
                     sessions,
                     asks,
-                    transcripts: transcripts
-                        .into_iter()
-                        .map(|(id, t)| (id.to_owned(), t))
-                        .collect(),
+                    transcripts: Default::default(),
                     detail: json!({}),
                     synced: Default::default(),
                 }],
+            })));
+            // A snapshot carries no items: each thread's timeline comes as the host's
+            // answer to reading its items, even a timeline that holds none.
+            store.apply(LinkEvent::Host(Box::new(Server::Delta {
+                cursor: Cursor {
+                    epoch: "e".into(),
+                    seq: 2,
+                },
+                scope: scope.clone(),
+                changes: transcripts
+                    .into_iter()
+                    .map(|(id, timeline)| Change::Transcript {
+                        thread: id.to_owned(),
+                        timeline,
+                    })
+                    .collect(),
             })));
             let _ = store.drain(vec![], Instant::now());
             (live_store(scope, store), log)

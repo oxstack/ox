@@ -1704,13 +1704,13 @@ fn collect_stream_text(
     if change["thread"].as_str() != Some(thread) {
         return;
     }
+    // An item's text as the host holds it: on the wire a user, tool or thinking item
+    // leaves out the text its detail holds.
     let insert = |items: &mut BTreeMap<(String, String), String>, item: &Value| {
-        if let (Some(turn), Some(id)) = (item["turn"].as_str(), item["id"].as_str()) {
-            items.insert(
-                (turn.to_owned(), id.to_owned()),
-                item["text"].as_str().unwrap_or_default().to_owned(),
-            );
-        }
+        let mut item: ox_desk_core::host_protocol::TimelineItem =
+            serde_json::from_value(item.clone()).expect("the host sent a timeline item");
+        item.restore();
+        items.insert((item.turn, item.id), item.text);
     };
     match change["kind"].as_str() {
         Some("transcript") => {

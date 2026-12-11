@@ -144,7 +144,6 @@ pub(super) async fn routine(
     app: &App,
     device: &str,
     request: ox_desk_core::routines::RoutineRequest,
-    intervals: bool,
 ) -> Result<Json<Value>, ErrCode> {
     {
         let state = app.state.lock().unwrap();
@@ -161,12 +160,7 @@ pub(super) async fn routine(
         "settings-routine-{:016x}",
         getrandom::u64().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
     );
-    let reply = match timeout(
-        EDIT_TIMEOUT,
-        forward_routine(app, &id, device, request, intervals),
-    )
-    .await
-    {
+    let reply = match timeout(EDIT_TIMEOUT, forward_routine(app, &id, device, request)).await {
         Ok(Ok(reply)) => reply,
         Ok(Err(_)) | Err(_) => json!({"error": OFFLINE}),
     };
@@ -181,38 +175,21 @@ async fn forward_routine(
     id: &str,
     device: &str,
     request: ox_desk_core::routines::RoutineRequest,
-    intervals: bool,
 ) -> std::io::Result<Value> {
     let conn = bridge::connect(&app.host).await?;
     let (reader, mut writer) = conn.into_split();
     let mut reader = BufReader::new(reader);
     let mut buf = Vec::new();
-    use ox_desk_core::host_protocol::ROUTINE_INTERVAL_VERSION;
-    let offered = if intervals {
-        VERSION
-    } else {
-        ROUTINE_INTERVAL_VERSION - 1
-    };
-    bridge::write(&mut writer, &Client::Hello { version: offered }).await?;
-    let version =
-        match serde_json::from_slice::<Server>(&bridge::line(&mut reader, &mut buf).await?)? {
-            Server::Hello {
-                capabilities,
-                version,
-                ..
-            } if capabilities
+    bridge::write(&mut writer, &Client::Hello { version: VERSION }).await?;
+    match serde_json::from_slice::<Server>(&bridge::line(&mut reader, &mut buf).await?)? {
+        Server::Hello { capabilities, .. }
+            if capabilities
                 .iter()
-                .any(|value| value == ox_desk_core::routines::CAPABILITY) =>
-            {
-                version
-            }
-            Server::Hello { .. } => {
-                return Ok(json!({"error": "Update OX on this host to use routines."}));
-            }
-            _ => return Err(std::io::Error::other("Incompatible session host")),
-        };
-    if request.uses_interval() && version < ROUTINE_INTERVAL_VERSION {
-        return Ok(json!({"error": "Update OX on this host to use interval schedules."}));
+                .any(|value| value == ox_desk_core::routines::CAPABILITY) => {}
+        Server::Hello { .. } => {
+            return Ok(json!({"error": "Update OX on this host to use routines."}));
+        }
+        _ => return Err(std::io::Error::other("Incompatible session host")),
     }
     bridge::write(
         &mut writer,

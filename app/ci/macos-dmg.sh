@@ -35,6 +35,7 @@ if [ "$#" -eq 1 ]; then
     bin="$copied/Contents/MacOS"
     version=$("$bin/ox" --version)
     [ "$("$bin/ox-host" --version)" = "ox-host ${version#ox }" ]
+    "$bin/oxa-host" --version | grep -q '^oxa-host '
     [ "$("$bin/ox-desktop" --version)" = "ox-desktop ${version#ox }" ]
     exit
 fi

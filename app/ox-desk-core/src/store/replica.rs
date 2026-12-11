@@ -626,8 +626,11 @@ impl Store {
         } else {
             merge_meta(t, detail);
         }
-        if !t.host_based && waiting {
-            t.loading = true;
+        if !t.host_based {
+            // Not ready to show or send to until its items come.
+            t.ready = false;
+            t.verified = false;
+            t.loading |= waiting;
         }
         self.changed.transcript(thread);
     }

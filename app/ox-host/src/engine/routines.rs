@@ -673,10 +673,10 @@ impl Engine {
                 _ => {}
             }
             let thread = entry.run.thread.as_deref();
-            // An OpenCode session takes input only once the route has opened it,
+            // API-only harness sessions take input once the route has opened them,
             // as after a restart. Open the lead and wait for it.
             if let Some(thread) = thread
-                && scope.route.runtime == Runtime::OpenCode
+                && scope.route.runtime.api_only()
                 && !live.store.has_live_session(thread)
             {
                 if now.saturating_sub(attempt.started_at) > 60 {

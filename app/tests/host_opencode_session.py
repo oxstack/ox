@@ -20,6 +20,7 @@ import time
 import uuid
 
 from host_antigravity_session import Client, ask, ready, response, setup, snapshot
+from host_stock_session import assert_refuses_older
 from host_fixture import session_host
 from opencode_host_contract import MODEL, blocked_proxy_env, report_version
 from opencode_host_runtime import RuntimeProvider
@@ -267,6 +268,7 @@ def exercise(root, host, ox, stock, provider, network):
                     "attach_image",
                     "mention",
                 ]
+            assert_refuses_older(env["OX_HOST_SOCKET"])
 
             client.act(route, "new", {"send_text": [None, "reconnect"]})
             opened = response(client, "new", {"opened"})

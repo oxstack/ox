@@ -184,7 +184,7 @@ impl Store {
                     model,
                 })
             }
-            crate::runtime::Runtime::OpenCode => None,
+            crate::runtime::Runtime::OpenCode | crate::runtime::Runtime::Oxa => None,
         }
     }
     /// The model a person's `action` explicitly chooses for the new-conversation
@@ -233,11 +233,7 @@ impl Store {
     pub fn same_model_route(&self, model: &str) -> bool {
         match &self.profile.route.billing {
             Billing::Subscription => true,
-            Billing::Api(active)
-                if self.profile.route.runtime == crate::runtime::Runtime::OpenCode =>
-            {
-                active == model
-            }
+            Billing::Api(active) if self.profile.route.runtime.api_only() => active == model,
             Billing::Api(active)
                 if self.is_session_scoped() || self.profile.provider == "codeox" =>
             {
