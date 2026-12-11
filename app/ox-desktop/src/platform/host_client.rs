@@ -10,7 +10,7 @@ use ox_desk_core::{
     runtime::Runtime,
     store::{Route, Store, ThreadRow, replica},
 };
-use ox_host_service::{Paths, connect_running, ensure_running, is_running};
+use ox_host_service::{Paths, connect_or_start, connect_running};
 #[cfg(test)]
 use std::io::BufRead as _;
 use std::{
@@ -55,6 +55,7 @@ impl HostLink {
             return Ok((false, false));
         };
         socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+        socket.set_write_timeout(Some(Duration::from_secs(5)))?;
         write_frame(
             &mut socket,
             &Client::LocalOpenCodeAvailable {
@@ -323,11 +324,11 @@ impl HostLink {
             let limits = host.map(|h| h.subscription_limits).unwrap_or_default();
             return Ok((overview::from_limits(&limits), true));
         }
-        write_frame(&mut socket, &Client::RefreshSubscriptionUsage { force })?;
         // A read asks each stock client in turn, which the host bounds at 25 s.
-        socket.set_read_timeout(Some(Duration::from_secs(45)))?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(45);
+        write_frame(&mut socket, &Client::RefreshSubscriptionUsage { force })?;
         loop {
-            match read_frame(&mut input)? {
+            match read_frame_until(&mut input, deadline)? {
                 Server::HostStatus { host } => {
                     return Ok((host.subscription_usage.unwrap_or_default(), false));
                 }
@@ -342,8 +343,7 @@ impl HostLink {
         match self {
             Self::Local => {
                 let paths = Paths::discover()?;
-                ensure_running(&paths)?;
-                handshake_stream(UnixStream::connect(&paths.socket)?, None)
+                handshake_stream(connect_or_start(&paths)?, None)
             }
             Self::Remote(host) => handshake_stream(host.connect()?, Some(&host.id)),
         }
@@ -365,11 +365,12 @@ impl HostLink {
     ) -> io::Result<()> {
         let (mut input, mut socket, _, _) = self.handshake()?;
         // A host that stops answering must not hold the alert forever: the
-        // caller opens the conversation when this fails.
-        socket.set_read_timeout(Some(Duration::from_secs(30)))?;
+        // caller opens the conversation when this fails. Use a cumulative
+        // deadline so active scope deltas cannot reset SO_RCVTIMEO indefinitely.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
         let key = format!("alert-{:016x}", getrandom::u64().map_err(io::Error::other)?);
-        answer_on(
-            &mut input,
+        answer_with_reader(
+            || read_frame_until(&mut input, deadline),
             &mut socket,
             &key,
             scope,
@@ -382,8 +383,29 @@ impl HostLink {
 /// Subscribe to the scope, read the host's snapshot of that scope to find the
 /// request, then send the one answer under `key` and wait for the host's reply to
 /// that key. Frames for the subscription are skipped.
+#[cfg(test)]
 fn answer_on(
     input: &mut impl io::BufRead,
+    socket: &mut impl io::Write,
+    key: &str,
+    scope: Scope,
+    approval: &ApprovalRef,
+    thread: &str,
+    button: crate::app::notifications::Button,
+) -> io::Result<()> {
+    answer_with_reader(
+        || read_frame(input),
+        socket,
+        key,
+        scope,
+        approval,
+        thread,
+        button,
+    )
+}
+
+fn answer_with_reader(
+    mut next_frame: impl FnMut() -> io::Result<Server>,
     socket: &mut impl io::Write,
     key: &str,
     scope: Scope,
@@ -400,7 +422,7 @@ fn answer_on(
         },
     )?;
     let (token, index) = loop {
-        match read_frame(input)? {
+        match next_frame()? {
             Server::Snapshot { scopes, .. } => {
                 break pressed_answer(&scopes, &scope, approval, thread, button)?;
             }
@@ -419,7 +441,7 @@ fn answer_on(
         },
     )?;
     loop {
-        match read_frame(input)? {
+        match next_frame()? {
             Server::Ack { id } if id == key => return Ok(()),
             Server::Error {
                 id: Some(id),
@@ -580,13 +602,13 @@ pub(crate) fn reserve_idle_update(store: &std::path::Path) -> io::Result<IdlePro
         Err(std::fs::TryLockError::Error(e)) => return Err(e),
     }
     let paths = Paths::discover()?;
-    if !is_running(&paths)? {
+    let Some(stream) = connect_running(&paths)? else {
         return Ok(match ox_host_service::reserve_stopped_host(&paths)? {
             Some(lock) => IdleProbe::Reserved(IdleReservation::Stopped(lock)),
             None => IdleProbe::Busy(Some("session host is starting or stopping".into())),
         });
-    }
-    let (mut input, mut socket, caps, _) = open_handshake(&paths)?;
+    };
+    let ((mut input, mut socket, caps, _), _) = handshake_stream(stream, None)?;
     if !caps
         .iter()
         .any(|c| c == ox_desk_core::host_protocol::IDLE_UPDATE)
@@ -615,22 +637,85 @@ pub(crate) const HOST_NOT_RUNNING: &str = "Session host not running";
 /// Connects to a host that is already up and never starts one, so a background poll
 /// cannot revive a host the user stopped.
 fn connect_existing(paths: &Paths) -> io::Result<BufReader<UnixStream>> {
-    if !is_running(paths)? {
+    let Some(stream) = connect_running(paths)? else {
         return Err(io::Error::new(
             io::ErrorKind::NotConnected,
             HOST_NOT_RUNNING,
         ));
-    }
-    open_handshake(paths).map(|(input, _, _, _)| input)
+    };
+    handshake_stream(stream, None).map(|((input, _, _, _), _)| input)
 }
-fn open_handshake(paths: &Paths) -> io::Result<StreamHello> {
-    handshake_stream(UnixStream::connect(&paths.socket)?, None).map(|(stream, _)| stream)
+struct DeadlineReader<'a> {
+    inner: &'a mut BufReader<UnixStream>,
+    deadline: std::time::Instant,
+}
+
+impl DeadlineReader<'_> {
+    fn arm_timeout(&self) -> io::Result<()> {
+        let Some(remaining) = self
+            .deadline
+            .checked_duration_since(std::time::Instant::now())
+        else {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "The session host did not answer in time.",
+            ));
+        };
+        match self
+            .inner
+            .get_ref()
+            .set_read_timeout(Some(remaining.max(Duration::from_millis(1))))
+        {
+            Ok(()) => Ok(()),
+            // On macOS, setsockopt(SO_RCVTIMEO) returns EINVAL once the peer has
+            // already closed; let the upcoming read observe EOF cleanly.
+            Err(err) if err.kind() == io::ErrorKind::InvalidInput => Ok(()),
+            Err(err) => Err(err),
+        }
+    }
+}
+
+impl io::Read for DeadlineReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.inner.buffer().is_empty() {
+            self.arm_timeout()?;
+        }
+        self.inner.read(buf)
+    }
+}
+
+impl io::BufRead for DeadlineReader<'_> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        if self.inner.buffer().is_empty() {
+            self.arm_timeout()?;
+        }
+        self.inner.fill_buf()
+    }
+
+    fn consume(&mut self, amt: usize) {
+        self.inner.consume(amt);
+    }
+}
+
+/// Read one server frame while enforcing a cumulative wall-clock `deadline` across
+/// every underlying socket read, so neither unrelated frames nor a trickled single
+/// frame can reset `SO_RCVTIMEO` indefinitely.
+fn read_frame_until(
+    input: &mut BufReader<UnixStream>,
+    deadline: std::time::Instant,
+) -> io::Result<Server> {
+    let mut reader = DeadlineReader {
+        inner: input,
+        deadline,
+    };
+    read_frame(&mut reader)
 }
 fn handshake_stream(
     mut socket: UnixStream,
     remote_id: Option<&str>,
 ) -> io::Result<(StreamHello, Option<ox_desk_core::host_protocol::HostInfo>)> {
     socket.set_read_timeout(Some(Duration::from_secs(15)))?;
+    socket.set_write_timeout(Some(Duration::from_secs(15)))?;
     write_frame(&mut socket, &Client::Hello { version: VERSION })?;
     let mut input = BufReader::new(socket.try_clone()?);
     let (caps, host, version) = match read_frame(&mut input)? {
@@ -1193,6 +1278,7 @@ impl ProcessMonitor {
 }
 
 fn read_processes(input: &mut BufReader<UnixStream>) -> io::Result<Vec<ProcessView>> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
     write_frame(
         input.get_mut(),
         &Client::ListProcesses {
@@ -1200,7 +1286,7 @@ fn read_processes(input: &mut BufReader<UnixStream>) -> io::Result<Vec<ProcessVi
         },
     )?;
     loop {
-        match read_frame(input)? {
+        match read_frame_until(input, deadline)? {
             Server::Processes { id, processes } if id == "processes" => return Ok(processes),
             Server::Error { id, message } if id.as_deref().is_none_or(|i| i == "processes") => {
                 return Err(io::Error::other(message));
@@ -1223,8 +1309,7 @@ impl HostLink {
             return Ok(());
         }
         let (mut input, mut socket, _, _) = self.handshake()?;
-        socket.set_read_timeout(Some(Duration::from_secs(30)))?;
-        socket.set_write_timeout(Some(Duration::from_secs(15)))?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
         write_frame(
             &mut socket,
             &Client::Subscribe {
@@ -1254,7 +1339,7 @@ impl HostLink {
         }
         let mut failure = None;
         while !waiting.is_empty() {
-            match read_frame(&mut input)? {
+            match read_frame_until(&mut input, deadline)? {
                 Server::Ack { id } => {
                     waiting.remove(&id);
                 }
@@ -1748,8 +1833,7 @@ mod process_monitor_tests {
         let start = |polls| {
             let listener = UnixListener::bind(&paths.socket).unwrap();
             thread::spawn(move || {
-                // connect_existing checks that the socket belongs to a live host.
-                drop(listener.accept().unwrap());
+                // connect_existing connects once and handshakes on that same stream.
                 let (mut out, _) = listener.accept().unwrap();
                 out.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
                 let mut input = BufReader::new(out.try_clone().unwrap());
@@ -1791,5 +1875,108 @@ mod process_monitor_tests {
         let next = start(1);
         assert!(monitor.list_at(&paths).unwrap().is_empty());
         next.join().unwrap();
+    }
+
+    #[test]
+    fn read_frame_until_enforces_cumulative_deadline_under_unrelated_frames() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let peer = thread::spawn(move || {
+            for i in 0..40 {
+                if writeln!(server, r#"{{"type":"ack","id":"noise-{i}"}}"#).is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+        });
+        let mut input = BufReader::new(client);
+        let started = std::time::Instant::now();
+        let deadline = started + Duration::from_millis(120);
+        let err = loop {
+            match read_frame_until(&mut input, deadline) {
+                Ok(Server::Ack { id }) if id == "wanted" => panic!("unexpected wanted ack"),
+                Ok(_) => continue,
+                Err(err) => break err,
+            }
+        };
+        assert!(
+            matches!(
+                err.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            ),
+            "expected timeout, got {err:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "cumulative deadline must not be extended by unrelated frames"
+        );
+        drop(input);
+        let _ = peer.join();
+    }
+
+    #[test]
+    fn read_frame_until_enforces_cumulative_deadline_across_trickled_single_frame() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let peer = thread::spawn(move || {
+            let chunk = br#"{"type":"ack","id":""#;
+            if server.write_all(chunk).is_err() {
+                return;
+            }
+            for _ in 0..30 {
+                thread::sleep(Duration::from_millis(20));
+                if server.write_all(b"a").is_err() {
+                    return;
+                }
+            }
+            let _ = server.write_all(b"\"}\n");
+        });
+        let mut input = BufReader::new(client);
+        let started = std::time::Instant::now();
+        let deadline = started + Duration::from_millis(120);
+        let err = read_frame_until(&mut input, deadline).unwrap_err();
+        assert!(
+            matches!(
+                err.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            ),
+            "expected timeout on trickled single frame, got {err:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(400),
+            "trickled bytes inside a single frame must not extend the cumulative deadline (took {:?})",
+            started.elapsed()
+        );
+        drop(input);
+        let _ = peer.join();
+    }
+
+    #[test]
+    fn handshake_stream_keeps_write_timeout_configured() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        let peer = thread::spawn(move || {
+            server
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut input = BufReader::new(server.try_clone().unwrap());
+            let mut line = String::new();
+            input.read_line(&mut line).unwrap();
+            writeln!(
+                server,
+                r#"{{"type":"hello","version":{VERSION},"capabilities":[],"routes":{{"aliases":[],"runtimes":[]}},"projects":[]}}"#
+            )
+            .unwrap();
+            // Keep the peer socket open until the client finishes clearing its
+            // post-handshake read timeout (macOS returns EINVAL on setsockopt
+            // after the peer closes).
+            let _ = done_rx.recv_timeout(Duration::from_secs(5));
+        });
+        let ((_input, socket, _, _), _) = handshake_stream(client, None).unwrap();
+        assert_eq!(
+            socket.write_timeout().unwrap(),
+            Some(Duration::from_secs(15))
+        );
+        assert_eq!(socket.read_timeout().unwrap(), None);
+        let _ = done_tx.send(());
+        peer.join().unwrap();
     }
 }

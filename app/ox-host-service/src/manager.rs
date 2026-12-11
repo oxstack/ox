@@ -1,13 +1,13 @@
 //! Install login startup using the native per-user service manager.
-use super::{Paths, binary, home, is_running, lock_file};
+use super::{HostLock, Paths, binary, home, is_running};
 use std::{
     env,
     ffi::OsStr,
-    fs::{self, File},
+    fs,
     io::{self, Read, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Command, ExitStatus, Stdio},
     sync::atomic::{AtomicU64, Ordering},
     thread,
     time::{Duration, Instant},
@@ -71,20 +71,26 @@ fn run(tool: &str, args: &[&OsStr]) -> io::Result<()> {
     run_bounded(tool, args, COMMAND_TIMEOUT)
 }
 
-fn run_bounded(tool: &str, args: &[&OsStr], timeout: Duration) -> io::Result<()> {
-    let mut child = Command::new(tool)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let mut stderr_pipe = child.stderr.take();
-    let stderr_reader = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut pipe) = stderr_pipe.take() {
+fn run_status_bounded(
+    tool: &str,
+    args: &[&OsStr],
+    timeout: Duration,
+    capture_stderr: bool,
+) -> io::Result<(ExitStatus, Vec<u8>)> {
+    let mut cmd = Command::new(tool);
+    cmd.args(args).stdin(Stdio::null()).stdout(Stdio::null());
+    if capture_stderr {
+        cmd.stderr(Stdio::piped());
+    } else {
+        cmd.stderr(Stdio::null());
+    }
+    let mut child = cmd.spawn()?;
+    let stderr_reader = child.stderr.take().map(|mut pipe| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
             let _ = pipe.read_to_end(&mut buf);
-        }
-        buf
+            buf
+        })
     });
     let deadline = Instant::now() + timeout;
     let status = loop {
@@ -93,7 +99,9 @@ fn run_bounded(tool: &str, args: &[&OsStr], timeout: Duration) -> io::Result<()>
             None if Instant::now() >= deadline => {
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = stderr_reader.join();
+                if let Some(reader) = stderr_reader {
+                    let _ = reader.join();
+                }
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!("{tool} did not finish within {}s", timeout.as_secs()),
@@ -102,7 +110,14 @@ fn run_bounded(tool: &str, args: &[&OsStr], timeout: Duration) -> io::Result<()>
             None => thread::sleep(Duration::from_millis(25)),
         }
     };
-    let stderr = stderr_reader.join().unwrap_or_default();
+    let stderr = stderr_reader
+        .and_then(|reader| reader.join().ok())
+        .unwrap_or_default();
+    Ok((status, stderr))
+}
+
+fn run_bounded(tool: &str, args: &[&OsStr], timeout: Duration) -> io::Result<()> {
+    let (status, stderr) = run_status_bounded(tool, args, timeout, true)?;
     if status.success() {
         return Ok(());
     }
@@ -110,25 +125,6 @@ fn run_bounded(tool: &str, args: &[&OsStr], timeout: Duration) -> io::Result<()>
         "{tool}: {}",
         String::from_utf8_lossy(&stderr).trim()
     )))
-}
-
-fn lock_bounded(lock: &File, timeout: Duration) -> io::Result<()> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        match lock.try_lock() {
-            Ok(()) => return Ok(()),
-            Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
-                thread::sleep(Duration::from_millis(50));
-            }
-            Err(fs::TryLockError::WouldBlock) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "Another OX host service operation is already in progress. Try again shortly.",
-                ));
-            }
-            Err(fs::TryLockError::Error(err)) => return Err(err),
-        }
-    }
 }
 fn stable_binary() -> io::Result<PathBuf> {
     let selected = binary()?;
@@ -265,12 +261,14 @@ fn domains() -> [String; 2] {
 }
 #[cfg(target_os = "macos")]
 fn loaded(domain: &str) -> io::Result<bool> {
-    Ok(Command::new("launchctl")
-        .args(["print", &format!("{domain}/{LABEL}")])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()?
-        .success())
+    let target = format!("{domain}/{LABEL}");
+    let (status, _) = run_status_bounded(
+        "launchctl",
+        &[OsStr::new("print"), OsStr::new(&target)],
+        COMMAND_TIMEOUT,
+        false,
+    )?;
+    Ok(status.success())
 }
 /// The domain the agent is loaded in, if any.
 #[cfg(target_os = "macos")]
@@ -381,6 +379,9 @@ pub fn refresh_update_service() -> io::Result<()> {
     let Some(store) = package_store(&std::env::current_exe()?) else {
         return Ok(());
     };
+    let paths = Paths::discover()?;
+    paths.prepare()?;
+    let _lock = HostLock::acquire_bounded(&paths.state_dir.join("startup.lock"), LOCK_TIMEOUT)?;
     refresh_definition(&unit_path()?, &store, || {
         #[cfg(target_os = "linux")]
         service(&["daemon-reload"])?;
@@ -440,15 +441,38 @@ fn refresh_definition(
     Ok(())
 }
 
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
 fn write_definition(file: &Path, content: &str) -> io::Result<()> {
     let parent = file.parent().unwrap();
     fs::create_dir_all(parent)?;
-    let tmp = file.with_extension(format!("tmp-{}", std::process::id()));
-    let mut output = fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(&tmp)?;
+    let pid = std::process::id();
+    let (tmp, mut output) = {
+        let mut opened = None;
+        for _ in 0..64 {
+            let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let candidate = file.with_extension(format!("tmp-{pid}-{seq}"));
+            match fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&candidate)
+            {
+                Ok(out) => {
+                    opened = Some((candidate, out));
+                    break;
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        opened.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "Could not allocate a unique temporary service definition path",
+            )
+        })?
+    };
     let update = (|| {
         output.write_all(content.as_bytes())?;
         output.sync_all()?;
@@ -574,16 +598,13 @@ pub fn schedule_stop_loaded_service(state_dir: PathBuf, delay: Duration) {
     let generation = STOP_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
     thread::spawn(move || {
         thread::sleep(delay);
-        let Ok(lock) = lock_file(&state_dir.join("startup.lock")) else {
+        let Ok(_lock) = HostLock::acquire_bounded(&state_dir.join("startup.lock"), LOCK_TIMEOUT)
+        else {
             return;
         };
-        if lock_bounded(&lock, LOCK_TIMEOUT).is_err() {
-            return;
-        }
         if STOP_GENERATION.load(Ordering::SeqCst) == generation && !installed().unwrap_or(true) {
             let _ = stop_loaded_service_detached();
         }
-        let _ = lock.unlock();
     });
 }
 
@@ -622,8 +643,7 @@ fn disable_unit_definition(file: &Path) -> io::Result<()> {
 pub fn set_login_service(paths: &Paths, enabled: bool) -> io::Result<LoginServiceState> {
     let unit = unit_path()?;
     paths.prepare()?;
-    let lock = lock_file(&paths.state_dir.join("startup.lock"))?;
-    lock_bounded(&lock, LOCK_TIMEOUT)?;
+    let _lock = HostLock::acquire_bounded(&paths.state_dir.join("startup.lock"), LOCK_TIMEOUT)?;
     let stopping = if enabled {
         install_quiet(paths, &unit)?;
         false
@@ -687,8 +707,10 @@ pub fn manage(action: &str, paths: &Paths) -> io::Result<()> {
         return Ok(());
     }
     paths.prepare()?;
-    let lock = lock_file(&paths.state_dir.join("startup.lock"))?;
-    lock.lock()?;
+    let _lock = HostLock::acquire_bounded(
+        &paths.state_dir.join("startup.lock"),
+        super::STARTUP_LOCK_TIMEOUT,
+    )?;
     match action {
         "install" => install(paths, &unit),
         "uninstall" => uninstall(&unit),
@@ -722,6 +744,39 @@ mod tests {
     fn run_bounded_times_out_stuck_service_command() {
         let err = run_bounded("sleep", &[OsStr::new("5")], Duration::from_millis(100)).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn run_status_bounded_returns_nonzero_status_and_enforces_timeout() {
+        let (status, _) = super::run_status_bounded(
+            "sh",
+            &[OsStr::new("-c"), OsStr::new("exit 3")],
+            Duration::from_secs(2),
+            false,
+        )
+        .unwrap();
+        assert!(!status.success());
+        assert_eq!(status.code(), Some(3));
+
+        let err = super::run_status_bounded(
+            "sleep",
+            &[OsStr::new("5")],
+            Duration::from_millis(100),
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn write_definition_uses_unique_temp_files_when_stale_tmp_exists() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("ox-host.service");
+        let stale = file.with_extension(format!("tmp-{}", std::process::id()));
+        fs::write(&stale, "stale").unwrap();
+        super::write_definition(&file, "first").unwrap();
+        super::write_definition(&file, "second").unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "second");
     }
 
     #[test]
