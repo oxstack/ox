@@ -49,7 +49,10 @@ def mcp_probe():
     objective = {"runtime": "codex", "mode": "goal", "model": "fixture/worker-model", "task": GOAL}
     job = call("start_ox_worker", objective)
     assert job["status"] == "running" and not job["result"], job
+    assert isinstance(job["job_id"], int) and 1 <= job["job_id"] < 10**14, job
     job_id = {"job_id": job["job_id"]}
+    # Decimal string job_id is also accepted by status/steer/cancel.
+    assert call("ox_worker_status", {"job_id": str(job["job_id"])})["job_id"] == job["job_id"]
     catalog = call("list_ox_models", {})
     assert {row["model"] for row in catalog["models"]} == {
         "fixture/worker-model", "messages/claude-sonnet-5",
@@ -99,7 +102,7 @@ def mcp_probe():
         if any(j["job_id"] == ref["job_id"] and j["can_steer"] for j in call("list_ox_workers", {})["jobs"]):
             break
         time.sleep(0.1)
-    assert call("steer_ox_worker", {**ref, "text":"Return the steering marker."})["accepted"]
+    assert call("steer_ox_worker", {"job_id": str(ref["job_id"]), "text":"Return the steering marker."})["accepted"]
     status = wait_for_job(call, ref)
     assert status["result"] == "worker steering received", status
     assert any(row["role"] == "user" and "steering marker" in row["text"] for row in status["messages"]), status
@@ -123,7 +126,7 @@ def mcp_probe():
             break
         time.sleep(0.15)
     assert running["native_session"] and running["status"] == "running", running
-    assert call("cancel_ox_worker", job_id)["status"] == "cancelled"
+    assert call("cancel_ox_worker", {"job_id": str(job_id["job_id"])})["status"] == "cancelled"
     print("A running worker was cancelled by job ID.", flush=True)
 
 

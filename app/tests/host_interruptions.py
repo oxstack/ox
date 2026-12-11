@@ -434,15 +434,14 @@ class Pipe:
     def read(self):
         while True:
             try:
-                line = self.client.input.readline()
-            except (OSError, ValueError):
-                line = b""
+                frame = self.client.read()
+            except (OSError, ValueError, RuntimeError):
+                frame = None
             with self.cond:
-                if not line:
+                if frame is None:
                     self.frames.append({"type": "eof"})
                     self.cond.notify_all()
                     return
-                frame = json.loads(line)
                 self.frames.append(frame)
                 self.cond.notify_all()
             self.handle(frame)
@@ -815,7 +814,7 @@ def start_result(ctx):
                     c = x["content"]
                     c = c if isinstance(c, str) else c[0]["text"]
                     result = json.loads(c)
-                    assert isinstance(result.get("job_id"), int) and result["job_id"] > 0, result
+                    assert isinstance(result.get("job_id"), int) and 1 <= result["job_id"] < 10**14, result
                     return result
     raise AssertionError("the lead never received a start_ox_worker result")
 

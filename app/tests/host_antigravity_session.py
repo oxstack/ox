@@ -362,9 +362,7 @@ def signed_out(root, host, helper, agy, log):
         target.act(target_scope, "signed-out", {"send_text": [None, "Unsigned smoke prompt"]})
         error = state = None
         while error is None or state is None:
-            line = target.input.readline()
-            assert line, "Host closed before it reported sign-in failure"
-            frame = json.loads(line)
+            frame = target.read()
             if frame.get("id") == "signed-out":
                 assert frame["type"] == "error", frame
                 error = frame

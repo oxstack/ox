@@ -12,7 +12,7 @@ enum WaitDetail {
     Retrying(String),
 }
 
-#[derive(Default)]
+#[derive(Debug, Default, PartialEq)]
 enum State {
     #[default]
     Idle,
@@ -37,10 +37,77 @@ pub struct Updates {
     state: State,
     dismissed: Option<String>,
     manual: bool,
+    /// Version the user declined to restart to automatically (Later or Cancel).
+    deferred: Option<String>,
     idle_wait: Option<Task<()>>,
     relaunch_hold: Option<std::process::ChildStdin>,
 }
 impl Global for Updates {}
+
+impl Updates {
+    /// Later and Cancel decline a release, so the deferral is keyed by version. The
+    /// digest is not stable: once the host activates the staged package itself, the
+    /// next check reports the same version with the digest "current". A newer release
+    /// has a different version and may restart automatically again.
+    fn defer(&mut self, candidate: &Candidate) {
+        self.deferred = Some(candidate.version.clone());
+    }
+
+    fn is_deferred(&self, candidate: &Candidate) -> bool {
+        self.deferred.as_deref() == Some(candidate.version.as_str())
+    }
+
+    /// Returns the state the check replaces. A periodic check keeps `manual` while a
+    /// package is held so a "Retry restart" error stays visible.
+    fn begin_check(&mut self, manual: bool) -> State {
+        if manual {
+            self.dismissed = None;
+            self.deferred = None;
+        }
+        if manual || !holds_package(&self.state) {
+            self.manual = manual;
+        }
+        std::mem::replace(&mut self.state, State::Checking)
+    }
+
+    /// Returns whether the result may be scheduled for an automatic relaunch. Only a
+    /// package the background check itself offered qualifies: it refuses a release that
+    /// failed to start the host, which a manual check still offers. A held package the
+    /// background check declined or rejected stays available for manual action.
+    fn finish_check(
+        &mut self,
+        previous: State,
+        manual: bool,
+        result: Result<Option<Candidate>, String>,
+    ) -> bool {
+        let offered = matches!(result, Ok(Some(_)));
+        self.state = after_check(previous, manual, result);
+        !manual && offered
+    }
+}
+
+fn holds_package(state: &State) -> bool {
+    matches!(
+        state,
+        State::Ready(_) | State::RestartFailed(..) | State::IdleCheckFailed(..)
+    )
+}
+
+/// A periodic check never retracts a downloaded or installed package that nothing
+/// has installed and relaunched yet. "No candidate" from a background check can mean
+/// it declined to look (Manual mode, a recent check), not that Desktop is current.
+fn after_check(previous: State, manual: bool, result: Result<Option<Candidate>, String>) -> State {
+    let held = (!manual && holds_package(&previous)).then_some(previous);
+    match (result, held) {
+        (Ok(Some(c)), Some(State::RestartFailed(old, e))) if old.version == c.version => {
+            State::RestartFailed(c, e)
+        }
+        (Ok(Some(c)), _) => State::Ready(c),
+        (Ok(None) | Err(_), Some(held)) => held,
+        (Ok(None), None) => State::Current,
+        (Err(e), None) => State::Failed(e),
+    }
+}
 
 pub fn start(smoke: bool, cx: &mut App) {
     let executable = std::env::current_exe().ok();
@@ -200,24 +267,16 @@ fn check(manual: bool, cx: &mut App) {
     ) {
         return;
     }
-    if manual {
-        u.dismissed = None;
-    } else if matches!(u.state, State::Ready(_) | State::RestartFailed(_, _)) {
-        return;
-    }
-    u.manual = manual;
-    u.state = State::Checking;
+    let previous = u.begin_check(manual);
     cx.spawn(async move |cx| {
         let result = cx
             .background_spawn(async move { versions::stage(!manual) })
             .await;
         cx.update(|cx| {
-            cx.global_mut::<Updates>().state = match result {
-                Ok(Some(candidate)) => State::Ready(candidate),
-                Ok(None) => State::Current,
-                Err(e) => State::Failed(e),
-            };
-            if !manual && automatic_install_enabled(cx) {
+            let automatic = cx
+                .global_mut::<Updates>()
+                .finish_check(previous, manual, result);
+            if automatic {
                 wait_for_idle(true, cx);
             }
         });
@@ -243,6 +302,9 @@ fn wait_for_idle(automatic: bool, cx: &mut App) {
         _ => return,
     };
     let u = cx.global_mut::<Updates>();
+    if automatic && u.is_deferred(&candidate) {
+        return;
+    }
     let Some(store) = u.store.clone() else { return };
     u.state = State::WaitingForIdle(candidate.clone(), WaitDetail::Idle);
     u.dismissed = None;
@@ -339,6 +401,15 @@ fn wait_for_idle(automatic: bool, cx: &mut App) {
         }
     });
     cx.global_mut::<Updates>().idle_wait = Some(task);
+}
+
+fn defer_idle(cx: &mut App) {
+    let u = cx.global_mut::<Updates>();
+    if let State::WaitingForIdle(c, _) = &u.state {
+        let c = c.clone();
+        u.defer(&c);
+    }
+    cancel_idle(cx);
 }
 
 fn cancel_idle(cx: &mut App) {
@@ -450,7 +521,7 @@ pub fn perform_action(cx: &mut App) {
         State::Ready(c) | State::RestartFailed(c, _) | State::IdleCheckFailed(c, _) => {
             apply(c.clone(), None, false, cx)
         }
-        State::WaitingForIdle(..) => cancel_idle(cx),
+        State::WaitingForIdle(..) => defer_idle(cx),
         _ => check(true, cx),
     }
 }
@@ -508,7 +579,7 @@ pub fn banner(p: Palette, cx: &App) -> Option<AnyElement> {
         match &u.state {
             State::Ready(c) | State::IdleCheckFailed(c, _) if u.dismissed.as_deref() != Some(&c.digest) => {
                 let c = c.clone();
-                let digest = c.digest.clone();
+                let deferred = c.clone();
                 let message = if let State::IdleCheckFailed(_, e) = &u.state {
                     e.clone()
                 } else if c.digest == "current" {
@@ -533,7 +604,9 @@ pub fn banner(p: Palette, cx: &App) -> Option<AnyElement> {
                     false,
                     true,
                     move |_, _, cx| {
-                        cx.global_mut::<Updates>().dismissed = Some(digest.clone());
+                        let u = cx.global_mut::<Updates>();
+                        u.dismissed = Some(deferred.digest.clone());
+                        u.defer(&deferred);
                     },
                 ))
             }
@@ -554,7 +627,7 @@ pub fn banner(p: Palette, cx: &App) -> Option<AnyElement> {
                         "Cancel scheduled restart",
                         false,
                         true,
-                        |_, _, cx| cancel_idle(cx),
+                        |_, _, cx| defer_idle(cx),
                     ))
             }
             State::Applying { .. } => bar.child(about(cx)),
@@ -580,4 +653,108 @@ pub fn banner(p: Palette, cx: &App) -> Option<AnyElement> {
         }
         .into_any_element(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Candidate, State, Updates};
+
+    fn package(version: &str, digest: &str) -> Candidate {
+        Candidate {
+            version: version.into(),
+            digest: digest.into(),
+        }
+    }
+
+    fn periodic(state: State, manual: bool, result: Result<Option<Candidate>, String>) -> Updates {
+        let mut u = Updates {
+            state,
+            manual,
+            ..Default::default()
+        };
+        let previous = u.begin_check(false);
+        u.finish_check(previous, false, result);
+        u
+    }
+
+    #[test]
+    fn rejected_background_check_keeps_the_package_without_scheduling_it() {
+        // A manual check offered a release that failed to start the host before. The
+        // background check refuses it, so it must not restart automatically.
+        let staged = package("1.2.0", "abc");
+        let mut u = Updates {
+            state: State::Ready(staged.clone()),
+            ..Default::default()
+        };
+        let previous = u.begin_check(false);
+        let schedule = u.finish_check(
+            previous,
+            false,
+            Err("OX 1.2.0 failed to start previously.".into()),
+        );
+        assert!(!schedule);
+        assert_eq!(u.state, State::Ready(staged.clone()));
+
+        let previous = u.begin_check(false);
+        assert!(!u.finish_check(previous, false, Ok(None)));
+        assert_eq!(u.state, State::Ready(staged.clone()));
+
+        let previous = u.begin_check(false);
+        assert!(u.finish_check(previous, false, Ok(Some(staged.clone()))));
+        let previous = u.begin_check(true);
+        assert!(!u.finish_check(previous, true, Ok(Some(staged))));
+    }
+
+    #[test]
+    fn periodic_check_keeps_a_downloaded_package_it_did_not_replace() {
+        let staged = package("1.2.0", "abc");
+        // Manual update mode: the background check declines and reports no candidate.
+        let u = periodic(State::Ready(staged.clone()), true, Ok(None));
+        assert_eq!(u.state, State::Ready(staged.clone()));
+        let u = periodic(State::Ready(staged.clone()), true, Err("offline".into()));
+        assert_eq!(u.state, State::Ready(staged.clone()));
+        let failed = State::IdleCheckFailed(staged.clone(), "probe".into());
+        let u = periodic(failed, true, Ok(None));
+        assert_eq!(
+            u.state,
+            State::IdleCheckFailed(staged.clone(), "probe".into())
+        );
+
+        let newer = package("1.3.0", "def");
+        let u = periodic(State::Ready(staged), true, Ok(Some(newer.clone())));
+        assert_eq!(u.state, State::Ready(newer));
+    }
+
+    #[test]
+    fn periodic_check_keeps_the_retry_restart_error() {
+        let installed = package("1.2.0", "current");
+        let failed = || State::RestartFailed(installed.clone(), "relaunch".into());
+        for result in [Ok(None), Err("offline".into()), Ok(Some(installed.clone()))] {
+            let u = periodic(failed(), true, result);
+            assert_eq!(u.state, failed());
+            assert!(u.manual, "the Retry restart banner stays visible");
+        }
+    }
+
+    #[test]
+    fn manual_check_reports_what_it_found() {
+        let mut u = Updates {
+            state: State::Ready(package("1.2.0", "abc")),
+            ..Default::default()
+        };
+        let previous = u.begin_check(true);
+        u.finish_check(previous, true, Ok(None));
+        assert_eq!(u.state, State::Current);
+    }
+
+    #[test]
+    fn deferral_survives_the_host_installing_the_same_package() {
+        let mut u = Updates::default();
+        u.defer(&package("1.2.0", "abc"));
+        assert!(u.is_deferred(&package("1.2.0", "current")));
+        assert!(!u.is_deferred(&package("1.3.0", "def")));
+        let previous = u.begin_check(true);
+        u.finish_check(previous, true, Ok(None));
+        assert!(!u.is_deferred(&package("1.2.0", "current")));
+    }
 }

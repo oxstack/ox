@@ -1597,6 +1597,13 @@ fn initialize(params: &Value, tools: Tools) -> Value {
     })
 }
 
+fn job_id_schema() -> Value {
+    json!({
+        "type": ["integer", "string"],
+        "description": "Worker job ID from start_ox_worker or list_ox_workers (integer or decimal string)."
+    })
+}
+
 fn tools() -> Value {
     json!({
         "tools": [
@@ -1756,20 +1763,20 @@ fn tools() -> Value {
             {
                 "name":"steer_ox_worker",
                 "description":"Deliver a follow-up instruction to a running worker which reports can_steer. It keeps its original model, workspace, and permissions.",
-                "inputSchema":{"type":"object","properties":{"job_id":{"type":"integer","minimum":1},"text":{"type":"string"}},"required":["job_id","text"],"additionalProperties":false},
+                "inputSchema":{"type":"object","properties":{"job_id":job_id_schema(),"text":{"type":"string"}},"required":["job_id","text"],"additionalProperties":false},
                 "annotations":{"readOnlyHint":false,"destructiveHint":false,"openWorldHint":true}
             },
             {
                 "name": "ox_worker_status",
                 "description": "Get a worker's running or terminal status, native session ID, progress, and result. Jobs keep running between tool calls. Status waiting_for_operator means the worker waits on an approval or question, listed in requests. Answer those marked parent_may_answer with answer_ox_worker; for the rest tell the user where to answer, using waiting_for_operator.message.",
-                "inputSchema": {"type":"object","properties":{"job_id":{"type":"integer","minimum":1}},"required":["job_id"],"additionalProperties":false},
+                "inputSchema": {"type":"object","properties":{"job_id":job_id_schema()},"required":["job_id"],"additionalProperties":false},
                 "annotations": {"readOnlyHint":true,"openWorldHint":false},
             },
             {
                 "name": "answer_ox_worker",
                 "description": "Answer an approval or question of a host-owned worker you started, in place of the user. Only requests that ox_worker_status lists with parent_may_answer true are accepted: questions, and approvals when your own mode already runs actions without a person (Auto, Auto-review or YOLO) and the worker is not read-only. Pick only an index listed in the request's parent_choices: choices that set a lasting rule stay with the user. Approve only what serves the task you gave the worker and that you would run yourself; deny anything else. Raising a worker's mode always stays with the user.",
                 "inputSchema": {"type":"object","properties":{
-                    "job_id":{"type":"integer","minimum":1},
+                    "job_id":job_id_schema(),
                     "request_id":{"type":["integer","string"],"description":"request_id from the worker's requests."},
                     "choice":{"type":"integer","minimum":0,"description":"Index into the request's choices, for an approval."},
                     "answers":{"type":"array","items":{"type":"string"},"description":"One answer per question, in order, for a question form."}
@@ -1779,7 +1786,7 @@ fn tools() -> Value {
             {
                 "name": "cancel_ox_worker",
                 "description": "Stop a running worker in this ox launch. Work already written by the worker stays in the project.",
-                "inputSchema": {"type":"object","properties":{"job_id":{"type":"integer","minimum":1}},"required":["job_id"],"additionalProperties":false},
+                "inputSchema": {"type":"object","properties":{"job_id":job_id_schema()},"required":["job_id"],"additionalProperties":false},
                 "annotations": {"readOnlyHint":false,"destructiveHint":true,"idempotentHint":true,"openWorldHint":false},
             },
             {
@@ -2507,6 +2514,179 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(recalled["memories"].as_array().unwrap().len(), 25);
+    }
+
+    #[tokio::test]
+    async fn worker_job_ids_fit_in_14_digits_and_accept_integer_or_string() {
+        const TEN_TO_14: u64 = 100_000_000_000_000;
+        const { assert!(jobs::MAX_JOB_ID < TEN_TO_14) };
+        for _ in 0..10_000 {
+            let id = jobs::next_random_job_id().unwrap();
+            assert!((1..=jobs::MAX_JOB_ID).contains(&id), "{id}");
+            assert!(id < TEN_TO_14, "{id}");
+            assert!(id.to_string().len() <= 14, "{id}");
+            // Exact round-trip through IEEE-754 double without precision loss.
+            assert_eq!((id as f64) as u64, id, "{id}");
+        }
+
+        // All four job-ID MCP tools advertise integer or string job_id.
+        let listed = tools();
+        for name in [
+            "steer_ox_worker",
+            "ox_worker_status",
+            "answer_ox_worker",
+            "cancel_ox_worker",
+        ] {
+            let schema = &listed["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["name"] == name)
+                .unwrap()["inputSchema"]["properties"]["job_id"];
+            assert_eq!(schema["type"], json!(["integer", "string"]), "{name}");
+            assert!(schema.get("minimum").is_none(), "{name}");
+        }
+
+        // Integer, decimal string (including legacy 16-digit IDs), and exact integral floats parse.
+        for (raw, expected) in [
+            (json!(1), 1u64),
+            (json!(70_368_744_177_663u64), 70_368_744_177_663u64),
+            (json!(2_807_432_323_102_788u64), 2_807_432_323_102_788u64),
+            (json!("1"), 1u64),
+            (json!("70368744177663"), 70_368_744_177_663u64),
+            (json!("2807432323102788"), 2_807_432_323_102_788u64),
+            (json!(" 42 "), 42u64),
+            (json!(42.0), 42u64),
+            (json!(70_368_744_177_663.0), 70_368_744_177_663u64),
+        ] {
+            let status: jobs::JobId =
+                serde_json::from_value(json!({"job_id": raw.clone()})).unwrap();
+            assert_eq!(status.job_id, expected, "JobId({raw})");
+            let steer: jobs::Steer =
+                serde_json::from_value(json!({"job_id": raw.clone(), "text": "hi"})).unwrap();
+            assert_eq!(steer.job_id, expected, "Steer({raw})");
+            let answer: jobs::Answer = serde_json::from_value(json!({
+                "job_id": raw.clone(), "request_id": "req-1", "choice": 0
+            }))
+            .unwrap();
+            assert_eq!(answer.job_id, expected, "Answer({raw})");
+        }
+
+        // Zero, negative, fractional, scientific-notation strings, non-numeric, and unsafe floats fail.
+        for bad in [
+            json!(0),
+            json!(-1),
+            json!(0.0),
+            json!(-42.0),
+            json!(42.5),
+            json!(1e16),
+            json!(""),
+            json!("0"),
+            json!("0042"),
+            json!("-42"),
+            json!("+42"),
+            json!("42.0"),
+            json!("2.80743232310279e+15"),
+            json!("abc"),
+            json!("18446744073709551616"),
+            json!(null),
+            json!(true),
+        ] {
+            assert!(
+                serde_json::from_value::<jobs::JobId>(json!({"job_id": bad.clone()})).is_err(),
+                "JobId should reject {bad}"
+            );
+            assert!(
+                serde_json::from_value::<jobs::Steer>(json!({"job_id": bad.clone(), "text": "hi"}))
+                    .is_err(),
+                "Steer should reject {bad}"
+            );
+            assert!(
+                serde_json::from_value::<jobs::Answer>(json!({
+                    "job_id": bad.clone(), "request_id": "req-1", "choice": 0
+                }))
+                .is_err(),
+                "Answer should reject {bad}"
+            );
+        }
+
+        // End-to-end JSON-RPC dispatch: invalid job_id returns -32602 for status/cancel,
+        // while valid string job_ids pass parsing and reach host/local lookup.
+        let dir = tempfile::tempdir().unwrap();
+        let service = Service {
+            home: dir.path().to_path_buf(),
+            cwd: dir.path().to_path_buf(),
+            app: OnceCell::new(),
+            token: "secret".to_owned(),
+            local_auth: HeaderValue::from_static("Bearer secret"),
+            origin: "http://127.0.0.1:1".to_owned(),
+            session: None,
+            observed: Mutex::new(None),
+            unbound: std::sync::atomic::AtomicBool::new(false),
+            host_policy: crate::provider::WorkersHost::Never,
+            launch: "launch".to_owned(),
+            client: Some(ClientKind::Codex),
+            slots: Semaphore::new(1),
+            jobs: Mutex::new(jobs::Jobs::default()),
+            tools: Tools::All,
+        };
+        let call = |name: &str, arguments: Value| {
+            let service = &service;
+            let body = serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": arguments},
+            }))
+            .unwrap();
+            async move {
+                let resp = service.rpc(&body, None).await;
+                let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+                serde_json::from_slice::<Value>(&bytes).unwrap()
+            }
+        };
+        for tool in ["ox_worker_status", "cancel_ox_worker"] {
+            let bad = call(tool, json!({"job_id": "2.80743232310279e+15"})).await;
+            assert_eq!(bad["error"]["code"], -32602, "{tool} {bad}");
+            let parsed = call(tool, json!({"job_id": "2807432323102788"})).await;
+            assert!(
+                parsed.get("error").is_none() && parsed["result"]["isError"] == true,
+                "{tool} {parsed}"
+            );
+            assert!(
+                parsed["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("Unknown worker job"),
+                "{tool} {parsed}"
+            );
+        }
+        let bad_answer = call(
+            "answer_ox_worker",
+            json!({"job_id": "2.80743232310279e+15", "request_id": "req-1", "choice": 0}),
+        )
+        .await;
+        assert_eq!(bad_answer["result"]["isError"], true);
+        assert!(
+            bad_answer["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("Provide job_id"),
+            "{bad_answer}"
+        );
+        let parsed_answer = call(
+            "answer_ox_worker",
+            json!({"job_id": "2807432323102788", "request_id": "req-1", "choice": 0}),
+        )
+        .await;
+        assert_eq!(parsed_answer["result"]["isError"], true);
+        assert!(
+            !parsed_answer["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("Provide job_id"),
+            "string job_id should pass deserialization: {parsed_answer}"
+        );
     }
 
     static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());

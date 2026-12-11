@@ -58,7 +58,7 @@ pub fn finder_install() -> Option<FinderInstall> {
     serde_json::from_slice(&output(&["update", "--desktop-update-location"]).ok()?).ok()?
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 pub struct Candidate {
     pub version: String,
     pub digest: String,

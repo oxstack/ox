@@ -81,6 +81,16 @@ class Provider(RuntimeProvider):
                 return self.tool("execute", {
                     "code": f"return await tools.ox_workers.start_ox_worker({json.dumps(start)})"})
             return self.tool(WORKER_TOOL, start)
+        if case.startswith("check worker "):
+            job_id = int(case.removeprefix("check worker ").strip())
+            if "execute" in self.tools:
+                return self.tool("execute", {
+                    "code": (
+                        f"const byInt = await tools.ox_workers.ox_worker_status({{ job_id: {job_id} }});\n"
+                        f"const byStr = await tools.ox_workers.ox_worker_status({{ job_id: {json.dumps(str(job_id))} }});\n"
+                        "return { byInt, byStr };"
+                    )})
+            return self.tool("ox_workers_ox_worker_status", {"job_id": str(job_id)})
         return super().stream(case, filename)
 
 
@@ -529,6 +539,29 @@ def exercise(root, host, ox, stock, provider, network):
                                assistant(tl, "done") and outcome(rows, started["id"]) == "completed")
             row = next(row for row in state["sessions"] if row["id"] == started["id"])
             assert row["detail"]["worker"] is True and row["detail"]["access"] == "read_only", row
+            job_id = row["detail"]["origin"]["job_id"]
+            assert isinstance(job_id, int) and 1 <= job_id < 10**14, row
+            # Wait for the host's automatic completion notice turn on the parent
+            # to settle before asking the parent to query ox_worker_status.
+            state_with(client, route, thread, lambda tl, rows: any(
+                item["role"] == "user"
+                and f"OX worker #{job_id}: completed" in item["text"]
+                and item["turn"] == receipt(rows, thread).get("turn")
+                for item in tl.get("items", []))
+                and outcome(rows, thread) == "completed"
+                and tl["detail"].get("active") is None)
+            with provider.requests_lock:
+                prior_status = len(provider.tool_results)
+            client.act(route, "check-worker", {"send_text": [thread, f"check worker {job_id}"]})
+            await_result(client, "check-worker")
+            state_with(client, route, thread, lambda tl, rows:
+                       completed(tl, rows, thread, f"check worker {job_id}"))
+            with provider.requests_lock:
+                status_results = provider.tool_results[prior_status:]
+            assert status_results and not any(r.get("is_error") for r in status_results), status_results
+            payload = "".join(str(r.get("content", "")) for r in status_results)
+            assert f'"job_id":{job_id}' in payload.replace(" ", "") and '"status":"completed"' in payload.replace(" ", ""), payload
+            assert "Error:" not in payload and "Unknown worker job" not in payload, payload
             request_failure(client, route, "handoff-without-model", {"start_handoff": {
                 "source": thread, "runtime": "opencode", "model": None, "mode": "inherit",
                 "request": "handoff request", "yolo_confirmed": False}}, "opencode:ALIAS")
