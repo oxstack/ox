@@ -669,6 +669,9 @@ pub(super) fn route(
     {
         new = side;
     }
+    if let Some(reply) = refused(pool, request)? {
+        return Ok(Route::Refuse(reply));
+    }
     Ok(match owner(pool, new, request)?.unwrap_or(Slot::Primary) {
         Slot::Primary => Route::Local,
         Slot::Secondary if connected => Route::Remote,
@@ -703,11 +706,19 @@ fn owner(pool: &Pool, new: Slot, request: &mut Client) -> io::Result<Option<Slot
             .owner(&canonical(scope)?, "native", thread)?
             .unwrap_or(Slot::Primary),
         Client::MessageSession { thread, .. } => {
-            pool.owners.thread_owner(thread)?.unwrap_or(Slot::Primary)
+            message_owner(pool, thread)?.unwrap_or(Slot::Primary)
         }
         // A gateway's workers stay in one ledger, so its job numbers stay unambiguous.
         // Its first worker starts where new conversations start.
-        Client::WorkerLaunch { caller, .. } => pool.owners.bind_gateway(caller, new)?,
+        // An OpenCode worker starts on the primary, like every OpenCode route.
+        Client::WorkerLaunch { caller, start, .. } => pool.owners.bind_gateway(
+            caller,
+            if local_opencode(start) {
+                Slot::Primary
+            } else {
+                new
+            },
+        )?,
         Client::WorkerCall { caller, call, .. } => caller_owner(pool, caller, call)?,
         // A handoff is exported by the engine that runs its source conversation,
         // and read from the export that engine wrote.
@@ -772,6 +783,75 @@ fn refusal(request: &Client) -> Option<Box<Server>> {
         result: None,
         error: Some(RECONNECTING.into()),
     }))
+}
+
+/// The engine that runs the conversation a message names by its ID or a unique
+/// prefix of it. Each engine matches prefixes among its own conversations, so a
+/// prefix that recorded conversations on both engines share goes to neither.
+/// `None` when the prefix is ambiguous.
+fn message_owner(pool: &Pool, thread: &str) -> io::Result<Option<Slot>> {
+    if let Some(owner) = pool.owners.thread_owner(thread)? {
+        return Ok(Some(owner));
+    }
+    let found = pool.owners.prefix_owners(thread)?;
+    if found.iter().any(|(_, slot)| *slot == Slot::Secondary)
+        && found.iter().any(|(_, slot)| *slot == Slot::Primary)
+    {
+        return Ok(None);
+    }
+    Ok(Some(found.first().map_or(Slot::Primary, |(_, slot)| *slot)))
+}
+
+/// An OpenCode worker that would start on this host.
+fn local_opencode(start: &ox_desk_core::origin::WorkerStart) -> bool {
+    start.host.is_none() && start.runtime == ox_desk_core::runtime::Runtime::OpenCode
+}
+
+const OPENCODE_WORKER: &str = "OpenCode workers start on the OX release this host has run so far, and this parent runs on the new release while the update finishes. Try again once the update completes.";
+
+/// A request no engine can take while both run: an OpenCode worker for a
+/// parent on the second engine (OpenCode stays with the primary, see
+/// `primary_only`), or a message whose thread prefix matches conversations on
+/// both engines.
+fn refused(pool: &Pool, request: &Client) -> io::Result<Option<Box<Server>>> {
+    if !pool.tracking() {
+        return Ok(None);
+    }
+    let (id, message) = match request {
+        Client::WorkerLaunch { id, caller, start }
+            if local_opencode(start)
+                && pool.owners.gateway_owner(caller)? == Some(Slot::Secondary) =>
+        {
+            (id, OPENCODE_WORKER.to_owned())
+        }
+        Client::Act {
+            id,
+            scope,
+            action: Action::StartWorker(start),
+            ..
+        } if local_opencode(start)
+            && pool.owners.owner(
+                &crate::runtime::canonical_scope(scope.clone())?,
+                "native",
+                &start.parent,
+            )? == Some(Slot::Secondary) =>
+        {
+            return Ok(Some(Box::new(Server::Error {
+                id: Some(id.clone()),
+                message: OPENCODE_WORKER.into(),
+            })));
+        }
+        Client::MessageSession { id, thread, .. } if message_owner(pool, thread)?.is_none() => (
+            id,
+            format!("{thread:?} is ambiguous. Use a longer thread ID."),
+        ),
+        _ => return Ok(None),
+    };
+    Ok(Some(Box::new(Server::WorkerReply {
+        id: id.clone(),
+        result: None,
+        error: Some(message),
+    })))
 }
 
 fn caller_owner(

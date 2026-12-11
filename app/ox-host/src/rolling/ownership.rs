@@ -113,7 +113,36 @@ impl Ownership {
 
     /// The owner of a native conversation when the request names no project or route.
     pub fn thread_owner(&self, thread: &str) -> io::Result<Option<Slot>> {
-        self.read(&self.path(&("thread", thread))?)
+        self.read(&self.thread_path(thread))
+    }
+
+    /// The engines that own a recorded conversation whose ID starts with
+    /// `prefix`, for a message that names a thread by a unique prefix.
+    pub fn prefix_owners(&self, prefix: &str) -> io::Result<Vec<(String, Slot)>> {
+        let start = format!("thread-{}", hex::encode(prefix));
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(&self.directory)? {
+            let name = entry?.file_name();
+            let Some(name) = name.to_str().filter(|n| n.starts_with(&start)) else {
+                continue;
+            };
+            let Some(thread) = hex::decode(&name["thread-".len()..])
+                .ok()
+                .and_then(|id| String::from_utf8(id).ok())
+            else {
+                continue;
+            };
+            if let Some(slot) = self.read(&self.directory.join(name))? {
+                found.push((thread, slot));
+            }
+        }
+        Ok(found)
+    }
+
+    /// Named by the thread ID itself, so a prefix finds it.
+    fn thread_path(&self, thread: &str) -> PathBuf {
+        self.directory
+            .join(format!("thread-{}", hex::encode(thread)))
     }
 
     /// The engine that serves a worker gateway the host does not run. Its job numbers
@@ -144,7 +173,7 @@ impl Ownership {
         let owner = self.bind_path(&self.path(&(kind, scope, id))?, selected)?;
         if kind == "native" {
             // Thread IDs are unique across projects. The first binding decides both.
-            self.bind_path(&self.path(&("thread", id))?, owner)?;
+            self.bind_path(&self.thread_path(id), owner)?;
         }
         Ok(owner)
     }

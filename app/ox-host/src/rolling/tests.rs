@@ -1074,3 +1074,99 @@ fn a_merged_connection_survives_a_conflict_and_shows_every_row_update() {
     let delta = line(&mut c.reader);
     assert_eq!(delta["changes"][0]["session"]["id"], "fresh", "{delta}");
 }
+
+/// OpenCode workers start on the primary, like every OpenCode route, and a
+/// message's thread prefix is resolved across both engines.
+#[test]
+fn opencode_workers_and_message_prefixes_find_their_engine() {
+    use ox_desk_core::origin::WorkerStart;
+    let root = tempfile::tempdir().unwrap();
+    let socket = root.path().join("new.sock");
+    let remote = engine(UnixListener::bind(&socket).unwrap(), hello());
+    let pool = pool(root.path(), Some(backend(&socket, Slot::Secondary)));
+    let scope = scope(root.path());
+    pool.owners
+        .bind(&scope, "native", "claude:api:abc123", Slot::Secondary)
+        .unwrap();
+    pool.owners
+        .bind(&scope, "native", "claude:api:abd456", Slot::Primary)
+        .unwrap();
+    let mut c = merged(pool.clone());
+    let next_remote = || remote.recv_timeout(Duration::from_secs(10)).unwrap();
+    let opencode = |parent: &str| {
+        WorkerStart::parse_command(parent, "/worker opencode:fixture/model fix the tests")
+            .unwrap()
+            .unwrap()
+    };
+    // A gateway whose first worker is OpenCode is served by the primary.
+    let fresh = ExternalCaller {
+        project: root.path().join("fresh"),
+        ..caller(root.path())
+    };
+    send(
+        &mut c.public,
+        &serde_json::to_value(Client::WorkerLaunch {
+            id: "first".into(),
+            caller: fresh.clone(),
+            start: opencode("parent"),
+        })
+        .unwrap(),
+    );
+    assert_eq!(line(&mut c.local)["id"], "first");
+    assert_eq!(
+        pool.owners.gateway_owner(&fresh).unwrap(),
+        Some(Slot::Primary)
+    );
+    // One whose workers run on the second engine is told to try again later.
+    pool.owners
+        .bind_gateway(&caller(root.path()), Slot::Secondary)
+        .unwrap();
+    send(
+        &mut c.public,
+        &serde_json::to_value(Client::WorkerLaunch {
+            id: "later".into(),
+            caller: caller(root.path()),
+            start: opencode("parent"),
+        })
+        .unwrap(),
+    );
+    let reply = line(&mut c.reader);
+    assert_eq!(reply["id"], "later");
+    assert!(
+        reply["error"].as_str().unwrap().contains("OpenCode"),
+        "{reply}"
+    );
+    // So is a parent on the second engine starting an OpenCode worker.
+    send(
+        &mut c.public,
+        &act(
+            "worker",
+            &scope,
+            ox_desk_core::actions::Action::StartWorker(opencode("claude:api:abc123")),
+        ),
+    );
+    let reply = line(&mut c.reader);
+    assert_eq!(
+        (reply["type"].as_str(), reply["id"].as_str()),
+        (Some("error"), Some("worker"))
+    );
+    // A unique prefix reaches the engine that runs the conversation.
+    let message = |id: &str, thread: &str| {
+        serde_json::to_value(Client::MessageSession {
+            id: id.into(),
+            thread: thread.into(),
+            text: "hello".into(),
+        })
+        .unwrap()
+    };
+    send(&mut c.public, &message("unique", "claude:api:abc"));
+    assert_eq!(next_remote().0["id"], "unique");
+    // A prefix of conversations on both engines is ambiguous.
+    send(&mut c.public, &message("both", "claude:api:ab"));
+    let reply = line(&mut c.reader);
+    assert_eq!(reply["id"], "both");
+    assert!(
+        reply["error"].as_str().unwrap().contains("ambiguous"),
+        "{reply}"
+    );
+}
