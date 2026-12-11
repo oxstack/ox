@@ -1,12 +1,18 @@
 """A new conversation in an occupied project and route must use the selected release.
 
-Run on Linux with two ox-host binaries, an ox helper, and stock Claude Code.
-The provider and both installations are disposable. The launcher records the
-actual host executable in its process ancestry when it starts native Claude.
+Run on Linux with two ox-host binaries, an ox helper, and stock Claude Code or
+stock Codex:
+
+    python3 app/tests/host_rolling_session.py OLD_HOST NEW_HOST OX CLAUDE_OR_CODEX
+
+The provider and both installations are disposable. A launcher records the
+actual host executable and process in its ancestry when it starts the native
+client. With Claude the fixture continues through a third release.
 """
 
 from contextlib import ExitStack
 import json
+import os
 from pathlib import Path
 import shlex
 import shutil
@@ -18,6 +24,7 @@ import time
 
 from claude_stock_session import setup
 from host_fixture import session_host
+from host_stock_session import change
 from host_upgrade_session import hello, ready, finish
 
 
@@ -42,7 +49,7 @@ if [ "$1" = claude ]; then
     while [ "$pid" -gt 1 ]; do
         exe=$(readlink "/proc/$pid/exe") || break
         case "$exe" in
-            */ox-host) printf '%s\\n' "$exe" >> {shlex.quote(str(trace))}; break ;;
+            */ox-host) printf '%s %s\\n' "$exe" "$pid" >> {shlex.quote(str(trace))}; break ;;
         esac
         pid=$(awk '/^PPid:/ {{print $2}}' "/proc/$pid/status")
     done
@@ -51,6 +58,20 @@ exec {shlex.quote(str(ox))} "$@"
 """)
     helper.chmod(0o755)
     return bin_dir / "ox-host"
+
+
+def launched(trace, start=0):
+    """The ox-host executable that started each native client, from `start` on."""
+    if not trace.exists():
+        return []
+    return [line.split()[0] for line in trace.read_text().splitlines()[start:]]
+
+
+def launcher_pids(trace, start=0):
+    """The ox-host process that started each native client, from `start` on."""
+    if not trace.exists():
+        return []
+    return [int(line.split()[1]) for line in trace.read_text().splitlines()[start:]]
 
 
 def run(root, before, after, ox, claude, third=None):
@@ -102,7 +123,7 @@ def run(root, before, after, ox, claude, third=None):
                 lambda f: f.get("id") == "first" and f["type"] == "opened"
             )["thread"]
             assert held.wait(30), "first turn never reached the provider"
-            assert str(old) in launches.read_text().splitlines()
+            assert str(old) in launched(launches)
             (store / "previous").symlink_to(old.parent.parent)
             (store / "selected").symlink_to(new.parent.parent)
             (store / "selected").replace(store / "current")
@@ -130,7 +151,7 @@ def run(root, before, after, ox, claude, third=None):
             while not selection.exists():
                 assert time.monotonic() < deadline, command("status")
                 time.sleep(0.05)
-            previous_launches = len(launches.read_text().splitlines())
+            previous_launches = len(launched(launches))
             endpoint = env["OX_HOST_SOCKET"]
             phone, successor = hello(endpoint)
             assert identity["host"]["id"] == successor["host"]["id"]
@@ -152,7 +173,7 @@ def run(root, before, after, ox, claude, third=None):
                 assert second.wait(20), (
                     "second conversation waited for the first turn to finish"
                 )
-                native_hosts = launches.read_text().splitlines()[previous_launches:]
+                native_hosts = launched(launches, previous_launches)
                 assert str(new) in native_hosts and str(old) not in native_hosts, (
                     new,
                     native_hosts,
@@ -245,7 +266,7 @@ def run(root, before, after, ox, claude, third=None):
                             time.sleep(0.05)
                     try:
                         ready(third_client, scope)
-                        start_count = len(launches.read_text().splitlines())
+                        start_count = len(launched(launches))
                         third_client.act(
                             scope, "third", {"send_text": [None, "THIRD-RELEASE reply"]}
                         )
@@ -255,7 +276,7 @@ def run(root, before, after, ox, claude, third=None):
                         finish(third_client, scope)
                         assert (
                             str(latest)
-                            in launches.read_text().splitlines()[start_count:]
+                            in launched(launches, start_count)
                         )
                         release_second.set()
                         finish(third_client, scope)
@@ -283,6 +304,171 @@ def run(root, before, after, ox, claude, third=None):
                 client.close()
 
 
+def trace_launches(bin_dir, name, native, trace):
+    """Put a `name` on PATH that records its host ancestry and runs `native`."""
+    wrapper = bin_dir / name
+    wrapper.write_text(f"""#!/bin/sh
+pid=$PPID
+while [ "$pid" -gt 1 ]; do
+    exe=$(readlink "/proc/$pid/exe") || break
+    case "$exe" in
+        */ox-host) printf '%s %s\\n' "$exe" "$pid" >> {shlex.quote(str(trace))}; break ;;
+    esac
+    pid=$(awk '/^PPid:/ {{print $2}}' "/proc/$pid/status")
+done
+exec {shlex.quote(str(native))} "$@"
+""")
+    wrapper.chmod(0o755)
+
+
+def run_codex(root, before, after, ox, codex):
+    """The same handoff with stock Codex, whose app-server serves a whole scope."""
+    from http.server import ThreadingHTTPServer
+    from stock_session import Fixture
+
+    first, second = "FIRST-RELEASE hold this reply", "SECOND-RELEASE start immediately"
+    held, release, reached = threading.Event(), threading.Event(), threading.Event()
+    prompts = []
+
+    def on_turn(body):
+        texts = [
+            part.get("text", "")
+            for message in body["input"]
+            if message.get("role") == "user"
+            for part in message["content"]
+        ]
+        prompts.append(texts[-1] if texts else "")
+        if texts and texts[-1] == first:
+            held.set()
+            release.wait(90)
+        if texts and texts[-1] == second:
+            reached.set()
+
+    with ExitStack() as resources:
+        provider = resources.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), Fixture))
+        provider.mode, provider.on_turn = "host-cut", on_turn
+        threading.Thread(target=provider.serve_forever, daemon=True).start()
+        resources.callback(provider.shutdown)
+        resources.callback(release.set)
+        for name in ("bin", "home", "codex", "project", "state"):
+            (root / name).mkdir()
+        launches = root / "launches"
+        trace_launches(root / "bin", "codex", codex, launches)
+        if node := shutil.which("node"):
+            (root / "bin/node").symlink_to(node)
+        (root / "bin/ox").symlink_to(ox)
+        address = f"http://127.0.0.1:{provider.server_port}"
+        (root / "codex/codeox.toml").write_text(
+            f'[providers.fixture]\nname="Fixture"\nbase_url="{address}/v1"\n'
+            'wire_api="responses"\nenv_key="OX_FIXTURE_KEY"\ndiscovery=false\n'
+            '[[providers.fixture.models]]\nid="demo"\ncontext_window=131072\n'
+        )
+        (root / "codex/config.toml").write_text(
+            f'chatgpt_base_url="{address}/backend-api"\n'
+        )
+        env = {
+            "PATH": str(root / "bin") + os.pathsep + os.defpath,
+            "HOME": str(root / "home"),
+            "CODEX_HOME": str(root / "codex"),
+            "XDG_STATE_HOME": str(root / "state"),
+            "OX_FIXTURE_KEY": "fixture-only",
+            "OX_NO_BACKGROUND_UPDATE": "1",
+            "NO_PROXY": "127.0.0.1,localhost",
+            "LANG": "C",
+            "SHELL": "/bin/sh",
+        }
+        for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+            env[key] = env[key.lower()] = "http://127.0.0.1:1"
+        store = root / ".ox-desktop"
+        old = install(store, "release-" + "a" * 64, before, ox, root / "unused")
+        new = install(store, "release-" + "b" * 64, after, ox, root / "unused")
+        (store / "headless").touch()
+        (store / "current").symlink_to(old.parent.parent)
+        scope = {
+            "project": str(root / "project"),
+            "route": {"runtime": "codex", "billing": {"api": "fixture/demo"}},
+        }
+        log = resources.enter_context((root / "host.log").open("w"))
+        with session_host(old, root, env, log) as primary:
+            client, identity = hello(env["OX_HOST_SOCKET"])
+            resources.callback(client.close)
+            ready(client, scope)
+            client.act(scope, "first", {"send_text": [None, first]})
+            first_id = client.until(
+                lambda f: f.get("id") == "first" and f["type"] == "opened"
+            )["thread"]
+            assert held.wait(30), "Codex never sent the first turn to the provider"
+            assert set(launcher_pids(launches)) == {primary.pid}, launches.read_text()
+            before_second = len(launched(launches))
+            (store / "previous").symlink_to(old.parent.parent)
+            (store / "selected").symlink_to(new.parent.parent)
+            (store / "selected").replace(store / "current")
+            subprocess.check_output(
+                [old, "update", "--socket", env["OX_HOST_SOCKET"],
+                 "--state-dir", env["OX_HOST_STATE_DIR"], "when-idle"],
+                env=env, text=True, timeout=10,
+            )
+            selection = Path(env["OX_HOST_STATE_DIR"]) / "session-generation.json"
+            deadline = time.monotonic() + 15
+            while not selection.exists():
+                assert time.monotonic() < deadline, "The new release was never staged"
+                time.sleep(0.05)
+            phone, successor = hello(env["OX_HOST_SOCKET"])
+            resources.callback(phone.close)
+            assert identity["host"]["id"] == successor["host"]["id"]
+            ready(phone, scope)
+            phone.act(scope, "second", {"send_text": [None, second]})
+            opened = phone.until(
+                lambda f: f.get("id") == "second" and f["type"] in ("opened", "error")
+            )
+            assert opened["type"] == "opened" and opened["thread"] != first_id, opened
+            assert reached.wait(30), "The second conversation waited for the first turn"
+            # The second conversation's app-server runs under the new release's engine.
+            started = list(
+                zip(launched(launches, before_second), launcher_pids(launches, before_second))
+            )
+            assert started and all(
+                exe == str(new) and pid != primary.pid for exe, pid in started
+            ), launches.read_text()
+            phone.until(
+                lambda f: (n := change(f, "notification"))
+                and n["thread"] == opened["thread"]
+                and n["event"] == "finished"
+            )
+            print("Codex started the second conversation on the new release", flush=True)
+            release.set()
+            client.until(
+                lambda f: (n := change(f, "notification"))
+                and n["thread"] == first_id
+                and n["event"] == "finished"
+            )
+            until = time.monotonic() + 25
+            while Path(f"/proc/{primary.pid}/exe").resolve() != new:
+                assert time.monotonic() < until, "The primary never moved to the new release"
+                time.sleep(0.05)
+            while True:
+                try:
+                    again, _ = hello(env["OX_HOST_SOCKET"])
+                    break
+                except (FileNotFoundError, ConnectionRefusedError, ConnectionResetError):
+                    assert time.monotonic() < until
+                    time.sleep(0.05)
+            resources.callback(again.close)
+            ids = {row["id"] for row in ready(again, scope)["sessions"]}
+            assert {first_id, opened["thread"]} <= ids, ids
+            again.act(scope, "second", {"send_text": [None, second]})
+            replay = again.until(
+                lambda f: f.get("id") == "second" and f["type"] in ("opened", "error")
+            )
+            assert replay.get("thread") == opened["thread"], replay
+            assert prompts.count(second) == 1, prompts
+            print("Codex finished the first turn on the old release, then both conversations stayed reachable", flush=True)
+
+
 if __name__ == "__main__":
+    args = [Path(arg).resolve() for arg in sys.argv[1:]]
     with tempfile.TemporaryDirectory(prefix="ox-rolling-") as directory:
-        run(Path(directory), *(Path(arg).resolve() for arg in sys.argv[1:]))
+        if args[-1].name.startswith("codex"):
+            run_codex(Path(directory), *args)
+        else:
+            run(Path(directory), *args)

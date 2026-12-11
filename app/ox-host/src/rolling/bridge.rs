@@ -328,8 +328,11 @@ pub(super) fn serve(pool: Arc<Pool>, mut streams: Streams) -> io::Result<()> {
                 },
                 _ if remote => (),
                 _ => {
-                    if let Ok(Server::Opened { scope, thread, .. }) =
-                        serde_json::from_slice::<Server>(&bytes)
+                    // Only an opening needs reading here, and it is small: a path, a
+                    // route and two IDs. Snapshots and timelines pass unparsed.
+                    if bytes.len() <= 16 * 1024
+                        && let Ok(Server::Opened { scope, thread, .. }) =
+                            serde_json::from_slice::<Server>(&bytes)
                     {
                         pool.owners.bind(&scope, "native", &thread, Slot::Primary)?;
                     }

@@ -85,11 +85,27 @@ how `ox update --stable` returns a dev build to stable. From a stable or source
 build before the first stable release, `ox update` reports
 `no stable ox release has been published yet` and points to `ox update --dev`.
 
-A managed installation created with `install.sh --desktop` or `install.sh --host` defaults to **Automatic when idle**. In its paired web UI, open **Settings → Host updates** to select the release channel and update mode, schedule an update, or cancel a scheduled installation. OX Desktop has the same controls under **Settings → Hosts**. On the server, `ox host update status` shows the current settings. For example, `ox host update dev` selects Dev and `ox host update manual` switches to manual updates. The host waits for active turns, approvals and remote terminal sessions before an idle installation.
+A managed installation created with `install.sh --desktop` or `install.sh --host` defaults to **Automatic when idle**. In its paired web UI, open **Settings → Host updates** to select the release channel and update mode, schedule an update, or cancel a scheduled installation. OX Desktop has the same controls under **Settings → Hosts**. On the server, `ox host update status` shows the current settings. For example, `ox host update dev` selects Dev and `ox host update manual` switches to manual updates. The host waits for active turns, approvals and remote terminal sessions before it switches its own process to the new release. New conversations do not wait: see [New conversations during an update](#new-conversations-during-an-update).
 
 In Automatic mode, Desktop saves its text drafts and relaunches in the background after you switch away. An open local terminal, a pending send, or an unsent image delays the relaunch. Choosing Download only or Manual preserves that preference.
 
 In Automatic mode a verified package starts a seven-day retirement deadline for the installed generation. The host reports the deadline in its update status. Later downloads can replace the staged package and inherit its deadline. After sleep or a reboot, the updater reads the same deadline from disk. At expiry it checks that the replacement can read the host's session ledger before starting a bounded restart. A failed check leaves the running host available and is reported in update status. Download only and Manual leave the timing to the operator. The explicit `ox host update now` action starts the bounded restart immediately. A turn still active after the 30-second grace period can be interrupted.
+
+#### New conversations during an update
+
+On a managed installation, a verified release does not wait for running work. When the host is busy, it starts the new release as a second session engine beside the running one, with the same host identity, settings, projects and paired devices:
+
+- New conversations, and the first worker an outside agent such as `ox claude` starts, run on the new release at once.
+- Running turns, their approvals, workers and terminals stay with the release that started them until they finish. OX records the owner of each conversation in the host's state, so a reconnecting client, a retried request and an answered approval reach that owner. A request whose outcome is unknown after a crash is reported as such, not sent again.
+- Desktop and Mobile show the conversations of both releases in one list. A client that only one release can talk to, such as a Desktop that has already updated, works with that release alone until the other retires.
+- Once the previous release is idle, the host switches to the new one in place, keeping its process. If an even newer release arrives meanwhile, an idle second engine moves to it; a busy one keeps new conversations until it finishes.
+- Routines keep one schedule. The engine that runs the host's routine schedule starts each run, and agents on the second engine save and run routines in that schedule.
+
+The seven-day deadline and the 30-second grace above still apply, but only to work that is still running on a release that should retire. `ox host update status` and **Settings → Host updates** say which release new conversations use and what the previous one is finishing. Download only and Manual still leave the timing to you.
+
+A release that changes the client protocol (`ox-host protocol-range`) cannot run beside the current one. The host then waits for idle as before. If the host has to switch to such a release, or back to one from before these updates, it first waits for the second engine to finish, then stops it. Its conversations come back the next time a release that runs a second engine starts.
+
+If the host process stops unexpectedly, its second engine and their stock clients stop with it. The restarted host starts the second engine again; turns that were running show as interrupted. A second engine that stops on its own is started again by the next client connection.
 
 On a desktop installation, both OX Desktop and the headless session host can download the full package in the background. They share a cache and check GitHub at most every six hours after an up-to-date response. Failed background checks retry after one hour. A manual check bypasses that delay. Choose **Settings → Appearance & input → OX updates → Check manually**, or set `OX_NO_BACKGROUND_UPDATE=1` in the process environment, to turn off automatic checks. Manual checks still work. To enable background downloads on a pre-updater installation, rerun the installer once. Use `--desktop` for the full suite or omit it for a standalone CLI.
 
