@@ -598,23 +598,42 @@ impl Terminal {
                 // reopening this screen drops this task, so a terminal
                 // prepared meanwhile is never opened.
                 let target = request.clone();
-                let (available, prepared) = executor
-                    .spawn(async move {
-                        let runtime = ox_host_web::client::runtime()?;
-                        let listing = runtime.spawn({
+                let (available, prepared) = match ox_host_web::client::runtime() {
+                    Ok(runtime) => {
+                        struct AbortOnDrop<F: FnOnce()>(Option<F>);
+                        impl<F: FnOnce()> Drop for AbortOnDrop<F> {
+                            fn drop(&mut self) {
+                                if let Some(abort) = self.0.take() {
+                                    abort();
+                                }
+                            }
+                        }
+                        let (avail_tx, avail_rx) = flume::bounded(1);
+                        let (prep_tx, prep_rx) = flume::bounded(1);
+                        let list_handle = runtime.spawn({
                             let client = client.clone();
-                            async move { client.list_terminals().await }
+                            async move {
+                                let _ = avail_tx.send(client.list_terminals().await);
+                            }
                         });
-                        let prepared =
-                            runtime.block_on(client.prepare_terminal(request, Some(theme)));
-                        let available = runtime
-                            .block_on(listing)
-                            .map_err(io::Error::other)
-                            .and_then(|listed| listed);
-                        io::Result::Ok((available, prepared))
-                    })
-                    .await
-                    .unwrap_or_else(|e| (Err(io::Error::other(e.to_string())), Err(e)));
+                        let prep_handle = runtime.spawn(async move {
+                            let _ =
+                                prep_tx.send(client.prepare_terminal(request, Some(theme)).await);
+                        });
+                        let _guard = AbortOnDrop(Some(move || {
+                            list_handle.abort();
+                            prep_handle.abort();
+                        }));
+                        let available = avail_rx.recv_async().await.unwrap_or_else(|_| {
+                            Err(io::Error::other("Terminal listing cancelled"))
+                        });
+                        let prepared = prep_rx.recv_async().await.unwrap_or_else(|_| {
+                            Err(io::Error::other("Terminal preparation cancelled"))
+                        });
+                        (available, prepared)
+                    }
+                    Err(e) => (Err(io::Error::other(e.to_string())), Err(e)),
+                };
                 let available = available.map(|sessions| {
                     sessions
                         .into_iter()

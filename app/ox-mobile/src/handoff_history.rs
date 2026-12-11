@@ -244,7 +244,7 @@ pub(crate) fn record(
     let file = receipt_file(dir, &packet.id)?;
     match fs::File::open(&file) {
         Ok(old) => {
-            let old: Receipt = serde_json::from_reader(old)?;
+            let old: Receipt = serde_json::from_reader(io::BufReader::new(old))?;
             if old.sender != receipt.sender
                 || old.recipient != receipt.recipient
                 || old.scope != receipt.scope
@@ -271,7 +271,7 @@ pub(crate) fn load_receipt(
     recipient_identity: &str,
 ) -> io::Result<Receipt> {
     let file = fs::File::open(receipt_file(dir, transfer_id)?)?;
-    let saved: Receipt = serde_json::from_reader(file)?;
+    let saved: Receipt = serde_json::from_reader(io::BufReader::new(file))?;
     if saved.recipient.host != target_host || saved.recipient.device != recipient_identity {
         return Err(io::Error::other("The receiving host pairing has changed."));
     }
@@ -295,7 +295,7 @@ pub(crate) fn recipient_pairings(dir: &Path) -> BTreeSet<String> {
         let Ok(file) = fs::File::open(entry.path()) else {
             continue;
         };
-        let Ok(receipt) = serde_json::from_reader::<_, Receipt>(file) else {
+        let Ok(receipt) = serde_json::from_reader::<_, Receipt>(io::BufReader::new(file)) else {
             continue;
         };
         if !receipt.recipient_pairing.is_empty() {
@@ -315,7 +315,7 @@ pub(crate) fn prune_for_pairing(dir: &Path, removed_pairing: &str) {
         let Ok(file) = fs::File::open(entry.path()) else {
             continue;
         };
-        let Ok(receipt) = serde_json::from_reader::<_, Receipt>(file) else {
+        let Ok(receipt) = serde_json::from_reader::<_, Receipt>(io::BufReader::new(file)) else {
             continue;
         };
         if receipt.sender_pairing == removed_pairing || receipt.recipient_pairing == removed_pairing

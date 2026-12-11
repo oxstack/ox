@@ -65,6 +65,8 @@ pub(super) struct Routines {
     preview_for: Option<RoutineSchedule>,
     error: Option<String>,
     notice: Option<&'static str>,
+    generation: u64,
+    request_read_only: bool,
     request: Option<Task<()>>,
     poll: Option<Task<()>>,
 }
@@ -156,6 +158,11 @@ impl Mobile {
 
     pub(super) fn leave_routines(&mut self) {
         self.routines.poll = None;
+        self.routines.generation = self.routines.generation.wrapping_add(1);
+        if self.routines.request_read_only {
+            self.routines.request = None;
+            self.routines.request_read_only = false;
+        }
     }
 
     pub(super) fn routines_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -218,13 +225,22 @@ impl Mobile {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let read_only = matches!(outcome, Outcome::List | Outcome::Detail | Outcome::Preview);
         if self.routines.request.is_some() {
-            return;
+            if read_only && self.routines.request_read_only {
+                self.routines.request = None;
+                self.routines.request_read_only = false;
+            } else {
+                return;
+            }
         }
         let Some(client) = self.client.clone() else {
             return;
         };
         let pairing = client.local_pairing_id().to_owned();
+        self.routines.generation = self.routines.generation.wrapping_add(1);
+        let generation = self.routines.generation;
+        self.routines.request_read_only = read_only;
         self.routines.poll = None;
         self.routines.error = None;
         if !matches!(outcome, Outcome::Detail) {
@@ -248,7 +264,31 @@ impl Mobile {
                 {
                     return;
                 }
+                if app.routines.generation != generation {
+                    if !read_only {
+                        app.routines.request = None;
+                        app.routines.request_read_only = false;
+                        if app.screen == Screen::Routines {
+                            match result {
+                                Ok(_) => {
+                                    if matches!(
+                                        app.routines.page,
+                                        Page::List | Page::Routine(_) | Page::Run { .. }
+                                    ) {
+                                        app.refresh_routines(window, cx);
+                                    }
+                                }
+                                Err(error) => {
+                                    app.routines.error = Some(error.to_string());
+                                }
+                            }
+                            cx.notify();
+                        }
+                    }
+                    return;
+                }
                 app.routines.request = None;
+                app.routines.request_read_only = false;
                 match result {
                     Ok(reply) => {
                         app.routines.owner_unavailable = reply.refreshed_at == 0;

@@ -136,27 +136,30 @@ pub(crate) fn show(
     text: &str,
     suggestions: &[Suggestion],
 ) {
-    let rows: Vec<PresentationRow> = suggestions
-        .iter()
-        .map(|row| {
-            (
-                row.command.clone(),
-                row.label.clone(),
-                row.insert.clone(),
-                row.mention,
-            )
-        })
-        .collect();
     PRESENTATION.with_borrow_mut(|previous| {
         if previous.as_ref().is_some_and(|view| {
             view.epoch == epoch
                 && view.revision == revision
                 && view.controls == controls
                 && view.text == text
-                && view.suggestions == rows
+                && view.suggestions.len() == suggestions.len()
+                && view.suggestions.iter().zip(suggestions).all(|(a, b)| {
+                    a.0 == b.command && a.1 == b.label && a.2 == b.insert && a.3 == b.mention
+                })
         }) {
             return;
         }
+        let rows: Vec<PresentationRow> = suggestions
+            .iter()
+            .map(|row| {
+                (
+                    row.command.clone(),
+                    row.label.clone(),
+                    row.insert.clone(),
+                    row.mention,
+                )
+            })
+            .collect();
         let wire: Vec<FfiSuggestion> = suggestions
             .iter()
             .map(|row| FfiSuggestion {

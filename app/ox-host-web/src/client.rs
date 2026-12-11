@@ -1272,13 +1272,19 @@ impl PairedClient {
         // The host reads the signed request after the upgrade (it waits five
         // seconds, as for the session socket), so the challenge round trip
         // overlaps the dial and the upgrade instead of preceding them.
-        let socket = self
-            .websocket_with("operator", async {
-                let (nonce, _) = self.terminal_challenge().await?;
-                let proof = self.sign(&nonce, Some(&request))?;
+        // Return the unused challenge if the task fails or is aborted before
+        // the signed request is sent.
+        let mut guard = SpareTerminalNonce::new(&self.spare_terminal);
+        let ready = self
+            .websocket_ready("operator", async {
+                let (challenge, issued) = self.terminal_challenge().await?;
+                let challenge = guard.store(challenge, issued);
+                let proof = self.sign(challenge, Some(&request))?;
                 Ok(json!({"proof":proof,"request":request}))
             })
             .await?;
+        guard.disarm();
+        let socket = ready.send().await?;
         Ok(terminal_channels(socket))
     }
 
@@ -1334,31 +1340,21 @@ impl PairedClient {
             protocols: Offers::with_theme(theme),
             request,
         })?;
-        let mut nonce = None;
+        let mut guard = SpareTerminalNonce::new(&self.spare_terminal);
         let socket = self
             .websocket_ready("operator", async {
                 let (challenge, issued) = self.terminal_challenge().await?;
-                let proof = self.sign(&challenge, Some(&request))?;
-                nonce = Some((challenge, issued));
+                let challenge = guard.store(challenge, issued);
+                let proof = self.sign(challenge, Some(&request))?;
                 Ok(json!({"proof":proof,"request":request}))
             })
-            .await;
-        let socket = match socket {
-            Ok(socket) => socket,
-            Err(error) => {
-                // A challenge the host issued but nobody used is the next one's.
-                if nonce.is_some() {
-                    *self.spare_terminal.lock().unwrap() = nonce;
-                }
-                return Err(error);
-            }
-        };
+            .await?;
         Ok(PreparedTerminal {
             socket: Some(socket),
             review,
             request,
             spare: self.spare_terminal.clone(),
-            nonce,
+            nonce: guard.take(),
         })
     }
 
@@ -1430,6 +1426,39 @@ impl ReadySocket {
             .await
             .map_err(websocket_error)?;
         Ok(socket)
+    }
+}
+
+/// Returns an unsent terminal challenge to `spare_terminal` if preparation
+/// fails or its future is dropped/aborted before the challenge is consumed.
+struct SpareTerminalNonce<'a> {
+    spare: &'a std::sync::Mutex<Option<(String, std::time::Instant)>>,
+    nonce: Option<(String, std::time::Instant)>,
+}
+
+impl<'a> SpareTerminalNonce<'a> {
+    fn new(spare: &'a std::sync::Mutex<Option<(String, std::time::Instant)>>) -> Self {
+        Self { spare, nonce: None }
+    }
+
+    fn store(&mut self, challenge: String, issued: std::time::Instant) -> &str {
+        &self.nonce.insert((challenge, issued)).0
+    }
+
+    fn take(&mut self) -> Option<(String, std::time::Instant)> {
+        self.nonce.take()
+    }
+
+    fn disarm(&mut self) {
+        self.nonce = None;
+    }
+}
+
+impl Drop for SpareTerminalNonce<'_> {
+    fn drop(&mut self) {
+        if let Some(nonce) = self.nonce.take() {
+            *self.spare.lock().unwrap() = Some(nonce);
+        }
     }
 }
 
@@ -2004,4 +2033,41 @@ where
         tokio::select! {_=send=>(),_=receive=>()}
     });
     (keys, events)
+}
+
+#[cfg(test)]
+mod spare_nonce_tests {
+    use super::SpareTerminalNonce;
+    use std::sync::Mutex;
+    use std::time::Instant;
+
+    #[test]
+    fn spare_terminal_nonce_returns_challenge_on_drop_unless_taken_or_disarmed() {
+        let spare = Mutex::new(None);
+        {
+            let mut guard = SpareTerminalNonce::new(&spare);
+            let stored = guard.store("nonce-cancelled".into(), Instant::now());
+            assert_eq!(stored, "nonce-cancelled");
+        }
+        assert_eq!(
+            spare.lock().unwrap().as_ref().map(|(c, _)| c.as_str()),
+            Some("nonce-cancelled")
+        );
+
+        *spare.lock().unwrap() = None;
+        {
+            let mut guard = SpareTerminalNonce::new(&spare);
+            guard.store("nonce-taken".into(), Instant::now());
+            let taken = guard.take();
+            assert_eq!(taken.as_ref().map(|(c, _)| c.as_str()), Some("nonce-taken"));
+        }
+        assert!(spare.lock().unwrap().is_none());
+
+        {
+            let mut guard = SpareTerminalNonce::new(&spare);
+            guard.store("nonce-sent".into(), Instant::now());
+            guard.disarm();
+        }
+        assert!(spare.lock().unwrap().is_none());
+    }
 }
