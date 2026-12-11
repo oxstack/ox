@@ -154,14 +154,10 @@ impl Mobile {
         let copy_path_value = path_text.clone();
         let path_key_click = path_key.clone();
 
-        let copy_content = match &preview.state {
-            LoadState::Loaded(file) => file
-                .content
-                .as_ref()
-                .filter(|content| !content.is_empty())
-                .cloned(),
-            _ => None,
-        };
+        let has_copy_content = matches!(
+            &preview.state,
+            LoadState::Loaded(file) if file.content.as_deref().is_some_and(|content| !content.is_empty())
+        );
         let content_key = format!("mobile-file-content:{}:{}", self.origin, preview.generation);
         let content_copy_state = code_copy::state(&content_key);
         let content_label = match content_copy_state {
@@ -249,12 +245,18 @@ impl Mobile {
                                 code_copy::copy_text(path_key_click.clone(), &copy_path_value, cx);
                             },
                         ))
-                        .when_some(copy_content, |row, text| {
+                        .when(has_copy_content, |row| {
                             let key = content_key.clone();
                             row.child(button("file-preview-copy-content", content_label).on_click(
-                                move |_, _, cx| {
-                                    code_copy::copy_text(key.clone(), &text, cx);
-                                },
+                                cx.listener(move |app, _, _, cx| {
+                                    if let Some(preview) = app.file_preview.current()
+                                        && let LoadState::Loaded(file) = &preview.state
+                                        && let Some(text) = file.content.as_deref()
+                                        && !text.is_empty()
+                                    {
+                                        code_copy::copy_text(key.clone(), text, cx);
+                                    }
+                                }),
                             ))
                         }),
                 );
@@ -388,7 +390,11 @@ impl Mobile {
                 )
             }
             LoadState::Loaded(file) if view_mode == ViewMode::Rendered => {
-                let text = file.content.clone().unwrap_or_default();
+                let text = preview
+                    .shared_content
+                    .clone()
+                    .map(SharedString::from)
+                    .unwrap_or_default();
                 let base_dir = file
                     .path
                     .parent()
@@ -443,22 +449,24 @@ impl Mobile {
             }
             LoadState::Loaded(file) => {
                 let text = file.content.as_deref().unwrap_or("");
-                let all_lines: Vec<&str> = text.lines().collect();
-                let total_lines = all_lines.len();
+                let total_lines = preview.line_ranges.len();
                 let start = preview.window_start.min(total_lines);
                 let end = (start + preview.window_len).min(total_lines);
                 let target_line = preview.link.line.as_ref();
                 let show_numbers = !file.is_directory;
 
                 let mut well = arcade::mono_well(p, cx).gap(px(2.)).text_xs();
-                if all_lines.is_empty() {
+                if total_lines == 0 {
                     well = well.child(div().text_color(rgb(p.muted)).child(if file.is_directory {
                         "Empty folder."
                     } else {
                         "Empty file."
                     }));
                 } else {
-                    for (offset, line) in all_lines[start..end].iter().enumerate() {
+                    for (offset, &(line_start, line_end)) in
+                        preview.line_ranges[start..end].iter().enumerate()
+                    {
+                        let line = &text[line_start..line_end];
                         let line_no = start + offset + 1;
                         let highlighted = show_numbers
                             && target_line.is_some_and(|range| range.contains(line_no));

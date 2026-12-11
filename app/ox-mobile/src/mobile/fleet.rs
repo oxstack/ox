@@ -299,15 +299,24 @@ impl Mobile {
             self.fleet
                 .watches
                 .push(cx.spawn_in(window, async move |view, cx| {
+                    let mut cached_client = None;
                     loop {
                         let key = pairing.clone();
+                        let existing = cached_client.clone();
                         let result = executor
                             .spawn(async move {
-                                let client = remote::paired_read_client(&key)?;
+                                let client = match existing {
+                                    Some(client) => client,
+                                    None => remote::paired_read_client(&key)?,
+                                };
                                 let summary = remote::fleet_summary(&client)?;
                                 Ok::<_, std::io::Error>((client, summary))
                             })
                             .await;
+                        match &result {
+                            Ok((client, _)) => cached_client = Some(client.clone()),
+                            Err(_) => cached_client = None,
+                        }
                         let Ok(()) = view.update_in(cx, |app, _, cx| {
                             let reading = app.fleet.hosts.entry(pairing.clone()).or_default();
                             reading.reachable = Some(result.is_ok());

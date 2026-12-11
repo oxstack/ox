@@ -96,6 +96,22 @@ pub(crate) struct OpenFilePreview<I> {
     pub(crate) view_mode: ViewMode,
     pub(crate) window_start: usize,
     pub(crate) window_len: usize,
+    /// Precomputed byte ranges matching `str::lines()` so Source rendering slices
+    /// only the visible window instead of rescanning the entire file every frame.
+    pub(crate) line_ranges: Vec<(usize, usize)>,
+    /// Shared copy of loaded text so Markdown rendering gets an O(1) refcount clone
+    /// with a stable pointer across frames.
+    pub(crate) shared_content: Option<std::sync::Arc<str>>,
+}
+
+pub(crate) fn compute_line_ranges(text: &str) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let base = text.as_ptr() as usize;
+    for line in text.lines() {
+        let start = line.as_ptr() as usize - base;
+        ranges.push((start, start + line.len()));
+    }
+    ranges
 }
 
 impl<I> OpenFilePreview<I> {
@@ -144,6 +160,8 @@ impl<I> FilePreviewState<I> {
             view_mode: ViewMode::Source,
             window_start: 0,
             window_len: PAGE_LINES,
+            line_ranges: Vec::new(),
+            shared_content: None,
         });
         generation
     }
@@ -189,10 +207,11 @@ impl<I> FilePreviewState<I> {
                     open.link.line = None;
                     open.link.path = file.path.clone();
                 }
-                let total_lines = file
+                let line_ranges = file
                     .content
                     .as_deref()
-                    .map_or(0, |text| text.lines().count());
+                    .map_or_else(Vec::new, compute_line_ranges);
+                let total_lines = line_ranges.len();
                 let (start, end) = preview_window(total_lines, open.link.line.as_ref(), PAGE_LINES);
                 open.path = file.path.clone();
                 open.view_mode = if !file.is_directory
@@ -206,6 +225,12 @@ impl<I> FilePreviewState<I> {
                 };
                 open.window_start = start;
                 open.window_len = end.saturating_sub(start).max(PAGE_LINES);
+                open.line_ranges = line_ranges;
+                open.shared_content = if png.is_none() {
+                    file.content.as_deref().map(std::sync::Arc::<str>::from)
+                } else {
+                    None
+                };
                 open.state = match png {
                     Some(Ok(png)) => LoadState::Image(PreviewImage {
                         image: attach(png.image),
@@ -572,5 +597,22 @@ mod tests {
         assert_eq!(format_bytes(512), "512 B");
         assert_eq!(format_bytes(2048), "2.0 KB");
         assert_eq!(format_bytes(2 * 1024 * 1024), "2.0 MB");
+    }
+
+    #[test]
+    fn precomputed_line_ranges_match_str_lines_exactly() {
+        for sample in [
+            "",
+            "single",
+            "a\nb\n",
+            "a\r\nb\r\nc",
+            "\n\n",
+            "héllo\nworld",
+        ] {
+            let expected: Vec<&str> = sample.lines().collect();
+            let ranges = compute_line_ranges(sample);
+            let actual: Vec<&str> = ranges.iter().map(|&(s, e)| &sample[s..e]).collect();
+            assert_eq!(actual, expected, "mismatch for {sample:?}");
+        }
     }
 }

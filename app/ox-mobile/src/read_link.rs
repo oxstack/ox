@@ -419,7 +419,7 @@ impl<H> Pool<H> {
         let result = match opened {
             Ok(link) => {
                 state.failed = None;
-                if !slot.closed.load(Ordering::Relaxed) {
+                if !slot.closed.load(Ordering::Acquire) {
                     state.link = Some(Arc::clone(&link));
                 }
                 Ok(Held {
@@ -492,10 +492,17 @@ impl<H> Drop for Opening<'_, H> {
 }
 
 fn close_slot<H>(slot: &Slot<H>) {
-    slot.closed.store(true, Ordering::Relaxed);
-    if let Ok(mut state) = slot.state.try_lock()
-        && let Some(link) = state.link.take()
-    {
+    slot.closed.store(true, Ordering::Release);
+    // `slot.state` is never held across I/O (only brief state transitions), so
+    // acquiring the lock avoids leaking a pooled link/thread if another caller
+    // momentarily inspects `usable()`.
+    let link = slot
+        .state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .link
+        .take();
+    if let Some(link) = link {
         link.close();
     }
 }
