@@ -268,9 +268,21 @@ impl Mobile {
                     if !read_only {
                         app.routines.request = None;
                         app.routines.request_read_only = false;
-                        if app.screen == Screen::Routines && matches!(app.routines.page, Page::List)
-                        {
-                            app.refresh_routines(window, cx);
+                        if app.screen == Screen::Routines {
+                            match result {
+                                Ok(_) => {
+                                    if matches!(
+                                        app.routines.page,
+                                        Page::List | Page::Routine(_) | Page::Run { .. }
+                                    ) {
+                                        app.refresh_routines(window, cx);
+                                    }
+                                }
+                                Err(error) => {
+                                    app.routines.error = Some(error.to_string());
+                                }
+                            }
+                            cx.notify();
                         }
                     }
                     return;
