@@ -149,31 +149,31 @@ impl Catalog {
     pub(super) fn keep(&mut self, ids: &HashSet<String>) {
         // A child whose parent survives the listing is still described by its lineage, so keep it.
         let mut retained = ids.clone();
-        loop {
-            let before = retained.len();
-            for (child, parent) in &self.children {
-                if retained.contains(parent) && self.positions.contains_key(child) {
-                    retained.insert(child.clone());
+        if !self.children.is_empty() && !retained.is_empty() {
+            loop {
+                let before = retained.len();
+                for (child, parent) in &self.children {
+                    if retained.contains(parent) && self.positions.contains_key(child) {
+                        retained.insert(child.clone());
+                    }
                 }
-            }
-            if retained.len() == before {
-                break;
-            }
-        }
-        let mut kept = Self {
-            titles: self.titles.clone(),
-            children: self.children.clone(),
-            ..Default::default()
-        };
-        for id in &retained {
-            if let Some(row) = self.get(id) {
-                kept.insert(row.clone());
-                if let Some(&known_first) = self.inferred_previews.get(id) {
-                    kept.inferred_previews.insert(id.clone(), known_first);
+                if retained.len() == before {
+                    break;
                 }
             }
         }
-        *self = kept;
+        if self.rows.iter().all(|row| retained.contains(&row.id)) {
+            return;
+        }
+        self.rows.retain(|row| retained.contains(&row.id));
+        self.positions.clear();
+        self.positions.reserve(self.rows.len());
+        for (index, row) in self.rows.iter().enumerate() {
+            self.positions.insert(row.id.clone(), index);
+        }
+        self.inferred_previews
+            .retain(|id, _| self.positions.contains_key(id));
+        self.stamp = fresh_stamp();
     }
 }
 
@@ -536,5 +536,33 @@ mod keep_tests {
         cold.select_from_catalog(s.catalog_row("orphan").unwrap().clone())
             .unwrap();
         assert_eq!(cold.selected(), Some("orphan"));
+    }
+
+    #[test]
+    fn catalog_keep_retains_in_place_and_preserves_stamp_when_unchanged() {
+        let project = std::path::PathBuf::from("/tmp/project");
+        let mut cat = super::Catalog::default();
+        cat.insert(row("parent", project.clone(), None));
+        cat.insert(row("child", project.clone(), Some("parent")));
+        cat.children.insert("child".into(), "parent".into());
+        cat.insert(row("gone", project, None));
+        let stamp_before = cat.stamp();
+
+        // Keeping all rows is a no-op and does not spuriously bump the stamp.
+        let all: std::collections::HashSet<String> =
+            ["parent", "gone"].into_iter().map(String::from).collect();
+        cat.keep(&all);
+        assert_eq!(cat.stamp(), stamp_before);
+        assert_eq!(cat.rows.len(), 3);
+
+        // Dropping "gone" retains "parent" and its child, updates positions, and bumps stamp.
+        let only_parent: std::collections::HashSet<String> =
+            ["parent"].into_iter().map(String::from).collect();
+        cat.keep(&only_parent);
+        assert_ne!(cat.stamp(), stamp_before);
+        assert_eq!(cat.rows.len(), 2);
+        assert!(cat.get("parent").is_some());
+        assert!(cat.get("child").is_some());
+        assert!(cat.get("gone").is_none());
     }
 }

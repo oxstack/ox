@@ -17,16 +17,67 @@ const THREADS_PER_BATCH: usize = 8;
 #[derive(Clone, Debug, Default)]
 pub(super) struct UsageTracker {
     by_message: BTreeMap<String, TokenCounts>,
+    total: TokenCounts,
     last: Option<TokenCounts>,
 }
 impl UsageTracker {
+    fn recompute_total(&mut self) {
+        let mut total = TokenCounts::default();
+        for counts in self.by_message.values() {
+            total.add_assign(counts);
+        }
+        self.total = total;
+    }
+    fn update_total(&mut self, previous: Option<&TokenCounts>, next: &TokenCounts) {
+        let can_adjust = |c: &TokenCounts| {
+            c.total_tokens >= 0
+                && c.input_tokens >= 0
+                && c.output_tokens >= 0
+                && c.cached_input_tokens >= 0
+                && c.reasoning_output_tokens >= 0
+        };
+        let try_adjust = |total: &TokenCounts, prev: Option<&TokenCounts>, next: &TokenCounts| {
+            let sub = |a: i64, b: i64| a.checked_sub(b).filter(|&v| v >= 0);
+            let step = |cur: i64, p: i64, n: i64| sub(cur, p)?.checked_add(n);
+            let (pt, pi, po, pc, pr) = prev.map_or((0, 0, 0, 0, 0), |p| {
+                (
+                    p.total_tokens,
+                    p.input_tokens,
+                    p.output_tokens,
+                    p.cached_input_tokens,
+                    p.reasoning_output_tokens,
+                )
+            });
+            Some(TokenCounts {
+                total_tokens: step(total.total_tokens, pt, next.total_tokens)?,
+                input_tokens: step(total.input_tokens, pi, next.input_tokens)?,
+                output_tokens: step(total.output_tokens, po, next.output_tokens)?,
+                cached_input_tokens: step(total.cached_input_tokens, pc, next.cached_input_tokens)?,
+                reasoning_output_tokens: step(
+                    total.reasoning_output_tokens,
+                    pr,
+                    next.reasoning_output_tokens,
+                )?,
+            })
+        };
+        if previous.is_none_or(can_adjust)
+            && can_adjust(next)
+            && let Some(updated) = try_adjust(&self.total, previous, next)
+        {
+            self.total = updated;
+        } else {
+            self.recompute_total();
+        }
+    }
     pub(super) fn observe(&mut self, message_id: String, counts: TokenCounts) {
-        self.by_message.insert(message_id, counts.clone());
+        let previous = self.by_message.insert(message_id, counts.clone());
+        self.update_total(previous.as_ref(), &counts);
         self.last = Some(counts);
     }
     pub(super) fn merge_newer(&mut self, newer: Self) {
         for (id, counts) in newer.by_message {
-            self.by_message.insert(id, counts);
+            let previous = self.by_message.insert(id, counts.clone());
+            self.update_total(previous.as_ref(), &counts);
         }
         if newer.last.is_some() {
             self.last = newer.last;
@@ -34,7 +85,10 @@ impl UsageTracker {
     }
     pub(super) fn merge_older(&mut self, older: Self) {
         for (id, counts) in older.by_message {
-            self.by_message.entry(id).or_insert(counts);
+            if !self.by_message.contains_key(&id) {
+                self.update_total(None, &counts);
+                self.by_message.insert(id, counts);
+            }
         }
         if self.last.is_none() {
             self.last = older.last;
@@ -42,12 +96,8 @@ impl UsageTracker {
     }
     pub(super) fn to_token_usage(&self, window: Option<i64>) -> Option<TokenUsage> {
         let last = self.last.clone()?;
-        let mut total = TokenCounts::default();
-        for counts in self.by_message.values() {
-            total.add_assign(counts);
-        }
         Some(TokenUsage {
-            total,
+            total: self.total.clone(),
             last,
             model_context_window: window,
         })
@@ -210,10 +260,10 @@ impl Snapshot {
         }
     }
     fn observe_usage(&mut self, message_id: String, counts: TokenCounts) {
-        self.usage.observe(message_id.clone(), counts.clone());
         if let Some(log) = &mut self.log {
             log.push(Op::Usage { message_id, counts });
         } else {
+            self.usage.observe(message_id, counts);
             let window = self
                 .transcript
                 .usage
@@ -1322,5 +1372,47 @@ mod tests {
         let u3 = store.transcript(&owner).unwrap().usage.as_ref().unwrap();
         assert_eq!(u3.total.total_tokens, 6700);
         assert_eq!(u3.last.total_tokens, 3300);
+    }
+
+    #[test]
+    fn usage_tracker_incremental_totals_match_overwrite_and_merges() {
+        let counts = |input: i64, output: i64, cached: i64| TokenCounts {
+            total_tokens: input + output + cached,
+            input_tokens: input,
+            output_tokens: output,
+            cached_input_tokens: cached,
+            reasoning_output_tokens: 0,
+        };
+        let mut tracker = UsageTracker::default();
+        tracker.observe("m1".into(), counts(100, 20, 10));
+        // Overwrite m1 with higher output tokens.
+        tracker.observe("m1".into(), counts(100, 50, 10));
+        tracker.observe("m2".into(), counts(200, 30, 0));
+
+        let mut older = UsageTracker::default();
+        older.observe("m0".into(), counts(50, 10, 5));
+        // Duplicate m1 in older must not overwrite newer m1 or double-count.
+        older.observe("m1".into(), counts(999, 999, 999));
+        tracker.merge_older(older);
+
+        let mut newer = UsageTracker::default();
+        newer.observe("m2".into(), counts(200, 80, 0));
+        newer.observe("m3".into(), counts(300, 40, 20));
+        tracker.merge_newer(newer);
+
+        let usage = tracker.to_token_usage(Some(200_000)).expect("usage");
+        // m0 (65) + m1 (160) + m2 (280) + m3 (360) = 865
+        assert_eq!(usage.total.total_tokens, 865);
+        assert_eq!(usage.total.input_tokens, 650);
+        assert_eq!(usage.total.output_tokens, 180);
+        assert_eq!(usage.total.cached_input_tokens, 35);
+        assert_eq!(usage.last.total_tokens, 360);
+
+        // Follower mode logs Op::Usage without growing Snapshot.usage.by_message.
+        let mut follower = Snapshot::new("s");
+        follower.log = Some(Vec::new());
+        follower.observe_usage("m4".into(), counts(10, 5, 0));
+        assert!(follower.usage.by_message.is_empty());
+        assert_eq!(follower.log.as_ref().unwrap().len(), 1);
     }
 }

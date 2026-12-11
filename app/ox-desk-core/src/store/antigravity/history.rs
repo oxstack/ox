@@ -283,56 +283,60 @@ fn is_turn_start(step: &RawStep) -> bool {
     step.kind == "USER_INPUT"
 }
 
-fn is_visible(step: &RawStep) -> bool {
-    matches!(step.kind.as_str(), "USER_INPUT" | "PLANNER_RESPONSE")
-}
-
 /// Read backward from `end` in bounded windows until we have at least one
 /// visible record aligned on a `USER_INPUT` turn boundary, or we reach byte 0,
 /// or we hit `MAX_TURN_BACKSCAN` (in which case we align on the first
 /// `PLANNER_RESPONSE` so no orphaned `GENERIC` tool outputs sit at the front).
 fn read_backward_chunk(file: &mut File, end: u64, window: u64) -> io::Result<(u64, Vec<RawStep>)> {
     let mut cur_end = end;
-    let mut collected: Vec<LocatedStep> = Vec::new();
+    let mut batches: Vec<Vec<LocatedStep>> = Vec::new();
     let mut scanned = 0u64;
     let actual_start = loop {
         let raw_start = chunk_start(file, cur_end, window)?;
         let mut batch = read_raw_range(file, raw_start, cur_end)?;
         scanned = scanned.saturating_add(cur_end.saturating_sub(raw_start));
-        batch.append(&mut collected);
-        collected = batch;
         if raw_start == 0 {
+            batches.push(batch);
             break 0;
         }
-        // Prefer starting on a clean USER_INPUT turn boundary.
-        if let Some(idx) = collected
-            .iter()
-            .position(|entry| is_turn_start(&entry.step))
-        {
-            let aligned = collected[idx].offset;
-            collected.drain(..idx);
-            if collected.iter().any(|entry| is_visible(&entry.step)) {
-                break aligned;
-            }
-        } else if scanned >= MAX_TURN_BACKSCAN {
+        // Prefer starting on a clean USER_INPUT turn boundary. Earlier batches
+        // had no USER_INPUT (otherwise the loop would already have exited), so
+        // only the newly read batch needs scanning.
+        if let Some(idx) = batch.iter().position(|entry| is_turn_start(&entry.step)) {
+            let aligned = batch[idx].offset;
+            batch.drain(..idx);
+            batches.push(batch);
+            break aligned;
+        }
+        batches.push(batch);
+        if scanned >= MAX_TURN_BACKSCAN {
             // Single turn larger than MAX_TURN_BACKSCAN: snap forward to the first
             // PLANNER_RESPONSE so leading GENERIC outputs stay with their planner
             // record in the older page `[0..actual_start)`.
-            if let Some(idx) = collected
+            let found = batches
                 .iter()
-                .position(|entry| entry.step.kind == "PLANNER_RESPONSE")
-            {
-                let aligned = collected[idx].offset;
-                collected.drain(..idx);
+                .enumerate()
+                .rev()
+                .find_map(|(batch_idx, entries)| {
+                    entries
+                        .iter()
+                        .position(|entry| entry.step.kind == "PLANNER_RESPONSE")
+                        .map(|step_idx| (batch_idx, step_idx, entries[step_idx].offset))
+                });
+            if let Some((batch_idx, step_idx, aligned)) = found {
+                batches.truncate(batch_idx + 1);
+                batches[batch_idx].drain(..step_idx);
                 break aligned;
             }
         }
         cur_end = raw_start;
     };
-    Ok((
-        actual_start,
-        collected.into_iter().map(|entry| entry.step).collect(),
-    ))
+    let total: usize = batches.iter().map(Vec::len).sum();
+    let mut steps = Vec::with_capacity(total);
+    for batch in batches.into_iter().rev() {
+        steps.extend(batch.into_iter().map(|entry| entry.step));
+    }
+    Ok((actual_start, steps))
 }
 
 fn extract_usage(steps: &[RawStep]) -> Option<TokenUsage> {
