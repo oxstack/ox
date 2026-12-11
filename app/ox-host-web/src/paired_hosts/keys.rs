@@ -185,7 +185,10 @@ pub(super) fn remove(id: &str, _: Storage) -> io::Result<()> {
         Err(e) if e.code() == -25300 => return Ok(()), // errSecItemNotFound
         result => result.map_err(io::Error::other)?,
     };
-    let credential: Credential = serde_json::from_slice(&bytes)?;
-    credential.discard_key()?;
+    // Best-effort Secure Enclave cleanup so a corrupted item or already-missing key
+    // cannot block forgetting the saved host entry.
+    if let Ok(credential) = serde_json::from_slice::<Credential>(&bytes) {
+        let _ = credential.discard_key();
+    }
     security_framework::passwords::delete_generic_password(SERVICE, id).map_err(io::Error::other)
 }

@@ -36,7 +36,7 @@ pub(crate) const UNAVAILABLE: &str = "This approval is no longer waiting on the 
 /// titles, transcripts and details; none of those are deserialized here, and
 /// none of them can reach the response.
 #[derive(Deserialize)]
-struct Frame {
+struct HelloFrame {
     #[serde(rename = "type")]
     kind: String,
     #[serde(default)]
@@ -48,6 +48,16 @@ struct Frame {
         deserialize_with = "ox_desk_core::host_protocol::route_sets::deserialize"
     )]
     routes: Vec<Route>,
+}
+
+#[derive(Deserialize)]
+struct FrameKind {
+    #[serde(rename = "type")]
+    kind: String,
+}
+
+#[derive(Deserialize)]
+struct SnapshotFrame {
     #[serde(default)]
     scopes: Vec<SnapshotScope>,
 }
@@ -68,6 +78,9 @@ struct SnapshotAsk {
     token: String,
 }
 
+/// Snapshots larger than this are parsed off the single-threaded Tokio reactor.
+const OFFLOAD_SNAPSHOT_BYTES: usize = 64 * 1024;
+
 /// Look up one live ask. `Err` is any failure to read the host; the caller
 /// replaces it with [`OFFLINE`] so no host detail or reference is disclosed.
 pub(super) async fn lookup(app: &App, reference: &str) -> io::Result<Value> {
@@ -85,10 +98,10 @@ pub(super) async fn lookup(app: &App, reference: &str) -> io::Result<Value> {
 async fn lookup_snapshot(app: &App, reference: &str) -> io::Result<Value> {
     let host = bridge::connect(&app.host).await?;
     let (reader, mut writer) = host.into_split();
-    let mut reader = BufReader::new(reader);
+    let mut reader = BufReader::with_capacity(64 * 1024, reader);
     let mut buf = Vec::new();
     bridge::write(&mut writer, &Client::Hello { version: VERSION }).await?;
-    let hello: Frame = serde_json::from_slice(&bridge::line(&mut reader, &mut buf).await?)?;
+    let hello: HelloFrame = serde_json::from_slice(&bridge::line(&mut reader, &mut buf).await?)?;
     if hello.kind != "hello"
         || !hello
             .version
@@ -112,9 +125,22 @@ async fn lookup_snapshot(app: &App, reference: &str) -> io::Result<Value> {
             if frames > MAX_FRAMES {
                 return Err(io::Error::other("Session host sent too many frames"));
             }
-            let frame: Frame = serde_json::from_slice(&bridge::line(&mut reader, &mut buf).await?)?;
-            match frame.kind.as_str() {
-                "snapshot" => break frame.scopes,
+            let raw = bridge::line(&mut reader, &mut buf).await?;
+            // Skip intervening host frames without failing on unrelated field schemas.
+            let Ok(head) = serde_json::from_slice::<FrameKind>(&raw) else {
+                continue;
+            };
+            match head.kind.as_str() {
+                "snapshot" => {
+                    let frame: SnapshotFrame = if raw.len() > OFFLOAD_SNAPSHOT_BYTES {
+                        tokio::task::spawn_blocking(move || serde_json::from_slice(&raw))
+                            .await
+                            .map_err(io::Error::other)??
+                    } else {
+                        serde_json::from_slice(&raw)?
+                    };
+                    break frame.scopes;
+                }
                 "error" => {
                     return Err(io::Error::other("Session host refused the lookup"));
                 }
@@ -513,5 +539,64 @@ mod tests {
             assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
             assert_eq!(error.to_string(), "Invalid approval reference");
         }
+    }
+
+    #[tokio::test]
+    async fn lookup_skips_intervening_frames_with_different_projects_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("host.sock");
+        let project = PathBuf::from("/work/repo");
+        let scope = Scope {
+            project: project.clone(),
+            route: Route::CODEX_SUBSCRIPTION,
+        };
+        let live = token(0x41);
+        let reference = crate::approval_ref::ask_ref(&live).unwrap();
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let expected_scope = scope.clone();
+        let expected_project = project.clone();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = stream.into_split();
+            let mut reader = BufReader::new(reader);
+            let mut buf = Vec::new();
+            let _ = bridge::line(&mut reader, &mut buf).await.unwrap();
+            bridge::write(
+                &mut writer,
+                &Server::Hello {
+                    version: VERSION,
+                    projects: vec![expected_project],
+                    routes: vec![Route::CODEX_SUBSCRIPTION],
+                    capabilities: vec![],
+                    host: None,
+                },
+            )
+            .await
+            .unwrap();
+            let _ = bridge::line(&mut reader, &mut buf).await.unwrap();
+            // Intervening frame whose `projects` field is an array of objects, not PathBufs.
+            let intervening = serde_json::json!({
+                "type": "projects",
+                "id": "p1",
+                "projects": [{"id": "proj-1", "name": "Demo"}]
+            });
+            bridge::write(&mut writer, &intervening).await.unwrap();
+            bridge::write(
+                &mut writer,
+                &Server::Snapshot {
+                    cursor: ox_desk_core::host_protocol::Cursor {
+                        epoch: "e1".into(),
+                        seq: 1,
+                    },
+                    scopes: vec![state(expected_scope, vec![ask(&live, Some("t1"))])],
+                },
+            )
+            .await
+            .unwrap();
+        });
+        let app = app(dir.path(), socket);
+        let reply = lookup(&app, &reference).await.unwrap();
+        assert_eq!(reply["status"], "available");
+        assert_eq!(reply["thread"], "t1");
     }
 }
