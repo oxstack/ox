@@ -117,8 +117,8 @@ impl Catalog {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Mobile>) -> Self {
         let search =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search sessions and projects"));
-        let subscription = cx.subscribe_in(&search, window, |app, input, event, _, cx| {
-            keyboard(event);
+        let subscription = cx.subscribe_in(&search, window, |app, input, event, window, cx| {
+            keyboard(event, window, cx);
             if matches!(event, gpui_component::input::InputEvent::Change) {
                 app.catalog.query = input.read(cx).value();
                 app.catalog.reset_query();

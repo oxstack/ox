@@ -35,6 +35,18 @@ static UIColor *OXArcadeColor(uint32_t darkHex, uint32_t lightHex) {
     }];
 }
 
+static BOOL OXViewContainsFirstResponder(UIView *view) {
+    if (view.isFirstResponder) {
+        return YES;
+    }
+    for (UIView *subview in view.subviews) {
+        if (OXViewContainsFirstResponder(subview)) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
 @interface ProbeViewController : UIViewController
 - (void)startFrames;
 - (void)stopFrames;
@@ -45,7 +57,6 @@ static UIColor *OXArcadeColor(uint32_t darkHex, uint32_t lightHex) {
     OXComposer *_composer;
     void *_gpuiWindow;
     CADisplayLink *_displayLink;
-    BOOL _terminalShortcutsActive;
 }
 
 - (void)viewDidLoad {
@@ -185,14 +196,21 @@ static UIColor *OXArcadeColor(uint32_t darkHex, uint32_t lightHex) {
 
 - (void)drawFrame {
     (void)gpui_ios_request_frame(_gpuiWindow);
-    BOOL active = ox_mobile_terminal_shortcuts_active();
-    if (_terminalShortcutsActive != active) {
-        _terminalShortcutsActive = active;
-        if (active && self.presentedViewController == nil) {
+    BOOL shortcuts = ox_mobile_terminal_shortcuts_active();
+    BOOL wantResponder = shortcuts && !ox_mobile_terminal_software_keyboard_active();
+    if (wantResponder) {
+        // Only claim first responder for hardware Cmd+C/V shortcuts when no
+        // embedded text view (GPUI's text input or the native composer) owns
+        // it. While a subview is first responder, this view controller is
+        // already in its responder chain and supplies keyCommands directly.
+        if (!self.isFirstResponder
+            && self.viewIfLoaded.window != nil
+            && self.presentedViewController == nil
+            && !OXViewContainsFirstResponder(self.view)) {
             [self becomeFirstResponder];
-        } else if (!active && self.isFirstResponder) {
-            [self resignFirstResponder];
         }
+    } else if (!shortcuts && self.isFirstResponder) {
+        [self resignFirstResponder];
     }
 }
 @end

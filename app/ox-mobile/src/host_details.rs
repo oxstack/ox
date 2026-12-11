@@ -93,11 +93,11 @@ impl Details {
         cx: &mut Context<Mobile>,
     ) -> Vec<Subscription> {
         vec![
-            cx.subscribe_in(&self.name, window, |_, _, event, _, _| {
-                crate::mobile::keyboard(event)
+            cx.subscribe_in(&self.name, window, |_, _, event, window, cx| {
+                crate::mobile::keyboard(event, window, cx)
             }),
-            cx.subscribe_in(&self.labels, window, |_, _, event, _, _| {
-                crate::mobile::keyboard(event)
+            cx.subscribe_in(&self.labels, window, |_, _, event, window, cx| {
+                crate::mobile::keyboard(event, window, cx)
             }),
         ]
     }

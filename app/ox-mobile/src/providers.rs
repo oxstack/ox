@@ -152,8 +152,8 @@ impl Providers {
         ]
         .into_iter()
         .map(|field| {
-            cx.subscribe_in(field, window, |_, _, event, _, cx| {
-                keyboard(event);
+            cx.subscribe_in(field, window, |_, _, event, window, cx| {
+                keyboard(event, window, cx);
                 cx.notify();
             })
         })
@@ -408,8 +408,8 @@ impl Providers {
             .chain(alias.as_ref())
             .chain(reasoning.as_ref())
             .map(|input| {
-                cx.subscribe_in(input, window, |_, _, event, _, cx| {
-                    keyboard(event);
+                cx.subscribe_in(input, window, |_, _, event, window, cx| {
+                    keyboard(event, window, cx);
                     cx.notify();
                 })
             })

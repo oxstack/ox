@@ -813,9 +813,10 @@ fn device_row(
                             InputState::new(window, cx).default_value(default_name.clone())
                         });
                         let focus = input.read(cx).focus_handle(cx);
-                        let subscription = cx.subscribe_in(&input, window, |_, _, event, _, _| {
-                            keyboard(event);
-                        });
+                        let subscription =
+                            cx.subscribe_in(&input, window, |_, _, event, window, cx| {
+                                keyboard(event, window, cx);
+                            });
                         app.devices.rename = Some(Rename {
                             id: id.clone(),
                             input,

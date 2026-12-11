@@ -34,8 +34,8 @@ impl HostPush {
     pub(super) fn new(window: &mut Window, cx: &mut Context<Mobile>) -> Self {
         let origin_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("https://push.example"));
-        let subscription = cx.subscribe_in(&origin_input, window, |_, _, event, _, cx| {
-            keyboard(event);
+        let subscription = cx.subscribe_in(&origin_input, window, |_, _, event, window, cx| {
+            keyboard(event, window, cx);
             cx.notify();
         });
         Self {

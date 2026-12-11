@@ -72,14 +72,14 @@ impl AdvancedConfiguration {
                 .rows(10)
                 .default_value(document.text.clone())
         });
-        let text_events = cx.subscribe_in(&text, window, |view, _, event, _, cx| {
+        let text_events = cx.subscribe_in(&text, window, |view, _, event, window, cx| {
             let editable = view.pending.is_none()
                 && view
                     .editor
                     .as_ref()
                     .is_some_and(|editor| editor.draft.reload.is_none());
             if editable || matches!(event, InputEvent::Blur) {
-                keyboard(event);
+                keyboard(event, window, cx);
             }
             if matches!(event, InputEvent::Change) {
                 if editable {
