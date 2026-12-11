@@ -38,6 +38,7 @@ fn is_far(list: &ListState) -> bool {
 struct CachedMessage {
     key: ItemKey,
     revision: u64,
+    variant: u8,
     state: Entity<TextViewState>,
     scrollable: bool,
 }
@@ -84,6 +85,7 @@ impl TranscriptView {
         owner: &str,
         key: &ItemKey,
         revision: u64,
+        variant: u8,
         text: &str,
         links: cards::LinkContext,
         cx: &mut App,
@@ -98,12 +100,14 @@ impl TranscriptView {
             .unwrap_or_else(|| CachedMessage {
                 key: key.clone(),
                 revision,
+                variant,
                 scrollable: false,
                 state: cx.new(|cx| TextViewState::markdown(text, cx)),
             });
-        if cached.revision != revision {
+        if cached.revision != revision || cached.variant != variant {
             cached.state.update(cx, |s, cx| s.set_text(text, cx));
             cached.revision = revision;
+            cached.variant = variant;
         }
         // A document with thousands of paragraphs would otherwise measure every
         // paragraph on every append. The native text view owns a virtual block list.
@@ -722,15 +726,16 @@ impl Workbench {
                         let body = reasoning_parts(summary).collect::<Vec<_>>().join("\n\n");
                         let first = body.lines().next().unwrap_or_default();
                         let long = first != body || body.len() > 240;
+                        let rendered = (expanded || !long).then(|| {
+                            view.message(id, key, entry.revision, 0, &body, links.clone(), cx)
+                        });
                         let binding = key.clone();
                         frame
                             .child(small(p, "Reasoning summary"))
                             .when(long && !expanded, |frame| {
                                 frame.child(div().min_w_0().truncate().child(first.to_owned()))
                             })
-                            .when(expanded || !long, |frame| {
-                                frame.child(markdown(id, key, body, links.clone(), p))
-                            })
+                            .children(rendered)
                             .when(long, |frame| {
                                 frame.child(
                                     Button::new(("reasoning", index))
@@ -763,9 +768,11 @@ impl Workbench {
                         // A Claude handoff target's first turn carries the earlier
                         // conversation. Fold it under the handoff marker.
                         let mut carried = None;
+                        let mut variant = 0u8;
                         let folded = handoff_fold(store, id, key, &text);
                         if let Some((block, request)) = folded {
                             let expanded = view.all_expanded ^ view.expanded.contains(key);
+                            variant = if expanded { 2 } else { 1 };
                             let shown = if expanded {
                                 format!("{block}{request}")
                             } else {
@@ -790,6 +797,15 @@ impl Workbench {
                             );
                             text = shown;
                         }
+                        let rendered = view.message(
+                            id,
+                            key,
+                            entry.revision,
+                            variant,
+                            &text,
+                            links.clone(),
+                            cx,
+                        );
                         frame
                             .pt(px(SPACE_L))
                             .pb(px(SPACE_M))
@@ -801,7 +817,7 @@ impl Workbench {
                                     .text_color(rgb(p.fg)),
                             )
                             .children(carried)
-                            .child(markdown(id, key, text, links.clone(), p))
+                            .child(rendered)
                     }
                     Item::AgentMessage { text, is_update } => {
                         let byline = if *is_update {
@@ -824,14 +840,24 @@ impl Workbench {
                             .pb(px(if *is_update { SPACE_S } else { SPACE_L }))
                             .gap(px(SPACE_S))
                             .child(byline)
-                            .child(view.message(id, key, entry.revision, text, links.clone(), cx))
+                            .child(view.message(
+                                id,
+                                key,
+                                entry.revision,
+                                0,
+                                text,
+                                links.clone(),
+                                cx,
+                            ))
                     }
-                    Item::Plan { text } => frame.child(small(p, "Plan")).child(markdown(
+                    Item::Plan { text } => frame.child(small(p, "Plan")).child(view.message(
                         id,
                         key,
-                        text.clone(),
+                        entry.revision,
+                        0,
+                        text,
                         links,
-                        p,
+                        cx,
                     )),
                     _ => frame,
                 };
@@ -1229,17 +1255,6 @@ fn handoff_banner(
         lines.push(card);
     }
     (!lines.is_empty()).then(|| col().gap_2().py_2().children(lines))
-}
-
-fn markdown(
-    owner: &str,
-    key: &ItemKey,
-    text: String,
-    links: cards::LinkContext,
-    p: Palette,
-) -> impl IntoElement {
-    let scope = SharedString::from(format!("{owner}/{}/{}", key.turn, key.item));
-    cards::markdown(TextView::markdown(scope.clone(), text), scope, links, p)
 }
 
 #[cfg(test)]
