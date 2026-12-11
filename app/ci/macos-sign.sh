@@ -21,5 +21,6 @@ if [ -n "${OX_CODESIGN_KEYCHAIN:-}" ]; then set -- "$@" --keychain "$OX_CODESIGN
 # across updates.
 codesign "$@" --identifier dev.ox.cli "$bundle/Contents/MacOS/ox"
 codesign "$@" --identifier dev.ox.host "$bundle/Contents/MacOS/ox-host"
+codesign "$@" --identifier dev.ox.oxa-host "$bundle/Contents/MacOS/oxa-host"
 codesign "$@" --entitlements "$packaging/entitlements.plist" "$bundle"
 codesign --verify --strict --deep "$bundle"

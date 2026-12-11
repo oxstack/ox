@@ -9,7 +9,7 @@ mod remote;
 mod theme;
 use ox_pty as pty;
 pub(crate) use remote::{
-    Panel as PairedPanel, Workspace, inline as inline_paired, open as open_remote,
+    Panel as PairedPanel, Workspace, inline as inline_paired, inline_shell, open as open_remote,
     open_local as open_host_shell,
 };
 
@@ -18,7 +18,6 @@ use crate::{
     kit::{DropdownMenu, button, col, row, small},
 };
 use gpui::{prelude::FluentBuilder, *};
-use gpui_component::Root;
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -28,70 +27,6 @@ use std::{
 pub use ox_pty::TerminalCommand;
 type OnExit = Box<dyn FnOnce(Option<i32>, &mut App)>;
 pub(crate) type RequestApproval = Box<dyn Fn(&mut App) -> Result<(), String>>;
-pub fn open(
-    project: PathBuf,
-    command: Option<TerminalCommand>,
-    on_exit: impl FnOnce(Option<i32>, &mut App) + 'static,
-    cx: &mut App,
-) -> Result<(), String> {
-    open_panel(project, command, Box::new(|| Ok(())), Box::new(on_exit), cx)
-}
-fn open_panel(
-    project: PathBuf,
-    command: Option<TerminalCommand>,
-    prepare: pty::Check,
-    on_exit: OnExit,
-    cx: &mut App,
-) -> Result<(), String> {
-    if !project.is_absolute() {
-        return Err("The terminal needs an absolute project path.".into());
-    }
-    let shell = command.is_none();
-    let mut command = command.unwrap_or_else(TerminalCommand::shell);
-    command.resolve()?;
-    let preview = if shell {
-        String::new()
-    } else {
-        command.preview()?
-    };
-    let bounds = Bounds::centered(None, size(px(800.), px(490.)), cx);
-    cx.open_window(
-        crate::chrome::window_options(
-            "OX Terminal",
-            bounds,
-            Some(size(px(360.), px(230.))),
-            Some("dev.ox.desktop"),
-        ),
-        move |window, cx| {
-            crate::appearance::observe_window(window);
-            crate::chrome::observe_window(window);
-            let view = cx.new(|cx| {
-                cx.observe_window_activation(window, |_, _, cx| cx.notify())
-                    .detach();
-                let mut panel = Panel::new(
-                    project,
-                    command,
-                    preview,
-                    shell,
-                    prepare,
-                    Some(on_exit),
-                    false,
-                    cx,
-                );
-                panel.focus.focus(window, cx);
-                if shell {
-                    panel.run(window, cx);
-                }
-                panel
-            });
-            cx.new(|cx| Root::new(view, window, cx))
-        },
-    )
-    .map_err(|e| e.to_string())?;
-    cx.activate(true);
-    Ok(())
-}
-
 pub(crate) struct Panel {
     inline: bool,
     request_approval: Option<RequestApproval>,
@@ -139,6 +74,8 @@ pub(crate) fn inline(
         panel
     }))
 }
+
+pub(crate) use ox_host_web::terminal_protocol::prompt_text;
 
 #[derive(serde::Serialize)]
 struct TerminalProbe<'a> {

@@ -787,7 +787,9 @@ pub fn provider(route: &Route) -> String {
             "Anthropic (Claude subscription)".into()
         }
         (crate::runtime::Billing::Subscription, Runtime::Antigravity) => "Google".into(),
-        (crate::runtime::Billing::Subscription, Runtime::OpenCode) => "OX API required".into(),
+        (crate::runtime::Billing::Subscription, Runtime::OpenCode | Runtime::Oxa) => {
+            "OX API required".into()
+        }
         // A qualified alias names its provider. A bare one does not, so say only
         // which route receives it rather than inventing a provider name.
         (crate::runtime::Billing::Api(alias), _) => match alias.split_once('/') {
@@ -1379,7 +1381,7 @@ mod tests {
             selection: selection.refs.clone(),
         };
         let (sent, first) = match to {
-            Runtime::Claude | Runtime::Antigravity | Runtime::OpenCode => {
+            Runtime::Claude | Runtime::Antigravity | Runtime::OpenCode | Runtime::Oxa => {
                 let turn = context_turn(&source, &selection, request, to == Runtime::Claude);
                 (turn.clone(), turn)
             }

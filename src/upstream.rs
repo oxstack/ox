@@ -260,7 +260,7 @@ fn prepare_body(
     Ok((body, normalized.map))
 }
 
-fn finish_anthropic_body(body: &mut Value, vendor: &Vendor) -> Result<(), String> {
+pub(crate) fn finish_anthropic_body(body: &mut Value, vendor: &Vendor) -> Result<(), String> {
     let object = body
         .as_object_mut()
         .ok_or("the translated Anthropic request must be an object")?;

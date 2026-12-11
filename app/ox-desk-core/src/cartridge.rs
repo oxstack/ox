@@ -23,7 +23,7 @@ impl Cartridge {
             Runtime::Codex => Self::Codex,
             Runtime::Claude => Self::Claude,
             Runtime::Antigravity => Self::Antigravity,
-            Runtime::OpenCode => Self::Api,
+            Runtime::OpenCode | Runtime::Oxa => Self::Api,
         }
     }
 

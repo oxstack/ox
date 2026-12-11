@@ -273,6 +273,7 @@ impl Engine {
                             Vec::new()
                         }
                     }
+                    ox_desk_core::runtime::Runtime::Oxa => Vec::new(),
                     ox_desk_core::runtime::Runtime::OpenCode => {
                         let timeline = live.state.transcripts.get(id);
                         let has_answer = timeline.is_some_and(|t| {
@@ -990,7 +991,7 @@ impl Engine {
                 handoff::antigravity_turn(&source, &selection, &start.request),
                 vec![],
             ),
-            ox_desk_core::runtime::Runtime::OpenCode => (
+            ox_desk_core::runtime::Runtime::OpenCode | ox_desk_core::runtime::Runtime::Oxa => (
                 handoff::context_turn(&source, &selection, &start.request, true),
                 vec![],
             ),

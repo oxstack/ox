@@ -22,7 +22,7 @@ bundle="$work/app/OX Desktop.app"
 
 # Developer ID issued by Apple to this team, for every executable in the bundle.
 requirement=$(ox_requirement)
-for code in "$bundle" "$bundle/Contents/MacOS/ox" "$bundle/Contents/MacOS/ox-host"; do
+for code in "$bundle" "$bundle/Contents/MacOS/ox" "$bundle/Contents/MacOS/ox-host" "$bundle/Contents/MacOS/oxa-host"; do
     codesign --verify --strict -R="$requirement" "$code"
 done
 codesign --display --verbose=2 "$bundle" 2>&1 | grep -E '^(Identifier|TeamIdentifier|Timestamp|Runtime Version|CodeDirectory)'

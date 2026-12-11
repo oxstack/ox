@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeMap, path::PathBuf};
 
+pub mod route_sets;
 mod workspace_png;
 mod workspace_read;
 pub use workspace_png::WorkspacePng;
@@ -24,8 +25,20 @@ pub const COMPACT_TIMELINE_DELTAS_VERSION: u32 = 6;
 /// first frame: deltas when the host replayed, a `Server::Snapshot` when it could not.
 /// A client sends `after` for a scope only on this version or later.
 pub const SUBSCRIBE_RESUME_VERSION: u32 = 7;
-pub const VERSION: u32 = SUBSCRIBE_RESUME_VERSION;
-pub const MIN_VERSION: u32 = 1;
+/// From this version the hello and a project directory send their routes as
+/// [`route_sets::GroupedRoutes`]. Every phone, desktop and host updates together,
+/// so it is also the oldest version a peer accepts.
+pub const COMPACT_ROUTES_VERSION: u32 = 8;
+/// From this version a host answers `Client::FleetSummary`. A client needs a host of at
+/// least this version for its fleet card; against an older one it says which side to
+/// update (`version_mismatch`).
+pub const FLEET_SUMMARY_VERSION: u32 = 9;
+/// From this version the host can advertise and open bundled Oxa routes.
+pub const OXA_VERSION: u32 = 10;
+pub const VERSION: u32 = OXA_VERSION;
+pub const MIN_VERSION: u32 = COMPACT_ROUTES_VERSION;
+/// The first protocol version. The version gates below count from it.
+pub const FIRST_VERSION: u32 = 1;
 const ANTIGRAVITY_VERSION: u32 = 2;
 /// From this version a client applies a suffix to a command's output and a page
 /// of earlier items. An older client is sent the whole item or timeline instead.
@@ -46,6 +59,7 @@ pub fn supports_runtime(version: u32, runtime: crate::runtime::Runtime) -> bool 
     match runtime {
         Runtime::Antigravity => version >= ANTIGRAVITY_VERSION,
         Runtime::OpenCode => version >= 3,
+        Runtime::Oxa => version >= OXA_VERSION,
         Runtime::Codex | Runtime::Claude => true,
     }
 }
@@ -221,6 +235,13 @@ pub enum Client {
         thread: String,
         text: String,
     },
+    /// Ask for what a fleet card shows of this host: its running and waiting
+    /// sessions, its resources and its subscription usage. Send only to a host whose
+    /// hello selected `FLEET_SUMMARY_VERSION` or later. Answered by
+    /// `Server::FleetSummary` with the same id.
+    FleetSummary {
+        id: String,
+    },
     /// Ask for the live processes the host runs. Answered by `Server::Processes`.
     /// Only clients that send this receive that frame, so older clients are unaffected.
     ListProcesses {
@@ -308,6 +329,7 @@ impl Client {
                 Some(scope)
             }
             Self::Subscribe { scope, .. } => scope.as_ref(),
+            Self::FleetSummary { .. } => return version >= FLEET_SUMMARY_VERSION,
             Self::LocalOpenCodeAvailable { .. } => {
                 return supports_runtime(version, crate::runtime::Runtime::OpenCode);
             }
@@ -441,6 +463,14 @@ pub struct ProjectCheckout {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repository: Option<String>,
 }
+/// Read a directory a client saved to disk, or `None` when an earlier release
+/// saved it in a format this one no longer reads, such as a plain route list.
+pub fn saved_directory<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<ProjectDirectory>, D::Error> {
+    Ok(serde_json::from_value(Value::deserialize(d)?).ok())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ProjectDirectory {
@@ -448,6 +478,9 @@ pub struct ProjectDirectory {
     /// A client that reads `projects` shows a checkout outside every project folder as an
     /// unassigned folder (`crate::projects::unassigned`).
     pub checkouts: Vec<ProjectCheckout>,
+    /// Sent grouped ([`route_sets::GroupedRoutes`]); read as the plain list.
+    #[serde(with = "route_sets")]
+    #[cfg_attr(feature = "schema", schemars(with = "route_sets::GroupedRoutes"))]
     pub routes: Vec<Route>,
     /// The projects defined on this host. Filled for `ProjectQuery::List` by hosts that
     /// advertise `PROJECTS`; older hosts omit it.
@@ -478,6 +511,28 @@ pub const NEW_THREAD_ROUTE: &str = "new_thread_route";
 
 /// Hosts that report `ProjectDirectory::projects_error` and accept `ProjectEdit::Repair`.
 pub const PROJECTS_REPAIR: &str = "projects_repair";
+
+/// A host's fleet card: the counts its live catalog shows, without the catalog. The
+/// catalog snapshot this replaces carries every session's detail; this is a few
+/// hundred bytes.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct FleetSummary {
+    /// Counted as `live_catalog::activity_counts` counts a `WatchCatalog` snapshot.
+    pub activity: crate::live_catalog::ActivityCounts,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<HostResources>,
+    /// The overview the host holds now, as its `HostInfo` carries it. The summary
+    /// starts a read of the stock clients when the last one is old enough, like
+    /// `Client::RefreshSubscriptionUsage` without `force`, but does not wait for it:
+    /// the next summary carries what it found. A malformed value reads as absent.
+    #[serde(
+        default,
+        deserialize_with = "crate::usage::overview::lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub subscription_usage: Option<crate::usage::overview::SubscriptionUsage>,
+}
 
 /// Hosts that accept `Client::NewScratch`.
 pub const SCRATCH: &str = "scratch_threads";
@@ -799,6 +854,9 @@ pub enum Server {
     Hello {
         version: u32,
         capabilities: Vec<String>,
+        /// Sent grouped ([`route_sets::GroupedRoutes`]); read as the plain list.
+        #[serde(with = "route_sets")]
+        #[cfg_attr(feature = "schema", schemars(with = "route_sets::GroupedRoutes"))]
         routes: Vec<Route>,
         projects: Vec<PathBuf>,
         /// The host's build version and boot epoch. Older hosts omit it.
@@ -808,6 +866,9 @@ pub enum Server {
     #[serde(rename = "local_opencode_available")]
     LocalOpenCodeAvailable {
         available: bool,
+        /// Whether the same local host includes the Oxa runtime.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        oxa: bool,
     },
     Discovered {
         id: String,
@@ -850,6 +911,11 @@ pub enum Server {
         id: String,
         result: Option<Value>,
         error: Option<String>,
+    },
+    /// What a fleet card shows of this host. Answers `Client::FleetSummary`.
+    FleetSummary {
+        id: String,
+        summary: FleetSummary,
     },
     /// The live processes of this host, newest first by start. Answers `Client::ListProcesses`.
     Processes {
@@ -1227,7 +1293,7 @@ impl AppendTarget {
 
 /// The lowest protocol version a client must negotiate to apply `changes` as-is.
 pub fn min_version_for_changes(changes: &[Change]) -> u32 {
-    let mut min = MIN_VERSION;
+    let mut min = FIRST_VERSION;
     for change in changes {
         let needed = match change {
             Change::Earlier { .. }
@@ -1246,7 +1312,7 @@ pub fn min_version_for_changes(changes: &[Change]) -> u32 {
             {
                 COMPACT_TIMELINE_DELTAS_VERSION
             }
-            _ => MIN_VERSION,
+            _ => FIRST_VERSION,
         };
         min = min.max(needed);
     }
@@ -1375,6 +1441,24 @@ pub enum NotificationKind {
     Failed,
     Approval,
     Question,
+}
+
+#[cfg(test)]
+#[test]
+fn a_fleet_summary_needs_a_host_of_its_version_and_says_which_side_to_update() {
+    let summary = Client::FleetSummary { id: "f".into() };
+    assert!(summary.supported_by(FLEET_SUMMARY_VERSION));
+    assert!(!summary.supported_by(FLEET_SUMMARY_VERSION - 1));
+    // A phone that reads an older host's hello tells the person to update the host.
+    assert!(version_mismatch(FLEET_SUMMARY_VERSION - 1, VERSION).contains("ox host restart"));
+    let reply = Server::FleetSummary {
+        id: "f".into(),
+        summary: FleetSummary::default(),
+    };
+    assert_eq!(
+        serde_json::to_string(&reply).unwrap(),
+        r#"{"type":"fleet_summary","id":"f","summary":{"activity":{"approvals":0,"running":0}}}"#
+    );
 }
 
 #[cfg(test)]
@@ -1561,7 +1645,16 @@ pub(crate) fn read_local_frame(input: &mut impl std::io::BufRead) -> io::Result<
             "Incomplete or oversized host frame",
         ));
     }
-    Ok(serde_json::from_slice(&bytes)?)
+    serde_json::from_slice(&bytes).map_err(|error| {
+        // A host older than `COMPACT_ROUTES_VERSION` sends a plain route list in
+        // its hello. Report it as the version mismatch it is, so a client shows
+        // "needs update", not "offline".
+        if error.to_string().contains(route_sets::OLDER_HOST) {
+            io::Error::new(io::ErrorKind::Unsupported, route_sets::OLDER_HOST)
+        } else {
+            error.into()
+        }
+    })
 }
 
 #[cfg(test)]
@@ -1660,8 +1753,7 @@ mod project_discovery_tests {
 
     #[test]
     fn a_directory_without_projects_keeps_the_earlier_shape() {
-        let old =
-            serde_json::json!({"checkouts":[{"path":"/w/ox","repository":"abc"}],"routes":[]});
+        let old = serde_json::json!({"checkouts":[{"path":"/w/ox","repository":"abc"}],"routes":{"aliases":[],"runtimes":[]}});
         let directory: ProjectDirectory = serde_json::from_value(old.clone()).unwrap();
         assert!(directory.projects.is_empty());
         assert_eq!(serde_json::to_value(&directory).unwrap(), old);
@@ -1671,7 +1763,7 @@ mod project_discovery_tests {
     fn a_directory_lists_defined_projects() {
         let frame = serde_json::json!({
             "checkouts": [],
-            "routes": [],
+            "routes": {"aliases": [], "runtimes": []},
             "projects": [{
                 "id": "p1",
                 "name": "OX",
@@ -1799,8 +1891,7 @@ mod project_discovery_tests {
         let parsed: Server = serde_json::from_value(repaired.clone()).unwrap();
         assert!(matches!(&parsed, Server::Projects { notes, .. } if notes.len() == 1));
         assert_eq!(serde_json::to_value(parsed).unwrap(), repaired);
-        let broken =
-            serde_json::json!({"checkouts":[],"routes":[],"projects_error":"OX cannot read it."});
+        let broken = serde_json::json!({"checkouts":[],"routes":{"aliases":[],"runtimes":[]},"projects_error":"OX cannot read it."});
         let directory: ProjectDirectory = serde_json::from_value(broken.clone()).unwrap();
         assert_eq!(
             directory.projects_error.as_deref(),
@@ -1867,15 +1958,17 @@ mod project_discovery_tests {
             "an unknown field is refused"
         );
 
-        let listing = serde_json::json!({"checkouts":[],"routes":[{"runtime":"codex","billing":"subscription"}],"projects_revision":3,"new_thread_route":{"runtime":"codex","billing":"subscription"}});
+        let listing = serde_json::json!({"checkouts":[],"routes":{"aliases":[],"runtimes":[{"runtime":"codex","subscription":true}]},"projects_revision":3,"new_thread_route":{"runtime":"codex","billing":"subscription"}});
         let directory: ProjectDirectory = serde_json::from_value(listing.clone()).unwrap();
         assert_eq!(
             directory.new_thread_route,
             Some(crate::runtime::Route::CODEX_SUBSCRIPTION)
         );
         assert_eq!(serde_json::to_value(&directory).unwrap(), listing);
-        let none: ProjectDirectory =
-            serde_json::from_value(serde_json::json!({"checkouts":[],"routes":[]})).unwrap();
+        let none: ProjectDirectory = serde_json::from_value(
+            serde_json::json!({"checkouts":[],"routes":{"aliases":[],"runtimes":[]}}),
+        )
+        .unwrap();
         assert_eq!(
             none.new_thread_route, None,
             "absent on older hosts and when unset"

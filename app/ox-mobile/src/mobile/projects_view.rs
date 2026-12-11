@@ -14,6 +14,7 @@ use crate::{
     catalog,
     defined_projects::{self as defined, Recent, RecentRow, RulesDraft},
     keyboard_on_tap,
+    launch_cache::{LaunchCache, SavedDirectory, SavedSupport},
     new_thread_route::{self as new_thread, Start},
     remote, route_picker,
     session_tree::{self, FoldState, ParentLookup, Role, TreeRow},
@@ -216,6 +217,21 @@ pub(super) struct ProjectsUi {
     /// that follows a failure does not wipe the explanation.
     worktree_action_error: Option<String>,
     confirming_worktree: Option<PathBuf>,
+    /// When the host last answered with the Home on screen, while that saved
+    /// copy is shown in place of the host's own replies.
+    saved_at: Option<i64>,
+    /// The host's own directory and history have arrived since this host was
+    /// adopted. Until both have, Home shows what was saved.
+    directory_fresh: bool,
+    history_fresh: bool,
+    /// Launch asks for the history beside the directory, so the directory's
+    /// arrival does not ask a second time unless that read failed.
+    launch_history: crate::launch_cache::LaunchHistory,
+    /// Home was saved once the host's catalog was first in. Later catalog
+    /// restarts, as when leaving Home and coming back, do not save again.
+    catalog_saved: bool,
+    saved_read: Option<Task<()>>,
+    save: Option<Task<()>>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -430,13 +446,17 @@ impl Mobile {
         self.projects_ui.health.listed(error);
         self.refresh_favorites(window, cx);
         self.watch_home_routines(window, cx);
-        if self.directory.support.projects {
+        let read = self.projects_ui.launch_history.directory_arrived();
+        if !self.directory.support.projects {
+            // This host keeps no history to wait for.
+            self.projects_ui.history_fresh = true;
+        } else if read {
             self.load_history(window, cx);
         }
     }
 
     /// Read the host's session history across every folder for Home Activity.
-    fn load_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn load_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else {
             return;
         };
@@ -464,9 +484,13 @@ impl Mobile {
                         app.conversation_worker_count.set(None);
                         app.sessions_signature = None;
                         app.projects_ui.history_state = History::Ready;
+                        app.projects_ui.history_fresh = true;
+                        app.projects_ui.launch_history.finished(true);
+                        app.saved_home_progress(cx);
                     }
                     Err(error) => {
-                        app.projects_ui.history_state = History::Failed(error.to_string())
+                        app.projects_ui.history_state = History::Failed(error.to_string());
+                        app.projects_ui.launch_history.finished(false);
                     }
                 }
                 cx.notify();
@@ -1738,6 +1762,7 @@ impl Mobile {
         let mut view = column()
             .pb_2()
             .child(self.host_bar(entity, window))
+            .children(self.saved_home_note(cx))
             .child(start)
             .children(actions)
             .children(self.catalog_reconnect_action(entity, window))
@@ -3452,5 +3477,239 @@ impl Mobile {
         // retry after a refresh keeps what another device saved meanwhile.
         let workers = draft.rebase(&rules.opened, project.workers.as_ref())?;
         Ok(defined::save_workers(id, workers))
+    }
+}
+
+/// How long Home waits after the host's replies settle before saving them.
+const SAVE_HOME_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
+
+fn saved_directory(directory: &remote::Directory) -> SavedDirectory {
+    let support = directory.support;
+    SavedDirectory {
+        projects: directory.projects.clone(),
+        checkouts: directory.checkouts.clone(),
+        routes: directory.routes.clone(),
+        host_name: directory.host_name.clone(),
+        support: SavedSupport {
+            projects: support.projects,
+            worker_rules: support.worker_rules,
+            scratch: support.scratch,
+            repair: support.repair,
+            new_thread_route: support.new_thread_route,
+            worktrees: support.worktrees,
+            create_folder: support.create_folder,
+        },
+        routines: directory.routines,
+        defined: directory.defined.clone(),
+        projects_error: directory.projects_error.clone(),
+        projects_revision: directory.projects_revision,
+        new_thread_route: directory.new_thread_route.clone(),
+    }
+}
+
+fn restored_directory(saved: SavedDirectory) -> remote::Directory {
+    let support = saved.support;
+    remote::Directory {
+        projects: saved.projects,
+        checkouts: saved.checkouts,
+        routes: saved.routes,
+        host_name: saved.host_name,
+        support: defined::Support {
+            projects: support.projects,
+            worker_rules: support.worker_rules,
+            scratch: support.scratch,
+            repair: support.repair,
+            new_thread_route: support.new_thread_route,
+            worktrees: support.worktrees,
+            create_folder: support.create_folder,
+        },
+        routines: saved.routines,
+        defined: saved.defined,
+        projects_error: saved.projects_error,
+        projects_revision: saved.projects_revision,
+        new_thread_route: saved.new_thread_route,
+    }
+}
+
+fn now_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as i64)
+}
+
+impl Mobile {
+    /// A paired host was just adopted. Paint what Home last showed for it
+    /// while the host is asked, and ask for its history beside its directory
+    /// instead of after it.
+    pub(super) fn open_saved_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(pairing), Some(client)) = (self.pairing.clone(), self.client.as_ref()) else {
+            return;
+        };
+        let identity = client.local_pairing_id().to_owned();
+        let origin = self.origin.clone();
+        let epoch = self.pairing_epoch;
+        let read =
+            cx.background_spawn(async move { LaunchCache::load(&pairing, &identity, &origin) });
+        self.projects_ui.saved_read = Some(cx.spawn_in(window, async move |this, cx| {
+            let Some(saved) = read.await else {
+                return;
+            };
+            let _ = this.update(cx, |app, cx| {
+                let ui = &app.projects_ui;
+                if app.pairing_epoch != epoch || (ui.directory_fresh && ui.history_fresh) {
+                    return;
+                }
+                // What the host has already said stands.
+                if !ui.directory_fresh {
+                    app.directory = restored_directory(saved.directory);
+                }
+                if !ui.history_fresh {
+                    app.projects_ui.replace_history(saved.activity);
+                }
+                app.projects_ui.saved_at = Some(saved.saved_at);
+                app.projects_ui.invalidate_lists();
+                app.catalog.invalidate_rows();
+                cx.notify();
+            });
+        }));
+        self.load_history(window, cx);
+        self.projects_ui.launch_history.started();
+    }
+
+    /// The simulator's saved Home: saved ten minutes ago, with the host's
+    /// replies still on their way.
+    #[cfg(all(target_os = "ios", target_abi = "sim"))]
+    pub(super) fn show_fixture_saved_home(&mut self, cx: &mut Context<Self>) {
+        self.projects_ui.saved_at = Some(now_millis() - 10 * 60 * 1000);
+        self.busy = true;
+        cx.notify();
+    }
+
+    /// Whether the directory on screen is the saved copy, which a fresh
+    /// listing replaces whatever its revision.
+    pub(super) fn shows_saved_directory(&self) -> bool {
+        self.projects_ui.saved_at.is_some() && !self.projects_ui.directory_fresh
+    }
+
+    /// The host's directory arrived.
+    pub(super) fn directory_arrived(&mut self, cx: &mut Context<Self>) {
+        self.projects_ui.directory_fresh = true;
+        self.saved_home_progress(cx);
+    }
+
+    /// Once the host's own directory and history are both in, Home no longer
+    /// shows anything saved, and what it shows now is saved for next time.
+    pub(super) fn saved_home_progress(&mut self, cx: &mut Context<Self>) {
+        let ui = &mut self.projects_ui;
+        if !(ui.directory_fresh && ui.history_fresh) {
+            return;
+        }
+        if ui.saved_at.take().is_some() {
+            cx.notify();
+        }
+        self.save_home_soon(cx);
+    }
+
+    /// Save Home as it is shortly from now. A later call replaces an earlier
+    /// one, so a burst of replies is saved once.
+    pub(super) fn save_home_soon(&mut self, cx: &mut Context<Self>) {
+        let ui = &self.projects_ui;
+        if !(ui.directory_fresh && ui.history_fresh) {
+            return;
+        }
+        let (Some(pairing), Some(client)) = (self.pairing.clone(), self.client.as_ref()) else {
+            return;
+        };
+        let identity = client.local_pairing_id().to_owned();
+        let origin = self.origin.clone();
+        let epoch = self.pairing_epoch;
+        self.projects_ui.save = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SAVE_HOME_AFTER).await;
+            let Ok(Some((directory, history, live))) = this.update(cx, |app, _| {
+                (app.pairing_epoch == epoch).then(|| {
+                    (
+                        saved_directory(&app.directory),
+                        app.projects_ui
+                            .history
+                            .iter()
+                            .filter(|(scope, row)| !app.catalog.archived_id(scope, &row.id))
+                            .cloned()
+                            .collect::<Vec<_>>(),
+                        app.catalog.live_rows(),
+                    )
+                })
+            }) else {
+                return;
+            };
+            cx.background_spawn(async move {
+                // A pairing removed meanwhile is not written back.
+                let paired = || {
+                    crate::credentials::hosts()
+                        .is_ok_and(|hosts| hosts.iter().any(|host| host.pairing == pairing))
+                };
+                let cache =
+                    LaunchCache::new(&identity, &origin, now_millis(), directory, &history, live);
+                if let Err(error) = cache.save(&pairing, paired) {
+                    eprintln!("OX Mobile could not save Home for the next launch: {error}");
+                }
+            })
+            .await;
+        }));
+    }
+
+    /// The host's catalog is in for the first time since this host was
+    /// adopted: save Home with its rows.
+    pub(crate) fn catalog_arrived(&mut self, cx: &mut Context<Self>) {
+        if !std::mem::replace(&mut self.projects_ui.catalog_saved, true) {
+            self.save_home_soon(cx);
+        }
+    }
+
+    /// The host refused this device: nothing it showed before stays on screen
+    /// or on disk.
+    pub(super) fn forget_saved_home(&mut self) {
+        if let Some(pairing) = &self.pairing {
+            crate::launch_cache::clear_pairing(pairing);
+        }
+        self.projects_ui.save = None;
+        // A saved read still in flight must not put the refused host back.
+        self.projects_ui.saved_read = None;
+        if self.projects_ui.saved_at.take().is_some() {
+            if !self.projects_ui.directory_fresh {
+                self.directory = remote::Directory::default();
+            }
+            if !self.projects_ui.history_fresh {
+                self.projects_ui.replace_history(Vec::new());
+            }
+            self.projects_ui.invalidate_lists();
+            self.catalog.invalidate_rows();
+        }
+    }
+
+    /// The line that says Home is a saved copy, while it is one.
+    pub(super) fn saved_home_note(&self, cx: &App) -> Option<gpui::Div> {
+        let saved_at = self.projects_ui.saved_at?;
+        let palette = Palette::get(cx);
+        let age = ox_desk_core::usage::overview::ago((now_millis() - saved_at) / 1000);
+        use crate::launch_cache::Reply;
+        let ui = &self.projects_ui;
+        let directory = if ui.directory_fresh {
+            Reply::Arrived
+        } else if self.busy {
+            Reply::Waiting
+        } else {
+            Reply::Failed
+        };
+        let history = match ui.history_state {
+            _ if ui.history_fresh => Reply::Arrived,
+            History::Loading => Reply::Waiting,
+            _ => Reply::Failed,
+        };
+        let text = crate::launch_cache::note(&age, directory, history);
+        Some(
+            row()
+                .child(arcade::status_pill(palette, Tone::Muted, "SAVED", cx))
+                .child(div().flex_1().min_w(px(160.)).child(note(text, palette))),
+        )
     }
 }

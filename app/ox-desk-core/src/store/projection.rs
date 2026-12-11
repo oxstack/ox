@@ -390,17 +390,14 @@ impl Store {
     fn scope_caps(&self) -> Vec<String> {
         let mut caps = Vec::new();
         if self.is_opencode() {
-            return if self.can_send(None) {
-                vec![
-                    "start".into(),
-                    "access".into(),
-                    "attach_file".into(),
-                    "attach_image".into(),
-                    "mention".into(),
-                ]
-            } else {
-                caps
-            };
+            if self.can_send(None) {
+                caps.extend(["start".into(), "access".into(), "attach_file".into()]);
+                if self.profile.route.runtime == crate::runtime::Runtime::OpenCode {
+                    caps.push("attach_image".into());
+                }
+                caps.push("mention".into());
+            }
+            return caps;
         }
         if self.can_send(None) {
             caps.extend(["start".into(), "access".into()]);
@@ -2266,7 +2263,7 @@ mod session_change_tests {
                     matches!(changes.as_slice(), [Change::Append { text, target: AppendTarget::Reply, .. }] if text == chunk),
                     "{changes:?}"
                 );
-                assert_eq!(min_version_for_changes(&changes), MIN_VERSION);
+                assert_eq!(min_version_for_changes(&changes), FIRST_VERSION);
             }
             crate::store::replica::tests_support::apply(&mut client, changes);
         }

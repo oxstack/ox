@@ -326,9 +326,10 @@ pub fn parse_thread_route(text: &str) -> Result<crate::runtime::Route, String> {
         "codex" | "claude" => return parse_route(text),
         "antigravity" | "agy" => Runtime::Antigravity,
         "opencode" => Runtime::OpenCode,
+        "oxa" => Runtime::Oxa,
         _ => {
             return Err(format!(
-                "{text:?} is not a route. Use codex, claude, antigravity, codex:ALIAS, claude:ALIAS or opencode:ALIAS."
+                "{text:?} is not a route. Use codex, claude, antigravity, codex:ALIAS, claude:ALIAS, opencode:ALIAS or oxa:ALIAS."
             ));
         }
     };
@@ -347,6 +348,9 @@ pub fn validate_thread_route(route: &crate::runtime::Route) -> Result<(), String
             "OpenCode runs on OX API models and has no subscription route. Use opencode:ALIAS."
                 .into(),
         ),
+        (Billing::Subscription, Runtime::Oxa) => {
+            Err("Oxa requires an OX API model. Use oxa:ALIAS.".into())
+        }
         (Billing::Api(_), Runtime::Antigravity) => {
             Err("Antigravity uses its own Google account and takes no API model.".into())
         }
@@ -364,7 +368,11 @@ pub fn validate_thread_route(route: &crate::runtime::Route) -> Result<(), String
 
 /// A route as `parse_route` reads it.
 pub fn route_text(route: &crate::runtime::Route) -> String {
-    let runtime = route.runtime.executable();
+    let runtime = if route.runtime == crate::runtime::Runtime::Oxa {
+        "oxa"
+    } else {
+        route.runtime.executable()
+    };
     match &route.billing {
         crate::runtime::Billing::Subscription => runtime.to_owned(),
         crate::runtime::Billing::Api(alias) => format!("{runtime}:{alias}"),

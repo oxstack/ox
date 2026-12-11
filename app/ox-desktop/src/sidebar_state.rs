@@ -51,6 +51,7 @@ impl ThreadMetaKey {
             Runtime::Claude => "claude",
             Runtime::Antigravity => "antigravity",
             Runtime::OpenCode => "opencode",
+            Runtime::Oxa => "oxa",
         };
         serde_json::to_string(&(&self.project, runtime, &self.id)).unwrap_or_default()
     }
@@ -62,6 +63,7 @@ impl ThreadMetaKey {
             "claude" => Runtime::Claude,
             "antigravity" => Runtime::Antigravity,
             "opencode" => Runtime::OpenCode,
+            "oxa" => Runtime::Oxa,
             _ => return None,
         };
         Some(Self {
@@ -148,6 +150,7 @@ impl ThreadMeta {
                     Runtime::Claude => "anthropic".into(),
                     Runtime::Antigravity => "antigravity".into(),
                     Runtime::OpenCode => "opencode".into(),
+                    Runtime::Oxa => "oxa".into(),
                 }),
             cwd: key.project.clone(),
             model: self.cached_model.clone(),

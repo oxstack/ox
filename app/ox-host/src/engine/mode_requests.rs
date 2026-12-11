@@ -35,7 +35,7 @@ impl Engine {
     pub(super) fn waiting_open_client(&mut self, scope: &Scope, key: &str) -> Option<&mut u64> {
         if matches!(
             scope.route.runtime,
-            Runtime::Antigravity | Runtime::OpenCode
+            Runtime::Antigravity | Runtime::OpenCode | Runtime::Oxa
         ) && let Some((client, pending)) = self
             .running
             .get_mut(scope)
@@ -368,7 +368,7 @@ impl Engine {
                 if result.is_ok()
                     && matches!(
                         scope.route.runtime,
-                        Runtime::Antigravity | Runtime::OpenCode
+                        Runtime::Antigravity | Runtime::OpenCode | Runtime::Oxa
                     )
                 {
                     // The runtime still needs to confirm the native session.

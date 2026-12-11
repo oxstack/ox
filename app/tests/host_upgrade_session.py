@@ -31,7 +31,7 @@ import uuid
 
 from claude_stock_session import setup
 from host_fixture import session_host
-from host_stock_session import Client, change, ask
+from host_stock_session import PROTOCOL, Client, change, ask
 
 
 def hello(path):
@@ -40,7 +40,7 @@ def hello(path):
     client.conn.settimeout(25)
     client.conn.connect(path)
     client.input = client.conn.makefile("rb")
-    client.send(type="hello", version=1)
+    client.send(type="hello", version=PROTOCOL)
     frame = client.until(lambda f: f["type"] == "hello")
     return client, frame
 
@@ -172,6 +172,13 @@ def run(root, host, ox, claude):
                 row = next(r for r in state["sessions"] if r["id"] == thread)
                 assert row["status"] != "interrupted", row
                 print(f"PASS: the phone reconnected to the new host; the session is {row['status']}, not interrupted")
+                # A device may have lost both the opening event and its acknowledgement.
+                # Retrying the original ID after restart must recover the same conversation.
+                phone.act(scope, "warm", {"send_text": [None, "WARMUP first turn"]})
+                replay = phone.until(lambda f: f.get("id") == "warm" and f["type"] in ("opened", "error"))
+                assert replay.get("thread") == thread, replay
+                assert phone.until(lambda f: f.get("id") == "warm")["type"] == "ack"
+                print("PASS: retrying the first send after restart returns its original conversation")
                 # Reopen the saved session on the new host, then continue it.
                 phone.act(scope, "select", {"select_thread": thread})
                 phone.until(lambda f: f.get("id") == "select" and f["type"] in ("ack", "error"))

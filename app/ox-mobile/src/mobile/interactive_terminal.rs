@@ -36,6 +36,12 @@ impl Mobile {
         })
     }
 
+    pub(super) fn inline_shell_is_current(&self, cx: &gpui::App) -> bool {
+        self.inline_terminal_key()
+            .and_then(|key| self.inline_terminals.get(&key))
+            .is_some_and(|terminal| terminal.read(cx).is_shell())
+    }
+
     pub(super) fn hide_inline_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(key) = self.visible_inline_terminal.take()
             && let Some(terminal) = self.inline_terminals.get(&key)
@@ -133,6 +139,80 @@ impl Mobile {
         cx.notify();
     }
 
+    /// The directory the open conversation's agent works in.
+    fn conversation_directory(&self) -> Option<std::path::PathBuf> {
+        let thread = self.owner()?;
+        self.store()
+            .and_then(|store| store.catalog_row(thread))
+            .map(|row| row.cwd.clone())
+            .or_else(|| Some(self.scope.as_ref()?.project.clone()))
+    }
+
+    /// The Tools sheet row that opens a shell inside the conversation.
+    pub(super) fn conversation_shell_row(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let key = self.inline_terminal_key()?;
+        let directory = self.conversation_directory()?;
+        Some(
+            button("conversation-terminal", "Terminal in this conversation")
+                .w_full()
+                .accessibility_label("Open a terminal in this conversation's directory")
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    if app.inline_terminal_key().as_ref() == Some(&key) {
+                        app.conversation_tools_open = false;
+                        app.open_inline_shell(directory.clone(), None, window, cx);
+                    }
+                }))
+                .into_any_element(),
+        )
+    }
+
+    /// Open a shell in the conversation, in `directory`. `insert` waits at
+    /// the prompt for the user's Enter. A shell that is already open takes it.
+    pub(super) fn open_inline_shell(
+        &mut self,
+        directory: std::path::PathBuf,
+        insert: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(client), Some(key)) = (self.client.clone(), self.inline_terminal_key()) else {
+            return;
+        };
+        self.file_preview.close();
+        self.composer_over_inline_terminal = None;
+        if let Some(current) = self.inline_terminals.get(&key).cloned() {
+            if current.read(cx).is_open_shell() {
+                if let Some(text) = &insert {
+                    current.update(cx, |terminal, cx| terminal.insert(text, cx));
+                }
+                self.sync_inline_terminal(window, cx);
+                cx.notify();
+                return;
+            }
+            if !current.read(cx).is_shell() {
+                self.failure(
+                    std::io::Error::other("Close the command review before opening a terminal."),
+                    cx,
+                );
+                return;
+            }
+        }
+        self.hide_inline_terminal(window, cx);
+        Self::dismiss_keyboard(window, cx);
+        let host = self
+            .directory
+            .host_name
+            .as_deref()
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or(&self.origin);
+        let context = format!("{host} · {}", directory.display());
+        let terminal =
+            cx.new(|cx| Terminal::inline_shell(client, directory, context, insert, window, cx));
+        self.inline_terminals.insert(key.clone(), terminal);
+        self.visible_inline_terminal = Some(key);
+        cx.notify();
+    }
+
     fn dismiss_inline_terminal(
         &mut self,
         key: &InlineTerminalKey,
@@ -143,7 +223,14 @@ impl Mobile {
             return;
         }
         self.hide_inline_terminal(window, cx);
-        self.inline_terminals.remove(key);
+        if let Some(terminal) = self.inline_terminals.remove(key) {
+            // The host keeps a project shell until it is told to end it.
+            terminal.update(cx, |terminal, _| {
+                if terminal.is_shell() {
+                    terminal.end();
+                }
+            });
+        }
         self.composer_over_inline_terminal = None;
         Self::dismiss_keyboard(window, cx);
         cx.notify();
@@ -196,11 +283,18 @@ impl Mobile {
                 })),
             )
             .child(
-                button("return-from-command-terminal", "Close command terminal")
-                    .min_h(px(arcade::TOUCH_TARGET))
-                    .on_click(cx.listener(move |app, _, window, cx| {
-                        app.dismiss_inline_terminal(&key, window, cx);
-                    })),
+                button(
+                    "return-from-command-terminal",
+                    if terminal.read(cx).is_shell() {
+                        "Close terminal"
+                    } else {
+                        "Close command terminal"
+                    },
+                )
+                .min_h(px(arcade::TOUCH_TARGET))
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    app.dismiss_inline_terminal(&key, window, cx);
+                })),
             );
         let card = div()
             .id("inline-command-terminal")

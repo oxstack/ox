@@ -33,6 +33,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::read_link;
 use crate::session_end::{self, Attempt, BulkAttempt, Target};
 
 /// The saved host list type, re-exported so the screen does not reach into the
@@ -128,6 +129,7 @@ pub(crate) fn hosts() -> io::Result<Vec<PairedHost>> {
 pub(crate) fn remove_tailscale(pairing: &str) -> io::Result<()> {
     crate::credentials::remove_tailscale(pairing)?;
     let _ = crate::drafts::DraftStorage::clear_pairing(pairing);
+    crate::launch_cache::clear_pairing(pairing);
     if let Ok(dir) = crate::storage::directory() {
         crate::handoff_history::prune_for_pairing(&dir, pairing);
     }
@@ -255,6 +257,9 @@ pub(crate) fn reset() -> io::Result<bool> {
     if removed && let Ok(dir) = crate::storage::directory() {
         crate::handoff_history::clear_all(&dir);
     }
+    if removed {
+        crate::launch_cache::clear_all();
+    }
     Ok(removed)
 }
 
@@ -263,6 +268,7 @@ pub(crate) fn discard_damaged(damaged: DamagedPairing) -> io::Result<bool> {
     let removed = crate::credentials::discard_damaged(&damaged.pairing, &damaged.identity)?;
     if removed {
         let _ = crate::drafts::DraftStorage::clear_pairing(&damaged.pairing);
+        crate::launch_cache::clear_pairing(&damaged.pairing);
         if let Ok(dir) = crate::storage::directory() {
             crate::handoff_history::prune_for_pairing(&dir, &damaged.pairing);
         }
@@ -330,7 +336,10 @@ pub(crate) fn remove(
     pairing: String,
 ) -> io::Result<(Option<String>, Option<String>)> {
     let revoked = client::runtime().and_then(|runtime| runtime.block_on(client.revoke_self()));
+    READ_LINKS.close(client.local_pairing_id());
+    client.forget_next_nonces();
     let next = crate::credentials::remove(&pairing)?;
+    crate::launch_cache::clear_pairing(&pairing);
     if let Ok(dir) = crate::storage::directory() {
         crate::handoff_history::prune_for_pairing(&dir, &pairing);
     }
@@ -534,59 +543,54 @@ pub(crate) fn create_folder(
 }
 
 pub(crate) fn directory(client: PairedClient) -> io::Result<Directory> {
-    let mut link = Link::open(&client)?;
-    // The host's name as it reports it now, so a rename reaches the host list.
-    if let Some(name) = &link.directory.host_name {
-        let _ = crate::credentials::rename(client.local_pairing_id(), name);
-    }
-    if !link.caps.iter().any(|cap| cap == "project_directory") {
-        return Ok(link.directory);
-    }
-    write_frame(
-        &mut link.socket,
-        &Client::Discover {
-            id: "projects".into(),
-            projects: Some(ProjectQuery::List),
-        },
-    )?;
-    loop {
-        match read_frame(&mut link.input)? {
-            Server::DiscoveredEnd {
-                id,
-                directory,
-                errors,
-            } if id == "projects" => {
-                return match directory {
-                    Some(directory) => Ok(Directory {
-                        projects: directory
-                            .checkouts
-                            .iter()
-                            .map(|entry| entry.path.clone())
-                            .collect(),
-                        checkouts: directory.checkouts,
-                        routes: directory.routes,
-                        host_name: link.directory.host_name.clone(),
-                        support: link.directory.support,
-                        routines: link.directory.routines,
-                        defined: link
-                            .directory
-                            .support
-                            .projects
-                            .then_some(directory.projects),
-                        projects_error: directory.projects_error,
-                        projects_revision: directory.projects_revision,
-                        new_thread_route: directory
-                            .new_thread_route
-                            .filter(|_| link.directory.support.new_thread_route),
-                    }),
-                    None if errors.is_empty() => Ok(link.directory),
-                    None => Err(io::Error::other(errors.join("\n"))),
-                };
-            }
-            Server::Error { message, .. } => return Err(io::Error::other(message)),
-            _ => {}
+    read(&client, true, |link| {
+        let hello = &link.hello;
+        // The host's name as its link's hello reports it, so a rename reaches the
+        // host list.
+        if let Some(name) = &hello.directory.host_name {
+            let _ = crate::credentials::rename(client.local_pairing_id(), name);
         }
-    }
+        if !hello.caps.iter().any(|cap| cap == "project_directory") {
+            return Ok(hello.directory.clone());
+        }
+        let id = request_id("mobile-projects")?;
+        let frame = Client::Discover {
+            id: id.clone(),
+            projects: Some(ProjectQuery::List),
+        };
+        link.request(&frame, &id, |frame| match frame {
+            Server::DiscoveredEnd {
+                directory, errors, ..
+            } => Some(match directory {
+                Some(directory) => Ok(Directory {
+                    projects: directory
+                        .checkouts
+                        .iter()
+                        .map(|entry| entry.path.clone())
+                        .collect(),
+                    checkouts: directory.checkouts,
+                    routes: directory.routes,
+                    host_name: hello.directory.host_name.clone(),
+                    support: hello.directory.support,
+                    routines: hello.directory.routines,
+                    defined: hello
+                        .directory
+                        .support
+                        .projects
+                        .then_some(directory.projects),
+                    projects_error: directory.projects_error,
+                    projects_revision: directory.projects_revision,
+                    new_thread_route: directory
+                        .new_thread_route
+                        .filter(|_| hello.directory.support.new_thread_route),
+                }),
+                None if errors.is_empty() => Ok(hello.directory.clone()),
+                None => Err(io::Error::other(errors.join("\n"))),
+            }),
+            Server::Error { message, .. } => Some(Err(io::Error::other(message))),
+            _ => None,
+        })
+    })
 }
 
 /// A fresh request id for one reply-only request on its own link.
@@ -614,62 +618,56 @@ pub(crate) fn edit_project(
 /// `Discover` scan the desktop's catalog reads. The bridge records each scope
 /// it reports, so any of these sessions can then be subscribed to.
 pub(crate) fn session_history(client: PairedClient) -> io::Result<Vec<(Scope, SessionView)>> {
-    let mut link = Link::open(&client)?;
-    let id = request_id("mobile-history")?;
-    write_frame(
-        &mut link.socket,
-        &Client::Discover {
+    read(&client, true, |link| {
+        let id = request_id("mobile-history")?;
+        let frame = Client::Discover {
             id: id.clone(),
             projects: None,
-        },
-    )?;
-    let mut rows = Vec::new();
-    loop {
-        match read_frame(&mut link.input)? {
+        };
+        let mut rows = Vec::new();
+        link.request(&frame, &id, |frame| match frame {
             Server::Discovered {
-                id: got,
-                scope,
-                rows: page,
-            } if got == id => rows.extend(page.into_iter().map(|row| (scope.clone(), row))),
-            Server::DiscoveredEnd {
-                id: got, errors, ..
-            } if got == id => {
-                return if rows.is_empty() && !errors.is_empty() {
+                scope, rows: page, ..
+            } => {
+                rows.extend(page.into_iter().map(|row| (scope.clone(), row)));
+                None
+            }
+            Server::DiscoveredEnd { errors, .. } => {
+                Some(if rows.is_empty() && !errors.is_empty() {
                     Err(io::Error::other(errors.join("\n")))
                 } else {
-                    Ok(rows)
-                };
+                    Ok(std::mem::take(&mut rows))
+                })
             }
-            Server::Error { id: got, message } if got.as_deref().is_none_or(|got| got == id) => {
-                return Err(io::Error::other(message));
-            }
-            _ => {}
-        }
-    }
+            Server::Error { message, .. } => Some(Err(io::Error::other(message))),
+            _ => None,
+        })
+    })
 }
 
 /// A new empty scratch folder on the host for a thread that belongs to no
 /// project. The host chooses where; the phone then opens the folder like any
 /// other.
 pub(crate) fn new_scratch(client: PairedClient) -> io::Result<PathBuf> {
-    let mut link = Link::open(&client)?;
-    if !link.directory.support.scratch {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "This host cannot start a thread outside a project. Update OX on the host, then try again.",
-        ));
-    }
-    let id = request_id("mobile-scratch")?;
-    write_frame(&mut link.socket, &Client::NewScratch { id: id.clone() })?;
-    loop {
-        match read_frame(&mut link.input)? {
-            Server::Scratch { id: got, path } if got == id => return Ok(path),
-            Server::Error { id: got, message } if got.as_deref().is_none_or(|got| got == id) => {
-                return Err(io::Error::other(message));
-            }
-            _ => {}
+    // Each request makes a folder, so a lost link does not send it again.
+    read(&client, false, |link| {
+        if !link.hello.directory.support.scratch {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "This host cannot start a thread outside a project. Update OX on the host, then try again.",
+            ));
         }
-    }
+        let id = request_id("mobile-scratch")?;
+        link.request(
+            &Client::NewScratch { id: id.clone() },
+            &id,
+            |frame| match frame {
+                Server::Scratch { path, .. } => Some(Ok(path)),
+                Server::Error { message, .. } => Some(Err(io::Error::other(message))),
+                _ => None,
+            },
+        )
+    })
 }
 
 /// Ask the paired host for a Git worktree of `project`, started from its committed
@@ -711,27 +709,21 @@ pub(crate) fn worktrees(
     client: PairedClient,
     project: PathBuf,
 ) -> io::Result<Vec<ox_desk_core::host_protocol::WorktreeInfo>> {
-    let mut link = Link::open(&client)?;
-    if !link.directory.support.worktrees {
-        return Ok(Vec::new());
-    }
-    let id = request_id("mobile-worktrees")?;
-    write_frame(
-        &mut link.socket,
-        &Client::Worktrees {
-            id: id.clone(),
-            project,
-        },
-    )?;
-    loop {
-        match read_frame(&mut link.input)? {
-            Server::Worktrees { id: got, worktrees } if got == id => return Ok(worktrees),
-            Server::Error { id: got, message } if got.as_deref().is_none_or(|got| got == id) => {
-                return Err(io::Error::other(message));
-            }
-            _ => {}
+    read_project(&client, &project, |link| {
+        if !link.hello.directory.support.worktrees {
+            return Ok(Vec::new());
         }
-    }
+        let id = request_id("mobile-worktrees")?;
+        let frame = Client::Worktrees {
+            id: id.clone(),
+            project: project.clone(),
+        };
+        link.request(&frame, &id, |frame| match frame {
+            Server::Worktrees { worktrees, .. } => Some(Ok(worktrees)),
+            Server::Error { message, .. } => Some(Err(io::Error::other(message))),
+            _ => None,
+        })
+    })
 }
 
 /// Remove one worktree, keeping its branch. `force` discards uncommitted and ignored
@@ -777,16 +769,108 @@ pub(crate) fn read_workspace_file(
     path: PathBuf,
     literal_path: Option<PathBuf>,
 ) -> io::Result<WorkspaceFile> {
-    let mut link = Link::open(&client)?;
-    ox_desk_core::host_protocol::read_workspace_file(
-        &mut link.input,
-        &mut link.socket,
-        &link.caps,
-        &request_id("mobile-file")?,
-        project,
-        path,
-        literal_path,
+    use ox_desk_core::host_protocol::{
+        WORKSPACE_FILE_LITERALS, WORKSPACE_FILE_PNG, WORKSPACE_FILES,
+    };
+    read_project(&client, &project, |link| {
+        let supports = |name| link.hello.caps.iter().any(|cap| cap == name);
+        if !supports(WORKSPACE_FILES) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "This host does not support workspace file previews yet. Update OX on the host, or copy the path.",
+            ));
+        }
+        let id = request_id("mobile-file")?;
+        let frame = Client::ReadWorkspaceFile {
+            id: id.clone(),
+            project: project.clone(),
+            path: path.clone(),
+            literal_path: literal_path
+                .clone()
+                .filter(|_| supports(WORKSPACE_FILE_LITERALS)),
+            include_png: supports(WORKSPACE_FILE_PNG),
+        };
+        link.request(&frame, &id, |frame| match frame {
+            Server::WorkspaceFile { file, .. } => Some(Ok(file)),
+            Server::Error { message, .. } => Some(Err(io::Error::other(message))),
+            _ => None,
+        })
+    })
+}
+
+/// What a host's `Hello` said, kept with its read link.
+#[derive(Clone)]
+struct Hello {
+    caps: Vec<String>,
+    version: u32,
+    directory: Directory,
+    overview: ConnectionOverview,
+    host_id: Option<String>,
+}
+
+/// Every paired host's read link, by the local id of its credential.
+static READ_LINKS: read_link::Pool<Hello> = read_link::Pool::new();
+
+/// Run one read on `client`'s host over its long-lived read link. `retry` runs
+/// it again on a new link when a reused one turns out to be lost: only for
+/// reads that may run twice.
+fn read<T>(
+    client: &PairedClient,
+    retry: bool,
+    read: impl Fn(&read_link::ReadLink<Hello>) -> io::Result<T>,
+) -> io::Result<T> {
+    READ_LINKS.with(
+        client.local_pairing_id(),
+        retry,
+        || open_read_link(client),
+        read,
     )
+}
+
+fn open_read_link(client: &PairedClient) -> io::Result<read_link::ReadLink<Hello>> {
+    let link = Link::open(client)?;
+    let hello = Hello {
+        caps: link.caps,
+        version: link.version,
+        directory: link.directory,
+        overview: link.overview,
+        host_id: link.host_id,
+    };
+    read_link::ReadLink::start(link.socket, link.input, hello)
+}
+
+/// A read about `project`. The bridge allows it only for a project the
+/// socket's `Hello` listed, or one this host has since discovered, and closes
+/// a socket that asks about another. A project the read link's `Hello` does
+/// not list, such as one made since, is read on a socket of its own, whose
+/// `Hello` is current.
+fn read_project<T>(
+    client: &PairedClient,
+    project: &std::path::Path,
+    run: impl Fn(&read_link::ReadLink<Hello>) -> io::Result<T>,
+) -> io::Result<T> {
+    let listed = read(client, true, |link| {
+        Ok(link
+            .hello
+            .directory
+            .projects
+            .iter()
+            .any(|known| known == project))
+    })?;
+    if listed {
+        return read(client, true, run);
+    }
+    let once = open_read_link(client)?;
+    let result = run(&once);
+    once.close();
+    result
+}
+
+/// Close the read links of every host but `keep` (a credential's local id):
+/// when the app leaves the foreground, the current host changes, or the hosts
+/// screen closes.
+pub(crate) fn close_read_links(keep: Option<&str>) {
+    READ_LINKS.close_except(keep);
 }
 
 struct Link {
@@ -811,14 +895,24 @@ const PROCESSES_REQUEST: &str = "mobile-processes";
 /// the `processes` capability never answers `ListProcesses`, so say so instead
 /// of waiting out the read timeout.
 pub(crate) fn processes(client: PairedClient) -> io::Result<Vec<ProcessView>> {
-    let mut link = Link::open(&client)?;
-    if !link.caps.iter().any(|cap| cap == "processes") {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "This host does not offer a process list. Update OX on the host, then try again.",
-        ));
-    }
-    processes_on(&mut link)
+    read(&client, true, |link| {
+        if !link.hello.caps.iter().any(|cap| cap == "processes") {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "This host does not offer a process list. Update OX on the host, then try again.",
+            ));
+        }
+        let id = request_id("mobile-processes")?;
+        link.request(
+            &Client::ListProcesses { id: id.clone() },
+            &id,
+            |frame| match frame {
+                Server::Processes { processes, .. } => Some(Ok(processes)),
+                Server::Error { message, .. } => Some(Err(io::Error::other(message))),
+                _ => None,
+            },
+        )
+    })
 }
 
 /// Read the host's processes on an open link.
@@ -865,31 +959,24 @@ pub(crate) fn worker_hosts(
     unsupported: &'static str,
     missing: &'static str,
 ) -> io::Result<serde_json::Value> {
-    let mut link = Link::open(&client)?;
-    if !link.caps.iter().any(|cap| cap == "worker_placement") {
-        return Err(io::Error::new(io::ErrorKind::Unsupported, unsupported));
-    }
-    write_frame(
-        &mut link.socket,
-        &Client::WorkerHosts {
-            id: request.into(),
-            project,
-        },
-    )?;
-    loop {
-        match read_frame(&mut link.input)? {
-            Server::WorkerReply { id, result, error } if id == request => {
-                if let Some(error) = error {
-                    return Err(io::Error::other(error));
-                }
-                return result.ok_or_else(|| io::Error::other(missing));
-            }
-            Server::Error { id, message } if id.as_deref().is_none_or(|id| id == request) => {
-                return Err(io::Error::other(message));
-            }
-            _ => {}
+    read_project(&client, &project, |link| {
+        if !link.hello.caps.iter().any(|cap| cap == "worker_placement") {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, unsupported));
         }
-    }
+        let id = request_id(request)?;
+        let frame = Client::WorkerHosts {
+            id: id.clone(),
+            project: project.clone(),
+        };
+        link.request(&frame, &id, |frame| match frame {
+            Server::WorkerReply { result, error, .. } => Some(match error {
+                Some(error) => Err(io::Error::other(error)),
+                None => result.ok_or_else(|| io::Error::other(missing)),
+            }),
+            Server::Error { message, .. } => Some(Err(io::Error::other(message))),
+            _ => None,
+        })
+    })
 }
 
 /// End one idle session over the same signed paired-device link the listing
@@ -1572,11 +1659,34 @@ fn catalog_snapshot(link: &mut Link) -> io::Result<Vec<ScopeState>> {
     }
 }
 
-pub(crate) fn fleet_activity(
+/// What the hosts screen shows of one host, over its read link: a few hundred
+/// bytes where the catalog snapshot it replaces was over a megabyte.
+pub(crate) fn fleet_summary(
     client: &PairedClient,
-) -> io::Result<crate::host_status::ActivityCounts> {
-    let mut link = Link::open(client)?;
-    catalog_snapshot(&mut link).map(crate::host_status::activity_counts)
+) -> io::Result<ox_desk_core::host_protocol::FleetSummary> {
+    read(client, true, fleet_summary_on)
+}
+
+fn fleet_summary_on(
+    link: &read_link::ReadLink<Hello>,
+) -> io::Result<ox_desk_core::host_protocol::FleetSummary> {
+    use ox_desk_core::host_protocol::FLEET_SUMMARY_VERSION;
+    if link.hello.version < FLEET_SUMMARY_VERSION {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            crate::host_status::version_mismatch(link.hello.version, VERSION),
+        ));
+    }
+    let id = request_id("mobile-fleet")?;
+    link.request(
+        &Client::FleetSummary { id: id.clone() },
+        &id,
+        |frame| match frame {
+            Server::FleetSummary { summary, .. } => Some(Ok(summary)),
+            Server::Error { message, .. } => Some(Err(io::Error::other(message))),
+            _ => None,
+        },
+    )
 }
 
 pub(crate) fn paired_read_client(pairing: &str) -> io::Result<PairedClient> {
@@ -1584,22 +1694,14 @@ pub(crate) fn paired_read_client(pairing: &str) -> io::Result<PairedClient> {
     paired_client(&credential).map(|(_, client)| client)
 }
 
-pub(crate) fn host_resources(
-    client: &PairedClient,
-) -> io::Result<Option<ox_desk_core::host_protocol::HostResources>> {
-    Ok(Link::open(client)?
-        .host_info
-        .and_then(|host| host.resources))
-}
-
 /// The host's subscription usage overview, and whether it came from a host too old
-/// to give more than its bare limit windows. A host that lists the capability reads
-/// its stock clients again first when its last read is old enough (`force`: a person
-/// asked); it bounds how often.
+/// to give more than its bare limit windows, after the host read its stock clients
+/// again because a person asked (it bounds how often). The answer names no request,
+/// so it is read on a socket of its own.
 pub(crate) fn subscription_usage(
     client: &PairedClient,
-    force: bool,
 ) -> io::Result<(ox_desk_core::usage::overview::SubscriptionUsage, bool)> {
+    let force = true;
     use ox_desk_core::usage::overview;
     let mut link = Link::open(client)?;
     if !link.caps.iter().any(|cap| cap == overview::CAPABILITY) {
@@ -1627,8 +1729,18 @@ pub(crate) fn subscription_usage(
     }
 }
 
+/// The host's name, versions and running workers, the last read now from its
+/// fleet summary.
 pub(crate) fn host_connection(client: PairedClient) -> io::Result<ConnectionOverview> {
-    Ok(Link::open(&client)?.overview)
+    read(&client, true, |link| {
+        let summary = fleet_summary_on(link)?;
+        Ok(link.hello.overview.clone().with_workers(
+            summary
+                .resources
+                .as_ref()
+                .map(|resources| resources.running_workers),
+        ))
+    })
 }
 
 /// Discover other paired hosts that advertise `remote_handoff` and hold a
@@ -1638,78 +1750,76 @@ pub(crate) fn discover_handoff_destinations(
     current_pairing: Option<&str>,
     hosts: &[PairedHost],
 ) -> Vec<crate::handoff::RemoteDestination> {
-    let mut matches = Vec::new();
-    for host in hosts {
-        if host.legacy || current_pairing == Some(host.pairing.as_str()) {
-            continue;
-        }
-        let Ok(client) = paired_read_client(&host.pairing) else {
-            continue;
-        };
-        let Ok(mut link) = Link::open(&client) else {
-            continue;
-        };
-        if !link.caps.iter().any(|cap| cap == "remote_handoff")
-            || !link.caps.iter().any(|cap| cap == "project_directory")
-        {
-            continue;
-        }
-        let Some(host_id) = link.host_id.clone() else {
-            continue;
-        };
-        let host_name = link
-            .directory
-            .host_name
-            .clone()
-            .or_else(|| host.name.clone())
-            .filter(|name| !name.trim().is_empty())
-            .unwrap_or_else(|| host.origin.clone());
-        let Ok(id) = request_id("mobile-handoff-dir") else {
-            continue;
-        };
-        if write_frame(
-            &mut link.socket,
-            &Client::Discover {
-                id: id.clone(),
-                projects: Some(ProjectQuery::List),
-            },
-        )
-        .is_err()
-        {
-            continue;
-        }
-        let dir = loop {
-            match read_frame(&mut link.input) {
-                Ok(Server::DiscoveredEnd {
-                    id: got, directory, ..
-                }) if got == id => break directory,
-                Ok(Server::Error { .. }) | Err(_) => break None,
-                Ok(_) => {}
-            }
-        };
-        let Some(dir) = dir else {
-            continue;
-        };
-        for checkout in dir
-            .checkouts
+    // Every host at once, each over its read link: the slowest host sets the wait.
+    let mut matches: Vec<_> = thread::scope(|scope| {
+        let reads: Vec<_> = hosts
+            .iter()
+            .filter(|host| !host.legacy && current_pairing != Some(host.pairing.as_str()))
+            .map(|host| scope.spawn(move || handoff_destinations(source_repository, host)))
+            .collect();
+        reads
             .into_iter()
-            .filter(|c| c.repository.as_deref() == Some(source_repository))
-        {
-            matches.push(crate::handoff::RemoteDestination {
-                pairing: host.pairing.clone(),
-                origin: host.origin.clone(),
-                host_id: host_id.clone(),
-                host_name: host_name.clone(),
-                project: checkout.path,
-                repository: source_repository.to_owned(),
-                routes: dir.routes.clone(),
-            });
-        }
-    }
+            .flat_map(|read| read.join().unwrap_or_default())
+            .collect()
+    });
     matches.sort_by(|a, b| {
         (&a.host_name, &a.host_id, &a.project).cmp(&(&b.host_name, &b.host_id, &b.project))
     });
     matches
+}
+
+/// The checkouts of `source_repository` on one paired host that advertises
+/// `remote_handoff`, or none when it cannot be read.
+fn handoff_destinations(
+    source_repository: &str,
+    host: &PairedHost,
+) -> Vec<crate::handoff::RemoteDestination> {
+    let Ok(client) = paired_read_client(&host.pairing) else {
+        return Vec::new();
+    };
+    let directory = read(&client, true, |link| {
+        let hello = &link.hello;
+        if !hello.caps.iter().any(|cap| cap == "remote_handoff")
+            || !hello.caps.iter().any(|cap| cap == "project_directory")
+        {
+            return Ok(None);
+        }
+        let Some(host_id) = hello.host_id.clone() else {
+            return Ok(None);
+        };
+        let id = request_id("mobile-handoff-dir")?;
+        let frame = Client::Discover {
+            id: id.clone(),
+            projects: Some(ProjectQuery::List),
+        };
+        let directory = link.request(&frame, &id, |frame| match frame {
+            Server::DiscoveredEnd { directory, .. } => Some(Ok(directory)),
+            Server::Error { .. } => Some(Ok(None)),
+            _ => None,
+        })?;
+        Ok(directory.map(|directory| (host_id, hello.directory.host_name.clone(), directory)))
+    });
+    let Ok(Some((host_id, host_name, directory))) = directory else {
+        return Vec::new();
+    };
+    let host_name = host_name
+        .or_else(|| host.name.clone())
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| host.origin.clone());
+    directory
+        .checkouts
+        .into_iter()
+        .filter(|c| c.repository.as_deref() == Some(source_repository))
+        .map(|checkout| crate::handoff::RemoteDestination {
+            pairing: host.pairing.clone(),
+            origin: host.origin.clone(),
+            host_id: host_id.clone(),
+            host_name: host_name.clone(),
+            project: checkout.path,
+            repository: source_repository.to_owned(),
+            routes: directory.routes.clone(),
+        })
+        .collect()
 }
 
 /// Background watch that registers this phone as the history broker on a
