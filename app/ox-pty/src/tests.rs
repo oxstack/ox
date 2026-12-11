@@ -788,3 +788,28 @@ fn phone_soft_keys_encode_to_terminal_bytes() {
     }
     assert!(keys >= 40, "only {keys} soft keys were encoded");
 }
+
+#[test]
+fn fast_exiting_command_preserves_burst_output_over_64kib() {
+    let temp = tempfile::tempdir().unwrap();
+    // Emit >128 KiB of lines followed by a trailing sentinel and exit immediately.
+    let script = "i=0; while [ $i -lt 3000 ]; do printf 'line-%04d-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n' \"$i\"; i=$((i + 1)); done; printf 'END-BURST-MARKER\\n'";
+    let (_tty, screen, updates) = Terminal::start(
+        temp.path().into(),
+        TerminalCommand {
+            program: "/bin/sh".into(),
+            args: ["-c", script].map(Into::into).to_vec(),
+        },
+        Box::new(|| Ok(())),
+        (24, 80),
+    )
+    .unwrap();
+    wait(&screen, &updates, |s| s.outcome.is_some());
+    let mut screen = screen.lock().unwrap();
+    assert_eq!(code(&screen), Some(0));
+    let text = output(&mut screen);
+    assert!(
+        text.contains("END-BURST-MARKER"),
+        "trailing sentinel was truncated: {text:?}"
+    );
+}
