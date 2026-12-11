@@ -25,6 +25,7 @@ mod help;
 mod host_lifetime;
 mod managed_install;
 mod memory_cli;
+mod model_cache;
 mod native;
 mod opencode;
 mod opencode_host_protocol;
@@ -394,9 +395,10 @@ async fn launch(args: impl Iterator<Item = OsString>) -> Result<u8, RelayError> 
         }
     };
 
+    let explicit_model = clients::explicit_model(&args).map(str::to_owned);
     let mut app = match config {
         LaunchConfig::Codeox(config) => {
-            App::codeox_with(
+            App::codeox_with_options(
                 config,
                 bundled,
                 &token,
@@ -405,6 +407,9 @@ async fn launch(args: impl Iterator<Item = OsString>) -> Result<u8, RelayError> 
                 env,
                 search,
                 Catalog::For(client_kind),
+                model_cache::DiscoveryCache::Use(&codex_home),
+                explicit_model.as_deref(),
+                classifier.as_deref(),
             )
             .await?
         }
@@ -415,7 +420,7 @@ async fn launch(args: impl Iterator<Item = OsString>) -> Result<u8, RelayError> 
         .as_deref()
         .map(|mode| app.client_classifier(mode))
         .transpose()?;
-    if let Some(requested) = clients::explicit_model(&args) {
+    if let Some(requested) = explicit_model.as_deref() {
         app.check_launch_model(requested)?;
     }
     if interactive && args.is_empty() && matches!(&app.mode, Mode::Codeox { .. }) {
@@ -728,6 +733,99 @@ fn client_launch_error(client: &str, error: std::io::Error) -> RelayError {
     }
 }
 
+fn target_vendor_for_model<'a>(config: &'a CodeoxConfig, requested: &str) -> Option<&'a str> {
+    for vendor in &config.vendors {
+        for entry in &vendor.models {
+            if entry.alias.as_deref() == Some(requested) {
+                return Some(vendor.key.as_str());
+            }
+            if let Ok(alias) = provider::alias_for(&vendor.key, &entry.id, entry.alias.as_deref())
+                && alias == requested
+            {
+                return Some(vendor.key.as_str());
+            }
+        }
+    }
+    if let Some((prefix, _)) = requested.split_once('/')
+        && let Some(vendor) = config.vendors.iter().find(|v| v.key == prefix)
+    {
+        return Some(vendor.key.as_str());
+    }
+    None
+}
+
+/// Vendors that must be discovered before launching `explicit_model` (and any
+/// requested `--client-classifier`). Returns `None` when all vendors are needed.
+fn required_vendors_for_launch(
+    config: &CodeoxConfig,
+    explicit_model: Option<&str>,
+    client_classifier: Option<&str>,
+) -> Option<std::collections::HashSet<String>> {
+    let target = explicit_model.and_then(|requested| target_vendor_for_model(config, requested))?;
+    let mut required = std::collections::HashSet::from([target.to_owned()]);
+    match client_classifier {
+        Some("auto") => {
+            for vendor in &config.vendors {
+                if vendor.is_direct_anthropic() {
+                    required.insert(vendor.key.clone());
+                }
+            }
+        }
+        Some(other) => {
+            if let Some(classifier_vendor) = target_vendor_for_model(config, other) {
+                required.insert(classifier_vendor.to_owned());
+            } else {
+                for vendor in &config.vendors {
+                    if vendor.wire == provider::Wire::AnthropicMessages {
+                        required.insert(vendor.key.clone());
+                    }
+                }
+            }
+        }
+        None => {}
+    }
+    Some(required)
+}
+
+fn has_exact_alias(
+    vendors: &[provider::Vendor],
+    discovered: &[Option<catalog::ProviderModels>],
+    requested: &str,
+) -> bool {
+    vendors.iter().zip(discovered).any(|(vendor, models)| {
+        vendor.models.iter().any(|entry| {
+            entry.alias.as_deref() == Some(requested)
+                || provider::alias_for(&vendor.key, &entry.id, entry.alias.as_deref())
+                    .is_ok_and(|alias| alias == requested)
+        }) || models.as_ref().is_some_and(|models| {
+            models.specs().iter().any(|spec| {
+                provider::alias_for(&vendor.key, &spec.id, spec.alias.as_deref())
+                    .is_ok_and(|alias| alias == requested)
+            })
+        })
+    })
+}
+
+fn has_auto_classifier_model(
+    vendors: &[provider::Vendor],
+    discovered: &[Option<catalog::ProviderModels>],
+) -> bool {
+    const AUTO_MODELS: [&str; 2] = ["claude-sonnet-5", "claude-sonnet-4-6"];
+    vendors.iter().zip(discovered).any(|(vendor, models)| {
+        vendor.is_direct_anthropic()
+            && (vendor
+                .models
+                .iter()
+                .any(|entry| AUTO_MODELS.contains(&entry.id.as_str()))
+                || models.as_ref().is_some_and(|models| {
+                    models
+                        .specs()
+                        .iter()
+                        .any(|spec| AUTO_MODELS.contains(&spec.id.as_str()))
+                }))
+    })
+}
+
 impl App {
     fn legacy(
         provider: provider::Provider,
@@ -784,6 +882,37 @@ impl App {
         .await
     }
 
+    /// Like [`App::codeox`], but uses the on-disk `/models` cache and optional
+    /// explicit-model fast path.
+    #[allow(clippy::too_many_arguments)]
+    async fn codeox_cached(
+        config: CodeoxConfig,
+        bundled: BundledModels,
+        token: &str,
+        client: Client,
+        max_request_bytes: usize,
+        env: &Env<'_>,
+        search: Option<BraveSearch>,
+        catalog: Catalog,
+        cache: model_cache::DiscoveryCache<'_>,
+        explicit_model: Option<&str>,
+    ) -> Result<Self, RelayError> {
+        Self::codeox_with_options(
+            config,
+            std::future::ready(Ok(bundled)),
+            token,
+            client,
+            max_request_bytes,
+            env,
+            search,
+            catalog,
+            cache,
+            explicit_model,
+            None,
+        )
+        .await
+    }
+
     /// Like [`App::codeox`], but the bundled Codex catalog is still loading.
     /// It is awaited concurrently with provider model discovery so a launch
     /// waits for the slower of the two instead of their sum.
@@ -798,8 +927,47 @@ impl App {
         search: Option<BraveSearch>,
         catalog: Catalog,
     ) -> Result<Self, RelayError> {
+        Self::codeox_with_options(
+            config,
+            bundled,
+            token,
+            client,
+            max_request_bytes,
+            env,
+            search,
+            catalog,
+            model_cache::DiscoveryCache::Off,
+            None,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn codeox_with_options(
+        config: CodeoxConfig,
+        bundled: impl Future<Output = Result<BundledModels, RelayError>>,
+        token: &str,
+        client: Client,
+        max_request_bytes: usize,
+        env: &Env<'_>,
+        search: Option<BraveSearch>,
+        catalog: Catalog,
+        cache: model_cache::DiscoveryCache<'_>,
+        explicit_model: Option<&str>,
+        client_classifier: Option<&str>,
+    ) -> Result<Self, RelayError> {
         let client_kind = catalog.client_kind();
         let harness = catalog.harness();
+        let target_vendor = explicit_model
+            .and_then(|requested| target_vendor_for_model(&config, requested))
+            .map(str::to_owned);
+        let classifier_vendor = client_classifier
+            .filter(|mode| *mode != "auto")
+            .and_then(|mode| target_vendor_for_model(&config, mode))
+            .map(str::to_owned);
+        let required_vendors =
+            required_vendors_for_launch(&config, explicit_model, client_classifier);
         let vendors = config.vendors;
         let mut secrets = Vec::new();
         let auths: Vec<_> = vendors
@@ -825,22 +993,58 @@ impl App {
         let discovery = async {
             let client = &client;
             let deadline = tokio::time::Instant::now() + CATALOG_TIMEOUT;
-            let requests: Vec<_> = vendors
-                .iter()
-                .zip(&auths)
-                .enumerate()
-                .filter_map(|(index, (vendor, auth))| {
-                    let key = auth.as_ref().filter(|_| vendor.discovery)?;
-                    Some(async move {
-                        (
-                            index,
-                            discover(client, vendor, key, deadline, harness).await,
-                        )
-                    })
-                })
-                .collect();
-            let mut requests = futures_util::stream::iter(requests).buffer_unordered(4);
-            while let Some((index, result)) = requests.next().await {
+            let mut disk_cache = cache.home().map(model_cache::ModelsCache::load);
+            let reads_cache = cache.reads_cache();
+            let mut from_cache = vec![false; vendors.len()];
+            let mut cache_keys: Vec<Option<String>> = vec![None; vendors.len()];
+            let mut pending = Vec::new();
+            for (index, (vendor, auth)) in vendors.iter().zip(&auths).enumerate() {
+                let Some(key) = auth.as_ref().filter(|_| vendor.discovery) else {
+                    continue;
+                };
+                let cache_key = disk_cache
+                    .as_ref()
+                    .map(|_| model_cache::ModelsCache::vendor_key(vendor, key, harness));
+                cache_keys[index] = cache_key.clone();
+                let is_non_target_sibling = required_vendors
+                    .as_ref()
+                    .is_some_and(|required| !required.contains(&vendor.key));
+                if is_non_target_sibling {
+                    // Explicit-model fast path: populate sibling models from disk cache
+                    // when available so mid-session `/model` switching stays rich, but
+                    // never block launch on live network discovery for unrelated vendors.
+                    if reads_cache
+                        && let (Some(disk), Some(ck)) = (disk_cache.as_ref(), cache_key.as_deref())
+                        && let Some(mut models) = disk.get_any(ck)
+                    {
+                        if vendor.is_openrouter() {
+                            models.retain_wire(vendor.wire);
+                        }
+                        discovered[index] = Some(models);
+                    }
+                    continue;
+                }
+                if reads_cache
+                    && let (Some(disk), Some(ck)) = (disk_cache.as_ref(), cache_key.as_deref())
+                    && let Some(mut models) = disk.get_fresh(ck)
+                {
+                    if vendor.is_openrouter() {
+                        models.retain_wire(vendor.wire);
+                    }
+                    discovered[index] = Some(models);
+                    from_cache[index] = true;
+                    continue;
+                }
+                pending.push(async move {
+                    (
+                        index,
+                        cache_key,
+                        discover(client, vendor, key, deadline, harness).await,
+                    )
+                });
+            }
+            let mut requests = futures_util::stream::iter(pending).buffer_unordered(4);
+            while let Some((index, cache_key, result)) = requests.next().await {
                 match result {
                     Ok(mut models) => {
                         if vendors[index].is_openrouter() {
@@ -848,6 +1052,9 @@ impl App {
                             // wire (for example OpenRouter's `:batch` rows).
                             let wire = vendors[index].wire;
                             models.retain_wire(wire);
+                        }
+                        if let (Some(disk), Some(ck)) = (disk_cache.as_mut(), cache_key) {
+                            disk.put(ck, models.specs().to_vec());
                         }
                         discovered[index] = Some(models);
                     }
@@ -868,6 +1075,84 @@ impl App {
                         }
                     }
                 }
+            }
+            // If a required model or auto-classifier was absent from a warm
+            // disk cache entry (e.g. a newly added upstream model after a
+            // Desktop refresh), refresh only the affected cached vendor(s) once
+            // live and update the disk cache.
+            if reads_cache {
+                let mut retry_indices = std::collections::BTreeSet::new();
+                if let Some(requested) = explicit_model
+                    && !has_exact_alias(&vendors, &discovered, requested)
+                {
+                    for (index, vendor) in vendors.iter().enumerate() {
+                        if from_cache[index]
+                            && target_vendor
+                                .as_deref()
+                                .is_none_or(|target| target == vendor.key)
+                        {
+                            retry_indices.insert(index);
+                        }
+                    }
+                }
+                match client_classifier {
+                    Some("auto") if !has_auto_classifier_model(&vendors, &discovered) => {
+                        for (index, vendor) in vendors.iter().enumerate() {
+                            if from_cache[index] && vendor.is_direct_anthropic() {
+                                retry_indices.insert(index);
+                            }
+                        }
+                    }
+                    Some(other)
+                        if other != "auto" && !has_exact_alias(&vendors, &discovered, other) =>
+                    {
+                        for (index, vendor) in vendors.iter().enumerate() {
+                            if from_cache[index]
+                                && vendor.wire == provider::Wire::AnthropicMessages
+                                && classifier_vendor
+                                    .as_deref()
+                                    .is_none_or(|target| target == vendor.key)
+                            {
+                                retry_indices.insert(index);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                if !retry_indices.is_empty() {
+                    let retry_pending: Vec<_> = retry_indices
+                        .into_iter()
+                        .filter_map(|index| {
+                            let key = auths[index].as_ref()?;
+                            let vendor = &vendors[index];
+                            let cache_key = cache_keys[index].clone();
+                            Some(async move {
+                                (
+                                    index,
+                                    cache_key,
+                                    discover(client, vendor, key, deadline, harness).await,
+                                )
+                            })
+                        })
+                        .collect();
+                    let mut retry_requests =
+                        futures_util::stream::iter(retry_pending).buffer_unordered(4);
+                    while let Some((index, cache_key, result)) = retry_requests.next().await {
+                        if let Ok(mut models) = result {
+                            if vendors[index].is_openrouter() {
+                                let wire = vendors[index].wire;
+                                models.retain_wire(wire);
+                            }
+                            if let (Some(disk), Some(ck)) = (disk_cache.as_mut(), cache_key) {
+                                disk.put(ck, models.specs().to_vec());
+                            }
+                            discovered[index] = Some(models);
+                        }
+                    }
+                }
+            }
+            if let Some(disk) = disk_cache.as_ref() {
+                disk.save_if_dirty();
             }
             Ok::<(), RelayError>(())
         };
@@ -2094,8 +2379,18 @@ async fn bundled_catalog(
     let mut offered = false;
     loop {
         let codex = setup::find_on_path("codex", std::env::var_os("PATH").as_deref());
+        if let Some(exe) = codex.as_deref()
+            && let Some(cached) = model_cache::load_bundled(codex_home, exe)
+        {
+            return Ok(cached);
+        }
         let (why, stderr) = match read_bundled_catalog(codex_home, strip).await? {
-            Ok(models) => return Ok(models),
+            Ok(models) => {
+                if let Some(exe) = codex.as_deref() {
+                    model_cache::save_bundled(codex_home, exe, &models);
+                }
+                return Ok(models);
+            }
             Err(failure) => failure,
         };
         let version = codex_version(strip).await;
@@ -3097,6 +3392,322 @@ env_key = "ALPHA_KEY"
             .filter_map(|entry| entry["slug"].as_str())
             .collect();
         assert!(slugs.contains(&"alpha/discovered"), "{slugs:?}");
+    }
+
+    #[tokio::test]
+    async fn cached_discovery_skips_network_on_warm_launch_and_refresh_updates_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let mock = spawn_mock(Ok(models_body(&["m-v1"])), None).await;
+        let environment = |name: &str| (name == "ALPHA_KEY").then(|| "alpha-secret".to_owned());
+
+        // 1. Cold launch populates the disk cache with one live `/models` request.
+        let first = App::codeox_cached(
+            CodeoxConfig::load_from_str(&one_vendor_config(&mock.base)).unwrap(),
+            bundled_fixture(),
+            RELAY_TOKEN,
+            test_client(),
+            1 << 20,
+            &environment,
+            None,
+            Catalog::For(ClientKind::Codex),
+            model_cache::DiscoveryCache::Use(dir.path()),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(mock.hits.lock().unwrap().len(), 1);
+        assert!(
+            first
+                .visible_models()
+                .any(|entry| entry["slug"].as_str() == Some("alpha/m-v1"))
+        );
+
+        // 2. Warm launch resolves from disk cache with zero HTTP hits.
+        let second = App::codeox_cached(
+            CodeoxConfig::load_from_str(&one_vendor_config(&mock.base)).unwrap(),
+            bundled_fixture(),
+            RELAY_TOKEN,
+            test_client(),
+            1 << 20,
+            &environment,
+            None,
+            Catalog::For(ClientKind::Codex),
+            model_cache::DiscoveryCache::Use(dir.path()),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            mock.hits.lock().unwrap().len(),
+            1,
+            "warm launch must not re-fetch /models from upstream"
+        );
+        assert!(
+            second
+                .visible_models()
+                .any(|entry| entry["slug"].as_str() == Some("alpha/m-v1"))
+        );
+
+        // 3. Explicit Refresh bypasses read cache and hits upstream live.
+        let _third = App::codeox_cached(
+            CodeoxConfig::load_from_str(&one_vendor_config(&mock.base)).unwrap(),
+            bundled_fixture(),
+            RELAY_TOKEN,
+            test_client(),
+            1 << 20,
+            &environment,
+            None,
+            Catalog::For(ClientKind::Codex),
+            model_cache::DiscoveryCache::Refresh(dir.path()),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            mock.hits.lock().unwrap().len(),
+            2,
+            "DiscoveryCache::Refresh must fetch live from upstream"
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_model_fast_path_never_blocks_on_stalled_sibling_vendor() {
+        let dir = tempfile::tempdir().unwrap();
+        let good = spawn_mock(Ok(models_body(&["fast-model"])), None).await;
+        // Stalled sibling never answers on its own (2-party barrier with 1 request).
+        let stalled = spawn_mock_behavior(Behavior {
+            models: Ok(models_body(&["never-reached"])),
+            catalog_barrier: Some(tokio::sync::Barrier::new(2)),
+            ..Behavior::default()
+        })
+        .await;
+        let toml = format!(
+            r#"
+[providers.good]
+name = "Good"
+base_url = "{}"
+env_key = "GOOD_KEY"
+
+[providers.stalled]
+name = "Stalled"
+base_url = "{}"
+env_key = "STALLED_KEY"
+"#,
+            good.base, stalled.base
+        );
+        let environment = |name: &str| match name {
+            "GOOD_KEY" => Some("good-secret".to_owned()),
+            "STALLED_KEY" => Some("stalled-secret".to_owned()),
+            _ => None,
+        };
+
+        let app = tokio::time::timeout(
+            Duration::from_secs(3),
+            App::codeox_cached(
+                CodeoxConfig::load_from_str(&toml).unwrap(),
+                bundled_fixture(),
+                RELAY_TOKEN,
+                test_client(),
+                1 << 20,
+                &environment,
+                None,
+                Catalog::For(ClientKind::Codex),
+                model_cache::DiscoveryCache::Use(dir.path()),
+                Some("good/fast-model"),
+            ),
+        )
+        .await
+        .expect("explicit-model launch must not wait for stalled sibling vendor")
+        .unwrap();
+
+        assert_eq!(good.hits.lock().unwrap().len(), 1);
+        assert_eq!(
+            stalled.hits.lock().unwrap().len(),
+            0,
+            "stalled sibling vendor must not be contacted"
+        );
+        assert!(app.check_launch_model("good/fast-model").is_ok());
+    }
+
+    #[test]
+    fn required_vendors_includes_direct_anthropic_for_auto_classifier() {
+        let toml = r#"
+[providers.openai]
+name = "OpenAI"
+base_url = "https://api.openai.com/v1"
+env_key = "OPENAI_KEY"
+
+[providers.anthropic]
+name = "Anthropic"
+base_url = "https://api.anthropic.com"
+wire_api = "anthropic_messages"
+env_key = "ANTHROPIC_KEY"
+
+[providers.other]
+name = "Other"
+base_url = "https://api.example.com/v1"
+env_key = "OTHER_KEY"
+"#;
+        let config = CodeoxConfig::load_from_str(toml).unwrap();
+        let required =
+            required_vendors_for_launch(&config, Some("openai/gpt-5"), Some("auto")).unwrap();
+        assert!(required.contains("openai"));
+        assert!(required.contains("anthropic"));
+        assert!(!required.contains("other"));
+    }
+
+    #[tokio::test]
+    async fn explicit_model_with_explicit_classifier_discovers_both_and_skips_stalled_sibling() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = spawn_mock(Ok(models_body(&["fast-model"])), None).await;
+        let classifier = spawn_mock(Ok(models_body(&["claude-sonnet-4-6"])), None).await;
+        let stalled = spawn_mock_behavior(Behavior {
+            models: Ok(models_body(&["never-reached"])),
+            catalog_barrier: Some(tokio::sync::Barrier::new(2)),
+            ..Behavior::default()
+        })
+        .await;
+        let toml = format!(
+            r#"
+[providers.target]
+name = "Target"
+base_url = "{}"
+env_key = "TARGET_KEY"
+
+[providers.classifier]
+name = "Classifier"
+base_url = "{}"
+wire_api = "anthropic_messages"
+env_key = "CLASSIFIER_KEY"
+
+[providers.stalled]
+name = "Stalled"
+base_url = "{}"
+env_key = "STALLED_KEY"
+"#,
+            target.base, classifier.base, stalled.base
+        );
+        let environment = |name: &str| match name {
+            "TARGET_KEY" => Some("target-secret".to_owned()),
+            "CLASSIFIER_KEY" => Some("classifier-secret".to_owned()),
+            "STALLED_KEY" => Some("stalled-secret".to_owned()),
+            _ => None,
+        };
+
+        let app = tokio::time::timeout(
+            Duration::from_secs(3),
+            App::codeox_with_options(
+                CodeoxConfig::load_from_str(&toml).unwrap(),
+                std::future::ready(Ok(bundled_fixture())),
+                RELAY_TOKEN,
+                test_client(),
+                1 << 20,
+                &environment,
+                None,
+                Catalog::For(ClientKind::Claude),
+                model_cache::DiscoveryCache::Use(dir.path()),
+                Some("target/fast-model"),
+                Some("classifier/claude-sonnet-4-6"),
+            ),
+        )
+        .await
+        .expect("launch must not wait for unrelated stalled sibling")
+        .unwrap();
+
+        assert_eq!(target.hits.lock().unwrap().len(), 1);
+        assert_eq!(classifier.hits.lock().unwrap().len(), 1);
+        assert_eq!(stalled.hits.lock().unwrap().len(), 0);
+        assert_eq!(
+            app.client_classifier("classifier/claude-sonnet-4-6")
+                .unwrap()
+                .as_deref(),
+            Some("classifier/claude-sonnet-4-6")
+        );
+    }
+
+    #[tokio::test]
+    async fn warm_cache_missing_newly_added_model_refreshes_live_and_updates_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let mock = spawn_mock(Ok(models_body(&["old-model", "new-model"])), None).await;
+        let toml = format!(
+            r#"
+[providers.alpha]
+name = "Alpha"
+base_url = "{}"
+env_key = "ALPHA_KEY"
+"#,
+            mock.base
+        );
+        let environment = |name: &str| (name == "ALPHA_KEY").then(|| "alpha-secret".to_owned());
+        let config = CodeoxConfig::load_from_str(&toml).unwrap();
+        let vendor = &config.vendors[0];
+        let key = vendor.api_key(&environment).unwrap();
+
+        // Seed a fresh disk cache that only contains `old-model`.
+        let mut cache = model_cache::ModelsCache::load(dir.path());
+        let cache_key = model_cache::ModelsCache::vendor_key(vendor, &key, None);
+        cache.put(
+            cache_key,
+            vec![catalog::ModelSpec {
+                id: "old-model".to_owned(),
+                alias: None,
+                name: None,
+                context_window: None,
+                max_output_tokens: None,
+                input_modalities: Vec::new(),
+                reasoning_efforts: Vec::new(),
+                default_reasoning_effort: None,
+                reasoning_mandatory: false,
+                endpoints: Vec::new(),
+                supports_tools: None,
+            }],
+        );
+        cache.save_if_dirty();
+
+        // Requesting `alpha/new-model` misses the warm cache entry, refreshes
+        // live once, resolves the new model, and updates the disk cache.
+        let app = App::codeox_cached(
+            CodeoxConfig::load_from_str(&toml).unwrap(),
+            bundled_fixture(),
+            RELAY_TOKEN,
+            test_client(),
+            1 << 20,
+            &environment,
+            None,
+            Catalog::Shared,
+            model_cache::DiscoveryCache::Use(dir.path()),
+            Some("alpha/new-model"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(mock.hits.lock().unwrap().len(), 1);
+        assert!(
+            app.launch_models()
+                .iter()
+                .any(|(alias, _)| *alias == "alpha/new-model")
+        );
+
+        // A subsequent launch for `alpha/new-model` now hits the updated cache.
+        let app2 = App::codeox_cached(
+            CodeoxConfig::load_from_str(&toml).unwrap(),
+            bundled_fixture(),
+            RELAY_TOKEN,
+            test_client(),
+            1 << 20,
+            &environment,
+            None,
+            Catalog::Shared,
+            model_cache::DiscoveryCache::Use(dir.path()),
+            Some("alpha/new-model"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(mock.hits.lock().unwrap().len(), 1);
+        assert!(
+            app2.launch_models()
+                .iter()
+                .any(|(alias, _)| *alias == "alpha/new-model")
+        );
     }
 
     #[tokio::test]

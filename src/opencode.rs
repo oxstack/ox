@@ -38,7 +38,11 @@ struct Gateway {
     token: String,
 }
 
-async fn load(home: &Path) -> Result<Gateway, RelayError> {
+async fn load(
+    home: &Path,
+    refresh_catalog: bool,
+    explicit_model: Option<&str>,
+) -> Result<Gateway, RelayError> {
     let config_path = CodeoxConfig::path(home);
     let Some(config) = crate::load_config(&config_path)? else {
         return Err("no ox API provider configured for OpenCode\n  fix: ox setup".into());
@@ -47,7 +51,12 @@ async fn load(home: &Path) -> Result<Gateway, RelayError> {
     let env = |name: &str| saved.get(name);
     let env_refs = config.env_refs();
     let token = random_token()?;
-    let mut relay = App::codeox(
+    let cache = if refresh_catalog {
+        crate::model_cache::DiscoveryCache::Refresh(home)
+    } else {
+        crate::model_cache::DiscoveryCache::Use(home)
+    };
+    let mut relay = App::codeox_cached(
         config,
         BundledModels::default(),
         &token,
@@ -56,6 +65,8 @@ async fn load(home: &Path) -> Result<Gateway, RelayError> {
         &env,
         None,
         Catalog::Shared,
+        cache,
+        explicit_model,
     )
     .await?;
     // OpenCode uses the Messages wire. Shared catalog discovery avoids the
@@ -75,11 +86,12 @@ pub(crate) async fn run(args: &[OsString], home: &Path) -> Result<u8, RelayError
         .then(|| private_server_probe(args))
         .flatten()
         .map(|probe| tokio::spawn(accepts_private_server(probe)));
+    let explicit_model = clients::explicit_model(args).and_then(|model| model.strip_prefix("ox/"));
     let Gateway {
         relay,
         env_refs,
         token,
-    } = load(home).await?;
+    } = load(home, lists_models, explicit_model).await?;
     let available: BTreeSet<_> = relay
         .launch_models()
         .into_iter()

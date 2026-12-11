@@ -60,7 +60,7 @@ pub(crate) async fn run(args: &[OsString], home: &Path) -> Result<u8, RelayError
         .search
         .as_ref()
         .and_then(|settings| build_search(settings, &env));
-    let mut gateway = App::codeox(
+    let mut gateway = App::codeox_cached(
         config,
         BundledModels::default(),
         &key,
@@ -69,6 +69,8 @@ pub(crate) async fn run(args: &[OsString], home: &Path) -> Result<u8, RelayError
         &env,
         search,
         crate::Catalog::Shared,
+        crate::model_cache::DiscoveryCache::Use(home),
+        None,
     )
     .await?;
     gateway.persistent = true;
