@@ -52,6 +52,7 @@ pub(crate) fn block_reason(cx: &App, automatic: bool) -> Option<&'static str> {
 }
 
 pub(crate) fn save_all(cx: &App) -> io::Result<()> {
+    crate::workspace_state::flush_writes();
     if let Some(panes) = cx.try_global::<OpenPanes>() {
         for pane in panes.0.iter().filter_map(WeakEntity::upgrade) {
             pane.read(cx).write_drafts()?;
@@ -77,6 +78,9 @@ pub(super) struct Saved {
     scope: Scope,
     identity: String,
     path: PathBuf,
+    /// True once the on-disk file is known to be absent/empty, avoiding
+    /// repeated `remove_file` syscalls on actions that leave drafts empty.
+    last_empty: std::cell::Cell<bool>,
 }
 impl Saved {
     pub(super) fn new(link: &HostLink, project: PathBuf, route: Route) -> Option<Self> {
@@ -91,10 +95,18 @@ impl Saved {
             scope,
             identity,
             path,
+            last_empty: std::cell::Cell::new(false),
         })
     }
-    pub(super) fn restore(&self, store: &mut Store) -> io::Result<()> {
-        let saved = DraftFile::load(&self.path, &self.identity)?;
+    pub(super) fn load_handle(&self) -> (PathBuf, String) {
+        (self.path.clone(), self.identity.clone())
+    }
+    pub(super) fn apply_loaded(&self, store: &mut Store, saved: DraftFile) {
+        if saved.is_empty() && saved.restored_len() == 0 {
+            self.last_empty.set(true);
+            return;
+        }
+        self.last_empty.set(false);
         for draft in saved.for_scope(&self.scope) {
             store.edit(draft.thread(), draft.text().to_owned());
         }
@@ -103,16 +115,34 @@ impl Saved {
                 .restored_for_scope(&self.scope)
                 .map(|r| (r.thread().to_owned(), r.message().to_owned())),
         );
-        Ok(())
     }
-    fn save(&self, store: &Store) -> io::Result<()> {
+    fn snapshot(&self, store: &Store) -> Option<(PathBuf, Option<DraftFile>)> {
         let mut saved = DraftFile::empty(&self.identity);
         saved.replace_scope(&self.scope, store.unsent_drafts());
         saved.replace_restored(&self.scope, store.applied_restores());
         if saved.is_empty() && saved.restored_len() == 0 {
-            ox_desk_core::conversation_drafts::remove(&self.path)
+            if self.last_empty.get() {
+                return None;
+            }
+            self.last_empty.set(true);
+            Some((self.path.clone(), None))
         } else {
-            saved.save(&self.path)
+            self.last_empty.set(false);
+            Some((self.path.clone(), Some(saved)))
+        }
+    }
+    fn save(&self, store: &Store) -> io::Result<()> {
+        let Some((path, drafts)) = self.snapshot(store) else {
+            return Ok(());
+        };
+        match drafts {
+            Some(saved) => saved.save(&path),
+            None => ox_desk_core::conversation_drafts::remove(&path),
+        }
+    }
+    fn save_background(&self, store: &Store) {
+        if let Some((path, drafts)) = self.snapshot(store) {
+            crate::workspace_state::save_draft_file(path, drafts);
         }
     }
 }
@@ -124,7 +154,11 @@ impl Workbench {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(350))
                 .await;
-            let _ = pane.update(cx, |s, _| s.save_drafts());
+            let _ = pane.update(cx, |s, _| {
+                if let (Some(saved), Some(store)) = (&s.saved_drafts, &s.store) {
+                    saved.save_background(store);
+                }
+            });
         }));
     }
     fn write_drafts(&self) -> io::Result<()> {
@@ -135,6 +169,7 @@ impl Workbench {
     }
 
     pub(super) fn save_drafts(&self) {
+        crate::workspace_state::flush_writes();
         if let Err(error) = self.write_drafts() {
             eprintln!("ox-desktop: could not save composer drafts: {error}");
         }

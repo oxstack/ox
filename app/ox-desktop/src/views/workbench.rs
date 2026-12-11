@@ -577,6 +577,7 @@ impl Workbench {
                 project.clone(),
                 route.clone(),
                 None,
+                saved_drafts.as_ref().map(drafts::Saved::load_handle),
                 window,
                 cx,
             )
@@ -677,6 +678,7 @@ impl Workbench {
             ox_desk_core::host_protocol::Scope,
             ox_desk_core::host_protocol::Cursor,
         )>,
+        drafts_load: Option<(PathBuf, String)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> (flume::Sender<()>, Task<()>) {
@@ -687,10 +689,14 @@ impl Workbench {
         });
         let input = inbox.clone();
         let start = cx.background_spawn(async move {
-            link.open_store(directory, billing, resume, move |event| input.push(event))
+            let store = link.open_store(directory, billing, resume, move |event| input.push(event));
+            let drafts = drafts_load.map(|(path, identity)| {
+                ox_desk_core::conversation_drafts::DraftFile::load(&path, &identity)
+            });
+            (store, drafts)
         });
         let pump = cx.spawn_in(window, async move |view, cx| {
-            let result = start.await;
+            let (result, loaded_drafts) = start.await;
             let deadline = std::rc::Rc::new(std::cell::Cell::new(None::<Instant>));
             if view
                 .update_in(cx, |s, window, cx| {
@@ -729,9 +735,16 @@ impl Workbench {
                             }
                             if s.store.is_none()
                                 && let Some(saved) = &s.saved_drafts
-                                && let Err(error) = saved.restore(&mut store)
+                                && let Some(loaded) = loaded_drafts
                             {
-                                eprintln!("ox-desktop: could not restore composer drafts: {error}");
+                                match loaded {
+                                    Ok(file) => saved.apply_loaded(&mut store, file),
+                                    Err(error) => {
+                                        eprintln!(
+                                            "ox-desktop: could not restore composer drafts: {error}"
+                                        );
+                                    }
+                                }
                             }
                             s.pending_command = None;
                             s.launch_error = None;
@@ -1022,11 +1035,17 @@ impl Workbench {
         self.dismissed_sign_in = false;
         // A replica whose link closed continues from where it stopped.
         let resume = self.store.as_ref().and_then(Store::resume_point);
+        let drafts_load = self
+            .store
+            .is_none()
+            .then(|| self.saved_drafts.as_ref().map(drafts::Saved::load_handle))
+            .flatten();
         (self.wake, self._pump) = Self::connection(
             self.link.clone(),
             self.project.clone(),
             self.route.clone(),
             resume,
+            drafts_load,
             window,
             cx,
         );
@@ -1944,10 +1963,8 @@ impl Workbench {
             })
             .when_some(
                 self.store.as_ref().and_then(|store| {
-                    serde_json::from_value::<ox_desk_core::memory::Attachment>(
-                        store
-                            .session_mark(store.selected()?, "memory_attachment")?
-                            .clone(),
+                    <ox_desk_core::memory::Attachment as serde::Deserialize>::deserialize(
+                        store.session_mark(store.selected()?, "memory_attachment")?,
                     )
                     .ok()
                 }),
@@ -2375,16 +2392,26 @@ impl Workbench {
                 if event.pressed_button == Some(MouseButton::Left) {
                     let available = window.viewport_size().width - event.position.x;
                     let limit = f32::from(s.pane_width - px(505.)).clamp(230., 600.);
-                    s.review_width = f32::from(available).clamp(230., limit) as u32;
-                    s.review_layout_changed(cx);
+                    let next = f32::from(available).clamp(230., limit) as u32;
+                    if next != s.review_width {
+                        s.review_width = next;
+                        cx.notify();
+                    }
                 } else {
                     s.resizing_review = false;
+                    s.review_layout_changed(cx);
+                    cx.notify();
                 }
-                cx.notify();
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|s, _, _, _| s.resizing_review = false),
+                cx.listener(|s, _, _, cx| {
+                    if s.resizing_review {
+                        s.resizing_review = false;
+                        s.review_layout_changed(cx);
+                        cx.notify();
+                    }
+                }),
             )
             .when_some(review, |d, pane| {
                 let resizing = self.resizing_review;

@@ -109,6 +109,9 @@ pub(crate) struct Panel {
     split: bool,
     managed: bool,
     input: Option<flume::Sender<Input>>,
+    /// Kept on `Panel` so dropping/detaching cancels the event loop and closes
+    /// the host channel immediately instead of leaking on an idle shell.
+    connection: Option<Task<()>>,
     preview: Option<String>,
     cancels_turn: bool,
     running: bool,
@@ -151,6 +154,7 @@ impl Panel {
             closing: Arc::default(),
             focus: cx.focus_handle(),
             input: None,
+            connection: None,
             session,
             finished: false,
             preview: None,
@@ -192,7 +196,7 @@ impl Panel {
 
     /// End the host's process. A project shell otherwise outlives this view.
     pub(crate) fn end(&mut self) {
-        self.closing.store(true, Ordering::Relaxed);
+        self.closing.store(true, Ordering::Release);
         self.send(Input::Close);
     }
 
@@ -248,10 +252,20 @@ impl Panel {
         let theme = client_theme(Palette::get(cx));
         self.theme = Some(theme);
         let closing = self.closing.clone();
+        let closing_bg = closing.clone();
         let task = cx.background_spawn(async move {
-            client::runtime()?.block_on(host.terminal_with_theme(request, Some(theme)))
+            let result =
+                client::runtime()?.block_on(host.terminal_with_theme(request, Some(theme)));
+            // If `end()` was called and the panel dropped before connect returned,
+            // still close the host process before dropping the channel.
+            if closing_bg.load(Ordering::Acquire)
+                && let Ok((ref input, _)) = result
+            {
+                let _ = input.try_send(Input::Close);
+            }
+            result
         });
-        cx.spawn_in(window, async move |this, cx| {
+        self.connection = Some(cx.spawn_in(window, async move |this, cx| {
             let (input, events) = match task.await {
                 Ok(pair) => pair,
                 Err(e) => {
@@ -270,9 +284,12 @@ impl Panel {
                 })
                 .is_ok();
             // A shell closed while it was connecting still ends on the host.
-            if closing.load(Ordering::Relaxed) {
+            if closing.load(Ordering::Acquire) {
                 let _ = closer.try_send(Input::Close);
             }
+            // Release the local clone so `Panel::input` is the sole sender; dropping
+            // `Panel` then closes the input channel even while the shell is idle.
+            drop(closer);
             if !attached {
                 return;
             }
@@ -395,8 +412,7 @@ impl Panel {
                 s.pending_paste = None;
                 cx.notify()
             });
-        })
-        .detach()
+        }));
     }
     fn notice(&mut self, notice: TerminalNotice, window: &Window, cx: &mut Context<Self>) {
         let focused = self.focus.is_focused(window) && window.is_window_active();
