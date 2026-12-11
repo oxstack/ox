@@ -873,9 +873,15 @@ fn read_project<T>(
     let result = run(&once);
     once.close();
     if now_listed {
-        // The host now lists this project, so retire the stale cached link
-        // once so subsequent reads for it use the pool.
-        READ_LINKS.close(client.local_pairing_id());
+        // The host now lists this project, so retire any cached link whose
+        // handshake predates it without aborting active borrowers.
+        READ_LINKS.retire_if(client.local_pairing_id(), |hello| {
+            !hello
+                .directory
+                .projects
+                .iter()
+                .any(|known| known == project)
+        });
     }
     result
 }
