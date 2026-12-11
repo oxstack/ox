@@ -13,6 +13,7 @@ void *gpui_ios_get_window(void);
 void *gpui_ios_view_controller(void *window);
 void gpui_ios_layout_view(void *window);
 bool gpui_ios_request_frame(void *window);
+void gpui_ios_set_frame_waker(void *window, void (*waker)(void *context), void *context);
 void gpui_ios_handle_key_event(void *window, uint32_t key_code, uint32_t modifiers, bool down);
 bool ox_mobile_terminal_shortcuts_active(void);
 bool ox_mobile_terminal_software_keyboard_active(void);

@@ -627,16 +627,19 @@ impl Mobile {
                     // retry the host revocation for an opt-out.
                     self.sync_android_alerts(window, cx);
                 }
-                // The SDK's untagged callback is a refresh hint only. It
-                // carries no operation, so it can never be accepted as an
-                // enrollment completion; it only asks for a status refresh
-                // when no explicit operation is already in flight.
+                // The SDK's untagged callback is a refresh hint only (including
+                // FCM token rotation). It carries no operation, so it can never
+                // be accepted as an enrollment completion; instead clear our
+                // cached registration flag and trigger a status refresh so
+                // `sync_android_alerts` fetches and sends the rotated token.
                 Event::RegistrationHint => {
                     if self.alerts.on
                         && !self.alerts.busy
                         && self.alerts.registration_attempt.is_none()
                         && !self.alert_installation_cleanup.pending()
                     {
+                        self.alerts.registered = false;
+                        self.alerts.token = None;
                         self.check_android_alerts(window, cx);
                     }
                 }

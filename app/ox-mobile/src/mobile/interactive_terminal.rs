@@ -71,6 +71,9 @@ impl Mobile {
             return;
         }
         self.hide_inline_terminal(window, cx);
+        // Reclaim ended/failed inline terminals from conversations the user left.
+        self.inline_terminals
+            .retain(|key, terminal| current.as_ref() == Some(key) || !terminal.read(cx).is_ended());
         if let Some(key) = &current
             && let Some(terminal) = self.inline_terminals.get(key)
         {

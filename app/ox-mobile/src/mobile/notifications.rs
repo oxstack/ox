@@ -44,6 +44,9 @@ pub(super) struct Notifications {
     host: Option<HostStatus>,
     authorization: Option<AuthorizationStatus>,
     token: Option<DeviceToken>,
+    /// The APNs token already confirmed enrolled on the host for this binding,
+    /// so repeated foreground activations with an unchanged token skip `Enable`.
+    enrolled_token: Option<DeviceToken>,
     registering: bool,
     checked_permission: bool,
     permission_refresh_pending: bool,
@@ -741,6 +744,11 @@ impl Mobile {
     fn got_token(&mut self, token: DeviceToken, window: &mut Window, cx: &mut Context<Self>) {
         self.notifications.registering = false;
         if self.notifications.on() {
+            if self.notifications.host == Some(HostStatus::Enabled)
+                && self.notifications.enrolled_token.as_ref() == Some(&token)
+            {
+                return;
+            }
             match self.notifications.authorization {
                 Some(status) if status.is_authorized() => {
                     self.notifications.token = Some(token);
@@ -825,6 +833,10 @@ impl Mobile {
         let epoch = self.pairing_epoch;
         let routing_generation = self.notifications.routing_generation;
         let disabling = matches!(command, EnrollmentCommand::Disable);
+        let enabling_token = match &command {
+            EnrollmentCommand::Enable(token) => Some(token.clone()),
+            _ => None,
+        };
         self.notifications.busy = true;
         let task = cx.background_spawn(async move { command.run(&client) });
         self.notifications.task = Some(cx.spawn_in(window, async move |this, cx| {
@@ -853,7 +865,12 @@ impl Mobile {
                         }
                         app.notifications.host = Some(status);
                         app.notifications.error = None;
-                        if status != HostStatus::Enabled {
+                        if status == HostStatus::Enabled {
+                            if let Some(token) = enabling_token {
+                                app.notifications.enrolled_token = Some(token);
+                            }
+                        } else {
+                            app.notifications.enrolled_token = None;
                             app.notifications.clear_approval_actions();
                         }
                         if !disabling || app.notifications.disable_requested {

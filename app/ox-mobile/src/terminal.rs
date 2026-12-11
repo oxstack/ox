@@ -282,8 +282,12 @@ impl Terminal {
 
     /// Whether this terminal can still take a suggested command.
     pub(crate) fn is_open_shell(&self) -> bool {
-        self.request.is_shell()
-            && !matches!(self.phase, Phase::Exited(_) | Phase::Failed | Phase::Closed)
+        self.request.is_shell() && !self.is_ended()
+    }
+
+    /// Whether this terminal has finished or failed and no longer has a live session.
+    pub(crate) fn is_ended(&self) -> bool {
+        matches!(self.phase, Phase::Exited(_) | Phase::Failed | Phase::Closed)
     }
 
     /// End the host's process. A project shell otherwise outlives this view.
@@ -677,13 +681,36 @@ impl Terminal {
         self.phase = Phase::Connecting;
         self.pump = Some(cx.spawn_in(window, async move |this, cx| {
             loop {
-                let Some(event) = operator.next().await else {
+                let Some(first) = operator.next().await else {
                     let _ = this.update_in(cx, |terminal, window, cx| terminal.ended(window, cx));
                     break;
                 };
+                // Drain queued events in one UI turn and coalesce consecutive
+                // Viewport frames so output bursts render once with the latest grid.
+                let mut batch = vec![first];
+                for _ in 0..256 {
+                    let Ok(next) = operator.try_next() else {
+                        break;
+                    };
+                    if matches!(next, Event::Viewport(_))
+                        && matches!(batch.last(), Some(Event::Viewport(_)))
+                    {
+                        *batch.last_mut().expect("non-empty batch") = next;
+                    } else {
+                        batch.push(next);
+                    }
+                }
                 if this
                     .update_in(cx, |terminal, window, cx| {
-                        terminal.observe(event, window, cx)
+                        let mut changed = false;
+                        for event in batch {
+                            if terminal.observe(event, window, cx) {
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            cx.notify();
+                        }
                     })
                     .is_err()
                 {
@@ -694,7 +721,7 @@ impl Terminal {
         cx.notify();
     }
 
-    fn observe(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
+    fn observe(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) -> bool {
         match event {
             Event::Review {
                 review,
@@ -707,6 +734,7 @@ impl Terminal {
                     cancels_turn,
                 });
                 self.phase = Phase::Review;
+                true
             }
             Event::Running { running: true } => {
                 self.review = None;
@@ -726,12 +754,14 @@ impl Terminal {
                         terminal.flush_insert(true, cx);
                     });
                 }));
+                true
             }
-            Event::Running { running: false } => {}
+            Event::Running { running: false } => false,
             Event::Viewport(viewport) => {
                 self.grid_sequence = viewport.sequence;
                 self.grid = Some(viewport.grid);
                 self.flush_insert(false, cx);
+                true
             }
             Event::Error { error } => {
                 self.pending_paste = None;
@@ -740,6 +770,7 @@ impl Terminal {
                 self.operator = None;
                 self.phase = Phase::Failed;
                 self.blur_keyboard(window, cx);
+                true
             }
             Event::Exit { exit } => {
                 self.session = None;
@@ -747,15 +778,20 @@ impl Terminal {
                 self.operator = None;
                 self.phase = Phase::Exited(exit);
                 self.blur_keyboard(window, cx);
+                true
             }
             Event::Session { session } => {
                 self.session = Some(session.id);
                 self.program_title = session.title;
+                true
             }
-            Event::Notice { notice } => self.notice(notice, window, cx),
-            Event::Sessions { .. } | Event::Closed { .. } | Event::Unknown(_) => {}
+            Event::Notice { notice } => {
+                let bell_only = matches!(notice, TerminalNotice::Bell);
+                self.notice(notice, window, cx);
+                !bell_only
+            }
+            Event::Sessions { .. } | Event::Closed { .. } | Event::Unknown(_) => false,
         }
-        cx.notify();
     }
 
     fn notice(&mut self, notice: TerminalNotice, window: &Window, cx: &mut Context<Self>) {

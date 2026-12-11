@@ -258,9 +258,30 @@ mod ios {
         }
     }
 
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static ACCOUNT_PROTECTED: AtomicBool = AtomicBool::new(false);
+    static LEGACY_PROTECTED: AtomicBool = AtomicBool::new(false);
+
+    fn protected_flag(account: &str) -> Option<&'static AtomicBool> {
+        if account == ACCOUNT {
+            Some(&ACCOUNT_PROTECTED)
+        } else if account == LEGACY_ACCOUNT {
+            Some(&LEGACY_PROTECTED)
+        } else {
+            None
+        }
+    }
+
     fn read(account: &str) -> io::Result<Option<Vec<u8>>> {
-        if !protect(account, None)? {
-            return Ok(None);
+        let flag = protected_flag(account);
+        if flag.is_none_or(|migrated| !migrated.load(Ordering::Acquire)) {
+            if !protect(account, None)? {
+                return Ok(None);
+            }
+            if let Some(migrated) = flag {
+                migrated.store(true, Ordering::Release);
+            }
         }
         match get_generic_password(SERVICE, account) {
             Ok(bytes) => Ok(Some(bytes)),
@@ -279,13 +300,21 @@ mod ios {
         }
 
         fn write(&mut self, bytes: &[u8]) -> io::Result<Committed> {
-            protect(ACCOUNT, Some(bytes)).map(|_| Committed::Durable)
+            let committed = protect(ACCOUNT, Some(bytes)).map(|_| Committed::Durable)?;
+            ACCOUNT_PROTECTED.store(true, Ordering::Release);
+            Ok(committed)
         }
 
         fn delete_legacy(&mut self) -> io::Result<()> {
             match delete_generic_password(SERVICE, LEGACY_ACCOUNT) {
-                Ok(()) => Ok(()),
-                Err(error) if error.code() == NOT_FOUND => Ok(()),
+                Ok(()) => {
+                    LEGACY_PROTECTED.store(false, Ordering::Release);
+                    Ok(())
+                }
+                Err(error) if error.code() == NOT_FOUND => {
+                    LEGACY_PROTECTED.store(false, Ordering::Release);
+                    Ok(())
+                }
                 Err(error) => Err(io::Error::other(error)),
             }
         }

@@ -25,10 +25,7 @@ use std::{
     net::Shutdown,
     os::unix::net::UnixStream,
     path::PathBuf,
-    sync::{
-        Arc, LazyLock, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Condvar, LazyLock, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -693,8 +690,9 @@ pub(crate) fn new_worktree(
             name,
         },
     )?;
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        match read_frame(&mut link.input)? {
+        match read_frame_until(&mut link, deadline)? {
             Server::Worktree { id: got, path, .. } if got == id => return Ok(path),
             Server::Error { id: got, message } if got.as_deref().is_none_or(|got| got == id) => {
                 return Err(io::Error::other(message));
@@ -751,8 +749,9 @@ pub(crate) fn remove_worktree(
             force,
         },
     )?;
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        match read_frame(&mut link.input)? {
+        match read_frame_until(&mut link, deadline)? {
             Server::WorktreeRemoved { id: got, .. } if got == id => return Ok(()),
             Server::Error { id: got, message } if got.as_deref().is_none_or(|got| got == id) => {
                 return Err(io::Error::other(message));
@@ -923,8 +922,9 @@ fn processes_on(link: &mut Link) -> io::Result<Vec<ProcessView>> {
             id: PROCESSES_REQUEST.into(),
         },
     )?;
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        match read_frame(&mut link.input)? {
+        match read_frame_until(link, deadline)? {
             Server::Processes { id, processes } if id == PROCESSES_REQUEST => return Ok(processes),
             Server::Error { id, message }
                 if id.as_deref().is_none_or(|id| id == PROCESSES_REQUEST) =>
@@ -1107,8 +1107,9 @@ fn end_thread_with_force(link: &mut Link, target: &Target, force: bool) -> Ended
     if let Err(error) = write_frame(&mut link.socket, &target.request_with_force(&id, force)) {
         return Ended::Lost(error);
     }
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        let frame = match read_frame(&mut link.input) {
+        let frame = match read_frame_until(link, deadline) {
             Ok(frame) => frame,
             Err(error) => return Ended::Lost(error),
         };
@@ -1118,6 +1119,21 @@ fn end_thread_with_force(link: &mut Link, target: &Target, force: bool) -> Ended
             session_end::Reply::Ignored => {}
         }
     }
+}
+
+/// Read one host frame while enforcing a cumulative `deadline` so a stream of
+/// unrelated server events cannot extend a request loop indefinitely.
+fn read_frame_until(link: &mut Link, deadline: Instant) -> io::Result<Server> {
+    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "The host did not answer in time.",
+        ));
+    };
+    link.input
+        .get_ref()
+        .set_read_timeout(Some(remaining.max(Duration::from_millis(1))))?;
+    read_frame(&mut link.input)
 }
 
 impl Link {
@@ -1716,10 +1732,9 @@ pub(crate) fn subscription_usage(
         &Client::RefreshSubscriptionUsage { force },
     )?;
     // A read asks each stock client in turn, which the host bounds at 25 s.
-    link.socket
-        .set_read_timeout(Some(Duration::from_secs(45)))?;
+    let deadline = Instant::now() + Duration::from_secs(45);
     loop {
-        match read_frame(&mut link.input)? {
+        match read_frame_until(&mut link, deadline)? {
             Server::HostStatus { host } => {
                 return Ok((host.subscription_usage.unwrap_or_default(), false));
             }
@@ -1822,6 +1837,12 @@ fn handoff_destinations(
         .collect()
 }
 
+#[derive(Default)]
+struct BrokerControl {
+    paused: bool,
+    stopped: bool,
+}
+
 /// Background watch that registers this phone as the history broker on a
 /// paired host (`Client::WatchHandoffReads`) and answers
 /// `Server::RelayHandoffRead` frames by fetching omitted source pages from the
@@ -1829,20 +1850,44 @@ fn handoff_destinations(
 ///
 /// Dropping this handle stops the watcher and shuts down its active socket.
 pub(crate) struct HandoffBroker {
-    stopped: Arc<AtomicBool>,
+    control: Arc<(Mutex<BrokerControl>, Condvar)>,
     socket: Arc<Mutex<Option<UnixStream>>>,
 }
 
 impl HandoffBroker {
     pub(crate) fn start(client: PairedClient) -> Self {
-        let stopped = Arc::new(AtomicBool::new(false));
+        let control = Arc::new((Mutex::new(BrokerControl::default()), Condvar::new()));
         let socket: Arc<Mutex<Option<UnixStream>>> = Arc::new(Mutex::new(None));
-        let thread_stopped = Arc::clone(&stopped);
+        let thread_control = Arc::clone(&control);
         let thread_socket = Arc::clone(&socket);
         let _ = thread::Builder::new()
             .name("ox-mobile-handoff-broker".into())
-            .spawn(move || run_handoff_broker(client, thread_stopped, thread_socket));
-        Self { stopped, socket }
+            .spawn(move || run_handoff_broker(client, thread_control, thread_socket));
+        Self { control, socket }
+    }
+
+    pub(crate) fn pause(&self) {
+        let (lock, cv) = &*self.control;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.paused {
+            state.paused = true;
+            cv.notify_all();
+        }
+        drop(state);
+        if let Ok(mut guard) = self.socket.lock()
+            && let Some(socket) = guard.take()
+        {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+    }
+
+    pub(crate) fn resume(&self) {
+        let (lock, cv) = &*self.control;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if state.paused {
+            state.paused = false;
+            cv.notify_all();
+        }
     }
 }
 
@@ -1872,7 +1917,12 @@ pub(crate) fn sync_handoff_brokers(
 
 impl Drop for HandoffBroker {
     fn drop(&mut self) {
-        self.stopped.store(true, Ordering::Release);
+        let (lock, cv) = &*self.control;
+        {
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            state.stopped = true;
+            cv.notify_all();
+        }
         if let Ok(mut guard) = self.socket.lock()
             && let Some(socket) = guard.take()
         {
@@ -1881,24 +1931,46 @@ impl Drop for HandoffBroker {
     }
 }
 
-fn sleep_until_stopped(stopped: &AtomicBool, duration: Duration) -> bool {
+/// Block until `control` is active (not paused), returning `false` when stopped.
+fn wait_until_active(control: &(Mutex<BrokerControl>, Condvar)) -> bool {
+    let (lock, cv) = control;
+    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while state.paused && !state.stopped {
+        state = cv.wait(state).unwrap_or_else(|e| e.into_inner());
+    }
+    !state.stopped
+}
+
+/// Sleep for `duration` unless `control` is stopped or paused (returning `true`
+/// when stopped).
+fn wait_backoff(control: &(Mutex<BrokerControl>, Condvar), duration: Duration) -> bool {
+    let (lock, cv) = control;
     let deadline = Instant::now() + duration;
-    while !stopped.load(Ordering::Acquire) {
+    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while !state.stopped && !state.paused {
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
             return false;
         };
-        thread::sleep(remaining.min(Duration::from_millis(200)));
+        let (next, _) = cv
+            .wait_timeout(state, remaining)
+            .unwrap_or_else(|e| e.into_inner());
+        state = next;
     }
-    true
+    state.stopped
+}
+
+fn broker_inactive(control: &(Mutex<BrokerControl>, Condvar)) -> bool {
+    let state = control.0.lock().unwrap_or_else(|e| e.into_inner());
+    state.stopped || state.paused
 }
 
 fn run_handoff_broker(
     client: PairedClient,
-    stopped: Arc<AtomicBool>,
+    control: Arc<(Mutex<BrokerControl>, Condvar)>,
     active_socket: Arc<Mutex<Option<UnixStream>>>,
 ) {
     let mut backoff = Duration::from_secs(2);
-    while !stopped.load(Ordering::Acquire) {
+    while wait_until_active(&control) {
         let connected = match Link::open(&client) {
             Ok(mut link) => {
                 if !link.caps.iter().any(|cap| cap == "handoff_history") {
@@ -1914,7 +1986,7 @@ fn run_handoff_broker(
                 }) {
                     Ok(proof) => proof,
                     Err(_) => {
-                        if sleep_until_stopped(&stopped, backoff) {
+                        if wait_backoff(&control, backoff) {
                             return;
                         }
                         backoff = (backoff * 2).min(Duration::from_secs(30));
@@ -1929,7 +2001,7 @@ fn run_handoff_broker(
                     let handle = match link.socket.try_clone() {
                         Ok(handle) => handle,
                         Err(_) => {
-                            if sleep_until_stopped(&stopped, backoff) {
+                            if wait_backoff(&control, backoff) {
                                 return;
                             }
                             continue;
@@ -1937,16 +2009,19 @@ fn run_handoff_broker(
                     };
                     {
                         let mut guard = active_socket.lock().unwrap_or_else(|e| e.into_inner());
-                        if stopped.load(Ordering::Acquire) {
+                        if broker_inactive(&control) {
                             let _ = handle.shutdown(Shutdown::Both);
-                            return;
+                            if control.0.lock().unwrap_or_else(|e| e.into_inner()).stopped {
+                                return;
+                            }
+                            continue;
                         }
                         *guard = Some(handle);
                     }
                     backoff = Duration::from_secs(2);
                     let writer = Arc::new(Mutex::new(link.socket));
                     let mut input = link.input;
-                    while !stopped.load(Ordering::Acquire) {
+                    while !broker_inactive(&control) {
                         match read_frame(&mut input) {
                             Ok(Server::RelayHandoffRead {
                                 token,
@@ -1979,13 +2054,17 @@ fn run_handoff_broker(
             }
             Err(_) => false,
         };
-        if stopped.load(Ordering::Acquire) {
-            return;
+        if broker_inactive(&control) {
+            if control.0.lock().unwrap_or_else(|e| e.into_inner()).stopped {
+                return;
+            }
+            backoff = Duration::from_secs(2);
+            continue;
         }
         if !connected {
             backoff = (backoff * 2).min(Duration::from_secs(30));
         }
-        if sleep_until_stopped(&stopped, backoff) {
+        if wait_backoff(&control, backoff) {
             return;
         }
     }

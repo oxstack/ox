@@ -1336,6 +1336,9 @@ impl Mobile {
                 // background. A connection that died there is found and
                 // closed now, which starts the recovery below.
                 ox_host_web::iroh_link::network_changed();
+                for broker in app.handoff_brokers.values() {
+                    broker.resume();
+                }
                 app.recovery.activated();
                 match app.screen {
                     Screen::Projects => app.watch_home_routines(window, cx),
@@ -1355,6 +1358,9 @@ impl Mobile {
             } else {
                 app.fleet.pause_home();
                 app.fleet.pause();
+                for broker in app.handoff_brokers.values() {
+                    broker.pause();
+                }
                 // A socket held in the background only waits to be cut off.
                 remote::close_read_links(None);
                 cx.notify();

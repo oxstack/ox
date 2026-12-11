@@ -514,7 +514,12 @@ mod store {
     use super::{
         Appearance, ConfirmHostRemoval, ConfirmWorktreeRemoval, EnterKey, ReduceMotion, TextSize,
     };
-    use std::{fs, io, path::PathBuf, sync::OnceLock};
+    use std::{
+        collections::HashMap,
+        fs, io,
+        path::PathBuf,
+        sync::{Mutex, OnceLock},
+    };
 
     /// The text size keeps the file name and JSON string it has always used,
     /// so a stored setting survives the arrival of the appearance choice.
@@ -526,6 +531,11 @@ mod store {
     const CONFIRM_WORKTREE_REMOVAL_FILE: &str = "phone-confirm-worktree-removal.json";
     const ARCADE_BEST_FILE: &str = "phone-arcade-best.json";
     static DIRECTORY: OnceLock<PathBuf> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<HashMap<&'static str, String>>> = OnceLock::new();
+
+    fn cache() -> &'static Mutex<HashMap<&'static str, String>> {
+        CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+    }
 
     pub(super) fn initialize(directory: Option<PathBuf>) {
         if let Some(directory) = directory {
@@ -540,12 +550,29 @@ mod store {
             .ok_or_else(|| io::Error::other("Android app-private storage is unavailable."))
     }
 
-    fn read(file: &str) -> io::Result<String> {
-        match fs::read_to_string(path(file)?) {
-            Ok(text) => serde_json::from_str::<String>(&text).map_err(io::Error::other),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
-            Err(error) => Err(error),
+    fn read(file: &'static str) -> io::Result<String> {
+        if let Ok(guard) = cache().lock()
+            && let Some(cached) = guard.get(file)
+        {
+            return Ok(cached.clone());
         }
+        let loaded = match fs::read_to_string(path(file)?) {
+            Ok(text) => serde_json::from_str::<String>(&text).map_err(io::Error::other)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
+            Err(error) => return Err(error),
+        };
+        if let Ok(mut guard) = cache().lock() {
+            guard.insert(file, loaded.clone());
+        }
+        Ok(loaded)
+    }
+
+    fn write_cached(file: &'static str, value: &str) -> io::Result<()> {
+        ox_desk_core::state_file::write_json(&path(file)?, &value)?;
+        if let Ok(mut guard) = cache().lock() {
+            guard.insert(file, value.to_owned());
+        }
+        Ok(())
     }
 
     pub(super) fn load() -> io::Result<String> {
@@ -553,7 +580,7 @@ mod store {
     }
 
     pub(super) fn save(size: TextSize) -> io::Result<()> {
-        ox_desk_core::state_file::write_json(&path(TEXT_SIZE_FILE)?, &size.key())
+        write_cached(TEXT_SIZE_FILE, size.key())
     }
 
     pub(super) fn load_appearance() -> io::Result<String> {
@@ -561,7 +588,7 @@ mod store {
     }
 
     pub(super) fn save_appearance(appearance: Appearance) -> io::Result<()> {
-        ox_desk_core::state_file::write_json(&path(APPEARANCE_FILE)?, &appearance.key())
+        write_cached(APPEARANCE_FILE, appearance.key())
     }
 
     pub(super) fn load_reduce_motion() -> io::Result<String> {
@@ -569,7 +596,7 @@ mod store {
     }
 
     pub(super) fn save_reduce_motion(reduce_motion: ReduceMotion) -> io::Result<()> {
-        ox_desk_core::state_file::write_json(&path(REDUCE_MOTION_FILE)?, &reduce_motion.key())
+        write_cached(REDUCE_MOTION_FILE, reduce_motion.key())
     }
 
     pub(super) fn load_enter_key() -> io::Result<String> {
@@ -577,7 +604,7 @@ mod store {
     }
 
     pub(super) fn save_enter_key(key: EnterKey) -> io::Result<()> {
-        ox_desk_core::state_file::write_json(&path(ENTER_KEY_FILE)?, &key.key())
+        write_cached(ENTER_KEY_FILE, key.key())
     }
 
     pub(super) fn load_terminal_font() -> io::Result<String> {
@@ -585,7 +612,7 @@ mod store {
     }
 
     pub(super) fn save_terminal_font(font: &str) -> io::Result<()> {
-        ox_desk_core::state_file::write_json(&path("phone-terminal-font.json")?, &font)
+        write_cached("phone-terminal-font.json", font)
     }
 
     pub(super) fn load_confirm_multiline_terminal_paste() -> io::Result<bool> {
@@ -593,9 +620,9 @@ mod store {
     }
 
     pub(super) fn save_confirm_multiline_terminal_paste(enabled: bool) -> io::Result<()> {
-        ox_desk_core::state_file::write_json(
-            &path("phone-confirm-terminal-paste.json")?,
-            &enabled.to_string(),
+        write_cached(
+            "phone-confirm-terminal-paste.json",
+            if enabled { "true" } else { "false" },
         )
     }
 
@@ -604,7 +631,7 @@ mod store {
     }
 
     pub(super) fn save_confirm_worktree_removal(choice: ConfirmWorktreeRemoval) -> io::Result<()> {
-        ox_desk_core::state_file::write_json(&path(CONFIRM_WORKTREE_REMOVAL_FILE)?, &choice.key())
+        write_cached(CONFIRM_WORKTREE_REMOVAL_FILE, choice.key())
     }
 
     pub(super) fn load_confirm_host_removal() -> io::Result<String> {
@@ -612,7 +639,7 @@ mod store {
     }
 
     pub(super) fn save_confirm_host_removal(choice: ConfirmHostRemoval) -> io::Result<()> {
-        ox_desk_core::state_file::write_json(&path(CONFIRM_HOST_REMOVAL_FILE)?, &choice.key())
+        write_cached(CONFIRM_HOST_REMOVAL_FILE, choice.key())
     }
 
     pub(super) fn load_arcade_best_scores() -> io::Result<String> {
@@ -620,7 +647,7 @@ mod store {
     }
 
     pub(super) fn save_arcade_best_scores(encoded: &str) -> io::Result<()> {
-        ox_desk_core::state_file::write_json(&path(ARCADE_BEST_FILE)?, &encoded)
+        write_cached(ARCADE_BEST_FILE, encoded)
     }
 }
 

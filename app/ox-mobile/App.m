@@ -52,6 +52,8 @@ static BOOL OXViewContainsFirstResponder(UIView *view) {
 - (void)stopFrames;
 @end
 
+static void OXResumeFrames(void *context);
+
 @implementation ProbeViewController {
     UIViewController *_gpuiController;
     OXComposer *_composer;
@@ -149,11 +151,30 @@ static BOOL OXViewContainsFirstResponder(UIView *view) {
     }
     _displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(drawFrame)];
     [_displayLink addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+    if (_gpuiWindow) {
+        gpui_ios_set_frame_waker(_gpuiWindow, OXResumeFrames, (__bridge void *)self);
+    }
 }
 
 - (void)stopFrames {
+    if (_gpuiWindow) {
+        gpui_ios_set_frame_waker(_gpuiWindow, NULL, NULL);
+    }
     [_displayLink invalidate];
     _displayLink = nil;
+}
+
+- (void)dealloc {
+    [self stopFrames];
+}
+
+- (void)resumeFrames {
+    _displayLink.paused = NO;
+}
+
+static void OXResumeFrames(void *context) {
+    ProbeViewController *controller = (__bridge ProbeViewController *)context;
+    [controller resumeFrames];
 }
 
 - (BOOL)canBecomeFirstResponder {
@@ -195,7 +216,11 @@ static BOOL OXViewContainsFirstResponder(UIView *view) {
 }
 
 - (void)drawFrame {
-    (void)gpui_ios_request_frame(_gpuiWindow);
+    // Pause the display link when GPUI reports no further frame demand; the
+    // registered waker un-pauses it as soon as views notify, animations tick,
+    // or text/touch input arrives.
+    BOOL wantsMore = gpui_ios_request_frame(_gpuiWindow);
+    _displayLink.paused = !wantsMore;
     BOOL shortcuts = ox_mobile_terminal_shortcuts_active();
     BOOL wantResponder = shortcuts && !ox_mobile_terminal_software_keyboard_active();
     if (wantResponder) {
