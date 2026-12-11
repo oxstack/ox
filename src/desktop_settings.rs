@@ -135,7 +135,7 @@ async fn handle(home: &Path, request: Request) -> Result<Value, RelayError> {
                 Request::ProviderModels { id } => Some(id.as_str()),
                 _ => None,
             };
-            let Some(config) = CodeoxConfig::load_optional(&home.join(REGISTRY))? else {
+            let Some(mut config) = CodeoxConfig::load_optional(&home.join(REGISTRY))? else {
                 return if provider.is_none() {
                     legacy::models(home).await
                 } else {
@@ -143,6 +143,15 @@ async fn handle(home: &Path, request: Request) -> Result<Value, RelayError> {
                 };
             };
             let keys = SavedKeys::for_config(home, &config)?;
+            if let Some(target) = provider {
+                // Only run live discovery against the requested provider so an
+                // unreachable sibling provider cannot stall a connection test.
+                for vendor in &mut config.vendors {
+                    if vendor.key != target {
+                        vendor.discovery = false;
+                    }
+                }
+            }
             let app = App::codeox(
                 config,
                 BundledModels::default(),
@@ -429,4 +438,102 @@ fn save_key(
         setup::write_config_atomic(&SavedKeys::path(home), &encoded)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn provider_models_skips_discovery_for_other_vendors() {
+        let good = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let good_addr = good.local_addr().unwrap();
+        let stalled = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stalled_addr = stalled.local_addr().unwrap();
+        let stalled_hits = Arc::new(AtomicUsize::new(0));
+
+        let good_task = tokio::spawn(async move {
+            let (mut socket, _) = good.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = socket.read(&mut buf).await;
+            let body = r#"{"data":[{"id":"demo-model"}]}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+        });
+
+        let hits = Arc::clone(&stalled_hits);
+        let stalled_task = tokio::spawn(async move {
+            if let Ok((_socket, _)) = stalled.accept().await {
+                hits.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let toml = format!(
+            r#"[providers.good]
+name = "Good"
+base_url = "http://{good_addr}/v1"
+wire_api = "chat_completions"
+env_key = "GOOD_TEST_KEY"
+discovery = true
+
+[providers.stalled]
+name = "Stalled"
+base_url = "http://{stalled_addr}/v1"
+wire_api = "chat_completions"
+env_key = "STALLED_TEST_KEY"
+discovery = true
+"#
+        );
+        fs::write(dir.path().join(REGISTRY), toml).unwrap();
+        save_key(
+            dir.path(),
+            "GOOD_TEST_KEY".to_owned(),
+            format!("http://{good_addr}/v1"),
+            Some("sk-good-test-123456".to_owned()),
+        )
+        .unwrap();
+        save_key(
+            dir.path(),
+            "STALLED_TEST_KEY".to_owned(),
+            format!("http://{stalled_addr}/v1"),
+            Some("sk-stalled-test-123456".to_owned()),
+        )
+        .unwrap();
+
+        let started = std::time::Instant::now();
+        let models = handle(
+            dir.path(),
+            Request::ProviderModels {
+                id: "good".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+
+        good_task.await.unwrap();
+        stalled_task.abort();
+
+        assert_eq!(models, json!(["good/demo-model"]));
+        assert_eq!(
+            stalled_hits.load(Ordering::SeqCst),
+            0,
+            "ProviderModels must not contact sibling vendors"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "ProviderModels should not wait on sibling vendor timeouts"
+        );
+    }
 }
