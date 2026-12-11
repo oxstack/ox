@@ -27,7 +27,7 @@ pub use ghostty::{
 pub use ox_terminal_grid::{
     AuthorizedClipboardRead, Cell, CellWidth, ClipboardContent, ClipboardLocation, ClipboardRead,
     ClipboardWrite, CursorShape, Grid, PromptEvent, PromptKind, PromptMark, Row, TerminalEffect,
-    Underline,
+    Underline, ViewportState,
 };
 
 pub type Size = (u16, u16);
