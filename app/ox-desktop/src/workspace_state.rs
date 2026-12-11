@@ -277,9 +277,59 @@ pub fn remember_sidebar(name: String, state: crate::sidebar_state::SidebarState)
     let _ = writer().send(WriteTask::Sidebar(name, state));
 }
 
-/// The most recent result viewed in each thread on this host and desktop.
-#[derive(Default, Deserialize, Serialize)]
-pub(crate) struct SeenResults(std::collections::BTreeMap<String, SessionResult>);
+/// The most recent result viewed in each thread on this host and desktop,
+/// persisted as a JSON map ordered from least-recently-viewed to most-recently-viewed
+/// so older releases read the exact same object shape while newer releases retain
+/// viewing recency across reloads.
+#[derive(Default)]
+pub(crate) struct SeenResults {
+    entries: std::collections::HashMap<String, SessionResult>,
+    order: std::collections::VecDeque<String>,
+}
+
+impl Serialize for SeenResults {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(
+            self.order
+                .iter()
+                .filter_map(|key| self.entries.get(key).map(|value| (key, value))),
+        )
+    }
+}
+
+impl<'de> Deserialize<'de> for SeenResults {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct SeenVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for SeenVisitor {
+            type Value = SeenResults;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a map of seen session results")
+            }
+
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                mut map: M,
+            ) -> Result<Self::Value, M::Error> {
+                let cap = map.size_hint().unwrap_or(0);
+                let mut entries = std::collections::HashMap::with_capacity(cap);
+                let mut order = std::collections::VecDeque::with_capacity(cap);
+                while let Some((key, value)) = map.next_entry::<String, SessionResult>()? {
+                    if entries.insert(key.clone(), value).is_some()
+                        && let Some(pos) = order.iter().position(|existing| existing == &key)
+                    {
+                        order.remove(pos);
+                    }
+                    order.push_back(key);
+                }
+                Ok(SeenResults { entries, order })
+            }
+        }
+
+        deserializer.deserialize_map(SeenVisitor)
+    }
+}
 
 impl SeenResults {
     pub(crate) const FILE_NAME: &'static str = "seen-results.json";
@@ -291,7 +341,7 @@ impl SeenResults {
     }
 
     pub(crate) fn contains(&self, scope: &Scope, thread: &str, result: &SessionResult) -> bool {
-        self.0
+        self.entries
             .get(&Self::key(scope, thread))
             .is_some_and(|seen| seen.turn == result.turn || seen.completed_at > result.completed_at)
     }
@@ -300,24 +350,23 @@ impl SeenResults {
         if self.contains(scope, thread, result) {
             return false;
         }
-        self.0.insert(Self::key(scope, thread), result.clone());
+        let key = Self::key(scope, thread);
+        if self.entries.insert(key.clone(), result.clone()).is_some()
+            && let Some(pos) = self.order.iter().position(|existing| existing == &key)
+        {
+            self.order.remove(pos);
+        }
+        self.order.push_back(key);
         self.cap_growth();
         true
     }
 
     fn cap_growth(&mut self) {
-        if self.0.len() <= Self::MAX_ENTRIES {
-            return;
-        }
-        let excess = self.0.len() - Self::MAX_ENTRIES;
-        let mut by_age: Vec<(i64, String)> = self
-            .0
-            .iter()
-            .map(|(key, result)| (result.completed_at, key.clone()))
-            .collect();
-        by_age.select_nth_unstable(excess);
-        for (_, key) in by_age.into_iter().take(excess) {
-            self.0.remove(&key);
+        while self.entries.len() > Self::MAX_ENTRIES {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
         }
     }
 }
@@ -570,7 +619,7 @@ mod tests {
     }
 
     #[test]
-    fn seen_results_evicts_oldest_entries_beyond_cap() {
+    fn seen_results_evicts_least_recently_viewed_and_retains_older_newly_viewed_entries() {
         let scope = Scope {
             project: "/work".into(),
             route: Route::codex_api("provider/one".into()),
@@ -579,24 +628,44 @@ mod tests {
         for i in 0..(SeenResults::MAX_ENTRIES + 25) {
             let result = SessionResult {
                 turn: format!("turn-{i}"),
-                completed_at: i as i64,
+                completed_at: 1000 + i as i64,
                 outcome: SessionOutcome::Completed,
             };
             assert!(seen.record(&scope, &format!("thread-{i}"), &result));
         }
-        assert_eq!(seen.0.len(), SeenResults::MAX_ENTRIES);
-        let oldest = SessionResult {
+        assert_eq!(seen.entries.len(), SeenResults::MAX_ENTRIES);
+        let evicted = SessionResult {
             turn: "turn-0".into(),
-            completed_at: 0,
+            completed_at: 1000,
             outcome: SessionOutcome::Completed,
         };
         let newest = SessionResult {
             turn: format!("turn-{}", SeenResults::MAX_ENTRIES + 24),
-            completed_at: (SeenResults::MAX_ENTRIES + 24) as i64,
+            completed_at: 1000 + (SeenResults::MAX_ENTRIES + 24) as i64,
             outcome: SessionOutcome::Completed,
         };
-        assert!(!seen.contains(&scope, "thread-0", &oldest));
+        assert!(!seen.contains(&scope, "thread-0", &evicted));
         assert!(seen.contains(
+            &scope,
+            &format!("thread-{}", SeenResults::MAX_ENTRIES + 24),
+            &newest,
+        ));
+
+        // Viewing an older completed thread when full must keep it acknowledged
+        // immediately and after a JSON round-trip.
+        let older = SessionResult {
+            turn: "ancient-turn".into(),
+            completed_at: 5,
+            outcome: SessionOutcome::Failed,
+        };
+        assert!(seen.record(&scope, "ancient-thread", &older));
+        assert_eq!(seen.entries.len(), SeenResults::MAX_ENTRIES);
+        assert!(seen.contains(&scope, "ancient-thread", &older));
+
+        let raw = serde_json::to_string(&seen).unwrap();
+        let reloaded: SeenResults = serde_json::from_str(&raw).unwrap();
+        assert!(reloaded.contains(&scope, "ancient-thread", &older));
+        assert!(reloaded.contains(
             &scope,
             &format!("thread-{}", SeenResults::MAX_ENTRIES + 24),
             &newest,
