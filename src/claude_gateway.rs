@@ -422,15 +422,9 @@ async fn infer_translated(
             context.vendor.key, context.upstream_model
         );
     }
-    context.adapt.apply_known(
-        context.vendor.key.as_str(),
-        context.upstream_model,
-        &mut canonical,
-    );
-
     let upstream = match context.vendor.wire {
         Wire::Responses => {
-            context.vendor.add_cache_hints(&mut canonical);
+            prepare_responses_canonical(&context, &mut canonical);
             responses_upstream(client, &context, canonical).await
         }
         Wire::ChatCompletions => {
@@ -467,6 +461,18 @@ async fn infer_translated(
     } else {
         collect_message(stream, &requested_model, &context.secrets).await
     }
+}
+
+/// Finalize a canonical Responses payload before sending: add vendor cache hints
+/// first, then apply learned adaptations so a learned `cache_control` drop strips
+/// the newly inserted hint on subsequent turns.
+fn prepare_responses_canonical(context: &Translation<'_>, canonical: &mut Value) {
+    context.vendor.add_cache_hints(canonical);
+    context.adapt.apply_known(
+        context.vendor.key.as_str(),
+        context.upstream_model,
+        canonical,
+    );
 }
 
 /// Send the canonical Responses request to a Responses-wire vendor.
@@ -2375,5 +2381,39 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
         server.abort();
+    }
+
+    #[test]
+    fn responses_wire_applies_learned_cache_control_drop_after_cache_hints() {
+        let mut vendor = vendor_at("https://openrouter.ai", Wire::Responses);
+        vendor.base_url = Url::parse("https://openrouter.ai/api/v1").unwrap();
+        let key = SecretKey::new("sk-vendor-key".to_owned());
+        let secrets = Arc::new(vec!["sk-vendor-key".to_owned()]);
+        let adapt = crate::adapt::Memory::default();
+        let ctx = Translation {
+            vendor: &vendor,
+            key: &key,
+            incoming: None,
+            upstream_model: "upstream-model",
+            requested_model: "vendor/upstream-model",
+            secrets,
+            adapt: &adapt,
+            reasoning: reasoning(),
+        };
+
+        // Before learning the rule, OpenRouter cache hints are added.
+        let mut first = json!({"model": "upstream-model", "input": []});
+        prepare_responses_canonical(&ctx, &mut first);
+        assert!(first.get("cache_control").is_some());
+
+        // After learning `Drop("cache_control")`, cache hints are stripped before send.
+        adapt.learn(
+            "vendor",
+            "upstream-model",
+            crate::adapt::Action::Drop("cache_control"),
+        );
+        let mut second = json!({"model": "upstream-model", "input": []});
+        prepare_responses_canonical(&ctx, &mut second);
+        assert!(second.get("cache_control").is_none());
     }
 }
