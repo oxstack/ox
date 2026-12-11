@@ -1,0 +1,295 @@
+//! A retired second engine's conversations join the primary's ledger, so the
+//! release that replaced both serves them alone.
+//!
+//! The primary does this before its engine opens the ledger, with the second
+//! engine stopped. Every step can run again: after a crash, the next start
+//! repeats the takeover from where it stopped.
+use crate::durable::Ledger;
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
+
+pub(crate) const SECONDARY: &str = "session-generations/secondary";
+/// The last retired engine's directory, kept for diagnosis. Its records are in
+/// the primary's ledger.
+const ABSORBED: &str = "session-generations/absorbed";
+pub(super) const SELECTION: &str = "session-generation.json";
+const OWNERS: &str = "session-owners-v1";
+
+/// Merge the stopped engine's state in `other` into the primary's `state`.
+/// `WouldBlock` when that engine holds work another host waits on.
+pub(crate) fn merge(state: &Path, other: &Path) -> io::Result<()> {
+    if !other.join(crate::durable::LEDGER).exists() {
+        return Ok(());
+    }
+    let theirs = Ledger::open(other)?;
+    let mut ours = Ledger::open(state)?;
+    let mut merged = ours.data.clone();
+    merged.absorb(theirs.data).map_err(|why| {
+        io::Error::new(
+            io::ErrorKind::WouldBlock,
+            format!("The other host release cannot retire yet: {why}"),
+        )
+    })?;
+    ours.change(|data| *data = merged)?;
+    for dir in ["action-receipts-v1", "handoff-exports"] {
+        copy_missing(&other.join(dir), &state.join(dir))?;
+    }
+    let mut worktrees = crate::worktrees::load(state);
+    let before = worktrees.len();
+    worktrees.extend(crate::worktrees::load(other));
+    if worktrees.len() != before {
+        crate::worktrees::save(state, &worktrees);
+    }
+    merge_moves(state, other)
+}
+
+/// Retire the merged directory and the routing records that pointed into it.
+/// The records go before the selection: without a selection every conversation
+/// belongs to the primary, and a later second engine must not find them.
+pub(crate) fn finish(state: &Path) -> io::Result<()> {
+    let other = state.join(SECONDARY);
+    if other.exists() {
+        let absorbed = state.join(ABSORBED);
+        match fs::remove_dir_all(&absorbed) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => (),
+        }
+        fs::rename(&other, &absorbed)?;
+    }
+    clear_owners(state)?;
+    for file in [
+        SELECTION,
+        "release-deadline-secondary.json",
+        "finish-generation-update.json",
+    ] {
+        match fs::remove_file(state.join(file)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => (),
+        }
+    }
+    fs::File::open(state)?.sync_all()
+}
+
+pub(super) fn clear_owners(state: &Path) -> io::Result<()> {
+    let owners = state.join(OWNERS);
+    let entries = match fs::read_dir(&owners) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    for entry in entries {
+        let path = entry?.path();
+        if path.is_file() {
+            fs::remove_file(path)?;
+        }
+    }
+    fs::File::open(&owners)?.sync_all()
+}
+
+/// Receipts and handoff exports are one file per key; a key never changes owner.
+fn copy_missing(from: &Path, to: &Path) -> io::Result<()> {
+    let entries = match fs::read_dir(from) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    ox_host_service::private_directory(to)?;
+    for entry in entries {
+        let entry = entry?;
+        let target: PathBuf = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_missing(&entry.path(), &target)?;
+            continue;
+        }
+        if target.exists() {
+            continue;
+        }
+        let mut copy = tempfile::NamedTempFile::new_in(to)?;
+        io::copy(&mut fs::File::open(entry.path())?, copy.as_file_mut())?;
+        copy.as_file().sync_all()?;
+        match copy.persist_noclobber(&target) {
+            Ok(_) => (),
+            Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => (),
+            Err(e) => return Err(e.error),
+        }
+    }
+    fs::File::open(to)?.sync_all()
+}
+
+/// Session moves are keyed by operation. Unread fields stay as written.
+fn merge_moves(state: &Path, other: &Path) -> io::Result<()> {
+    const FILE: &str = "session-moves-v1.json";
+    let read = |dir: &Path| -> io::Result<Option<serde_json::Value>> {
+        match fs::File::open(dir.join(FILE)) {
+            Ok(f) => Ok(Some(serde_json::from_reader(io::BufReader::new(f))?)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    };
+    let Some(theirs) = read(other)? else {
+        return Ok(());
+    };
+    let merged = match read(state)? {
+        None => theirs,
+        Some(mut ours) => {
+            if ours.get("host") != theirs.get("host") {
+                return Err(io::Error::other(
+                    "The other host release recorded moves for another host",
+                ));
+            }
+            let (Some(mine), Some(more)) = (
+                ours.get_mut("moves").and_then(|m| m.as_object_mut()),
+                theirs.get("moves").and_then(|m| m.as_object()),
+            ) else {
+                return Err(io::Error::other("Unreadable session move ledger"));
+            };
+            let before = mine.len();
+            for (id, record) in more {
+                mine.entry(id.clone()).or_insert_with(|| record.clone());
+            }
+            if mine.len() == before {
+                return Ok(());
+            }
+            ours
+        }
+    };
+    let mut file = tempfile::NamedTempFile::new_in(state)?;
+    serde_json::to_writer(file.as_file_mut(), &merged)?;
+    file.as_file().sync_all()?;
+    file.persist(state.join(FILE)).map_err(|e| e.error)?;
+    fs::File::open(state)?.sync_all()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn scope(project: &str) -> Value {
+        json!({"project": project, "route": ox_desk_core::runtime::Route::CODEX_SUBSCRIPTION})
+    }
+    fn session(id: &str) -> Value {
+        json!({"id": id, "title": id, "parent": null, "updated_at": 1, "active": false})
+    }
+    fn ledger(dir: &Path, data: Value) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join(crate::durable::LEDGER), data.to_string()).unwrap();
+    }
+    fn sessions(state: &Path) -> Vec<(String, Vec<String>)> {
+        let ledger = Ledger::open(state).unwrap();
+        let mut found: Vec<_> = serde_json::to_value(&ledger.data).unwrap()["scopes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| {
+                (
+                    s["scope"]["project"].as_str().unwrap().to_owned(),
+                    s["sessions"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|r| r["id"].as_str().unwrap().to_owned())
+                        .collect(),
+                )
+            })
+            .collect();
+        found.sort();
+        found
+    }
+
+    #[test]
+    fn a_retired_engines_conversations_join_the_primary_once() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path();
+        let other = state.join(SECONDARY);
+        ledger(
+            state,
+            json!({"scopes": [{"scope": scope("/a"), "sessions": [session("p1")], "pending": []}],
+                   "reserved": 4096}),
+        );
+        ledger(
+            &other,
+            json!({"scopes": [
+                       {"scope": scope("/a"), "sessions": [session("g1")], "pending": ["t"]},
+                       {"scope": scope("/b"), "sessions": [session("g2")], "pending": []}],
+                   "grants": [{"scope": scope("/b"), "session": "g2", "granted_at": 5}],
+                   "worker_notices": {"next": 3, "pending": [{"id": 2, "scope": scope("/b"),
+                       "session": "g2", "job": 77, "status": "done", "text": "finished",
+                       "submitted": false, "announced": false}]},
+                   "reserved": 8192}),
+        );
+        fs::create_dir_all(other.join("action-receipts-v1")).unwrap();
+        fs::write(other.join("action-receipts-v1/abc"), "receipt").unwrap();
+        fs::write(
+            other.join("session-moves-v1.json"),
+            json!({"host": uuid::Uuid::nil(), "moves": {"m": {"kept": true}}}).to_string(),
+        )
+        .unwrap();
+        for _ in 0..2 {
+            // A crash after the merge repeats it on the next start.
+            merge(state, &other).unwrap();
+        }
+        assert_eq!(
+            sessions(state),
+            vec![
+                ("/a".into(), vec!["g1".into(), "p1".into()]),
+                ("/b".into(), vec!["g2".into()]),
+            ]
+        );
+        let data = serde_json::to_value(&Ledger::open(state).unwrap().data).unwrap();
+        assert_eq!(data["grants"].as_array().unwrap().len(), 1);
+        let pending = data["worker_notices"]["pending"].as_array().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0]["job"], 77);
+        assert!(
+            data["worker_notices"]["next"].as_u64().unwrap() > pending[0]["id"].as_u64().unwrap()
+        );
+        assert_eq!(
+            fs::read_to_string(state.join("action-receipts-v1/abc")).unwrap(),
+            "receipt"
+        );
+        let moves: Value =
+            serde_json::from_slice(&fs::read(state.join("session-moves-v1.json")).unwrap())
+                .unwrap();
+        assert_eq!(moves["moves"]["m"], json!({"kept": true}));
+
+        // The records and the selection go; the directory is kept aside.
+        let owners = crate::rolling::ownership::Ownership::open(state).unwrap();
+        owners
+            .bind(
+                &serde_json::from_value(scope("/b")).unwrap(),
+                "native",
+                "g2",
+                crate::rolling::ownership::Slot::Secondary,
+            )
+            .unwrap();
+        fs::write(state.join(SELECTION), "{}").unwrap();
+        finish(state).unwrap();
+        assert!(!other.exists());
+        assert!(state.join(ABSORBED).join(crate::durable::LEDGER).exists());
+        assert!(!state.join(SELECTION).exists());
+        assert_eq!(owners.thread_owner("g2").unwrap(), None);
+        // A crash after the move finishes the same way.
+        finish(state).unwrap();
+        merge(state, &other).unwrap();
+    }
+
+    #[test]
+    fn an_engine_with_a_linked_worker_is_not_taken_over() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path();
+        let other = state.join(SECONDARY);
+        ledger(state, json!({"scopes": [], "reserved": 0}));
+        ledger(
+            &other,
+            json!({"scopes": [{"scope": scope("/b"), "sessions": [session("g2")], "pending": []}],
+                   "worker_notices": {"linked": [{"id": 1, "job": 9, "status": "done", "preview": ""}]},
+                   "reserved": 0}),
+        );
+        let error = merge(state, &other).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert!(sessions(state).is_empty());
+    }
+}

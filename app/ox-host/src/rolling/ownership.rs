@@ -19,7 +19,12 @@ pub enum Target<'a> {
     Conversation(&'a str),
     Approval(&'a RequestId),
     Draft,
+    /// Shown in the scope detail of the engine where new conversations start.
     Scope,
+    /// A session move, held by the engine whose move ledger lists it.
+    Move(&'a str),
+    /// Only the host itself sends it.
+    Host,
 }
 
 pub fn target(action: &Action) -> Target<'_> {
@@ -60,24 +65,35 @@ pub fn target(action: &Action) -> Target<'_> {
         | TerminalText(id, _) => id.as_deref().map_or(Target::Draft, Target::Conversation),
         NewDraft | SetNextAccess(_) => Target::Draft,
         PaletteSearch(_) | PaletteMore | SearchThreads(_) | MoreThreads | DismissNotice
-        | ReadAccountLimits | InjectHandoff(..) | CancelMove(_) | CheckMove(_) | RetryMove(_) => {
-            Target::Scope
+        | ReadAccountLimits => Target::Scope,
+        CancelMove(operation) | CheckMove(operation) | RetryMove(operation) => {
+            Target::Move(operation)
         }
+        InjectHandoff(..) => Target::Host,
     }
 }
 
 pub struct Ownership {
     directory: PathBuf,
+    selection: PathBuf,
 }
 
 impl Ownership {
     pub fn open(state: &Path) -> io::Result<Self> {
         let directory = state.join("session-owners-v1");
         ox_host_service::private_directory(&directory)?;
-        Ok(Self { directory })
+        Ok(Self {
+            directory,
+            selection: state.join(super::absorb::SELECTION),
+        })
     }
 
     pub fn ensure_writer(&self, scope: &Scope, thread: &str, slot: Slot) -> io::Result<()> {
+        // Without a second engine every conversation is the primary's, and a new
+        // second engine starts only conversations routed to it.
+        if slot == Slot::Primary && !self.selection.exists() {
+            return Ok(());
+        }
         if self.bind(scope, "native", thread, slot)? != slot {
             return Err(io::Error::other(
                 "The conversation is active on another OX host release",

@@ -147,6 +147,11 @@ fn signal(pid: libc::pid_t, signal: libc::c_int) -> io::Result<()> {
 /// Whether a process has exited. A zombie has exited: its parent just has not
 /// reaped it yet.
 fn exited(pid: libc::pid_t) -> bool {
+    // A second engine is this process's child. After an in-place update nothing
+    // else waits for it, and on macOS a zombie still answers `kill(pid, 0)`.
+    if unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) } == pid {
+        return true;
+    }
     if unsafe { libc::kill(pid, 0) } != 0 {
         return io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
     }

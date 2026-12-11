@@ -125,23 +125,11 @@ pub fn start(
         .spawn(move || {
             let controller = UPDATES.get().unwrap();
             let (initial, prefs) = controller.current();
-            if !prefs.scheduled
-                && !paths
-                    .state_dir
-                    .join("finish-generation-update.json")
-                    .exists()
-            {
+            if !prefs.scheduled {
                 controller.wait(initial, Duration::from_secs(60));
             }
             loop {
                 let (rev, prefs, immediate) = controller.current_request();
-                if let Some(pool) = &install.pool
-                    && let Err(e) = pool.finish_forced_update()
-                {
-                    controller.message(rev, format!("Could not finish the requested update: {e}"));
-                    controller.wait(rev, Duration::from_secs(15));
-                    continue;
-                }
                 let mut delay = Duration::from_secs(1800);
                 if prefs.scheduled || (prefs.mode != Mode::Manual && install.background_allowed()) {
                     match check(controller, &install, &paths, rev, prefs, immediate, &tx) {
@@ -215,21 +203,8 @@ fn check(
         serde_json::from_slice(&out.stdout)?
     };
     if pending.is_none() && !already_switched {
-        if let Some(pool) = pool
-            && (prefs.mode == Mode::Automatic || prefs.scheduled)
-            && !pool.converge(
-                &running,
-                crate::handover::version(),
-                immediate,
-                prefs.mode == Mode::Automatic,
-            )?
-        {
-            controller.message(
-                rev,
-                "Waiting for older conversations to finish on the other host release".into(),
-            );
-            return Ok(CheckOutcome::RetrySoon);
-        }
+        // A second engine that only finishes older work retires on its own
+        // (`Pool::watch`), whatever the update preferences.
         controller.finish(rev, "Up to date", || Ok(()))?;
         return Ok(CheckOutcome::Done);
     }
@@ -273,7 +248,9 @@ fn check(
             match (pool, reserve(paths)) {
                 (_, Ok(IdleProbe::Reserved(socket))) => Some(socket),
                 (Some(pool), Ok(IdleProbe::Busy(_))) => {
-                    if let Err(e) = pool.stage(&target, &version, retire_by, rev, automatic) {
+                    if let Err(e) =
+                        pool.stage(&target, &version, retire_by, rev, automatic, immediate)
+                    {
                         ox_host_service::errlog::record(&format!(
                             "Could not serve new conversations on {version}: {e}"
                         ));
@@ -289,8 +266,9 @@ fn check(
                     Some(socket)
                 }
                 Ok(IdleProbe::Busy(reason)) => {
-                    let staged =
-                        pool.map(|pool| pool.stage(&target, &version, retire_by, rev, automatic));
+                    let staged = pool.map(|pool| {
+                        pool.stage(&target, &version, retire_by, rev, automatic, immediate)
+                    });
                     error_retry = IDLE_POLL_BASE;
                     let status = match (staged, reason) {
                         (Some(Ok(Staged::Serving)), Some(detail)) => format!(

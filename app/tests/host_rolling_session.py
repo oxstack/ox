@@ -148,7 +148,9 @@ def run(root, before, after, ox, claude, third=None):
             deadline = time.monotonic() + 15
             state_dir = Path(env["OX_HOST_STATE_DIR"])
             selection = state_dir / "session-generation.json"
-            while not selection.exists():
+            # The selection is written before the bridge follows it, so wait
+            # for the host to report it.
+            while "New conversations use" not in command("status"):
                 assert time.monotonic() < deadline, command("status")
                 time.sleep(0.05)
             previous_launches = len(launched(launches))
@@ -280,19 +282,65 @@ def run(root, before, after, ox, claude, third=None):
                         )
                         release_second.set()
                         finish(third_client, scope)
-                        command("when-idle")
-                        until = time.monotonic() + 30
-                        while (
-                            Path(json.loads(selection.read_text())["generation"])
-                            != latest.parent.parent
-                        ):
-                            assert time.monotonic() < until, command("status")
-                            time.sleep(0.05)
                     finally:
                         third_client.close()
+                    # Once both engines are idle, the second one retires and the
+                    # primary takes its conversations over when it restarts.
+                    until = time.monotonic() + 60
+                    while selection.exists():
+                        assert time.monotonic() < until, command("status")
+                        time.sleep(0.1)
+                    while True:
+                        try:
+                            sole, _ = hello(endpoint)
+                            break
+                        except (
+                            FileNotFoundError,
+                            ConnectionResetError,
+                            ConnectionRefusedError,
+                        ):
+                            assert time.monotonic() < until
+                            time.sleep(0.05)
+                    try:
+                        assert Path(f"/proc/{primary.pid}/exe").resolve() == latest
+                        assert not (state_dir / "session-generations/secondary").exists()
+                        assert not any((state_dir / "session-owners-v1").iterdir())
+                        assert not [
+                            p
+                            for p in Path(f"/proc/{primary.pid}/task").iterdir()
+                            for child in (p / "children").read_text().split()
+                            if Path(f"/proc/{child}/exe").resolve().name == "ox-host"
+                        ], "the second engine is still running"
+                        ids = {row["id"] for row in ready(sole, scope)["sessions"]}
+                        assert {first_id, response["thread"]} <= ids, ids
+                        # The retried start is answered from the absorbed receipt.
+                        sole.act(
+                            scope,
+                            "second",
+                            {"send_text": [None, "SECOND-RELEASE start immediately"]},
+                        )
+                        replay = sole.until(
+                            lambda f: (
+                                f.get("id") == "second"
+                                and f["type"] in ("opened", "error")
+                            )
+                        )
+                        assert replay.get("thread") == response["thread"], replay
+                        start_count = len(launched(launches))
+                        sole.act(
+                            scope,
+                            "after",
+                            {"send_text": [response["thread"], "AFTER-RETIREMENT reply"]},
+                        )
+                        finish(sole, scope)
+                        assert launcher_pids(launches, start_count) == [primary.pid], (
+                            launches.read_text()
+                        )
+                    finally:
+                        sole.close()
                     assert len(deliveries) == 1, deliveries
                     print(
-                        "The new turn survived the primary update and retry, with both conversations visible",
+                        "The second engine retired into the primary, which continues its conversation",
                         flush=True,
                     )
                 finally:
@@ -403,14 +451,17 @@ def run_codex(root, before, after, ox, codex):
             (store / "previous").symlink_to(old.parent.parent)
             (store / "selected").symlink_to(new.parent.parent)
             (store / "selected").replace(store / "current")
-            subprocess.check_output(
-                [old, "update", "--socket", env["OX_HOST_SOCKET"],
-                 "--state-dir", env["OX_HOST_STATE_DIR"], "when-idle"],
-                env=env, text=True, timeout=10,
-            )
+            def update(command):
+                return subprocess.check_output(
+                    [old, "update", "--socket", env["OX_HOST_SOCKET"],
+                     "--state-dir", env["OX_HOST_STATE_DIR"], command],
+                    env=env, text=True, timeout=10,
+                )
+
+            update("when-idle")
             selection = Path(env["OX_HOST_STATE_DIR"]) / "session-generation.json"
             deadline = time.monotonic() + 15
-            while not selection.exists():
+            while "New conversations use" not in update("status"):
                 assert time.monotonic() < deadline, "The new release was never staged"
                 time.sleep(0.05)
             phone, successor = hello(env["OX_HOST_SOCKET"])
@@ -462,7 +513,19 @@ def run_codex(root, before, after, ox, codex):
             )
             assert replay.get("thread") == opened["thread"], replay
             assert prompts.count(second) == 1, prompts
-            print("Codex finished the first turn on the old release, then both conversations stayed reachable", flush=True)
+            # The second engine was idle when the primary restarted on its release,
+            # so the primary took its conversations over before serving.
+            assert not selection.exists(), selection.read_text()
+            follow_up = len(launched(launches))
+            again.act(scope, "follow", {"send_text": [opened["thread"], "AFTER-RETIREMENT"]})
+            again.until(
+                lambda f: (n := change(f, "notification"))
+                and n["thread"] == opened["thread"]
+                and n["event"] == "finished"
+            )
+            assert set(launcher_pids(launches, follow_up)) <= {primary.pid}, launches.read_text()
+            assert "AFTER-RETIREMENT" in prompts, prompts
+            print("Codex finished the first turn on the old release, then the primary took the second conversation over", flush=True)
 
 
 if __name__ == "__main__":

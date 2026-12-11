@@ -6,7 +6,7 @@ use super::{
     ownership::{Ownership, Slot},
 };
 use ox_desk_core::{
-    host_protocol::{self as wire, Client, FleetSummary, Scope, Server},
+    host_protocol::{self as wire, Client, FleetSummary, Scope, ScopeState, Server},
     origin::ExternalCaller,
     runtime::{Route, Runtime},
 };
@@ -33,6 +33,8 @@ fn pool(state: &Path, selected: Option<Backend>) -> Arc<Pool> {
         public: state.join("public.sock"),
         ranges: Default::default(),
         switching: Default::default(),
+        draining: Default::default(),
+        resumable: Default::default(),
     })
 }
 
@@ -43,6 +45,7 @@ fn backend(socket: &Path, admission: Slot) -> Backend {
         primary_at_selection: "/store/release-local".into(),
         admission,
         socket: socket.into(),
+        absorb: false,
         extra: Default::default(),
     }
 }
@@ -222,7 +225,11 @@ fn a_client_the_selected_release_refuses_is_served_by_the_primary_alone() {
 #[test]
 fn work_of_the_other_release_is_refused_rather_than_sent_to_the_primary() {
     let root = tempfile::tempdir().unwrap();
-    let pool = pool(root.path(), None);
+    // The selected engine does not answer, so this connection has the primary alone.
+    let pool = pool(
+        root.path(),
+        Some(backend(&root.path().join("gone.sock"), Slot::Secondary)),
+    );
     let scope = scope(root.path());
     pool.owners
         .bind(&scope, "native", "elsewhere", Slot::Secondary)
@@ -230,7 +237,7 @@ fn work_of_the_other_release_is_refused_rather_than_sent_to_the_primary() {
     pool.owners
         .bind_gateway(&caller(root.path()), Slot::Secondary)
         .unwrap();
-    let mut c = connect(pool);
+    let mut c = connect(pool.clone());
     send(
         &mut c.public,
         &json!({"type": "hello", "version": wire::VERSION}),
@@ -279,6 +286,18 @@ fn work_of_the_other_release_is_refused_rather_than_sent_to_the_primary() {
     // The connection stays open for the primary's own work.
     send(&mut c.public, &json!({"type": "list_processes", "id": "p"}));
     assert_eq!(line(&mut c.local)["type"], "list_processes");
+    // Once no second engine is selected, its old records route nothing.
+    *pool.selected.lock().unwrap() = None;
+    send(
+        &mut c.public,
+        &serde_json::to_value(Client::MessageSession {
+            id: "again".into(),
+            thread: "elsewhere".into(),
+            text: "hello".into(),
+        })
+        .unwrap(),
+    );
+    assert_eq!(line(&mut c.local)["id"], "again");
 }
 
 #[test]
@@ -406,6 +425,10 @@ fn ownership_is_decided_once_and_found_by_thread_alone() {
     // A second opening, as after a restart or by the other engine, reads the same.
     let again = Ownership::open(root.path()).unwrap();
     assert_eq!(again.thread_owner("t").unwrap(), Some(Slot::Secondary));
+    // Without a second engine the primary writes no records at all.
+    assert!(again.ensure_writer(&scope, "u", Slot::Primary).is_ok());
+    assert_eq!(again.thread_owner("u").unwrap(), None);
+    std::fs::write(root.path().join("session-generation.json"), "{}").unwrap();
     assert!(again.ensure_writer(&scope, "t", Slot::Primary).is_err());
     assert_eq!(again.thread_owner("unknown").unwrap(), None);
     let gateway = caller(root.path());
@@ -417,5 +440,407 @@ fn ownership_is_decided_once_and_found_by_thread_alone() {
     assert_eq!(
         owners.bind_gateway(&gateway, Slot::Secondary).unwrap(),
         Slot::Primary
+    );
+}
+
+/// A client both engines accept, with the selected engine reachable at `socket`.
+fn merged(pool: Arc<Pool>) -> Connection {
+    let mut c = connect(pool);
+    send(
+        &mut c.public,
+        &json!({"type": "hello", "version": wire::VERSION}),
+    );
+    assert_eq!(line(&mut c.local)["type"], "hello");
+    send(&mut c.local_writer, &hello());
+    assert_eq!(line(&mut c.reader)["type"], "hello");
+    c
+}
+
+fn act(id: &str, scope: &Scope, action: ox_desk_core::actions::Action) -> Value {
+    serde_json::to_value(Client::Act {
+        id: id.into(),
+        scope: scope.clone(),
+        action,
+        approval: None,
+    })
+    .unwrap()
+}
+
+#[test]
+fn handoffs_moves_and_the_palette_go_to_the_engine_that_holds_them() {
+    use ox_desk_core::actions::Action;
+    let root = tempfile::tempdir().unwrap();
+    let socket = root.path().join("new.sock");
+    let remote = engine(UnixListener::bind(&socket).unwrap(), hello());
+    let pool = pool(root.path(), Some(backend(&socket, Slot::Secondary)));
+    let scope = scope(root.path());
+    pool.owners
+        .bind(&scope, "native", "new-thread", Slot::Secondary)
+        .unwrap();
+    pool.owners
+        .bind(&scope, "native", "old-thread", Slot::Primary)
+        .unwrap();
+    let secondary = root.path().join("session-generations/secondary");
+    let transfer = uuid::Uuid::new_v4();
+    std::fs::create_dir_all(secondary.join("handoff-exports")).unwrap();
+    std::fs::write(
+        secondary.join(format!("handoff-exports/{transfer}.json")),
+        "{}",
+    )
+    .unwrap();
+    std::fs::write(
+        secondary.join("session-moves-v1.json"),
+        json!({"host": uuid::Uuid::nil(), "moves": {"move-new": {}}}).to_string(),
+    )
+    .unwrap();
+    pool.owners
+        .bind(&scope, "handoff", "received", Slot::Secondary)
+        .unwrap();
+    let mut c = merged(pool);
+    let next_remote = || remote.recv_timeout(Duration::from_secs(10)).unwrap().0;
+    let prepare = |source: &str| {
+        serde_json::to_value(Client::PrepareRemoteHandoff {
+            id: format!("prepare-{source}"),
+            scope: scope.clone(),
+            start: ox_desk_core::handoff::HandoffStart {
+                host: None,
+                source: source.into(),
+                runtime: Runtime::Codex,
+                model: None,
+                mode: Default::default(),
+                request: "continue".into(),
+                yolo_confirmed: false,
+            },
+            target_host: "studio".into(),
+            window: None,
+        })
+        .unwrap()
+    };
+    send(&mut c.public, &prepare("new-thread"));
+    assert_eq!(next_remote()["id"], "prepare-new-thread");
+    send(&mut c.public, &prepare("old-thread"));
+    assert_eq!(line(&mut c.local)["id"], "prepare-old-thread");
+    let page = |id: &str, transfer: String| {
+        serde_json::to_value(Client::ReadHandoffPage {
+            id: id.into(),
+            broker: None,
+            source_host: "laptop".into(),
+            target_host: "studio".into(),
+            scope: scope.clone(),
+            transfer,
+            page: wire::HandoffPage {
+                ancestor: None,
+                item: None,
+                after: None,
+                limit: None,
+            },
+        })
+        .unwrap()
+    };
+    send(&mut c.public, &page("page-new", transfer.to_string()));
+    assert_eq!(next_remote()["id"], "page-new");
+    send(
+        &mut c.public,
+        &page("page-old", uuid::Uuid::new_v4().to_string()),
+    );
+    assert_eq!(line(&mut c.local)["id"], "page-old");
+    send(
+        &mut c.public,
+        &serde_json::to_value(Client::InspectHandoffTarget {
+            id: "received".into(),
+            scope: scope.clone(),
+        })
+        .unwrap(),
+    );
+    assert_eq!(next_remote()["id"], "received");
+    send(
+        &mut c.public,
+        &act("check-new", &scope, Action::CheckMove("move-new".into())),
+    );
+    assert_eq!(next_remote()["id"], "check-new");
+    send(
+        &mut c.public,
+        &act("cancel-old", &scope, Action::CancelMove("move-old".into())),
+    );
+    assert_eq!(line(&mut c.local)["id"], "cancel-old");
+    // The palette shows in the scope detail of the engine that starts new
+    // conversations, so its search runs there.
+    send(
+        &mut c.public,
+        &act("palette", &scope, Action::PaletteSearch("model".into())),
+    );
+    assert_eq!(next_remote()["id"], "palette");
+}
+
+#[test]
+fn the_second_engine_can_restart_without_closing_a_merged_connection() {
+    use ox_desk_core::actions::Action;
+    let root = tempfile::tempdir().unwrap();
+    let socket = root.path().join("new.sock");
+    let remote = engine(UnixListener::bind(&socket).unwrap(), hello());
+    let pool = pool(root.path(), Some(backend(&socket, Slot::Secondary)));
+    let scope = scope(root.path());
+    pool.owners
+        .bind(&scope, "native", "new-thread", Slot::Secondary)
+        .unwrap();
+    let mut c = merged(pool);
+    send(
+        &mut c.public,
+        &json!({"type": "surface", "surface": "desktop"}),
+    );
+    let (_, writer) = remote.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(line(&mut c.local)["type"], "surface");
+    // The engine's connection drops, as when the process exits.
+    writer.shutdown(std::net::Shutdown::Both).unwrap();
+    thread::sleep(Duration::from_millis(200));
+    send(
+        &mut c.public,
+        &act(
+            "send",
+            &scope,
+            Action::SendText(Some("new-thread".into()), "hi".into()),
+        ),
+    );
+    let reply = line(&mut c.reader);
+    assert_eq!(
+        (reply["type"].as_str(), reply["id"].as_str()),
+        (Some("error"), Some("send"))
+    );
+    assert!(reply["message"].as_str().unwrap().contains("reconnecting"));
+    // The connection greets the engine again and tells it what this client is.
+    let (again, _) = remote.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(again["type"], "surface");
+    send(
+        &mut c.public,
+        &act(
+            "retry",
+            &scope,
+            Action::SendText(Some("new-thread".into()), "hi".into()),
+        ),
+    );
+    assert_eq!(
+        remote.recv_timeout(Duration::from_secs(10)).unwrap().0["id"],
+        "retry"
+    );
+}
+
+#[test]
+fn a_request_after_a_new_selection_goes_to_the_new_engine() {
+    use ox_desk_core::actions::Action;
+    let root = tempfile::tempdir().unwrap();
+    let first = root.path().join("first.sock");
+    let second = root.path().join("second.sock");
+    let old = engine(UnixListener::bind(&first).unwrap(), hello());
+    let new = engine(UnixListener::bind(&second).unwrap(), hello());
+    let pool = pool(root.path(), Some(backend(&first, Slot::Secondary)));
+    let scope = scope(root.path());
+    let mut c = merged(pool.clone());
+    // The other engine was replaced; this connection has not heard of it yet.
+    let mut replacement = backend(&second, Slot::Secondary);
+    replacement.generation = "/store/release-newer".into();
+    *pool.selected.lock().unwrap() = Some(Arc::new(replacement));
+    send(
+        &mut c.public,
+        &act("draft", &scope, Action::SendText(None, "hi".into())),
+    );
+    assert_eq!(
+        new.recv_timeout(Duration::from_secs(10)).unwrap().0["id"],
+        "draft"
+    );
+    assert!(old.recv_timeout(Duration::from_millis(200)).is_err());
+}
+
+#[test]
+fn the_second_engines_approval_ids_keep_what_clients_read_from_them() {
+    use ox_desk_core::runtime::RequestId;
+    for native in [
+        RequestId::Text(format!("{}7", ox_desk_core::asks::YOLO_REQUEST_PREFIX)),
+        RequestId::Text("plain".into()),
+        RequestId::Number(3),
+    ] {
+        let public = super::views::public_id_for_test(&native);
+        assert_ne!(public, native);
+        assert_eq!(super::views::native_id(&public), Some(native.clone()));
+        if let RequestId::Text(text) = &native {
+            let RequestId::Text(public) = &public else {
+                panic!("text stays text")
+            };
+            assert!(public.starts_with(text.as_str()));
+        }
+    }
+}
+
+#[test]
+fn a_client_resumes_a_merged_connection_from_its_public_cursor() {
+    let root = tempfile::tempdir().unwrap();
+    let socket = root.path().join("new.sock");
+    let remote = engine(UnixListener::bind(&socket).unwrap(), hello());
+    let pool = pool(root.path(), Some(backend(&socket, Slot::Secondary)));
+    let scope = scope(root.path());
+    let cursor = |epoch: &str, seq| wire::Cursor {
+        epoch: epoch.into(),
+        seq,
+    };
+    let subscribe = |after: Option<wire::Cursor>| {
+        serde_json::to_value(Client::Subscribe {
+            scope: Some(scope.clone()),
+            after,
+            terminal: false,
+        })
+        .unwrap()
+    };
+    let snapshot = |epoch: &str| {
+        serde_json::to_value(Server::Snapshot {
+            cursor: cursor(epoch, 1),
+            scopes: vec![],
+        })
+        .unwrap()
+    };
+    let delta = |epoch: &str, seq, changes: Vec<wire::Change>| {
+        serde_json::to_value(Server::Delta {
+            cursor: cursor(epoch, seq),
+            scope: scope.clone(),
+            changes,
+        })
+        .unwrap()
+    };
+    let mut c = merged(pool.clone());
+    send(&mut c.public, &subscribe(None));
+    let (asked, mut writer) = remote.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(asked["after"].is_null());
+    assert!(line(&mut c.local)["after"].is_null());
+    send(&mut writer, &snapshot("remote"));
+    send(&mut c.local_writer, &snapshot("local"));
+    let joined = line(&mut c.reader);
+    assert_eq!(joined["type"], "snapshot");
+    let epoch = joined["cursor"]["epoch"].as_str().unwrap().to_owned();
+    send(
+        &mut writer,
+        &delta(
+            "remote",
+            2,
+            vec![wire::Change::Sessions { sessions: vec![] }],
+        ),
+    );
+    let seen = line(&mut c.reader);
+    assert_eq!(seen["cursor"], json!({"epoch": epoch, "seq": 2}));
+    drop(c);
+    // The bridge leaves its cursors with the pool once the connection is gone.
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    while pool.resumable.lock().unwrap().is_empty() {
+        assert!(std::time::Instant::now() < until);
+        thread::sleep(Duration::from_millis(20));
+    }
+    let mut c = merged(pool);
+    send(&mut c.public, &subscribe(Some(cursor(&epoch, 2))));
+    let (asked, mut writer) = remote.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(asked["after"], json!({"epoch": "remote", "seq": 2}));
+    assert_eq!(
+        line(&mut c.local)["after"],
+        json!({"epoch": "local", "seq": 1})
+    );
+    // Each engine ends its replay with an empty delta; the client gets one.
+    send(&mut writer, &delta("remote", 2, vec![]));
+    send(&mut c.local_writer, &delta("local", 1, vec![]));
+    let end = line(&mut c.reader);
+    assert_eq!(end["type"], "delta");
+    assert_eq!(end["changes"], json!([]));
+    assert_eq!(end["cursor"], json!({"epoch": epoch, "seq": 3}));
+}
+
+#[test]
+fn a_scope_detail_follows_the_engine_whose_detail_the_client_holds() {
+    let root = tempfile::tempdir().unwrap();
+    let socket = root.path().join("new.sock");
+    let remote = engine(UnixListener::bind(&socket).unwrap(), hello());
+    let pool = pool(root.path(), Some(backend(&socket, Slot::Secondary)));
+    let both = scope(&root.path().join("both"));
+    let old = scope(&root.path().join("old"));
+    let state = |scope: &Scope, detail: &str| ScopeState {
+        scope: scope.clone(),
+        connection: "ready".into(),
+        capabilities: vec![],
+        sessions: vec![],
+        asks: vec![],
+        transcripts: Default::default(),
+        detail: json!({"from": detail}),
+        synced: Default::default(),
+    };
+    let cursor = wire::Cursor {
+        epoch: "e".into(),
+        seq: 1,
+    };
+    let snapshot = |scopes| {
+        serde_json::to_value(Server::Snapshot {
+            cursor: cursor.clone(),
+            scopes,
+        })
+        .unwrap()
+    };
+    // A merge patch applies to the detail its own engine sent before.
+    let patch = |scope: &Scope, from: &str| {
+        serde_json::to_value(Server::Delta {
+            cursor: cursor.clone(),
+            scope: scope.clone(),
+            changes: vec![wire::Change::State {
+                connection: "ready".into(),
+                capabilities: vec![],
+                detail: json!({"patched": from}),
+            }],
+        })
+        .unwrap()
+    };
+    let mut c = merged(pool);
+    send(
+        &mut c.public,
+        &serde_json::to_value(Client::Subscribe {
+            scope: None,
+            after: None,
+            terminal: false,
+        })
+        .unwrap(),
+    );
+    let (_, mut writer) = remote.recv_timeout(Duration::from_secs(10)).unwrap();
+    line(&mut c.local);
+    send(&mut writer, &snapshot(vec![state(&both, "new")]));
+    send(
+        &mut c.local_writer,
+        &snapshot(vec![state(&both, "old"), state(&old, "old")]),
+    );
+    let joined: Server = serde_json::from_value(line(&mut c.reader)).unwrap();
+    let Server::Snapshot { scopes, .. } = joined else {
+        panic!("{joined:?}")
+    };
+    let detail = |s: &Scope| &scopes.iter().find(|x| x.scope == *s).unwrap().detail;
+    assert_eq!(detail(&both), &json!({"from": "new"}));
+    assert_eq!(detail(&old), &json!({"from": "old"}));
+    // Each scope's patches come from the engine whose detail the client holds,
+    // whichever engine admits new conversations.
+    send(&mut c.local_writer, &patch(&both, "old"));
+    send(&mut writer, &patch(&old, "new"));
+    send(&mut writer, &patch(&both, "new"));
+    send(&mut c.local_writer, &patch(&old, "old"));
+    let mut seen: Vec<_> = (0..2)
+        .map(|_| {
+            let frame = line(&mut c.reader);
+            (
+                frame["scope"].clone(),
+                frame["changes"][0]["detail"].clone(),
+            )
+        })
+        .collect();
+    seen.sort_by_key(|(_, detail)| detail.to_string());
+    assert_eq!(
+        seen,
+        [
+            (
+                serde_json::to_value(&both).unwrap(),
+                json!({"patched": "new"})
+            ),
+            (
+                serde_json::to_value(&old).unwrap(),
+                json!({"patched": "old"})
+            ),
+        ]
     );
 }

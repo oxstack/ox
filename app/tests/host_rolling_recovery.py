@@ -6,21 +6,23 @@ With the real host, OX helper and installed Claude Code against a local
 Messages API, the fixture:
 
 - holds a turn on the primary, stages a second copy of the release beside it
-  and holds a turn there too, then kills the primary with SIGKILL during that
+  and starts a conversation there. It holds that conversation's next turn and
+  kills the second engine with SIGKILL. The next client connection starts it
+  again, the retried send is not replayed, and the conversation continues on
+  the restarted engine;
+- kills the primary with SIGKILL while both run a turn: a crash during the
   switch. Every engine and native client stops with it: no orphan keeps writing
-  either ledger. The login service's restart starts the selected package, which
-  starts the second engine again from the saved selection. Both conversations
-  are listed and neither is still running, a retried start returns the thread it
-  opened instead of sending the prompt again, and a new turn in the second
-  conversation runs on the second engine;
-- kills the second engine with SIGKILL during a turn. The next client connection
-  starts it again, the retried request is not replayed, and the conversation
-  continues on the restarted engine;
-- with PREVIOUS_HOST, a published release from before rolling handoffs: holds a
-  turn on the second engine and selects the previous release. The primary keeps
-  running until that turn finishes, then retires the second engine and becomes
-  the previous release, which reads the session ledger. Selecting a rolling
-  release again brings the second engine's conversation back, and it continues.
+  either ledger. The login service's restart starts the selected package, the
+  second engine's own release, which takes that engine's conversations over
+  before it serves. Both conversations are listed and neither is still running,
+  a retried request is not sent again, and the second conversation continues on
+  the primary;
+- with PREVIOUS_HOST, a published release from before rolling handoffs: stages
+  another release beside a busy primary, holds a turn on it and selects the
+  previous release. The primary waits until both turns finish, then stops the
+  second engine and becomes the previous release, which reads its own ledger
+  and keeps the second engine's for later. Selecting a rolling release again
+  takes the second engine's conversation over, and it continues.
 """
 
 from contextlib import ExitStack
@@ -168,7 +170,14 @@ def run(root, new, ox, claude, previous=None):
             pids = launcher_pids(launches, since)
             return pids and all(pid != primary.pid for pid in pids)
 
-        # 1. Kill the primary while both releases run a turn.
+        def ran_on_primary(since, primary):
+            pids = launcher_pids(launches, since)
+            return pids and all(pid == primary.pid for pid in pids)
+
+        def sole(primary):
+            return not engines(primary.pid) and not selection.exists()
+
+        # 1. Kill the second engine during a turn, while the primary runs one too.
         primary = start()
         client, identity = connect(endpoint)
         ready(client, scope)
@@ -179,85 +188,109 @@ def run(root, new, ox, claude, previous=None):
         select(second)
         update(first, "when-idle")
         selection = state_dir / "session-generation.json"
-        wait(selection.exists, 15, lambda: update(first, "status"))
+        wait(
+            lambda: "New conversations use" in update(first, "status"),
+            15,
+            lambda: update(first, "status"),
+        )
         phone, _ = connect(endpoint)
         ready(phone, scope)
-        two = hold("HOLD-TWO")
         count = len(launched(launches))
-        phone.act(scope, "two", {"send_text": [None, "HOLD-TWO on the second engine"]})
+        phone.act(scope, "two", {"send_text": [None, "TWO on the second engine"]})
         t2 = opened(phone, "two")["thread"]
-        assert two[0].wait(30), "The second conversation waited for the first turn"
+        finish(phone, scope)
         assert ran_on_second_engine(count, primary), launches.read_text()
+        three = hold("HOLD-THREE")
+        count = len(launched(launches))
+        phone.act(scope, "three", {"send_text": [t2, "HOLD-THREE on the second engine"]})
+        assert opened(phone, "three")["type"] != "error"
+        assert three[0].wait(30), "The second engine's turn never reached the provider"
+        # The second engine's Claude Code process stays open between turns.
+        assert primary.pid not in launcher_pids(launches, count), launches.read_text()
+        [engine] = engines(primary.pid)
+        children = descendants(engine) | {engine}
+        assert len(children) > 1, "The second engine ran no native client"
+        os.kill(engine, signal.SIGKILL)
+        assert not wait_gone(children, 20), "The second engine's clients outlived it"
+        three[1].set()
+        phone.close()
+        phone, _ = connect(endpoint)
+        wait(lambda: engines(primary.pid), 15, "The second engine was not started again")
+        state = ready(phone, scope)
+        assert row(state, t2) and row(state, t2)["status"] != "running", row(state, t2)
+        phone.act(scope, "three", {"send_text": [t2, "HOLD-THREE on the second engine"]})
+        opened(phone, "three")
+        time.sleep(1)
+        assert sum(p.startswith("HOLD-THREE") for p in deliveries) == 1, deliveries
+        four = hold("HOLD-FOUR")
+        count = len(launched(launches))
+        phone.act(scope, "four", {"send_text": [t2, "HOLD-FOUR on the second engine"]})
+        answer = opened(phone, "four")
+        assert answer["type"] != "error", answer
+        assert four[0].wait(30), "The turn never reached the provider"
+        assert ran_on_second_engine(count, primary), launches.read_text()
+        print("A killed second engine came back, the retry was not replayed and the conversation continued", flush=True)
+
+        # 2. Kill the primary while both releases run a turn: the crash during a
+        # switch. The login service starts the selected release, which is the
+        # second engine's own, so it takes that engine's conversations over.
         children = descendants(primary.pid)
-        assert engines(primary.pid), "No second engine ran"
         os.kill(primary.pid, signal.SIGKILL)
         primary.wait(timeout=5)
         client.close()
         phone.close()
         assert not (alive := wait_gone(children, 20)), f"Processes outlived the killed host: {alive}"
         one[1].set()
-        two[1].set()
+        four[1].set()
         print("A killed primary took its second engine and native clients with it", flush=True)
-
         primary = start()
         client, again = connect(endpoint)
         assert again["host"]["id"] == identity["host"]["id"]
+        assert sole(primary), "The restarted primary did not take the second engine over"
         state = ready(client, scope)
         rows = {t: row(state, t) for t in (t1, t2)}
         assert all(rows.values()), state["sessions"]
         assert all(r["status"] != "running" for r in rows.values()), rows
-        assert engines(primary.pid), "The selection did not start the second engine again"
-        client.act(scope, "two", {"send_text": [None, "HOLD-TWO on the second engine"]})
-        replay = opened(client, "two")
-        assert replay.get("thread") == t2, replay
-        assert sum(p.startswith("HOLD-TWO") for p in deliveries) == 1, deliveries
+        client.act(scope, "four", {"send_text": [t2, "HOLD-FOUR on the second engine"]})
+        opened(client, "four")
+        time.sleep(1)
+        assert sum(p.startswith("HOLD-FOUR") for p in deliveries) == 1, deliveries
         count = len(launched(launches))
         client.act(scope, "after-crash", {"send_text": [t2, "AFTER-CRASH continue"]})
         finish(client, scope)
-        assert ran_on_second_engine(count, primary), launches.read_text()
-        print("After the restart both conversations were listed, the retry was not replayed and the second continued on its engine", flush=True)
-
-        # 2. Kill the second engine during a turn.
-        three = hold("HOLD-THREE")
-        client.act(scope, "three", {"send_text": [t2, "HOLD-THREE on the second engine"]})
-        opened(client, "three")
-        assert three[0].wait(30), "The turn never reached the provider"
-        [engine] = engines(primary.pid)
-        children = descendants(engine) | {engine}
-        os.kill(engine, signal.SIGKILL)
-        assert not wait_gone(children, 20), "The second engine's clients outlived it"
-        three[1].set()
-        client.close()
-        client, _ = connect(endpoint)
-        wait(lambda: engines(primary.pid), 15, "The second engine was not started again")
-        state = ready(client, scope)
-        assert row(state, t2) and row(state, t2)["status"] != "running", row(state, t2)
-        client.act(scope, "three", {"send_text": [t2, "HOLD-THREE on the second engine"]})
-        opened(client, "three")
-        time.sleep(1)
-        assert sum(p.startswith("HOLD-THREE") for p in deliveries) == 1, deliveries
-        count = len(launched(launches))
-        client.act(scope, "after-engine", {"send_text": [t2, "AFTER-ENGINE continue"]})
-        finish(client, scope)
-        assert ran_on_second_engine(count, primary), launches.read_text()
-        print("A killed second engine came back, the retry was not replayed and the conversation continued", flush=True)
+        assert ran_on_primary(count, primary), launches.read_text()
+        print("After the restart the primary listed both conversations, did not replay the retry and continued the second", flush=True)
 
         if old is None:
             client.close()
             return
-        # 3. Roll back to the previous published release, then update again.
+        # 3. Roll back to the previous published release while the second engine
+        # runs a turn, then update again.
+        six = hold("HOLD-SIX")
+        client.act(scope, "six", {"send_text": [t1, "HOLD-SIX on the primary"]})
+        opened(client, "six")
+        assert six[0].wait(30)
+        select(first)
+        update(second, "when-idle")
+        wait(
+            lambda: "New conversations use" in update(second, "status"),
+            15,
+            lambda: update(second, "status"),
+        )
         five = hold("HOLD-FIVE")
-        client.act(scope, "five", {"send_text": [t2, "HOLD-FIVE on the second engine"]})
-        opened(client, "five")
+        count = len(launched(launches))
+        client.act(scope, "five", {"send_text": [None, "HOLD-FIVE on the second engine"]})
+        t5 = opened(client, "five")["thread"]
         assert five[0].wait(30)
+        assert ran_on_second_engine(count, primary), launches.read_text()
         select(old)
         update(second, "when-idle")
+        six[1].set()
         time.sleep(5)
         assert Path(f"/proc/{primary.pid}/exe").resolve() == second, "Switched during a turn"
         status = update(second, "status")
         assert "other release" in status, status
         five[1].set()
-        finish(client, scope)
         wait(
             lambda: Path(f"/proc/{primary.pid}/exe").resolve() == old,
             30,
@@ -270,23 +303,24 @@ def run(root, new, ox, claude, previous=None):
             [previous, "--version"], text=True
         ).split()[-1], back["host"]
         state = ready(client, scope)
-        assert row(state, t1), state["sessions"]
+        assert row(state, t1) and row(state, t2), state["sessions"]
         assert not engines(primary.pid), "The second engine outlived the switch"
         assert selection.exists(), "The previous release lost the saved selection"
         print("The previous release took over after the second engine finished its turn", flush=True)
-        select(first)
+        select(second)
         update(old, "when-idle")
-        wait(lambda: Path(f"/proc/{primary.pid}/exe").resolve() == first, 30, "No update")
+        wait(lambda: Path(f"/proc/{primary.pid}/exe").resolve() == second, 30, "No update")
         client.close()
         client, _ = connect(endpoint)
+        assert sole(primary), "The updated primary did not take the second engine over"
         state = ready(client, scope)
-        assert row(state, t1) and row(state, t2), state["sessions"]
+        assert all(row(state, t) for t in (t1, t2, t5)), state["sessions"]
         count = len(launched(launches))
-        client.act(scope, "after-rollback", {"send_text": [t2, "AFTER-ROLLBACK continue"]})
+        client.act(scope, "after-rollback", {"send_text": [t5, "AFTER-ROLLBACK continue"]})
         finish(client, scope)
-        assert ran_on_second_engine(count, primary), launches.read_text()
+        assert ran_on_primary(count, primary), launches.read_text()
         client.close()
-        print("Updating again brought the second engine's conversation back", flush=True)
+        print("Updating again took the second engine's conversation over, and it continued", flush=True)
 
 
 if __name__ == "__main__":

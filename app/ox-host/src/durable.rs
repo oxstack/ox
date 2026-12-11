@@ -41,6 +41,59 @@ pub(crate) struct Owned {
     pub(crate) windows: Vec<Window>,
 }
 impl Owned {
+    /// Take over the records of a retired engine that served the same host with its
+    /// own ledger. Applying it twice changes nothing, so an interrupted takeover
+    /// can run again. Work the other engine still tracks for another host keeps it
+    /// from being taken: its forwarded workers report to that ledger's numbers.
+    pub(crate) fn absorb(&mut self, other: Owned) -> Result<(), String> {
+        if !other.forwarded.is_empty() {
+            return Err("a worker runs on a linked host".into());
+        }
+        if !other.routines.is_empty() {
+            return Err("it keeps its own routines".into());
+        }
+        self.worker_notices.absorb(other.worker_notices)?;
+        for theirs in other.scopes {
+            match self.scopes.iter_mut().find(|s| s.scope == theirs.scope) {
+                Some(ours) => {
+                    for session in theirs.sessions {
+                        if !ours.sessions.iter().any(|s| s.id == session.id) {
+                            ours.sessions.push(session);
+                        }
+                    }
+                    ours.sessions.sort_by(|a, b| a.id.cmp(&b.id));
+                }
+                None => self.scopes.push(SavedScope {
+                    pending: Vec::new(),
+                    ..theirs
+                }),
+            }
+        }
+        for (ours, theirs) in [
+            (&mut self.grants, other.grants),
+            (&mut self.shell_grants, other.shell_grants),
+        ] {
+            for grant in theirs {
+                if !ours.contains(&grant) {
+                    ours.push(grant);
+                }
+            }
+        }
+        for outcome in other.outcomes {
+            if !self.outcomes.contains(&outcome) {
+                self.outcomes.push(outcome);
+            }
+        }
+        for handoff in other.handoffs {
+            if !self.handoffs.iter().any(|h| h.id == handoff.id) {
+                self.handoffs.push(handoff);
+            }
+        }
+        for window in other.windows {
+            record_window(&mut self.windows, window);
+        }
+        Ok(())
+    }
     pub(crate) fn record_outcome(&mut self, outcome: Outcome) {
         self.worker_notices
             .observe(&outcome.origin, &outcome.status, &outcome.message);

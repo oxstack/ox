@@ -52,6 +52,9 @@ use std::{
 };
 
 static SIGNAL_FD: AtomicI32 = AtomicI32::new(-1);
+/// SIGINT or SIGTERM arrived: the host stops, even if an update was ready to
+/// replace it while the other engine stopped.
+static STOPPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 extern "C" fn stop_signal(signal: libc::c_int) {
     // write is async-signal-safe. The reader wakes the event-driven actor.
     unsafe {
@@ -137,6 +140,14 @@ fn serve(
         env::set_var("OX_HOST_LIFETIME_SOCKET", &lease.path);
     }
     let runtime = runtime::RuntimeConfig::discover()?;
+    if host_dir.is_none()
+        && let Err(error) = rolling::absorb_at_startup(paths)
+    {
+        // The other engine keeps its conversations until the next try.
+        ox_host_service::errlog::record(&format!(
+            "Could not take over the other host release's conversations: {error}"
+        ));
+    }
     let mut engine = match &host_dir {
         Some(host) => Engine::open_generation(runtime.clone(), &paths.state_dir, host, tx.clone())?,
         None => Engine::open(runtime.clone(), &paths.state_dir, tx.clone())?,
@@ -183,8 +194,12 @@ fn serve(
         while signal_input.read_exact(&mut byte).is_ok() {
             if i32::from(byte[0]) == libc::SIGUSR1 {
                 let bound = control::drain_bound(&drain_bound);
+                if let Some(pool) = &stopping_pool {
+                    pool.drain(bound);
+                }
                 let _ = signals.send(Message::Drain(bound));
             } else {
+                STOPPING.store(true, Ordering::Release);
                 if let Some(pool) = &stopping_pool
                     && let Err(error) = pool.stop()
                 {
@@ -202,6 +217,9 @@ fn serve(
             tx.clone(),
             pool.clone(),
         )?;
+        if let Some(pool) = &pool {
+            pool.watch(paths.clone(), tx.clone())?;
+        }
     }
     lease.listen(tx.clone(), runtime)?;
     let jobs = tx.clone();
@@ -258,14 +276,19 @@ fn serve(
     if let Err(e) = &result {
         ox_host_service::errlog::record(&format!("stopped: {e}"));
     }
-    result?;
-    let next = engine.replacement.take();
+    let next = engine
+        .replacement
+        .take()
+        .filter(|_| !STOPPING.load(Ordering::Acquire));
     drop(engine);
-    if next.is_some()
-        && let Some(pool) = flush_pool
-    {
-        pool.flush();
+    if let Some(pool) = flush_pool {
+        // `ox host restart` waits for both engines' turns.
+        pool.finish_drain();
+        if next.is_some() {
+            pool.flush();
+        }
     }
+    result?;
     Ok(next)
 }
 const USAGE: &str = "Usage: ox-host COMMAND [--socket PATH] [--state-dir PATH] [ARGS]

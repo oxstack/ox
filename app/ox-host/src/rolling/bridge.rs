@@ -5,8 +5,12 @@
 //! it start there. A client only the selected release accepts, such as a Desktop
 //! that updated before the primary retired, is passed through to that release
 //! byte for byte: the primary never parses a newer protocol's frames.
+//!
+//! A merged connection outlives the second engine: while it is unreachable, its
+//! conversations answer that they are reconnecting, and the connection greets it
+//! again. A new selection replaces it in place.
 use super::{
-    Backend, Pool,
+    Backend, Pool, absorb,
     ownership::{self, Slot, Target},
     read_first_line, read_line,
     views::{self, Views},
@@ -25,18 +29,27 @@ use std::{
     os::unix::net::UnixStream,
     sync::{
         Arc,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, SyncSender},
     },
     thread,
     time::Duration,
 };
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Peer {
+    Public,
+    Local,
+    /// The n-th connection to the second engine. A replaced one's frames are stale.
+    Remote(u64),
+}
 pub(super) enum Event {
     Selection,
+    /// Greet the selected engine again after it was unreachable.
+    Retry,
     Request(Vec<u8>),
-    Reply(bool, Vec<u8>),
-    /// `None` is the public connection, `Some(remote)` an engine.
-    Closed(Option<bool>),
+    Reply(Peer, Vec<u8>),
+    Closed(Peer),
 }
 pub(super) struct Streams {
     pub(super) public: UnixStream,
@@ -56,7 +69,7 @@ impl Drop for Streams {
 fn reader(
     stream: &UnixStream,
     tx: SyncSender<Event>,
-    side: Option<bool>,
+    peer: Peer,
     wrap: impl Fn(Vec<u8>) -> Event + Send + 'static,
 ) -> io::Result<()> {
     let mut input = BufReader::new(stream.try_clone()?);
@@ -68,7 +81,7 @@ fn reader(
                     return;
                 }
             }
-            let _ = tx.send(Event::Closed(side));
+            let _ = tx.send(Event::Closed(peer));
         })?;
     Ok(())
 }
@@ -95,7 +108,7 @@ enum Mode {
     Waiting,
     /// The primary alone: no release is selected, or it refused this client.
     Local,
-    /// Both engines, merged.
+    /// Both engines, merged. The second one may be unreachable for a while.
     Merged(Arc<Backend>),
     /// The selected release alone, unparsed.
     Remote,
@@ -167,304 +180,565 @@ fn write_raw(stream: &mut UnixStream, bytes: &[u8]) -> io::Result<()> {
     stream.write_all(bytes)
 }
 
-pub(super) fn serve(pool: Arc<Pool>, mut streams: Streams) -> io::Result<()> {
+/// The engine a connection should merge, if any: none while it waits to retire.
+fn selection(pool: &Pool) -> Option<Arc<Backend>> {
+    pool.current().filter(|b| !b.absorb)
+}
+
+fn same(a: &Option<Arc<Backend>>, b: &Option<Arc<Backend>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+const FIRST_RETRY: Duration = Duration::from_secs(2);
+const LAST_RETRY: Duration = Duration::from_secs(60);
+
+struct Connection {
+    pool: Arc<Pool>,
+    tx: SyncSender<Event>,
+    streams: Streams,
+    mode: Mode,
+    version: Option<u32>,
+    surface: Option<Surface>,
+    subscription: Option<Subscription>,
+    /// The selection this connection last considered, accepted or not.
+    seen: Option<Arc<Backend>>,
+    /// The selected engine refused this client's protocol version.
+    refused: bool,
+    views: Views,
+    epoch: u64,
+    retry: Arc<AtomicBool>,
+    delay: Duration,
+}
+
+pub(super) fn serve(pool: Arc<Pool>, streams: Streams) -> io::Result<()> {
     let (tx, rx) = mpsc::sync_channel(8);
-    reader(&streams.public, tx.clone(), None, Event::Request)?;
-    reader(&streams.local, tx.clone(), Some(false), |r| {
-        Event::Reply(false, r)
+    reader(&streams.public, tx.clone(), Peer::Public, Event::Request)?;
+    reader(&streams.local, tx.clone(), Peer::Local, |r| {
+        Event::Reply(Peer::Local, r)
     })?;
-    let mut mode = Mode::Waiting;
-    let mut version = None;
-    let mut surface: Option<Surface> = None;
-    let mut subscription: Option<Subscription> = None;
-    // The selection this connection last considered, accepted or not.
-    let mut seen: Option<Arc<Backend>> = None;
-    let mut views = Views::new();
     let listener = Arc::new(tx.clone());
     {
         let mut listeners = pool.listeners.lock().unwrap_or_else(|p| p.into_inner());
         listeners.retain(|weak| weak.strong_count() > 0);
         listeners.push(Arc::downgrade(&listener));
     }
-    for event in rx {
-        if let Some(protocol) = version {
-            let latest = pool
-                .selected
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .clone();
-            let changed = match (&latest, &seen) {
-                (Some(a), Some(b)) => !Arc::ptr_eq(a, b),
-                (None, None) => false,
-                _ => true,
-            };
-            if changed {
-                // Reconnect through hello after a private engine is replaced, so its
-                // previous reader cannot publish packets in the new cursor epoch.
-                if matches!(mode, Mode::Merged(_) | Mode::Remote) {
-                    break;
-                }
-                seen = latest.clone();
-                if let Some(generation) = latest {
-                    match greet(&pool, &generation, protocol) {
-                        Ok(Some((mut remote, _))) => {
-                            if let Some(surface) = surface {
-                                write_frame(&mut remote, &Client::Surface { surface })?;
-                            }
-                            if let Some(sub) = &subscription
-                                && !matches!(
-                                    &event,
-                                    Event::Request(bytes)
-                                        if matches!(
-                                            serde_json::from_slice(bytes),
-                                            Ok(Client::Subscribe { .. } | Client::WatchCatalog)
-                                        )
-                                )
-                            {
-                                views.subscribe();
-                                write_frame(&mut remote, &sub.frame())?;
-                                write_frame(&mut streams.local, &sub.frame())?;
-                            }
-                            reader(&remote, tx.clone(), Some(true), |r| Event::Reply(true, r))?;
-                            streams.remote = Some(remote);
-                            mode = Mode::Merged(generation);
-                        }
-                        Ok(None) => (),
-                        Err(e) => ox_host_service::errlog::record(&format!(
-                            "Session routing: the selected release is unavailable: {e}"
-                        )),
-                    }
-                }
-            }
-        }
-        match event {
-            Event::Closed(None) => break,
-            Event::Closed(Some(false)) if matches!(mode, Mode::Remote) => (),
-            Event::Closed(_) => break,
-            Event::Selection => (),
-            Event::Request(bytes) => {
-                if matches!(mode, Mode::Remote) {
-                    write_raw(streams.remote.as_mut().unwrap(), &bytes)?;
-                    continue;
-                }
-                let Ok(mut request) = serde_json::from_slice::<Client>(&bytes) else {
-                    // The primary answers a frame it cannot read, as it always has.
-                    write_raw(&mut streams.local, &bytes)?;
-                    continue;
-                };
-                match &request {
-                    Client::Hello { version: v } if version.is_none() => {
-                        version = Some(*v);
-                        streams.public.set_read_timeout(None)?;
-                        seen = pool
-                            .selected
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .clone();
-                        let remote = match &seen {
-                            Some(backend) => greet(&pool, backend, *v).unwrap_or_else(|e| {
-                                ox_host_service::errlog::record(&format!(
-                                    "Session routing: the selected release is unavailable: {e}"
-                                ));
-                                None
-                            }),
-                            None => None,
-                        };
-                        let backend = seen.clone();
-                        match (wire::negotiate(*v).is_some(), remote, backend) {
-                            (true, Some((remote, _)), Some(backend)) => {
-                                reader(&remote, tx.clone(), Some(true), |r| Event::Reply(true, r))?;
-                                streams.remote = Some(remote);
-                                mode = Mode::Merged(backend);
-                                write_raw(&mut streams.local, &bytes)?;
-                            }
-                            (false, Some((remote, hello)), Some(_)) => {
-                                write_raw(&mut streams.public, &hello)?;
-                                reader(&remote, tx.clone(), Some(true), |r| Event::Reply(true, r))?;
-                                streams.remote = Some(remote);
-                                let _ = streams.local.shutdown(Shutdown::Both);
-                                mode = Mode::Remote;
-                            }
-                            _ => {
-                                mode = Mode::Local;
-                                write_raw(&mut streams.local, &bytes)?;
-                            }
-                        }
-                        continue;
-                    }
-                    Client::Surface { surface: s } => surface = Some(*s),
-                    Client::Subscribe {
-                        scope, terminal, ..
-                    } => subscription = Some(Subscription::Scope(scope.clone(), *terminal)),
-                    Client::WatchCatalog => subscription = Some(Subscription::Catalog),
-                    _ => (),
-                }
-                let backend = match &mode {
-                    Mode::Merged(backend) => Some(backend.clone()),
-                    _ => None,
-                };
-                match route(&pool, backend.as_deref(), &mut views, &mut request)? {
-                    Route::Local => write_frame(&mut streams.local, &request)?,
-                    Route::Remote => write_frame(streams.remote.as_mut().unwrap(), &request)?,
-                    Route::Both => {
-                        write_frame(streams.remote.as_mut().unwrap(), &request)?;
-                        write_frame(&mut streams.local, &request)?;
-                    }
-                    Route::Refuse(reply) => write_frame(&mut streams.public, &reply)?,
-                    Route::Unchanged => write_raw(&mut streams.local, &bytes)?,
-                }
-            }
-            Event::Reply(remote, bytes) => match &mode {
-                Mode::Remote if remote => write_raw(&mut streams.public, &bytes)?,
-                Mode::Remote => (),
-                Mode::Merged(backend) => match serde_json::from_slice::<Server>(&bytes) {
-                    Ok(frame) => {
-                        for public in views.incoming(&pool, backend, remote, frame)? {
-                            write_frame(&mut streams.public, &public)?;
-                        }
-                    }
-                    Err(_) if !remote => write_raw(&mut streams.public, &bytes)?,
-                    Err(_) => (),
-                },
-                _ if remote => (),
-                _ => {
-                    // Only an opening needs reading here, and it is small: a path, a
-                    // route and two IDs. Snapshots and timelines pass unparsed.
-                    if bytes.len() <= 16 * 1024
-                        && let Ok(Server::Opened { scope, thread, .. }) =
-                            serde_json::from_slice::<Server>(&bytes)
-                    {
-                        pool.owners.bind(&scope, "native", &thread, Slot::Primary)?;
-                    }
-                    write_raw(&mut streams.public, &bytes)?;
-                }
-            },
-        }
+    let mut connection = Connection {
+        pool,
+        tx,
+        streams,
+        mode: Mode::Waiting,
+        version: None,
+        surface: None,
+        subscription: None,
+        seen: None,
+        refused: false,
+        views: Views::new(),
+        epoch: 0,
+        retry: Default::default(),
+        delay: FIRST_RETRY,
+    };
+    let result = connection.run(rx);
+    if let Mode::Merged(backend) = &connection.mode {
+        connection.views.keep(&connection.pool, backend);
     }
-    Ok(())
+    drop(listener);
+    result
 }
 
-enum Route {
+impl Connection {
+    fn run(&mut self, rx: mpsc::Receiver<Event>) -> io::Result<()> {
+        for event in rx {
+            let retry = matches!(event, Event::Retry);
+            // A request goes to the engines selected now. A replaced engine is
+            // swapped in place first, so the request is not lost with it.
+            if matches!(event, Event::Request(_))
+                && !matches!(self.mode, Mode::Remote)
+                && self.version.is_some()
+            {
+                self.follow(false)?;
+            }
+            match event {
+                Event::Closed(Peer::Public) => break,
+                Event::Closed(Peer::Local) if matches!(self.mode, Mode::Remote) => (),
+                Event::Closed(Peer::Local) => break,
+                Event::Closed(Peer::Remote(n)) if n == self.epoch => match self.mode {
+                    Mode::Remote => break,
+                    Mode::Merged(_) => {
+                        self.streams.remote = None;
+                        self.schedule_retry();
+                    }
+                    _ => (),
+                },
+                Event::Closed(Peer::Remote(_)) | Event::Selection | Event::Retry => (),
+                Event::Request(bytes) => self.request(bytes)?,
+                Event::Reply(peer, bytes) => self.reply(peer, bytes)?,
+            }
+            // A connection served only by the selected release forwards what it
+            // has before it closes for a new hello.
+            if self.version.is_some() && !self.follow(retry)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn schedule_retry(&mut self) {
+        if self.retry.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let (tx, pending, delay) = (self.tx.clone(), self.retry.clone(), self.delay);
+        self.delay = (self.delay * 2).min(LAST_RETRY);
+        thread::spawn(move || {
+            thread::sleep(delay);
+            pending.store(false, Ordering::Release);
+            let _ = tx.send(Event::Retry);
+        });
+    }
+
+    /// Greet the selected engine on a new connection of its own.
+    fn connect(&mut self, backend: &Backend) -> io::Result<Option<UnixStream>> {
+        let version = self.version.unwrap_or(wire::VERSION);
+        match greet(&self.pool, backend, version) {
+            Ok(Some((remote, _))) => {
+                self.epoch += 1;
+                let epoch = self.epoch;
+                reader(&remote, self.tx.clone(), Peer::Remote(epoch), move |r| {
+                    Event::Reply(Peer::Remote(epoch), r)
+                })?;
+                self.delay = FIRST_RETRY;
+                Ok(Some(remote))
+            }
+            Ok(None) => {
+                self.refused = true;
+                Ok(None)
+            }
+            Err(e) => {
+                ox_host_service::errlog::record(&format!(
+                    "Session routing: the selected release is unavailable: {e}"
+                ));
+                self.schedule_retry();
+                Ok(None)
+            }
+        }
+    }
+
+    /// Start merging `backend`: both engines send this client's view again.
+    fn merge(&mut self, backend: Arc<Backend>, mut remote: UnixStream) -> io::Result<()> {
+        if let Some(surface) = self.surface {
+            write_frame(&mut remote, &Client::Surface { surface })?;
+        }
+        if let Some(sub) = &self.subscription {
+            self.views.subscribe(true);
+            write_frame(&mut remote, &sub.frame())?;
+            write_frame(&mut self.streams.local, &sub.frame())?;
+        }
+        if let Some(old) = self.streams.remote.replace(remote) {
+            let _ = old.shutdown(Shutdown::Both);
+        }
+        self.mode = Mode::Merged(backend);
+        Ok(())
+    }
+
+    /// Follow a new selection, or greet the selected engine again. `false` when
+    /// the connection must close: a client served only by the selected release
+    /// says hello again to whatever serves it next.
+    fn follow(&mut self, retry: bool) -> io::Result<bool> {
+        let latest = selection(&self.pool);
+        let changed = !same(&latest, &self.seen);
+        if changed {
+            self.seen = latest.clone();
+            self.refused = false;
+        }
+        match &self.mode {
+            Mode::Waiting => Ok(true),
+            Mode::Remote => Ok(!changed),
+            Mode::Merged(_) if !changed && (self.streams.remote.is_some() || !retry) => Ok(true),
+            Mode::Local if !changed && (!retry || self.refused || latest.is_none()) => Ok(true),
+            Mode::Merged(_) | Mode::Local => {
+                let Some(backend) = latest else {
+                    // Nothing to merge now: the primary alone sends this view again.
+                    if let Some(old) = self.streams.remote.take() {
+                        let _ = old.shutdown(Shutdown::Both);
+                    }
+                    self.epoch += 1;
+                    self.mode = Mode::Local;
+                    if let Some(sub) = &self.subscription {
+                        write_frame(&mut self.streams.local, &sub.frame())?;
+                    }
+                    return Ok(true);
+                };
+                match self.connect(&backend)? {
+                    Some(remote) => self.merge(backend, remote)?,
+                    None if matches!(self.mode, Mode::Merged(_)) && changed => {
+                        // The new engine is not reachable yet. Its conversations
+                        // wait; the primary's go on.
+                        if let Some(old) = self.streams.remote.take() {
+                            let _ = old.shutdown(Shutdown::Both);
+                        }
+                        self.epoch += 1;
+                        if let Some(sub) = &self.subscription {
+                            self.views.subscribe(false);
+                            write_frame(&mut self.streams.local, &sub.frame())?;
+                        }
+                        self.mode = Mode::Merged(backend);
+                    }
+                    None => (),
+                }
+                Ok(true)
+            }
+        }
+    }
+
+    fn hello(&mut self, v: u32, bytes: &[u8]) -> io::Result<()> {
+        self.version = Some(v);
+        self.streams.public.set_read_timeout(None)?;
+        self.seen = selection(&self.pool);
+        let backend = self.seen.clone();
+        let remote = match &backend {
+            Some(backend) => match greet(&self.pool, backend, v) {
+                Ok(Some((remote, hello))) => Some((remote, hello)),
+                Ok(None) => {
+                    self.refused = true;
+                    None
+                }
+                Err(e) => {
+                    ox_host_service::errlog::record(&format!(
+                        "Session routing: the selected release is unavailable: {e}"
+                    ));
+                    self.schedule_retry();
+                    None
+                }
+            },
+            None => None,
+        };
+        match (wire::negotiate(v).is_some(), remote, backend) {
+            (true, Some((remote, _)), Some(backend)) => {
+                self.epoch += 1;
+                let epoch = self.epoch;
+                reader(&remote, self.tx.clone(), Peer::Remote(epoch), move |r| {
+                    Event::Reply(Peer::Remote(epoch), r)
+                })?;
+                self.streams.remote = Some(remote);
+                self.mode = Mode::Merged(backend);
+                write_raw(&mut self.streams.local, bytes)?;
+            }
+            (false, Some((remote, hello)), Some(_)) => {
+                write_raw(&mut self.streams.public, &hello)?;
+                self.epoch += 1;
+                let epoch = self.epoch;
+                reader(&remote, self.tx.clone(), Peer::Remote(epoch), move |r| {
+                    Event::Reply(Peer::Remote(epoch), r)
+                })?;
+                self.streams.remote = Some(remote);
+                let _ = self.streams.local.shutdown(Shutdown::Both);
+                self.mode = Mode::Remote;
+            }
+            _ => {
+                self.mode = Mode::Local;
+                write_raw(&mut self.streams.local, bytes)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn request(&mut self, bytes: Vec<u8>) -> io::Result<()> {
+        if matches!(self.mode, Mode::Remote) {
+            return write_raw(self.streams.remote.as_mut().unwrap(), &bytes);
+        }
+        let Ok(mut request) = serde_json::from_slice::<Client>(&bytes) else {
+            // The primary answers a frame it cannot read, as it always has.
+            return write_raw(&mut self.streams.local, &bytes);
+        };
+        match &request {
+            Client::Hello { version: v } if self.version.is_none() => {
+                return self.hello(*v, &bytes);
+            }
+            Client::Surface { surface: s } => self.surface = Some(*s),
+            Client::Subscribe {
+                scope, terminal, ..
+            } => self.subscription = Some(Subscription::Scope(scope.clone(), *terminal)),
+            Client::WatchCatalog => self.subscription = Some(Subscription::Catalog),
+            _ => (),
+        }
+        let backend = match &self.mode {
+            Mode::Merged(backend) => Some(backend.clone()),
+            _ => None,
+        };
+        let connected = self.streams.remote.is_some();
+        match route(
+            &self.pool,
+            backend.as_deref(),
+            connected,
+            &mut self.views,
+            &mut request,
+        )? {
+            Route::Local => write_frame(&mut self.streams.local, &request),
+            Route::Remote => {
+                if !self.send_remote(&request) {
+                    // It went away before its reader noticed.
+                    if let Some(reply) = refusal(&request) {
+                        write_frame(&mut self.streams.public, &reply)?;
+                    }
+                }
+                Ok(())
+            }
+            Route::Both => {
+                self.send_remote(&request);
+                write_frame(&mut self.streams.local, &request)
+            }
+            Route::Split(frames) => {
+                let (local, remote) = *frames;
+                self.send_remote(&remote);
+                write_frame(&mut self.streams.local, &local)
+            }
+            Route::Refuse(reply) => write_frame(&mut self.streams.public, &reply),
+            Route::Unchanged => write_raw(&mut self.streams.local, &bytes),
+        }
+    }
+
+    /// Whether the second engine took the frame. A failed write drops that
+    /// engine until the connection greets it again; its view is sent again then.
+    fn send_remote(&mut self, frame: &Client) -> bool {
+        let Some(remote) = self.streams.remote.as_mut() else {
+            return false;
+        };
+        if write_frame(remote, frame).is_ok() {
+            return true;
+        }
+        if let Some(old) = self.streams.remote.take() {
+            let _ = old.shutdown(Shutdown::Both);
+        }
+        self.epoch += 1;
+        self.schedule_retry();
+        false
+    }
+
+    fn reply(&mut self, peer: Peer, bytes: Vec<u8>) -> io::Result<()> {
+        let remote = match peer {
+            Peer::Remote(n) if n != self.epoch => return Ok(()),
+            Peer::Remote(_) => true,
+            _ => false,
+        };
+        match &self.mode {
+            Mode::Remote if remote => write_raw(&mut self.streams.public, &bytes),
+            Mode::Remote => Ok(()),
+            Mode::Merged(backend) => {
+                let backend = backend.clone();
+                match serde_json::from_slice::<Server>(&bytes) {
+                    Ok(frame) => {
+                        for public in self.views.incoming(&self.pool, &backend, remote, frame)? {
+                            write_frame(&mut self.streams.public, &public)?;
+                        }
+                        if let Some(side) = self.views.resubscribe.take()
+                            && let Some(sub) = &self.subscription
+                        {
+                            let frame = sub.frame();
+                            match (side, self.streams.remote.as_mut()) {
+                                (true, Some(remote)) => write_frame(remote, &frame)?,
+                                (true, None) => self.views.subscribe(false),
+                                (false, _) => write_frame(&mut self.streams.local, &frame)?,
+                            }
+                        }
+                        Ok(())
+                    }
+                    Err(_) if !remote => write_raw(&mut self.streams.public, &bytes),
+                    Err(_) => Ok(()),
+                }
+            }
+            _ if remote => Ok(()),
+            _ => {
+                // Only an opening needs reading here, and it is small: a path, a
+                // route and two IDs. Snapshots and timelines pass unparsed.
+                if self.pool.tracking()
+                    && bytes.len() <= 16 * 1024
+                    && let Ok(Server::Opened { scope, thread, .. }) =
+                        serde_json::from_slice::<Server>(&bytes)
+                {
+                    self.pool
+                        .owners
+                        .bind(&scope, "native", &thread, Slot::Primary)?;
+                }
+                write_raw(&mut self.streams.public, &bytes)
+            }
+        }
+    }
+}
+
+pub(super) enum Route {
     Local,
     Remote,
     Both,
+    /// Each engine resumes from its own cursor: the primary's frame, then the other's.
+    Split(Box<(Client, Client)>),
     Refuse(Box<Server>),
     /// To the primary as the client sent it.
     Unchanged,
 }
 
-fn route(
+pub(super) fn route(
     pool: &Pool,
     backend: Option<&Backend>,
+    connected: bool,
     views: &mut Views,
     request: &mut Client,
 ) -> io::Result<Route> {
-    let remote = |slot: Slot| {
-        if slot == Slot::Secondary {
-            Route::Remote
-        } else {
-            Route::Local
-        }
-    };
     let Some(backend) = backend else {
         // No second engine on this connection. Never send a request that belongs to
         // the other release to the primary: a job number or approval would resolve
         // to a different worker there.
-        return Ok(match request {
-            Client::Act {
-                scope,
-                action,
-                id,
-                approval,
-            } if must_pin(action) => {
-                let scope = crate::runtime::canonical_scope(scope.clone())?;
-                if destination(pool, None, &scope, action, id, approval.as_deref())?
-                    != Slot::Primary
-                {
-                    return Ok(Route::Refuse(Box::new(Server::Error {
-                        id: Some(id.clone()),
-                        message: RECONNECTING.into(),
-                    })));
-                }
-                Route::Unchanged
-            }
-            Client::WorkerLaunch { id, caller, .. } => {
-                match pool.owners.bind_gateway(caller, Slot::Primary)? {
-                    Slot::Primary => Route::Unchanged,
-                    Slot::Secondary => Route::Refuse(reconnecting(id)),
-                }
-            }
-            Client::WorkerCall { id, caller, call } => {
-                if caller_owner(pool, caller, call)? == Slot::Secondary {
-                    Route::Refuse(reconnecting(id))
-                } else {
-                    Route::Unchanged
-                }
-            }
-            Client::MessageSession { id, thread, .. }
-                if pool.owners.thread_owner(thread)? == Some(Slot::Secondary) =>
-            {
-                Route::Refuse(reconnecting(id))
-            }
+        return Ok(match owner(pool, Slot::Primary, request)? {
+            Some(Slot::Secondary) => refusal(request).map_or(Route::Unchanged, Route::Refuse),
             _ => Route::Unchanged,
         });
     };
-    Ok(match request {
-        Client::Surface { .. } => Route::Both,
+    let either = if connected { Route::Both } else { Route::Local };
+    match request {
+        Client::Surface { .. } => return Ok(either),
         Client::ListProcesses { id } => {
-            views.request_processes(id);
-            Route::Both
+            if connected {
+                views.request_processes(id);
+            }
+            return Ok(either);
         }
         Client::FleetSummary { id } => {
-            views.request_fleet(id);
-            Route::Both
+            if connected {
+                views.request_fleet(id);
+            }
+            return Ok(either);
         }
         Client::WatchCatalog => {
-            views.subscribe();
-            Route::Both
+            views.subscribe(connected);
+            return Ok(either);
         }
-        Client::Subscribe { after, .. } => {
-            views.subscribe();
+        Client::Subscribe {
+            scope,
+            after,
+            terminal,
+        } => {
+            if connected
+                && scope.is_some()
+                && let Some(cursor) = after.clone()
+                && let Some([local, remote]) = views.resume(pool, backend, &cursor)
+            {
+                let frame = |after| Client::Subscribe {
+                    scope: scope.clone(),
+                    after,
+                    terminal: *terminal,
+                };
+                return Ok(Route::Split(Box::new((frame(local), frame(remote)))));
+            }
+            views.subscribe(connected);
             *after = None;
-            Route::Both
+            return Ok(either);
         }
+        _ => (),
+    }
+    // While the second engine is unreachable, a new conversation starts here.
+    let new = if connected {
+        backend.admission
+    } else {
+        Slot::Primary
+    };
+    Ok(match owner(pool, new, request)?.unwrap_or(Slot::Primary) {
+        Slot::Primary => Route::Local,
+        Slot::Secondary if connected => Route::Remote,
+        Slot::Secondary => refusal(request).map_or(Route::Local, Route::Refuse),
+    })
+}
+
+/// The engine that owns a request's work. `None` for requests the primary
+/// answers for the whole host, and for every request without a second engine.
+fn owner(pool: &Pool, new: Slot, request: &mut Client) -> io::Result<Option<Slot>> {
+    if !pool.tracking() {
+        return Ok(None);
+    }
+    let canonical = |scope: &Scope| crate::runtime::canonical_scope(scope.clone());
+    Ok(Some(match request {
         Client::Act {
             scope,
             action,
             id,
             approval,
-        } => {
-            let scope = crate::runtime::canonical_scope(scope.clone())?;
-            remote(destination(
-                pool,
-                Some(backend),
-                &scope,
-                action,
-                id,
-                approval.as_deref(),
-            )?)
-        }
+        } => destination(
+            pool,
+            new,
+            &canonical(scope)?,
+            action,
+            id,
+            approval.as_deref(),
+        )?,
         Client::ReadLiveActivity { scope, thread }
-        | Client::TerminalPreview { scope, thread, .. } => remote(
-            pool.owners
-                .owner(
-                    &crate::runtime::canonical_scope(scope.clone())?,
-                    "native",
-                    thread,
-                )?
-                .unwrap_or(Slot::Primary),
-        ),
+        | Client::TerminalPreview { scope, thread, .. } => pool
+            .owners
+            .owner(&canonical(scope)?, "native", thread)?
+            .unwrap_or(Slot::Primary),
         Client::MessageSession { thread, .. } => {
-            remote(pool.owners.thread_owner(thread)?.unwrap_or(Slot::Primary))
+            pool.owners.thread_owner(thread)?.unwrap_or(Slot::Primary)
         }
         // A gateway's workers stay in one ledger, so its job numbers stay unambiguous.
         // Its first worker starts where new conversations start.
-        Client::WorkerLaunch { caller, .. } => {
-            remote(pool.owners.bind_gateway(caller, backend.admission)?)
+        Client::WorkerLaunch { caller, .. } => pool.owners.bind_gateway(caller, new)?,
+        Client::WorkerCall { caller, call, .. } => caller_owner(pool, caller, call)?,
+        // A handoff is exported by the engine that runs its source conversation,
+        // and read from the export that engine wrote.
+        Client::PrepareRemoteHandoff { scope, start, .. } => pool
+            .owners
+            .owner(&canonical(scope)?, "native", &start.source)?
+            .unwrap_or(Slot::Primary),
+        Client::ReadHandoffPage { transfer, .. } => match uuid::Uuid::parse_str(transfer) {
+            Ok(id)
+                if pool
+                    .state
+                    .join(absorb::SECONDARY)
+                    .join("handoff-exports")
+                    .join(format!("{id}.json"))
+                    .exists() =>
+            {
+                Slot::Secondary
+            }
+            _ => Slot::Primary,
+        },
+        // A received handoff starts a conversation where new ones start; the
+        // sender then asks that engine how it went.
+        Client::ReceiveRemoteHandoff { id, scope, .. } => {
+            pool.owners.bind(&canonical(scope)?, "handoff", id, new)?
         }
-        Client::WorkerCall { caller, call, .. } => remote(caller_owner(pool, caller, call)?),
-        _ => Route::Local,
-    })
+        Client::InspectHandoffTarget { id, scope } => pool
+            .owners
+            .owner(&canonical(scope)?, "handoff", id)?
+            .unwrap_or(Slot::Primary),
+        _ => return Ok(None),
+    }))
+}
+
+/// The answer to a request whose engine is unreachable. `None` when the request
+/// has no reply of its own; the primary answers it then.
+fn refusal(request: &Client) -> Option<Box<Server>> {
+    let id = match request {
+        Client::Act { id, .. } => {
+            return Some(Box::new(Server::Error {
+                id: Some(id.clone()),
+                message: RECONNECTING.into(),
+            }));
+        }
+        Client::MessageSession { id, .. }
+        | Client::WorkerLaunch { id, .. }
+        | Client::WorkerCall { id, .. }
+        | Client::PrepareRemoteHandoff { id, .. }
+        | Client::ReadHandoffPage { id, .. }
+        | Client::ReceiveRemoteHandoff { id, .. }
+        | Client::InspectHandoffTarget { id, .. } => id,
+        _ => return None,
+    };
+    Some(Box::new(Server::WorkerReply {
+        id: id.clone(),
+        result: None,
+        error: Some(RECONNECTING.into()),
+    }))
 }
 
 fn caller_owner(
@@ -490,14 +764,6 @@ fn caller_owner(
 
 const RECONNECTING: &str = "The OX host release that runs this work is reconnecting. Try again.";
 
-fn reconnecting(id: &str) -> Box<Server> {
-    Box::new(Server::WorkerReply {
-        id: id.to_owned(),
-        result: None,
-        error: Some(RECONNECTING.into()),
-    })
-}
-
 fn must_pin(action: &Action) -> bool {
     matches!(
         action,
@@ -514,21 +780,42 @@ fn must_pin(action: &Action) -> bool {
             | Action::StartHandoff(_)
     )
 }
+
+/// The engine that holds a session move: its own move ledger lists it.
+fn move_owner(pool: &Pool, operation: &str) -> Slot {
+    let listed = std::fs::read(
+        pool.state
+            .join(absorb::SECONDARY)
+            .join("session-moves-v1.json"),
+    )
+    .ok()
+    .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+    .is_some_and(|ledger| ledger["moves"].get(operation).is_some());
+    if listed {
+        Slot::Secondary
+    } else {
+        Slot::Primary
+    }
+}
+
 fn destination(
     pool: &Pool,
-    backend: Option<&Backend>,
+    new: Slot,
     scope: &Scope,
     action: &mut Action,
     id: &str,
     approval: Option<&str>,
 ) -> io::Result<Slot> {
-    let new = backend.map_or(Slot::Primary, |b| b.admission);
     if must_pin(action) && crate::action_journal::Journal::exists(&pool.state, scope, id)? {
         return pool.owners.bind(scope, "request", id, Slot::Primary);
     }
     let preferred = match ownership::target(action) {
         Target::Draft => new,
-        Target::Scope => Slot::Primary,
+        // The palette, search results, notices and limits show in the scope detail
+        // of the engine where new conversations start.
+        Target::Scope => new,
+        Target::Move(operation) => move_owner(pool, operation),
+        Target::Host => Slot::Primary,
         Target::Conversation(thread) => pool
             .owners
             .owner(scope, "native", thread)?

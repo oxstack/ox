@@ -1,5 +1,9 @@
 //! A legacy client's catalog and approval list are whole-scope replacements.
 //! Keep each sender's rows before projecting one list onto the public socket.
+//!
+//! The public cursor is this connection's own. Each public frame records the
+//! engine cursors it follows, and a closed connection leaves them with the pool,
+//! so a client that resumes from a public cursor resumes both engines.
 use super::{Backend, Pool, ownership::Slot};
 use ox_desk_core::{
     host_protocol::{
@@ -7,13 +11,34 @@ use ox_desk_core::{
     },
     runtime::RequestId,
 };
-use std::{collections::HashMap, io};
+use std::{
+    collections::{HashMap, VecDeque},
+    io,
+    path::PathBuf,
+};
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Rows {
     sessions: Vec<SessionView>,
     asks: Vec<AskView>,
 }
+
+/// Public frames a resuming client can name, with the engine cursors they follow.
+const MARKS: usize = 1024;
+/// Closed connections whose cursors a client can still resume from.
+const KEPT: usize = 16;
+
+/// What a closed connection leaves for a client that resumes from its cursor.
+pub(super) struct Kept {
+    epoch: String,
+    seq: u64,
+    engine: PathBuf,
+    rows: [HashMap<Scope, Rows>; 2],
+    marks: VecDeque<(u64, [Option<Cursor>; 2])>,
+    sources: HashMap<(Scope, String), usize>,
+    details: HashMap<Scope, usize>,
+}
+
 pub(super) struct Views {
     rows: [HashMap<Scope, Rows>; 2],
     snapshots: [Option<Vec<ScopeState>>; 2],
@@ -23,6 +48,20 @@ pub(super) struct Views {
     fleet: HashMap<String, (String, Option<(bool, FleetSummary)>)>,
     seq: u64,
     epoch: String,
+    /// The last engine cursor each side's emitted frames followed.
+    last: [Option<Cursor>; 2],
+    marks: VecDeque<(u64, [Option<Cursor>; 2])>,
+    /// The engine whose timeline a thread shows. A timeline patch applies to the
+    /// base its own engine sent, so the other engine's frames for it are dropped.
+    sources: HashMap<(Scope, String), usize>,
+    /// The engine whose scope detail the client holds. A detail patch applies
+    /// to the detail its own engine sent, so the other engine's are dropped.
+    details: HashMap<Scope, usize>,
+    /// A resume in progress: whether each side still owes its replay.
+    resuming: Option<[bool; 2]>,
+    /// The side that must be asked for a full snapshot, because the other one could
+    /// not replay.
+    pub(super) resubscribe: Option<bool>,
 }
 
 impl Views {
@@ -36,10 +75,20 @@ impl Views {
             fleet: HashMap::new(),
             seq: 0,
             epoch: uuid::Uuid::new_v4().to_string(),
+            last: [None, None],
+            marks: VecDeque::new(),
+            sources: HashMap::new(),
+            details: HashMap::new(),
+            resuming: None,
+            resubscribe: None,
         }
     }
     fn cursor(&mut self) -> Cursor {
         self.seq += 1;
+        if self.marks.len() == MARKS {
+            self.marks.pop_front();
+        }
+        self.marks.push_back((self.seq, self.last.clone()));
         Cursor {
             seq: self.seq,
             epoch: self.epoch.clone(),
@@ -85,10 +134,71 @@ impl Views {
         self.fleet.insert(key, (original, None));
     }
 
-    pub fn subscribe(&mut self) {
-        self.snapshots = [None, None];
+    /// A full subscription. Without the second engine, its last rows stay listed
+    /// and the primary's snapshot is sent alone.
+    pub fn subscribe(&mut self, remote: bool) {
+        self.snapshots = [None, if remote { None } else { Some(Vec::new()) }];
         self.pending = Some(Vec::new());
         self.pending_bytes = 0;
+        self.resuming = None;
+        self.resubscribe = None;
+    }
+
+    /// Take over a closed connection's numbering when `after` is one of its
+    /// public cursors and the same engines serve. The engine cursors to resume
+    /// each side from, `None` for a side that has to send a snapshot.
+    pub fn resume(
+        &mut self,
+        pool: &Pool,
+        backend: &Backend,
+        after: &Cursor,
+    ) -> Option<[Option<Cursor>; 2]> {
+        let mut kept = pool.resumable.lock().unwrap_or_else(|p| p.into_inner());
+        let index = kept
+            .iter()
+            .position(|k| k.epoch == after.epoch && k.engine == backend.socket)?;
+        let cursors = kept[index]
+            .marks
+            .iter()
+            .find(|(seq, _)| *seq == after.seq)?
+            .1
+            .clone();
+        if cursors.iter().any(Option::is_none) {
+            return None;
+        }
+        let entry = kept.remove(index)?;
+        self.epoch = entry.epoch;
+        self.seq = entry.seq;
+        self.rows = entry.rows;
+        self.marks = entry.marks;
+        self.sources = entry.sources;
+        self.details = entry.details;
+        self.last = cursors.clone();
+        self.snapshots = [None, None];
+        self.pending = None;
+        self.resuming = Some([true, true]);
+        self.resubscribe = None;
+        Some(cursors)
+    }
+
+    /// Leave this connection's cursors for a client that reconnects.
+    pub fn keep(self, pool: &Pool, backend: &Backend) {
+        if self.marks.is_empty() || self.resuming.is_some() || self.pending.is_some() {
+            return;
+        }
+        let mut kept = pool.resumable.lock().unwrap_or_else(|p| p.into_inner());
+        if kept.len() == KEPT {
+            kept.pop_front();
+        }
+        kept.push_back(Kept {
+            epoch: self.epoch,
+            seq: self.seq,
+            engine: backend.socket.clone(),
+            rows: self.rows,
+            marks: self.marks,
+            sources: self.sources,
+            details: self.details,
+        });
     }
 
     pub fn incoming(
@@ -98,10 +208,44 @@ impl Views {
         remote: bool,
         frame: Server,
     ) -> io::Result<Vec<Server>> {
+        let side = usize::from(remote);
+        if let Some(waiting) = &mut self.resuming {
+            match &frame {
+                // A side that cannot replay sends a snapshot. The client then needs
+                // a full one, so the other side is asked for its snapshot too.
+                Server::Snapshot { .. } => {
+                    self.snapshots = [None, None];
+                    self.pending = Some(Vec::new());
+                    self.pending_bytes = 0;
+                    self.resuming = None;
+                    self.resubscribe = Some(!remote);
+                }
+                // Each engine ends its replay with an empty delta at its cursor.
+                Server::Delta { changes, .. } if changes.is_empty() && waiting[side] => {
+                    waiting[side] = false;
+                    if let Server::Delta { cursor, .. } = &frame {
+                        self.last[side] = Some(cursor.clone());
+                    }
+                    if waiting.iter().any(|w| *w) {
+                        return Ok(vec![]);
+                    }
+                    self.resuming = None;
+                    let Server::Delta { scope, .. } = frame else {
+                        unreachable!()
+                    };
+                    return Ok(vec![Server::Delta {
+                        cursor: self.cursor(),
+                        scope,
+                        changes: vec![],
+                    }]);
+                }
+                _ => (),
+            }
+        }
         if matches!(&frame, Server::Delta { .. })
             && let Some(pending) = &mut self.pending
         {
-            if self.snapshots[usize::from(remote)].is_some() {
+            if self.snapshots[side].is_some() {
                 self.pending_bytes += serde_json::to_vec(&frame)?.len();
                 if self.pending_bytes > 16 * 1024 * 1024 {
                     return Err(io::Error::other(
@@ -137,6 +281,7 @@ impl Views {
         mut frame: Server,
     ) -> io::Result<Option<Server>> {
         let side = usize::from(remote);
+        let tracking = pool.tracking();
         use Server::*;
         match &mut frame {
             Opened { scope, thread, .. } => {
@@ -145,13 +290,15 @@ impl Views {
                 } else {
                     Slot::Primary
                 };
-                if pool.owners.bind(scope, "native", thread, owner)? != owner {
+                if tracking && pool.owners.bind(scope, "native", thread, owner)? != owner {
                     return Err(io::Error::other(
                         "Two host generations reported the same conversation",
                     ));
                 }
+                self.sources.insert((scope.clone(), thread.clone()), side);
             }
-            Snapshot { scopes, .. } => {
+            Snapshot { scopes, cursor } => {
+                self.last[side] = Some(cursor.clone());
                 self.rows[side].clear();
                 for s in scopes.iter_mut() {
                     if remote {
@@ -173,7 +320,15 @@ impl Views {
                 if self.snapshots.iter().any(Option::is_none) {
                     return Ok(None);
                 }
+                self.sources.clear();
+                self.details.clear();
                 let mut joined = self.snapshots[0].take().unwrap();
+                for s in &joined {
+                    self.details.insert(s.scope.clone(), 0);
+                    for thread in s.transcripts.keys() {
+                        self.sources.insert((s.scope.clone(), thread.clone()), 0);
+                    }
+                }
                 for new in self.snapshots[1].take().unwrap() {
                     if let Some(old) = joined.iter_mut().find(|s| s.scope == new.scope) {
                         for (thread, timeline) in new.transcripts {
@@ -181,15 +336,21 @@ impl Views {
                                 || pool.owners.owner(&new.scope, "native", &thread)?
                                     == Some(Slot::Secondary)
                             {
+                                self.sources.insert((new.scope.clone(), thread.clone()), 1);
                                 old.transcripts.insert(thread, timeline);
                             }
                         }
                         if backend.admission == Slot::Secondary {
+                            self.details.insert(new.scope.clone(), 1);
                             old.detail = new.detail;
                             old.capabilities = new.capabilities;
                             old.connection = new.connection;
                         }
                     } else {
+                        for thread in new.transcripts.keys() {
+                            self.sources.insert((new.scope.clone(), thread.clone()), 1);
+                        }
+                        self.details.insert(new.scope.clone(), 1);
                         joined.push(new);
                     }
                 }
@@ -207,6 +368,11 @@ impl Views {
                 changes,
                 cursor,
             } => {
+                self.last[side] = Some(cursor.clone());
+                if changes.is_empty() {
+                    *cursor = self.cursor();
+                    return Ok(Some(frame));
+                }
                 let source = if remote {
                     Slot::Secondary
                 } else {
@@ -225,14 +391,31 @@ impl Views {
                         | Change::Retired { thread }
                         | Change::Notification { thread, .. } => Some(thread),
                         Change::Session { session } => Some(&session.id),
-                        Change::State { .. } if source != backend.admission => continue,
+                        Change::State { .. }
+                            if *self.details.entry(scope.clone()).or_insert(side) != side =>
+                        {
+                            continue;
+                        }
                         _ => None,
                     };
-                    if let Some(id) = thread
-                        && let Some(owner) = pool.owners.owner(scope, "native", id)?
-                        && owner != source
-                    {
-                        continue;
+                    if let Some(id) = thread {
+                        let key = (scope.clone(), id.clone());
+                        let owner = pool.owners.owner(scope, "native", id)?;
+                        let shown = match owner {
+                            Some(owner) => owner == source,
+                            // A transcript replaces the thread's base; anything else
+                            // follows the engine whose base the client holds.
+                            None => match change {
+                                Change::Transcript { .. } => {
+                                    self.sources.insert(key, side);
+                                    true
+                                }
+                                _ => *self.sources.entry(key).or_insert(side) == side,
+                            },
+                        };
+                        if !shown {
+                            continue;
+                        }
                     }
                     match &mut change {
                         Change::Sessions { sessions } => {
@@ -315,15 +498,25 @@ impl Views {
     }
 }
 
+/// The second engine's approval IDs, distinct from the primary's. A text ID keeps
+/// its beginning, which clients read: `ox-yolo-` marks a YOLO acceptance.
+const MARK: &str = "#ox-update";
 fn public_id(id: &RequestId) -> io::Result<RequestId> {
-    Ok(RequestId::Text(format!(
-        "ox-update/{}",
-        serde_json::to_string(id)?
-    )))
+    Ok(RequestId::Text(match id {
+        RequestId::Text(text) => format!("{text}{MARK}"),
+        other => format!("ox-update/{}", serde_json::to_string(other)?),
+    }))
+}
+#[cfg(test)]
+pub(super) fn public_id_for_test(id: &RequestId) -> RequestId {
+    public_id(id).unwrap()
 }
 pub(super) fn native_id(id: &RequestId) -> Option<RequestId> {
     let RequestId::Text(text) = id else {
         return None;
     };
+    if let Some(native) = text.strip_suffix(MARK) {
+        return Some(RequestId::Text(native.to_owned()));
+    }
     serde_json::from_str(text.strip_prefix("ox-update/")?).ok()
 }

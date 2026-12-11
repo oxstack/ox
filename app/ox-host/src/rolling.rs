@@ -1,3 +1,4 @@
+pub(crate) mod absorb;
 mod bridge;
 pub(crate) mod ownership;
 #[cfg(test)]
@@ -62,6 +63,10 @@ pub(crate) struct Backend {
     primary_at_selection: PathBuf,
     admission: ownership::Slot,
     socket: PathBuf,
+    /// The engine has stopped for the primary to take its conversations over at
+    /// its next start. Nothing starts it again meanwhile.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    absorb: bool,
     /// Fields a newer release wrote, kept when this one rewrites the record.
     #[serde(flatten)]
     extra: serde_json::Map<String, serde_json::Value>,
@@ -109,6 +114,10 @@ pub(crate) struct Pool {
     ranges: Mutex<std::collections::HashMap<PathBuf, Option<(u32, u32)>>>,
     /// The other engine stopped so this host can switch. Do not start it again.
     switching: std::sync::atomic::AtomicBool,
+    /// The other engine's drain for `ox host restart`, which this host waits for.
+    draining: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// Closed merged connections a client can resume from.
+    resumable: Mutex<std::collections::VecDeque<views::Kept>>,
 }
 
 /// What staging a verified package for new conversations did.
@@ -152,6 +161,71 @@ fn binary_of(generation: &Path) -> PathBuf {
         .join("ox-host")
 }
 
+fn read_selection(state: &Path) -> io::Result<Option<Backend>> {
+    match std::fs::File::open(state.join(absorb::SELECTION)) {
+        Ok(f) => Ok(Some(serde_json::from_reader(f)?)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn write_selection(state: &Path, backend: &Backend) -> io::Result<()> {
+    let mut record = tempfile::NamedTempFile::new_in(state)?;
+    serde_json::to_writer(record.as_file_mut(), backend)?;
+    record.as_file().sync_all()?;
+    record.persist(state.join(absorb::SELECTION))?;
+    std::fs::File::open(state)?.sync_all()
+}
+
+fn secondary_paths(state: &Path, backend: &Backend) -> Paths {
+    Paths {
+        state_dir: state.join(absorb::SECONDARY),
+        socket: backend.socket.clone(),
+    }
+}
+
+/// Before the primary's engine opens its ledger, take over the conversations of a
+/// second engine that only finishes older work: one this release replaced, or one
+/// stopped for a switch. It must be idle, and this release must read its ledger.
+/// A busy engine keeps serving its conversations; [`Pool::watch`] retires it later.
+pub(crate) fn absorb_at_startup(paths: &Paths) -> io::Result<()> {
+    let Some(mut saved) = read_selection(&paths.state_dir)? else {
+        return Ok(());
+    };
+    let exe = std::env::current_exe()?.canonicalize()?;
+    let Some(local) = generation_dir(&exe) else {
+        return Ok(());
+    };
+    let other = secondary_paths(&paths.state_dir, &saved);
+    if !saved.absorb {
+        if saved.admission != ownership::Slot::Primary && saved.primary_at_selection == local {
+            return Ok(());
+        }
+        if crate::updates::verify_replacement(&exe, &other.state_dir, crate::handover::version())
+            .is_err()
+        {
+            return Ok(());
+        }
+        let Some((lease, bound)) = quiesce(&other, false)? else {
+            return Ok(());
+        };
+        crate::control::retire_generation(&other, bound)?;
+        drop(lease);
+        saved.absorb = true;
+        write_selection(&paths.state_dir, &saved)?;
+    }
+    match absorb::merge(&paths.state_dir, &other.state_dir) {
+        Ok(()) => absorb::finish(&paths.state_dir),
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+            // It serves its conversations again until it can retire.
+            ox_host_service::errlog::record(&e.to_string());
+            saved.absorb = false;
+            write_selection(&paths.state_dir, &saved)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 impl Pool {
     pub(crate) fn attach(
         self: &Arc<Self>,
@@ -181,48 +255,49 @@ impl Pool {
             public: paths.socket.clone(),
             ranges: Default::default(),
             switching: Default::default(),
+            draining: Default::default(),
+            resumable: Default::default(),
         });
-        let selected = match std::fs::File::open(paths.state_dir.join("session-generation.json")) {
-            Ok(f) => Some(serde_json::from_reader::<_, Backend>(f)?),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e),
+        let Some(saved) = read_selection(&paths.state_dir)? else {
+            // Records left by an interrupted takeover route nothing now.
+            absorb::clear_owners(&paths.state_dir)?;
+            return Ok(Some(pool));
         };
-        if let Some(saved) = selected {
-            let admission =
-                if saved.primary_at_selection != pool.local && saved.generation != pool.local {
-                    ownership::Slot::Primary
-                } else {
-                    saved.admission
-                };
-            // The saved release may be gone or unable to serve beside this one, for
-            // example after a rollback. This release then serves that ledger itself.
-            // The host starts either way; the conversations wait for the next try.
-            let started = pool.start_secondary(
-                &binary_of(&saved.generation),
-                &saved.version,
-                admission,
-                false,
-                None,
-            );
-            if let Err(error) = started.map(|_| ()).or_else(|error| {
-                if saved.generation == pool.local {
-                    return Err(error);
-                }
-                let own = std::env::current_exe()?.canonicalize()?;
-                let version = crate::handover::version();
-                crate::updates::verify_replacement(
-                    &own,
-                    &pool.state.join("session-generations/secondary"),
-                    version,
-                )?;
-                pool.start_secondary(&own, version, ownership::Slot::Primary, false, None)
-                    .map(|_| ())
-            }) {
-                ox_host_service::errlog::record(&format!(
-                    "Could not start the conversations of OX {}: {error}",
-                    saved.version
-                ));
+        if saved.absorb {
+            // The takeover waits for this host to be idle. Its engine stays stopped.
+            *pool.selected.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(saved));
+            return Ok(Some(pool));
+        }
+        // After this host changes release, the other engine only finishes its work.
+        let admission = if saved.primary_at_selection != pool.local {
+            ownership::Slot::Primary
+        } else {
+            saved.admission
+        };
+        // The saved release may be gone or unable to serve beside this one, for
+        // example after a rollback. This release then serves that ledger itself.
+        // The host starts either way; the conversations wait for the next try.
+        let started = pool.start_secondary(
+            &binary_of(&saved.generation),
+            &saved.version,
+            admission,
+            false,
+            None,
+        );
+        if let Err(error) = started.map(|_| ()).or_else(|error| {
+            if saved.generation == pool.local {
+                return Err(error);
             }
+            let own = std::env::current_exe()?.canonicalize()?;
+            let version = crate::handover::version();
+            crate::updates::verify_replacement(&own, &pool.state.join(absorb::SECONDARY), version)?;
+            pool.start_secondary(&own, version, ownership::Slot::Primary, false, None)
+                .map(|_| ())
+        }) {
+            ox_host_service::errlog::record(&format!(
+                "Could not start the conversations of OX {}: {error}",
+                saved.version
+            ));
         }
         Ok(Some(pool))
     }
@@ -234,20 +309,57 @@ impl Pool {
             std::thread::sleep(Duration::from_millis(5));
         }
     }
-    pub(crate) fn stop(&self) -> io::Result<()> {
-        let selected = self
-            .selected
+
+    fn current(&self) -> Option<Arc<Backend>> {
+        self.selected
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .clone();
-        if let Some(backend) = selected {
-            let paths = Paths {
-                state_dir: self.state.clone(),
-                socket: backend.socket.clone(),
-            };
-            crate::control::stop(&paths)?;
+            .clone()
+    }
+
+    /// Whether a second engine is selected. Without one, every conversation is
+    /// the primary's and nothing needs a routing record.
+    pub(super) fn tracking(&self) -> bool {
+        self.current().is_some()
+    }
+
+    pub(crate) fn stop(&self) -> io::Result<()> {
+        if let Some(backend) = self.current()
+            && !backend.absorb
+        {
+            crate::control::stop(&secondary_paths(&self.state, &backend))?;
         }
         Ok(())
+    }
+
+    /// `ox host restart` drains this host. The other engine finishes its turns
+    /// within the same bound, and the host waits for it in [`Pool::finish_drain`].
+    /// The restarted host starts it again.
+    pub(crate) fn drain(self: &Arc<Self>, bound: Duration) {
+        let Some(backend) = self.current().filter(|b| !b.absorb) else {
+            return;
+        };
+        let other = secondary_paths(&self.state, &backend);
+        self.switching
+            .store(true, std::sync::atomic::Ordering::Release);
+        let handle = std::thread::spawn(move || {
+            if let Err(error) = crate::control::retire_generation(&other, bound) {
+                ox_host_service::errlog::record(&format!(
+                    "Could not drain the other host release: {error}"
+                ));
+            }
+        });
+        *self.draining.lock().unwrap_or_else(|p| p.into_inner()) = Some(handle);
+    }
+    pub(crate) fn finish_drain(&self) {
+        let handle = self
+            .draining
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some(handle) = handle {
+            let _ = handle.join();
+        }
     }
 
     /// The verified successor's age belongs to the writer being retired. Package
@@ -284,12 +396,7 @@ impl Pool {
         retire_by: Option<u64>,
         immediate: bool,
     ) -> io::Result<()> {
-        let selected = self
-            .selected
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
-        if let Some(active) = selected
+        if let Some(active) = self.current()
             && generation_dir(target).as_ref() != Some(&active.generation)
         {
             self.deadline("secondary", &active.generation, retire_by)?;
@@ -303,19 +410,6 @@ impl Pool {
         Ok(())
     }
 
-    pub(crate) fn finish_forced_update(&self) -> io::Result<()> {
-        let path = self.state.join("finish-generation-update.json");
-        let target: PathBuf = match std::fs::File::open(&path) {
-            Ok(f) => serde_json::from_reader(f)?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e),
-        };
-        let running = std::env::current_exe()?.canonicalize()?;
-        if target == running && self.converge(&running, crate::handover::version(), true, true)? {
-            std::fs::remove_file(path)?;
-        }
-        Ok(())
-    }
     fn range(&self, binary: &Path) -> Option<(u32, u32)> {
         let mut ranges = self.ranges.lock().unwrap_or_else(|p| p.into_inner());
         *ranges
@@ -325,7 +419,8 @@ impl Pool {
 
     /// Serve new conversations from `binary` while this engine finishes its work.
     /// An idle second engine on an older release moves to `binary`; a busy one keeps
-    /// new conversations until it is idle or its retirement deadline passes.
+    /// new conversations until it is idle, its retirement deadline passes, or the
+    /// operator asks to install now (`immediate`).
     pub(crate) fn stage(
         &self,
         binary: &Path,
@@ -333,22 +428,18 @@ impl Pool {
         retire_by: Option<u64>,
         revision: u64,
         automatic: bool,
+        immediate: bool,
     ) -> io::Result<Staged> {
         if !accepts(self.range(binary), ox_desk_core::host_protocol::VERSION) {
             return Ok(Staged::Incompatible);
         }
-        let prior = self
-            .selected
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
-        let mut force = false;
-        if let Some(prior) = prior {
-            if generation_dir(binary).as_ref() == Some(&prior.generation) {
+        let mut force = immediate;
+        if let Some(prior) = self.current() {
+            if generation_dir(binary).as_ref() == Some(&prior.generation) && !prior.absorb {
                 return Ok(Staged::Serving);
             }
             let at = self.deadline("secondary", &prior.generation, retire_by)?;
-            force = automatic && now()? >= at;
+            force |= automatic && now()? >= at;
         }
         match self.start_secondary(
             binary,
@@ -371,8 +462,9 @@ impl Pool {
     }
 
     /// Whether this host may now become `target`. When `target` cannot greet the
-    /// other engine, that engine first moves its ledger to `target`: it is stopped
-    /// once idle, or at `force`, and `target` starts it again after the switch.
+    /// other engine, that engine stops once idle, or at `force`, and `target` takes
+    /// its conversations over when it starts. [`Pool::abandon_switch`] undoes this
+    /// when the switch does not happen.
     pub(crate) fn prepare_switch(
         &self,
         target: &Path,
@@ -382,56 +474,71 @@ impl Pool {
         let generation = generation_dir(target)
             .ok_or_else(|| io::Error::other("Cannot locate verified package"))?;
         let _transition = self.transition.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(active) = self
-            .selected
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
-        else {
+        let Some(active) = self.current() else {
             return Ok(true);
         };
-        if active.generation == generation
+        if active.absorb
+            || active.generation == generation
             || self
                 .range(target)
                 .is_some_and(|(_, max)| accepts(self.range(&binary_of(&active.generation)), max))
         {
             return Ok(true);
         }
-        let other = Paths {
-            state_dir: self.state.join("session-generations/secondary"),
-            socket: active.socket.clone(),
-        };
+        let other = secondary_paths(&self.state, &active);
         let Some((reservation, bound)) = quiesce(&other, force)? else {
             return Ok(false);
         };
         crate::updates::verify_replacement(target, &other.state_dir, version)?;
         self.switching
             .store(true, std::sync::atomic::Ordering::Release);
-        crate::control::retire_generation(&other, bound)?;
-        drop(reservation);
-        // A release from before rolling handoffs ignores the record. Keep it for
-        // the next release that reads it.
-        if self.range(target).is_none() {
-            return Ok(true);
+        let stopped = crate::control::retire_generation(&other, bound).and_then(|()| {
+            drop(reservation);
+            // A release from before rolling handoffs ignores the record and leaves
+            // the conversations for the next release that reads it.
+            self.mark_absorb(&active, true)
+        });
+        if let Err(error) = stopped {
+            self.abandon_switch();
+            return Err(error);
         }
+        Ok(true)
+    }
+
+    fn mark_absorb(&self, active: &Backend, absorb: bool) -> io::Result<()> {
         let backend = Backend {
+            generation: active.generation.clone(),
+            version: active.version.clone(),
+            primary_at_selection: active.primary_at_selection.clone(),
+            admission: active.admission,
             socket: active.socket.clone(),
-            generation,
-            version: version.into(),
-            primary_at_selection: self.local.clone(),
-            admission: ownership::Slot::Primary,
+            absorb,
             extra: active.extra.clone(),
         };
         self.persist(&backend)?;
         *self.selected.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(backend));
         self.announce();
-        Ok(true)
+        Ok(())
     }
 
-    /// The switch prepared by [`Pool::prepare_switch`] did not happen.
+    /// The switch prepared by [`Pool::prepare_switch`] did not happen. An engine
+    /// stopped for it serves its conversations again.
     pub(crate) fn abandon_switch(&self) {
-        self.switching
-            .store(false, std::sync::atomic::Ordering::Release);
+        if self
+            .switching
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+            && let Some(active) = self.current()
+            && active.absorb
+        {
+            let result = self
+                .mark_absorb(&active, false)
+                .and_then(|()| self.revive());
+            if let Err(error) = result {
+                ox_host_service::errlog::record(&format!(
+                    "Could not restart the other host release: {error}"
+                ));
+            }
+        }
     }
 
     /// Start the selected engine again after it stopped unexpectedly. Its turns
@@ -441,12 +548,7 @@ impl Pool {
             return Ok(());
         }
         let _transition = self.transition.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(backend) = self
-            .selected
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
-        else {
+        let Some(backend) = self.current().filter(|b| !b.absorb) else {
             return Ok(());
         };
         let id = crate::identity::load(&self.state)?.to_string();
@@ -454,11 +556,7 @@ impl Pool {
     }
 
     fn persist(&self, backend: &Backend) -> io::Result<()> {
-        let mut record = tempfile::NamedTempFile::new_in(&self.state)?;
-        serde_json::to_writer(record.as_file_mut(), backend)?;
-        record.as_file().sync_all()?;
-        record.persist(self.state.join("session-generation.json"))?;
-        std::fs::File::open(&self.state)?.sync_all()
+        write_selection(&self.state, backend)
     }
 
     fn announce(&self) {
@@ -477,31 +575,95 @@ impl Pool {
             });
     }
 
-    pub(crate) fn converge(
-        &self,
-        binary: &Path,
-        version: &str,
-        immediate: bool,
-        automatic: bool,
-    ) -> io::Result<bool> {
-        let prior = self
-            .selected
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
-        let Some(prior) = prior else { return Ok(true) };
-        if prior.generation == self.local || prior.admission != ownership::Slot::Primary {
-            return Ok(true);
-        }
-        let deadline = self.deadline("secondary", &prior.generation, None)?;
-        self.start_secondary(
-            binary,
-            version,
-            ownership::Slot::Primary,
-            immediate || (automatic && now()? >= deadline),
-            None,
-        )
+    /// Retire a second engine that only finishes older work, so this release
+    /// serves alone. Once that engine and this host are both idle, the engine stops
+    /// and this host restarts on its own release, which takes the conversations
+    /// over before it opens its ledger. Past the engine's retirement deadline, or
+    /// after "install now", its turns get the drain bound `ox host restart` gives.
+    pub(crate) fn watch(
+        self: &Arc<Self>,
+        public: Paths,
+        tx: std::sync::mpsc::SyncSender<crate::engine::Message>,
+    ) -> io::Result<()> {
+        let pool = self.clone();
+        std::thread::Builder::new()
+            .name("session-host-retire".into())
+            .spawn(move || {
+                let mut reported = None;
+                loop {
+                    std::thread::sleep(RETIRE_POLL);
+                    match pool.retire_into_primary(&public) {
+                        Ok(Some(lease)) => {
+                            let Ok(exe) = std::env::current_exe().and_then(|e| e.canonicalize())
+                            else {
+                                continue;
+                            };
+                            let _ = tx.send(crate::engine::Message::Replace(exe, Some(lease)));
+                            return;
+                        }
+                        Ok(None) => reported = None,
+                        Err(error) => {
+                            let text = error.to_string();
+                            if reported.as_ref() != Some(&text) {
+                                ox_host_service::errlog::record(&format!(
+                                    "Could not retire the other host release: {text}"
+                                ));
+                                reported = Some(text);
+                            }
+                        }
+                    }
+                }
+            })?;
+        Ok(())
     }
+
+    /// This host's idle reservation once it may restart to take the other engine's
+    /// conversations over. The other engine is checked first, so a busy one never
+    /// holds this host's reservation, even briefly.
+    fn retire_into_primary(&self, public: &Paths) -> io::Result<Option<UnixStream>> {
+        let Some(active) = self.current() else {
+            return Ok(None);
+        };
+        if self.switching.load(std::sync::atomic::Ordering::Acquire)
+            || (!active.absorb && active.admission != ownership::Slot::Primary)
+        {
+            return Ok(None);
+        }
+        if active.absorb {
+            return reserve_primary(public);
+        }
+        let other = secondary_paths(&self.state, &active);
+        let deadline = self.deadline("secondary", &active.generation, None)?;
+        let automatic = ox_host_web::host_updates::UPDATES
+            .get()
+            .is_some_and(|c| c.current().1.mode == ox_host_web::host_updates::Mode::Automatic);
+        let force = self.state.join("finish-generation-update.json").exists()
+            || (automatic && now()? >= deadline);
+        let Some((other_lease, bound)) = quiesce(&other, force)? else {
+            return Ok(None);
+        };
+        // An idle engine retires only when this host is idle too, since it restarts
+        // right after. A forced drain runs first, with this host still serving.
+        let primary = if bound.is_zero() {
+            let Some(primary) = reserve_primary(public)? else {
+                return Ok(None);
+            };
+            Some(primary)
+        } else {
+            None
+        };
+        let own = std::env::current_exe()?.canonicalize()?;
+        crate::updates::verify_replacement(&own, &other.state_dir, crate::handover::version())?;
+        let _transition = self.transition.lock().unwrap_or_else(|p| p.into_inner());
+        if !self.current().is_some_and(|now| Arc::ptr_eq(&now, &active)) {
+            return Ok(None);
+        }
+        crate::control::retire_generation(&other, bound)?;
+        drop(other_lease);
+        self.mark_absorb(&active, true)?;
+        Ok(primary)
+    }
+
     fn start_secondary(
         &self,
         binary: &Path,
@@ -518,19 +680,12 @@ impl Pool {
             ));
         }
         let _transition = self.transition.lock().unwrap_or_else(|p| p.into_inner());
-        let previous = self
-            .selected
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
+        let previous = self.current();
         if let Some(active) = &previous {
-            if active.generation == generation {
+            if active.generation == generation && !active.absorb {
                 return Ok(true);
             }
-            let other = Paths {
-                state_dir: self.state.join("session-generations/secondary"),
-                socket: active.socket.clone(),
-            };
+            let other = secondary_paths(&self.state, active);
             let Some((reservation, bound)) = quiesce(&other, force)? else {
                 return Ok(false);
             };
@@ -550,15 +705,20 @@ impl Pool {
             primary_at_selection: self.local.clone(),
             admission,
             socket: self.socket_dir.join(format!("g-{}.sock", &hash[..16])),
+            absorb: false,
             extra: previous
                 .as_ref()
                 .map(|p| p.extra.clone())
                 .unwrap_or_default(),
         };
-        if let Err(error) = self.ensure_running(&backend, binary, &id) {
-            if let Some(old) = previous {
-                self.ensure_running(&old, &binary_of(&old.generation), &id)?;
+        let restore = |old: &Option<Arc<Backend>>| -> io::Result<()> {
+            if let Some(old) = old.as_ref().filter(|o| !o.absorb) {
+                self.ensure_running(old, &binary_of(&old.generation), &id)?;
             }
+            Ok(())
+        };
+        if let Err(error) = self.ensure_running(&backend, binary, &id) {
+            restore(&previous)?;
             return Err(error);
         }
         let socket = backend.socket.clone();
@@ -573,12 +733,10 @@ impl Pool {
                 .expect("update controller");
             if controller.while_current(rev, admit)?.is_none() {
                 crate::control::stop(&Paths {
-                    state_dir: self.state.join("session-generations/secondary"),
+                    state_dir: self.state.join(absorb::SECONDARY),
                     socket,
                 })?;
-                if let Some(old) = previous {
-                    self.ensure_running(&old, &binary_of(&old.generation), &id)?;
-                }
+                restore(&previous)?;
                 return Ok(false);
             }
         } else {
@@ -614,14 +772,26 @@ impl Pool {
     }
 }
 
+fn reserve_primary(public: &Paths) -> io::Result<Option<UnixStream>> {
+    match crate::updates::reserve(public) {
+        Ok(crate::updates::IdleProbe::Reserved(primary)) => Ok(Some(primary)),
+        Ok(crate::updates::IdleProbe::Busy(_)) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// How often the primary checks whether a second engine that only finishes older
+/// work can retire.
+const RETIRE_POLL: Duration = Duration::from_secs(5);
+
 /// Hold the other engine idle before it retires, and how long its drain may take.
-/// `None` while it is busy and not forced. Forced work gets the same 30 seconds
-/// a forced primary update gives a running turn.
+/// `None` while it is busy and not forced. Forced work gets the bound
+/// `ox host restart` gives running turns; the drain ends when they finish.
 fn quiesce(other: &Paths, force: bool) -> io::Result<Option<(Option<UnixStream>, Duration)>> {
     match crate::updates::reserve(other) {
         Ok(crate::updates::IdleProbe::Reserved(lease)) => Ok(Some((Some(lease), Duration::ZERO))),
         Ok(crate::updates::IdleProbe::Busy(_)) if !force => Ok(None),
-        Ok(crate::updates::IdleProbe::Busy(_)) => Ok(Some((None, Duration::from_secs(30)))),
+        Ok(crate::updates::IdleProbe::Busy(_)) => Ok(Some((None, crate::control::DEFAULT_BOUND))),
         // Not running, for example after a crash: there is nothing to drain.
         Err(_) if crate::control::probe(other)?.is_none() => Ok(Some((None, Duration::ZERO))),
         Err(e) => Err(e),
