@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::{
     sync::{mpsc, oneshot},
@@ -26,8 +26,118 @@ const MAX_RETAINED: usize = 128;
 const MAX_TEXT: usize = 64 * 1024;
 const MAX_TASK_BYTES: usize = 128 * 1024;
 const MAX_MESSAGE_BYTES: usize = 16 * 1024;
+/// Default upper bound for a single worker stdout JSON-RPC line so a
+/// misbehaving child printing unbounded non-newline output cannot OOM the
+/// gateway process. Override with `OX_WORKER_MAX_STDOUT_LINE_BYTES` (`0`
+/// disables the limit).
+pub(super) const MAX_STDOUT_LINE_BYTES: usize = 64 * 1024 * 1024;
+const STDOUT_LINE_LIMIT_ENV: &str = "OX_WORKER_MAX_STDOUT_LINE_BYTES";
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const CODEX_FLUSH_GRACE: Duration = Duration::from_secs(2);
+
+/// Resolve the effective child stdout line limit from `OX_WORKER_MAX_STDOUT_LINE_BYTES`:
+/// - unset or invalid -> `Some(default)`
+/// - `0` -> `None` (unlimited)
+/// - positive integer -> `Some(value)`
+pub(super) fn stdout_line_limit(default: usize) -> Option<usize> {
+    parse_stdout_line_limit(
+        std::env::var(STDOUT_LINE_LIMIT_ENV).ok().as_deref(),
+        default,
+    )
+}
+
+fn parse_stdout_line_limit(raw: Option<&str>, default: usize) -> Option<usize> {
+    match raw.and_then(|v| v.trim().parse::<usize>().ok()) {
+        Some(0) => None,
+        Some(limit) => Some(limit),
+        None => Some(default),
+    }
+}
+
+/// Cancel-safe bounded line reader for child stdout pipes.
+/// Partial bytes stay in `self.buf` across `tokio::select!` cancellations, and
+/// buffered memory never grows past `limit + 1` when a limit is configured.
+pub(super) struct BoundedLines<R> {
+    reader: BufReader<R>,
+    buf: Vec<u8>,
+    limit: Option<usize>,
+}
+
+impl<R: AsyncRead + Unpin> BoundedLines<R> {
+    pub(super) fn new(reader: R, limit: Option<usize>) -> Self {
+        Self {
+            reader: BufReader::new(reader),
+            buf: Vec::new(),
+            limit,
+        }
+    }
+
+    pub(super) async fn next_line(&mut self) -> std::io::Result<Option<String>> {
+        loop {
+            let chunk = self.reader.fill_buf().await?;
+            if chunk.is_empty() {
+                if self.buf.is_empty() {
+                    return Ok(None);
+                }
+                let raw = std::mem::take(&mut self.buf);
+                if let Some(limit) = self.limit
+                    && raw.len() > limit
+                {
+                    return Err(line_too_long(limit));
+                }
+                return finish_line(raw).map(Some);
+            }
+            if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+                let trailing_cr = if pos > 0 {
+                    chunk[pos - 1] == b'\r'
+                } else {
+                    self.buf.last() == Some(&b'\r')
+                };
+                let content_len = self.buf.len() + pos - usize::from(trailing_cr);
+                if let Some(limit) = self.limit
+                    && content_len > limit
+                {
+                    self.reader.consume(pos + 1);
+                    self.buf.clear();
+                    return Err(line_too_long(limit));
+                }
+                self.buf.extend_from_slice(&chunk[..pos]);
+                self.reader.consume(pos + 1);
+                let mut raw = std::mem::take(&mut self.buf);
+                if trailing_cr {
+                    raw.pop();
+                }
+                return finish_line(raw).map(Some);
+            }
+            let n = chunk.len();
+            let next_len = self.buf.len() + n;
+            // Allow one extra byte only if it is a trailing `\r` that could be
+            // followed immediately by `\n` in the next chunk.
+            if let Some(limit) = self.limit
+                && (next_len > limit + 1 || (next_len == limit + 1 && chunk.last() != Some(&b'\r')))
+            {
+                self.reader.consume(n);
+                self.buf.clear();
+                return Err(line_too_long(limit));
+            }
+            self.buf.extend_from_slice(chunk);
+            self.reader.consume(n);
+        }
+    }
+}
+
+fn line_too_long(limit: usize) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        format!(
+            "worker stdout line exceeded {limit}-byte limit (set {STDOUT_LINE_LIMIT_ENV}=0 to disable)"
+        ),
+    )
+}
+
+fn finish_line(raw: Vec<u8>) -> std::io::Result<String> {
+    String::from_utf8(raw).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
 
 pub(super) struct PreparedStart {
     request: Start,
@@ -871,8 +981,11 @@ impl WorkerProcess {
         })
     }
 
-    fn output(&mut self) -> Lines<BufReader<ChildStdout>> {
-        BufReader::new(self.child.stdout.take().expect("worker stdout is piped")).lines()
+    fn output(&mut self) -> BoundedLines<ChildStdout> {
+        BoundedLines::new(
+            self.child.stdout.take().expect("worker stdout is piped"),
+            stdout_line_limit(MAX_STDOUT_LINE_BYTES),
+        )
     }
 
     /// Wait for the direct child to exit, terminate any surviving descendants
@@ -961,7 +1074,7 @@ impl Drop for WorkerProcess {
 /// before any user message: an unoffered model ends the job with nothing inferred.
 async fn pin_claude_model(
     input: &mut ChildStdin,
-    lines: &mut Lines<BufReader<ChildStdout>>,
+    lines: &mut BoundedLines<ChildStdout>,
     requested: &str,
     state: &Mutex<State>,
     home: Option<&Path>,
@@ -1355,14 +1468,14 @@ async fn run_antigravity(
         .stdin
         .take()
         .ok_or("Antigravity stdin unavailable")?;
-    let mut lines = BufReader::new(
+    let mut lines = BoundedLines::new(
         process
             .child
             .stdout
             .take()
             .ok_or("Antigravity stdout unavailable")?,
-    )
-    .lines();
+        stdout_line_limit(MAX_STDOUT_LINE_BYTES),
+    );
     let mut next_id = 1u64;
     let acp_rpc = |id: u64, method: &str, params: Value| json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
     let init = acp_call(
@@ -1615,7 +1728,7 @@ async fn run_antigravity(
 
 async fn acp_call(
     input: &mut ChildStdin,
-    lines: &mut Lines<BufReader<ChildStdout>>,
+    lines: &mut BoundedLines<ChildStdout>,
     frame: Value,
     id: u64,
     method: &str,
@@ -1758,7 +1871,7 @@ fn acp_matches_model(payload: &Value, requested: &str) -> bool {
 
 async fn rpc(
     input: &mut ChildStdin,
-    lines: &mut Lines<BufReader<ChildStdout>>,
+    lines: &mut BoundedLines<ChildStdout>,
     id: u64,
     method: &str,
     params: Value,
@@ -2538,5 +2651,56 @@ for line in sys.stdin:
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         }
+    }
+
+    #[tokio::test]
+    async fn bounded_lines_handles_lf_crlf_eof_cancel_safety_and_limit() {
+        use tokio::io::AsyncWriteExt;
+
+        // 1. LF, CRLF at exact limit, and EOF without trailing newline.
+        let cursor = std::io::Cursor::new(b"abcde\r\nhello\nlast".to_vec());
+        let mut lines = BoundedLines::new(cursor, Some(5));
+        assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("abcde"));
+        assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("hello"));
+        assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("last"));
+        assert_eq!(lines.next_line().await.unwrap(), None);
+
+        // 2. Oversized line fails with InvalidData without growing past the cap.
+        let oversized = std::io::Cursor::new(vec![b'x'; 32]);
+        let mut lines = BoundedLines::new(oversized, Some(8));
+        let err = lines.next_line().await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains(STDOUT_LINE_LIMIT_ENV));
+        assert!(lines.buf.is_empty());
+
+        // 3. `None` (OX_WORKER_MAX_STDOUT_LINE_BYTES=0) disables the limit cleanly.
+        assert_eq!(parse_stdout_line_limit(None, 64), Some(64));
+        assert_eq!(parse_stdout_line_limit(Some("0"), 64), None);
+        assert_eq!(parse_stdout_line_limit(Some("128"), 64), Some(128));
+        assert_eq!(parse_stdout_line_limit(Some("not-a-number"), 64), Some(64));
+        let mut unlimited = BoundedLines::new(std::io::Cursor::new(vec![b'y'; 32]), None);
+        assert_eq!(
+            unlimited.next_line().await.unwrap().as_deref(),
+            Some("yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy")
+        );
+
+        // 4. Cancel-safety across tokio::select! preserves partial bytes mid-line.
+        let (mut writer, reader) = tokio::io::duplex(64);
+        let mut lines = BoundedLines::new(reader, Some(64));
+        writer.write_all(b"partial-").await.unwrap();
+        let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
+        tx.send(()).unwrap();
+        tokio::select! {
+            biased;
+            _ = &mut rx => {}
+            _ = lines.next_line() => unreachable!("no newline written yet"),
+        }
+        // Drive one poll so `partial-` is buffered, then cancel again before newline.
+        let _ = tokio::time::timeout(Duration::from_millis(20), lines.next_line()).await;
+        writer.write_all(b"complete\n").await.unwrap();
+        assert_eq!(
+            lines.next_line().await.unwrap().as_deref(),
+            Some("partial-complete")
+        );
     }
 }

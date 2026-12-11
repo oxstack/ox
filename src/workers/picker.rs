@@ -8,7 +8,7 @@ use std::process::Stdio;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::AsyncWriteExt;
 
 use crate::claude_models::{self, PickerModel};
 
@@ -16,6 +16,7 @@ const FILE: &str = "claude-subscription-models.json";
 const TTL_SECONDS: i64 = 6 * 60 * 60;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 const PROBE_ID: &str = "ox-model-picker";
+const MAX_PROBE_LINE_BYTES: usize = 8 * 1024 * 1024;
 
 fn now() -> i64 {
     SystemTime::now()
@@ -126,8 +127,10 @@ async fn probe(home: &Path) -> Result<(Option<String>, Vec<PickerModel>), String
     command.process_group(0);
     let mut process = super::jobs::WorkerProcess::spawn(command).map_err(|e| e.to_string())?;
     let mut input = process.child.stdin.take().expect("probe stdin is piped");
-    let mut lines =
-        BufReader::new(process.child.stdout.take().expect("probe stdout is piped")).lines();
+    let mut lines = super::jobs::BoundedLines::new(
+        process.child.stdout.take().expect("probe stdout is piped"),
+        super::jobs::stdout_line_limit(MAX_PROBE_LINE_BYTES),
+    );
     let request = claude_models::initialize_request(PROBE_ID).to_string() + "\n";
     input
         .write_all(request.as_bytes())
@@ -138,7 +141,16 @@ async fn probe(home: &Path) -> Result<(Option<String>, Vec<PickerModel>), String
     // Claude Code answers its queued initialize before it exits.
     drop(input);
     let reply = tokio::time::timeout(PROBE_TIMEOUT, async {
-        while let Ok(Some(line)) = lines.next_line().await {
+        loop {
+            let line = match lines.next_line().await {
+                Ok(Some(line)) => line,
+                Ok(None) => break,
+                Err(error) => {
+                    return Err(format!(
+                        "Could not read Claude Code model probe output: {error}"
+                    ));
+                }
+            };
             let Ok(event) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
