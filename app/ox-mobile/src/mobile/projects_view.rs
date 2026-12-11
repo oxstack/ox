@@ -75,8 +75,8 @@ impl Field {
                 .placeholder(placeholder)
                 .default_value(value)
         });
-        let keyboard = cx.subscribe_in(&input, window, |_, _, event, _, cx| {
-            keyboard(event);
+        let keyboard = cx.subscribe_in(&input, window, |_, _, event, window, cx| {
+            keyboard(event, window, cx);
             cx.notify();
         });
         Self {

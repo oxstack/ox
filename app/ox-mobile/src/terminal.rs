@@ -56,8 +56,14 @@ fn client_theme(palette: Palette) -> ClientTheme {
 }
 
 #[cfg(target_os = "ios")]
+struct IosTerminalFocus {
+    focus: FocusHandle,
+    software_keyboard: bool,
+}
+
+#[cfg(target_os = "ios")]
 thread_local! {
-    static HARDWARE_SHORTCUTS: std::cell::RefCell<Option<FocusHandle>> =
+    static HARDWARE_SHORTCUTS: std::cell::RefCell<Option<IosTerminalFocus>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -67,13 +73,45 @@ extern "C" fn ox_mobile_terminal_shortcuts_active() -> bool {
     HARDWARE_SHORTCUTS.with(|focus| focus.borrow().is_some())
 }
 
+#[cfg(target_os = "ios")]
+#[unsafe(no_mangle)]
+extern "C" fn ox_mobile_terminal_software_keyboard_active() -> bool {
+    HARDWARE_SHORTCUTS.with(|focus| {
+        focus
+            .borrow()
+            .as_ref()
+            .is_some_and(|state| state.software_keyboard)
+    })
+}
+
+fn set_keyboard_focus(focus: &FocusHandle, software_keyboard: Option<bool>) {
+    #[cfg(target_os = "android")]
+    {
+        let _ = software_keyboard;
+        crate::android_ime::set_terminal_focus(focus);
+    }
+    #[cfg(target_os = "ios")]
+    HARDWARE_SHORTCUTS.with(|current| {
+        let mut current = current.borrow_mut();
+        let keep = current
+            .as_ref()
+            .filter(|state| &state.focus == focus)
+            .map(|state| state.software_keyboard)
+            .unwrap_or(false);
+        *current = Some(IosTerminalFocus {
+            focus: focus.clone(),
+            software_keyboard: software_keyboard.unwrap_or(keep),
+        });
+    });
+}
+
 fn clear_keyboard_focus(focus: &FocusHandle) {
     #[cfg(target_os = "android")]
     crate::android_ime::clear_terminal_focus(focus);
     #[cfg(target_os = "ios")]
     HARDWARE_SHORTCUTS.with(|current| {
         let mut current = current.borrow_mut();
-        if current.as_ref() == Some(focus) {
+        if current.as_ref().is_some_and(|state| &state.focus == focus) {
             *current = None;
         }
     });
@@ -159,6 +197,7 @@ pub(crate) struct Terminal {
     insert_deadline: Option<Task<()>>,
     /// Set once the user ends the shell, even before it has connected.
     closing: Arc<AtomicBool>,
+    _focus: Subscription,
     _blur: Subscription,
 }
 
@@ -320,9 +359,13 @@ impl Terminal {
         cx: &mut Context<Self>,
     ) -> Self {
         let focus = cx.focus_handle();
-        let blur = cx.on_focus_out(&focus, window, |terminal, _, _, cx| {
+        let focus_in = cx.on_focus_in(&focus, window, |terminal, _, cx| {
+            set_keyboard_focus(&terminal.focus, None);
+            cx.notify();
+        });
+        let blur = cx.on_focus_out(&focus, window, |terminal, _, window, cx| {
             clear_keyboard_focus(&terminal.focus);
-            gpui_mobile::hide_keyboard();
+            crate::mobile::hide_keyboard_on_blur(window, cx);
             cx.notify();
         });
         #[cfg(target_os = "android")]
@@ -370,6 +413,7 @@ impl Terminal {
             insert: None,
             insert_deadline: None,
             closing: Arc::default(),
+            _focus: focus_in,
             _blur: blur,
         };
         let choose = !matches!(terminal.request, OpenTerminal::ReviewedApproval { .. });
@@ -419,6 +463,10 @@ impl Terminal {
         cx.notify();
     }
 
+    pub(crate) fn is_terminal_focused(&self, window: &Window) -> bool {
+        self.focus.is_focused(window)
+    }
+
     fn blur_keyboard(&self, window: &mut Window, cx: &mut Context<Self>) {
         clear_keyboard_focus(&self.focus);
         if self.focus.is_focused(window) {
@@ -429,10 +477,7 @@ impl Terminal {
     fn focus_keyboard(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.focus.focus(window, cx);
         if self.focus.is_focused(window) {
-            #[cfg(target_os = "android")]
-            crate::android_ime::set_terminal_focus(&self.focus);
-            #[cfg(target_os = "ios")]
-            HARDWARE_SHORTCUTS.with(|focus| *focus.borrow_mut() = Some(self.focus.clone()));
+            set_keyboard_focus(&self.focus, None);
         }
     }
 
@@ -667,9 +712,10 @@ impl Terminal {
                 self.review = None;
                 self.phase = Phase::Running;
                 if self.visible {
-                    self.focus_keyboard(window, cx);
                     if self.inline {
-                        gpui_mobile::show_keyboard();
+                        self.show_system_keyboard(window, cx);
+                    } else {
+                        self.focus_keyboard(window, cx);
                     }
                 }
                 let wait = cx.background_executor().timer(PROMPT_WAIT);
@@ -1112,7 +1158,8 @@ impl Terminal {
                                 |terminal, _, window, cx| {
                                     terminal.display.toggle_search(window, cx);
                                     if terminal.display.search_open() {
-                                        gpui_mobile::show_keyboard();
+                                        terminal.key_panel = false;
+                                        crate::mobile::show_keyboard();
                                     } else {
                                         crate::mobile::Mobile::dismiss_keyboard(window, cx);
                                     }
@@ -1147,7 +1194,8 @@ impl Terminal {
                                 |terminal, _, window, cx| {
                                     terminal.display.toggle_font_field(window, cx);
                                     if terminal.display.font_field().is_some() {
-                                        gpui_mobile::show_keyboard();
+                                        terminal.key_panel = false;
+                                        crate::mobile::show_keyboard();
                                     } else {
                                         crate::mobile::Mobile::dismiss_keyboard(window, cx);
                                     }
@@ -1207,28 +1255,44 @@ impl Terminal {
                             }),
                         ),
                 )
-                .children(self.display.search_field().map(|field| {
-                    div().flex().flex_wrap().gap_1().child(field).children(
-                        [
-                            ("terminal-prev-match", "Previous match", true),
-                            ("terminal-next-match", "Next match", false),
-                        ]
-                        .map(|(id, label, backwards)| {
-                            button(id, label).on_click(cx.listener(move |terminal, _, _, cx| {
-                                if let Some(query) = terminal.display.query(cx) {
-                                    terminal.operate(Input::Find {
-                                        query: query.to_string(),
-                                        backwards,
-                                    });
-                                    cx.notify();
-                                }
-                            }))
+                .children(
+                    self.display
+                        .search_field()
+                        .zip(self.display.search_focus(cx))
+                        .map(|(field, focus)| {
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap_1()
+                                .child(crate::keyboard_on_tap(field, focus))
+                                .children(
+                                    [
+                                        ("terminal-prev-match", "Previous match", true),
+                                        ("terminal-next-match", "Next match", false),
+                                    ]
+                                    .map(
+                                        |(id, label, backwards)| {
+                                            button(id, label).on_click(cx.listener(
+                                                move |terminal, _, _, cx| {
+                                                    if let Some(query) = terminal.display.query(cx)
+                                                    {
+                                                        terminal.operate(Input::Find {
+                                                            query: query.to_string(),
+                                                            backwards,
+                                                        });
+                                                        cx.notify();
+                                                    }
+                                                },
+                                            ))
+                                        },
+                                    ),
+                                )
                         }),
-                    )
-                }))
-                .when_some(self.display.font_field(), |view, field| {
-                    view.child(field)
-                        .child(
+                )
+                .when_some(
+                    self.display.font_field().zip(self.display.font_focus(cx)),
+                    |view, (field, focus)| {
+                        view.child(crate::keyboard_on_tap(field, focus)).child(
                             button("terminal-apply-font", "Apply font").on_click(cx.listener(
                                 |terminal, _, window, cx| {
                                     terminal.display.apply_font(cx);
@@ -1237,7 +1301,8 @@ impl Terminal {
                                 },
                             )),
                         )
-                })
+                    },
+                )
             })
     }
 
@@ -1411,6 +1476,8 @@ impl Terminal {
             if self.key_panel && !self.keyboard_was_visible {
                 self.key_panel = false;
             }
+        } else if self.keyboard_was_visible && self.focus.is_focused(window) {
+            set_keyboard_focus(&self.focus, Some(false));
         }
         self.keyboard_was_visible = height.is_some();
         height.is_some()
@@ -1427,8 +1494,11 @@ impl Terminal {
 
     fn show_system_keyboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.key_panel = false;
-        self.focus_keyboard(window, cx);
-        gpui_mobile::show_keyboard();
+        self.focus.focus(window, cx);
+        if self.focus.is_focused(window) {
+            set_keyboard_focus(&self.focus, Some(true));
+        }
+        crate::mobile::show_keyboard();
         cx.notify();
     }
 
@@ -1441,15 +1511,21 @@ impl Terminal {
             return;
         }
         self.key_panel = true;
-        self.focus_keyboard(window, cx);
-        gpui_mobile::hide_keyboard();
+        self.focus.focus(window, cx);
+        if self.focus.is_focused(window) {
+            set_keyboard_focus(&self.focus, Some(false));
+        }
+        crate::mobile::hide_keyboard_now();
         cx.notify();
     }
 
-    fn toggle_keyboard(&mut self, keyboard_up: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_keyboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+        let keyboard_up =
+            Self::system_keyboard_height(window).is_some() && self.focus.is_focused(window);
         if keyboard_up || self.key_panel {
             self.key_panel = false;
+            clear_keyboard_focus(&self.focus);
             crate::mobile::Mobile::dismiss_keyboard(window, cx);
             cx.notify();
         } else {
@@ -1569,8 +1645,8 @@ impl Terminal {
                     } else {
                         "Show keyboard"
                     })
-                    .on_click(cx.listener(move |terminal, _, window, cx| {
-                        terminal.toggle_keyboard(dismiss, window, cx);
+                    .on_click(cx.listener(|terminal, _, window, cx| {
+                        terminal.toggle_keyboard(window, cx);
                     })),
             )
     }
@@ -1595,6 +1671,8 @@ impl Terminal {
             .border_1()
             .border_color(rgb(palette.line))
             .overflow_y_scroll()
+            // Keep terminal focus when a tap lands on the panel padding or gaps.
+            .on_any_mouse_down(|_, window, _| window.prevent_default())
             .child(
                 div().flex().child(
                     keycap("terminal-key-abc", palette, cx)
@@ -1992,6 +2070,10 @@ impl EntityInputHandler for Terminal {
         _: &mut Context<Self>,
     ) -> Option<usize> {
         None
+    }
+
+    fn accepts_text_input(&self, _window: &mut Window, _cx: &mut Context<Self>) -> bool {
+        !self.key_panel
     }
 
     fn text_input_configuration(

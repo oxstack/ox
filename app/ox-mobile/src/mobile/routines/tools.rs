@@ -30,8 +30,8 @@ impl Mobile {
                 .auto_grow(3, 6)
                 .placeholder(r#"{"severity":"high"}"#)
         });
-        let payload_keyboard = cx.subscribe_in(&payload, window, |_, _, event, _, cx| {
-            super::super::keyboard(event);
+        let payload_keyboard = cx.subscribe_in(&payload, window, |_, _, event, window, cx| {
+            super::super::keyboard(event, window, cx);
             cx.notify();
         });
         self.routines.error = None;
@@ -67,8 +67,8 @@ impl Mobile {
                 .placeholder("GitHub webhook signing secret")
                 .masked(true)
         });
-        let secret_keyboard = cx.subscribe_in(&secret, window, |_, _, event, _, cx| {
-            super::super::keyboard(event);
+        let secret_keyboard = cx.subscribe_in(&secret, window, |_, _, event, window, cx| {
+            super::super::keyboard(event, window, cx);
             cx.notify();
         });
         self.routines.error = None;

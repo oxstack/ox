@@ -115,31 +115,32 @@ impl Mobile {
                     .auto_grow(3, 8)
                     .placeholder("What should the worker do?")
             });
-            let input = cx.subscribe_in(&task, window, |_, _, event, _, cx| {
-                super::keyboard(event);
+            let input = cx.subscribe_in(&task, window, |_, _, event, window, cx| {
+                super::keyboard(event, window, cx);
                 cx.notify();
             });
             let checkout = cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder("Current project folder (or pick a worktree)")
             });
-            let checkout_input = cx.subscribe_in(&checkout, window, |_, _, event, _, cx| {
-                super::keyboard(event);
+            let checkout_input = cx.subscribe_in(&checkout, window, |_, _, event, window, cx| {
+                super::keyboard(event, window, cx);
                 cx.notify();
             });
             let max_minutes = cx.new(|cx| {
                 InputState::new(window, cx).placeholder("Time limit in minutes (1–10080)")
             });
-            let max_minutes_input = cx.subscribe_in(&max_minutes, window, |_, _, event, _, cx| {
-                super::keyboard(event);
-                cx.notify();
-            });
+            let max_minutes_input =
+                cx.subscribe_in(&max_minutes, window, |_, _, event, window, cx| {
+                    super::keyboard(event, window, cx);
+                    cx.notify();
+                });
             let subscription_model = cx.new(|cx| {
                 InputState::new(window, cx).placeholder("Account model ID (e.g. claude-sonnet-4-6)")
             });
             let subscription_model_input =
-                cx.subscribe_in(&subscription_model, window, |_, _, event, _, cx| {
-                    super::keyboard(event);
+                cx.subscribe_in(&subscription_model, window, |_, _, event, window, cx| {
+                    super::keyboard(event, window, cx);
                     cx.notify();
                 });
             let worktrees_binding = binding.clone();

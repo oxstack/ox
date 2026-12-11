@@ -123,8 +123,8 @@ impl Draft {
                 .placeholder("Summarize unresolved decisions in this folder")
                 .default_value(base.instructions.clone())
         });
-        let keyboard = cx.subscribe_in(&instructions, window, |_, _, event, _, cx| {
-            super::super::keyboard(event);
+        let keyboard = cx.subscribe_in(&instructions, window, |_, _, event, window, cx| {
+            super::super::keyboard(event, window, cx);
             cx.notify();
         });
         let title = Field::new("Routine name", &base.title, window, cx);

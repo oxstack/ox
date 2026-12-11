@@ -212,14 +212,14 @@ pub(super) fn controls(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoEleme
                                         .masked(true)
                                 });
                                 let subscriptions = vec![
-                                    cx.subscribe_in(&url, window, |_, _, event, _, _| {
-                                        keyboard(event)
+                                    cx.subscribe_in(&url, window, |_, _, event, window, cx| {
+                                        keyboard(event, window, cx)
                                     }),
-                                    cx.subscribe_in(&gate, window, |_, _, event, _, _| {
-                                        keyboard(event)
+                                    cx.subscribe_in(&gate, window, |_, _, event, window, cx| {
+                                        keyboard(event, window, cx)
                                     }),
-                                    cx.subscribe_in(&token, window, |_, _, event, _, _| {
-                                        keyboard(event)
+                                    cx.subscribe_in(&token, window, |_, _, event, window, cx| {
+                                        keyboard(event, window, cx)
                                     }),
                                 ];
                                 app.host_connection.relay.own_form = Some(OwnRelayForm {

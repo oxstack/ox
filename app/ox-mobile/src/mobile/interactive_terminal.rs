@@ -36,6 +36,13 @@ impl Mobile {
         })
     }
 
+    pub(super) fn inline_terminal_focused(&self, window: &Window, cx: &gpui::App) -> bool {
+        self.inline_terminal_key()
+            .filter(|key| self.composer_over_inline_terminal.as_ref() != Some(key))
+            .and_then(|key| self.inline_terminals.get(&key))
+            .is_some_and(|terminal| terminal.read(cx).is_terminal_focused(window))
+    }
+
     pub(super) fn inline_shell_is_current(&self, cx: &gpui::App) -> bool {
         self.inline_terminal_key()
             .and_then(|key| self.inline_terminals.get(&key))
