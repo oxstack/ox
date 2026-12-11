@@ -9,8 +9,12 @@ use gpui_component::{
 };
 use ox_desk_core::transcript::{Entry, item::Item};
 use std::{
+    cell::RefCell,
+    collections::VecDeque,
     fmt::{self, Write},
+    ops::Range,
     path::PathBuf,
+    sync::Arc,
 };
 
 #[derive(Clone)]
@@ -687,10 +691,6 @@ fn detail_text_parts(item: &Item, output: &str, show_all: bool) -> (String, bool
     }
 }
 
-fn detail_text(entry: &Entry, show_all: bool) -> (String, bool) {
-    detail_text_parts(&entry.item, &entry.output, show_all)
-}
-
 /// What the collapsed output shows: the whole text when short, otherwise its head and tail with
 /// a marker for what is hidden, because errors and totals sit at the end. The count is lines
 /// hidden, or bytes hidden when a few lines are very long. `None` means nothing is hidden.
@@ -745,17 +745,153 @@ fn diff_color(line: &str, p: Palette) -> Option<u32> {
     }
 }
 
+const VIRTUAL_DIFF_THRESHOLD: usize = 200;
+const DETAIL_CACHE_LIMIT: usize = 16;
+
+#[derive(Clone, PartialEq, Eq)]
+struct DetailCacheKey {
+    copy_key: SharedString,
+    revision: u64,
+    show_all: bool,
+    is_diff: bool,
+    output_len: usize,
+    payload_len: usize,
+}
+
+#[derive(Clone)]
+struct CachedDetail {
+    text: Arc<str>,
+    truncated: bool,
+    line_ranges: Arc<Vec<Range<usize>>>,
+    widest_line: Option<usize>,
+}
+
+thread_local! {
+    static DETAIL_CACHE: RefCell<VecDeque<(DetailCacheKey, CachedDetail)>> =
+        const { RefCell::new(VecDeque::new()) };
+}
+
+fn payload_len(item: &Item) -> usize {
+    match item {
+        Item::FileChange { changes, .. } => {
+            changes.iter().map(|c| c.path.len() + c.diff.len()).sum()
+        }
+        Item::CommandExecution {
+            command,
+            aggregated_output,
+            ..
+        } => command.len() + aggregated_output.as_deref().map_or(0, str::len),
+        _ => 0,
+    }
+}
+
+fn line_ranges(text: &str) -> (Vec<Range<usize>>, Option<usize>) {
+    let base = text.as_ptr() as usize;
+    let mut ranges = Vec::new();
+    let mut widest: Option<(usize, usize)> = None;
+    for (idx, line) in text.lines().enumerate() {
+        let start = line.as_ptr() as usize - base;
+        ranges.push(start..start + line.len());
+        let width: usize = line
+            .chars()
+            .map(|c| {
+                if c == '\t' {
+                    4
+                } else if !c.is_ascii() {
+                    2
+                } else {
+                    1
+                }
+            })
+            .sum();
+        if widest.is_none_or(|(_, best)| width > best) {
+            widest = Some((idx, width));
+        }
+    }
+    (ranges, widest.map(|(idx, _)| idx))
+}
+
+fn cached_detail(
+    entry: &Entry,
+    copy_key: &SharedString,
+    show_all: bool,
+    is_diff: bool,
+) -> CachedDetail {
+    cached_detail_parts(
+        &entry.item,
+        &entry.output,
+        entry.revision,
+        copy_key,
+        show_all,
+        is_diff,
+    )
+}
+
+fn cached_detail_parts(
+    item: &Item,
+    output: &str,
+    revision: u64,
+    copy_key: &SharedString,
+    show_all: bool,
+    is_diff: bool,
+) -> CachedDetail {
+    let key = DetailCacheKey {
+        copy_key: copy_key.clone(),
+        revision,
+        show_all,
+        is_diff,
+        output_len: output.len(),
+        payload_len: payload_len(item),
+    };
+    DETAIL_CACHE.with_borrow_mut(|cache| {
+        if let Some(pos) = cache.iter().position(|(k, _)| k == &key) {
+            let (k, v) = cache.remove(pos).expect("index in bounds");
+            let hit = v.clone();
+            cache.push_back((k, v));
+            return hit;
+        }
+        let (text, truncated) = detail_text_parts(item, output, show_all);
+        let (ranges, widest_line) = if is_diff {
+            line_ranges(&text)
+        } else {
+            (Vec::new(), None)
+        };
+        let value = CachedDetail {
+            text: Arc::from(text),
+            truncated,
+            line_ranges: Arc::new(ranges),
+            widest_line,
+        };
+        if cache.len() >= DETAIL_CACHE_LIMIT {
+            cache.pop_front();
+        }
+        cache.push_back((key, value.clone()));
+        value
+    })
+}
+
 /// The subtle row tint behind one diff line, matching its ink.
-fn diff_row_bg(line: &str, p: Palette) -> Option<u32> {
+fn diff_row_bg(line: &str, add_bg: u32, del_bg: u32) -> Option<u32> {
     if line.starts_with("+++") || line.starts_with("---") {
         None
     } else if line.starts_with('+') {
-        Some(crate::appearance::mix(p.nav, p.success, 12))
+        Some(add_bg)
     } else if line.starts_with('-') {
-        Some(crate::appearance::mix(p.nav, p.error, 12))
+        Some(del_bg)
     } else {
         None
     }
+}
+
+fn diff_line_row(line: &str, p: Palette, add_bg: u32, del_bg: u32) -> Div {
+    let mut row = div().w_full().px(px(4.)).child(line.to_owned());
+    if let Some(color) = diff_color(line, p) {
+        row = row.text_color(rgb(color));
+    }
+    if let Some(background) = diff_row_bg(line, add_bg, del_bg) {
+        row = row.bg(rgb(background));
+    }
+    row
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -771,9 +907,13 @@ pub(super) fn detail(
     copy: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     report: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Div {
-    let (text, truncated) = detail_text(entry, show_all);
-    let copied = crate::kit::copied_recently(&copy_key);
     let is_diff = matches!(entry.item, Item::FileChange { .. });
+    let detail = cached_detail(entry, &copy_key, show_all, is_diff);
+    let truncated = detail.truncated;
+    let copied = crate::kit::copied_recently(&copy_key);
+    let add_bg = mix(p.nav, p.success, 12);
+    let del_bg = mix(p.nav, p.error, 12);
+    let virtualize_diff = is_diff && detail.line_ranges.len() > VIRTUAL_DIFF_THRESHOLD;
     let title = if grouped {
         format!(
             "{} · {} · {}",
@@ -846,7 +986,42 @@ pub(super) fn detail(
                     ),
                 ),
         )
-        .child(
+        .child(if virtualize_diff {
+            let text = Arc::clone(&detail.text);
+            let ranges = Arc::clone(&detail.line_ranges);
+            let count = ranges.len();
+            let line_height = p.text(Step::Ui) * 1.45;
+            div()
+                .w_full()
+                .min_w_0()
+                .bg(rgb(p.nav))
+                .rounded_md()
+                .p_2()
+                .font_family(mono.clone())
+                .text_size(p.text(Step::Ui))
+                .child(
+                    uniform_list(("tool-diff-lines", index), count, move |range, _, _| {
+                        range
+                            .map(|row_idx| {
+                                let line = &text[ranges[row_idx].clone()];
+                                diff_line_row(line, p, add_bg, del_bg)
+                                    .w_auto()
+                                    .min_w_full()
+                                    .h(line_height)
+                                    .line_height(line_height)
+                                    .whitespace_nowrap()
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .with_width_from_item(detail.widest_line)
+                    .with_horizontal_sizing_behavior(
+                        gpui::ListHorizontalSizingBehavior::Unconstrained,
+                    )
+                    .w_full()
+                    .h(px(190.)),
+                )
+                .into_any_element()
+        } else {
             div()
                 .id(("tool-output", index))
                 .w_full()
@@ -860,19 +1035,16 @@ pub(super) fn detail(
                 .text_size(p.text(Step::Ui))
                 .when(!is_diff, |d| d.whitespace_nowrap())
                 .when(is_diff, |d| {
-                    d.flex().flex_col().children(text.lines().map(|line| {
-                        let mut row = div().w_full().px(px(4.)).child(line.to_owned());
-                        if let Some(color) = diff_color(line, p) {
-                            row = row.text_color(rgb(color));
-                        }
-                        if let Some(background) = diff_row_bg(line, p) {
-                            row = row.bg(rgb(background));
-                        }
-                        row
-                    }))
+                    d.flex().flex_col().children(
+                        detail
+                            .line_ranges
+                            .iter()
+                            .map(|r| diff_line_row(&detail.text[r.clone()], p, add_bg, del_bg)),
+                    )
                 })
-                .when(!is_diff, |d| d.child(text.clone())),
-        )
+                .when(!is_diff, |d| d.child(detail.text.to_string()))
+                .into_any_element()
+        })
         .when(truncated, |d| {
             d.child(
                 div()
@@ -1093,5 +1265,42 @@ mod tests {
             assert!(icon_px >= 12.0);
             assert!(top_pad >= pill_h + 16.0);
         }
+    }
+
+    #[test]
+    fn line_ranges_matches_str_lines_exactly() {
+        for sample in ["", "single", "a\nb\n", "a\r\nb\r\n\nc", "\n\n"] {
+            let (ranges, widest) = super::line_ranges(sample);
+            let sliced: Vec<&str> = ranges.into_iter().map(|r| &sample[r]).collect();
+            let expected: Vec<&str> = sample.lines().collect();
+            assert_eq!(sliced, expected, "sample={sample:?}");
+            assert_eq!(widest.is_some(), !expected.is_empty(), "sample={sample:?}");
+        }
+        let (_, widest) = super::line_ranges("short\n+much longer diff line here\nmid");
+        assert_eq!(widest, Some(1));
+    }
+
+    #[test]
+    fn cached_detail_reuses_arc_and_invalidates_on_revision_or_toggle() {
+        let diff: String = (0..250).map(|i| format!("+line {i}\n")).collect();
+        let item = Item::FileChange {
+            changes: vec![ox_desk_core::transcript::item::FileChange::new(
+                "src/lib.rs",
+                diff,
+            )],
+            status: "completed".into(),
+        };
+        let key: gpui::SharedString = "test-cache-key".into();
+        let a = super::cached_detail_parts(&item, "", 1, &key, true, true);
+        let b = super::cached_detail_parts(&item, "", 1, &key, true, true);
+        assert!(std::sync::Arc::ptr_eq(&a.text, &b.text));
+        assert!(std::sync::Arc::ptr_eq(&a.line_ranges, &b.line_ranges));
+        assert!(a.line_ranges.len() > super::VIRTUAL_DIFF_THRESHOLD);
+
+        let collapsed = super::cached_detail_parts(&item, "", 1, &key, false, true);
+        assert!(!std::sync::Arc::ptr_eq(&a.text, &collapsed.text));
+
+        let updated = super::cached_detail_parts(&item, "", 2, &key, true, true);
+        assert!(!std::sync::Arc::ptr_eq(&a.text, &updated.text));
     }
 }
