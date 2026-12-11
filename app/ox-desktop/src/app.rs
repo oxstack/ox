@@ -107,6 +107,7 @@ pub struct Workspace {
     pub(crate) tree_focus: FocusHandle,
     tree_scroll: UniformListScrollHandle,
     navigation_revision: u64,
+    fleet_page_cache: std::cell::RefCell<Option<fleet::PageCache>>,
     scoped_search: bool,
     searching: bool,
     search_return: Option<FocusHandle>,
@@ -160,12 +161,13 @@ impl Workspace {
                         .page
                         .filter(|_| !s.searching)
                         .unwrap_or(fleet::Page::Sessions);
-                    if let Some(row) = s
+                    if let Some(target) = s
                         .page_rows(page, cx)
-                        .into_iter()
+                        .iter()
                         .find(|r| r.online && r.eligible)
+                        .map(|r| r.target.clone())
                     {
-                        s.open_destination(&row.target, w, cx);
+                        s.open_destination(&target, w, cx);
                     }
                 }
                 cx.notify();
@@ -239,6 +241,7 @@ impl Workspace {
             tree_focus: cx.focus_handle(),
             tree_scroll: Default::default(),
             navigation_revision: 0,
+            fleet_page_cache: std::cell::RefCell::new(None),
             scoped_search: false,
             searching: false,
             search_return: None,
@@ -527,6 +530,13 @@ impl Render for Workspace {
                         cx.notify();
                     }),
                 ));
+            }
+            let showing_fleet = self.chooser.is_none()
+                && (self.searching
+                    || (self.settings.is_none()
+                        && matches!(self.page, Some(fleet::Page::Sessions | fleet::Page::Inbox))));
+            if !showing_fleet {
+                self.fleet_page_cache.borrow_mut().take();
             }
             if self.chooser.is_some() {
                 view = view.child(self.project_chooser(cx));

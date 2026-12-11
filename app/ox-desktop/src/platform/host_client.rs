@@ -1072,6 +1072,10 @@ impl HostLink {
         available_only: bool,
     ) -> io::Result<CatalogResult<Row>> {
         let (mut input, mut socket, _, _) = self.handshake()?;
+        // Bound each streamed frame read so a wedged or half-open host tunnel
+        // cannot permanently block the background thread or stick `scanning`.
+        socket.set_read_timeout(Some(Duration::from_secs(60)))?;
+        socket.set_write_timeout(Some(Duration::from_secs(15)))?;
         write_frame(
             &mut socket,
             &Client::Discover {
@@ -1219,6 +1223,8 @@ impl HostLink {
             return Ok(());
         }
         let (mut input, mut socket, _, _) = self.handshake()?;
+        socket.set_read_timeout(Some(Duration::from_secs(30)))?;
+        socket.set_write_timeout(Some(Duration::from_secs(15)))?;
         write_frame(
             &mut socket,
             &Client::Subscribe {

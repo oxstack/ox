@@ -40,9 +40,10 @@ pub(crate) fn clean_handoff_pairings() {
     };
     if let Ok(entries) = dir.join("handoff-sources").read_dir() {
         for entry in entries.flatten() {
-            let Ok(receipt) = std::fs::File::open(entry.path())
-                .and_then(|f| serde_json::from_reader::<_, Receipt>(f).map_err(io::Error::from))
-            else {
+            let Ok(receipt) = std::fs::File::open(entry.path()).and_then(|f| {
+                serde_json::from_reader::<_, Receipt>(io::BufReader::new(f))
+                    .map_err(io::Error::from)
+            }) else {
                 continue;
             };
             if !live(&receipt.sender) || !live(&receipt.recipient) {
@@ -130,7 +131,7 @@ pub(super) fn record(
     let file = path(&packet.id)?;
     match std::fs::File::open(&file) {
         Ok(old) => {
-            let old: Receipt = serde_json::from_reader(old)?;
+            let old: Receipt = serde_json::from_reader(io::BufReader::new(old))?;
             if old.sender != receipt.sender
                 || old.recipient != receipt.recipient
                 || old.scope != receipt.scope
@@ -221,7 +222,7 @@ pub(super) fn read(
     let mut page = page;
     for _ in 0..32 {
         let file = std::fs::File::open(path(&transfer)?)?;
-        let saved: Receipt = serde_json::from_reader(file)?;
+        let saved: Receipt = serde_json::from_reader(io::BufReader::new(file))?;
         if saved.recipient.host != target || !saved.recipient.matches(&recipient) {
             return Err(io::Error::other("The receiving host pairing has changed."));
         }

@@ -20,6 +20,7 @@ pub(super) struct Subscriptions {
     /// The overview, and whether it came from a host too old to give more than
     /// its bare limit windows.
     usage: Option<(SubscriptionUsage, bool)>,
+    attempted: bool,
     loading: bool,
     error: Option<String>,
     poll: Option<Task<()>>,
@@ -37,7 +38,7 @@ impl Host {
             loop {
                 let alive = this
                     .update_in(cx, |s, window, cx| {
-                        if window.is_window_active() || s.subscriptions.usage.is_none() {
+                        if window.is_window_active() || !s.subscriptions.attempted {
                             s.refresh_subscriptions(false, cx);
                         }
                     })
@@ -54,6 +55,7 @@ impl Host {
         if self.subscriptions.loading {
             return;
         }
+        self.subscriptions.attempted = true;
         self.subscriptions.loading = true;
         let link = self.link.clone();
         let read = cx.background_spawn(async move { link.subscription_usage(force) });
