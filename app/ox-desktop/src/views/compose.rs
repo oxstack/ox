@@ -707,6 +707,7 @@ fn default_permission(
         Runtime::Codex => behavior.codex_start,
         Runtime::Antigravity => behavior.antigravity_start,
         Runtime::OpenCode => behavior.opencode_start,
+        Runtime::Oxa => behavior.oxa_start,
     };
     match (runtime, start) {
         (_, Some(mode)) => permission_value(mode),
@@ -714,6 +715,7 @@ fn default_permission(
         (Runtime::Codex, None) => "Configured in Codex".to_owned(),
         (Runtime::Antigravity, None) => "Antigravity default".to_owned(),
         (Runtime::OpenCode, None) => "OpenCode default".to_owned(),
+        (Runtime::Oxa, None) => Access::Workspace.label().to_owned(),
     }
 }
 

@@ -181,7 +181,7 @@ impl Store {
             return self.antigravity_caps(id);
         } else if self.is_opencode() {
             let mut caps = Capabilities {
-                provider: crate::store::opencode::PROVIDER.into(),
+                provider: self.profile.provider.clone(),
                 ..Capabilities::default()
             };
             if let Some(t) = id.and_then(|id| self.transcripts.get(id))
@@ -210,7 +210,7 @@ impl Store {
         if !text.trim_start().starts_with('/') {
             return None;
         }
-        if self.profile.route.runtime == crate::runtime::Runtime::OpenCode {
+        if self.profile.route.runtime.api_only() {
             let caps = self.command_caps(id);
             return match crate::slash::parse(text, &caps) {
                 Some(
@@ -479,10 +479,11 @@ pub struct Handoff {
 
 impl Store {
     pub fn handoff_argv(&self, thread: Option<&str>) -> io::Result<Vec<String>> {
-        if self.profile.route.runtime == crate::runtime::Runtime::OpenCode {
-            return Err(io::Error::other(
-                "Hosted OpenCode sessions stay on their owning host",
-            ));
+        if self.profile.route.runtime.api_only() {
+            return Err(io::Error::other(format!(
+                "Hosted {} sessions stay on their owning host",
+                self.profile.route.runtime.name()
+            )));
         }
         let mut route = self.thread_route(thread);
         if self.is_session_scoped()

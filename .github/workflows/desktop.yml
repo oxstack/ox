@@ -67,6 +67,21 @@ env:
   CARGO_TARGET_DIR: app/target
   CARGO_PROFILE_RELEASE_STRIP: symbols
 jobs:
+  oxa-source:
+    name: Resolve Oxa main for this package run
+    runs-on: ubuntu-24.04
+    outputs:
+      revision: ${{ steps.resolve.outputs.revision }}
+    steps:
+      - id: resolve
+        shell: bash
+        run: |
+          ref=$(git ls-remote --exit-code https://github.com/oxstack/oxa.git refs/heads/main)
+          revision=${ref%%$'\t'*}
+          [[ $revision =~ ^[a-f0-9]{40}$ ]]
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+          echo "Oxa main revision: $revision"
+
   # macOS Intel compiles this workspace two to three times slower than Apple
   # silicon (15-26 minutes against 6-8 for the test build) and runs the result
   # as fast. All five Intel runners lost in the two days to 2026-12-04 were
@@ -75,12 +90,14 @@ jobs:
   # macos-26-intel leg of `package` unpacks them at the same path, tests them
   # and assembles the package. It runs whenever that leg does.
   intel-build:
+    needs: oxa-source
     name: Build macOS Intel on Apple silicon
     if: ${{ (!contains(fromJSON('["pull_request","merge_group"]'), github.event_name) || inputs.full) && (inputs.build_version || inputs.intel) }}
     runs-on: macos-26
     timeout-minutes: 60
     env:
       CARGO_BUILD_TARGET: x86_64-apple-darwin
+      OX_OXA_REVISION: ${{ needs.oxa-source.outputs.revision }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -98,6 +115,7 @@ jobs:
             !app/target/x86_64-apple-darwin/release/ox
             !app/target/x86_64-apple-darwin/release/ox-desktop
             !app/target/x86_64-apple-darwin/release/ox-host
+            !app/target/x86_64-apple-darwin/release/oxa-host
           key: ox-desktop-v1-macos-26-for-x86_64-rust1.100-${{ hashFiles('app/Cargo.lock', 'Cargo.lock') }}
           restore-keys: |
             ox-desktop-v1-macos-26-for-x86_64-rust1.100-
@@ -127,7 +145,7 @@ jobs:
           OX_PACKAGE_PHASE: build
         run: |
           app/package.sh -p ox-desk-probe
-          tar -cf "$RUNNER_TEMP/intel/shipped.tar" app/target/x86_64-apple-darwin/release/{ox,ox-host,ox-desktop,ox-desk-probe,fake-app-server,fake-claude}
+          tar -cf "$RUNNER_TEMP/intel/shipped.tar" app/target/x86_64-apple-darwin/release/{ox,ox-host,ox-desktop,oxa-host,oxa-licenses,ox-desk-probe,fake-app-server,fake-claude}
           file app/target/x86_64-apple-darwin/release/ox-desktop | grep -q 'x86_64'
       # Not an `ox-*` name: the release asset check downloads that pattern.
       - uses: ./.github/actions/upload-artifact
@@ -152,6 +170,7 @@ jobs:
           key: ${{ steps.deps.outputs.cache-primary-key }}
 
   package:
+    needs: oxa-source
     strategy:
       fail-fast: false
       matrix:
@@ -165,6 +184,7 @@ jobs:
     continue-on-error: ${{ matrix.runner == 'macos-26-intel' && contains(fromJSON('["pull_request","merge_group"]'), github.event_name) }}
     env:
       OX_RUNNER: ${{ matrix.runner }}
+      OX_OXA_REVISION: ${{ needs.oxa-source.outputs.revision }}
     timeout-minutes: 120
     permissions:
       # The Intel leg reads this run's jobs and artifacts while it waits.
@@ -213,6 +233,7 @@ jobs:
             !app/target/release/ox
             !app/target/release/ox-desktop
             !app/target/release/ox-host
+            !app/target/release/oxa-host
           key: ox-desktop-v1-${{ matrix.runner }}-rust1.100-${{ hashFiles('app/Cargo.lock', 'Cargo.lock') }}
           restore-keys: |
             ox-desktop-v1-${{ matrix.runner }}-rust1.100-
@@ -281,6 +302,29 @@ jobs:
       # The shipped binaries are a build of their own: the test build above
       # turns on test-only features (ox-host-web's fixture transport).
       - run: app/package.sh -p ox-desk-probe
+      # Oxa Workspace and stock Codex both need bubblewrap with a network
+      # namespace. Enable it before testing either in the package.
+      - name: Allow the packaged Workspace sandbox
+        if: runner.os == 'Linux'
+        run: |
+          probe() { bwrap --unshare-net --ro-bind / / --dev /dev --proc /proc true; }
+          if ! probe && [ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" = 1 ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          probe
+      - name: Exercise the bundled Oxa route
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          if [ "$(uname -s)" = Darwin ]; then
+            ditto -x -k "app/dist/ox-desktop-macos-$(uname -m).zip" "$work"
+            bin="$work/OX Desktop.app/Contents/MacOS"
+          else
+            tar -xf "app/dist/ox-desktop-linux-$(uname -m).tar.gz" -C "$work"
+            bin="$work/ox-desktop"
+          fi
+          python3 app/tests/host_oxa_session.py "$bin" --require-workspace-shell
       - name: Build and verify the macOS drag-to-install image
         if: runner.os == 'macOS'
         run: |
@@ -317,18 +361,6 @@ jobs:
           name: probe-${{ matrix.runner }}
           path: ${{ runner.temp }}/desktop-probe.tar.gz
           compression-level: 0
-      # Stock Codex runs commands in a bubblewrap sandbox with its own network
-      # namespace, which the runner image denies to unprivileged users. Every
-      # Linux leg runs stock Codex (the linked worker tests among them), so
-      # lift the restriction for all of them, not only where protocol.sh runs.
-      - name: Allow Codex's bubblewrap sandbox
-        if: runner.os == 'Linux'
-        run: |
-          probe() { bwrap --unshare-net --ro-bind / / --dev /dev --proc /proc true; }
-          if ! probe && [ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" = 1 ]; then
-            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          fi
-          probe
       # Every stock-client install in this job and in fast.yml reads these.
       # See app/ci/npm.sh.
       - id: stock-clients
@@ -609,6 +641,7 @@ jobs:
           test "$cli" = "ox $version"
           test "$("$bin/ox-host" --version)" = "ox-host $version"
           test "$("$bin/ox-desktop" --version)" = "ox-desktop $version"
+          "$bin/oxa-host" --version | grep -q '^oxa-host '
       - name: No package for this platform
         if: steps.package.outcome != 'success'
         run: echo "::notice title=Clean-account install skipped::package (${{ matrix.runner }}) produced no package; see that job."

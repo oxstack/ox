@@ -14,8 +14,82 @@ from claude_stock_session import setup, native_endpoint
 from host_fixture import session_host
 
 
+# The session host protocol this harness speaks (`host_protocol::VERSION`).
+PROTOCOL = 11
+
+
+def expand_routes(grouped):
+    """The plain route list a grouped one (`route_sets::GroupedRoutes`) stands for."""
+    routes = []
+    for run in grouped["runtimes"]:
+        if run.get("subscription"):
+            routes.append({"runtime": run["runtime"], "billing": "subscription"})
+        if run.get("api") is not None:
+            routes += [{"runtime": run["runtime"], "billing": {"api": alias}}
+                       for alias in grouped["aliases"][run["api"]]]
+    return routes
+
+
+def plain_routes(frame):
+    """Expand the routes of a hello or a project directory in place."""
+    if frame.get("type") == "hello":
+        frame["routes"] = expand_routes(frame["routes"])
+    elif frame.get("type") == "discovered_end" and frame.get("directory"):
+        frame["directory"]["routes"] = expand_routes(frame["directory"]["routes"])
+    return frame
+
+
+def hello_reply(path, version):
+    """The host's first answer to a hello offering `version`."""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+        conn.settimeout(25)
+        conn.connect(path)
+        conn.sendall(json.dumps({"type": "hello", "version": version}).encode() + b"\n")
+        return json.loads(conn.makefile("rb").readline())
+
+
+def assert_refuses_older(path):
+    """A client older than the oldest protocol the host speaks is told to update."""
+    reply = hello_reply(path, PROTOCOL - 1)
+    assert reply["type"] == "error" and "Update OX" in reply["message"], reply
+
+
+def restore(item):
+    """The item as the host holds it. On the wire a tool, user or thinking item leaves
+    out the text its detail holds, and a command its output equal to the aggregated
+    output (app/ox-desk-core/src/host_protocol/slim.rs)."""
+    detail = item["detail"]
+    if item["role"] == "tool" and "CommandExecution" in detail["item"]:
+        printed = detail["item"]["CommandExecution"]["aggregated_output"]
+        if "output" not in detail and printed is not None:
+            detail["output"] = printed
+    if item["text"]:
+        return item
+    if item["role"] == "user":
+        parts = [p.get("text") if p.get("text") is not None else p.get("path")
+                 for p in detail["UserMessage"]["content"]]
+        item["text"] = "\n".join(p for p in parts if p is not None)
+    elif item["role"] == "thinking":
+        item["text"] = "\n".join(detail["Reasoning"]["summary"])
+    elif item["role"] == "tool":
+        (kind, fields), = detail["item"].items()
+        if kind == "CommandExecution":
+            printed = fields["aggregated_output"]
+            item["text"] = fields["command"] + "\n" + (printed if printed is not None else detail["output"])
+        elif kind == "FileChange":
+            item["text"] = "File changes"
+        else:
+            item["text"] = fields.get("tool") or fields.get("query") or fields.get("kind", "")
+    return item
+
+
+def loaded(state):
+    """The threads whose transcripts the host holds for this scope."""
+    return [s["id"] for s in state["sessions"] if s["detail"].get("owned")]
+
+
 class Client:
-    def __init__(self, path, version=1):
+    def __init__(self, path, version=PROTOCOL):
         self.conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.conn.settimeout(25)
         self.conn.connect(path)
@@ -36,7 +110,7 @@ class Client:
             line = self.input.readline()
             if not line:
                 raise RuntimeError("Host closed the socket")
-            frame = json.loads(line)
+            frame = plain_routes(json.loads(line))
             frames.append(frame["type"])
             result = condition(frame)
             if result:
@@ -49,6 +123,31 @@ class Client:
 
     def act(self, scope, key, action, token=None):
         self.send(type="act", id=key, scope=scope, action=action, approval=token)
+
+    def read_items(self, scope, thread):
+        """The thread's last items, which a client asks for when it opens the thread."""
+        key = "read-" + uuid.uuid4().hex
+        self.act(scope, key, {"read_items": [thread, None]})
+        found = {}
+
+        def answered(frame):
+            sent = change(frame, "transcript")
+            if sent and sent["thread"] == thread:
+                found["timeline"] = sent["timeline"]
+            return frame.get("id") == key and frame["type"] == "ack"
+        self.until(answered)
+        timeline = found.get("timeline")
+        for item in timeline["items"] if timeline else []:
+            restore(item)
+        return timeline
+
+    def with_transcripts(self, state):
+        """A snapshot of one scope with the transcripts of its loaded threads."""
+        for thread in loaded(state):
+            timeline = self.read_items(state["scope"], thread)
+            if timeline is not None:
+                state["transcripts"][thread] = timeline
+        return state
 
 
 def change(frame, kind):

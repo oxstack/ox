@@ -676,15 +676,24 @@ async fn watch(id: EndpointId, connection: Connection) {
     let mut kept = Some(connection);
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // `notify_waiters` reaches only a `Notified` that exists when it is
+    // called. One is always waiting, also while a check is under way: the
+    // answer to that check may have come over the path that just changed,
+    // so a change reported during it asks again.
+    let check = CHECK.notified();
+    tokio::pin!(check);
     loop {
         if kept.is_some() && !live(id).is_some_and(|c| c.stable_id() == stable) {
             kept = None;
         }
         let asked = tokio::select! {
             _ = &mut closed => break,
-            _ = CHECK.notified() => true,
+            _ = check.as_mut() => true,
             _ = tick.tick() => false,
         };
+        if asked {
+            check.set(CHECK.notified());
+        }
         let Some(connection) = kept.clone().or_else(|| weak.upgrade()) else {
             break;
         };
@@ -940,6 +949,7 @@ pub(crate) async fn post(
     body: Vec<u8>,
     timeout: Duration,
     identity: Option<&crate::devices::ClientIdentity>,
+    extra: &[(&'static str, &'static str)],
 ) -> io::Result<Answer> {
     // Asking to pair: by invitation, or in a host's pairing window.
     let first_contact = matches!(path, "pair" | "pair/window");
@@ -967,6 +977,9 @@ pub(crate) async fn post(
             if let Some(version) = &identity.app_version {
                 request = request.header(crate::devices::VERSION_HEADER, version.as_str());
             }
+        }
+        for (name, value) in extra {
+            request = request.header(*name, *value);
         }
         let request = request
             .body(Full::new(Bytes::from(body)))
@@ -1012,15 +1025,18 @@ mod tests {
     use super::*;
     use std::sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     };
 
-    /// A host that answers every stream with one line, or, once muted, takes
-    /// streams and says nothing: what a host behind a dead path looks like.
+    /// A host that answers every stream with one line, after `delay`
+    /// milliseconds, or, once muted, takes streams and says nothing: what a
+    /// host behind a dead path looks like.
     struct Host {
         origin: String,
         id: EndpointId,
         muted: Arc<AtomicBool>,
+        delay: Arc<AtomicU64>,
+        streams: Arc<AtomicUsize>,
         connections: Arc<AtomicUsize>,
         _endpoint: Endpoint,
     }
@@ -1045,11 +1061,20 @@ mod tests {
             addr = addr.with_ip_addr(socket);
         }
         let muted = Arc::new(AtomicBool::new(false));
+        let delay = Arc::new(AtomicU64::new(0));
+        let streams = Arc::new(AtomicUsize::new(0));
         let connections = Arc::new(AtomicUsize::new(0));
-        let (accepting, mute, count) = (endpoint.clone(), muted.clone(), connections.clone());
+        let (accepting, mute, wait, taken, count) = (
+            endpoint.clone(),
+            muted.clone(),
+            delay.clone(),
+            streams.clone(),
+            connections.clone(),
+        );
         tokio::spawn(async move {
             while let Some(incoming) = accepting.accept().await {
-                let (mute, count) = (mute.clone(), count.clone());
+                let (mute, wait, taken, count) =
+                    (mute.clone(), wait.clone(), taken.clone(), count.clone());
                 tokio::spawn(async move {
                     let Ok(connection) = incoming.await else {
                         return;
@@ -1057,12 +1082,18 @@ mod tests {
                     count.fetch_add(1, Ordering::Relaxed);
                     let mut held = Vec::new();
                     while let Ok((mut send, recv)) = connection.accept_bi().await {
+                        taken.fetch_add(1, Ordering::Relaxed);
                         if mute.load(Ordering::Relaxed) {
                             held.push((send, recv));
-                        } else {
+                            continue;
+                        }
+                        let wait = Duration::from_millis(wait.load(Ordering::Relaxed));
+                        tokio::spawn(async move {
+                            tokio::time::sleep(wait).await;
                             let _ = send.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").await;
                             let _ = send.finish();
-                        }
+                            drop(recv);
+                        });
                     }
                 });
             }
@@ -1071,6 +1102,8 @@ mod tests {
             origin: origin_of(endpoint.id()),
             id: endpoint.id(),
             muted,
+            delay,
+            streams,
             connections,
             _endpoint: endpoint,
         };
@@ -1222,6 +1255,40 @@ mod tests {
 
         host.muted.store(false, Ordering::Relaxed);
         assert_ne!(open(&host.origin).await.unwrap().connection(), first);
+    }
+
+    /// A network change reported while a check is waiting for its answer is
+    /// checked again afterwards: that answer may have come over the path the
+    /// change took away. Here the host answers the first check late and
+    /// stops answering in between, so only a second check finds it gone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_network_change_during_a_check_is_checked_again() {
+        let host = host().await;
+        let streams = host.streams.clone();
+        let taken = |n: usize| {
+            let streams = streams.clone();
+            tokio::time::timeout(Duration::from_secs(3), async move {
+                while streams.load(Ordering::Relaxed) < n {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+        };
+        open(&host.origin).await.unwrap();
+        let connection = live(host.id).unwrap();
+        // The stream `open` made ends when it is dropped, and the host takes it.
+        taken(1).await.expect("the opened stream reaches the host");
+        let late = Duration::from_secs(1);
+        host.delay.store(late.as_millis() as u64, Ordering::Relaxed);
+        network_changed();
+        // The first check has reached the host and waits for its answer.
+        taken(2).await.expect("the host is asked");
+        host.muted.store(true, Ordering::Relaxed);
+        let asked = Instant::now();
+        network_changed();
+        tokio::time::timeout(late + ANSWER + Duration::from_secs(2), connection.closed())
+            .await
+            .expect("the change during the check is checked");
+        assert!(asked.elapsed() >= ANSWER);
     }
 
     /// A dial that admission at the relay gate overtook is not thrown away:

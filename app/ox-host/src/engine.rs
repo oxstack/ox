@@ -495,6 +495,7 @@ mod move_receive;
 mod move_send;
 mod notices;
 mod opencode;
+mod oxa;
 mod routine_access;
 mod routines;
 mod session_messages;
@@ -531,7 +532,7 @@ fn terminal_gate() -> &'static ox_host_web::host_updates::TerminalGate {
 }
 
 /// A scoped replay up to this size is sent without building the snapshot to compare
-/// it with: a scope's snapshot is rarely smaller.
+/// it with: with the tail a client reads again after it, a snapshot is rarely smaller.
 const REPLAY_WITHOUT_SNAPSHOT_CHECK: usize = 64 * 1024;
 
 impl Engine {
@@ -1211,7 +1212,7 @@ impl Engine {
             } => {
                 let scope = canonical_scope(scope)?;
                 let result=self.running.get(&scope)
-                    .filter(|_| scope.route.runtime != Runtime::OpenCode)
+                    .filter(|_| !scope.route.runtime.api_only())
                     .filter(|_|client.subscription.as_ref()==Some(&Some(scope.clone())) && !key.is_empty() && key.len()<=256)
                     .filter(|l|l.store.can_send(Some(&thread)) && !l.store.in_terminal(&thread)
                         && l.store.transcript(&thread).is_some_and(|t|t.active_turn().is_none())
@@ -1277,6 +1278,23 @@ impl Engine {
                 let processes = self.processes();
                 self.reply(id, Server::Processes { id: key, processes })
             }
+            Client::FleetSummary { id: key } => {
+                self.read_subscription_usage_if_due(false);
+                let activity = ox_desk_core::live_catalog::activity_counts(
+                    self.running
+                        .values()
+                        .map(|live| &live.state)
+                        .chain(self.cold.values())
+                        .map(catalog_snapshot)
+                        .collect(),
+                );
+                let summary = wire::FleetSummary {
+                    activity,
+                    resources: Some(self.host_resources()),
+                    subscription_usage: Some(self.subscription_usage()),
+                };
+                self.reply(id, Server::FleetSummary { id: key, summary })
+            }
             Client::WatchHost => {
                 if !self.clients.values().any(|c| c.watch_resources) {
                     self.next_resources = Instant::now() + crate::resources::INTERVAL;
@@ -1328,14 +1346,22 @@ impl Engine {
                 self.subscribe(id, scope, after)
             }
             Client::LocalOpenCodeAvailable { project } => {
-                // A same-user socket can ask this before Hello. The bridge denies it,
-                // and this boolean projects unchanged at every wire version.
-                let available = (client.version.is_none()
+                // A same-user socket can ask this before Hello. The bridge denies it.
+                let local_project = (client.version.is_none()
                     || client.surface == Some(ox_desk_core::surface::Surface::Desktop))
                     && project.is_absolute()
-                    && project.is_dir()
-                    && self.config.installed(Runtime::OpenCode);
-                self.reply(id, Server::LocalOpenCodeAvailable { available })
+                    && project.is_dir();
+                self.reply(
+                    id,
+                    Server::LocalOpenCodeAvailable {
+                        available: local_project && self.config.installed(Runtime::OpenCode),
+                        oxa: local_project
+                            && client
+                                .version
+                                .is_none_or(|version| version >= wire::OXA_VERSION)
+                            && self.config.installed(Runtime::Oxa),
+                    },
+                )
             }
             Client::WatchHandoffReads { proof } => {
                 if self.clients.get(&id).is_some_and(|c| {
@@ -1468,6 +1494,20 @@ impl Engine {
                     );
                 }
                 let action = match action {
+                    Action::ReadItems(thread, before) if approval.is_none() => {
+                        if let Some(changes) = self.read_items(&scope, &thread, before) {
+                            let cursor = self.replay.cursor.clone();
+                            self.reply(
+                                id,
+                                Server::Delta {
+                                    cursor,
+                                    scope,
+                                    changes,
+                                },
+                            )?;
+                        }
+                        return self.reply(id, Server::Ack { id: key });
+                    }
                     Action::MoveSession(start) if approval.is_none() => {
                         if self.draining.is_some() || self.update_reserved() {
                             return self.reply(id, fail(crate::handover::REFUSAL.into()));
@@ -1643,9 +1683,9 @@ impl Engine {
                 // Only accepted actions are receipts. A refusal is often transient, so a corrected
                 // retry with the same key must run again rather than replay the refusal.
                 let awaiting_input = accepted
-                    && (scope.route.runtime == Runtime::OpenCode || input_thread.is_some())
+                    && (scope.route.runtime.api_only() || input_thread.is_some())
                     && self.running.get_mut(&scope).is_some_and(|live| {
-                        let waiting = if scope.route.runtime == Runtime::OpenCode {
+                        let waiting = if scope.route.runtime.api_only() {
                             live.store.opencode_has_pending(&key)
                         } else {
                             input_thread
@@ -2101,6 +2141,33 @@ impl Engine {
             }
         }
     }
+    /// What one client asked for of a thread the host holds: its tail, or the page
+    /// before the client's first item. The tail again when that item is gone.
+    fn read_items(
+        &self,
+        scope: &Scope,
+        thread: &str,
+        before: Option<(String, String)>,
+    ) -> Option<Vec<Change>> {
+        let state = self
+            .running
+            .get(scope)
+            .map(|live| &live.state)
+            .or_else(|| self.cold.get(scope))?;
+        let timeline = state.transcripts.get(thread)?;
+        let page = before.and_then(|(turn, item)| wire::slim::page_before(timeline, &turn, &item));
+        Some(vec![match page {
+            Some((items, hidden)) => Change::Older {
+                thread: thread.to_owned(),
+                items,
+                hidden,
+            },
+            None => Change::Transcript {
+                thread: thread.to_owned(),
+                timeline: wire::slim::tail(timeline),
+            },
+        }])
+    }
     fn subscribe(
         &mut self,
         id: u64,
@@ -2156,16 +2223,21 @@ impl Engine {
             // connection's queue, and queuing them one by one would evict the client.
             replay = Some(crate::transport::join(frames.chain(end)));
         }
-        // A replay only saves data while it is smaller than the snapshot. A scope-less
-        // subscriber (web push) needs every delta to raise its alerts, so it always
-        // takes the replay.
+        // A replay only saves data while it is smaller than what a snapshot costs the
+        // client: the snapshot, and then the tail of the thread it shows, read again
+        // because a snapshot carries no items. A scope-less subscriber (web push) needs
+        // every delta to raise its alerts, so it always takes the replay.
         let mut snapshot = None;
         if let Some(replay_bytes) = replay.as_ref().map(|r| r.len())
-            && scope.is_some()
+            && let Some(wanted) = scope.as_ref()
             && replay_bytes > REPLAY_WITHOUT_SNAPSHOT_CHECK
         {
             let packet = self.snapshot_packet(scope.as_ref(), version)?;
-            if packet.as_ref().is_some_and(|p| p.len() < replay_bytes) {
+            let read_again = self.largest_tail(wanted);
+            if packet
+                .as_ref()
+                .is_some_and(|p| p.len().saturating_add(read_again) < replay_bytes)
+            {
                 replay = None;
                 snapshot = packet;
             }
@@ -2192,6 +2264,28 @@ impl Engine {
         }
         self.deliver_held_handoff(id, scope.as_ref())
     }
+    /// The size of the largest tail a client of `scope` would read again after a
+    /// snapshot: the one of the thread it shows, which the host does not know.
+    fn largest_tail(&self, scope: &Scope) -> usize {
+        let state = self
+            .running
+            .get(scope)
+            .map(|live| &live.state)
+            .or_else(|| self.cold.get(scope));
+        state
+            .into_iter()
+            .flat_map(|state| &state.transcripts)
+            .filter_map(|(thread, timeline)| {
+                serde_json::to_vec(&Change::Transcript {
+                    thread: thread.clone(),
+                    timeline: wire::slim::tail(timeline),
+                })
+                .ok()
+            })
+            .map(|bytes| bytes.len())
+            .max()
+            .unwrap_or(0)
+    }
     /// The snapshot a subscriber of `scope` (every scope when `None`) is sent, as
     /// `version` reads it.
     fn snapshot_packet(
@@ -2205,7 +2299,7 @@ impl Engine {
             .map(|(s, l)| (s, &l.state))
             .chain(self.cold.iter())
             .filter(|(s, _)| scope.is_none_or(|wanted| wanted == *s))
-            .map(|(_, s)| s.clone())
+            .map(|(_, s)| s.without_items())
             .collect();
         encode_for(
             Server::Snapshot {
@@ -2265,8 +2359,7 @@ impl Engine {
             }
         });
         let into = inbox.clone();
-        let opencode = scope.route.runtime == Runtime::OpenCode;
-        let mut store = if opencode {
+        let mut store = if scope.route.runtime == Runtime::OpenCode {
             opencode::open(
                 scope,
                 self.host_id.to_string(),
@@ -2274,6 +2367,10 @@ impl Engine {
                 &self.config,
                 move |event| into.push(event),
             )?
+        } else if scope.route.runtime == Runtime::Oxa {
+            oxa::open(scope, &self.state_dir, &self.config, move |event| {
+                into.push(event)
+            })?
         } else {
             self.config
                 .open(scope, prepared, move |event| into.push(event))?
@@ -2312,7 +2409,7 @@ impl Engine {
             .cold
             .remove(scope)
             .or(prior)
-            .filter(|_| !opencode)
+            .filter(|_| !scope.route.runtime.api_only())
             .map(|old| old.sessions)
             .unwrap_or_default();
         // Threads the host had no process for stay resumable by a send.
@@ -2493,7 +2590,7 @@ impl Engine {
                 "Approval was already resolved or belongs to an earlier runtime",
             ));
         }
-        if scope.route.runtime == Runtime::OpenCode {
+        if scope.route.runtime.api_only() {
             // Its route worker answers later, under the key of the client's action.
             live.store.opencode_key(key);
         }
@@ -2754,7 +2851,7 @@ impl Engine {
                         Action::Submit(owner) => {
                             let draft = live.store.draft(owner.as_deref()).to_owned();
                             let images = live.store.draft_images(owner.as_deref()).to_vec();
-                            if scope.route.runtime == Runtime::OpenCode {
+                            if scope.route.runtime.api_only() {
                                 submitted_draft = Some((draft.clone(), images.clone()));
                             }
                             Action::SendImages(owner.clone(), draft, images)
@@ -3240,7 +3337,7 @@ impl Engine {
             });
         }
         let mut created = Vec::new();
-        if scope.route.runtime == Runtime::OpenCode {
+        if scope.route.runtime.api_only() {
             for (key, result) in live.store.take_opencode_completions() {
                 let Some(input) = live.awaiting_input.remove(&key) else {
                     // Approval-held starts have a receipt but reach the native queue only
@@ -3266,7 +3363,10 @@ impl Engine {
                             }
                             Ok(None) => Server::Error {
                                 id: Some(key.clone()),
-                                message: "OpenCode did not report the opened session.".into(),
+                                message: format!(
+                                    "{} did not report the opened session.",
+                                    scope.route.runtime.name()
+                                ),
                             },
                             Err(message) => Server::Error {
                                 id: Some(key.clone()),
@@ -4703,6 +4803,7 @@ impl Engine {
                         ox_desk_core::runtime::Runtime::Claude => "claude",
                         ox_desk_core::runtime::Runtime::Antigravity => "antigravity",
                         ox_desk_core::runtime::Runtime::OpenCode => "opencode",
+                        ox_desk_core::runtime::Runtime::Oxa => "oxa",
                     }
                 }
                 .into(),
@@ -5044,50 +5145,17 @@ impl Engine {
                 });
             }
         }
-        // A client on an older protocol version gets whole items, whole timelines, or
-        // full `TimelineState` (with `reviews`) instead. The translation reads the
-        // scope's state, which already holds these changes.
-        let min_version = wire::min_version_for_changes(&changes);
-        let mut translated: Vec<(u32, crate::transport::Packet)> = Vec::new();
-        if min_version > wire::MIN_VERSION
-            && let Some(live) = self.running.get(scope)
-        {
-            for c in self.clients.values() {
-                if let Some(version) = c.version
-                    && version < min_version
-                    && !translated.iter().any(|(v, _)| *v == version)
-                    && let Some(downgraded) =
-                        wire::changes_for_version(&changes, &live.state, version)
-                {
-                    translated.push((
-                        version,
-                        encode(&Server::Delta {
-                            cursor: self.replay.cursor.clone(),
-                            scope: scope.clone(),
-                            changes: downgraded,
-                        })?,
-                    ));
-                }
-            }
-        }
+        // Items go out slim, and a whole timeline as its tail.
+        let mut changes = changes;
+        changes.iter_mut().for_each(wire::slim::wire);
         let packet = encode(&Server::Delta {
             cursor: self.replay.cursor.clone(),
             scope: scope.clone(),
             changes,
         })?;
-        self.replay
-            .append(scope.clone(), packet.clone(), min_version);
+        self.replay.append(scope.clone(), packet.clone());
         let what = format!("{} {}", scope.project.display(), scope.route.label());
         self.clients.retain(|_, c| {
-            let packet = c
-                .version
-                .and_then(|version| {
-                    translated
-                        .iter()
-                        .find(|(v, _)| *v == version)
-                        .map(|(_, packet)| packet)
-                })
-                .unwrap_or(&packet);
             !c.supports_scope(scope)
                 || match c.subscription.as_ref() {
                     Some(Some(s)) if s == scope => c.peer.send_for(packet.clone(), &what),
@@ -5139,7 +5207,6 @@ fn catalog_row(view: &wire::SessionView) -> wire::SessionView {
         "owned",
         "route",
         "origin",
-        "worker_marks",
         "worker_model",
         "worker_notice",
         "last_result",
@@ -5148,6 +5215,11 @@ fn catalog_row(view: &wire::SessionView) -> wire::SessionView {
     ]
     .into_iter()
     .filter_map(|k| Some((k.to_owned(), view.detail.get(k)?.clone())))
+    .chain(
+        view.detail
+            .get("worker_marks")
+            .map(|marks| ("worker_marks".to_owned(), catalog_worker_marks(marks))),
+    )
     .chain(
         catalog_linked_workers(&view.detail["linked_workers"])
             .map(|jobs| ("linked_workers".to_owned(), jobs)),
@@ -5168,6 +5240,17 @@ fn catalog_row(view: &wire::SessionView) -> wire::SessionView {
             .collect(),
         detail,
     }
+}
+/// Worker marks without the finished run's answer. `last.result` holds a
+/// worker's whole final message, and on a busy host it was three quarters of
+/// the catalog. No list reads it: a parent reads the answer through the worker
+/// tools, and a person reads it in the worker's own transcript.
+fn catalog_worker_marks(marks: &serde_json::Value) -> serde_json::Value {
+    let mut marks = marks.clone();
+    if let Some(last) = marks.get_mut("last").and_then(|l| l.as_object_mut()) {
+        last.remove("result");
+    }
+    marks
 }
 /// The linked-worker roster a sidebar needs to nest remote workers under their
 /// lead: identity, host, title, route, status and target session. Ceilings,
@@ -6137,8 +6220,7 @@ mod tests {
     }
 
     #[test]
-    fn v1_subscriptions_keep_codex_and_claude_across_antigravity_activity() {
-        use ox_desk_core::runtime::Runtime;
+    fn a_client_reads_the_items_of_the_thread_it_opens_and_pages_back() {
         let root = tempfile::tempdir().unwrap();
         let config = RuntimeConfig {
             ox: "/usr/bin/false".into(),
@@ -6150,8 +6232,205 @@ mod tests {
         };
         let (tx, _rx) = std::sync::mpsc::sync_channel(8);
         let mut engine = Engine::open(config, root.path(), tx).unwrap();
-        let mut listeners = vec![];
-        for (id, version) in [(1, 1), (2, wire::VERSION)] {
+        let scope = Scope {
+            project: root.path().canonicalize().unwrap(),
+            route: ox_desk_core::runtime::Route::CODEX_SUBSCRIPTION,
+        };
+        let item = |n: usize| wire::TimelineItem {
+            turn: "turn".into(),
+            id: format!("tool-{n}"),
+            role: "tool".into(),
+            text: format!("make\nbuilt {n}"),
+            revision: 1,
+            detail: json!({"item":{"CommandExecution":{"command":"make","status":"completed",
+                "aggregated_output":format!("built {n}"),"exit_code":0}},
+                "output":format!("built {n}"),"status":"completed","exit":0}),
+        };
+        let items: Vec<_> = (0..150).map(item).collect();
+        engine.cold.insert(
+            scope.clone(),
+            ScopeState {
+                scope: scope.clone(),
+                connection: "ready".into(),
+                capabilities: vec![],
+                sessions: vec![],
+                asks: vec![],
+                transcripts: [(
+                    "lead".to_owned(),
+                    wire::Timeline {
+                        items: items.clone(),
+                        detail: json!({"ready": true, "older": false}),
+                        ..Default::default()
+                    },
+                )]
+                .into(),
+                detail: json!({}),
+                synced: Default::default(),
+            },
+        );
+        let (peer, frames) = crate::transport::test_peer();
+        engine.clients.insert(
+            1,
+            ClientState {
+                update_lease: None,
+                peer,
+                version: None,
+                prepared: None,
+                subscription: None,
+                catalog: false,
+                watch_resources: false,
+                terminal: false,
+                surface: None,
+            },
+        );
+        let next = || serde_json::from_slice::<Server>(&frames.try_recv().unwrap()).unwrap();
+        engine
+            .request(
+                1,
+                Client::Hello {
+                    version: wire::VERSION,
+                },
+            )
+            .unwrap();
+        assert!(matches!(next(), Server::Hello { .. }));
+        let subscribe = Client::Subscribe {
+            scope: None,
+            after: None,
+            terminal: false,
+        };
+        engine.request(1, subscribe).unwrap();
+        let Server::Snapshot { scopes, .. } = next() else {
+            panic!("expected a snapshot")
+        };
+        // Each thread's state, without its items.
+        let lead = &scopes
+            .iter()
+            .find(|s| s.scope == scope)
+            .unwrap()
+            .transcripts["lead"];
+        assert!(lead.items.is_empty() && lead.hidden == 150, "{scopes:?}");
+        assert_eq!(lead.detail["ready"], true);
+        let mut read = |key: &str, before: Option<(String, String)>| {
+            engine
+                .request(
+                    1,
+                    Client::Act {
+                        id: key.into(),
+                        scope: scope.clone(),
+                        action: Action::ReadItems("lead".into(), before),
+                        approval: None,
+                    },
+                )
+                .unwrap();
+            let Server::Delta { changes, .. } = next() else {
+                panic!("expected the items")
+            };
+            assert!(matches!(next(), Server::Ack { id } if id == key));
+            changes
+        };
+        let opened = read("open", None);
+        let [Change::Transcript { timeline, .. }] = opened.as_slice() else {
+            panic!("expected the thread's tail")
+        };
+        assert_eq!(timeline.hidden, 50);
+        assert_eq!(timeline.items.len(), wire::TAIL_ITEMS);
+        assert_eq!(timeline.items[0].id, "tool-50");
+        // Each item's content once: no text beside the command, no output beside its own.
+        assert!(
+            timeline
+                .items
+                .iter()
+                .all(|i| i.text.is_empty() && i.detail.get("output").is_none())
+        );
+        let mut restored = timeline.items[0].clone();
+        restored.restore();
+        assert_eq!(restored, items[50]);
+        let before = Some(("turn".to_owned(), "tool-50".to_owned()));
+        let older = read("older", before);
+        let [
+            Change::Older {
+                items: page,
+                hidden: 0,
+                ..
+            },
+        ] = older.as_slice()
+        else {
+            panic!("expected the page before")
+        };
+        assert_eq!(page.len(), 50);
+        assert_eq!(page[0].id, "tool-0");
+        // A live change goes out slim as well.
+        engine
+            .broadcast(
+                &scope,
+                vec![Change::Items {
+                    thread: "lead".into(),
+                    items: vec![item(150)],
+                }],
+            )
+            .unwrap();
+        let Server::Delta { changes, .. } = next() else {
+            panic!("expected a delta")
+        };
+        assert!(matches!(changes.as_slice(), [Change::Items { items, .. }]
+            if items[0].text.is_empty() && items[0].detail.get("output").is_none()));
+    }
+
+    #[test]
+    fn a_client_from_before_the_slim_timeline_is_told_to_update() {
+        let root = tempfile::tempdir().unwrap();
+        let config = RuntimeConfig {
+            ox: "/usr/bin/false".into(),
+            path: "/bin".into(),
+            desktop: root.path().into(),
+            home: None,
+            codex_home: None,
+            stock_clients: None,
+        };
+        let (tx, _rx) = std::sync::mpsc::sync_channel(8);
+        let mut engine = Engine::open(config, root.path(), tx).unwrap();
+        let (peer, rx) = crate::transport::test_peer();
+        engine.clients.insert(
+            1,
+            ClientState {
+                update_lease: None,
+                peer,
+                version: None,
+                prepared: None,
+                subscription: None,
+                catalog: false,
+                watch_resources: false,
+                terminal: false,
+                surface: None,
+            },
+        );
+        // Such a client would read a snapshot without transcripts and slim items wrongly.
+        let old = wire::SLIM_ITEMS_VERSION - 1;
+        assert!(engine.request(1, Client::Hello { version: old }).is_err());
+        let refused: Server = serde_json::from_slice(&rx.try_recv().unwrap()).unwrap();
+        assert!(
+            matches!(&refused, Server::Error { id: None, message }
+                if *message == wire::version_mismatch(wire::VERSION, old)
+                    && message.contains("older than the session host")),
+            "{refused:?}"
+        );
+        assert!(engine.clients[&1].version.is_none());
+    }
+
+    #[test]
+    fn a_client_older_than_grouped_routes_is_told_to_update() {
+        let root = tempfile::tempdir().unwrap();
+        let config = RuntimeConfig {
+            ox: "/usr/bin/false".into(),
+            path: "/bin".into(),
+            desktop: root.path().into(),
+            home: None,
+            codex_home: None,
+            stock_clients: None,
+        };
+        let (tx, _rx) = std::sync::mpsc::sync_channel(8);
+        let mut engine = Engine::open(config, root.path(), tx).unwrap();
+        for (id, version) in [(1, wire::COMPACT_ROUTES_VERSION - 1), (2, wire::VERSION)] {
             let (peer, frames) = crate::transport::test_peer();
             engine.clients.insert(
                 id,
@@ -6167,65 +6446,23 @@ mod tests {
                     surface: None,
                 },
             );
-            engine.request(id, Client::Hello { version }).unwrap();
-            let hello = serde_json::from_slice::<Server>(&frames.try_recv().unwrap()).unwrap();
-            assert!(matches!(hello, Server::Hello { version: got, .. } if got == version));
-            engine
-                .request(
-                    id,
-                    Client::Subscribe {
-                        scope: None,
-                        after: None,
-                        terminal: false,
-                    },
-                )
-                .unwrap();
-            let snapshot = serde_json::from_slice::<Server>(&frames.try_recv().unwrap()).unwrap();
-            let Server::Snapshot { cursor, .. } = snapshot else {
-                panic!("expected snapshot")
-            };
-            listeners.push((id, cursor, frames));
-        }
-        for runtime in [Runtime::Codex, Runtime::Antigravity, Runtime::Claude] {
-            let scope = Scope {
-                project: root.path().into(),
-                route: runtime.route(None),
-            };
-            engine.broadcast(&scope, vec![]).unwrap();
-        }
-        for (id, cursor, frames) in listeners {
-            let expected = if id == 1 {
-                vec![Runtime::Codex, Runtime::Claude]
+            let answer = engine.request(id, Client::Hello { version });
+            let packet = frames.try_recv().unwrap();
+            let raw: serde_json::Value = serde_json::from_slice(&packet).unwrap();
+            if version < wire::MIN_VERSION {
+                assert!(answer.is_err());
+                let message = wire::version_mismatch(wire::VERSION, version);
+                assert!(message.contains("Update OX"), "{message}");
+                assert!(matches!(serde_json::from_value::<Server>(raw).unwrap(),
+                        Server::Error { message: got, .. } if got == message));
             } else {
-                vec![Runtime::Codex, Runtime::Antigravity, Runtime::Claude]
-            };
-            let received = || {
-                // A replay is one packet of several frames.
-                let packets: Vec<_> = frames.try_iter().collect();
-                packets
-                    .iter()
-                    .flat_map(|packet| packet.split_inclusive(|b| *b == b'\n'))
-                    .map(|line| {
-                        let frame = serde_json::from_slice::<Server>(line).unwrap();
-                        let Server::Delta { scope, .. } = frame else {
-                            panic!("expected delta")
-                        };
-                        scope.route.runtime
-                    })
-                    .collect::<Vec<_>>()
-            };
-            assert_eq!(received(), expected);
-            engine
-                .request(
-                    id,
-                    Client::Subscribe {
-                        scope: None,
-                        after: Some(cursor),
-                        terminal: false,
-                    },
-                )
-                .unwrap();
-            assert_eq!(received(), expected);
+                answer.unwrap();
+                assert!(raw["routes"]["runtimes"].is_array(), "{raw}");
+                assert!(matches!(
+                    serde_json::from_value::<Server>(raw).unwrap(),
+                    Server::Hello { version: got, .. } if got == version
+                ));
+            }
         }
     }
 
@@ -6467,6 +6704,43 @@ mod tests {
     }
 
     #[test]
+    fn a_catalog_row_keeps_how_a_worker_ended_but_not_its_answer() {
+        let answer = "A long final answer. ".repeat(500);
+        let marks = json!({
+            "cancelled": false,
+            "started_at": 1,
+            "run_started_at": 1,
+            "actual_model": "model-a",
+            "last": {"status": "completed", "result": answer, "model": "model-a"},
+        });
+        let view = wire::SessionView {
+            id: "worker".into(),
+            title: "Worker".into(),
+            parent: None,
+            status: "idle".into(),
+            updated_at: 1,
+            capabilities: vec![],
+            detail: json!({
+                "owned": true,
+                "worker_marks": marks,
+                "last_result": {"turn": "t1", "completed_at": 2, "outcome": "completed"},
+            }),
+        };
+        let row = catalog_row(&view);
+        let mut expected = marks.clone();
+        expected["last"].as_object_mut().unwrap().remove("result");
+        assert_eq!(row.detail["worker_marks"], expected);
+        assert_eq!(row.detail["last_result"], view.detail["last_result"]);
+        assert!(
+            !serde_json::to_string(&row)
+                .unwrap()
+                .contains("final answer")
+        );
+        // The host's own row, which it saves and restores marks from, is untouched.
+        assert_eq!(view.detail["worker_marks"]["last"]["result"], answer);
+    }
+
+    #[test]
     fn a_catalog_watcher_gets_an_approval_reference_and_never_the_asks() {
         // The desktop shows an approval's buttons from the alert alone: the reference
         // must survive the catalog filter, and the asks stay out of the watch stream.
@@ -6506,6 +6780,7 @@ mod tests {
             deny: 1,
         };
         let ask = wire::AskView {
+            changes: Vec::new(),
             command: None,
             id: id.clone(),
             token: "token-7".into(),
@@ -6699,6 +6974,7 @@ mod tests {
     fn an_approval_alert_without_its_own_ask_and_token_loses_its_buttons() {
         use ox_desk_core::{asks::LockScreenDecisions, host_protocol::NotificationKind as Kind};
         let ask = |id: i64, thread: Option<&str>, token: &str| wire::AskView {
+            changes: Vec::new(),
             command: None,
             id: RequestId::Number(id),
             token: token.into(),
@@ -6911,13 +7187,26 @@ mod tests {
                     capabilities: vec!["start".into()],
                     sessions,
                     asks,
-                    transcripts: transcripts
-                        .into_iter()
-                        .map(|(id, t)| (id.to_owned(), t))
-                        .collect(),
+                    transcripts: Default::default(),
                     detail: json!({}),
                     synced: Default::default(),
                 }],
+            })));
+            // A snapshot carries no items: each thread's timeline comes as the host's
+            // answer to reading its items, even a timeline that holds none.
+            store.apply(LinkEvent::Host(Box::new(Server::Delta {
+                cursor: Cursor {
+                    epoch: "e".into(),
+                    seq: 2,
+                },
+                scope: scope.clone(),
+                changes: transcripts
+                    .into_iter()
+                    .map(|(id, timeline)| Change::Transcript {
+                        thread: id.to_owned(),
+                        timeline,
+                    })
+                    .collect(),
             })));
             let _ = store.drain(vec![], Instant::now());
             (live_store(scope, store), log)
@@ -7070,6 +7359,7 @@ mod tests {
 
         fn ask_view(id: i64, thread: &str) -> AskView {
             AskView {
+                changes: Vec::new(),
                 command: None,
                 id: RequestId::Number(id),
                 token: "native".into(),
@@ -7488,6 +7778,7 @@ mod tests {
             let mut engine = Engine::open(config(root.path()), root.path(), tx).unwrap();
             let (parent, worker) = scopes(root.path());
             let ask = |id: i64, thread: &str| AskView {
+                changes: Vec::new(),
                 command: None,
                 id: RequestId::Number(id),
                 token: "native".into(),
@@ -7948,6 +8239,7 @@ mod tests {
             let mut engine = Engine::open(config(root.path()), root.path(), tx).unwrap();
             let (parent, worker) = scopes(root.path());
             let ask = AskView {
+                changes: Vec::new(),
                 command: None,
                 id: RequestId::Number(9),
                 token: "native".into(),
@@ -8643,6 +8935,7 @@ mod tests {
             let mut engine = Engine::open(config(root.path()), root.path(), tx).unwrap();
             let (parent, worker) = scopes(root.path());
             let ask = |request, thread: &str| AskView {
+                changes: Vec::new(),
                 command: None,
                 id: RequestId::Number(request),
                 token: "native".into(),
@@ -9791,6 +10084,7 @@ mod tests {
                 .unwrap_err();
             assert!(err.to_string().contains("running a turn"), "{err}");
             let ask = AskView {
+                changes: Vec::new(),
                 command: None,
                 id: RequestId::Number(4),
                 token: "t".into(),

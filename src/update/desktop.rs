@@ -417,6 +417,17 @@ fn verify_package_with_identity(
             return Err(format!("The packaged {name} does not match OX {version}.").into());
         }
     }
+    let oxa = bin.join("oxa-host");
+    // Previous generations are still valid rollback targets.
+    if oxa.is_file() {
+        if cfg!(target_os = "macos") {
+            signing::require(release_identity, "bundled Oxa runtime", &[&oxa])?;
+        }
+        let reported = checked(Process::new(oxa).arg("--version"))?;
+        if !reported.trim().starts_with("oxa-host ") {
+            return Err("The packaged Oxa runtime did not report its version.".into());
+        }
+    }
     Ok(())
 }
 
@@ -586,11 +597,7 @@ async fn stage_for_caller(store: &Path, background: bool) -> Result<Option<Candi
         Err(_) if background => return Ok(None),
         Err(_) => None,
     };
-    if background
-        && prefs
-            .as_ref()
-            .is_some_and(|p| p.mode == preferences::Mode::Manual)
-    {
+    if background && preferences::mode(prefs.as_ref()) == preferences::Mode::Manual {
         return Ok(None);
     }
     if !active_caller(store)? {

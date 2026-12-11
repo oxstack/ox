@@ -49,6 +49,20 @@ pub struct Entry {
     appending_since: u64,
 }
 
+/// Whether `e` is a user message with exactly this text and these attachments.
+fn says(e: &Entry, text: &str, attachments: &[Option<String>]) -> bool {
+    let Item::UserMessage { content } = &e.item else {
+        return false;
+    };
+    let said: Vec<_> = content.iter().filter_map(|c| c.text.as_deref()).collect();
+    said.join("\n").trim() == text
+        && content
+            .iter()
+            .filter(|c| c.text.is_none())
+            .map(|c| c.path.as_ref())
+            .eq(attachments.iter().map(Option::as_ref))
+}
+
 #[derive(Default)]
 pub struct Transcript {
     pub(crate) guardian_review: bool,
@@ -101,6 +115,15 @@ pub struct Transcript {
     pub(crate) loaded_updated: i64,
     pub(crate) before_resume: Vec<crate::codex::activity::Activity>,
     items: std::sync::Mutex<ItemLog>,
+    /// On a replica: the host sent this thread's items (a timeline), so changes to
+    /// them apply. Until then they are ignored: they would build a partial history.
+    pub(crate) host_based: bool,
+    /// On a replica: how many items the host holds before the first one here.
+    pub(crate) host_hidden: usize,
+    /// On a replica: the page before the first item was asked for and has not come.
+    pub(crate) host_paging: bool,
+    /// On a replica: the host can load older history from the runtime.
+    pub(crate) host_older: bool,
 }
 
 /// Which items changed since a reader last compared its copy, so that a streamed
@@ -172,6 +195,27 @@ impl Transcript {
     }
     pub fn row(&self, ix: usize) -> Option<&Row> {
         self.order.get(ix)
+    }
+    /// The key of the first item held.
+    pub(crate) fn first_key(&self) -> Option<&ItemKey> {
+        match self.order.front()? {
+            Row::Message(key) => Some(key),
+            Row::Tools(group) => group.front(),
+        }
+    }
+    pub(crate) fn holds(&self, key: &ItemKey) -> bool {
+        self.entries.contains_key(key)
+    }
+    /// On a replica, the older cursor: one per page the host still holds before the
+    /// first item here, so a reader sees each page arrive, then the host's own.
+    pub(crate) fn set_host_older(&mut self, hidden: usize, older: bool) {
+        self.host_hidden = hidden;
+        self.host_older = older;
+        self.cursor = if hidden > 0 {
+            Some(format!("ox:host-items:{hidden}"))
+        } else {
+            older.then(String::new)
+        };
     }
     /// Anchor a finished turn's review to its final visible row, even if that
     /// row is a tool group. No additional virtual list row is needed.
@@ -260,22 +304,32 @@ impl Transcript {
     pub fn user_messages(&self, text: &str, attachments: &[Option<String>]) -> usize {
         self.entries
             .values()
-            .filter(|e| match &e.item {
-                Item::UserMessage { content } => {
-                    let said: Vec<_> = content
-                        .iter()
-                        .filter_map(|c| c.text.as_deref())
-                        .collect::<Vec<_>>();
-                    said.join("\n").trim() == text
-                        && content
-                            .iter()
-                            .filter(|c| c.text.is_none())
-                            .map(|c| c.path.as_ref())
-                            .eq(attachments.iter().map(Option::as_ref))
-                }
-                _ => false,
-            })
+            .filter(|e| says(e, text, attachments))
             .count()
+    }
+    /// The last item held, which every item that arrives later comes after.
+    pub(crate) fn last_key(&self) -> Option<ItemKey> {
+        self.entries
+            .iter()
+            .max_by_key(|(_, e)| e.position)
+            .map(|(key, _)| key.clone())
+    }
+    /// [`Self::user_messages`] after the item `mark`, or `None` when that item is not
+    /// held: a reader can then tell a send arriving from an older copy of it, whatever
+    /// part of the thread it holds.
+    pub(crate) fn user_messages_after(
+        &self,
+        mark: &ItemKey,
+        text: &str,
+        attachments: &[Option<String>],
+    ) -> Option<usize> {
+        let at = self.entries.get(mark)?.position;
+        Some(
+            self.entries
+                .values()
+                .filter(|e| e.position > at && says(e, text, attachments))
+                .count(),
+        )
     }
     pub fn is_guardian_review(&self) -> bool {
         self.guardian_review
@@ -313,6 +367,10 @@ impl Transcript {
     }
     pub fn is_loading(&self) -> bool {
         self.loading
+    }
+    /// A replica asked the host for the page before its first item and waits for it.
+    pub fn is_paging(&self) -> bool {
+        self.host_paging
     }
     pub fn older_cursor(&self) -> Option<&str> {
         self.cursor.as_deref()

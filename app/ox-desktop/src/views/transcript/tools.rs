@@ -18,6 +18,9 @@ pub(super) struct Find {
     pub(super) selected: Option<ItemKey>,
     result: String,
     pub(super) paging: bool,
+    /// Where the history began when the page was asked for: a page that only
+    /// extends the first row still moves it, so find keeps paging back.
+    pub(super) paged_from: Option<String>,
     /// Where focus returns when the bar closes.
     previous_focus: Option<FocusHandle>,
     /// Lowercased searchable text per item with a cheap size signature, so a keystroke does not
@@ -178,6 +181,7 @@ impl Workbench {
             selected: None,
             result: String::new(),
             paging: false,
+            paged_from: None,
             previous_focus,
             lowered: HashMap::new(),
             _events: events,
@@ -238,8 +242,14 @@ impl Workbench {
             } else {
                 "No matches".into()
             };
-            if direction != 0 && !query.trim().is_empty() && t.has_older() && !t.is_loading() {
+            if direction != 0
+                && !query.trim().is_empty()
+                && t.has_older()
+                && !t.is_loading()
+                && !t.is_paging()
+            {
                 find.paging = true;
+                find.paged_from = t.older_cursor().map(str::to_owned);
                 self.action(cx, ox_desk_core::actions::Action::LoadOlder(id.to_owned()));
             }
         } else {

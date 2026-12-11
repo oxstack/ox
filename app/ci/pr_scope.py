@@ -29,6 +29,7 @@ def lanes(paths, full_ci):
         "install.sh", "src/update.rs", "src/update/*", "src/managed_install.rs", "app/package.sh", "app/packaging/*",
         "app/ci/release-assets.sh", "app/ci/macos-*.sh", "app/tests/host_clean_account.sh",
         "app/tests/host_service.py", ".github/workflows/desktop.yml",
+        "app/ci/build-oxa.sh", "app/tests/host_oxa_session.py", "src/oxa_host.rs",
         # Every package runner installs stock clients through these.
         "app/ci/npm.sh", ".github/actions/stock-client-downloads/*",
         ".github/actions/upload-artifact/*", ".github/actions/ghostty-vt/*",

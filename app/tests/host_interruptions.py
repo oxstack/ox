@@ -40,7 +40,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from claude_stock_session import Provider, native_endpoint
 from host_fixture import session_host
-from host_stock_session import Client, ask, change
+from host_stock_session import Client, ask, change, loaded, restore
 
 ROUTE = {"runtime": "claude", "billing": "subscription"}
 WORKER_ROUTE = {"runtime": "claude", "billing": {"api": "fixture/demo"}}
@@ -477,6 +477,23 @@ class Pipe:
             return bool(c and c["connection"] == "ready")
         return self.wait(ok, "ready scope")
 
+    def timeline(self, scope, thread):
+        """The thread's last items, which a client asks for when it opens the thread."""
+        key = "read-" + uuid.uuid4().hex
+        with self.cond:
+            start = len(self.frames)
+        self.client.act(scope, key, {"read_items": [thread, None]})
+        self.wait(lambda f: f.get("id") == key and f["type"] in ("ack", "error"), "the thread's items")
+        with self.cond:
+            frames = self.frames[start:]
+        for frame in frames:
+            sent = change(frame, "transcript")
+            if sent and sent["thread"] == thread:
+                for item in sent["timeline"]["items"]:
+                    restore(item)
+                return sent["timeline"]
+        return None
+
     def wait(self, predicate, label, timeout=60):
         until = time.monotonic() + timeout
         seen = 0
@@ -701,7 +718,13 @@ def drop(pipe):
 
 
 def first_snapshot(pipe):
-    return next(f for f in pipe.frames if f["type"] == "snapshot")
+    """The first snapshot, with the transcripts of its loaded threads read as a client does."""
+    snap = next(f for f in pipe.frames if f["type"] == "snapshot")
+    for state in snap["scopes"]:
+        for thread in loaded(state):
+            if not state["transcripts"].get(thread, {}).get("items") and (timeline := pipe.timeline(state["scope"], thread)):
+                state["transcripts"][thread] = timeline
+    return snap
 
 
 def transcript_items(frame, thread):
@@ -1204,7 +1227,8 @@ def case_6(ctx):
 def worker_timeline(pipe, session):
     """The worker's transcript as the desktop shows it, from the newest snapshot of its scope."""
     snap = next((f for f in reversed(pipe.frames) if f["type"] == "snapshot"), None)
-    return next((st["transcripts"].get(session) for st in snap["scopes"] if session in st.get("transcripts", {})), None)
+    state = next((st for st in snap["scopes"] if session in loaded(st)), None)
+    return state and pipe.timeline(state["scope"], session)
 
 
 def stop_partial_setup(ctx, release):

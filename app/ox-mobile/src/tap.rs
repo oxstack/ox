@@ -615,6 +615,7 @@ mod tests {
 
     fn approved_thread_snapshot() -> ScopeState {
         let ask = |id: &str, thread: &str, token: &str| AskView {
+            changes: Vec::new(),
             command: None,
             id: RequestId::Text(id.into()),
             token: token.into(),
@@ -1036,7 +1037,7 @@ mod tests {
             .unwrap();
         assert_eq!(store.selected(), Some("thread"));
         assert!(
-            matches!(forwarded.lock().unwrap().as_slice(), [Action::SelectThread(id)] if id == "thread")
+            matches!(forwarded.lock().unwrap().as_slice(), [Action::SelectThread(id), Action::ReadItems(read, None)] if id == "thread" && read == id)
         );
     }
 

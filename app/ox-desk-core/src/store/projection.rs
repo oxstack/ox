@@ -134,6 +134,7 @@ fn timeline(t: &Transcript, prior: Option<&History>) -> Timeline {
             .chain(keys(t).filter_map(|k| t.entry(k).map(|e| item_view(k, e))))
             .collect(),
         detail: timeline_detail(t, prior),
+        hidden: 0,
         synced: Synced {
             reviews: t.reviews.stamp(),
             items: t.items_stamp(),
@@ -160,14 +161,15 @@ fn suffix_since<'a>(after: &'a str, before: &str, only_appended: bool) -> Option
 }
 /// Bring the host's copy `old` of one item up to `entry`, whose revision differs,
 /// and say what a client needs for the same: the text added to a reply/plan/
-/// thinking block, what a command or file change printed, or else the item.
+/// thinking block, what a command or file change printed, or else the item, which
+/// goes in `revised`.
 fn update_item(
     thread: &str,
     old: &mut TimelineItem,
     k: &ItemKey,
     entry: &Entry,
     out: &mut Vec<Change>,
-    items: &mut Vec<TimelineItem>,
+    revised: &mut Vec<TimelineItem>,
 ) {
     let only_appended = Transcript::only_appended_since(entry, old.revision);
     let (suffix, target) = if let Item::AgentMessage { text, is_update } = &entry.item
@@ -207,7 +209,7 @@ fn update_item(
     } else {
         let item = item_view(k, entry);
         *old = item.clone();
-        items.push(item);
+        revised.push(item);
         return;
     };
     old.revision = entry.revision;
@@ -390,17 +392,14 @@ impl Store {
     fn scope_caps(&self) -> Vec<String> {
         let mut caps = Vec::new();
         if self.is_opencode() {
-            return if self.can_send(None) {
-                vec![
-                    "start".into(),
-                    "access".into(),
-                    "attach_file".into(),
-                    "attach_image".into(),
-                    "mention".into(),
-                ]
-            } else {
-                caps
-            };
+            if self.can_send(None) {
+                caps.extend(["start".into(), "access".into(), "attach_file".into()]);
+                if self.profile.route.runtime == crate::runtime::Runtime::OpenCode {
+                    caps.push("attach_image".into());
+                }
+                caps.push("mention".into());
+            }
+            return caps;
         }
         if self.can_send(None) {
             caps.extend(["start".into(), "access".into()]);
@@ -445,8 +444,32 @@ impl Store {
                 // Core does not know workers; the host decorates a held row.
                 held_for_parent: false,
                 lock_screen: a.lock_screen(),
+                changes: self.ask_file_changes(a),
             })
             .collect()
+    }
+    /// The file changes of the item an ask names, from this store's own transcript.
+    fn ask_file_changes(&self, a: &crate::asks::Ask) -> Vec<AskChange> {
+        let (Some(thread), Some(turn), Some(item)) = (&a.thread, &a.turn, &a.item) else {
+            return Vec::new();
+        };
+        let key = crate::transcript::ItemKey {
+            turn: turn.clone(),
+            item: item.clone(),
+        };
+        match self.transcript(thread).and_then(|t| t.entry(&key)) {
+            Some(Entry {
+                item: Item::FileChange { changes, .. },
+                ..
+            }) => changes
+                .iter()
+                .map(|c| AskChange {
+                    path: c.path.clone(),
+                    diff: c.diff.to_string(),
+                })
+                .collect(),
+            _ => Vec::new(),
+        }
     }
     fn session_view(&self, r: &ThreadRow) -> SessionView {
         if self.is_opencode() {
@@ -696,6 +719,7 @@ impl Store {
                         || a.questions != b.questions
                         || a.detail != b.detail
                         || a.lock_screen != b.lock_screen
+                        || a.changes != b.changes
                 })
             {
                 for ask in &asks {
@@ -821,6 +845,7 @@ impl Store {
             }
             let prior_items = prior.map_or(0, |history| history.items.len());
             let mut items = Vec::new();
+            let mut revised = Vec::new();
             let listed = t.items_changed_since(previous.synced.items).filter(|_| {
                 previous.synced.prior == prior_items && previous.items.len() >= prior_items
             });
@@ -839,7 +864,7 @@ impl Store {
                         .rfind(|old| old.turn == k.turn && old.id == k.item)
                     {
                         Some(old) if old.revision != entry.revision => {
-                            update_item(id, old, k, entry, &mut out, &mut items)
+                            update_item(id, old, k, entry, &mut out, &mut revised)
                         }
                         Some(_) => (),
                         None => {
@@ -849,12 +874,7 @@ impl Store {
                         }
                     }
                 }
-                if !items.is_empty() {
-                    out.push(Change::Items {
-                        thread: id.clone(),
-                        items,
-                    });
-                }
+                push_items(&mut out, id, revised, items, previous);
                 continue;
             }
             let mut count = prior_items;
@@ -885,7 +905,7 @@ impl Store {
                         break;
                     }
                     Some(old) if old.revision != entry.revision => {
-                        update_item(id, old, k, entry, &mut out, &mut items)
+                        update_item(id, old, k, entry, &mut out, &mut revised)
                     }
                     Some(_) => (),
                     None => {
@@ -903,11 +923,8 @@ impl Store {
                     thread: id.clone(),
                     timeline,
                 });
-            } else if !items.is_empty() {
-                out.push(Change::Items {
-                    thread: id.clone(),
-                    items,
-                });
+            } else {
+                push_items(&mut out, id, revised, items, previous);
             }
         }
         Ok(out)
@@ -932,6 +949,37 @@ impl Store {
             detail,
             approval,
         }
+    }
+}
+
+/// The changes for items sent before and for items new to clients, when there are any.
+/// More new items than a tail holds (a history read into a thread opened empty) go out
+/// as the whole timeline `now`, which a client is sent as its tail.
+fn push_items(
+    out: &mut Vec<Change>,
+    thread: &str,
+    revised: Vec<TimelineItem>,
+    items: Vec<TimelineItem>,
+    now: &Timeline,
+) {
+    if items.len() > TAIL_ITEMS {
+        out.push(Change::Transcript {
+            thread: thread.to_owned(),
+            timeline: now.clone(),
+        });
+        return;
+    }
+    if !revised.is_empty() {
+        out.push(Change::Revised {
+            thread: thread.to_owned(),
+            items: revised,
+        });
+    }
+    if !items.is_empty() {
+        out.push(Change::Items {
+            thread: thread.to_owned(),
+            items,
+        });
     }
 }
 
@@ -1054,6 +1102,7 @@ fn session_changes(old: &[SessionView], new: &[SessionView]) -> Vec<Change> {
 #[cfg(test)]
 mod session_change_tests {
     use super::*;
+    use crate::actions::Action;
 
     fn row(id: &str, title: &str) -> SessionView {
         SessionView {
@@ -1224,7 +1273,7 @@ mod session_change_tests {
         print(&mut store, "one\n");
         let first = project_lead(&mut store, &mut state);
         assert!(
-            matches!(first.as_slice(), [Change::Items { .. }]),
+            matches!(first.as_slice(), [Change::Revised { .. }]),
             "{first:?}"
         );
         crate::store::replica::tests_support::apply(&mut client, first);
@@ -1234,12 +1283,6 @@ mod session_change_tests {
         assert!(
             matches!(changes.as_slice(), [Change::Append { text, target: AppendTarget::Output, .. }] if text == "two\nthree\n"),
             "{changes:?}"
-        );
-        // An older client is sent the item, complete.
-        let older = changes_before_incremental_timeline(&changes, &state).unwrap();
-        assert!(
-            matches!(older.as_slice(), [Change::Items { items, .. }] if items[0].text == "make\none\ntwo\nthree\n"),
-            "{older:?}"
         );
         crate::store::replica::tests_support::apply(&mut client, changes);
         let host = store.transcripts.get("lead").unwrap();
@@ -1255,7 +1298,7 @@ mod session_change_tests {
         );
         let done = project_lead(&mut store, &mut state);
         assert!(
-            matches!(done.as_slice(), [Change::Items { .. }]),
+            matches!(done.as_slice(), [Change::Revised { .. }]),
             "{done:?}"
         );
     }
@@ -1331,20 +1374,29 @@ mod session_change_tests {
             None,
         );
         let changes = check(&mut store, &mut state, "tools and an edit");
-        let [Change::Items { items, .. }] = changes.as_slice() else {
+        let [
+            Change::Revised { items: revised, .. },
+            Change::Items { items, .. },
+        ] = changes.as_slice()
+        else {
             panic!("{changes:?}");
         };
         assert_eq!(
-            items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
-            ["tool-1", "tool-2", "ask"]
+            revised.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+            ["ask"]
         );
-        // More items than are listed: everything is compared, and nothing is lost.
-        for n in 0..200 {
+        assert_eq!(
+            items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+            ["tool-1", "tool-2"]
+        );
+        // More items than are listed, fewer than a tail: everything is compared, and
+        // nothing is lost.
+        for n in 0..90 {
             t(&mut store).observe_item("b".into(), format!("m{n}"), say("x"), true, None);
         }
         let changes = check(&mut store, &mut state, "many items");
         assert!(
-            matches!(changes.as_slice(), [Change::Items { items, .. }] if items.len() == 200),
+            matches!(changes.as_slice(), [Change::Items { items, .. }] if items.len() == 90),
             "{changes:?}"
         );
         // An earlier page, then a reply: listed changes resume after it.
@@ -1357,12 +1409,7 @@ mod session_change_tests {
             None,
             0,
         );
-        t(&mut store).observe_delta(
-            "b".into(),
-            "m199".into(),
-            DeltaTarget::Agent,
-            " more".into(),
-        );
+        t(&mut store).observe_delta("b".into(), "m89".into(), DeltaTarget::Agent, " more".into());
         let changes = check(&mut store, &mut state, "an earlier page");
         assert!(
             matches!(
@@ -1373,7 +1420,7 @@ mod session_change_tests {
         );
         t(&mut store).observe_delta(
             "b".into(),
-            "m199".into(),
+            "m89".into(),
             DeltaTarget::Agent,
             " again".into(),
         );
@@ -1428,11 +1475,6 @@ mod session_change_tests {
         assert_eq!(
             items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
             ["tool", "reply", "tool-1"]
-        );
-        let older = changes_before_incremental_timeline(&changes, &state).unwrap();
-        assert!(
-            matches!(older.as_slice(), [Change::Transcript { timeline, .. }] if timeline.items.len() == 5),
-            "{older:?}"
         );
         crate::store::replica::tests_support::apply(&mut client, changes);
         let host = store.transcripts.get("lead").unwrap();
@@ -2017,6 +2059,7 @@ mod session_change_tests {
     #[test]
     fn approval_and_question_details_name_what_is_asked() {
         let mut ask = AskView {
+            changes: Vec::new(),
             command: Some(crate::asks::CommandApproval {
                 command: "cargo test --locked".into(),
                 cwd: None,
@@ -2205,15 +2248,6 @@ mod session_change_tests {
                 .contains("diff --git"),
             "host snapshot detail keeps full reviews"
         );
-        // Older protocol clients (< v6) get "reviews" restored from state.
-        let downgraded =
-            changes_for_version(&changes, &state, COMPACT_TIMELINE_DELTAS_VERSION - 1).unwrap();
-        let [Change::TimelineState { detail: v5, .. }] = downgraded.as_slice() else {
-            panic!("expected downgraded TimelineState, got {downgraded:?}");
-        };
-        assert!(v5["reviews"].to_string().contains("diff --git"));
-        assert!(changes_for_version(&changes, &state, COMPACT_TIMELINE_DELTAS_VERSION).is_none());
-
         // Applying the compact TimelineState to a replica preserves reviews & summary.
         crate::store::replica::tests_support::apply(&mut client, changes);
         assert_eq!(
@@ -2246,7 +2280,7 @@ mod session_change_tests {
     }
 
     #[test]
-    fn incremental_appends_cover_thinking_plan_and_file_change_with_protocol_downgrade() {
+    fn incremental_appends_cover_thinking_plan_and_file_change() {
         use crate::transcript::DeltaTarget;
         let (mut store, scope) = lead_store();
         let mut state = store.host_snapshot(&scope);
@@ -2266,7 +2300,6 @@ mod session_change_tests {
                     matches!(changes.as_slice(), [Change::Append { text, target: AppendTarget::Reply, .. }] if text == chunk),
                     "{changes:?}"
                 );
-                assert_eq!(min_version_for_changes(&changes), MIN_VERSION);
             }
             crate::store::replica::tests_support::apply(&mut client, changes);
         }
@@ -2293,17 +2326,6 @@ mod session_change_tests {
             matches!(think_append.as_slice(), [Change::Append { text, target: AppendTarget::Thinking, .. }] if text == " done"),
             "{think_append:?}"
         );
-        assert_eq!(
-            min_version_for_changes(&think_append),
-            COMPACT_TIMELINE_DELTAS_VERSION
-        );
-        // v5 client receives full item instead of Thinking append.
-        let v5 = changes_for_version(&think_append, &state, COMPACT_TIMELINE_DELTAS_VERSION - 1)
-            .unwrap();
-        assert!(
-            matches!(v5.as_slice(), [Change::Items { items, .. }] if items[0].text == "Step 1 done"),
-            "{v5:?}"
-        );
         crate::store::replica::tests_support::apply(&mut client, think_append);
 
         // New summary part sends Change::Items once, then appends to part 1 incrementally.
@@ -2315,7 +2337,7 @@ mod session_change_tests {
         );
         let new_part = project_lead(&mut store, &mut state);
         assert!(
-            matches!(new_part.as_slice(), [Change::Items { .. }]),
+            matches!(new_part.as_slice(), [Change::Revised { .. }]),
             "{new_part:?}"
         );
         crate::store::replica::tests_support::apply(&mut client, new_part);
@@ -2356,15 +2378,6 @@ mod session_change_tests {
             ),
             "{plan_changes:?}"
         );
-        let v5_plan =
-            changes_for_version(&plan_changes, &state, COMPACT_TIMELINE_DELTAS_VERSION - 1)
-                .unwrap();
-        assert!(
-            v5_plan
-                .iter()
-                .any(|c| matches!(c, Change::Items { items, .. } if items[0].text == "1. Inspect\n2. Fix")),
-            "{v5_plan:?}"
-        );
         crate::store::replica::tests_support::apply(&mut client, plan_changes);
         assert_eq!(
             client.reviews.get("t1").unwrap().plan_text,
@@ -2391,13 +2404,6 @@ mod session_change_tests {
         assert!(
             matches!(file_changes.as_slice(), [Change::Append { text, target: AppendTarget::File, .. }] if text == "-old\n+new\n"),
             "{file_changes:?}"
-        );
-        let v5_file =
-            changes_for_version(&file_changes, &state, COMPACT_TIMELINE_DELTAS_VERSION - 1)
-                .unwrap();
-        assert!(
-            matches!(v5_file.as_slice(), [Change::Items { items, .. }] if items[0].text == "File changes" && items[0].detail["output"] == "@@ -1 +1 @@\n-old\n+new\n"),
-            "{v5_file:?}"
         );
         crate::store::replica::tests_support::apply(&mut client, file_changes);
 
@@ -2484,5 +2490,793 @@ mod session_change_tests {
                 .any(|c| matches!(c, Change::Session { session } if session.status == "failed")),
             "expected Change::Session with failed status, got {changes:?}"
         );
+    }
+
+    /// One item of every kind, as a long session holds them.
+    fn every_kind(turn: &str, n: usize) -> Vec<(ItemKey, Item, Option<String>)> {
+        use crate::transcript::item::{Content, FileChange};
+        let key = |item: &str| ItemKey {
+            turn: turn.into(),
+            item: format!("{item}-{n}"),
+        };
+        let printed = format!("output line {n} of a build\n").repeat(60);
+        vec![
+            (
+                key("user"),
+                Item::UserMessage {
+                    content: vec![
+                        Content {
+                            text: Some(format!("Please look at {n}")),
+                            path: None,
+                        },
+                        Content {
+                            text: None,
+                            path: Some("/test/a.rs".into()),
+                        },
+                    ],
+                },
+                None,
+            ),
+            (
+                key("think"),
+                Item::Reasoning {
+                    summary: vec!["First".into(), "Second".into()],
+                },
+                None,
+            ),
+            // A Claude command: its output beside the item is the aggregated output.
+            (
+                key("claude"),
+                command(Some(&printed), "completed"),
+                Some(printed.clone()),
+            ),
+            // A Codex command: no output beside the item.
+            (key("codex"), command(Some(&printed), "completed"), None),
+            (
+                key("running"),
+                command(None, "inProgress"),
+                Some("so far".into()),
+            ),
+            (
+                key("edit"),
+                Item::FileChange {
+                    status: "completed".into(),
+                    changes: vec![FileChange::new("a.rs", "@@ -1 +1 @@\n-a\n+b\n")],
+                },
+                Some("patched".into()),
+            ),
+            (
+                key("tool"),
+                Item::ToolCall {
+                    status: "completed".into(),
+                    tool: "Read".into(),
+                },
+                Some(printed.clone()),
+            ),
+            (
+                key("search"),
+                Item::WebSearch {
+                    query: "rust".into(),
+                },
+                None,
+            ),
+            (
+                key("unknown"),
+                Item::Unknown {
+                    kind: "imageView".into(),
+                    status: "completed".into(),
+                },
+                None,
+            ),
+            (
+                key("reply"),
+                Item::AgentMessage {
+                    text: format!("Done with {n}"),
+                    is_update: false,
+                },
+                None,
+            ),
+            (
+                key("plan"),
+                Item::Plan {
+                    text: "1. Look".into(),
+                },
+                None,
+            ),
+        ]
+    }
+
+    fn long_lead(turns: usize) -> (Store, Scope) {
+        let (mut store, scope) = lead_store();
+        let t = store.transcripts.get_mut("lead").unwrap();
+        for n in 0..turns {
+            for (key, item, output) in every_kind(&format!("turn-{n}"), n) {
+                t.observe_item(key.turn, key.item, item, true, output);
+            }
+        }
+        (store, scope)
+    }
+
+    #[test]
+    fn a_slim_item_restores_to_the_item_the_host_built() {
+        let (store, scope) = long_lead(1);
+        let state = store.host_snapshot(&scope);
+        for full in &state.transcripts["lead"].items {
+            let mut slim = full.clone();
+            slim.slim();
+            match full.role.as_str() {
+                "tool" | "user" | "thinking" => assert_eq!(slim.text, "", "{full:?}"),
+                _ => assert_eq!(slim.text, full.text),
+            }
+            if full.id.starts_with("claude") {
+                assert!(slim.detail.get("output").is_none(), "{slim:?}");
+            }
+            let mut restored = slim.clone();
+            restored.restore();
+            assert_eq!(&restored, full);
+            // A client holds the same item whichever form it was sent.
+            let (mut sent_full, mut sent_slim) = (Transcript::default(), Transcript::default());
+            crate::store::replica::apply_item(&mut sent_full, full.clone()).unwrap();
+            crate::store::replica::apply_item(&mut sent_slim, slim).unwrap();
+            assert_eq!(shown(&sent_slim), shown(&sent_full));
+        }
+        // An item whose text is not what the host derives keeps it.
+        let mut odd = state.transcripts["lead"].items[0].clone();
+        odd.text = "shown differently".into();
+        let mut slim = odd.clone();
+        slim.slim();
+        assert_eq!(slim, odd);
+    }
+
+    #[test]
+    fn a_long_thread_goes_out_as_a_slim_tail_and_pages_back_to_the_whole_history() {
+        let (mut store, scope) = long_lead(30);
+        let mut state = store.host_snapshot(&scope);
+        let full = &state.transcripts["lead"];
+        let total = full.items.len();
+        assert_eq!(total, 330);
+        // The snapshot itself carries no transcript.
+        let snapshot = serde_json::to_vec(&state.without_items()).unwrap();
+        assert!(snapshot.len() < 4 * 1024, "{}", snapshot.len());
+
+        let whole = serde_json::to_vec(full).unwrap().len();
+        let tail = crate::host_protocol::slim::tail(full);
+        assert_eq!(tail.items.len(), crate::host_protocol::TAIL_ITEMS);
+        assert_eq!(tail.hidden, total - crate::host_protocol::TAIL_ITEMS);
+        // Each item's content once: the whole thread in the slim form is about
+        // half the size, and the tail a third of that.
+        let mut slim = full.clone();
+        slim.items.iter_mut().for_each(TimelineItem::slim);
+        let slim = serde_json::to_vec(&slim).unwrap().len();
+        let sent = serde_json::to_vec(&tail).unwrap().len();
+        assert!(slim * 100 < whole * 60, "slim {slim} of {whole}");
+        assert!(sent * 100 < whole * 20, "tail {sent} of {whole}");
+
+        // A client pages back to what a client sent the whole thread holds.
+        let mut client = crate::store::replica::tests_support::client(&state, "lead");
+        assert!(client.has_older());
+        let mut pages = 0;
+        while client.host_hidden > 0 {
+            let first = client.first_key().unwrap().clone();
+            let (items, hidden) = crate::host_protocol::slim::page_before(
+                &state.transcripts["lead"],
+                &first.turn,
+                &first.item,
+            )
+            .unwrap();
+            crate::store::replica::prepend_items(&mut client, items).unwrap();
+            let older = client.host_older;
+            client.set_host_older(hidden, older);
+            pages += 1;
+        }
+        assert_eq!(pages, 3);
+        assert!(!client.has_older());
+        let host = store.transcripts.get("lead").unwrap();
+        assert_eq!(shown(&client), shown(host));
+
+        // A change to an item before a client's tail reaches only clients that hold it.
+        store.transcripts.get_mut("lead").unwrap().observe_item(
+            "turn-0".into(),
+            "reply-0".into(),
+            Item::AgentMessage {
+                text: "Edited".into(),
+                is_update: false,
+            },
+            true,
+            None,
+        );
+        let changes = project_lead(&mut store, &mut state);
+        assert!(
+            matches!(changes.as_slice(), [Change::Revised { items, .. }] if items[0].id == "reply-0"),
+            "{changes:?}"
+        );
+        let mut tail_client = replica_with(&state, "lead");
+        let before = shown(tail_client.transcript("lead").unwrap());
+        apply_remote(&mut tail_client, changes.clone());
+        assert_eq!(shown(tail_client.transcript("lead").unwrap()), before);
+        crate::store::replica::tests_support::apply(&mut client, changes);
+        assert_eq!(
+            shown(&client),
+            shown(store.transcripts.get("lead").unwrap())
+        );
+    }
+
+    #[test]
+    fn a_codex_thread_read_into_an_empty_timeline_goes_out_as_its_tail() {
+        let (mut store, scope) = lead_store();
+        let mut state = store.host_snapshot(&scope);
+        let project = |store: &mut Store, state: &mut ScopeState| {
+            let mut changed = Changed::default();
+            changed.transcript("fresh");
+            let mut changes = store
+                .host_project_rows(&changed, state, |_| Ok::<_, std::convert::Infallible>(()))
+                .unwrap();
+            changes
+                .iter_mut()
+                .for_each(crate::host_protocol::slim::wire);
+            changes
+        };
+        // Opening the thread: Codex is asked to read it, and the thread shows loading.
+        store.mark_loading("fresh");
+        let opened = project(&mut store, &mut state);
+        assert!(
+            matches!(opened.as_slice(), [Change::Transcript { timeline, .. }] if timeline.items.is_empty()),
+            "{opened:?}"
+        );
+        // The read's history fills it.
+        let items: Vec<_> = (0..300)
+            .map(|n| json!({"id":format!("reply-{n}"),"type":"agentMessage","text":format!("Reply {n}")}))
+            .collect();
+        let page = serde_json::from_value(
+            json!({"data":[{"id":"turn","status":"completed","items":items}]}),
+        )
+        .unwrap();
+        store.history_page("fresh", page);
+        let read = project(&mut store, &mut state);
+        let sent: Vec<_> = read
+            .iter()
+            .filter(|c| !matches!(c, Change::TimelineState { .. }))
+            .collect();
+        let [Change::Transcript { timeline, .. }] = sent.as_slice() else {
+            panic!("expected the thread's tail, got {read:?}");
+        };
+        assert_eq!(timeline.items.len(), TAIL_ITEMS);
+        assert_eq!(timeline.hidden, 300 - TAIL_ITEMS);
+        assert_eq!(timeline.items[0].id, "reply-200");
+        assert_eq!(state.transcripts["fresh"].items.len(), 300);
+        // A reply after that is an item again.
+        store.transcripts.get_mut("fresh").unwrap().observe_item(
+            "turn".into(),
+            "reply-300".into(),
+            Item::AgentMessage {
+                text: "More".into(),
+                is_update: false,
+            },
+            true,
+            None,
+        );
+        let next = project(&mut store, &mut state);
+        assert!(
+            next.iter()
+                .any(|c| matches!(c, Change::Items { items, .. } if items.len() == 1)),
+            "{next:?}"
+        );
+    }
+
+    /// A replica store that asked the host for `thread` and holds its tail.
+    fn replica_with(state: &ScopeState, thread: &str) -> Store {
+        use crate::runtime::Route;
+        let mut store = Store::remote_client(
+            crate::store::Profile {
+                project: "/test".into(),
+                route: Route::CODEX_SUBSCRIPTION,
+                provider: "openai".into(),
+            },
+            |_, _| Ok("sent".into()),
+        );
+        apply_remote(
+            &mut store,
+            vec![Change::Transcript {
+                thread: thread.into(),
+                timeline: crate::host_protocol::slim::tail(&state.transcripts[thread]),
+            }],
+        );
+        store
+    }
+    fn apply_remote(store: &mut Store, mut changes: Vec<Change>) {
+        changes
+            .iter_mut()
+            .for_each(crate::host_protocol::slim::wire);
+        store
+            .apply_host(Server::Delta {
+                cursor: Cursor {
+                    epoch: "e".into(),
+                    seq: 1,
+                },
+                scope: Scope {
+                    project: "/test".into(),
+                    route: crate::runtime::Route::CODEX_SUBSCRIPTION,
+                },
+                changes,
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn a_replica_ignores_changes_to_a_thread_until_the_host_sends_its_items() {
+        let (mut store, scope) = long_lead(1);
+        let mut state = store.host_snapshot(&scope);
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = sent.clone();
+        let mut replica = Store::remote_client(
+            crate::store::Profile {
+                project: "/test".into(),
+                route: crate::runtime::Route::CODEX_SUBSCRIPTION,
+                provider: "openai".into(),
+            },
+            move |action, _| {
+                log.lock().unwrap().push(action);
+                Ok("sent".into())
+            },
+        );
+        replica
+            .apply_host(Server::Snapshot {
+                cursor: Cursor {
+                    epoch: "e".into(),
+                    seq: 0,
+                },
+                scopes: vec![state.without_items()],
+            })
+            .unwrap();
+        replica
+            .dispatch(crate::actions::Action::SelectThread("lead".into()))
+            .unwrap();
+        assert!(matches!(
+            sent.lock().unwrap().as_slice(),
+            [crate::actions::Action::SelectThread(_), crate::actions::Action::ReadItems(id, None)] if id == "lead"
+        ));
+        // A reply streams before the items arrive: it is not a history of its own.
+        store.transcripts.get_mut("lead").unwrap().observe_delta(
+            "turn-0".into(),
+            "late".into(),
+            crate::transcript::DeltaTarget::Agent,
+            "Hello".into(),
+        );
+        let changes = project_lead(&mut store, &mut state);
+        apply_remote(&mut replica, changes);
+        assert!(
+            replica
+                .transcript("lead")
+                .is_some_and(|t| t.is_empty() && t.is_loading())
+        );
+        // The host's answer holds everything up to now.
+        let answer = vec![Change::Transcript {
+            thread: "lead".into(),
+            timeline: state.transcripts["lead"].clone(),
+        }];
+        apply_remote(&mut replica, answer);
+        assert_eq!(
+            shown(replica.transcript("lead").unwrap()),
+            shown(store.transcripts.get("lead").unwrap())
+        );
+        // A second selection does not ask again.
+        replica
+            .dispatch(crate::actions::Action::SelectThread("lead".into()))
+            .unwrap();
+        assert_eq!(sent.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn an_approval_carries_the_diff_to_a_client_that_did_not_open_its_thread() {
+        use crate::{asks::Ask, runtime::RequestId, transcript::item::FileChange};
+        let (mut store, scope) = lead_store();
+        store.transcripts.get_mut("lead").unwrap().observe_item(
+            "turn".into(),
+            "edit".into(),
+            Item::FileChange {
+                status: "inProgress".into(),
+                changes: vec![FileChange::new("a.rs", "@@ -1 +1 @@\n-a\n+b\n")],
+            },
+            false,
+            None,
+        );
+        store.asks.push(Ask {
+            reply_as_message: false,
+            elicit_fields: Vec::new(),
+            command: None,
+            id: RequestId::Number(3),
+            thread: Some("lead".into()),
+            turn: Some("turn".into()),
+            item: Some("edit".into()),
+            title: "Apply file changes".into(),
+            detail: String::new(),
+            questions: vec![],
+            decisions: vec![],
+            lock_screen: None,
+        });
+        let state = store.host_snapshot(&scope);
+        let expected = store.ask_preview(&store.asks()[0]).unwrap();
+        assert!(expected.contains("+b"), "{expected}");
+        // A client that never read the thread's items.
+        let mut replica = Store::remote_client(
+            crate::store::Profile {
+                project: "/test".into(),
+                route: crate::runtime::Route::CODEX_SUBSCRIPTION,
+                provider: "openai".into(),
+            },
+            |_, _| Ok("sent".into()),
+        );
+        apply_remote(&mut replica, vec![Change::Asks { asks: state.asks }]);
+        assert!(replica.transcript("lead").is_none());
+        let ask = &replica.asks()[0];
+        assert_eq!(replica.ask_preview(ask), Some(expected));
+    }
+
+    /// What a replica sent, with the ID of each request.
+    type Requests = std::sync::Arc<std::sync::Mutex<Vec<(String, Action)>>>;
+    /// A replica that logs what it sends, each request with its own ID, holding the
+    /// tail of `thread`.
+    fn logging_replica(state: &ScopeState, thread: &str) -> (Store, Requests) {
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = sent.clone();
+        let mut replica = Store::remote_client(
+            crate::store::Profile {
+                project: "/test".into(),
+                route: crate::runtime::Route::CODEX_SUBSCRIPTION,
+                provider: "openai".into(),
+            },
+            move |action, _| {
+                let mut log = log.lock().unwrap();
+                let id = format!("request-{}", log.len());
+                log.push((id.clone(), action));
+                Ok(id)
+            },
+        );
+        apply_remote(
+            &mut replica,
+            vec![Change::Transcript {
+                thread: thread.into(),
+                timeline: crate::host_protocol::slim::tail(&state.transcripts[thread]),
+            }],
+        );
+        (replica, sent)
+    }
+
+    #[test]
+    fn load_older_reads_each_page_from_the_host_back_to_the_whole_history() {
+        let (store, scope) = long_lead(30);
+        let state = store.host_snapshot(&scope);
+        let (mut replica, sent) = logging_replica(&state, "lead");
+        let mut pages = 0;
+        while replica.transcript("lead").unwrap().has_older() {
+            replica.dispatch(Action::LoadOlder("lead".into())).unwrap();
+            assert!(replica.transcript("lead").unwrap().is_paging());
+            // Asking again while the page is on its way sends nothing more.
+            replica.dispatch(Action::LoadOlder("lead".into())).unwrap();
+            let (request, Action::ReadItems(thread, Some((turn, id)))) =
+                sent.lock().unwrap().last().cloned().unwrap()
+            else {
+                panic!("expected a page request")
+            };
+            assert_eq!(sent.lock().unwrap().len(), pages + 1);
+            assert_eq!(thread, "lead");
+            // What the host's engine answers: the page, then the acknowledgement.
+            let (items, hidden) =
+                crate::host_protocol::slim::page_before(&state.transcripts["lead"], &turn, &id)
+                    .unwrap();
+            apply_remote(
+                &mut replica,
+                vec![Change::Older {
+                    thread,
+                    items,
+                    hidden,
+                }],
+            );
+            replica.apply_host(Server::Ack { id: request }).unwrap();
+            assert!(!replica.transcript("lead").unwrap().is_paging());
+            pages += 1;
+        }
+        assert_eq!(pages, 3);
+        assert_eq!(
+            shown(replica.transcript("lead").unwrap()),
+            shown(store.transcripts.get("lead").unwrap())
+        );
+    }
+
+    #[test]
+    fn a_page_request_the_host_answers_without_a_page_can_be_asked_again() {
+        let (store, scope) = long_lead(30);
+        let state = store.host_snapshot(&scope);
+        let (mut replica, sent) = logging_replica(&state, "lead");
+        for answer in ["ack", "error"] {
+            replica.dispatch(Action::LoadOlder("lead".into())).unwrap();
+            let (request, _) = sent.lock().unwrap().last().cloned().unwrap();
+            // The host closed the route and no longer holds the items, or refused.
+            let reply = match answer {
+                "ack" => Server::Ack { id: request },
+                _ => Server::Error {
+                    id: Some(request),
+                    message: "refused".into(),
+                },
+            };
+            replica.apply_host(reply).unwrap();
+            assert!(!replica.transcript("lead").unwrap().is_paging(), "{answer}");
+        }
+        assert_eq!(sent.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_page_request_that_could_not_be_sent_is_asked_again() {
+        use crate::actions::Action;
+        let (store, scope) = long_lead(30);
+        let state = store.host_snapshot(&scope);
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = sent.clone();
+        let full = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let queue = full.clone();
+        let mut replica = Store::remote_client(
+            crate::store::Profile {
+                project: "/test".into(),
+                route: crate::runtime::Route::CODEX_SUBSCRIPTION,
+                provider: "openai".into(),
+            },
+            move |action, _| {
+                if matches!(action, Action::ReadItems(..))
+                    && queue.load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    return Err(std::io::Error::other("The send queue is full"));
+                }
+                log.lock().unwrap().push(action);
+                Ok("sent".into())
+            },
+        );
+        apply_remote(
+            &mut replica,
+            vec![Change::Transcript {
+                thread: "lead".into(),
+                timeline: crate::host_protocol::slim::tail(&state.transcripts["lead"]),
+            }],
+        );
+        assert!(replica.dispatch(Action::LoadOlder("lead".into())).is_err());
+        full.store(false, std::sync::atomic::Ordering::SeqCst);
+        replica.dispatch(Action::LoadOlder("lead".into())).unwrap();
+        assert!(matches!(
+            sent.lock().unwrap().as_slice(),
+            [Action::ReadItems(id, Some(_))] if id == "lead"
+        ));
+    }
+
+    #[test]
+    fn a_resumed_replica_keeps_its_older_pages_and_asks_again_for_the_one_it_lost() {
+        use crate::{links::LinkEvent, transcript::DeltaTarget};
+        let (mut store, scope) = long_lead(30);
+        let mut state = store.host_snapshot(&scope);
+        let (mut previous, old_sent) = logging_replica(&state, "lead");
+        previous.selected = Some("lead".into());
+        // One older page arrives; the next request is on its way when the link closes.
+        previous.dispatch(Action::LoadOlder("lead".into())).unwrap();
+        let (request, Action::ReadItems(thread, Some((turn, id)))) =
+            old_sent.lock().unwrap().last().cloned().unwrap()
+        else {
+            panic!("expected a page request")
+        };
+        let (items, hidden) =
+            crate::host_protocol::slim::page_before(&state.transcripts["lead"], &turn, &id)
+                .unwrap();
+        apply_remote(
+            &mut previous,
+            vec![Change::Older {
+                thread,
+                items,
+                hidden,
+            }],
+        );
+        previous.apply_host(Server::Ack { id: request }).unwrap();
+        previous.dispatch(Action::LoadOlder("lead".into())).unwrap();
+        assert!(previous.transcript("lead").unwrap().is_paging());
+        previous.apply(LinkEvent::Closed {
+            reason: "gone".into(),
+            stderr_tail: vec![],
+        });
+
+        // Meanwhile the host revises an item in the page this client holds and one
+        // before it, and a running command prints more.
+        for n in [15, 2] {
+            store.transcripts.get_mut("lead").unwrap().observe_item(
+                format!("turn-{n}"),
+                format!("codex-{n}"),
+                command(Some("changed\n"), "completed"),
+                true,
+                None,
+            );
+        }
+        let revised = project_lead(&mut store, &mut state);
+        assert!(
+            matches!(revised.as_slice(), [Change::Revised { items, .. }] if items.len() == 2),
+            "{revised:?}"
+        );
+        let print = |store: &mut Store, text: &str| {
+            store.transcripts.get_mut("lead").unwrap().observe_delta(
+                "turn-29".into(),
+                "running-29".into(),
+                DeltaTarget::Command,
+                text.into(),
+            )
+        };
+        // Its first output changes the item; what follows is appended.
+        print(&mut store, "one\n");
+        let printed = project_lead(&mut store, &mut state);
+        assert!(
+            matches!(printed.as_slice(), [Change::Revised { .. }]),
+            "{printed:?}"
+        );
+        print(&mut store, "two\n");
+        let appended = project_lead(&mut store, &mut state);
+        assert!(
+            matches!(appended.as_slice(), [Change::Append { .. }]),
+            "{appended:?}"
+        );
+
+        // A new connection resumes at the cursor the closed one applied.
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = sent.clone();
+        let mut replica = Store::remote_client(
+            crate::store::Profile {
+                project: "/test".into(),
+                route: crate::runtime::Route::CODEX_SUBSCRIPTION,
+                provider: "openai".into(),
+            },
+            move |action, _| {
+                let mut log = log.lock().unwrap();
+                let id = format!("resumed-{}", log.len());
+                log.push((id.clone(), action));
+                Ok(id)
+            },
+        );
+        replica.set_resume(
+            Some(Cursor {
+                epoch: "e".into(),
+                seq: 1,
+            }),
+            Box::new(|| Ok(())),
+        );
+        replica.recover_from(&mut previous);
+        let t = replica.transcript("lead").unwrap();
+        assert!(!t.is_paging(), "the lost page request can be made again");
+        assert!(t.has_older());
+        // It holds the thread's items: it does not ask for its tail again.
+        assert!(
+            !sent
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, action)| matches!(action, Action::ReadItems(_, None))),
+            "{:?}",
+            sent.lock().unwrap()
+        );
+        apply_remote(&mut replica, revised);
+        apply_remote(&mut replica, printed);
+        apply_remote(&mut replica, appended);
+        // Paging back reads the rest, the revised hidden item as the host holds it now.
+        let mut pages = 0;
+        while replica.transcript("lead").unwrap().has_older() {
+            let before = sent.lock().unwrap().len();
+            replica.dispatch(Action::LoadOlder("lead".into())).unwrap();
+            let (request, Action::ReadItems(thread, Some((turn, id)))) =
+                sent.lock().unwrap().last().cloned().unwrap()
+            else {
+                panic!("expected a page request")
+            };
+            assert_eq!(sent.lock().unwrap().len(), before + 1);
+            let (items, hidden) =
+                crate::host_protocol::slim::page_before(&state.transcripts["lead"], &turn, &id)
+                    .unwrap();
+            apply_remote(
+                &mut replica,
+                vec![Change::Older {
+                    thread,
+                    items,
+                    hidden,
+                }],
+            );
+            replica.apply_host(Server::Ack { id: request }).unwrap();
+            pages += 1;
+        }
+        assert_eq!(pages, 2);
+        assert_eq!(
+            shown(replica.transcript("lead").unwrap()),
+            shown(store.transcripts.get("lead").unwrap())
+        );
+    }
+
+    #[test]
+    fn a_thread_the_client_never_opened_keeps_its_running_error_and_unread_state() {
+        let (store, scope) = long_lead(1);
+        let mut state = store.host_snapshot(&scope);
+        let lead = state.transcripts.get_mut("lead").unwrap();
+        lead.detail["active"] = json!("turn-1");
+        lead.detail["unread"] = json!(true);
+        let snapshot = state.without_items();
+        assert!(snapshot.transcripts["lead"].items.is_empty());
+        assert!(snapshot.transcripts["lead"].detail.get("reviews").is_none());
+        assert_eq!(
+            snapshot.transcripts["lead"].hidden,
+            state.transcripts["lead"].items.len()
+        );
+        let (mut replica, sent) = {
+            let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let log = sent.clone();
+            let replica = Store::remote_client(
+                crate::store::Profile {
+                    project: "/test".into(),
+                    route: crate::runtime::Route::CODEX_SUBSCRIPTION,
+                    provider: "openai".into(),
+                },
+                move |action, _| {
+                    log.lock().unwrap().push(action);
+                    Ok("sent".into())
+                },
+            );
+            (replica, sent)
+        };
+        replica
+            .apply_host(Server::Snapshot {
+                cursor: Cursor {
+                    epoch: "e".into(),
+                    seq: 0,
+                },
+                scopes: vec![snapshot],
+            })
+            .unwrap();
+        let t = replica.transcript("lead").unwrap();
+        assert_eq!(t.active_turn(), Some("turn-1"));
+        assert!(t.unread() && t.is_empty());
+        // The host holds it ready, but this replica has none of its items yet.
+        assert_eq!(state.transcripts["lead"].detail["ready"], true);
+        assert!(!t.is_ready());
+        // Its state changes while its items stay on the host.
+        let mut detail = state.transcripts["lead"].detail.clone();
+        detail["active"] = Value::Null;
+        detail["error"] = json!("boom");
+        apply_remote(
+            &mut replica,
+            vec![Change::TimelineState {
+                thread: "lead".into(),
+                detail,
+            }],
+        );
+        let t = replica.transcript("lead").unwrap();
+        assert_eq!((t.active_turn(), t.error()), (None, Some("boom")));
+        assert!(!t.is_ready());
+        assert!(sent.lock().unwrap().is_empty(), "nothing was read");
+        // Opening it reads its items and shows it loading until they come.
+        replica
+            .dispatch(Action::SelectThread("lead".into()))
+            .unwrap();
+        assert!(replica.transcript("lead").unwrap().is_loading());
+        assert!(matches!(
+            sent.lock().unwrap().as_slice(),
+            [Action::SelectThread(_), Action::ReadItems(id, None)] if id == "lead"
+        ));
+        // Its state alone, while the items are on their way, does not make it ready.
+        apply_remote(
+            &mut replica,
+            vec![Change::TimelineState {
+                thread: "lead".into(),
+                detail: state.transcripts["lead"].detail.clone(),
+            }],
+        );
+        let t = replica.transcript("lead").unwrap();
+        assert!(!t.is_ready() && t.is_loading());
+        // Its items do.
+        apply_remote(
+            &mut replica,
+            vec![Change::Transcript {
+                thread: "lead".into(),
+                timeline: state.transcripts["lead"].clone(),
+            }],
+        );
+        let t = replica.transcript("lead").unwrap();
+        assert!(t.is_ready() && !t.is_loading() && !t.is_empty());
     }
 }

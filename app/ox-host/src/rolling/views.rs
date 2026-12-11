@@ -206,8 +206,10 @@ impl Views {
                     let thread = match &change {
                         Change::Transcript { thread, .. }
                         | Change::Items { thread, .. }
+                        | Change::Revised { thread, .. }
                         | Change::Append { thread, .. }
                         | Change::Earlier { thread, .. }
+                        | Change::Older { thread, .. }
                         | Change::TimelineState { thread, .. }
                         | Change::Retired { thread }
                         | Change::Notification { thread, .. } => Some(thread),

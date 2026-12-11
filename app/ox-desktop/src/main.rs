@@ -28,10 +28,16 @@ use std::path::PathBuf;
 use workspace_state::LastWorkspace;
 
 fn main() {
-    run(std::env::args_os().skip(1));
+    // Consume the launcher hint before GPUI or any worker threads start. Shells
+    // and tools started by Desktop should launch their own UI normally.
+    let background = std::env::var_os("OX_DESKTOP_RELAUNCH_BACKGROUND").is_some();
+    if background {
+        unsafe { std::env::remove_var("OX_DESKTOP_RELAUNCH_BACKGROUND") };
+    }
+    run(std::env::args_os().skip(1), background);
 }
 
-fn run(args: impl Iterator<Item = std::ffi::OsString>) {
+fn run(args: impl Iterator<Item = std::ffi::OsString>, background: bool) {
     platform::restore_probe::init();
     platform::init_companion();
     let _package = ox_host_service::managed_install::hold_generation();
@@ -110,12 +116,15 @@ fn run(args: impl Iterator<Item = std::ffi::OsString>) {
             // Let AppKit finish its launch notification before creating the first NSWindow.
             cx.spawn(async move |cx| -> gpui::Result<()> {
                 cx.open_window(
-                    chrome::window_options(
-                        "OX Desktop",
-                        bounds,
-                        Some(size(px(360.), px(480.))),
-                        Some("dev.ox.desktop"),
-                    ),
+                    WindowOptions {
+                        focus: !background,
+                        ..chrome::window_options(
+                            "OX Desktop",
+                            bounds,
+                            Some(size(px(360.), px(480.))),
+                            Some("dev.ox.desktop"),
+                        )
+                    },
                     |window, cx| {
                         appearance::observe_window(window);
                         chrome::observe_window(window);
@@ -138,7 +147,9 @@ fn run(args: impl Iterator<Item = std::ffi::OsString>) {
                         cx.new(|cx| Root::new(workspace, window, cx))
                     },
                 )?;
-                cx.update(|cx| cx.activate(true));
+                if !background {
+                    cx.update(|cx| cx.activate(true));
+                }
                 Ok(())
             })
             .detach_and_log_err(cx);
@@ -223,5 +234,5 @@ fn paired_fleet_window() {
         .unwrap();
     }
     args.push(std::env::var_os("OX_TEST_PROJECT").unwrap());
-    run(args.into_iter());
+    run(args.into_iter(), false);
 }

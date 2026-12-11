@@ -41,6 +41,12 @@ pub fn read(store: &std::path::Path) -> std::io::Result<Option<Preferences>> {
     }
 }
 
+/// An absent file means a fresh managed install. Preserve an explicit choice
+/// and let the caller surface a malformed settings file.
+pub fn mode(prefs: Option<&Preferences>) -> Mode {
+    prefs.map_or(Mode::Automatic, |p| p.mode)
+}
+
 pub fn generation(store: &std::path::Path) -> Option<String> {
     store
         .join("current")

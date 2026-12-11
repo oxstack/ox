@@ -31,6 +31,7 @@ pub fn target(action: &Action) -> Target<'_> {
         | ArchiveThread(id)
         | ForkThread(id)
         | LoadOlder(id)
+        | ReadItems(id, _)
         | Stop(id)
         | EndSession(id)
         | ForceEndSession(id)

@@ -7,6 +7,7 @@ use ox_desk_core::{
         ApprovalRef, Client, ProcessView, Scope, ScopeState, Server, SessionView, VERSION,
     },
     links::LinkEvent,
+    runtime::Runtime,
     store::{Route, Store, ThreadRow, replica},
 };
 use ox_host_service::{Paths, connect_running, ensure_running, is_running};
@@ -37,19 +38,21 @@ impl HostLink {
             Self::Remote(host) => Some(host),
         }
     }
-    /// Whether the host this link reaches can run OpenCode for `project`.
-    pub(crate) fn opencode_available(&self, project: &Path) -> io::Result<bool> {
+    /// Whether the host can run OpenCode and Oxa for this project.
+    pub(crate) fn api_runtimes(&self, project: &Path) -> io::Result<(bool, bool)> {
         if self.remote().is_some() {
-            // A paired host lists OpenCode among its routes when it has it installed.
-            return Ok(self
-                .check_project(project)?
-                .routes
-                .iter()
-                .any(|route| route.runtime == ox_desk_core::runtime::Runtime::OpenCode));
+            let routes = self.check_project(project)?.routes;
+            return Ok((
+                routes
+                    .iter()
+                    .any(|route| route.runtime == Runtime::OpenCode),
+                routes.iter().any(|route| route.runtime == Runtime::Oxa),
+            ));
         }
-        // The picker checks the running host without preparing a session subscription.
+        // This same-user request reads only the installed executables. The picker
+        // already has the settings and discovered models for the local provider.
         let Some(mut socket) = connect_running(&Paths::discover()?)? else {
-            return Ok(false);
+            return Ok((false, false));
         };
         socket.set_read_timeout(Some(Duration::from_secs(5)))?;
         write_frame(
@@ -59,11 +62,9 @@ impl HostLink {
             },
         )?;
         match read_frame(&mut BufReader::new(socket))? {
-            Server::LocalOpenCodeAvailable { available } => Ok(available),
+            Server::LocalOpenCodeAvailable { available, oxa } => Ok((available, oxa)),
             Server::Error { message, .. } => Err(io::Error::other(message)),
-            _ => Err(io::Error::other(
-                "Could not check the local OpenCode runtime",
-            )),
+            _ => Err(io::Error::other("Could not check the local API runtimes")),
         }
     }
     pub fn open_shell(&self, project: PathBuf, cx: &mut gpui::App) -> Result<(), String> {
@@ -939,14 +940,7 @@ impl HostLink {
                 .map_err(io::Error::other)?;
             return serde_json::from_value(reply).map_err(io::Error::other);
         }
-        let (mut input, mut stream, caps, version) = self.handshake()?;
-        if request.uses_interval()
-            && version < ox_desk_core::host_protocol::ROUTINE_INTERVAL_VERSION
-        {
-            return Err(io::Error::other(
-                "Update this host to use interval schedules.",
-            ));
-        }
+        let (mut input, mut stream, caps, _) = self.handshake()?;
         if !caps
             .iter()
             .any(|cap| cap == ox_desk_core::routines::CAPABILITY)
@@ -1392,6 +1386,7 @@ mod process_monitor_tests {
         lock_screen: Option<ox_desk_core::asks::LockScreenDecisions>,
     ) -> ox_desk_core::host_protocol::AskView {
         ox_desk_core::host_protocol::AskView {
+            changes: Vec::new(),
             command: None,
             id: ox_desk_core::runtime::RequestId::Number(7),
             token: live_token(),
@@ -1616,8 +1611,34 @@ mod process_monitor_tests {
     }
 
     #[test]
+    fn a_host_older_than_grouped_routes_is_reported_as_older() {
+        let (client, mut host) = UnixStream::pair().unwrap();
+        let peer = thread::spawn(move || {
+            let mut line = String::new();
+            BufReader::new(host.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            // The previous protocol sent each route in full.
+            writeln!(
+                host,
+                r#"{{"type":"hello","version":7,"capabilities":[],"routes":[{{"runtime":"codex","billing":"subscription"}}],"projects":[]}}"#
+            )
+            .unwrap();
+        });
+        let error = handshake_stream(client, None).expect_err("refused");
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        assert!(
+            error
+                .to_string()
+                .contains(ox_desk_core::host_protocol::route_sets::OLDER_HOST),
+            "{error}"
+        );
+        peer.join().unwrap();
+    }
+
+    #[test]
     fn adjacent_releases_exchange_hello_then_session_frames_on_the_selected_protocol() {
-        // The previous release used v1 and returned no stable ID. A future release
+        // The oldest accepted release returned no stable ID. A future release
         // selects our maximum and may advertise new capabilities and metadata.
         let hosts = [
             (
@@ -1643,12 +1664,16 @@ mod process_monitor_tests {
                 let Client::Hello { version } = read(&mut input) else {
                     panic!("expected hello")
                 };
-                let maximum = if id.is_some() { VERSION + 1 } else { 1 };
+                let maximum = if id.is_some() {
+                    VERSION + 1
+                } else {
+                    ox_desk_core::host_protocol::MIN_VERSION
+                };
                 writeln!(
                     host,
                     "{}",
                     serde_json::json!({"type":"hello", "version":maximum.min(version),
-                    "routes":[], "projects":[], "capabilities":caps,"host":info})
+                    "routes":{"aliases":[],"runtimes":[]}, "projects":[], "capabilities":caps,"host":info})
                 )
                 .unwrap();
                 assert!(matches!(
@@ -1680,6 +1705,33 @@ mod process_monitor_tests {
     }
 
     #[test]
+    fn a_host_from_before_the_slim_timeline_is_named_for_restart() {
+        let (client, mut host) = UnixStream::pair().unwrap();
+        let old = ox_desk_core::host_protocol::SLIM_ITEMS_VERSION - 1;
+        let peer = thread::spawn(move || {
+            let mut line = String::new();
+            BufReader::new(host.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            writeln!(
+                host,
+                "{}",
+                serde_json::json!({"type":"hello","version":old,"routes":{"aliases":[],"runtimes":[]},"projects":[],"capabilities":[]})
+            )
+            .unwrap();
+        });
+        let Err(error) = handshake_stream(client, None) else {
+            panic!("an older host was accepted");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        assert_eq!(
+            error.to_string(),
+            ox_desk_core::host_protocol::version_mismatch(old, VERSION)
+        );
+        peer.join().unwrap();
+    }
+
+    #[test]
     fn polls_reuse_the_handshake_and_reconnect_after_host_exit() {
         let root = tempfile::tempdir().unwrap();
         let paths = Paths {
@@ -1703,7 +1755,7 @@ mod process_monitor_tests {
                 ));
                 writeln!(
                     out,
-                    r#"{{"type":"hello","version":1,"capabilities":[],"routes":[],"projects":[]}}"#
+                    r#"{{"type":"hello","version":{VERSION},"capabilities":[],"routes":{{"aliases":[],"runtimes":[]}},"projects":[]}}"#
                 )
                 .unwrap();
                 for _ in 0..polls {

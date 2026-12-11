@@ -43,7 +43,10 @@ struct Frame {
     version: Option<u32>,
     #[serde(default)]
     projects: Vec<PathBuf>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "ox_desk_core::host_protocol::route_sets::deserialize"
+    )]
     routes: Vec<Route>,
     #[serde(default)]
     scopes: Vec<SnapshotScope>,
@@ -220,6 +223,7 @@ mod tests {
 
     fn ask(token: &str, thread: Option<&str>) -> AskView {
         AskView {
+            changes: Vec::new(),
             command: None,
             id: RequestId::Text(if thread.is_some() {
                 "request".into()

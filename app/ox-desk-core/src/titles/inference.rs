@@ -60,7 +60,7 @@ fn generate_impl(
         // OX API inference). OpenCode 1/2 lack a uniform tool-free ephemeral CLI mode
         // (and OpenCode 2 shares a background service), so OpenCode titles sessions on
         // creation/natively while still loading persisted titles via `titles::Index`.
-        Runtime::Antigravity | Runtime::OpenCode => return Ok(None),
+        Runtime::Antigravity | Runtime::OpenCode | Runtime::Oxa => return Ok(None),
     });
     match &route.billing {
         Billing::Api(alias) => {
@@ -141,7 +141,7 @@ fn generate_impl(
                 cmd.args(["--model", model]);
             }
         }
-        Runtime::Antigravity | Runtime::OpenCode => return Ok(None),
+        Runtime::Antigravity | Runtime::OpenCode | Runtime::Oxa => return Ok(None),
     }
     let mut child = cmd
         .stdin(Stdio::piped())
@@ -210,7 +210,7 @@ fn generate_impl(
                 }
                 title
             }
-            Runtime::Antigravity | Runtime::OpenCode => None,
+            Runtime::Antigravity | Runtime::OpenCode | Runtime::Oxa => None,
         };
         Ok(title)
     })()

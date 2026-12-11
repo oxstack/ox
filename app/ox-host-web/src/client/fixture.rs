@@ -1421,6 +1421,12 @@ fn native_continuity_terminal() {
         &mut stream,
         json!({"type":"subscribe","scope":wire_scope,"terminal":false,"after":null}),
     );
+    // A snapshot carries no items: ask for the thread's, as a client opening it does.
+    send(
+        &mut stream,
+        json!({"type":"act","id":"read-items","scope":wire_scope,"approval":null,
+               "action":{"read_items":[thread,null]}}),
+    );
     let mut texts: BTreeMap<(String, String), String> = BTreeMap::new();
     let sendable = |frame: &Value| {
         session_rows(frame, &wire_scope).into_iter().any(|row| {
@@ -1698,13 +1704,13 @@ fn collect_stream_text(
     if change["thread"].as_str() != Some(thread) {
         return;
     }
+    // An item's text as the host holds it: on the wire a user, tool or thinking item
+    // leaves out the text its detail holds.
     let insert = |items: &mut BTreeMap<(String, String), String>, item: &Value| {
-        if let (Some(turn), Some(id)) = (item["turn"].as_str(), item["id"].as_str()) {
-            items.insert(
-                (turn.to_owned(), id.to_owned()),
-                item["text"].as_str().unwrap_or_default().to_owned(),
-            );
-        }
+        let mut item: ox_desk_core::host_protocol::TimelineItem =
+            serde_json::from_value(item.clone()).expect("the host sent a timeline item");
+        item.restore();
+        items.insert((item.turn, item.id), item.text);
     };
     match change["kind"].as_str() {
         Some("transcript") => {
@@ -1713,7 +1719,7 @@ fn collect_stream_text(
                 insert(texts, item);
             }
         }
-        Some("items") => {
+        Some("items" | "revised") => {
             for item in change["items"].as_array().into_iter().flatten() {
                 insert(texts, item);
             }

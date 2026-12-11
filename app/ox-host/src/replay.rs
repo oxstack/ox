@@ -14,9 +14,8 @@ pub(crate) struct Replay {
     pub(crate) cursor: Cursor,
     floor: u64,
     bytes: usize,
-    /// Sequence, scope, frame, and the minimum protocol version a client must
-    /// negotiate to apply the frame as-is.
-    frames: VecDeque<(u64, Scope, Packet, u32)>,
+    /// Sequence, scope and frame.
+    frames: VecDeque<(u64, Scope, Packet)>,
 }
 impl Replay {
     pub(crate) fn new(seq: u64, epoch: String) -> Self {
@@ -27,12 +26,11 @@ impl Replay {
             frames: Default::default(),
         }
     }
-    pub(crate) fn append(&mut self, scope: Scope, packet: Packet, min_version: u32) {
+    pub(crate) fn append(&mut self, scope: Scope, packet: Packet) {
         self.bytes += packet.len();
-        self.frames
-            .push_back((self.cursor.seq, scope, packet, min_version));
+        self.frames.push_back((self.cursor.seq, scope, packet));
         while self.bytes > RING_BYTES || self.frames.len() > RING_FRAMES {
-            let (seq, _, data, _) = self.frames.pop_front().expect("nonempty replay");
+            let (seq, _, data) = self.frames.pop_front().expect("nonempty replay");
             self.floor = seq;
             self.bytes -= data.len();
         }
@@ -50,7 +48,7 @@ impl Replay {
             return None;
         }
         let seq = cursor.seq;
-        let wanted = move |(i, s, _, _): &&(u64, Scope, Packet, u32)| {
+        let wanted = move |(i, s, _): &&(u64, Scope, Packet)| {
             *i > seq
                 && match scope {
                     Some(wanted) => wanted == s,
@@ -58,16 +56,6 @@ impl Replay {
                 }
                 && supports_route(version, &s.route)
         };
-        // The frames are kept as the newest clients read them. An older client
-        // that missed one it cannot apply starts from a snapshot instead.
-        if self
-            .frames
-            .iter()
-            .filter(wanted)
-            .any(|frame| version < frame.3)
-        {
-            return None;
-        }
         Some(
             self.frames
                 .iter()
@@ -80,12 +68,7 @@ impl Replay {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ox_desk_core::{
-        host_protocol::{
-            COMPACT_TIMELINE_DELTAS_VERSION, INCREMENTAL_TIMELINE_VERSION, MIN_VERSION,
-        },
-        runtime::Route,
-    };
+    use ox_desk_core::runtime::Route;
     fn scope(name: &str) -> Scope {
         Scope {
             project: name.into(),
@@ -100,7 +83,7 @@ mod tests {
         let start = replay.cursor.clone();
         for (scope, value) in [(&a, 10), (&b, 20), (&a, 30)] {
             replay.cursor.seq += 1;
-            replay.append(scope.clone(), vec![value].into(), MIN_VERSION);
+            replay.append(scope.clone(), vec![value].into());
         }
         assert_eq!(
             replay
@@ -140,67 +123,9 @@ mod tests {
         );
         for _ in 0..4097 {
             replay.cursor.seq += 1;
-            replay.append(a.clone(), vec![1].into(), MIN_VERSION);
+            replay.append(a.clone(), vec![1].into());
         }
         assert!(replay.after(None, &start, 1).is_none());
-    }
-
-    #[test]
-    fn an_older_client_that_missed_an_incremental_frame_starts_from_a_snapshot() {
-        let (a, b) = (scope("/a"), scope("/b"));
-        let mut replay = Replay::new(0, "boot".into());
-        let start = replay.cursor.clone();
-        for (scope, marker, min_version) in [
-            (&a, 1, MIN_VERSION),
-            (&b, 2, INCREMENTAL_TIMELINE_VERSION),
-            (&a, 3, MIN_VERSION),
-            (&b, 4, COMPACT_TIMELINE_DELTAS_VERSION),
-        ] {
-            replay.cursor.seq += 1;
-            replay.append(scope.clone(), vec![marker].into(), min_version);
-        }
-        let markers = |scope: Option<&Scope>, cursor: &Cursor, version| {
-            replay
-                .after(scope, cursor, version)
-                .map(|frames| frames.map(|packet| packet[0]).collect::<Vec<_>>())
-        };
-        assert_eq!(
-            markers(None, &start, COMPACT_TIMELINE_DELTAS_VERSION),
-            Some(vec![1, 2, 3, 4])
-        );
-        assert_eq!(
-            markers(None, &start, COMPACT_TIMELINE_DELTAS_VERSION - 1),
-            None
-        );
-        assert_eq!(
-            markers(None, &start, INCREMENTAL_TIMELINE_VERSION - 1),
-            None
-        );
-        // Only a frame the client would be sent counts.
-        assert_eq!(
-            markers(Some(&a), &start, INCREMENTAL_TIMELINE_VERSION - 1),
-            Some(vec![1, 3])
-        );
-        let after_v4 = Cursor {
-            epoch: "boot".into(),
-            seq: start.seq + 2,
-        };
-        assert_eq!(
-            markers(Some(&a), &after_v4, INCREMENTAL_TIMELINE_VERSION - 1),
-            Some(vec![3])
-        );
-        assert_eq!(
-            markers(None, &after_v4, COMPACT_TIMELINE_DELTAS_VERSION - 1),
-            None
-        );
-        let after_v6 = Cursor {
-            epoch: "boot".into(),
-            seq: start.seq + 4,
-        };
-        assert_eq!(
-            markers(None, &after_v6, COMPACT_TIMELINE_DELTAS_VERSION - 1),
-            Some(vec![])
-        );
     }
 
     #[test]
@@ -215,7 +140,7 @@ mod tests {
         };
         for (scope, marker) in [(antigravity, 1), (codex, 2)] {
             replay.cursor.seq += 1;
-            replay.append(scope, vec![marker].into(), MIN_VERSION);
+            replay.append(scope, vec![marker].into());
         }
         let markers = |version| {
             replay

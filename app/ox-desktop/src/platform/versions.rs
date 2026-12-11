@@ -106,3 +106,56 @@ pub fn apply_if_idle(
         _ => Err("Could not confirm whether the update was installed.".into()),
     }
 }
+
+/// GPUI's normal restart brings the new window to the front. For an inactive
+/// Desktop, use the platform's background launch and wait for the old process
+/// to finish its quit observers before the new one reads the workspace.
+pub fn restart_in_background(
+    path: &std::path::Path,
+    client_only: bool,
+) -> std::io::Result<std::process::ChildStdin> {
+    use std::os::unix::process::CommandExt;
+    // The write end belongs to the old app. EOF releases the launcher even if
+    // the old process dies, without polling a PID that could be recycled.
+    #[cfg(target_os = "macos")]
+    let script = r#"read -r _; exec /usr/bin/open -g -n --env OX_DESKTOP_RELAUNCH_BACKGROUND=1 "$0" --args "$@""#;
+    #[cfg(not(target_os = "macos"))]
+    let script = r#"read -r _; export OX_DESKTOP_RELAUNCH_BACKGROUND=1; exec "$0" "$@""#;
+    let mut command = Command::new("/bin/sh");
+    command.args(["-c", script]).arg(path);
+    if client_only {
+        command.arg("--client-only");
+    }
+    let mut child = command.process_group(0).stdin(Stdio::piped()).spawn()?;
+    Ok(child.stdin.take().expect("requested piped stdin"))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn background_relaunch_waits_for_desktop_and_preserves_client_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let binary = tmp.path().join("OX Desktop with spaces");
+        let result = tmp.path().join("open");
+        crate::executable::write(
+            &binary,
+            r#"#!/bin/sh
+test "$OX_DESKTOP_RELAUNCH_BACKGROUND" = 1 && test "$1" = --client-only || exit 1
+touch "${0%/*}/open"
+"#,
+        );
+        let hold = restart_in_background(&binary, true).unwrap();
+        assert!(!result.exists());
+        drop(hold);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !result.exists() {
+            assert!(
+                std::time::Instant::now() < until,
+                "replacement never launched"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+}

@@ -292,8 +292,8 @@ mod controller {
         pub fn open(dir: &Path, store: Option<&Path>, version: &str) -> io::Result<Self> {
             let path = store.unwrap_or(dir).join("update-preferences.json");
             let mut prefs = Preferences {
-                mode: if store.is_some_and(|s| s.join("headless").is_file()) {
-                    Mode::Automatic
+                mode: if store.is_some() {
+                    preferences::mode(None)
                 } else {
                     Mode::Download
                 },
@@ -309,7 +309,7 @@ mod controller {
             if let Some(store) = store {
                 match preferences::read(store) {
                     Ok(Some(saved)) => {
-                        prefs.mode = saved.mode;
+                        prefs.mode = preferences::mode(Some(&saved));
                         prefs.channel = preferences::effective_channel(&saved, store, version);
                         prefs.scheduled = saved.scheduled && prefs.generation == saved.generation;
                     }
@@ -514,6 +514,20 @@ mod controller {
 ))]
 mod tests {
     use super::*;
+    #[test]
+    fn desktop_defaults_to_automatic_and_preserves_explicit_download_only() {
+        let root = tempfile::tempdir().unwrap();
+        let store = root.path();
+        let open = || Controller::open(store, Some(store), "1.0.0").unwrap();
+        assert_eq!(open().current().1.mode, Mode::Automatic);
+        open()
+            .command(Command::SetMode {
+                mode: Mode::Download,
+            })
+            .unwrap();
+        assert_eq!(open().current().1.mode, Mode::Download);
+    }
+
     #[test]
     fn headless_defaults_to_auto_and_remembers_the_operators_channel_and_mode() {
         let root = tempfile::tempdir().unwrap();

@@ -202,6 +202,41 @@
         {
           "additionalProperties": false,
           "properties": {
+            "read_items": {
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "type": "string"
+                },
+                {
+                  "maxItems": 2,
+                  "minItems": 2,
+                  "prefixItems": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "string"
+                    }
+                  ],
+                  "type": [
+                    "array",
+                    "null"
+                  ]
+                }
+              ],
+              "type": "array"
+            }
+          },
+          "required": [
+            "read_items"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
             "search_threads": {
               "type": "string"
             }
@@ -724,6 +759,26 @@
         }
       ]
     },
+    "ActivityCounts": {
+      "description": "How many sessions a catalog shows running and how many wait for an approval,\nas a host's fleet card counts them. Archived sessions are left out; a draft\nwaiting for its first approval counts once for its scope.",
+      "properties": {
+        "approvals": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "running": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "approvals",
+        "running"
+      ],
+      "type": "object"
+    },
     "AppendTarget": {
       "description": "What an [`Change::Append`] extends.",
       "oneOf": [
@@ -775,8 +830,31 @@
       ],
       "type": "object"
     },
+    "AskChange": {
+      "description": "One file of the changes an approval request would apply.",
+      "properties": {
+        "diff": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "diff"
+      ],
+      "type": "object"
+    },
     "AskView": {
       "properties": {
+        "changes": {
+          "description": "The file changes the request would apply, from the item it names, so a\nclient that was not sent that thread's items can show them.",
+          "items": {
+            "$ref": "#/$defs/AskChange"
+          },
+          "type": "array"
+        },
         "choice_details": {
           "items": {
             "type": [
@@ -1034,6 +1112,7 @@
           "type": "object"
         },
         {
+          "description": "Items the client has not been sent, in order after everything it holds.",
           "properties": {
             "items": {
               "items": {
@@ -1043,6 +1122,30 @@
             },
             "kind": {
               "const": "items",
+              "type": "string"
+            },
+            "thread": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "thread",
+            "items"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "New content for items the host sent before. A client that does not hold one\n(it lies before the tail the client was sent) ignores it.",
+          "properties": {
+            "items": {
+              "items": {
+                "$ref": "#/$defs/TimelineItem"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "const": "revised",
               "type": "string"
             },
             "thread": {
@@ -1095,7 +1198,7 @@
           "type": "object"
         },
         {
-          "description": "Items that come before everything the client has for this thread, oldest first.",
+          "description": "Items the host just put in front of all it holds for this thread, oldest\nfirst. Only a client that holds the thread from its first item applies them.",
           "properties": {
             "items": {
               "items": {
@@ -1115,6 +1218,36 @@
             "kind",
             "thread",
             "items"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Sent to one client in answer to `Action::ReadItems` with an item: the page of\nitems before it, oldest first, and how many the host still holds before those.",
+          "properties": {
+            "hidden": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "items": {
+              "items": {
+                "$ref": "#/$defs/TimelineItem"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "const": "older",
+              "type": "string"
+            },
+            "thread": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "thread",
+            "items",
+            "hidden"
           ],
           "type": "object"
         },
@@ -1747,6 +1880,24 @@
         },
         {
           "additionalProperties": false,
+          "description": "Ask for what a fleet card shows of this host: its running and waiting\nsessions, its resources and its subscription usage. Send only to a host whose\nhello selected `FLEET_SUMMARY_VERSION` or later. Answered by\n`Server::FleetSummary` with the same id.",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "type": {
+              "const": "fleet_summary",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
           "description": "Ask for the live processes the host runs. Answered by `Server::Processes`.\nOnly clients that send this receive that frame, so older clients are unaffected.",
           "properties": {
             "id": {
@@ -2118,6 +2269,40 @@
       ],
       "type": "object"
     },
+    "FleetSummary": {
+      "description": "A host's fleet card: the counts its live catalog shows, without the catalog. The\ncatalog snapshot this replaces carries every session's detail; this is a few\nhundred bytes.",
+      "properties": {
+        "activity": {
+          "$ref": "#/$defs/ActivityCounts",
+          "description": "Counted as `live_catalog::activity_counts` counts a `WatchCatalog` snapshot."
+        },
+        "resources": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HostResources"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "subscription_usage": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SubscriptionUsage"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The overview the host holds now, as its `HostInfo` carries it. The summary\nstarts a read of the stock clients when the last one is old enough, like\n`Client::RefreshSubscriptionUsage` without `force`, but does not wait for it:\nthe next summary carries what it found. A malformed value reads as absent."
+        }
+      },
+      "required": [
+        "activity"
+      ],
+      "type": "object"
+    },
     "GithubDelivery": {
       "properties": {
         "body": {
@@ -2204,6 +2389,34 @@
           "type": "object"
         }
       ]
+    },
+    "GroupedRoutes": {
+      "additionalProperties": false,
+      "description": "The routes, run by run, with the API alias lists stored once.",
+      "properties": {
+        "aliases": {
+          "description": "Distinct API alias lists, referred to by index from `runtimes`.",
+          "items": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "type": "array"
+        },
+        "runtimes": {
+          "description": "In route order. A runtime whose routes are not adjacent appears again.",
+          "items": {
+            "$ref": "#/$defs/RuntimeRoutes"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "aliases",
+        "runtimes"
+      ],
+      "type": "object"
     },
     "HandoffPage": {
       "description": "A position in the conversation selected by the operator for a handoff.",
@@ -3341,10 +3554,8 @@
           ]
         },
         "routes": {
-          "items": {
-            "$ref": "#/$defs/Route"
-          },
-          "type": "array"
+          "$ref": "#/$defs/GroupedRoutes",
+          "description": "Sent grouped ([`route_sets::GroupedRoutes`]); read as the plain list."
         }
       },
       "required": [
@@ -4517,9 +4728,34 @@
         "codex",
         "claude",
         "antigravity",
-        "opencode"
+        "opencode",
+        "oxa"
       ],
       "type": "string"
+    },
+    "RuntimeRoutes": {
+      "additionalProperties": false,
+      "description": "One run of a runtime's routes: its subscription route, if `subscription`,\nthen one API route for each alias in `aliases[api]`.",
+      "properties": {
+        "api": {
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "runtime": {
+          "$ref": "#/$defs/Runtime"
+        },
+        "subscription": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "runtime"
+      ],
+      "type": "object"
     },
     "Scope": {
       "properties": {
@@ -4567,6 +4803,7 @@
           "additionalProperties": {
             "$ref": "#/$defs/Timeline"
           },
+          "description": "Every loaded thread. In a snapshot each one carries its detail without its\nreviews and no items: `hidden` counts them, and a client asks for the threads\nit shows with `Action::ReadItems`.",
           "type": "object"
         }
       },
@@ -4819,10 +5056,8 @@
               "type": "array"
             },
             "routes": {
-              "items": {
-                "$ref": "#/$defs/Route"
-              },
-              "type": "array"
+              "$ref": "#/$defs/GroupedRoutes",
+              "description": "Sent grouped ([`route_sets::GroupedRoutes`]); read as the plain list."
             },
             "type": {
               "const": "hello",
@@ -4846,6 +5081,10 @@
         {
           "properties": {
             "available": {
+              "type": "boolean"
+            },
+            "oxa": {
+              "description": "Whether the same local host includes the Oxa runtime.",
               "type": "boolean"
             },
             "type": {
@@ -5073,6 +5312,27 @@
           "required": [
             "type",
             "id"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "What a fleet card shows of this host. Answers `Client::FleetSummary`.",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "summary": {
+              "$ref": "#/$defs/FleetSummary"
+            },
+            "type": {
+              "const": "fleet_summary",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "summary"
           ],
           "type": "object"
         },
@@ -5523,6 +5783,12 @@
     "Timeline": {
       "properties": {
         "detail": true,
+        "hidden": {
+          "description": "How many items the host holds before `items`. A client fetches them a page at\na time with `Action::ReadItems`. Always zero in the host's own copy.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
         "items": {
           "items": {
             "$ref": "#/$defs/TimelineItem"

@@ -63,6 +63,8 @@ pub struct Behavior {
     /// permission rules, as `opencode` does in a terminal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opencode_start: Option<Access>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oxa_start: Option<Access>,
 }
 impl Default for Behavior {
     fn default() -> Self {
@@ -84,6 +86,7 @@ impl Default for Behavior {
             codex_start: None,
             antigravity_start: None,
             opencode_start: None,
+            oxa_start: None,
         }
     }
 }
@@ -138,6 +141,7 @@ fn chosen_start(behavior: Behavior, runtime: Runtime) -> Option<Access> {
         Runtime::Codex => behavior.codex_start,
         Runtime::Antigravity => behavior.antigravity_start,
         Runtime::OpenCode => behavior.opencode_start,
+        Runtime::Oxa => behavior.oxa_start,
     }?;
     Access::choices(runtime).contains(&chosen).then_some(chosen)
 }
@@ -169,6 +173,7 @@ fn write_at(path: &Path, expected: &str, next: Behavior) -> io::Result<Outcome> 
         (Runtime::Codex, next.codex_start),
         (Runtime::Antigravity, next.antigravity_start),
         (Runtime::OpenCode, next.opencode_start),
+        (Runtime::Oxa, next.oxa_start),
     ] {
         if start.is_some_and(|a| !Access::choices(runtime).contains(&a)) {
             return Err(io::Error::other(format!(
@@ -213,6 +218,9 @@ fn write_at(path: &Path, expected: &str, next: Behavior) -> io::Result<Outcome> 
     }
     if next.opencode_start.is_none() {
         object.remove("opencode_start");
+    }
+    if next.oxa_start.is_none() {
+        object.remove("oxa_start");
     }
     let mut temp = tempfile::NamedTempFile::new_in(dir)?;
     serde_json::to_writer(&mut temp, &doc)?;
