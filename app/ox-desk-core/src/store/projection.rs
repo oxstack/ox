@@ -3234,6 +3234,9 @@ mod session_change_tests {
         let t = replica.transcript("lead").unwrap();
         assert_eq!(t.active_turn(), Some("turn-1"));
         assert!(t.unread() && t.is_empty());
+        // The host holds it ready, but this replica has none of its items yet.
+        assert_eq!(state.transcripts["lead"].detail["ready"], true);
+        assert!(!t.is_ready());
         // Its state changes while its items stay on the host.
         let mut detail = state.transcripts["lead"].detail.clone();
         detail["active"] = Value::Null;
@@ -3247,6 +3250,7 @@ mod session_change_tests {
         );
         let t = replica.transcript("lead").unwrap();
         assert_eq!((t.active_turn(), t.error()), (None, Some("boom")));
+        assert!(!t.is_ready());
         assert!(sent.lock().unwrap().is_empty(), "nothing was read");
         // Opening it reads its items and shows it loading until they come.
         replica
@@ -3257,5 +3261,25 @@ mod session_change_tests {
             sent.lock().unwrap().as_slice(),
             [Action::SelectThread(_), Action::ReadItems(id, None)] if id == "lead"
         ));
+        // Its state alone, while the items are on their way, does not make it ready.
+        apply_remote(
+            &mut replica,
+            vec![Change::TimelineState {
+                thread: "lead".into(),
+                detail: state.transcripts["lead"].detail.clone(),
+            }],
+        );
+        let t = replica.transcript("lead").unwrap();
+        assert!(!t.is_ready() && t.is_loading());
+        // Its items do.
+        apply_remote(
+            &mut replica,
+            vec![Change::Transcript {
+                thread: "lead".into(),
+                timeline: state.transcripts["lead"].clone(),
+            }],
+        );
+        let t = replica.transcript("lead").unwrap();
+        assert!(t.is_ready() && !t.is_loading() && !t.is_empty());
     }
 }
