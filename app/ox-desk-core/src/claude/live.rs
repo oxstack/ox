@@ -16,14 +16,19 @@ pub fn is_fresh(modified: SystemTime, now: SystemTime) -> bool {
 pub fn ids_in_processes() -> HashSet<String> {
     #[cfg(target_os = "linux")]
     {
+        use std::io::Read as _;
         let mut ids = HashSet::new();
+        let mut raw = Vec::with_capacity(512);
         if let Ok(entries) = std::fs::read_dir("/proc") {
             for entry in entries.flatten() {
                 let name = entry.file_name();
                 if !name.as_encoded_bytes().iter().all(u8::is_ascii_digit) {
                     continue;
                 }
-                if let Ok(raw) = std::fs::read(entry.path().join("cmdline")) {
+                raw.clear();
+                if let Ok(mut file) = std::fs::File::open(entry.path().join("cmdline"))
+                    && file.read_to_end(&mut raw).is_ok()
+                {
                     ids.extend(cmdline_ids(&raw));
                 }
             }
@@ -105,13 +110,13 @@ pub fn registry_with(profile: &std::path::Path, probe: impl Fn(u32) -> Liveness)
         let Ok(raw) = std::fs::read(&path) else {
             continue;
         };
-        let Some(id) = registered_id(&raw) else {
+        let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&raw) else {
             continue;
         };
-        let pid = serde_json::from_slice::<serde_json::Value>(&raw)
-            .ok()
-            .and_then(|v| v["pid"].as_u64())
-            .and_then(|p| u32::try_from(p).ok());
+        let Some(id) = registered_id_from_value(&parsed) else {
+            continue;
+        };
+        let pid = parsed["pid"].as_u64().and_then(|p| u32::try_from(p).ok());
         match pid.map_or(Liveness::Unknown, &probe) {
             Liveness::Alive => {
                 out.ids.insert(id);
@@ -122,12 +127,15 @@ pub fn registry_with(profile: &std::path::Path, probe: impl Fn(u32) -> Liveness)
     }
     out
 }
-/// The session id of one registry file, unless it belongs to a headless client.
-pub fn registered_id(raw: &[u8]) -> Option<String> {
-    let v: serde_json::Value = serde_json::from_slice(raw).ok()?;
+fn registered_id_from_value(v: &serde_json::Value) -> Option<String> {
     let id = v["sessionId"].as_str()?;
     (super::catalog::valid_session_id(id) && v["entrypoint"].as_str() != Some(HEADLESS_ENTRYPOINT))
         .then(|| id.to_owned())
+}
+/// The session id of one registry file, unless it belongs to a headless client.
+pub fn registered_id(raw: &[u8]) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_slice(raw).ok()?;
+    registered_id_from_value(&v)
 }
 
 /// The entrypoint a headless OX-style client writes into every journal row.
@@ -135,28 +143,37 @@ pub const HEADLESS_ENTRYPOINT: &str = "sdk-cli";
 
 /// The session ids in one NUL-separated argv, when it is a `claude` invocation.
 pub fn cmdline_ids(raw: &[u8]) -> Vec<String> {
-    let args: Vec<&str> = raw
+    let mut non_empty = raw
         .split(|b| *b == 0)
         .filter_map(|a| std::str::from_utf8(a).ok())
-        .filter(|a| !a.is_empty())
-        .collect();
+        .filter(|a| !a.is_empty());
     // `claude ...` or `node /path/claude ...`: the program is among the first two words.
-    let is_claude = args.iter().take(2).any(|a| {
+    // Check before allocating any Vec so scanning hundreds of unrelated /proc entries allocates nothing.
+    let first = non_empty.next();
+    let second = non_empty.next();
+    let is_claude_bin = |a: &str| {
         std::path::Path::new(a)
             .file_name()
             .and_then(|n| n.to_str())
             .is_some_and(|n| n == "claude" || n == "claude.exe")
-    });
-    // OX drives Claude headlessly; a terminal session never has stream-json on its argv.
-    if !is_claude || args.contains(&"stream-json") {
+    };
+    let is_claude = first.is_some_and(is_claude_bin) || second.is_some_and(is_claude_bin);
+    if !is_claude || first == Some("stream-json") {
         return Vec::new();
     }
-    args.iter()
-        .skip(1)
-        .flat_map(|a| a.split('='))
-        .filter(|a| super::catalog::valid_session_id(a))
-        .map(str::to_owned)
-        .collect()
+    let mut ids = Vec::new();
+    for arg in second.into_iter().chain(non_empty) {
+        // OX drives Claude headlessly; a terminal session never has stream-json on its argv.
+        if arg == "stream-json" {
+            return Vec::new();
+        }
+        for part in arg.split('=') {
+            if super::catalog::valid_session_id(part) {
+                ids.push(part.to_owned());
+            }
+        }
+    }
+    ids
 }
 
 #[cfg(test)]

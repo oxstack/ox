@@ -16,7 +16,10 @@ use std::{
     collections::HashMap,
     fs,
     io::{self, Write},
-    os::unix::fs::{DirBuilderExt, MetadataExt},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{DirBuilderExt, MetadataExt},
+    },
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -201,12 +204,18 @@ pub(crate) fn read_registry<T: serde::de::DeserializeOwned + Default>(
     }
 }
 pub(crate) fn write_registry(dir: &Path, name: &str, data: &impl Serialize) -> io::Result<()> {
+    let bytes = serde_json::to_vec(data)?;
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
-    serde_json::to_writer(&mut file, data)?;
+    file.write_all(&bytes)?;
     file.flush()?;
     file.as_file().sync_all()?;
     file.persist(dir.join(name)).map_err(|e| e.error)?;
-    fs::File::open(dir)?.sync_all()
+    let dir_file = fs::File::open(dir)?;
+    // SAFETY: `dir_file` is an open file descriptor owned by this scope.
+    if unsafe { libc::fsync(dir_file.as_raw_fd()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 #[derive(Clone)]
 struct Invite {
