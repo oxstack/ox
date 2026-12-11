@@ -79,15 +79,36 @@ fn color(value: Option<[u8; 3]>, default: u32) -> u32 {
 }
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
+static TERMINAL_FONT_CACHE: std::sync::Mutex<Option<(Option<std::path::PathBuf>, Option<String>)>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 fn terminal_font() -> Option<String> {
-    crate::workspace_state::read_preference("terminal-font.json").ok()
+    let dir = ox_desk_core::desktop_behavior::directory();
+    if let Ok(guard) = TERMINAL_FONT_CACHE.lock()
+        && let Some((cached_dir, cached_font)) = guard.as_ref()
+        && cached_dir == &dir
+    {
+        return cached_font.clone();
+    }
+    let loaded = crate::workspace_state::read_preference("terminal-font.json").ok();
+    if let Ok(mut guard) = TERMINAL_FONT_CACHE.lock() {
+        *guard = Some((dir, loaded.clone()));
+    }
+    loaded
 }
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 fn save_terminal_font(font: &str) -> std::io::Result<()> {
     let directory = ox_desk_core::desktop_behavior::directory()
         .ok_or_else(|| std::io::Error::other("Desktop state directory unavailable"))?;
-    crate::workspace_state::write_json(&directory.join("terminal-font.json"), &font)
+    let result = crate::workspace_state::write_json(&directory.join("terminal-font.json"), &font);
+    if result.is_ok()
+        && let Ok(mut guard) = TERMINAL_FONT_CACHE.lock()
+    {
+        *guard = Some((Some(directory), Some(font.to_owned())));
+    }
+    result
 }
 
 #[cfg(any(target_os = "ios", target_os = "android"))]
@@ -244,10 +265,18 @@ struct Gesture {
     reported_buttons: Vec<gpui::MouseButton>,
 }
 
+struct AnnotationsCache {
+    rows_key: u64,
+    query: SharedString,
+    links: Rc<Vec<Vec<Link>>>,
+    matches: Rc<RowMatches>,
+}
+
 #[derive(Default)]
 pub(crate) struct Display {
     rows: Vec<Rc<Row>>,
     layout: Option<(Font, Pixels, Size<Pixels>, [u32; 3])>,
+    annotations_cache: Option<AnnotationsCache>,
     gesture: Rc<RefCell<Gesture>>,
     zoom: i8,
     search: Option<Entity<InputState>>,
@@ -561,13 +590,37 @@ impl Display {
             .as_ref()
             .map(|input| input.read(cx).value())
             .unwrap_or_default();
-        let (links, matches) = annotations(&self.rows, &query);
+        let rows_key = {
+            let mut hasher = DefaultHasher::new();
+            self.rows.len().hash(&mut hasher);
+            for row in &self.rows {
+                row.hash.hash(&mut hasher);
+            }
+            hasher.finish()
+        };
+        let cache_hit = self
+            .annotations_cache
+            .as_ref()
+            .is_some_and(|cached| cached.rows_key == rows_key && cached.query == query);
+        if !cache_hit {
+            let (links, matches) = annotations(&self.rows, &query);
+            self.annotations_cache = Some(AnnotationsCache {
+                rows_key,
+                query,
+                links: Rc::new(links),
+                matches: Rc::new(matches),
+            });
+        }
+        let cached = self
+            .annotations_cache
+            .as_ref()
+            .expect("annotations cache populated");
         let gesture = self.gesture.clone();
         let entity = cx.entity();
         render_grid(
             self.rows.clone(),
-            links,
-            matches,
+            Rc::clone(&cached.links),
+            Rc::clone(&cached.matches),
             colors,
             font,
             font_size,
@@ -812,8 +865,8 @@ fn decorations(cell: &Cell, rect: Bounds<Pixels>, window: &mut gpui::Window) {
 #[allow(clippy::too_many_arguments)]
 fn render_grid(
     rows: Vec<Rc<Row>>,
-    links: Vec<Vec<Link>>,
-    matches: RowMatches,
+    links: Rc<Vec<Vec<Link>>>,
+    matches: Rc<RowMatches>,
     [_, background, accent]: [u32; 3],
     font: Font,
     font_size: Pixels,

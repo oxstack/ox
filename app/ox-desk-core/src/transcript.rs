@@ -644,7 +644,22 @@ impl Transcript {
     }
 
     pub(crate) fn replace_reviews(&mut self, reviews: review::Reviews) {
-        let changed = self.reviews.changed_file_turns(&reviews);
+        let changed: HashSet<String> = self
+            .reviews
+            .changed_file_turns(&reviews)
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        self.remeasure_changed_file_turns(&changed);
+        self.reviews = reviews;
+    }
+
+    pub(crate) fn apply_reviews_patch(&mut self, patch: serde_json::Value) {
+        let changed = self.reviews.apply_merge_patch(patch);
+        self.remeasure_changed_file_turns(&changed);
+    }
+
+    fn remeasure_changed_file_turns(&mut self, changed: &HashSet<String>) {
         if !changed.is_empty() {
             let mut ends = HashMap::<&str, i64>::new();
             for (key, entry) in &self.entries {
@@ -659,7 +674,6 @@ impl Transcript {
             }
             self.remeasure.extend(ends.into_values());
         }
-        self.reviews = reviews;
     }
 
     pub(crate) fn take_remeasure(&mut self) -> Vec<usize> {

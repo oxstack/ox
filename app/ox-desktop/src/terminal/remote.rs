@@ -277,65 +277,103 @@ impl Panel {
                 return;
             }
             let mut finished = false;
-            while let Ok(v) = events.recv_async().await {
-                let end = matches!(v, Event::Exit { .. } | Event::Error { .. });
+            while let Ok(first) = events.recv_async().await {
+                // Drain queued events in one UI-thread turn and coalesce consecutive
+                // Viewport frames so output bursts render once with the latest grid.
+                let mut batch = vec![first];
+                for _ in 0..256 {
+                    let Ok(next) = events.try_recv() else {
+                        break;
+                    };
+                    if matches!(next, Event::Viewport(_))
+                        && matches!(batch.last(), Some(Event::Viewport(_)))
+                    {
+                        *batch.last_mut().expect("non-empty batch") = next;
+                    } else {
+                        batch.push(next);
+                    }
+                }
+                let mut end = false;
                 if this
                     .update_in(cx, |s, window, cx| {
-                        match v {
-                            Event::Session { session } => {
-                                s.session = Some(session.id);
-                                s.title = session.title;
+                        let mut changed = false;
+                        for v in batch {
+                            if matches!(v, Event::Exit { .. } | Event::Error { .. }) {
+                                end = true;
                             }
-                            Event::Notice { notice } => s.notice(notice, window, cx),
-                            Event::Sessions { .. } | Event::Closed { .. } | Event::Unknown(_) => {
-                                return;
-                            }
-                            Event::Review {
-                                review,
-                                cwd,
-                                cancels_turn,
-                            } => {
-                                s.preview = Some(review);
-                                s.cancels_turn = cancels_turn;
-                                s.status = format!("Run on host · {}", cwd.display());
-                            }
-                            Event::Running { running } => {
-                                s.running = running;
-                                if running {
-                                    s.preview = None;
-                                    s.cancels_turn = false;
-                                    // Focus waits for the next draw, which a
-                                    // conversation the user has left skips.
-                                    cx.notify();
-                                    let wait = cx.background_executor().timer(PROMPT_WAIT);
-                                    s.insert_deadline = Some(cx.spawn(async move |this, cx| {
-                                        wait.await;
-                                        let _ = this.update(cx, |s, cx| {
-                                            s.insert_deadline = None;
-                                            s.flush_insert(true, cx);
-                                        });
-                                    }));
+                            match v {
+                                Event::Session { session } => {
+                                    s.session = Some(session.id);
+                                    s.title = session.title;
+                                    changed = true;
                                 }
-                                s.status.clear();
-                                s.report_focus(
-                                    s.focus.is_focused(window) && window.is_window_active(),
-                                    cx,
-                                );
+                                Event::Notice { notice } => {
+                                    s.notice(notice, window, cx);
+                                    changed = true;
+                                }
+                                Event::Sessions { .. }
+                                | Event::Closed { .. }
+                                | Event::Unknown(_) => {}
+                                Event::Review {
+                                    review,
+                                    cwd,
+                                    cancels_turn,
+                                } => {
+                                    s.preview = Some(review);
+                                    s.cancels_turn = cancels_turn;
+                                    s.status = format!("Run on host · {}", cwd.display());
+                                    changed = true;
+                                }
+                                Event::Running { running } => {
+                                    s.running = running;
+                                    if running {
+                                        s.preview = None;
+                                        s.cancels_turn = false;
+                                        // Focus waits for the next draw, which a
+                                        // conversation the user has left skips.
+                                        cx.notify();
+                                        let wait = cx.background_executor().timer(PROMPT_WAIT);
+                                        s.insert_deadline =
+                                            Some(cx.spawn(async move |this, cx| {
+                                                wait.await;
+                                                let _ = this.update(cx, |s, cx| {
+                                                    s.insert_deadline = None;
+                                                    s.flush_insert(true, cx);
+                                                });
+                                            }));
+                                    }
+                                    s.status.clear();
+                                    s.report_focus(
+                                        s.focus.is_focused(window) && window.is_window_active(),
+                                        cx,
+                                    );
+                                    changed = true;
+                                }
+                                Event::Viewport(viewport) => {
+                                    s.grid_sequence = viewport.sequence;
+                                    s.grid = Some(viewport.grid);
+                                    s.flush_insert(false, cx);
+                                    changed = true;
+                                }
+                                Event::Error { error } => {
+                                    s.status = error;
+                                    changed = true;
+                                }
+                                Event::Exit { exit } => {
+                                    s.status = exit.map_or_else(
+                                        || "Terminal closed".into(),
+                                        |n| format!("Exited with status {n}"),
+                                    );
+                                    changed = true;
+                                }
                             }
-                            Event::Viewport(viewport) => {
-                                s.grid_sequence = viewport.sequence;
-                                s.grid = Some(viewport.grid);
-                                s.flush_insert(false, cx);
-                            }
-                            Event::Error { error } => s.status = error,
-                            Event::Exit { exit } => {
-                                s.status = exit.map_or_else(
-                                    || "Terminal closed".into(),
-                                    |n| format!("Exited with status {n}"),
-                                )
+                            if end {
+                                break;
                             }
                         }
-                        cx.notify();
+                        if changed {
+                            cx.notify();
+                        }
                     })
                     .is_err()
                 {

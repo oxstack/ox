@@ -92,16 +92,34 @@ fn next_timeline_detail(
     previous: &mut Timeline,
 ) -> (Value, Option<Value>) {
     let stamp = t.reviews.stamp();
-    if previous.synced.reviews == 0 || previous.synced.reviews != stamp {
-        // A new stamp says the reviews may have changed, not that they did.
+    if previous.synced.reviews == 0 {
         previous.synced.reviews = stamp;
         let detail = timeline_detail(t, prior);
         let patch = patch::diff(&previous.detail, &detail);
         return (detail, patch);
     }
+    let prev_stamp = previous.synced.reviews;
     let mut detail = timeline_detail_without_reviews(t, prior);
-    let reviews = previous.detail["reviews"].take();
-    let patch = patch::diff(&previous.detail, &detail);
+    let mut reviews = previous.detail["reviews"].take();
+    let reviews_patch = if prev_stamp != stamp {
+        previous.synced.reviews = stamp;
+        t.reviews.diff_since(prev_stamp, &mut reviews)
+    } else {
+        None
+    };
+    let mut patch = patch::diff(&previous.detail, &detail);
+    if let Some(reviews_patch) = reviews_patch {
+        match patch.as_mut().and_then(Value::as_object_mut) {
+            Some(map) => {
+                map.insert("reviews".into(), reviews_patch);
+            }
+            None => {
+                let mut map = serde_json::Map::new();
+                map.insert("reviews".into(), reviews_patch);
+                patch = Some(Value::Object(map));
+            }
+        }
+    }
     detail["reviews"] = reviews;
     (detail, patch)
 }
