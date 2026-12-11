@@ -490,6 +490,7 @@ mod move_receive;
 mod move_send;
 mod notices;
 mod opencode;
+mod oxa;
 mod routine_access;
 mod routines;
 mod session_messages;
@@ -1178,7 +1179,7 @@ impl Engine {
             } => {
                 let scope = canonical_scope(scope)?;
                 let result=self.running.get(&scope)
-                    .filter(|_| scope.route.runtime != Runtime::OpenCode)
+                    .filter(|_| !scope.route.runtime.api_only())
                     .filter(|_|client.subscription.as_ref()==Some(&Some(scope.clone())) && !key.is_empty() && key.len()<=256)
                     .filter(|l|l.store.can_send(Some(&thread)) && !l.store.in_terminal(&thread)
                         && l.store.transcript(&thread).is_some_and(|t|t.active_turn().is_none())
@@ -1312,14 +1313,22 @@ impl Engine {
                 self.subscribe(id, scope, after)
             }
             Client::LocalOpenCodeAvailable { project } => {
-                // A same-user socket can ask this before Hello. The bridge denies it,
-                // and this boolean projects unchanged at every wire version.
-                let available = (client.version.is_none()
+                // A same-user socket can ask this before Hello. The bridge denies it.
+                let local_project = (client.version.is_none()
                     || client.surface == Some(ox_desk_core::surface::Surface::Desktop))
                     && project.is_absolute()
-                    && project.is_dir()
-                    && self.config.installed(Runtime::OpenCode);
-                self.reply(id, Server::LocalOpenCodeAvailable { available })
+                    && project.is_dir();
+                self.reply(
+                    id,
+                    Server::LocalOpenCodeAvailable {
+                        available: local_project && self.config.installed(Runtime::OpenCode),
+                        oxa: local_project
+                            && client
+                                .version
+                                .is_none_or(|version| version >= wire::OXA_VERSION)
+                            && self.config.installed(Runtime::Oxa),
+                    },
+                )
             }
             Client::WatchHandoffReads { proof } => {
                 if self.clients.get(&id).is_some_and(|c| {
@@ -1641,9 +1650,9 @@ impl Engine {
                 // Only accepted actions are receipts. A refusal is often transient, so a corrected
                 // retry with the same key must run again rather than replay the refusal.
                 let awaiting_input = accepted
-                    && (scope.route.runtime == Runtime::OpenCode || input_thread.is_some())
+                    && (scope.route.runtime.api_only() || input_thread.is_some())
                     && self.running.get_mut(&scope).is_some_and(|live| {
-                        let waiting = if scope.route.runtime == Runtime::OpenCode {
+                        let waiting = if scope.route.runtime.api_only() {
                             live.store.opencode_has_pending(&key)
                         } else {
                             input_thread
@@ -2317,8 +2326,7 @@ impl Engine {
             }
         });
         let into = inbox.clone();
-        let opencode = scope.route.runtime == Runtime::OpenCode;
-        let mut store = if opencode {
+        let mut store = if scope.route.runtime == Runtime::OpenCode {
             opencode::open(
                 scope,
                 self.host_id.to_string(),
@@ -2326,6 +2334,10 @@ impl Engine {
                 &self.config,
                 move |event| into.push(event),
             )?
+        } else if scope.route.runtime == Runtime::Oxa {
+            oxa::open(scope, &self.state_dir, &self.config, move |event| {
+                into.push(event)
+            })?
         } else {
             self.config
                 .open(scope, prepared, move |event| into.push(event))?
@@ -2364,7 +2376,7 @@ impl Engine {
             .cold
             .remove(scope)
             .or(prior)
-            .filter(|_| !opencode)
+            .filter(|_| !scope.route.runtime.api_only())
             .map(|old| old.sessions)
             .unwrap_or_default();
         // Threads the host had no process for stay resumable by a send.
@@ -2545,7 +2557,7 @@ impl Engine {
                 "Approval was already resolved or belongs to an earlier runtime",
             ));
         }
-        if scope.route.runtime == Runtime::OpenCode {
+        if scope.route.runtime.api_only() {
             // Its route worker answers later, under the key of the client's action.
             live.store.opencode_key(key);
         }
@@ -2806,7 +2818,7 @@ impl Engine {
                         Action::Submit(owner) => {
                             let draft = live.store.draft(owner.as_deref()).to_owned();
                             let images = live.store.draft_images(owner.as_deref()).to_vec();
-                            if scope.route.runtime == Runtime::OpenCode {
+                            if scope.route.runtime.api_only() {
                                 submitted_draft = Some((draft.clone(), images.clone()));
                             }
                             Action::SendImages(owner.clone(), draft, images)
@@ -3289,7 +3301,7 @@ impl Engine {
             });
         }
         let mut created = Vec::new();
-        if scope.route.runtime == Runtime::OpenCode {
+        if scope.route.runtime.api_only() {
             for (key, result) in live.store.take_opencode_completions() {
                 let Some(input) = live.awaiting_input.remove(&key) else {
                     // Approval-held starts have a receipt but reach the native queue only
@@ -3315,7 +3327,10 @@ impl Engine {
                             }
                             Ok(None) => Server::Error {
                                 id: Some(key.clone()),
-                                message: "OpenCode did not report the opened session.".into(),
+                                message: format!(
+                                    "{} did not report the opened session.",
+                                    scope.route.runtime.name()
+                                ),
                             },
                             Err(message) => Server::Error {
                                 id: Some(key.clone()),
@@ -4752,6 +4767,7 @@ impl Engine {
                         ox_desk_core::runtime::Runtime::Claude => "claude",
                         ox_desk_core::runtime::Runtime::Antigravity => "antigravity",
                         ox_desk_core::runtime::Runtime::OpenCode => "opencode",
+                        ox_desk_core::runtime::Runtime::Oxa => "oxa",
                     }
                 }
                 .into(),
@@ -7135,13 +7151,26 @@ mod tests {
                     capabilities: vec!["start".into()],
                     sessions,
                     asks,
-                    transcripts: transcripts
-                        .into_iter()
-                        .map(|(id, t)| (id.to_owned(), t))
-                        .collect(),
+                    transcripts: Default::default(),
                     detail: json!({}),
                     synced: Default::default(),
                 }],
+            })));
+            // A snapshot carries no items: each thread's timeline comes as the host's
+            // answer to reading its items, even a timeline that holds none.
+            store.apply(LinkEvent::Host(Box::new(Server::Delta {
+                cursor: Cursor {
+                    epoch: "e".into(),
+                    seq: 2,
+                },
+                scope: scope.clone(),
+                changes: transcripts
+                    .into_iter()
+                    .map(|(id, timeline)| Change::Transcript {
+                        thread: id.to_owned(),
+                        timeline,
+                    })
+                    .collect(),
             })));
             let _ = store.drain(vec![], Instant::now());
             (live_store(scope, store), log)

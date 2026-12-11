@@ -11,6 +11,7 @@ pub struct PickerSettings {
     pub favorites: Vec<String>,
     pub aliases: Vec<String>,
     pub providers: bool,
+    pub oxa_provider: bool,
 }
 
 // The picker only needs model names and provider presence. Keep that projection
@@ -23,6 +24,7 @@ impl From<&Settings> for PickerSettings {
             favorites: settings.favorites.clone(),
             aliases: settings.models.clone(),
             providers: settings.api_provider.is_some(),
+            oxa_provider: settings.api_provider.as_deref() == Some("codeox"),
         }
     }
 }

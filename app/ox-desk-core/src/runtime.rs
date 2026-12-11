@@ -12,14 +12,21 @@ pub enum Runtime {
     Claude,
     Antigravity,
     OpenCode,
+    Oxa,
 }
 
 impl Runtime {
-    pub const ALL: [Self; 4] = [Self::Codex, Self::Claude, Self::Antigravity, Self::OpenCode];
+    pub const ALL: [Self; 5] = [
+        Self::Codex,
+        Self::Claude,
+        Self::Antigravity,
+        Self::OpenCode,
+        Self::Oxa,
+    ];
     pub const ACCOUNT_BACKED: [Self; 3] = [Self::Codex, Self::Claude, Self::Antigravity];
 
     pub fn routes(aliases: &[String]) -> impl Iterator<Item = Route> + '_ {
-        // OpenCode API routes require the execution host to advertise its installation.
+        // API-only harnesses require the execution host to advertise their routes.
         Self::ACCOUNT_BACKED.into_iter().flat_map(move |runtime| {
             let aliases = if runtime.supports_api() { aliases } else { &[] };
             std::iter::once(runtime.route(None)).chain(
@@ -31,6 +38,9 @@ impl Runtime {
     }
     pub fn supports_api(self) -> bool {
         self != Self::Antigravity
+    }
+    pub fn api_only(self) -> bool {
+        matches!(self, Self::OpenCode | Self::Oxa)
     }
     /// Whether a worker can run on this runtime, and its sessions can start and
     /// manage workers with the OX tools. Codex, Claude Code, Antigravity (Terms §6),
@@ -56,6 +66,7 @@ impl Runtime {
             Self::Claude => "claude",
             Self::Antigravity => "agy",
             Self::OpenCode => "opencode",
+            Self::Oxa => "oxa-host",
         }
     }
     pub fn account(self) -> &'static str {
@@ -64,6 +75,7 @@ impl Runtime {
             Self::Claude => "Claude",
             Self::Antigravity => "Google",
             Self::OpenCode => "OX API",
+            Self::Oxa => "OX API",
         }
     }
     pub fn install_guide(self) -> &'static str {
@@ -72,6 +84,7 @@ impl Runtime {
             Self::Claude => "https://code.claude.com/docs/en/setup",
             Self::Antigravity => "https://antigravity.google/docs/cli/",
             Self::OpenCode => "https://opencode.ai/docs/",
+            Self::Oxa => "https://github.com/oxstack/oxa",
         }
     }
     pub fn name(self) -> &'static str {
@@ -80,6 +93,7 @@ impl Runtime {
             Self::Claude => "Claude Code",
             Self::Antigravity => "Antigravity",
             Self::OpenCode => "OpenCode",
+            Self::Oxa => "Oxa",
         }
     }
 }
@@ -134,6 +148,8 @@ impl Route {
             (Billing::Api(alias), Runtime::Claude) => format!("Claude Code · OX API · {alias}"),
             (Billing::Api(_), Runtime::Antigravity) => "Antigravity · unsupported route".into(),
             (Billing::Api(alias), Runtime::OpenCode) => format!("OpenCode · OX API · {alias}"),
+            (Billing::Api(alias), Runtime::Oxa) => format!("Oxa · OX API · {alias}"),
+            (Billing::Subscription, Runtime::Oxa) => "Oxa · unsupported route".into(),
             (Billing::Subscription, Runtime::OpenCode) => "OpenCode · unsupported route".into(),
         }
     }
@@ -189,6 +205,7 @@ impl Access {
             ],
             // `Default` leaves the session to the operator's own OpenCode rules.
             Runtime::OpenCode => &[Self::Default, Self::ReadOnly, Self::Workspace, Self::Yolo],
+            Runtime::Oxa => &[Self::ReadOnly, Self::Workspace, Self::Yolo],
         }
     }
     pub fn bypasses_permissions(self) -> bool {
@@ -229,7 +246,7 @@ impl Access {
 
 /// Stock CLI arguments, with the verified provider and native session identity.
 pub fn terminal_args(route: &Route, provider: &str, thread: Option<&str>) -> Vec<String> {
-    if route.runtime == Runtime::OpenCode {
+    if route.runtime.api_only() {
         return Vec::new();
     }
     if route.runtime == Runtime::Antigravity {

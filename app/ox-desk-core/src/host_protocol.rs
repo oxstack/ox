@@ -31,12 +31,16 @@ pub const COMPACT_ROUTES_VERSION: u32 = 8;
 /// least this version for its fleet card; against an older one it says which side to
 /// update (`version_mismatch`).
 pub const FLEET_SUMMARY_VERSION: u32 = 9;
-/// Version 10 sends each timeline item's content once ([`slim`]), no transcripts in a
+/// From this version the host can advertise and open bundled Oxa routes.
+pub const OXA_VERSION: u32 = 10;
+/// Version 11 sends each timeline item's content once ([`slim`]), no transcripts in a
 /// snapshot, and the last [`TAIL_ITEMS`] items of a thread a client asks for with
 /// `Action::ReadItems`. Clients and hosts update together: an older peer is refused
 /// with [`version_mismatch`].
 pub const VERSION: u32 = SLIM_ITEMS_VERSION;
 pub const MIN_VERSION: u32 = SLIM_ITEMS_VERSION;
+/// The first protocol version. The version gates below count from it.
+pub const FIRST_VERSION: u32 = 1;
 const ANTIGRAVITY_VERSION: u32 = 2;
 
 /// The hello advertises a maximum. Clients check the selected version against
@@ -54,6 +58,7 @@ pub fn supports_runtime(version: u32, runtime: crate::runtime::Runtime) -> bool 
     match runtime {
         Runtime::Antigravity => version >= ANTIGRAVITY_VERSION,
         Runtime::OpenCode => version >= 3,
+        Runtime::Oxa => version >= OXA_VERSION,
         Runtime::Codex | Runtime::Claude => true,
     }
 }
@@ -860,6 +865,9 @@ pub enum Server {
     #[serde(rename = "local_opencode_available")]
     LocalOpenCodeAvailable {
         available: bool,
+        /// Whether the same local host includes the Oxa runtime.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        oxa: bool,
     },
     Discovered {
         id: String,

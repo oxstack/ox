@@ -15,7 +15,7 @@ from host_fixture import session_host
 
 
 # The session host protocol this harness speaks (`host_protocol::VERSION`).
-PROTOCOL = 10
+PROTOCOL = 11
 
 
 def expand_routes(grouped):

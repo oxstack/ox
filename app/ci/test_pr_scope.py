@@ -56,7 +56,8 @@ class PullRequestLanes(unittest.TestCase):
         for path in ("app/package.sh", "app/packaging/Info.plist", "install.sh",
                      "src/update.rs", "src/update/desktop.rs", "src/managed_install.rs",
                      ".github/workflows/desktop.yml", "app/tests/packaged-window.swift",
-                     "app/ox-desk-probe/src/gate.py", "app/gate.toml"):
+                     "app/ox-desk-probe/src/gate.py", "app/gate.toml",
+                     "app/ci/build-oxa.sh", "app/tests/host_oxa_session.py", "src/oxa_host.rs"):
             with self.subTest(path=path):
                 flags = lanes([path], False)
                 self.assertTrue(flags["packages"] and flags["mac_package"])

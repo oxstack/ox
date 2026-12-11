@@ -64,9 +64,9 @@ pub(super) fn supports_routine(route: &Route) -> bool {
 
 pub(super) fn default_access(route: &Route) -> Access {
     match route.runtime {
-        ox_desk_core::runtime::Runtime::Codex | ox_desk_core::runtime::Runtime::OpenCode => {
-            Access::Workspace
-        }
+        ox_desk_core::runtime::Runtime::Codex
+        | ox_desk_core::runtime::Runtime::OpenCode
+        | ox_desk_core::runtime::Runtime::Oxa => Access::Workspace,
         _ => Access::Default,
     }
 }

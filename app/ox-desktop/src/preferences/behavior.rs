@@ -17,6 +17,10 @@ impl std::ops::Deref for Active {
 /// "Same as terminal" plus every native preset of `runtime`, as start-mode choices.
 fn start_choices(runtime: Runtime, b: Behavior) -> Vec<(&'static str, Behavior)> {
     let with = |start: Option<Access>| match runtime {
+        Runtime::Oxa => Behavior {
+            oxa_start: start,
+            ..b
+        },
         Runtime::OpenCode => Behavior {
             opencode_start: start,
             ..b
@@ -34,7 +38,12 @@ fn start_choices(runtime: Runtime, b: Behavior) -> Vec<(&'static str, Behavior)>
             ..b
         },
     };
-    std::iter::once(("Same as terminal", with(None)))
+    let default = if runtime == Runtime::Oxa {
+        "Workspace (default)"
+    } else {
+        "Same as terminal"
+    };
+    std::iter::once((default, with(None)))
         .chain(
             Access::choices(runtime)
                 .iter()
@@ -242,6 +251,13 @@ impl Preferences {
             .child(self.preference_choices(
                 "New OpenCode sessions",
                 &start_choices(Runtime::OpenCode, b),
+                b,
+                p,
+                cx,
+            ))
+            .child(self.preference_choices(
+                "New Oxa sessions",
+                &start_choices(Runtime::Oxa, b),
                 b,
                 p,
                 cx,

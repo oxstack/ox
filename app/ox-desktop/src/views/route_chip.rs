@@ -169,7 +169,7 @@ impl Workbench {
         let current = self.store.as_ref().map(|s| s.profile().route.clone());
         let runtime =
             runtime.unwrap_or_else(|| current.as_ref().map_or(self.route.runtime, |r| r.runtime));
-        if runtime == Runtime::OpenCode && !id.starts_with(model_picker::PLAN_PREFIX) {
+        if runtime.api_only() && !id.starts_with(model_picker::PLAN_PREFIX) {
             if let Some(alias) = id.strip_prefix(model_picker::API_PREFIX)
                 && self.store.as_ref().and_then(|store| store.selected()) == owner.as_deref()
             {
@@ -320,7 +320,7 @@ impl Workbench {
             let picker = cx.new(|cx| {
                 ModelPicker::new(self.link.clone(), entries, window, cx)
                     .with_runtime(runtime)
-                    .with_host_opencode(self.project.clone(), cx)
+                    .with_host_runtimes(self.project.clone(), cx)
                     .with_handoff()
                     .with_route_catalog(&self.route_models, cx)
             });
@@ -393,7 +393,10 @@ impl Workbench {
                 (_, false) => format!("{name} · {value}"),
             };
             if store.has_command_schema()
-                || matches!(self.route.runtime, Runtime::Antigravity | Runtime::OpenCode)
+                || matches!(
+                    self.route.runtime,
+                    Runtime::Antigravity | Runtime::OpenCode | Runtime::Oxa
+                )
             {
                 let caps = store.command_caps(owner);
                 if (kind == Kind::Speed && !caps.speed)

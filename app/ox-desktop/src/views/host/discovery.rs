@@ -807,6 +807,7 @@ impl Discovery {
                 Runtime::Claude => "Live in Claude Code",
                 Runtime::Antigravity => "Live in Antigravity",
                 Runtime::OpenCode => "Live in OpenCode",
+                Runtime::Oxa => "Live in Oxa",
             }),
             _ => None,
         };

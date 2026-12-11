@@ -270,6 +270,15 @@ fn entry() -> io::Result<()> {
         println!("{USAGE}");
         return Ok(());
     }
+    // The local runtime transport uses stdio and inherits the selected project directory.
+    // Keep its helper and runner in this host's package generation.
+    if op == "--oxa-stdio-v1" && args.next().is_none() {
+        use std::os::unix::process::CommandExt;
+        let relay = env::current_exe()?.canonicalize()?.with_file_name("ox");
+        return Err(std::process::Command::new(relay)
+            .arg("--ox-oxa-host-v1")
+            .exec());
+    }
     let mut paths = Paths::discover()?;
     let mut args = args.peekable();
     while let Some(flag) = args.next_if(|a| a == "--socket" || a == "--state-dir") {

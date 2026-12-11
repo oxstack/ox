@@ -19,7 +19,7 @@ use unicode_width::UnicodeWidthStr;
 
 /// The session host protocol this client speaks (`host_protocol::VERSION` in
 /// the app workspace). The host refuses an older one and selects no newer one.
-pub(crate) const PROTOCOL_VERSION: u64 = 10;
+pub(crate) const PROTOCOL_VERSION: u64 = 11;
 /// The host's own frame limit.
 pub(crate) const MAX_FRAME: u64 = 64 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(15);
