@@ -71,14 +71,24 @@ pub struct Created {
 
 /// The repository root that contains `project`.
 pub fn repo_root(project: &Path) -> Result<PathBuf, String> {
-    let inside = run(project, &["rev-parse", "--is-inside-work-tree"])
-        .map_err(|e| format!("This folder is not inside a Git repository: {e}"))?;
-    if inside.trim() != "true" {
+    let raw = match run(
+        project,
+        &["rev-parse", "--is-inside-work-tree", "--show-toplevel"],
+    ) {
+        Ok(raw) => raw,
+        Err(e) if e.contains("must be run in a work tree") => {
+            return Err("This folder is not a Git checkout, so it has no worktrees.".into());
+        }
+        Err(e) => return Err(format!("This folder is not inside a Git repository: {e}")),
+    };
+    let mut lines = raw.lines();
+    if lines.next().map(str::trim) != Some("true") {
         return Err("This folder is not a Git checkout, so it has no worktrees.".into());
     }
-    let root = run(project, &["rev-parse", "--show-toplevel"])
-        .map_err(|e| format!("OX could not read this repository: {e}"))?;
-    let root = PathBuf::from(root.trim());
+    let Some(root) = lines.next().map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err("OX could not read this repository: missing top-level path.".into());
+    };
+    let root = PathBuf::from(root);
     root.canonicalize()
         .map_err(|e| format!("OX could not open {}: {e}", root.display()))
 }
@@ -364,6 +374,9 @@ pub fn remove(project: &Path, path: &Path, force: bool) -> Result<(), String> {
 /// Whether the checkout has submodules. Git refuses to remove a working tree that
 /// contains one without `--force`, whatever its status says.
 pub fn has_submodules(path: &Path) -> bool {
+    if !path.join(".gitmodules").is_file() {
+        return false;
+    }
     run(path, &["submodule", "status"])
         .map(|listed| !listed.trim().is_empty())
         .unwrap_or(false)

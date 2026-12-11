@@ -317,7 +317,8 @@ fn project_directory(args: &[OsString], client: ClientKind) -> Result<PathBuf, R
 }
 
 struct Service {
-    app: OnceCell<Result<App, String>>,
+    app: OnceCell<App>,
+    secrets: OnceCell<Arc<Vec<String>>>,
     local_auth: HeaderValue,
     token: String,
     origin: String,
@@ -462,7 +463,8 @@ impl Service {
         tools: Tools,
     ) -> Result<Self, RelayError> {
         Ok(Self {
-            app: OnceCell::new_with(app.map(|app| Ok(prepare_app(app, home, &token)))),
+            app: OnceCell::new_with(app.map(|app| prepare_app(app, home, &token))),
+            secrets: OnceCell::new(),
             local_auth: crate::provider::bearer(&token)?,
             token,
             origin,
@@ -687,7 +689,7 @@ struct DelegateModel {
 impl Service {
     /// A subscription launch can use host-owned jobs and memory without an API registry.
     async fn configured_app(&self) -> Result<Option<&App>, String> {
-        if !matches!(self.app.get(), Some(Ok(_)))
+        if self.app.get().is_none()
             && !CodeoxConfig::registry_present(&CodeoxConfig::path(&self.home))
                 .map_err(|error| error.to_string())?
         {
@@ -697,16 +699,38 @@ impl Service {
     }
 
     async fn worker_secrets(&self) -> Result<Arc<Vec<String>>, String> {
-        Ok(self
-            .configured_app()
-            .await?
-            .map(|app| Arc::clone(&app.secrets))
-            .unwrap_or_default())
+        if let Some(app) = self.app.get() {
+            return Ok(Arc::clone(&app.secrets));
+        }
+        let secrets = self
+            .secrets
+            .get_or_try_init(|| async {
+                let path = CodeoxConfig::path(&self.home);
+                if !CodeoxConfig::registry_present(&path).map_err(|error| error.to_string())? {
+                    return Ok(Arc::new(Vec::new()));
+                }
+                let config = CodeoxConfig::load(&path).map_err(|_| {
+                    "ox could not load the API provider registry. Run ox doctor.".to_owned()
+                })?;
+                let keys = SavedKeys::for_config(&self.home, &config).map_err(|_| {
+                    "ox could not load the API provider registry. Run ox doctor.".to_owned()
+                })?;
+                let env = |name: &str| keys.get(name);
+                let mut collected = Vec::new();
+                for vendor in &config.vendors {
+                    if let Some(key) = vendor.api_key(&env) {
+                        collected.push(key.expose().to_owned());
+                    }
+                }
+                Ok::<_, String>(Arc::new(collected))
+            })
+            .await?;
+        Ok(Arc::clone(secrets))
     }
 
     async fn app(&self) -> Result<&App, String> {
         self.app
-            .get_or_init(|| async {
+            .get_or_try_init(|| async {
                 let result = async {
                     let config = CodeoxConfig::load(&CodeoxConfig::path(&self.home))?;
                     let keys = SavedKeys::for_config(&self.home, &config)?;
@@ -730,8 +754,6 @@ impl Service {
                     })
             })
             .await
-            .as_ref()
-            .map_err(Clone::clone)
     }
 
     async fn handle(&self, request: Request<Incoming>) -> Response<RelayBody> {
@@ -1373,28 +1395,60 @@ impl Service {
 
     async fn list_models(&self, filters: ListModels) -> Result<Value, String> {
         let query = filters.query.trim().to_lowercase();
-        let (agy_models, agy_error) = match antigravity::executable() {
-            Some(program) => match antigravity::models(&program, &query).await {
-                Ok(rows) => (rows, None),
-                Err(error) => (Vec::new(), Some(error)),
-            },
-            None => (
-                Vec::new(),
-                Some("Antigravity CLI is not installed on this host.".into()),
-            ),
+        let agy_fut = async {
+            match antigravity::executable() {
+                Some(program) => match antigravity::models(&program, &query).await {
+                    Ok(rows) => (rows, None),
+                    Err(error) => (Vec::new(), Some(error)),
+                },
+                None => (
+                    Vec::new(),
+                    Some("Antigravity CLI is not installed on this host.".into()),
+                ),
+            }
         };
         if self.tools == Tools::Consultation {
+            let (agy_models, agy_error) = agy_fut.await;
             return Ok(
                 json!({"antigravity_models": agy_models, "antigravity_models_error": agy_error}),
             );
         }
+        let picker_fut = async {
+            if crate::native::has_saved_account(ClientKind::Claude, &self.home) {
+                match picker::picker(&self.home, false).await {
+                    Ok(picker) => (
+                        crate::claude_models::search(&picker, &query)
+                            .into_iter()
+                            .map(|m| {
+                                json!({
+                                    "model": m.exact(),
+                                    "display_name": m.display,
+                                    "picker_value": m.value,
+                                    "description": m.description,
+                                    "runtime": "claude",
+                                    "auth": "subscription",
+                                    "billing": "Claude subscription",
+                                    "start_with": {"runtime": "claude", "subscription_model": m.exact()},
+                                })
+                            })
+                            .collect::<Vec<_>>(),
+                        None,
+                    ),
+                    Err(error) => (Vec::new(), Some(error)),
+                }
+            } else {
+                (Vec::new(), None)
+            }
+        };
+        let ((agy_models, agy_error), app_res, (subscription_models, picker_error)) =
+            tokio::join!(agy_fut, self.configured_app(), picker_fut);
+        let app = app_res?;
         let mut total = 0;
         let mut models = Vec::new();
         // Every listed model can run. The user's starred models come first, in
         // star order, so agents see the preferred choices on the first page.
         let favorites = crate::picker::read_favorites(&self.home).unwrap_or_default();
         let rank = |alias: &str| favorites.iter().position(|f| f == alias);
-        let app = self.configured_app().await?;
         let contexts: std::collections::HashMap<String, u64> =
             app.into_iter().flat_map(App::model_contexts).collect();
         let mut catalog = app.map(App::launch_models).unwrap_or_default();
@@ -1454,36 +1508,6 @@ impl Service {
                 "model_picker": "See antigravity_models; pass an exact model ID in subscription_model for start_ox_worker runtime antigravity",
             }));
         }
-        // The account's exact subscription models, from its own picker (cached; probed
-        // without a turn when missing), next to the API aliases a search matched.
-        let (subscription_models, picker_error) = if crate::native::has_saved_account(
-            ClientKind::Claude,
-            &self.home,
-        ) {
-            match picker::picker(&self.home, false).await {
-                    Ok(picker) => (
-                        crate::claude_models::search(&picker, &query)
-                            .into_iter()
-                            .map(|m| {
-                                json!({
-                                    "model": m.exact(),
-                                    "display_name": m.display,
-                                    "picker_value": m.value,
-                                    "description": m.description,
-                                    "runtime": "claude",
-                                    "auth": "subscription",
-                                    "billing": "Claude subscription",
-                                    "start_with": {"runtime": "claude", "subscription_model": m.exact()},
-                                })
-                            })
-                            .collect::<Vec<_>>(),
-                        None,
-                    ),
-                    Err(error) => (Vec::new(), Some(error)),
-                }
-        } else {
-            (Vec::new(), None)
-        };
         Ok(json!({
             "antigravity_models": agy_models,
             "antigravity_models_error": agy_error,
@@ -2047,6 +2071,7 @@ mod tests {
         let token = "gateway-status-fixture".to_owned();
         let service = Arc::new(Service {
             app: OnceCell::new(),
+            secrets: OnceCell::new(),
             local_auth: crate::provider::bearer(&token).unwrap(),
             token: token.clone(),
             origin: origin.clone(),
@@ -2324,6 +2349,7 @@ mod tests {
             home: dir.path().to_path_buf(),
             cwd: dir.path().to_path_buf(),
             app: OnceCell::new(),
+            secrets: OnceCell::new(),
             token: "secret".to_owned(),
             local_auth: HeaderValue::from_static("Bearer secret"),
             origin: "http://127.0.0.1:1".to_owned(),
@@ -2457,6 +2483,7 @@ mod tests {
             home: dir.path().to_path_buf(),
             cwd: dir.path().to_path_buf(),
             app: OnceCell::new(),
+            secrets: OnceCell::new(),
             token: "secret".to_owned(),
             local_auth: HeaderValue::from_static("Bearer secret"),
             origin: "http://127.0.0.1:1".to_owned(),
@@ -2617,6 +2644,7 @@ mod tests {
             home: dir.path().to_path_buf(),
             cwd: dir.path().to_path_buf(),
             app: OnceCell::new(),
+            secrets: OnceCell::new(),
             token: "secret".to_owned(),
             local_auth: HeaderValue::from_static("Bearer secret"),
             origin: "http://127.0.0.1:1".to_owned(),
@@ -2687,6 +2715,46 @@ mod tests {
                 .contains("Provide job_id"),
             "string job_id should pass deserialization: {parsed_answer}"
         );
+    }
+
+    #[tokio::test]
+    async fn worker_secrets_reads_config_locally_without_model_discovery() {
+        let home = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                drop(stream);
+            }
+        });
+        let config = format!(
+            "[providers.mock]\nbase_url = \"http://{addr}/v1\"\nmodels_url = \"http://{addr}/v1/models\"\nwire = \"chat_completions\"\nenv_key = \"OX_TEST_WORKER_SECRET_KEY\"\n"
+        );
+        std::fs::write(CodeoxConfig::path(home.path()), config).unwrap();
+        let _guard = EnvGuard::set("OX_TEST_WORKER_SECRET_KEY", "sk-local-secret-1234").await;
+        let service = Service::new(
+            None,
+            "tok".into(),
+            "http://127.0.0.1:1".into(),
+            home.path(),
+            home.path().to_path_buf(),
+            None,
+            Some(ClientKind::Codex),
+            Tools::All,
+        )
+        .unwrap();
+        let secrets = service.worker_secrets().await.unwrap();
+        assert!(secrets.iter().any(|s| s == "sk-local-secret-1234"));
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "worker_secrets must not trigger network /models discovery"
+        );
+        assert!(service.app.get().is_none());
+        server.abort();
     }
 
     static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());

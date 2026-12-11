@@ -34,9 +34,15 @@ impl Default for StoreFile {
 }
 
 impl StoreFile {
-    fn alloc_seq(&mut self) -> u64 {
+    fn normalize_seq(&mut self) {
         let max_existing = self.entries.iter().map(|e| e.seq).max().unwrap_or(0);
-        let next = self.next_seq.max(max_existing).saturating_add(1);
+        if self.next_seq < max_existing {
+            self.next_seq = max_existing;
+        }
+    }
+
+    fn alloc_seq(&mut self) -> u64 {
+        let next = self.next_seq.saturating_add(1);
         self.next_seq = next;
         next
     }
@@ -566,6 +572,12 @@ impl MemoryStore {
         let mut file = self.read_unlocked()?;
         let mut stats = MergeStats::default();
         let mut dirty = false;
+        let mut by_id: std::collections::HashMap<String, usize> = file
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(idx, e)| (e.id.clone(), idx))
+            .collect();
 
         for remote in incoming {
             if remote.sensitivity == Sensitivity::LocalOnly {
@@ -585,7 +597,7 @@ impl MemoryStore {
                 sanitized.tags.clear();
                 sanitized.pin = false;
             }
-            if let Some(idx) = file.entries.iter().position(|e| e.id == sanitized.id) {
+            if let Some(&idx) = by_id.get(&sanitized.id) {
                 if file.entries[idx].sensitivity == Sensitivity::LocalOnly {
                     stats.rejected_local_only += 1;
                     continue;
@@ -613,6 +625,8 @@ impl MemoryStore {
                 }
             } else {
                 sanitized.seq = file.alloc_seq();
+                let idx = file.entries.len();
+                by_id.insert(sanitized.id.clone(), idx);
                 file.entries.push(sanitized);
                 stats.inserted += 1;
                 dirty = true;
@@ -715,6 +729,8 @@ impl MemoryStore {
                         parsed.version
                     )));
                 }
+                let mut parsed = parsed;
+                parsed.normalize_seq();
                 Ok(parsed)
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(StoreFile::default()),
@@ -739,7 +755,9 @@ impl MemoryStore {
         tmp.persist(&self.path)
             .map_err(|e| MemoryError::Io(e.error))?;
         if let Ok(dir) = File::open(parent) {
-            let _ = dir.sync_all();
+            unsafe {
+                let _ = libc::fsync(dir.as_raw_fd());
+            }
         }
         Ok(())
     }

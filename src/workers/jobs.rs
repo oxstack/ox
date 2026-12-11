@@ -843,6 +843,77 @@ impl WorkerProcess {
     fn output(&mut self) -> Lines<BufReader<ChildStdout>> {
         BufReader::new(self.child.stdout.take().expect("worker stdout is piped")).lines()
     }
+
+    /// Wait for the direct child to exit, terminate any surviving descendants
+    /// in its process group before reaping the leader (while the PID/PGID is
+    /// still pinned and cannot be recycled), then reap the child and clear
+    /// `group` so `Drop` never signals a recycled PID.
+    pub(super) async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        #[cfg(unix)]
+        if let Some(group) = self.group {
+            let mut delay = Duration::from_millis(1);
+            loop {
+                match probe_exited_unreaped(group) {
+                    ExitedProbe::Running => {
+                        tokio::time::sleep(delay).await;
+                        delay = (delay * 2).min(Duration::from_millis(25));
+                    }
+                    ExitedProbe::Exited => {
+                        // The leader has exited and is still an unreaped zombie, so
+                        // its PID/PGID cannot be reused yet. Kill any surviving
+                        // descendants in the process group before reaping it.
+                        unsafe { libc::kill(-(group as i32), libc::SIGKILL) };
+                        self.group = None;
+                        break;
+                    }
+                    ExitedProbe::Fallback => break,
+                }
+            }
+        }
+        let status = self.child.wait().await?;
+        self.group = None;
+        Ok(status)
+    }
+
+    pub(super) async fn wait_with_timeout(
+        &mut self,
+        timeout: Duration,
+    ) -> Option<std::io::Result<std::process::ExitStatus>> {
+        tokio::time::timeout(timeout, self.wait()).await.ok()
+    }
+}
+
+#[cfg(unix)]
+enum ExitedProbe {
+    Running,
+    Exited,
+    Fallback,
+}
+
+#[cfg(unix)]
+fn probe_exited_unreaped(pid: u32) -> ExitedProbe {
+    loop {
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let ret = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+            )
+        };
+        if ret != 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return ExitedProbe::Fallback;
+        }
+        return if info.si_signo != 0 {
+            ExitedProbe::Exited
+        } else {
+            ExitedProbe::Running
+        };
+    }
 }
 
 impl Drop for WorkerProcess {
@@ -997,9 +1068,8 @@ async fn run_claude(
         request.claude_contract()?.check_workflow(used_workflow)?;
     }
     // Closing input lets the client flush its final session state before leaving the process group.
-    if let Ok(status) = tokio::time::timeout(Duration::from_secs(5), process.child.wait()).await {
+    if let Some(status) = process.wait_with_timeout(Duration::from_secs(5)).await {
         let status = status?;
-        process.group = None;
         if !status.success() {
             return Err("Claude Code exited with an error after its result.".into());
         }
@@ -1233,9 +1303,9 @@ async fn run_codex(
         }
     };
     // Closing input lets the app-server flush its final session state before the
-    // process group is killed on drop. Wait briefly, then let drop kill it.
+    // process group is killed on drop. Wait briefly, clearing `group` if reaped.
     drop(input);
-    let _ = tokio::time::timeout(CODEX_FLUSH_GRACE, process.child.wait()).await;
+    let _ = process.wait_with_timeout(CODEX_FLUSH_GRACE).await;
     Ok(status)
 }
 
@@ -1423,7 +1493,14 @@ async fn run_antigravity(
                         match update["sessionUpdate"].as_str() {
                             Some("agent_message_chunk") => {
                                 if let Some(text) = update["content"]["text"].as_str() {
-                                    answer.push_str(text);
+                                    // Bound accumulated reply memory while leaving ample headroom
+                                    // for leading whitespace and secret redaction before `clean()`.
+                                    let max_buf = MAX_TEXT.saturating_mul(4);
+                                    if answer.len() < max_buf {
+                                        let room = max_buf - answer.len();
+                                        let end = text.floor_char_boundary(room);
+                                        answer.push_str(&text[..end]);
+                                    }
                                 }
                             }
                             Some("tool_call" | "tool_call_update") => {
@@ -1501,7 +1578,7 @@ async fn run_antigravity(
         }
     };
     drop(input);
-    let _ = tokio::time::timeout(CODEX_FLUSH_GRACE, process.child.wait()).await;
+    let _ = process.wait_with_timeout(CODEX_FLUSH_GRACE).await;
     Ok(status)
 }
 
@@ -2382,5 +2459,53 @@ for line in sys.stdin:
             state.lock().unwrap().result.as_deref(),
             Some("Large task received.")
         );
+    }
+
+    #[tokio::test]
+    async fn worker_process_wait_clears_group_after_reaping() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("child.pid");
+        let mut command = Command::new("/bin/sh");
+        command
+            .args([
+                "-c",
+                &format!(
+                    "sleep 60 </dev/null >/dev/null 2>&1 & echo $! > \"{}\"; exit 0",
+                    pid_file.display()
+                ),
+            ])
+            .process_group(0);
+        let mut process = WorkerProcess::spawn(command).unwrap();
+        assert!(process.group.is_some());
+        let status = process
+            .wait_with_timeout(Duration::from_secs(5))
+            .await
+            .expect("process should exit within timeout")
+            .expect("wait should succeed");
+        assert!(status.success());
+        assert!(
+            process.group.is_none(),
+            "reaped WorkerProcess must clear process group to avoid PID-reuse SIGKILL on drop"
+        );
+        #[cfg(unix)]
+        {
+            let grandchild_pid: i32 = std::fs::read_to_string(&pid_file)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            // Wait briefly for the kernel to finish tearing down the SIGKILLed descendant.
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                if unsafe { libc::kill(grandchild_pid, 0) } == -1 {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "surviving descendant {grandchild_pid} must be killed before reaping leader"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
     }
 }
