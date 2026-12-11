@@ -177,6 +177,7 @@ fn describe(call: &Call) -> String {
 
 pub(super) fn view(job: u64, asker: &Asker, title: &str, call: &Call) -> AskView {
     AskView {
+        changes: Vec::new(),
         command: None,
         id: crate::yolo::request_id(job),
         token: String::new(),

@@ -75,6 +75,9 @@ actions! {
     PaletteSearch(String)=>Target::Runtime(Operation::SearchThreads),
     PaletteMore=>Target::Runtime(Operation::MoreThreads),
     LoadOlder(String)=>Target::Runtime(Operation::LoadOlder),
+    // A replica asks the session host for a thread's last items, or with an item
+    // (turn, id) for the page before it. The host answers that connection alone.
+    ReadItems(String,Option<(String,String)>)=>Target::Host,
     SearchThreads(String)=>Target::Runtime(Operation::SearchThreads),
     MoreThreads=>Target::Runtime(Operation::MoreThreads),
     ExecuteCommand(Option<String>)=>Target::Runtime(Operation::ExecuteCommand),
@@ -188,6 +191,11 @@ impl Store {
             | Action::LinkedShellGrant(..) => {
                 return Err(io::Error::other(
                     "Workers and handoffs start through the OX session host.",
+                ));
+            }
+            Action::ReadItems(..) => {
+                return Err(io::Error::other(
+                    "Only the OX session host sends a thread's items.",
                 ));
             }
             Action::MoveSession(_)

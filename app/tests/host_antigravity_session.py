@@ -86,7 +86,7 @@ def scope(root, runtime):
 
 def snapshot(client, route):
     client.open(route)
-    return client.until(lambda frame: frame["type"] == "snapshot")["scopes"][0]
+    return client.with_transcripts(client.until(lambda frame: frame["type"] == "snapshot")["scopes"][0])
 
 
 def ready(client, route):

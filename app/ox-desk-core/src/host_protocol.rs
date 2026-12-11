@@ -9,25 +9,23 @@ use serde_json::Value;
 use std::{collections::BTreeMap, path::PathBuf};
 
 pub mod route_sets;
+pub mod slim;
 mod workspace_png;
 mod workspace_read;
+pub use slim::{SLIM_ITEMS_VERSION, TAIL_ITEMS};
 pub use workspace_png::WorkspacePng;
 pub use workspace_read::read_workspace_file;
 
 pub const IDLE_UPDATE: &str = "idle_update";
 pub const LOCAL_OPENCODE_AVAILABLE: &str = "local_opencode_available";
 pub const ROUTINE_INTERVAL_VERSION: u32 = 5;
-/// From this version a client applies `AppendTarget::{Plan, File, Thinking}` and
-/// preserves existing turn reviews when `Change::TimelineState` omits `"reviews"`.
-pub const COMPACT_TIMELINE_DELTAS_VERSION: u32 = 6;
 /// From this version a host ends a successful scoped `Subscribe { after }` replay with
 /// an empty `Server::Delta` at its current cursor, so a resuming client always gets a
 /// first frame: deltas when the host replayed, a `Server::Snapshot` when it could not.
-/// A client sends `after` for a scope only on this version or later.
 pub const SUBSCRIBE_RESUME_VERSION: u32 = 7;
 /// From this version the hello and a project directory send their routes as
-/// [`route_sets::GroupedRoutes`]. Every phone, desktop and host updates together,
-/// so it is also the oldest version a peer accepts.
+/// [`route_sets::GroupedRoutes`]. Every phone, desktop and host updates together;
+/// the oldest version a peer accepts is now [`MIN_VERSION`].
 pub const COMPACT_ROUTES_VERSION: u32 = 8;
 /// From this version a host answers `Client::FleetSummary`. A client needs a host of at
 /// least this version for its fleet card; against an older one it says which side to
@@ -35,14 +33,15 @@ pub const COMPACT_ROUTES_VERSION: u32 = 8;
 pub const FLEET_SUMMARY_VERSION: u32 = 9;
 /// From this version the host can advertise and open bundled Oxa routes.
 pub const OXA_VERSION: u32 = 10;
-pub const VERSION: u32 = OXA_VERSION;
-pub const MIN_VERSION: u32 = COMPACT_ROUTES_VERSION;
+/// Version 11 sends each timeline item's content once ([`slim`]), no transcripts in a
+/// snapshot, and the last [`TAIL_ITEMS`] items of a thread a client asks for with
+/// `Action::ReadItems`. Clients and hosts update together: an older peer is refused
+/// with [`version_mismatch`].
+pub const VERSION: u32 = SLIM_ITEMS_VERSION;
+pub const MIN_VERSION: u32 = SLIM_ITEMS_VERSION;
 /// The first protocol version. The version gates below count from it.
 pub const FIRST_VERSION: u32 = 1;
 const ANTIGRAVITY_VERSION: u32 = 2;
-/// From this version a client applies a suffix to a command's output and a page
-/// of earlier items. An older client is sent the whole item or timeline instead.
-pub const INCREMENTAL_TIMELINE_VERSION: u32 = 4;
 
 /// The hello advertises a maximum. Clients check the selected version against
 /// their own floor before sending any actions. Features are capability gated.
@@ -1043,6 +1042,9 @@ pub struct ScopeState {
     pub capabilities: Vec<String>,
     pub sessions: Vec<SessionView>,
     pub asks: Vec<AskView>,
+    /// Every loaded thread. In a snapshot each one carries its detail without its
+    /// reviews and no items: `hidden` counts them, and a client asks for the threads
+    /// it shows with `Action::ReadItems`.
     pub transcripts: BTreeMap<String, Timeline>,
     pub detail: Value,
     /// What the host's copy was last compared with. Never sent.
@@ -1073,6 +1075,37 @@ pub enum LiveActivityStatus {
 }
 
 impl ScopeState {
+    /// This scope as a snapshot sends it: each thread's state, which its row shows
+    /// (running, error, unread), but not its items or reviews.
+    pub fn without_items(&self) -> Self {
+        let transcripts = self
+            .transcripts
+            .iter()
+            .map(|(thread, timeline)| {
+                let mut detail = timeline.detail.clone();
+                if let Some(map) = detail.as_object_mut() {
+                    map.remove("reviews");
+                }
+                let timeline = Timeline {
+                    items: Vec::new(),
+                    detail,
+                    hidden: timeline.hidden + timeline.items.len(),
+                    synced: Default::default(),
+                };
+                (thread.clone(), timeline)
+            })
+            .collect();
+        Self {
+            scope: self.scope.clone(),
+            connection: self.connection.clone(),
+            capabilities: self.capabilities.clone(),
+            sessions: self.sessions.clone(),
+            asks: self.asks.clone(),
+            transcripts,
+            detail: self.detail.clone(),
+            synced: self.synced,
+        }
+    }
     pub fn live_activity_status(&self, thread: &str) -> LiveActivityStatus {
         if self.connection != "ready" {
             return LiveActivityStatus::Unknown;
@@ -1164,12 +1197,27 @@ pub struct AskView {
     /// every approval that is not the stock two-decision form.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lock_screen: Option<LockScreenDecisions>,
+    /// The file changes the request would apply, from the item it names, so a
+    /// client that was not sent that thread's items can show them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changes: Vec<AskChange>,
+}
+/// One file of the changes an approval request would apply.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct AskChange {
+    pub path: String,
+    pub diff: String,
 }
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Timeline {
     pub items: Vec<TimelineItem>,
     pub detail: Value,
+    /// How many items the host holds before `items`. A client fetches them a page at
+    /// a time with `Action::ReadItems`. Always zero in the host's own copy.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub hidden: usize,
     /// What the host's copy was last compared with. Never sent.
     #[serde(skip)]
     #[cfg_attr(feature = "schema", schemars(skip))]
@@ -1235,7 +1283,14 @@ pub enum Change {
         thread: String,
         timeline: Timeline,
     },
+    /// Items the client has not been sent, in order after everything it holds.
     Items {
+        thread: String,
+        items: Vec<TimelineItem>,
+    },
+    /// New content for items the host sent before. A client that does not hold one
+    /// (it lies before the tail the client was sent) ignores it.
+    Revised {
         thread: String,
         items: Vec<TimelineItem>,
     },
@@ -1249,10 +1304,18 @@ pub enum Change {
         #[serde(default, skip_serializing_if = "AppendTarget::is_reply")]
         target: AppendTarget,
     },
-    /// Items that come before everything the client has for this thread, oldest first.
+    /// Items the host just put in front of all it holds for this thread, oldest
+    /// first. Only a client that holds the thread from its first item applies them.
     Earlier {
         thread: String,
         items: Vec<TimelineItem>,
+    },
+    /// Sent to one client in answer to `Action::ReadItems` with an item: the page of
+    /// items before it, oldest first, and how many the host still holds before those.
+    Older {
+        thread: String,
+        items: Vec<TimelineItem>,
+        hidden: usize,
     },
     TimelineState {
         thread: String,
@@ -1290,130 +1353,8 @@ impl AppendTarget {
         *self == Self::Reply
     }
 }
-
-/// The lowest protocol version a client must negotiate to apply `changes` as-is.
-pub fn min_version_for_changes(changes: &[Change]) -> u32 {
-    let mut min = FIRST_VERSION;
-    for change in changes {
-        let needed = match change {
-            Change::Earlier { .. }
-            | Change::Append {
-                target: AppendTarget::Output,
-                ..
-            } => INCREMENTAL_TIMELINE_VERSION,
-            Change::Append {
-                target: AppendTarget::Plan | AppendTarget::File | AppendTarget::Thinking,
-                ..
-            } => COMPACT_TIMELINE_DELTAS_VERSION,
-            Change::TimelineState { detail, .. }
-                if detail
-                    .as_object()
-                    .is_some_and(|map| !map.contains_key("reviews")) =>
-            {
-                COMPACT_TIMELINE_DELTAS_VERSION
-            }
-            _ => FIRST_VERSION,
-        };
-        min = min.max(needed);
-    }
-    min
-}
-
-/// Whether a client has to speak [`INCREMENTAL_TIMELINE_VERSION`] to apply these.
-pub fn needs_incremental_timeline(changes: &[Change]) -> bool {
-    min_version_for_changes(changes) >= INCREMENTAL_TIMELINE_VERSION
-}
-
-/// The same changes for a client that negotiated `version`: each change it
-/// cannot apply becomes the whole item, whole timeline, or full `TimelineState`
-/// (with `"reviews"` restored), read from `state` as it stands after those
-/// changes. `None` when every change is already one `version` understands.
-pub fn changes_for_version(
-    changes: &[Change],
-    state: &ScopeState,
-    version: u32,
-) -> Option<Vec<Change>> {
-    if version >= min_version_for_changes(changes) {
-        return None;
-    }
-    let timeline = |thread: &str| state.transcripts.get(thread);
-    let mut whole = Vec::<&str>::new();
-    let mut out = Vec::with_capacity(changes.len());
-    for change in changes {
-        match change {
-            Change::Earlier { thread, .. } if version < INCREMENTAL_TIMELINE_VERSION => {
-                if let Some(timeline) = timeline(thread) {
-                    whole.push(thread);
-                    out.push(Change::Transcript {
-                        thread: thread.clone(),
-                        timeline: timeline.clone(),
-                    });
-                }
-            }
-            Change::Append {
-                thread,
-                turn,
-                id,
-                target,
-                ..
-            } if (*target == AppendTarget::Output && version < INCREMENTAL_TIMELINE_VERSION)
-                || (matches!(
-                    target,
-                    AppendTarget::Plan | AppendTarget::File | AppendTarget::Thinking
-                ) && version < COMPACT_TIMELINE_DELTAS_VERSION) =>
-            {
-                if let Some(item) = timeline(thread).and_then(|timeline| {
-                    timeline
-                        .items
-                        .iter()
-                        .rfind(|item| item.turn == *turn && item.id == *id)
-                }) {
-                    out.push(Change::Items {
-                        thread: thread.clone(),
-                        items: vec![item.clone()],
-                    });
-                }
-            }
-            Change::TimelineState { thread, detail }
-                if version < COMPACT_TIMELINE_DELTAS_VERSION
-                    && detail
-                        .as_object()
-                        .is_some_and(|map| !map.contains_key("reviews")) =>
-            {
-                let mut full = detail.clone();
-                if let (Some(target), Some(reviews)) = (
-                    full.as_object_mut(),
-                    timeline(thread).and_then(|t| t.detail.get("reviews")),
-                ) {
-                    target.insert("reviews".into(), reviews.clone());
-                }
-                out.push(Change::TimelineState {
-                    thread: thread.clone(),
-                    detail: full,
-                });
-            }
-            other => out.push(other.clone()),
-        }
-    }
-    // The whole timeline already holds what the same batch says about its thread.
-    out.retain(|change| match change {
-        Change::Items { thread, .. } | Change::Append { thread, .. } => {
-            !whole.contains(&thread.as_str())
-        }
-        _ => true,
-    });
-    Some(out)
-}
-
-/// The same changes for a client that negotiated a version before
-/// [`INCREMENTAL_TIMELINE_VERSION`]: each change it cannot apply becomes the whole
-/// item or timeline, read from `state` as it stands after those changes.
-/// `None` when every change is already one it understands.
-pub fn changes_before_incremental_timeline(
-    changes: &[Change],
-    state: &ScopeState,
-) -> Option<Vec<Change>> {
-    changes_for_version(changes, state, INCREMENTAL_TIMELINE_VERSION - 1)
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// The approval an alert answers: the host's request id and the exact decision
@@ -1986,6 +1927,7 @@ mod project_discovery_tests {
     #[test]
     fn an_ask_lock_screen_pair_is_omitted_when_absent_and_read_when_present() {
         let view = AskView {
+            changes: Vec::new(),
             command: None,
             id: RequestId::Number(1),
             token: "t".into(),

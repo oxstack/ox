@@ -62,16 +62,7 @@ impl Draft {
     /// its attachments. A pasted image has no identity the transcript echoes, so two
     /// different pastes look alike (`None`).
     pub(super) fn signature(&self) -> (String, Vec<Option<String>>) {
-        let images = self
-            .images
-            .iter()
-            .map(|i| match i {
-                crate::mentions::ImageInput::File(p) => Some(p.to_string_lossy().into_owned()),
-                crate::mentions::ImageInput::Clipboard(..)
-                | crate::mentions::ImageInput::Document { .. } => None,
-            })
-            .collect();
-        (self.text.trim().to_owned(), images)
+        signature(&self.text, &self.images)
     }
     pub(super) fn restore_before(mut self, newer: &mut Draft) {
         if !self.text.is_empty() && !newer.text.is_empty() {
@@ -1373,6 +1364,22 @@ impl Store {
         self.drafts.insert(s.owner.clone(), draft);
         self.authorize_send(s)
     }
+}
+
+/// [`Draft::signature`] of a draft with this text and these images.
+pub(super) fn signature(
+    text: &str,
+    images: &[crate::mentions::ImageInput],
+) -> (String, Vec<Option<String>>) {
+    let images = images
+        .iter()
+        .map(|i| match i {
+            crate::mentions::ImageInput::File(p) => Some(p.to_string_lossy().into_owned()),
+            crate::mentions::ImageInput::Clipboard(..)
+            | crate::mentions::ImageInput::Document { .. } => None,
+        })
+        .collect();
+    (text.trim().to_owned(), images)
 }
 
 #[cfg(test)]

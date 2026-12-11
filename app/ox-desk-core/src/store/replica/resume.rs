@@ -67,7 +67,7 @@ impl Store {
 
     /// This connection subscribed with `after`, and `resubscribe` asks the same
     /// connection for a snapshot instead.
-    pub(super) fn set_resume(&mut self, after: Option<Cursor>, resubscribe: Resubscribe) {
+    pub(in crate::store) fn set_resume(&mut self, after: Option<Cursor>, resubscribe: Resubscribe) {
         let resume = &mut self.remote_mut().resume;
         resume.after = after;
         resume.resubscribe = Some(resubscribe);
@@ -234,10 +234,16 @@ impl Store {
             && self.catalog_row(&id).is_some()
         {
             match self.forward(Action::SelectThread(id.clone())) {
-                Ok(()) => self.select_replica(&id),
+                Ok(()) => {
+                    self.mark_loading(&id);
+                    self.changed.transcript(&id);
+                }
                 Err(error) => self.notice = Some(error.to_string()),
             }
         }
+        // Nor do replies to `ReadItems`: ask again for the open thread's items unless
+        // they came, and let page requests be made again.
+        self.resumed();
         if let Some(drafts) = self.take_replica_drafts() {
             self.restore_replica_drafts(drafts);
         }
@@ -459,7 +465,7 @@ mod tests {
         store.recover_from(&mut previous);
         assert!(matches!(
             sent.lock().unwrap().as_slice(),
-            [Action::SelectThread(id)] if id == "t"
+            [Action::SelectThread(id), Action::ReadItems(read, None)] if id == "t" && read == "t"
         ));
         assert_eq!(store.selected(), Some("t"));
     }

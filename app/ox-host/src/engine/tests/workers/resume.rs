@@ -558,3 +558,59 @@ fn a_gap_whose_replay_outweighs_the_snapshot_gets_the_snapshot_but_push_still_ge
     assert_eq!(received.len(), 21);
     assert!(received.iter().all(|(kind, _)| kind == "delta"));
 }
+
+#[test]
+fn a_client_with_an_open_thread_takes_a_replay_just_over_the_check_size() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut engine, scope) = engine_with_lead(root.path());
+    // The thread a client shows: a snapshot carries none of its items, so after one
+    // the client reads its tail again.
+    let items = (0..150)
+        .map(|n| wire::TimelineItem {
+            turn: "turn".into(),
+            id: format!("reply-{n}"),
+            role: "assistant".into(),
+            text: format!("{n} {}", "word ".repeat(200)),
+            revision: 1,
+            detail: json!({}),
+        })
+        .collect();
+    engine
+        .running
+        .get_mut(&scope)
+        .unwrap()
+        .state
+        .transcripts
+        .insert(
+            "lead".into(),
+            wire::Timeline {
+                items,
+                detail: json!({}),
+                ..Default::default()
+            },
+        );
+    let before = engine.replay.cursor.clone();
+    let mut ask = ask_view(7, "lead");
+    ask.detail = "x".repeat(16 * 1024);
+    for _ in 0..5 {
+        engine
+            .broadcast(
+                &scope,
+                vec![Change::Asks {
+                    asks: vec![ask.clone()],
+                }],
+            )
+            .unwrap();
+    }
+    let snapshot = engine
+        .snapshot_packet(Some(&scope), wire::VERSION)
+        .unwrap()
+        .unwrap();
+    let frames = connect(&mut engine, 1, &scope, Some(before));
+    let received = kinds(&frames);
+    // The replay is over the check size and bigger than the snapshot alone, but not
+    // than the snapshot and the tail read after it.
+    assert!(snapshot.len() < 5 * 16 * 1024);
+    assert_eq!(received.len(), 6, "{received:?}");
+    assert!(received.iter().all(|(kind, _)| kind == "delta"));
+}

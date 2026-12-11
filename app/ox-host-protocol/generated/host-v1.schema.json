@@ -202,6 +202,41 @@
         {
           "additionalProperties": false,
           "properties": {
+            "read_items": {
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "type": "string"
+                },
+                {
+                  "maxItems": 2,
+                  "minItems": 2,
+                  "prefixItems": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "string"
+                    }
+                  ],
+                  "type": [
+                    "array",
+                    "null"
+                  ]
+                }
+              ],
+              "type": "array"
+            }
+          },
+          "required": [
+            "read_items"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
             "search_threads": {
               "type": "string"
             }
@@ -795,8 +830,31 @@
       ],
       "type": "object"
     },
+    "AskChange": {
+      "description": "One file of the changes an approval request would apply.",
+      "properties": {
+        "diff": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "diff"
+      ],
+      "type": "object"
+    },
     "AskView": {
       "properties": {
+        "changes": {
+          "description": "The file changes the request would apply, from the item it names, so a\nclient that was not sent that thread's items can show them.",
+          "items": {
+            "$ref": "#/$defs/AskChange"
+          },
+          "type": "array"
+        },
         "choice_details": {
           "items": {
             "type": [
@@ -1054,6 +1112,7 @@
           "type": "object"
         },
         {
+          "description": "Items the client has not been sent, in order after everything it holds.",
           "properties": {
             "items": {
               "items": {
@@ -1063,6 +1122,30 @@
             },
             "kind": {
               "const": "items",
+              "type": "string"
+            },
+            "thread": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "thread",
+            "items"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "New content for items the host sent before. A client that does not hold one\n(it lies before the tail the client was sent) ignores it.",
+          "properties": {
+            "items": {
+              "items": {
+                "$ref": "#/$defs/TimelineItem"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "const": "revised",
               "type": "string"
             },
             "thread": {
@@ -1115,7 +1198,7 @@
           "type": "object"
         },
         {
-          "description": "Items that come before everything the client has for this thread, oldest first.",
+          "description": "Items the host just put in front of all it holds for this thread, oldest\nfirst. Only a client that holds the thread from its first item applies them.",
           "properties": {
             "items": {
               "items": {
@@ -1135,6 +1218,36 @@
             "kind",
             "thread",
             "items"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Sent to one client in answer to `Action::ReadItems` with an item: the page of\nitems before it, oldest first, and how many the host still holds before those.",
+          "properties": {
+            "hidden": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "items": {
+              "items": {
+                "$ref": "#/$defs/TimelineItem"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "const": "older",
+              "type": "string"
+            },
+            "thread": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "thread",
+            "items",
+            "hidden"
           ],
           "type": "object"
         },
@@ -4690,6 +4803,7 @@
           "additionalProperties": {
             "$ref": "#/$defs/Timeline"
           },
+          "description": "Every loaded thread. In a snapshot each one carries its detail without its\nreviews and no items: `hidden` counts them, and a client asks for the threads\nit shows with `Action::ReadItems`.",
           "type": "object"
         }
       },
@@ -5669,6 +5783,12 @@
     "Timeline": {
       "properties": {
         "detail": true,
+        "hidden": {
+          "description": "How many items the host holds before `items`. A client fetches them a page at\na time with `Action::ReadItems`. Always zero in the host's own copy.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
         "items": {
           "items": {
             "$ref": "#/$defs/TimelineItem"

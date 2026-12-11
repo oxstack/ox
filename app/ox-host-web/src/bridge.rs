@@ -514,6 +514,7 @@ impl Access {
                     | Action::NativeCommand(..)
                     | Action::ModelOptions(..)
                     | Action::LoadOlder(_)
+                    | Action::ReadItems(..)
                     | Action::MoreThreads
                     | Action::Stop(_)
                     | Action::EndSession(_)
@@ -724,7 +725,6 @@ mod tests {
 
     #[test]
     fn the_bridge_reads_subscription_routes_from_a_grouped_hello() {
-        use ox_desk_core::host_protocol::COMPACT_ROUTES_VERSION;
         use ox_desk_core::runtime::Billing;
         let dir = tempfile::tempdir().unwrap();
         std::fs::set_permissions(
@@ -756,7 +756,7 @@ mod tests {
             billing: Billing::Api(format!("provider/model-{i}")),
         }));
         let hello = serde_json::to_value(Server::Hello {
-            version: COMPACT_ROUTES_VERSION,
+            version: VERSION,
             projects: vec!["/approved".into()],
             routes: routes.clone(),
             capabilities: vec![],
@@ -765,12 +765,7 @@ mod tests {
         .unwrap();
         assert_eq!(hello["routes"]["aliases"].as_array().unwrap().len(), 1);
         let mut a = Access::default();
-        assert!(a.permit(
-            &app,
-            &Client::Hello {
-                version: COMPACT_ROUTES_VERSION
-            }
-        ));
+        assert!(a.permit(&app, &Client::Hello { version: VERSION }));
         a.host(&app, &serde_json::to_vec(&hello).unwrap()).unwrap();
         assert!(a.ready);
         assert_eq!(a.routes, routes.into_iter().collect());

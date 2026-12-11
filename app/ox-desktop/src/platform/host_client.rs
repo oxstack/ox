@@ -1386,6 +1386,7 @@ mod process_monitor_tests {
         lock_screen: Option<ox_desk_core::asks::LockScreenDecisions>,
     ) -> ox_desk_core::host_protocol::AskView {
         ox_desk_core::host_protocol::AskView {
+            changes: Vec::new(),
             command: None,
             id: ox_desk_core::runtime::RequestId::Number(7),
             token: live_token(),
@@ -1701,6 +1702,33 @@ mod process_monitor_tests {
             ));
             peer.join().unwrap();
         }
+    }
+
+    #[test]
+    fn a_host_from_before_the_slim_timeline_is_named_for_restart() {
+        let (client, mut host) = UnixStream::pair().unwrap();
+        let old = ox_desk_core::host_protocol::SLIM_ITEMS_VERSION - 1;
+        let peer = thread::spawn(move || {
+            let mut line = String::new();
+            BufReader::new(host.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            writeln!(
+                host,
+                "{}",
+                serde_json::json!({"type":"hello","version":old,"routes":{"aliases":[],"runtimes":[]},"projects":[],"capabilities":[]})
+            )
+            .unwrap();
+        });
+        let Err(error) = handshake_stream(client, None) else {
+            panic!("an older host was accepted");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        assert_eq!(
+            error.to_string(),
+            ox_desk_core::host_protocol::version_mismatch(old, VERSION)
+        );
+        peer.join().unwrap();
     }
 
     #[test]

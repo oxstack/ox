@@ -26,6 +26,10 @@ pub struct Remote {
     tokens: HashMap<RequestId, String>,
     /// In-flight ask answers keyed by ask `RequestId`, storing `(ask_token, receipt_id)`.
     answering_asks: HashMap<RequestId, (String, String)>,
+    /// The file changes each ask would apply, as the host sent them.
+    pub(super) ask_changes: HashMap<RequestId, Vec<crate::host_protocol::AskChange>>,
+    /// Page requests in flight, by request ID, to the thread they page.
+    paging: HashMap<String, String>,
     pub(super) routes: HashMap<String, Route>,
     pub(super) access: HashMap<String, Access>,
     /// The mode a saved session will resume in, published by the host before
@@ -72,6 +76,8 @@ struct PendingInput {
     owner: Option<String>,
     draft: Option<compose::Draft>,
     seen: usize,
+    /// The last item of the owner's transcript when it was sent.
+    after: Option<crate::transcript::ItemKey>,
     acknowledged: bool,
 }
 
@@ -83,6 +89,7 @@ struct Unconfirmed {
     text: String,
     images: Vec<crate::mentions::ImageInput>,
     seen: usize,
+    after: Option<crate::transcript::ItemKey>,
 }
 
 impl Unconfirmed {
@@ -145,6 +152,8 @@ impl Store {
             caps: HashMap::new(),
             tokens: HashMap::new(),
             answering_asks: HashMap::new(),
+            ask_changes: HashMap::new(),
+            paging: HashMap::new(),
             routes: HashMap::new(),
             access: HashMap::new(),
             resume_access: HashMap::new(),
@@ -386,19 +395,19 @@ impl Store {
         } else {
             None
         };
-        let seen = draft
-            .as_ref()
-            .zip(owner.as_deref().and_then(|o| self.transcripts.get(o)))
-            .map_or(0, |(d, t)| {
-                let (text, attachments) = d.signature();
-                t.user_messages(&text, &attachments)
-            });
+        let held = owner.as_deref().and_then(|o| self.transcripts.get(o));
+        let seen = draft.as_ref().zip(held).map_or(0, |(d, t)| {
+            let (text, attachments) = d.signature();
+            t.user_messages(&text, &attachments)
+        });
+        let after = held.and_then(Transcript::last_key);
         self.remote_mut().pending.insert(
             id.clone(),
             PendingInput {
                 owner,
                 draft,
                 seen,
+                after,
                 acknowledged: false,
             },
         );
@@ -503,7 +512,151 @@ impl Store {
                 t.loading = true;
             }
         }
+        self.read_items(id);
         self.changed.transcript(id);
+    }
+    /// Ask the host for the thread's last items, unless they came already. The host
+    /// sends a thread's timeline to everyone only when it loads or replaces it.
+    fn read_items(&mut self, id: &str) {
+        if self.transcripts.get(id).is_some_and(|t| t.host_based) {
+            return;
+        }
+        // A thread whose state came without its items shows as loading until they do.
+        self.transcripts.entry(id.to_owned()).or_default().loading = true;
+        self.changed.transcript(id);
+        if let Err(error) = self.forward(Action::ReadItems(id.to_owned(), None)) {
+            self.notice = Some(error.to_string());
+            self.changed.mark(Changed::NOTICE);
+        }
+    }
+    /// Put a page of older items in front of a thread's. A user message on it was
+    /// sent before any send this client still waits on, so it is not that send
+    /// arriving: each waiting send counts it among the copies it saw at send time.
+    fn prepend_older(&mut self, thread: &str, items: Vec<TimelineItem>) -> io::Result<()> {
+        let owner = Some(thread.to_owned());
+        let remote = self.remote();
+        let signatures: Vec<_> = remote
+            .into_iter()
+            .flat_map(|r| {
+                let waiting = r
+                    .unconfirmed
+                    .iter()
+                    .filter(|u| u.owner == owner)
+                    .map(|u| compose::signature(&u.text, &u.images));
+                let sending = r
+                    .pending
+                    .values()
+                    .filter(|p| p.owner == owner)
+                    .filter_map(|p| p.draft.as_ref().map(compose::Draft::signature));
+                waiting.chain(sending).collect::<Vec<_>>()
+            })
+            .collect();
+        let Some(t) = self.transcripts.get_mut(thread) else {
+            return Ok(());
+        };
+        let count = |t: &Transcript| -> Vec<usize> {
+            signatures
+                .iter()
+                .map(|(text, attachments)| t.user_messages(text, attachments))
+                .collect()
+        };
+        let before = count(t);
+        prepend_items(t, items)?;
+        let mut added = count(t).into_iter().zip(before).map(|(a, b)| a - b);
+        let remote = self.remote_mut();
+        for u in remote.unconfirmed.iter_mut().filter(|u| u.owner == owner) {
+            u.seen += added.next().unwrap_or_default();
+        }
+        for p in remote.pending.values_mut().filter(|p| p.owner == owner) {
+            if p.draft.is_some() {
+                p.seen += added.next().unwrap_or_default();
+            }
+        }
+        Ok(())
+    }
+    /// A new connection resumed this replica's subscription without a snapshot. Requests
+    /// for items sent on the old connection get no answer: ask again for the open
+    /// thread's items, and let page requests be made again.
+    pub fn resumed(&mut self) {
+        if self.remote().is_none() {
+            return;
+        }
+        let paging: Vec<_> = self
+            .remote_mut()
+            .paging
+            .drain()
+            .map(|(_, thread)| thread)
+            .collect();
+        for thread in paging {
+            if let Some(t) = self.transcripts.get_mut(&thread) {
+                t.host_paging = false;
+                self.changed.transcript(&thread);
+            }
+        }
+        if let Some(id) = self.selected.clone()
+            && !self.transcripts.get(&id).is_some_and(|t| t.host_based)
+        {
+            self.read_items(&id);
+        }
+    }
+    /// The host answered a page request: with the page, which came before this, or
+    /// without one (it no longer holds the thread's items, or refused). Either way
+    /// the next request may ask again.
+    fn page_answered(&mut self, request: &str) {
+        let Some(thread) = self.remote_mut().paging.remove(request) else {
+            return;
+        };
+        if let Some(t) = self.transcripts.get_mut(&thread)
+            && t.host_paging
+        {
+            t.host_paging = false;
+            self.changed.transcript(&thread);
+        }
+    }
+    /// A thread's state from the host. A thread whose items have not come keeps no
+    /// history, and the one on screen keeps waiting for them.
+    fn apply_thread_state(&mut self, thread: &str, detail: Value) {
+        let waiting = self.selected.as_deref() == Some(thread);
+        let t = self.transcripts.entry(thread.to_owned()).or_default();
+        apply_meta(t, detail);
+        if !t.host_based {
+            // Not ready to show or send to until its items come.
+            t.ready = false;
+            t.verified = false;
+            t.loading |= waiting;
+        }
+        self.changed.transcript(thread);
+    }
+    /// The thread's transcript, once the host sent its timeline.
+    fn based(&mut self, thread: &str) -> Option<&mut Transcript> {
+        self.transcripts.get_mut(thread).filter(|t| t.host_based)
+    }
+    /// Ask the host for the page before the first item held, when it has items
+    /// this replica was not sent. `false` when the runtime has to load them.
+    pub(super) fn read_older_items(&mut self, id: &str) -> io::Result<bool> {
+        let Some(t) = self.transcripts.get_mut(id).filter(|t| t.host_hidden > 0) else {
+            return Ok(false);
+        };
+        if t.host_paging {
+            return Ok(true);
+        }
+        let before = t
+            .first_key()
+            .map(|key| (key.turn.clone(), key.item.clone()));
+        t.host_paging = true;
+        match self.forward_id(Action::ReadItems(id.to_owned(), before)) {
+            Ok(request) => {
+                self.remote_mut().paging.insert(request, id.to_owned());
+                Ok(true)
+            }
+            Err(error) => {
+                // Nothing was sent: the next request asks again.
+                if let Some(t) = self.transcripts.get_mut(id) {
+                    t.host_paging = false;
+                }
+                Err(error)
+            }
+        }
     }
     pub(crate) fn dispatch_remote(&mut self, action: Action) -> io::Result<Effect> {
         match action {
@@ -594,6 +747,8 @@ impl Store {
             }
             Action::DismissNotice => self.dismiss_notice(),
             Action::DismissError(id) => self.dismiss_error(&id),
+            // Items the host holds come from it; only the rest from the runtime.
+            Action::LoadOlder(ref id) if self.read_older_items(id)? => {}
             Action::InjectHandoff(..) => {
                 let id = self.forward_id(action)?;
                 self.remote_mut().await_new = Some(id);
@@ -726,6 +881,7 @@ impl Store {
                 self.reconcile_unconfirmed();
             }
             Server::Ack { id } => {
+                self.page_answered(&id);
                 if let Some(thread) = self.remote_mut().unconfirmed_options.remove(&id) {
                     self.changed.transcript(&thread);
                 }
@@ -748,6 +904,9 @@ impl Store {
                 }
             }
             Server::Error { id, message } => {
+                if let Some(id) = &id {
+                    self.page_answered(id);
+                }
                 let error_id = id.clone();
                 if let Some(ref error_id) = error_id {
                     let remote = self.remote_mut();
@@ -835,6 +994,7 @@ impl Store {
                 text,
                 images,
                 seen: input.seen,
+                after: input.after,
             });
             restored_pending = true;
         }
@@ -879,11 +1039,22 @@ impl Store {
             // A pasted image cannot be told from another one of the same kind in the
             // transcript: that is not proof this message arrived, so it stays.
             let (text, attachments) = draft.signature();
-            let delivered = attachments.iter().all(Option::is_some)
-                && u.owner
-                    .as_deref()
-                    .and_then(|o| self.transcripts.get(o))
-                    .is_some_and(|t| t.is_ready() && t.user_messages(&text, &attachments) > u.seen);
+            let delivered =
+                attachments.iter().all(Option::is_some)
+                    && u.owner
+                        .as_deref()
+                        .and_then(|o| self.transcripts.get(o))
+                        .is_some_and(|t| {
+                            // Only a copy after the last item held at send time is this
+                            // send arriving; the count is for a thread that held nothing.
+                            t.is_ready()
+                                && match u.after.as_ref().and_then(|mark| {
+                                    t.user_messages_after(mark, &text, &attachments)
+                                }) {
+                                    Some(after) => after > 0,
+                                    None => t.user_messages(&text, &attachments) > u.seen,
+                                }
+                        });
             if delivered {
                 self.drafts.remove(&u.owner);
                 self.notice = None;
@@ -939,8 +1110,20 @@ impl Store {
             self.remote_mut().restore = Some((before.max(kept), None));
         }
         self.apply_change(Change::Asks { asks: s.asks })?;
+        // A host's snapshot carries each thread's state but no items: ask again for
+        // the items of the one on screen. A timeline with items is taken whole.
         for (thread, timeline) in s.transcripts {
-            self.apply_change(Change::Transcript { thread, timeline })?;
+            if timeline.items.is_empty() {
+                self.apply_thread_state(&thread, timeline.detail);
+            } else {
+                self.apply_change(Change::Transcript { thread, timeline })?;
+            }
+        }
+        if let Some(id) = self.selected.clone()
+            && !self.transcripts.get(&id).is_some_and(|t| t.host_based)
+        {
+            self.mark_loading(&id);
+            self.read_items(&id);
         }
         Ok(())
     }
@@ -1049,10 +1232,15 @@ impl Store {
                     self.catalog_revision += 1;
                 }
                 self.remote_mut().tokens.clear();
+                self.remote_mut().ask_changes.clear();
                 self.asks = asks
                     .into_iter()
                     .map(|v| {
-                        self.remote_mut().tokens.insert(v.id.clone(), v.token);
+                        let remote = self.remote_mut();
+                        remote.tokens.insert(v.id.clone(), v.token);
+                        if !v.changes.is_empty() {
+                            remote.ask_changes.insert(v.id.clone(), v.changes);
+                        }
                         let questions = v.questions;
                         let decisions = v
                             .choices
@@ -1100,6 +1288,8 @@ impl Store {
                     apply_item(t, item)?;
                 }
                 t.host_history_replaced(old_len);
+                t.host_based = true;
+                t.host_hidden = timeline.hidden;
                 apply_meta(t, timeline.detail);
                 if old_len > 0 {
                     self.changed.replace_transcript(&thread);
@@ -1107,16 +1297,29 @@ impl Store {
                     self.changed.transcript(&thread);
                 }
             }
+            // A thread's state (running, error, unread) is kept for every thread,
+            // whether or not the host sent its items: its row shows it.
             Change::TimelineState { thread, detail } => {
-                apply_meta(self.transcripts.entry(thread.clone()).or_default(), detail);
-                self.changed.transcript(&thread);
+                self.apply_thread_state(&thread, detail);
             }
             Change::Items { thread, items } => {
-                let t = self.transcripts.entry(thread.clone()).or_default();
-                for item in items {
-                    apply_item(t, item)?;
+                if let Some(t) = self.based(&thread) {
+                    for item in items {
+                        apply_item(t, item)?;
+                    }
+                    self.changed.transcript(&thread);
                 }
-                self.changed.transcript(&thread);
+            }
+            Change::Revised { thread, items } => {
+                if let Some(t) = self.based(&thread) {
+                    for item in items {
+                        // An item this replica lacks lies before the tail it was sent.
+                        if t.host_hidden == 0 || t.holds(&item_key(&item)) {
+                            apply_item(t, item)?;
+                        }
+                    }
+                    self.changed.transcript(&thread);
+                }
             }
             Change::Append {
                 thread,
@@ -1126,14 +1329,42 @@ impl Store {
                 revision,
                 target,
             } => {
-                let t = self.transcripts.entry(thread.clone()).or_default();
-                t.apply_host_append(turn, id, target, text, revision);
-                self.changed.transcript(&thread);
+                if let Some(t) = self.based(&thread) {
+                    let key = crate::transcript::ItemKey {
+                        turn: turn.clone(),
+                        item: id.clone(),
+                    };
+                    if t.host_hidden == 0 || t.holds(&key) {
+                        t.apply_host_append(turn, id, target, text, revision);
+                        self.changed.transcript(&thread);
+                    }
+                }
             }
             Change::Earlier { thread, items } => {
-                let t = self.transcripts.entry(thread.clone()).or_default();
-                prepend_items(t, items)?;
-                self.changed.transcript(&thread);
+                if let Some(t) = self.based(&thread) {
+                    if t.host_hidden == 0 {
+                        self.prepend_older(&thread, items)?;
+                        self.changed.transcript(&thread);
+                    } else {
+                        // They go in front of items this replica was never sent.
+                        let (hidden, older) = (t.host_hidden + items.len(), t.host_older);
+                        t.set_host_older(hidden, older);
+                    }
+                }
+            }
+            Change::Older {
+                thread,
+                items,
+                hidden,
+            } => {
+                if self.based(&thread).is_some() {
+                    self.prepend_older(&thread, items)?;
+                    let t = self.based(&thread).expect("checked above");
+                    let older = t.host_older;
+                    t.set_host_older(hidden, older);
+                    t.host_paging = false;
+                    self.changed.transcript(&thread);
+                }
             }
             Change::Retired { thread } => {
                 self.transcripts.remove(&thread);
@@ -1328,7 +1559,8 @@ pub(super) fn apply_meta(t: &mut Transcript, mut d: Value) {
     t.verified = t.ready;
     t.loading = d["loading"] == true;
     t.error = bits(&d["error"]);
-    t.cursor = (d["older"] == true).then(String::new);
+    let hidden = t.host_hidden;
+    t.set_host_older(hidden, d["older"] == true);
     t.access = bits(&d["access"]);
     match &mut d {
         Value::Object(map) => {
@@ -1356,9 +1588,16 @@ pub(super) fn prepend_items(t: &mut Transcript, items: Vec<TimelineItem>) -> io:
 }
 /// A host timeline item as the transcript holds it: its key, the item, the
 /// output kept beside a tool's item, and the host's revision.
+fn item_key(i: &TimelineItem) -> crate::transcript::ItemKey {
+    crate::transcript::ItemKey {
+        turn: i.turn.clone(),
+        item: i.id.clone(),
+    }
+}
 fn timeline_item(
     mut i: TimelineItem,
 ) -> io::Result<(crate::transcript::ItemKey, Item, Option<String>, u64)> {
+    i.restore_output();
     // The item is owned: move its parts out. A long history carries every tool
     // output here, and copying each tree before reading it doubles that work.
     // Only a tool row keeps its output beside the item. Elsewhere the detail is
@@ -1398,20 +1637,24 @@ pub(super) fn apply_item(t: &mut Transcript, i: TimelineItem) -> io::Result<()> 
 #[cfg(test)]
 pub(crate) mod tests_support {
     use super::*;
+    /// The thread as a client that asked the host for it holds it.
     pub(crate) fn client(state: &ScopeState, thread: &str) -> Transcript {
         let mut t = Transcript::default();
-        let timeline = state.transcripts[thread].clone();
+        let timeline = crate::host_protocol::slim::tail(&state.transcripts[thread]);
         for item in timeline.items {
             apply_item(&mut t, item).unwrap();
         }
+        t.host_based = true;
+        t.host_hidden = timeline.hidden;
         apply_meta(&mut t, timeline.detail);
         t
     }
-    /// Apply timeline changes as `Replica` does.
+    /// Apply timeline changes as they go on the wire, as `Replica` does.
     pub(crate) fn apply(t: &mut Transcript, changes: Vec<Change>) {
-        for change in changes {
+        for mut change in changes {
+            crate::host_protocol::slim::wire(&mut change);
             match change {
-                Change::Items { items, .. } => {
+                Change::Items { items, .. } | Change::Revised { items, .. } => {
                     for item in items {
                         apply_item(t, item).unwrap();
                     }
@@ -1524,6 +1767,7 @@ mod local_command_tests {
         store
             .apply_change(Change::Asks {
                 asks: vec![AskView {
+                    changes: Vec::new(),
                     id: RequestId::Text("ox-yolo-9".into()),
                     token: "t".into(),
                     thread: Some("t".into()),
@@ -1576,6 +1820,7 @@ mod local_command_tests {
             },
         );
         let mut view = AskView {
+            changes: Vec::new(),
             id: id.clone(),
             token: "new-ask".into(),
             thread: Some("t".into()),
@@ -1632,6 +1877,7 @@ mod local_command_tests {
             deny: 1,
         };
         let mut view = AskView {
+            changes: Vec::new(),
             command: None,
             id: RequestId::Number(1),
             token: "t".into(),
@@ -1791,6 +2037,8 @@ mod local_command_tests {
             .start_error_report("Diagnostic prompt".into())
             .unwrap();
         assert!(store.start_error_report("Duplicate".into()).is_err());
+        let (read, _) = received.try_recv().unwrap();
+        assert!(matches!(read, Action::ReadItems(..)));
         let (action, approval) = received.try_recv().unwrap();
         assert!(matches!(action, Action::SendText(None, text) if text == "Diagnostic prompt"));
         assert!(approval.is_none());
@@ -2375,6 +2623,130 @@ mod local_command_tests {
     }
 
     #[test]
+    fn an_older_page_is_not_mistaken_for_an_unconfirmed_send_arriving() {
+        use crate::host_protocol::{Timeline, TimelineItem};
+        let user = |id: &str, text: &str| TimelineItem {
+            turn: id.into(),
+            id: id.into(),
+            role: "user".into(),
+            text: String::new(),
+            detail: serde_json::json!({"UserMessage":{"content":[{"text":text,"path":null}]}}),
+            revision: 1,
+        };
+        // The send never reached the host: the composer holds it again.
+        let mut parked = Store::remote_client(profile(), |_, _| Ok("id".into()));
+        parked.edit(Some("lead"), "Run the tests".into());
+        let mut drafts = parked.take_replica_drafts().unwrap();
+        drafts.unconfirmed.push(Unconfirmed {
+            request: "lost".into(),
+            owner: Some("lead".into()),
+            text: "Run the tests".into(),
+            images: vec![],
+            seen: 0,
+            after: None,
+        });
+        let mut store = Store::remote_client(profile(), |_, _| Ok("id".into()));
+        store.restore_replica_drafts(drafts);
+        let delta = |changes| Server::Delta {
+            cursor: crate::host_protocol::Cursor {
+                epoch: "e".into(),
+                seq: 1,
+            },
+            scope: crate::host_protocol::Scope {
+                project: profile().project,
+                route: profile().route,
+            },
+            changes,
+        };
+        store
+            .apply_host(delta(vec![Change::Transcript {
+                thread: "lead".into(),
+                timeline: Timeline {
+                    items: vec![user("late", "Something else")],
+                    detail: serde_json::json!({"ready":true}),
+                    hidden: 1,
+                    synced: Default::default(),
+                },
+            }]))
+            .unwrap();
+        assert_eq!(store.draft(Some("lead")), "Run the tests");
+        // The same words, sent long before, scroll into view.
+        store
+            .apply_host(delta(vec![Change::Older {
+                thread: "lead".into(),
+                items: vec![user("early", "Run the tests")],
+                hidden: 0,
+            }]))
+            .unwrap();
+        assert_eq!(store.draft(Some("lead")), "Run the tests");
+        // The send arriving now does clear it.
+        store
+            .apply_host(delta(vec![Change::Items {
+                thread: "lead".into(),
+                items: vec![user("now", "Run the tests")],
+            }]))
+            .unwrap();
+        assert_eq!(store.draft(Some("lead")), "");
+    }
+
+    #[test]
+    fn a_send_that_arrived_is_recognised_in_a_shorter_window_after_reconnecting() {
+        use crate::host_protocol::{Timeline, TimelineItem};
+        let user = |id: &str, text: &str| TimelineItem {
+            turn: id.into(),
+            id: id.into(),
+            role: "user".into(),
+            text: String::new(),
+            detail: serde_json::json!({"UserMessage":{"content":[{"text":text,"path":null}]}}),
+            revision: 1,
+        };
+        // Sent after "last" while the client held two earlier copies of the same words.
+        let mut parked = Store::remote_client(profile(), |_, _| Ok("id".into()));
+        parked.edit(Some("lead"), "continue".into());
+        let mut drafts = parked.take_replica_drafts().unwrap();
+        drafts.unconfirmed.push(Unconfirmed {
+            request: "lost".into(),
+            owner: Some("lead".into()),
+            text: "continue".into(),
+            images: vec![],
+            seen: 2,
+            after: Some(crate::transcript::ItemKey {
+                turn: "last".into(),
+                item: "last".into(),
+            }),
+        });
+        let mut store = Store::remote_client(profile(), |_, _| Ok("id".into()));
+        store.restore_replica_drafts(drafts);
+        // The new connection's tail holds one of the earlier copies, the mark, and the send.
+        store
+            .apply_host(Server::Delta {
+                cursor: crate::host_protocol::Cursor {
+                    epoch: "e".into(),
+                    seq: 1,
+                },
+                scope: crate::host_protocol::Scope {
+                    project: profile().project,
+                    route: profile().route,
+                },
+                changes: vec![Change::Transcript {
+                    thread: "lead".into(),
+                    timeline: Timeline {
+                        items: vec![
+                            user("earlier", "continue"),
+                            user("last", "Something else"),
+                            user("sent", "continue"),
+                        ],
+                        detail: serde_json::json!({"ready":true}),
+                        hidden: 40,
+                        synced: Default::default(),
+                    },
+                }],
+            })
+            .unwrap();
+        assert_eq!(store.draft(Some("lead")), "");
+    }
+
+    #[test]
     fn a_parked_composer_restores_new_and_existing_conversation_drafts() {
         let (mut old, _) = counting_replica();
         old.edit(None, "new conversation".into());
@@ -2435,6 +2807,9 @@ mod local_command_tests {
             "",
             "pending, not in the composer"
         );
+        // Selecting the thread asked the host for its items first.
+        let (_, read) = rx.try_recv().expect("the items were asked for");
+        assert!(matches!(read, Action::ReadItems(..)));
         let (id, action) = rx.try_recv().expect("send was queued on the transport");
         assert!(matches!(action, Action::SendImages(..)));
         let mut frame = serde_json::to_vec(&(id, action)).unwrap();
@@ -2876,6 +3251,7 @@ mod local_command_tests {
             route: profile().route,
         };
         let ask_view = |token: &str| crate::host_protocol::AskView {
+            changes: Vec::new(),
             id: ask_id.clone(),
             token: token.into(),
             thread: Some("t00000".into()),

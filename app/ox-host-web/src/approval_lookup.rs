@@ -223,6 +223,7 @@ mod tests {
 
     fn ask(token: &str, thread: Option<&str>) -> AskView {
         AskView {
+            changes: Vec::new(),
             command: None,
             id: RequestId::Text(if thread.is_some() {
                 "request".into()

@@ -204,6 +204,7 @@ impl Engine {
         };
         let lower = Level::Yolo.below_yolo().label(runtime);
         let view = AskView {
+            changes: Vec::new(),
             id: crate::yolo::request_id(job),
             token: String::new(),
             thread,

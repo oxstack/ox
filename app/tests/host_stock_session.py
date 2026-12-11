@@ -15,7 +15,7 @@ from host_fixture import session_host
 
 
 # The session host protocol this harness speaks (`host_protocol::VERSION`).
-PROTOCOL = 8
+PROTOCOL = 11
 
 
 def expand_routes(grouped):
@@ -54,6 +54,40 @@ def assert_refuses_older(path):
     assert reply["type"] == "error" and "Update OX" in reply["message"], reply
 
 
+def restore(item):
+    """The item as the host holds it. On the wire a tool, user or thinking item leaves
+    out the text its detail holds, and a command its output equal to the aggregated
+    output (app/ox-desk-core/src/host_protocol/slim.rs)."""
+    detail = item["detail"]
+    if item["role"] == "tool" and "CommandExecution" in detail["item"]:
+        printed = detail["item"]["CommandExecution"]["aggregated_output"]
+        if "output" not in detail and printed is not None:
+            detail["output"] = printed
+    if item["text"]:
+        return item
+    if item["role"] == "user":
+        parts = [p.get("text") if p.get("text") is not None else p.get("path")
+                 for p in detail["UserMessage"]["content"]]
+        item["text"] = "\n".join(p for p in parts if p is not None)
+    elif item["role"] == "thinking":
+        item["text"] = "\n".join(detail["Reasoning"]["summary"])
+    elif item["role"] == "tool":
+        (kind, fields), = detail["item"].items()
+        if kind == "CommandExecution":
+            printed = fields["aggregated_output"]
+            item["text"] = fields["command"] + "\n" + (printed if printed is not None else detail["output"])
+        elif kind == "FileChange":
+            item["text"] = "File changes"
+        else:
+            item["text"] = fields.get("tool") or fields.get("query") or fields.get("kind", "")
+    return item
+
+
+def loaded(state):
+    """The threads whose transcripts the host holds for this scope."""
+    return [s["id"] for s in state["sessions"] if s["detail"].get("owned")]
+
+
 class Client:
     def __init__(self, path, version=PROTOCOL):
         self.conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -89,6 +123,31 @@ class Client:
 
     def act(self, scope, key, action, token=None):
         self.send(type="act", id=key, scope=scope, action=action, approval=token)
+
+    def read_items(self, scope, thread):
+        """The thread's last items, which a client asks for when it opens the thread."""
+        key = "read-" + uuid.uuid4().hex
+        self.act(scope, key, {"read_items": [thread, None]})
+        found = {}
+
+        def answered(frame):
+            sent = change(frame, "transcript")
+            if sent and sent["thread"] == thread:
+                found["timeline"] = sent["timeline"]
+            return frame.get("id") == key and frame["type"] == "ack"
+        self.until(answered)
+        timeline = found.get("timeline")
+        for item in timeline["items"] if timeline else []:
+            restore(item)
+        return timeline
+
+    def with_transcripts(self, state):
+        """A snapshot of one scope with the transcripts of its loaded threads."""
+        for thread in loaded(state):
+            timeline = self.read_items(state["scope"], thread)
+            if timeline is not None:
+                state["transcripts"][thread] = timeline
+        return state
 
 
 def change(frame, kind):
