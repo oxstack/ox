@@ -763,6 +763,7 @@ struct CachedDetail {
     text: Arc<str>,
     truncated: bool,
     line_ranges: Arc<Vec<Range<usize>>>,
+    widest_line: Option<usize>,
 }
 
 thread_local! {
@@ -784,14 +785,30 @@ fn payload_len(item: &Item) -> usize {
     }
 }
 
-fn line_ranges(text: &str) -> Vec<Range<usize>> {
+fn line_ranges(text: &str) -> (Vec<Range<usize>>, Option<usize>) {
     let base = text.as_ptr() as usize;
-    text.lines()
-        .map(|line| {
-            let start = line.as_ptr() as usize - base;
-            start..start + line.len()
-        })
-        .collect()
+    let mut ranges = Vec::new();
+    let mut widest: Option<(usize, usize)> = None;
+    for (idx, line) in text.lines().enumerate() {
+        let start = line.as_ptr() as usize - base;
+        ranges.push(start..start + line.len());
+        let width: usize = line
+            .chars()
+            .map(|c| {
+                if c == '\t' {
+                    4
+                } else if !c.is_ascii() {
+                    2
+                } else {
+                    1
+                }
+            })
+            .sum();
+        if widest.is_none_or(|(_, best)| width > best) {
+            widest = Some((idx, width));
+        }
+    }
+    (ranges, widest.map(|(idx, _)| idx))
 }
 
 fn cached_detail(
@@ -834,15 +851,16 @@ fn cached_detail_parts(
             return hit;
         }
         let (text, truncated) = detail_text_parts(item, output, show_all);
-        let ranges = if is_diff {
+        let (ranges, widest_line) = if is_diff {
             line_ranges(&text)
         } else {
-            Vec::new()
+            (Vec::new(), None)
         };
         let value = CachedDetail {
             text: Arc::from(text),
             truncated,
             line_ranges: Arc::new(ranges),
+            widest_line,
         };
         if cache.len() >= DETAIL_CACHE_LIMIT {
             cache.pop_front();
@@ -987,12 +1005,18 @@ pub(super) fn detail(
                             .map(|row_idx| {
                                 let line = &text[ranges[row_idx].clone()];
                                 diff_line_row(line, p, add_bg, del_bg)
+                                    .w_auto()
+                                    .min_w_full()
                                     .h(line_height)
                                     .line_height(line_height)
                                     .whitespace_nowrap()
                             })
                             .collect::<Vec<_>>()
                     })
+                    .with_width_from_item(detail.widest_line)
+                    .with_horizontal_sizing_behavior(
+                        gpui::ListHorizontalSizingBehavior::Unconstrained,
+                    )
                     .w_full()
                     .h(px(190.)),
                 )
@@ -1246,11 +1270,14 @@ mod tests {
     #[test]
     fn line_ranges_matches_str_lines_exactly() {
         for sample in ["", "single", "a\nb\n", "a\r\nb\r\n\nc", "\n\n"] {
-            let ranges = super::line_ranges(sample);
+            let (ranges, widest) = super::line_ranges(sample);
             let sliced: Vec<&str> = ranges.into_iter().map(|r| &sample[r]).collect();
             let expected: Vec<&str> = sample.lines().collect();
             assert_eq!(sliced, expected, "sample={sample:?}");
+            assert_eq!(widest.is_some(), !expected.is_empty(), "sample={sample:?}");
         }
+        let (_, widest) = super::line_ranges("short\n+much longer diff line here\nmid");
+        assert_eq!(widest, Some(1));
     }
 
     #[test]
