@@ -55,6 +55,9 @@ impl Catalog {
     pub(super) fn get(&self, id: &str) -> Option<&ThreadRow> {
         self.rows.get(*self.positions.get(id)?)
     }
+    pub(super) fn position(&self, id: &str) -> Option<usize> {
+        self.positions.get(id).copied()
+    }
     pub(super) fn get_mut(&mut self, id: &str) -> Option<&mut ThreadRow> {
         self.rows.get_mut(*self.positions.get(id)?)
     }

@@ -359,6 +359,45 @@ fn composer_schema(caps: crate::slash::Capabilities) -> ComposerSchema {
         goal_choices,
     }
 }
+/// Locate `id` in `sessions` using `catalog`'s O(1) position index when
+/// `sessions` mirrors `catalog.rows` (the normal invariant after snapshot or
+/// full refresh), returning `(index, probes)` so tests can verify O(1) lookup.
+fn find_projected_session(
+    catalog: &super::catalog::Catalog,
+    sessions: &[SessionView],
+    id: &str,
+) -> Option<(usize, usize)> {
+    let mut probes = 0usize;
+    if let Some(pos) = catalog.position(id) {
+        if let Some(row) = sessions.get(pos) {
+            probes += 1;
+            if row.id == id {
+                return Some((pos, probes));
+            }
+        }
+        // Unpublished move writers are filtered out in-order, shifting later
+        // rows left by at most `catalog.rows.len() - sessions.len()`.
+        let omitted = catalog.rows.len().saturating_sub(sessions.len());
+        if omitted > 0 && !sessions.is_empty() {
+            let start = pos.saturating_sub(omitted);
+            let end = pos.min(sessions.len());
+            for (offset, row) in sessions[start..end].iter().enumerate() {
+                probes += 1;
+                if row.id == id {
+                    return Some((start + offset, probes));
+                }
+            }
+        }
+    }
+    for (idx, row) in sessions.iter().enumerate() {
+        probes += 1;
+        if row.id == id {
+            return Some((idx, probes));
+        }
+    }
+    None
+}
+
 impl Store {
     fn scope_status(&self) -> String {
         match self.state() {
@@ -774,7 +813,10 @@ impl Store {
                     continue;
                 }
                 if let Some(row) = self.catalog_row(id) {
-                    if let Some(prev) = state.sessions.iter_mut().find(|r| r.id == *id) {
+                    if let Some((idx, _)) =
+                        find_projected_session(&self.catalog, &state.sessions, id)
+                    {
+                        let prev = &mut state.sessions[idx];
                         let mut next = self.session_view(row);
                         carry_result(&mut next, &prev.detail["last_result"]);
                         decorate(&mut next)?;
@@ -809,8 +851,9 @@ impl Store {
                 && !changed.catalog_row_dirty(id)
                 && (changed.session_row_dirty(id) || !state.transcripts.contains_key(id))
                 && let Some(row) = self.catalog_row(id)
-                && let Some(prev) = state.sessions.iter_mut().find(|r| r.id == *id)
+                && let Some((idx, _)) = find_projected_session(&self.catalog, &state.sessions, id)
             {
+                let prev = &mut state.sessions[idx];
                 let mut next = self.session_view(row);
                 carry_result(&mut next, &prev.detail["last_result"]);
                 decorate(&mut next)?;
@@ -2520,7 +2563,7 @@ mod session_change_tests {
         use crate::codex::{activity, frame::Frame, notice::Status};
         let (mut store, scope) = lead_store();
         let project = scope.project.clone();
-        for i in 0..40 {
+        for i in 0..1000 {
             store.catalog.insert(
                 serde_json::from_value(json!({
                     "id": format!("thread-{i}"),
@@ -2532,13 +2575,22 @@ mod session_change_tests {
             );
         }
         let mut state = store.host_snapshot(&scope);
-        assert_eq!(state.sessions.len(), 41);
+        assert_eq!(state.sessions.len(), 1001);
 
-        // 1. Single-row rename notification rebuilds only the renamed row.
+        // Verify O(1) single-probe lookup even for the last session in a 1001-row catalog.
+        let (tail_idx, probes) =
+            super::find_projected_session(&store.catalog, &state.sessions, "thread-999").unwrap();
+        assert_eq!(tail_idx, 1000);
+        assert_eq!(
+            probes, 1,
+            "projected session lookup must be O(1) (1 probe), not a linear scan"
+        );
+
+        // 1. Single-row rename notification on the tail row rebuilds only that row.
         let rename = Frame::decode(
             &serde_json::to_vec(&json!({
                 "method": "thread/name/updated",
-                "params": {"threadId": "thread-7", "threadName": "Renamed thread"}
+                "params": {"threadId": "thread-999", "threadName": "Renamed thread"}
             }))
             .unwrap(),
             |_| None,
@@ -2561,14 +2613,14 @@ mod session_change_tests {
             "single-row rename must decorate only the renamed row"
         );
         assert!(
-            matches!(changes.as_slice(), [Change::Session { session }] if session.id == "thread-7" && session.title == "Renamed thread"),
+            matches!(changes.as_slice(), [Change::Session { session }] if session.id == "thread-999" && session.title == "Renamed thread"),
             "{changes:?}"
         );
 
         // 2. Single-row catalog_activity (turn started + unread) also stays O(1).
         store.changed = Changed::default();
         store.catalog_activity(&activity::Activity {
-            thread: "thread-12".into(),
+            thread: "thread-950".into(),
             turn: "t1".into(),
             change: activity::Change::TurnStarted,
         });
@@ -2586,14 +2638,14 @@ mod session_change_tests {
             "single-row catalog_activity must decorate only the affected row"
         );
         assert!(
-            matches!(changes.as_slice(), [Change::Session { session }] if session.id == "thread-12" && session.status == "running"),
+            matches!(changes.as_slice(), [Change::Session { session }] if session.id == "thread-950" && session.status == "running"),
             "{changes:?}"
         );
 
         // 3. Single-row activity_status update also stays O(1).
         store.changed = Changed::default();
         store.activity_status(
-            "thread-12",
+            "thread-950",
             Status {
                 kind: "idle".into(),
                 flags: Vec::new(),
@@ -2608,14 +2660,14 @@ mod session_change_tests {
             .unwrap();
         assert_eq!(decorate_calls, 1);
         assert!(
-            matches!(changes.as_slice(), [Change::Session { session }] if session.id == "thread-12" && session.status == "idle"),
+            matches!(changes.as_slice(), [Change::Session { session }] if session.id == "thread-950" && session.status == "idle"),
             "{changes:?}"
         );
 
         // 4. Updating an existing row via record_row stays O(1); inserting a new row refreshes all.
         store.changed = Changed::default();
         let updated: ThreadRow = serde_json::from_value(json!({
-            "id": "thread-3",
+            "id": "thread-998",
             "cwd": project,
             "modelProvider": "openai",
             "preview": "updated preview",
@@ -2631,7 +2683,7 @@ mod session_change_tests {
             .unwrap();
         assert_eq!(decorate_calls, 1);
         assert!(
-            matches!(changes.as_slice(), [Change::Session { session }] if session.id == "thread-3" && session.title == "updated preview"),
+            matches!(changes.as_slice(), [Change::Session { session }] if session.id == "thread-998" && session.title == "updated preview"),
             "{changes:?}"
         );
 
@@ -2652,7 +2704,7 @@ mod session_change_tests {
                 Ok::<_, std::convert::Infallible>(())
             })
             .unwrap();
-        assert_eq!(decorate_calls, 42);
+        assert_eq!(decorate_calls, 1002);
         assert!(
             changes
                 .iter()
