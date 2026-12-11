@@ -298,13 +298,15 @@ impl Service {
         let Some(device) = device_id(device) else {
             return Err(StateError::InvalidDeviceId);
         };
-        let result = self.file(move |store| match store.revoke(&device) {
-            Ok(_) => Ok(()),
-            Err(StateError::NotEnrolled) => Ok(()),
-            Err(error) => Err(error),
-        });
+        let result = self
+            .file(move |store| match store.revoke(&device) {
+                Ok(_) => Ok(()),
+                Err(StateError::NotEnrolled) => Ok(()),
+                Err(error) => Err(error),
+            })
+            .await;
         self.notify.notify_one();
-        result.await?;
+        result?;
         Ok(Status::Disabled)
     }
 
@@ -701,37 +703,40 @@ pub(crate) async fn watch(app: crate::server::App) {
     };
     let mut retries: HashMap<String, Retry> = HashMap::new();
     loop {
-        let relay = service.relay().await;
         let devices = service.devices().await;
         let now = Instant::now();
-        for device in &devices {
-            if retries.get(device).is_some_and(|retry| retry.at > now) {
-                continue;
-            }
-            let outcome = service
-                .reconcile_one(
-                    device,
-                    &member,
-                    relay.as_ref().map(|client| client as &dyn Relay),
-                )
-                .await;
-            match outcome {
-                Outcome::Done => {
-                    retries.remove(device);
-                }
-                Outcome::Retry | Outcome::Stuck => {
-                    let retry = retries.entry(device.clone()).or_insert(Retry {
-                        attempts: 0,
-                        at: now,
-                    });
-                    retry.attempts = retry.attempts.saturating_add(1);
-                    let shift = retry.attempts.min(7);
-                    let delay = if outcome == Outcome::Stuck {
-                        RETRY_MAX
-                    } else {
-                        RETRY_BASE.saturating_mul(1u32 << shift).min(RETRY_MAX)
-                    };
-                    retry.at = now + delay;
+        let due: Vec<&String> = devices
+            .iter()
+            .filter(|device| !retries.get(*device).is_some_and(|retry| retry.at > now))
+            .collect();
+        if !due.is_empty() {
+            let relay = service.relay().await;
+            for device in due {
+                let outcome = service
+                    .reconcile_one(
+                        device,
+                        &member,
+                        relay.as_ref().map(|client| client as &dyn Relay),
+                    )
+                    .await;
+                match outcome {
+                    Outcome::Done => {
+                        retries.remove(device);
+                    }
+                    Outcome::Retry | Outcome::Stuck => {
+                        let retry = retries.entry(device.clone()).or_insert(Retry {
+                            attempts: 0,
+                            at: now,
+                        });
+                        retry.attempts = retry.attempts.saturating_add(1);
+                        let shift = retry.attempts.min(7);
+                        let delay = if outcome == Outcome::Stuck {
+                            RETRY_MAX
+                        } else {
+                            RETRY_BASE.saturating_mul(1u32 << shift).min(RETRY_MAX)
+                        };
+                        retry.at = now + delay;
+                    }
                 }
             }
         }

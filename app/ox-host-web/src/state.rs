@@ -279,6 +279,10 @@ pub(crate) struct State {
     pending: HashMap<String, Pending>,
     challenges: HashMap<String, Challenge>,
     pub changed: watch::Sender<u64>,
+    /// Deferred `last_used` / `ClientIdentity` updates waiting to be flushed
+    /// off the single-threaded Tokio reactor when `use_flush` is configured.
+    pending_use: HashMap<String, ClientIdentity>,
+    use_flush: Option<tokio::sync::mpsc::Sender<()>>,
 }
 
 #[derive(Clone)]
@@ -365,6 +369,8 @@ impl State {
             pending: HashMap::new(),
             challenges: HashMap::new(),
             changed: watch::channel(0).0,
+            pending_use: HashMap::new(),
+            use_flush: None,
         };
         // A device paired through Tailscale cannot reach this host any more.
         // Drop it, and remember it so the operator learns to pair it again.
@@ -405,8 +411,27 @@ impl State {
         }
         Ok(state)
     }
+    /// Enable non-blocking `record_use` updates: `last_used` and `ClientIdentity`
+    /// changes update in-memory state immediately and signal `flush` so a
+    /// background blocking task persists them via [`Self::flush_pending_use`].
+    pub(crate) fn enable_deferred_use_flush(&mut self, flush: tokio::sync::mpsc::Sender<()>) {
+        self.use_flush = Some(flush);
+    }
+    /// Persist any deferred `last_used` / `ClientIdentity` updates to disk.
+    pub(crate) fn flush_pending_use(&mut self) -> io::Result<()> {
+        if self.pending_use.is_empty() {
+            return Ok(());
+        }
+        self.update(|_| {})
+    }
     fn update(&mut self, change: impl FnOnce(&mut Disk)) -> io::Result<()> {
         let mut disk = self.disk.clone();
+        for (id, reported) in &self.pending_use {
+            if let Some(reg) = disk.devices.get_mut(id) {
+                reg.device.last_used = reg.last_used();
+                reg.device.client.refresh(reported.clone());
+            }
+        }
         change(&mut disk);
         let (operators, workers) = disk.clone().split();
         let (old_operators, old_workers) = self.disk.clone().split();
@@ -420,6 +445,7 @@ impl State {
             write_registry(&self.dir, "remote.json", &operators)?;
         }
         self.disk = disk;
+        self.pending_use.clear();
         Ok(())
     }
     /// The host's own secret key, created on first use. It is the host's
@@ -583,9 +609,15 @@ impl State {
             .devices
             .values()
             .filter(|r| r.current(expiry))
-            .map(|r| Device {
-                last_used: r.last_used(),
-                ..r.device.clone()
+            .map(|r| {
+                let mut device = Device {
+                    last_used: r.last_used(),
+                    ..r.device.clone()
+                };
+                if let Some(pending) = self.pending_use.get(&device.id) {
+                    device.client.refresh(pending.clone());
+                }
+                device
             })
             .collect();
         sort_by_last_used(&mut devices);
@@ -1173,17 +1205,20 @@ impl State {
         self.worker_grant(id)
             .is_some_and(|g| g.may_run_commands && source.is_none_or(|s| g.source == s))
     }
-    /// Record the endpoint key a current device connected with. A new or
-    /// changed key wakes the relay vouching.
-    pub fn note_endpoint(&mut self, id: &str, endpoint: &str) {
-        if !self.alive(id)
-            || self
+    /// Whether recording `endpoint` for `id` requires a registry write.
+    pub fn needs_endpoint(&self, id: &str, endpoint: &str) -> bool {
+        self.alive(id)
+            && self
                 .disk
                 .devices
                 .get(id)
                 .and_then(|r| r.endpoint.as_deref())
-                == Some(endpoint)
-        {
+                != Some(endpoint)
+    }
+    /// Record the endpoint key a current device connected with. A new or
+    /// changed key wakes the relay vouching.
+    pub fn note_endpoint(&mut self, id: &str, endpoint: &str) {
+        if !self.needs_endpoint(id, endpoint) {
             return;
         }
         if self
@@ -1217,14 +1252,26 @@ impl State {
         let registration = self.disk.devices.get_mut(id).unwrap();
         registration.last_seen = now().max(registration.last_seen);
         let last_used = registration.last_used();
-        if last_used.saturating_sub(registration.device.last_used) >= 60
-            || registration.device.client.differs_from(&reported)
-        {
-            let _ = self.update(|d| {
-                let device = &mut d.devices.get_mut(id).unwrap().device;
-                device.last_used = last_used;
-                device.client.refresh(reported);
-            });
+        let mut effective_client = registration.device.client.clone();
+        if let Some(pending) = self.pending_use.get(id) {
+            effective_client.refresh(pending.clone());
+        }
+        let client_changed = effective_client.differs_from(&reported);
+        let time_due = last_used.saturating_sub(registration.device.last_used) >= 60;
+        if time_due || client_changed {
+            if let Some(flush) = &self.use_flush {
+                self.pending_use
+                    .entry(id.to_owned())
+                    .or_default()
+                    .refresh(reported);
+                let _ = flush.try_send(());
+            } else {
+                let _ = self.update(|d| {
+                    let device = &mut d.devices.get_mut(id).unwrap().device;
+                    device.last_used = last_used;
+                    device.client.refresh(reported);
+                });
+            }
         }
     }
     pub fn terminal_generation(&self, id: &str) -> Option<u64> {
@@ -3161,5 +3208,66 @@ mod tests {
         assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
         s.terminal_grant(&phone, true).unwrap();
         assert_eq!(s.device_invite(&phone, commands).unwrap().grants, commands);
+    }
+
+    #[test]
+    fn deferred_use_flush_updates_reply_immediately_and_persists_on_flush() {
+        let _unpin = Unpin;
+        let start = 1_960_000_000;
+        at(start);
+        let dir = private();
+        let mut s = open(dir.path());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        s.enable_deferred_use_flush(tx);
+        let (key, public) = device_key();
+        let code = long_code(&s.invite(Grants::DEVICE).unwrap());
+        let token = s
+            .pair(
+                &code,
+                &public,
+                &sign(&key, &code),
+                "Phone",
+                Enrollment {
+                    class: DeviceClass::Phone,
+                    source: None,
+                    client: ClientIdentity::new(Some("iOS"), Some("1.0.0")),
+                },
+            )
+            .unwrap();
+        let id = s.identity(&token).unwrap();
+        assert!(rx.try_recv().is_err());
+
+        // Advance past the 60s checkpoint threshold and update client version.
+        at(start + 120);
+        let nonce = s
+            .challenge(
+                &id,
+                Purpose::Connect,
+                Some(ClientIdentity::new(Some("iOS"), Some("1.0.1"))),
+            )
+            .unwrap();
+        assert!(s.prove(&id, Purpose::Connect, &nonce, &sign(&key, &nonce)));
+        // Deferred: flush channel was signaled, reply sees the new values immediately,
+        // and disk has not been rewritten synchronously on the caller's thread.
+        assert!(rx.try_recv().is_ok());
+        let live = &s.reply(None).devices[0];
+        assert_eq!(live.last_used, start + 120);
+        assert_eq!(live.client, ClientIdentity::new(Some("iOS"), Some("1.0.1")));
+        let before_flush = open(dir.path());
+        assert_eq!(before_flush.reply(None).devices[0].last_used, start);
+        assert_eq!(
+            before_flush.reply(None).devices[0].client,
+            ClientIdentity::new(Some("iOS"), Some("1.0.0"))
+        );
+
+        // Flushing persists both last_used and client identity cleanly.
+        s.flush_pending_use().unwrap();
+        let after_flush = open(dir.path());
+        let persisted = &after_flush.reply(None).devices[0];
+        assert_eq!(persisted.last_used, start + 120);
+        assert_eq!(
+            persisted.client,
+            ClientIdentity::new(Some("iOS"), Some("1.0.1"))
+        );
     }
 }
