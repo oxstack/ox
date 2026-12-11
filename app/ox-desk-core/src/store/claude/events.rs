@@ -1668,6 +1668,10 @@ mod tests {
         assert!(!s.claude_unstarted(&a));
         std::fs::remove_dir_all(&sessions).unwrap();
 
+        // Older Claude Code releases write no journal until the prompt is saved.
+        std::fs::remove_file(&journal).unwrap();
+        assert!(s.claude_unstarted(&a));
+
         // A journal with a conversation resumes as usual.
         std::fs::write(
             &journal,

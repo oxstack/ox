@@ -464,37 +464,40 @@ impl Profiles {
         Err(io::ErrorKind::NotFound.into())
     }
 
-    /// The journal of a session that never got a conversation row: Claude Code
-    /// starts it before it writes the first prompt, so a process killed during
-    /// its first turn can leave only that. `None` when there is no such journal,
-    /// or when the session has a conversation and resumes as usual.
-    fn unstarted_journal(&self, project: &Path, id: &str, origin: Origin) -> Option<PathBuf> {
+    /// Whether `id` has no conversation for Claude Code to resume: Claude Code
+    /// writes the first prompt to the journal only once the turn is under way, so
+    /// a process killed during its first turn leaves no journal (older releases)
+    /// or one without a message row. A journal that cannot be read counts as
+    /// started, so a send resumes it as usual.
+    pub fn unstarted(&self, project: &Path, id: &str, origin: Origin) -> bool {
         let profile = match origin {
             Origin::Subscription => &self.subscription,
             Origin::Api => &self.api,
-            Origin::Ambiguous => return None,
+            Origin::Ambiguous => return false,
         };
         if !valid_session_id(id) {
-            return None;
+            return false;
         }
-        let path = candidates(profile, project)
-            .ok()?
+        let Ok(dirs) = candidates(profile, project) else {
+            return false;
+        };
+        let Some(path) = dirs
             .into_iter()
             .map(|d| d.join(format!("{id}.jsonl")))
-            .find(|p| fs::symlink_metadata(p).is_ok_and(|m| m.is_file()))?;
-        let file = open_transcript(&path).ok()?;
+            .find(|p| fs::symlink_metadata(p).is_ok())
+        else {
+            return true;
+        };
+        let Ok(file) = open_transcript(&path) else {
+            return false;
+        };
         let mut started = false;
         records(BufReader::new(file), |row| {
             started |= is_message(&row);
             Ok(())
         })
-        .ok()?;
-        (!started).then_some(path)
-    }
-
-    /// Whether `id` has a journal without a conversation for Claude Code to resume.
-    pub fn unstarted(&self, project: &Path, id: &str, origin: Origin) -> bool {
-        self.unstarted_journal(project, id, origin).is_some()
+        .is_ok()
+            && !started
     }
 
     /// The `entrypoint` the last conversation row was written by: `sdk-cli` for a headless

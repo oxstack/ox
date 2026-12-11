@@ -728,10 +728,17 @@ fn owner(pool: &Pool, new: Slot, request: &mut Client) -> io::Result<Option<Slot
             }
             _ => Slot::Primary,
         },
-        // A received handoff starts a conversation where new ones start; the
-        // sender then asks that engine how it went.
+        // A received handoff starts a conversation where new ones start, except
+        // in an OpenCode project, which stays with the primary; the sender then
+        // asks that engine how it went.
         Client::ReceiveRemoteHandoff { id, scope, .. } => {
-            pool.owners.bind(&canonical(scope)?, "handoff", id, new)?
+            let scope = canonical(scope)?;
+            let slot = if primary_only(&scope) {
+                Slot::Primary
+            } else {
+                new
+            };
+            pool.owners.bind(&scope, "handoff", id, slot)?
         }
         Client::InspectHandoffTarget { id, scope } => pool
             .owners

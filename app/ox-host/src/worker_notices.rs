@@ -124,8 +124,14 @@ impl Notices {
             self.observed.entry(job).or_insert(status);
         }
         for mut notice in other.pending {
+            // A worker notice is one per job and status. Peer messages all carry
+            // job 0, and their text, with its message number, tells them apart.
             if self.pending.iter().any(|n| {
-                n.job == notice.job && n.session == notice.session && n.status == notice.status
+                n.job == notice.job
+                    && n.session == notice.session
+                    && n.status == notice.status
+                    && n.peer == notice.peer
+                    && (!n.peer || n.text == notice.text)
             }) {
                 continue;
             }
@@ -259,4 +265,46 @@ pub(crate) fn excerpt(preview: &str) -> String {
         .chars()
         .take(480)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn peer(scope: &Scope, id: u64, text: &str) -> Notice {
+        Notice {
+            id,
+            scope: scope.clone(),
+            session: "s".into(),
+            job: 0,
+            status: String::new(),
+            text: format!("#{id} {text}"),
+            peer: true,
+            submitted: false,
+            announced: true,
+            published_to_routines: false,
+        }
+    }
+
+    #[test]
+    fn a_takeover_keeps_every_queued_peer_message_once() {
+        let scope = Scope {
+            route: ox_desk_core::runtime::Route::CODEX_SUBSCRIPTION,
+            project: "/p".into(),
+        };
+        let mut ours = Notices {
+            pending: vec![peer(&scope, 1, "ours")],
+            next: 1,
+            ..Default::default()
+        };
+        let theirs = Notices {
+            pending: vec![peer(&scope, 1, "first"), peer(&scope, 2, "second")],
+            next: 2,
+            ..Default::default()
+        };
+        ours.absorb(theirs.clone()).unwrap();
+        ours.absorb(theirs).unwrap();
+        let texts: Vec<_> = ours.pending.iter().map(|n| n.text.as_str()).collect();
+        assert_eq!(texts, ["#1 ours", "#1 first", "#2 second"]);
+    }
 }

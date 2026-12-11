@@ -23,6 +23,34 @@ struct Rows {
     asks: Vec<AskView>,
 }
 
+/// A scope's detail fields that both engines contribute to. A conversation is
+/// archived on the engine that owns it, so the client's detail lists both
+/// engines' archived threads, whichever engine's detail it holds.
+#[derive(Clone, Default)]
+struct Head {
+    archived: [Vec<String>; 2],
+    /// The connection and capabilities of the engine whose detail the client holds.
+    connection: String,
+    capabilities: Vec<String>,
+}
+
+impl Head {
+    fn archived(&self) -> serde_json::Value {
+        let mut all = self.archived[0].clone();
+        for id in &self.archived[1] {
+            if !all.contains(id) {
+                all.push(id.clone());
+            }
+        }
+        all.into()
+    }
+}
+
+fn archived(detail: &serde_json::Value) -> Option<Vec<String>> {
+    let value = detail.get("archived")?;
+    Some(serde_json::from_value(value.clone()).unwrap_or_default())
+}
+
 /// Public frames a resuming client can name, with the engine cursors they follow.
 const MARKS: usize = 1024;
 /// Closed connections whose cursors a client can still resume from.
@@ -37,6 +65,7 @@ pub(super) struct Kept {
     marks: VecDeque<(u64, [Option<Cursor>; 2])>,
     sources: HashMap<(Scope, String), usize>,
     details: HashMap<Scope, usize>,
+    heads: HashMap<Scope, Head>,
 }
 
 pub(super) struct Views {
@@ -57,6 +86,7 @@ pub(super) struct Views {
     /// The engine whose scope detail the client holds. A detail patch applies
     /// to the detail its own engine sent, so the other engine's are dropped.
     details: HashMap<Scope, usize>,
+    heads: HashMap<Scope, Head>,
     /// A resume in progress: whether each side still owes its replay.
     resuming: Option<[bool; 2]>,
     /// The side that must be asked for a full snapshot, because the other one could
@@ -79,6 +109,7 @@ impl Views {
             marks: VecDeque::new(),
             sources: HashMap::new(),
             details: HashMap::new(),
+            heads: HashMap::new(),
             resuming: None,
             resubscribe: None,
         }
@@ -186,6 +217,7 @@ impl Views {
         self.marks = entry.marks;
         self.sources = entry.sources;
         self.details = entry.details;
+        self.heads = entry.heads;
         self.last = cursors.clone();
         self.snapshots = [None, None];
         self.pending = None;
@@ -211,6 +243,7 @@ impl Views {
             marks: self.marks,
             sources: self.sources,
             details: self.details,
+            heads: self.heads,
         });
     }
 
@@ -331,6 +364,8 @@ impl Views {
                             asks: s.asks.clone(),
                         },
                     );
+                    self.heads.entry(s.scope.clone()).or_default().archived[side] =
+                        archived(&s.detail).unwrap_or_default();
                 }
                 self.snapshots[side] = Some(std::mem::take(scopes));
                 if self.snapshots.iter().any(Option::is_none) {
@@ -373,6 +408,12 @@ impl Views {
                 for s in &mut joined {
                     s.sessions = self.sessions(&s.scope);
                     s.asks = self.asks(&s.scope);
+                    let head = self.heads.entry(s.scope.clone()).or_default();
+                    head.connection = s.connection.clone();
+                    head.capabilities = s.capabilities.clone();
+                    if head.archived.iter().any(|a| !a.is_empty()) {
+                        s.detail["archived"] = head.archived();
+                    }
                 }
                 return Ok(Some(Snapshot {
                     cursor: self.cursor(),
@@ -396,6 +437,35 @@ impl Views {
                 };
                 let mut kept = Vec::with_capacity(changes.len());
                 for mut change in std::mem::take(changes) {
+                    if let Change::State {
+                        connection,
+                        capabilities,
+                        detail,
+                    } = &mut change
+                    {
+                        let head = self.heads.entry(scope.clone()).or_default();
+                        let ours = archived(detail);
+                        if let Some(ours) = &ours {
+                            head.archived[side] = ours.clone();
+                        }
+                        if *self.details.entry(scope.clone()).or_insert(side) == side {
+                            head.connection = connection.clone();
+                            head.capabilities = capabilities.clone();
+                            if ours.is_some() {
+                                detail["archived"] = head.archived();
+                            }
+                        } else if ours.is_some() && !head.connection.is_empty() {
+                            // The other engine's detail stays; only its archive
+                            // acknowledgment joins the client's list.
+                            change = Change::State {
+                                connection: head.connection.clone(),
+                                capabilities: head.capabilities.clone(),
+                                detail: serde_json::json!({"archived": head.archived()}),
+                            };
+                        } else {
+                            continue;
+                        }
+                    }
                     let thread = match &change {
                         Change::Transcript { thread, .. }
                         | Change::Items { thread, .. }
@@ -406,11 +476,6 @@ impl Views {
                         | Change::TimelineState { thread, .. }
                         | Change::Retired { thread }
                         | Change::Notification { thread, .. } => Some(thread),
-                        Change::State { .. }
-                            if *self.details.entry(scope.clone()).or_insert(side) != side =>
-                        {
-                            continue;
-                        }
                         _ => None,
                     };
                     if let Some(id) = thread {

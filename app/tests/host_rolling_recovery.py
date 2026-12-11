@@ -230,7 +230,8 @@ def run(root, new, ox, claude, previous=None):
             # message started a new conversation, and the first says why.
             t4 = answer["thread"]
             assert t4 != t2, answer
-            assert '"type":"user"' not in journal.read_text(), "Claude Code saved the prompt"
+            # Older Claude Code releases write no journal before the prompt.
+            assert not journal.exists() or '"type":"user"' not in journal.read_text(), "Claude Code saved the prompt"
             detail = phone.details.get((json.dumps(state["scope"], sort_keys=True), t2)) or {}
             assert "cut off" in str(detail.get("error")), detail
             print("Claude Code had not saved the first prompt: the message started a new conversation", flush=True)

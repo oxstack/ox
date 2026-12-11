@@ -1199,8 +1199,8 @@ impl Store {
         Ok(())
     }
     /// An ended conversation whose Claude Code process was killed during its first
-    /// turn, before it saved the prompt: Claude Code refuses to resume its journal
-    /// or to start it again, and the catalog does not list it. Nothing may run it:
+    /// turn, before it saved the prompt: it left no journal, or one Claude Code refuses
+    /// to resume or start again, and the catalog does not list it. Nothing may run it:
     /// not OX, not a terminal client, not a process that still holds its ID.
     pub fn claude_unstarted(&self, id: &str) -> bool {
         if !self.is_session_scoped()

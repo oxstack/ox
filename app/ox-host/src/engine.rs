@@ -3306,7 +3306,7 @@ impl Engine {
                 }
                 self.move_send.project_row(
                     &self.source_moves.ledger,
-                    &self.state_dir,
+                    &self.host_dir,
                     &self.target_moves,
                     scope,
                     row,

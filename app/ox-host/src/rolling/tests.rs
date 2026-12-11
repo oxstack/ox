@@ -848,6 +848,36 @@ fn a_scope_detail_follows_the_engine_whose_detail_the_client_holds() {
             ),
         ]
     );
+    // A conversation archives on the engine that owns it, and the client's
+    // detail lists the archived threads of both.
+    let archive = |scope: &Scope, detail| {
+        serde_json::to_value(Server::Delta {
+            cursor: cursor.clone(),
+            scope: scope.clone(),
+            changes: vec![wire::Change::State {
+                connection: "other".into(),
+                capabilities: vec!["other".into()],
+                detail,
+            }],
+        })
+        .unwrap()
+    };
+    send(
+        &mut c.local_writer,
+        &archive(&both, json!({"archived": ["p1"]})),
+    );
+    let frame = line(&mut c.reader);
+    assert_eq!(frame["changes"][0]["detail"], json!({"archived": ["p1"]}));
+    assert_eq!(frame["changes"][0]["connection"], "ready", "{frame}");
+    send(
+        &mut writer,
+        &archive(&both, json!({"archived": ["s1"], "patched": "again"})),
+    );
+    let frame = line(&mut c.reader);
+    assert_eq!(
+        frame["changes"][0]["detail"],
+        json!({"archived": ["p1", "s1"], "patched": "again"})
+    );
     // Palette search results arrive in that detail, so the search goes there too.
     use ox_desk_core::actions::Action;
     send(
@@ -906,6 +936,28 @@ fn an_opencode_project_stays_with_the_primary_during_an_update() {
         &act("new", &scope, Action::SendText(None, "hello".into())),
     );
     assert_eq!(line(&mut c.local)["id"], "new");
+    // So does a conversation handed over from another host.
+    let runtime = serde_json::to_value(scope.route.runtime).unwrap();
+    let packet = serde_json::from_value(json!({
+        "id": "transfer", "target_host": "here", "repository": "r",
+        "start": {"source": "s", "runtime": runtime, "request": "go on"},
+        "source": {"scope": scope, "session": "s", "title": "t", "runtime": runtime,
+            "route": scope.route, "source_access": null, "source_level": null,
+            "decision": "host_policy", "selection": {"total": 0, "carried": 0, "omitted": 0,
+                "items": [], "cut": [], "ranges": [], "window": 0, "window_known": false}},
+        "carried": [], "child_ceiling": null,
+    }))
+    .unwrap();
+    send(
+        &mut c.public,
+        &serde_json::to_value(Client::ReceiveRemoteHandoff {
+            id: "handoff".into(),
+            scope: scope.clone(),
+            packet: Box::new(packet),
+        })
+        .unwrap(),
+    );
+    assert_eq!(line(&mut c.local)["id"], "handoff");
     assert!(
         remote.recv_timeout(Duration::from_millis(500)).is_err(),
         "the second engine opened an OpenCode route"
