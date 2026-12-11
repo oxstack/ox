@@ -285,10 +285,10 @@ def run(args):
             for index, (label, name) in enumerate([("READY", "ready"), ("INPUT OK", "input-ok")]):
                 grid = simulator.checkpoint(label)
                 (artifacts / f"{name}.json").write_text(json.dumps(grid, indent=2) + "\n")
-                # Bound pre-input diagnostic captures well inside terminal_smoke.py's 60s
-                # expect() deadline (2 x 15s = 30s max) so a stalled screenshot cannot
-                # starve simulator.input(index).
-                simulator.screenshot(name, required=False, attempts=2, timeout=15)
+                # Bound pre-input diagnostic captures tightly (1 x 10s max; healthy
+                # captures finish in ~0.5-1.5s) so a stalled CoreSimulator screenshot
+                # cannot starve simulator.input(index) past terminal_smoke.py's deadline.
+                simulator.screenshot(name, required=False, attempts=1, timeout=10)
                 check_grid(grid, label)
                 simulator.input(index)
             simulator.checkpoint("exit")

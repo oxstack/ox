@@ -752,6 +752,7 @@ async fn attach(
     let mut sequence = 0u64;
     let mut announced_running = false;
     let mut viewport_changed = true;
+    let mut pty_closed = false;
     let mut paste: Option<(
         ox_pty::Paste,
         tokio::time::Instant,
@@ -786,11 +787,14 @@ async fn attach(
                     break;
                 }
             },
-            msg=ws.recv()=>{
+            msg=ws.recv(), if !pty_closed || (!viewport_changed && !updates.has_changed().unwrap_or(true))=>{
                 let Some(msg)=msg else{break};
                 if !allowed(app,grant){break;}
                 match msg {
                     Message::Text(s) => {
+                        if pty_closed {
+                            continue;
+                        }
                         let mut frame = serde_json::from_str::<Input>(&s);
                         if let Ok(Input::Scroll { rows }) = frame {
                             let (height, width) = screen.lock().unwrap().size();
@@ -798,7 +802,12 @@ async fn attach(
                                 row: height / 2, column: width / 2, ..Pointer::default()
                             } });
                         }
-                        let Some(pty) = session.pty.lock().unwrap().clone() else { continue; };
+                        let Some(pty) = session.pty.lock().unwrap().clone() else {
+                            paste = None;
+                            pty_closed = true;
+                            viewport_changed = true;
+                            continue;
+                        };
                         if matches!(frame, Ok(Input::Close)) {
                             session.close();
                             continue;
@@ -967,12 +976,33 @@ async fn attach(
                         let revoked_access = async {
                             while allowed(app, grant) && revoked.changed().await.is_ok() {}
                         };
-                        let sent = tokio::select! {
+                        enum InputSend {
+                            Sent,
+                            PtyClosed,
+                            Abort,
+                        }
+                        let send_outcome = tokio::select! {
                             biased;
-                            _ = revoked_access => false,
-                            sent = timeout(PASTE_IDLE, pty.send_input_async(bytes)) => matches!(sent, Ok(true)),
+                            _ = revoked_access => InputSend::Abort,
+                            sent = timeout(PASTE_IDLE, pty.send_input_async(bytes)) => match sent {
+                                Ok(true) => InputSend::Sent,
+                                Ok(false) => InputSend::PtyClosed,
+                                Err(_) => InputSend::Abort,
+                            },
                         };
-                        if !sent { break; }
+                        match send_outcome {
+                            InputSend::Sent => {}
+                            InputSend::PtyClosed => {
+                                // The PTY input queue closed because the process exited. Keep
+                                // the loop alive so the `update` branch flushes the final
+                                // viewport and `Control::Exit` instead of dropping the socket.
+                                paste = None;
+                                pty_closed = true;
+                                viewport_changed = true;
+                                continue;
+                            }
+                            InputSend::Abort => break,
+                        }
                         if finishing_paste {
                             paste = None;
                         }
@@ -1686,5 +1716,111 @@ mod tests {
         keys(&mut socket, "printf 'STILL_ALIVE\\n'; exit 0\r").await;
         wait_for_line(&mut socket, "STILL_ALIVE").await;
         while !matches!(event(&mut socket).await, Event::Exit { exit: Some(0) }) {}
+    }
+
+    #[tokio::test]
+    async fn trailing_input_after_pty_exit_still_delivers_final_viewport_and_exit() {
+        let (_directory, path, app) = app();
+        let active_effects = effects::Effects::default();
+        let attachment = active_effects.launch_attachment(None);
+        let notices = attachment.subscribe();
+        let (hooks, _effects) = effects::hooks(&active_effects);
+        let (pty, screen, events) = Terminal::start_with_options(
+            path,
+            TerminalCommand {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), "printf 'FINAL_LINE\\n'; exit 7".into()],
+            },
+            Box::new(|| Ok(())),
+            (24, 80),
+            TerminalOptions {
+                hooks,
+                ..TerminalOptions::default()
+            },
+        )
+        .unwrap();
+        let session = Arc::new(Session::new(None, pty, screen, active_effects));
+        // Wait for the process to exit and its PTY input receiver to close while
+        // keeping `session.pty` populated, then publish the final viewport/outcome.
+        while events.recv_async().await.is_ok() {
+            let _ = session.refresh();
+        }
+        assert!(session.refresh(), "session must carry exit outcome");
+        let pty_handle = session.pty.lock().unwrap().clone().unwrap();
+        assert!(
+            !pty_handle.send_input_async(b"probe".to_vec()).await,
+            "PTY input queue must already be closed"
+        );
+
+        let (client, server) = UnixStream::pair().unwrap();
+        let mut client_ws = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+        let server_ws = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+        // Pre-buffer trailing input on the client socket before `attach()` runs so
+        // the biased `select!` processes `ws.recv()` first and hits `PtyClosed`.
+        use futures_util::{SinkExt as _, StreamExt as _};
+        use tokio_tungstenite::tungstenite::Message as ClientMsg;
+        let trailing = serde_json::to_string(&Input::Keys {
+            text: "late-keystroke".into(),
+        })
+        .unwrap();
+        client_ws
+            .send(ClientMsg::text(trailing.clone()))
+            .await
+            .unwrap();
+        client_ws.send(ClientMsg::text(trailing)).await.unwrap();
+
+        let mut revoked = app.state.lock().unwrap().changed.subscribe();
+        let mut transport = Transport::Local(server_ws);
+        let serve_task = tokio::spawn({
+            let app = app.clone();
+            let session = Arc::clone(&session);
+            async move {
+                attach(
+                    &app,
+                    &None,
+                    &mut transport,
+                    &session,
+                    attachment,
+                    notices,
+                    &mut revoked,
+                )
+                .await;
+            }
+        });
+
+        let mut saw_running = false;
+        let mut saw_binary_viewport = false;
+        let mut saw_exit = None;
+        while let Ok(Some(Ok(msg))) = timeout(Duration::from_secs(5), client_ws.next()).await {
+            match msg {
+                ClientMsg::Binary(_) => saw_binary_viewport = true,
+                ClientMsg::Text(text) => {
+                    if let Ok(control) = serde_json::from_str::<Control>(&text) {
+                        match control {
+                            Control::Running { running: true } => saw_running = true,
+                            Control::Exit { exit } => {
+                                saw_exit = Some(exit);
+                                break;
+                            }
+                            Control::Error { error } => panic!("unexpected error: {error}"),
+                            _ => {}
+                        }
+                    }
+                }
+                ClientMsg::Close(_) => break,
+                _ => {}
+            }
+        }
+        serve_task.await.unwrap();
+        assert!(saw_running, "client must receive Control::Running");
+        assert!(
+            saw_binary_viewport,
+            "client must receive the final viewport frame before Control::Exit"
+        );
+        assert_eq!(
+            saw_exit,
+            Some(Some(7)),
+            "client must receive Control::Exit(7) instead of abrupt disconnect"
+        );
     }
 }

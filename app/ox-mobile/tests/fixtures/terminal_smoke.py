@@ -17,8 +17,9 @@ def draw(text):
 
 
 def expect(expected):
-    # Bound the whole step, even if the peer trickles bytes.
-    deadline = time.monotonic() + 60
+    # Bound the whole step, even if the peer trickles bytes, with headroom for
+    # slow simulator startup and a best-effort pre-input diagnostic capture.
+    deadline = time.monotonic() + 90
     for choices in expected:
         remaining = max(0, deadline - time.monotonic())
         if not select.select([sys.stdin], [], [], remaining)[0]:
