@@ -150,7 +150,7 @@ export async function handle(request, env, deps = {}) {
     return reply(503, 'transient', {}, 'provider_unreachable');
   }
 
-  return providerAnswer(response, config, env);
+  return providerAnswer(response, config, env, jwt);
 }
 
 /**
@@ -212,7 +212,7 @@ async function handleActivity(kind, input, env, now, send) {
     return reply(503, 'transient', {}, 'provider_unreachable');
   }
 
-  return providerAnswer(response, config, env);
+  return providerAnswer(response, config, env, jwt);
 }
 
 /**
@@ -253,15 +253,21 @@ export function buildActivityUpdatePayload(phase, startedAt, timestampSeconds) {
 }
 
 /** Maps an APNs answer to the same fixed words for both endpoints. */
-async function providerAnswer(response, config, env) {
-  if (response.status >= 200 && response.status <= 299) return reply(200, 'delivered');
+async function providerAnswer(response, config, env, jwt) {
+  if (response.status >= 200 && response.status <= 299) {
+    // Drain or cancel the body so Workers does not keep the subrequest slot open.
+    await response.body?.cancel?.().catch(() => {});
+    return reply(200, 'delivered');
+  }
 
   const reason = await providerReason(response);
   if (INVALID_TOKEN_REASONS.has(reason)) return reply(410, 'invalid_token', {}, reason);
   if (AUTH_REASONS.has(reason)) {
     // The next push signs again. This one is not retried: a second token
     // inside Apple's rotation interval would be refused as well.
-    if (reason === 'ExpiredProviderToken') await forgetProviderToken(config, env.TOKENS);
+    if (reason === 'ExpiredProviderToken' || reason === 'InvalidProviderToken') {
+      await forgetProviderToken(config, env.TOKENS, jwt);
+    }
     return reply(503, 'provider_auth', {}, reason);
   }
   if (response.status === 429 || response.status >= 500) {
@@ -398,9 +404,13 @@ function readConfig(env) {
   return { key, keyId, teamId, topic };
 }
 
-/** One refresh at a time in an isolate: requests that overlap share it. */
-const refreshing = new Map();
-
+/**
+ * Returns a fresh APNs provider token without sharing KV I/O promises across
+ * requests: Cloudflare Workers forbids awaiting another request's I/O context.
+ * Only plain immutable token state is shared in `memory`; if concurrent cold
+ * requests race to sign, only the first winner stores its token in `memory`
+ * and KV, and trailing requests adopt that same token before sending to APNs.
+ */
 async function providerToken(config, kv, now) {
   const fresh = (issuedAtMs) => {
     const age = now() - issuedAtMs;
@@ -409,24 +419,26 @@ async function providerToken(config, kv, now) {
   if (memory.token && memory.keyId === config.keyId && fresh(memory.issuedAtMs)) {
     return memory.token;
   }
-  let refresh = refreshing.get(config.keyId);
-  if (!refresh) {
-    refresh = refreshProviderToken(config, kv, now, fresh).finally(() => {
-      refreshing.delete(config.keyId);
-    });
-    refreshing.set(config.keyId, refresh);
-  }
-  return refresh;
-}
 
-async function refreshProviderToken(config, kv, now, fresh) {
   const stored = kv ? await kv.get(kvKey(config), 'json').catch(() => null) : null;
   if (stored && typeof stored.token === 'string' && fresh(stored.issuedAtMs)) {
     Object.assign(memory, { token: stored.token, issuedAtMs: stored.issuedAtMs, keyId: config.keyId });
     return stored.token;
   }
+
+  // Another request in this isolate may have refreshed while our KV read ran.
+  if (memory.token && memory.keyId === config.keyId && fresh(memory.issuedAtMs)) {
+    return memory.token;
+  }
+
   const issuedAtMs = now();
   const token = await signProviderToken(config, issuedAtMs);
+
+  // If another concurrent request finished signing first, adopt its token so
+  // APNs only ever sees one provider token and KV receives a single write.
+  if (memory.token && memory.keyId === config.keyId && fresh(memory.issuedAtMs)) {
+    return memory.token;
+  }
   Object.assign(memory, { token, issuedAtMs, keyId: config.keyId });
   if (kv) {
     await kv
@@ -436,8 +448,10 @@ async function refreshProviderToken(config, kv, now, fresh) {
   return token;
 }
 
-async function forgetProviderToken(config, kv) {
-  memory.token = undefined;
+async function forgetProviderToken(config, kv, jwt) {
+  if (memory.keyId === config.keyId && (jwt === undefined || memory.token === jwt)) {
+    memory.token = undefined;
+  }
   if (kv) await kv.delete(kvKey(config)).catch(() => {});
 }
 

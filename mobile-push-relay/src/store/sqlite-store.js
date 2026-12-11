@@ -42,6 +42,8 @@ export const DEFAULT_LEASE_MS = 30_000;
 const DEFAULT_RETRY_DELAY_MS = 5_000;
 const DEFAULT_ENQUEUE_LIMIT = 60;
 const DEFAULT_ENQUEUE_WINDOW_MS = 60_000;
+/** Keep terminal deliveries this long past expiry so late host retries still deduplicate. */
+export const DEFAULT_TERMINAL_RETENTION_MS = 24 * 60 * 60_000;
 const MAX_CLAIM_LIMIT = 1_000;
 const BUSY_RETRY_MS = 5_000;
 const BUSY_RETRY_SLEEP_MS = 10;
@@ -159,6 +161,55 @@ ORDER BY d.next_attempt_at, d.created_at, d.delivery_id
 LIMIT ?
 `;
 
+const HAS_ACTIVE_DELIVERY_SQL = `
+SELECT 1
+FROM deliveries
+WHERE state IN ('queued', 'leased')
+LIMIT 1
+`;
+
+const HAS_PRUNABLE_DELIVERY_SQL = `
+SELECT 1
+FROM deliveries
+WHERE state IN ('delivered', 'failed', 'expired', 'invalidated')
+  AND expires_at <= ?
+LIMIT 1
+`;
+
+const LEASE_DELIVERY_SQL = `
+UPDATE deliveries
+SET state = 'leased', attempts = attempts + 1,
+    lease_id = ?, lease_expires_at = ?, updated_at = ?
+WHERE delivery_id = ?
+`;
+
+const SWEEP_EXPIRED_SQL = `
+UPDATE deliveries
+SET state = 'expired', lease_id = NULL, lease_expires_at = NULL, updated_at = ?
+WHERE state IN ('queued', 'leased') AND expires_at <= ?
+`;
+
+const SWEEP_ABANDONED_SQL = `
+UPDATE deliveries
+SET state = 'failed', lease_id = NULL, lease_expires_at = NULL, updated_at = ?
+WHERE state = 'leased'
+  AND lease_expires_at IS NOT NULL
+  AND lease_expires_at <= ?
+  AND attempts >= max_attempts
+`;
+
+const SWEEP_EXHAUSTED_SQL = `
+UPDATE deliveries
+SET state = 'failed', lease_id = NULL, lease_expires_at = NULL, updated_at = ?
+WHERE state = 'queued' AND attempts >= max_attempts
+`;
+
+const PRUNE_TERMINAL_SQL = `
+DELETE FROM deliveries
+WHERE state IN ('delivered', 'failed', 'expired', 'invalidated')
+  AND expires_at <= ?
+`;
+
 const VALIDATE_LEASE_SQL = `
 SELECT 1
 FROM deliveries d
@@ -193,6 +244,8 @@ export class SqliteRelayStore extends RelayStore {
   #enqueueLimit;
   #enqueueWindowMs;
   #maxFencesPerHost;
+  #terminalRetentionMs;
+  #statements = new Map();
   #closed = false;
 
   constructor({
@@ -204,6 +257,7 @@ export class SqliteRelayStore extends RelayStore {
     enqueueLimit = DEFAULT_ENQUEUE_LIMIT,
     enqueueWindowMs = DEFAULT_ENQUEUE_WINDOW_MS,
     maxFencesPerHost = DEFAULT_MAX_FENCES_PER_HOST,
+    terminalRetentionMs = DEFAULT_TERMINAL_RETENTION_MS,
   } = {}) {
     super();
     if (typeof path !== 'string' || path.length === 0) throw new InvalidInputError('path');
@@ -215,6 +269,7 @@ export class SqliteRelayStore extends RelayStore {
     this.#enqueueLimit = positiveInteger(enqueueLimit, 'enqueueLimit');
     this.#enqueueWindowMs = positiveInteger(enqueueWindowMs, 'enqueueWindowMs');
     this.#maxFencesPerHost = positiveInteger(maxFencesPerHost, 'maxFencesPerHost');
+    this.#terminalRetentionMs = nonNegativeInteger(terminalRetentionMs, 'terminalRetentionMs');
 
     try {
       this.#db = new DatabaseSync(path);
@@ -639,25 +694,34 @@ export class SqliteRelayStore extends RelayStore {
     const { limit, hostId } = readClaimRequest(request);
     this.#ensureOpen();
 
+    // Fast read-only check: when no queued/leased deliveries exist and no
+    // terminal rows are past retention, skip taking a `BEGIN IMMEDIATE` write
+    // transaction on idle polls.
+    const probeNow = this.#timestamp();
+    try {
+      const hasActive = this.#stmt(HAS_ACTIVE_DELIVERY_SQL).get() !== undefined;
+      if (!hasActive) {
+        const pruneBefore = probeNow - this.#terminalRetentionMs;
+        const hasPrunable = this.#stmt(HAS_PRUNABLE_DELIVERY_SQL).get(pruneBefore) !== undefined;
+        if (!hasPrunable) return [];
+      }
+    } catch {
+      throw new StoreError();
+    }
+
     return this.#transaction(() => {
       const now = this.#timestamp();
       this.#sweep(now);
       const rows = hostId
-        ? this.#db.prepare(CLAIM_HOST_SQL).all(now, now, now, hostId, limit)
-        : this.#db.prepare(CLAIM_SQL).all(now, now, now, limit);
+        ? this.#stmt(CLAIM_HOST_SQL).all(now, now, now, hostId, limit)
+        : this.#stmt(CLAIM_SQL).all(now, now, now, limit);
       const leaseExpiresAt = now + this.#leaseMs;
       const leases = [];
+      const leaseStmt = this.#stmt(LEASE_DELIVERY_SQL);
 
       for (const row of rows) {
         const leaseId = newId();
-        this.#db
-          .prepare(
-            `UPDATE deliveries
-             SET state = 'leased', attempts = attempts + 1,
-                 lease_id = ?, lease_expires_at = ?, updated_at = ?
-             WHERE delivery_id = ?`,
-          )
-          .run(leaseId, leaseExpiresAt, now, row.delivery_id);
+        leaseStmt.run(leaseId, leaseExpiresAt, now, row.delivery_id);
         leases.push(
           Object.freeze({
             leaseId,
@@ -690,7 +754,7 @@ export class SqliteRelayStore extends RelayStore {
     const now = this.#timestamp();
 
     try {
-      const row = this.#db.prepare(VALIDATE_LEASE_SQL).get(leaseId, now, now);
+      const row = this.#stmt(VALIDATE_LEASE_SQL).get(leaseId, now, now);
       return { status: row ? 'valid' : 'stale_lease' };
     } catch {
       throw new StoreError();
@@ -824,11 +888,21 @@ export class SqliteRelayStore extends RelayStore {
   async close() {
     if (this.#closed) return;
     try {
+      this.#statements.clear();
       this.#db.close();
       this.#closed = true;
     } catch {
       throw new StoreError();
     }
+  }
+
+  #stmt(sql) {
+    let statement = this.#statements.get(sql);
+    if (statement === undefined) {
+      statement = this.#db.prepare(sql);
+      this.#statements.set(sql, statement);
+    }
+    return statement;
   }
 
   #initialize() {
@@ -913,30 +987,10 @@ export class SqliteRelayStore extends RelayStore {
   }
 
   #sweep(now) {
-    const expired = this.#db
-      .prepare(
-        `UPDATE deliveries
-         SET state = 'expired', lease_id = NULL, lease_expires_at = NULL, updated_at = ?
-         WHERE state IN ('queued', 'leased') AND expires_at <= ?`,
-      )
-      .run(now, now).changes;
-    const abandoned = this.#db
-      .prepare(
-        `UPDATE deliveries
-         SET state = 'failed', lease_id = NULL, lease_expires_at = NULL, updated_at = ?
-         WHERE state = 'leased'
-           AND lease_expires_at IS NOT NULL
-           AND lease_expires_at <= ?
-           AND attempts >= max_attempts`,
-      )
-      .run(now, now).changes;
-    const exhausted = this.#db
-      .prepare(
-        `UPDATE deliveries
-         SET state = 'failed', lease_id = NULL, lease_expires_at = NULL, updated_at = ?
-         WHERE state = 'queued' AND attempts >= max_attempts`,
-      )
-      .run(now).changes;
+    const expired = this.#stmt(SWEEP_EXPIRED_SQL).run(now, now).changes;
+    const abandoned = this.#stmt(SWEEP_ABANDONED_SQL).run(now, now).changes;
+    const exhausted = this.#stmt(SWEEP_EXHAUSTED_SQL).run(now).changes;
+    this.#stmt(PRUNE_TERMINAL_SQL).run(now - this.#terminalRetentionMs);
     return { expired, failed: abandoned + exhausted };
   }
 

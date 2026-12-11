@@ -195,7 +195,17 @@ export class FcmPushAdapter {
     }
 
     const error = parseFcmError(response.bodyText);
-    return classifyFcm(response.status, error, retryAfterMs(response.headers));
+    const outcome = classifyFcm(response.status, error, retryAfterMs(response.headers));
+    if (
+      outcome.status === 'provider_auth' &&
+      outcome.code !== 'project_not_found' &&
+      typeof this.#accessTokenProvider?.invalidate === 'function'
+    ) {
+      // Drop the rejected OAuth token so the next retry mints a fresh one
+      // instead of reusing a revoked/stale token until its 1-hour expiry.
+      this.#accessTokenProvider.invalidate(accessToken);
+    }
+    return outcome;
   }
 
   async #resolveAccessToken(nowMs) {

@@ -142,6 +142,7 @@ class RelayService {
   #requests = new Set();
   #sleepTimer;
   #wakeSleep;
+  #wakeRequested = false;
 
   #batches = 0;
   #workerErrors = 0;
@@ -211,7 +212,12 @@ class RelayService {
       // `createHostApi` answers its own failures. This only keeps a broken
       // handler promise from becoming an unhandled rejection, and it never
       // writes the failure anywhere.
-      const handler = handle(request, response).catch(() => response.destroy());
+      const isEnqueue = request.method === 'POST' && request.url === '/v1/notifications';
+      const handler = handle(request, response)
+        .then(() => {
+          if (isEnqueue && response.statusCode === 202) this.#wakeSleeper();
+        })
+        .catch(() => response.destroy());
       this.#requests.add(handler);
       const settled = () => this.#requests.delete(handler);
       void handler.then(settled, settled);
@@ -419,7 +425,16 @@ class RelayService {
             delayMs = backoffDelay(failures, this.#minBackoffMs, this.#maxBackoffMs);
           } else {
             failures = 0;
-            if (result.claimed === 0) delayMs = this.#idleDelayMs;
+            if (result.claimed === 0) {
+              if (this.#wakeRequested) {
+                this.#wakeRequested = false;
+                delayMs = 0;
+              } else {
+                delayMs = this.#idleDelayMs;
+              }
+            } else {
+              this.#wakeRequested = false;
+            }
           }
         }
 
@@ -449,8 +464,12 @@ class RelayService {
   }
 
   #wakeSleeper() {
+    this.#wakeRequested = true;
     const wake = this.#wakeSleep;
-    if (wake !== undefined) wake();
+    if (wake !== undefined) {
+      this.#wakeRequested = false;
+      wake();
+    }
   }
 }
 

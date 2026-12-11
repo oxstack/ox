@@ -239,3 +239,72 @@ test('a peer reset before headers is a transient transport failure', async (t) =
   });
   await assert.rejects(apnsSend(transport), TransportError);
 });
+
+test('APNs transport replaces a blackholed HTTP/2 session after a failed PING probe', async () => {
+  let connectCount = 0;
+  let blackholedSession = null;
+  const transport = createApnsHttp2Transport({
+    timeoutMs: 25,
+    pingTimeoutMs: 20,
+    connect: () => {
+      connectCount += 1;
+      if (connectCount === 1) {
+        const { session } = fakeSession(null);
+        // Simulate a half-open socket: PING never receives an ACK.
+        session.ping = () => true;
+        blackholedSession = session;
+        return session;
+      }
+      const { session } = fakeSession(OK);
+      session.ping = (cb) => {
+        setImmediate(() => cb(null, 1, Buffer.alloc(8)));
+        return true;
+      };
+      return session;
+    },
+  });
+
+  await assert.rejects(apnsSend(transport), (error) => {
+    assert.ok(error instanceof TransportError);
+    assert.equal(error.code, 'timeout');
+    return true;
+  });
+
+  // The retry detects the failed PING probe, drops the dead session, and reconnects.
+  const retry = await apnsSend(transport);
+  assert.equal(retry.status, 200);
+  assert.equal(blackholedSession.destroyed, true);
+  assert.equal(connectCount, 2);
+});
+
+test('APNs transport probes an idle session before sending and reconnects if dead', async () => {
+  let clock = 1_000_000;
+  let connectCount = 0;
+  let staleSession = null;
+  let pings = 0;
+  const transport = createApnsHttp2Transport({
+    now: () => clock,
+    idlePingMs: 60_000,
+    pingTimeoutMs: 20,
+    connect: () => {
+      connectCount += 1;
+      if (connectCount === 1) {
+        const { session } = fakeSession(OK);
+        session.ping = () => {
+          pings += 1;
+          return true; // Never answers
+        };
+        staleSession = session;
+        return session;
+      }
+      return fakeSession(OK).session;
+    },
+  });
+
+  assert.equal((await apnsSend(transport)).status, 200);
+  clock += 61_000;
+  assert.equal((await apnsSend(transport)).status, 200);
+  assert.equal(pings, 1);
+  assert.equal(staleSession.destroyed, true);
+  assert.equal(connectCount, 2);
+});

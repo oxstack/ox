@@ -2082,3 +2082,40 @@ test('queues a typed session only for a canonical FCM registration', async (t) =
     await store.close();
   }
 });
+
+test('prunes terminal deliveries once past retention while preserving recent dedup rows', async (t) => {
+  const { path, open, clock } = workspace(t, { terminalRetentionMs: 60_000 });
+  const store = open();
+
+  await register(store);
+  const oldRef = eventRef('old-delivered');
+  const recentRef = eventRef('recent-delivered');
+
+  await enqueue(store, oldRef, { expiresAt: NOW + 1_000 });
+  const [firstLease] = await store.claimDeliveries({ limit: 1 });
+  assert.equal((await store.completeDelivery({ leaseId: firstLease.leaseId })).status, 'delivered');
+
+  // Within retention: oldRef still deduplicates.
+  clock.advance(30_000);
+  assert.equal((await enqueue(store, oldRef, { expiresAt: clock.now + 1_000 })).status, EnqueueStatus.DUPLICATE);
+
+  await enqueue(store, recentRef, { expiresAt: clock.now + 50_000 });
+  const [secondLease] = await store.claimDeliveries({ limit: 1 });
+  assert.equal((await store.completeDelivery({ leaseId: secondLease.leaseId })).status, 'delivered');
+
+  // Past oldRef retention (expiresAt = NOW+1000, retention 60_000 -> NOW+61_000),
+  // while recentRef (expiresAt = NOW+80_000) is still within retention.
+  clock.set(NOW + 62_000);
+  assert.deepEqual(await store.claimDeliveries({ limit: 1 }), []);
+
+  const db = new DatabaseSync(path);
+  try {
+    const remaining = db
+      .prepare('SELECT event_ref FROM deliveries ORDER BY event_ref')
+      .all()
+      .map((row) => row.event_ref);
+    assert.deepEqual(remaining, [recentRef]);
+  } finally {
+    db.close();
+  }
+});

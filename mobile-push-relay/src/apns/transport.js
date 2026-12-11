@@ -3,6 +3,9 @@ import { InvalidInputError, TransportError, safeCode } from '../errors.js';
 
 const AUTHORITY = 'https://api.push.apple.com';
 const DEFAULT_TIMEOUT_MS = 10_000;
+const DEFAULT_PING_TIMEOUT_MS = 5_000;
+const DEFAULT_IDLE_PING_MS = 60_000;
+const TCP_KEEP_ALIVE_DELAY_MS = 60_000;
 const MAX_RESPONSE_BYTES = 8192;
 const DEVICE_TOKEN = /^[\x21-\x7E]{1,4096}$/;
 
@@ -22,25 +25,98 @@ const DEVICE_TOKEN = /^[\x21-\x7E]{1,4096}$/;
 export function createApnsHttp2Transport({
   connect = http2.connect,
   timeoutMs = DEFAULT_TIMEOUT_MS,
+  pingTimeoutMs = DEFAULT_PING_TIMEOUT_MS,
+  idlePingMs = DEFAULT_IDLE_PING_MS,
+  now = Date.now,
   maxResponseBytes = MAX_RESPONSE_BYTES,
 } = {}) {
   if (typeof connect !== 'function') throw new InvalidInputError('connect');
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new InvalidInputError('timeoutMs');
+  if (!Number.isFinite(pingTimeoutMs) || pingTimeoutMs <= 0) {
+    throw new InvalidInputError('pingTimeoutMs');
+  }
+  if (!Number.isFinite(idlePingMs) || idlePingMs <= 0) throw new InvalidInputError('idlePingMs');
+  if (typeof now !== 'function') throw new InvalidInputError('now');
   if (!Number.isSafeInteger(maxResponseBytes) || maxResponseBytes <= 0) {
     throw new InvalidInputError('maxResponseBytes');
   }
 
   let session = null;
+  let sessionMeta = null;
   let closed = false;
 
   function drop(value) {
-    if (session === value) session = null;
+    if (session === value) {
+      session = null;
+      sessionMeta = null;
+    }
+  }
+
+  function destroySession(value) {
+    drop(value);
+    try {
+      value.destroy();
+    } catch {
+      // Already destroyed.
+    }
+  }
+
+  function probeSession(target, meta, boundMs) {
+    if (typeof target.ping !== 'function') return Promise.resolve(true);
+    if (target.closed || target.destroyed) return Promise.resolve(false);
+    if (meta.probe) return meta.probe;
+    const probeMs = Math.max(1, Math.min(pingTimeoutMs, boundMs));
+    meta.probe = new Promise((resolve) => {
+      let settled = false;
+      const done = (ok) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(pingTimer);
+        target.off('close', onGone);
+        target.off('error', onGone);
+        meta.probe = null;
+        if (ok) {
+          meta.lastActivityAt = now();
+          resolve(true);
+        } else {
+          destroySession(target);
+          resolve(false);
+        }
+      };
+      const onGone = () => done(false);
+      const pingTimer = setTimeout(() => done(false), probeMs);
+      pingTimer.unref?.();
+      target.once('close', onGone);
+      target.once('error', onGone);
+      try {
+        target.ping((error) => done(!error));
+      } catch {
+        done(false);
+      }
+    });
+    return meta.probe;
+  }
+
+  function enableKeepAlive(target) {
+    try {
+      target.socket?.setKeepAlive?.(true, TCP_KEEP_ALIVE_DELAY_MS);
+    } catch {
+      // Best-effort socket tuning.
+    }
   }
 
   function acquire() {
     if (closed) throw new TransportError('closed');
-    if (session && !session.closed && !session.destroyed) return session;
+    if (session && !session.closed && !session.destroyed) {
+      return { current: session, meta: sessionMeta };
+    }
     const next = connect(AUTHORITY);
+    const meta = { lastActivityAt: now(), probe: null };
+    enableKeepAlive(next);
+    next.once('connect', () => {
+      meta.lastActivityAt = now();
+      enableKeepAlive(next);
+    });
     // Registered once per session, so a reused session does not accumulate
     // listeners and a dead one is never handed to the next send.
     next.on('error', () => drop(next));
@@ -54,7 +130,16 @@ export function createApnsHttp2Transport({
       }
     }
     session = next;
-    return next;
+    sessionMeta = meta;
+    return { current: next, meta };
+  }
+
+  function needsProbe(current, meta) {
+    return (
+      typeof current.ping === 'function' &&
+      !current.connecting &&
+      (meta.probe !== null || now() - meta.lastActivityAt >= idlePingMs)
+    );
   }
 
   return {
@@ -63,6 +148,7 @@ export function createApnsHttp2Transport({
       closed = true;
       const current = session;
       session = null;
+      sessionMeta = null;
       if (!current) return;
       try {
         current.close();
@@ -79,7 +165,15 @@ export function createApnsHttp2Transport({
       if (typeof payload !== 'string') throw new InvalidInputError('payload');
       const deadline =
         Number.isFinite(callTimeoutMs) && callTimeoutMs > 0 ? callTimeoutMs : timeoutMs;
-      const current = acquire();
+      const startedAt = now();
+      let { current, meta } = acquire();
+      if (needsProbe(current, meta)) {
+        const healthy = await probeSession(current, meta, deadline);
+        if (!healthy) {
+          ({ current, meta } = acquire());
+        }
+      }
+      const remaining = Math.max(1, deadline - Math.max(0, now() - startedAt));
 
       return await new Promise((resolve, reject) => {
         let settled = false;
@@ -89,7 +183,11 @@ export function createApnsHttp2Transport({
         const chunks = [];
         let request = null;
 
-        const finish = (settle, value, { destroyStream = false, destroySession = false } = {}) => {
+        const finish = (
+          settle,
+          value,
+          { destroyStream = false, destroySession: dropWhole = false, probe = false } = {},
+        ) => {
           if (settled) return;
           settled = true;
           clearTimeout(timer);
@@ -102,15 +200,14 @@ export function createApnsHttp2Transport({
               // The stream is already gone; the outcome is decided.
             }
           }
-          if (destroySession) {
+          if (dropWhole) {
             // A stalled connection is not reused: destroy it rather than wait
             // for a graceful close that would never finish.
-            drop(current);
-            try {
-              current.destroy();
-            } catch {
-              // Already destroyed.
-            }
+            destroySession(current);
+          } else if (probe) {
+            // Check whether the underlying HTTP/2 connection is half-open so
+            // subsequent retries open a fresh session instead of hanging again.
+            void probeSession(current, meta, deadline);
           }
           settle(value);
         };
@@ -121,10 +218,11 @@ export function createApnsHttp2Transport({
           finish(reject, new TransportError('closed'), { destroySession: true });
 
         // A short event deadline belongs to its stream. Other approvals
-        // using the same connection can still have time to complete.
+        // using the same connection can still have time to complete; a
+        // background PING checks whether the shared session itself went dark.
         const timer = setTimeout(
-          () => finish(reject, new TransportError('timeout'), { destroyStream: true }),
-          deadline,
+          () => finish(reject, new TransportError('timeout'), { destroyStream: true, probe: true }),
+          remaining,
         );
 
         current.on('error', onSessionError);
@@ -142,10 +240,12 @@ export function createApnsHttp2Transport({
         }
 
         request.on('response', (receivedHeaders) => {
+          meta.lastActivityAt = now();
           status = receivedHeaders[':status'];
           responseHeaders = receivedHeaders;
         });
         request.on('data', (chunk) => {
+          meta.lastActivityAt = now();
           const room = maxResponseBytes - received;
           if (room <= 0) return;
           const buffer = toBuffer(chunk);
@@ -156,6 +256,7 @@ export function createApnsHttp2Transport({
           finish(reject, new TransportError(safeCode(error?.code)), { destroyStream: true });
         });
         request.on('end', () => {
+          meta.lastActivityAt = now();
           if (!Number.isInteger(status) || request.rstCode) {
             finish(reject, new TransportError('closed'));
             return;

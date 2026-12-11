@@ -639,3 +639,47 @@ test('validates lifecycle settings before binding a socket', async (t) => {
   assert.equal(service.stats().state, 'created');
   assert.deepEqual(await service.stop(), { drained: true });
 });
+
+test('wakes the idle dispatch loop immediately when a notification is enqueued', async (t) => {
+  const ws = workspace(t);
+  const store = ws.openStore();
+  let deliveredCount = 0;
+  const { address } = await ws.start({
+    store,
+    idleDelayMs: 5_000,
+    adapters: {
+      apns: {
+        async send() {
+          deliveredCount += 1;
+          return { provider: Provider.APNS, status: 'delivered' };
+        },
+      },
+    },
+  });
+
+  // Let the initial empty claim settle into the 5-second idle sleep.
+  await sleep(40);
+  const reg = await call(address.port, {
+    method: 'PUT',
+    path: '/v1/registrations',
+    headers: authHeaders(ws.credential),
+    body: registerBody(),
+  });
+  assert.equal(reg.status, 200);
+
+  const startedAt = Date.now();
+  const enqueued = await call(address.port, {
+    method: 'POST',
+    path: '/v1/notifications',
+    headers: authHeaders(ws.credential),
+    body: JSON.stringify({
+      installationId: INSTALLATION,
+      eventRef: EVENT_REF,
+      expiresAt: ws.now() + 60_000,
+    }),
+  });
+  assert.equal(enqueued.status, 202);
+  await waitFor(() => deliveredCount === 1, 1_500);
+  const elapsed = Date.now() - startedAt;
+  assert.ok(elapsed < 1_000, `expected immediate wakeup, took ${elapsed}ms`);
+});
