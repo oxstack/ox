@@ -61,11 +61,10 @@ export function createApnsHttp2Transport({
     }
   }
 
-  function probeSession(target, meta, boundMs) {
+  function probeSession(target, meta) {
     if (typeof target.ping !== 'function') return Promise.resolve(true);
     if (target.closed || target.destroyed) return Promise.resolve(false);
     if (meta.probe) return meta.probe;
-    const probeMs = Math.max(1, Math.min(pingTimeoutMs, boundMs));
     meta.probe = new Promise((resolve) => {
       let settled = false;
       const done = (ok) => {
@@ -84,7 +83,7 @@ export function createApnsHttp2Transport({
         }
       };
       const onGone = () => done(false);
-      const pingTimer = setTimeout(() => done(false), probeMs);
+      const pingTimer = setTimeout(() => done(false), pingTimeoutMs);
       pingTimer.unref?.();
       target.once('close', onGone);
       target.once('error', onGone);
@@ -170,10 +169,7 @@ export function createApnsHttp2Transport({
       if (needsProbe(current, meta)) {
         const probeRemaining = deadline - Math.max(0, now() - startedAt);
         if (probeRemaining <= 0) throw new TransportError('timeout');
-        const healthy = await waitWithin(
-          probeSession(current, meta, deadline),
-          probeRemaining,
-        );
+        const healthy = await waitWithin(probeSession(current, meta), probeRemaining);
         if (healthy === 'timeout') throw new TransportError('timeout');
         if (!healthy) {
           ({ current, meta } = acquire());
@@ -214,7 +210,7 @@ export function createApnsHttp2Transport({
           } else if (probe) {
             // Check whether the underlying HTTP/2 connection is half-open so
             // subsequent retries open a fresh session instead of hanging again.
-            void probeSession(current, meta, deadline);
+            void probeSession(current, meta);
           }
           settle(value);
         };

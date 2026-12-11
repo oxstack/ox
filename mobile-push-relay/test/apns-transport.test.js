@@ -344,3 +344,34 @@ test('APNs transport bounds each caller independently when joining an in-flight 
   assert.equal((await callerA).status, 200);
   assert.equal(requests.length, 2);
 });
+
+test('a short-lived timed-out send does not shorten the shared PING health check', async () => {
+  let finishSecond;
+  const { session } = fakeSession((request) => {
+    if (request.headers[':path'].endsWith('/slow-ok')) {
+      finishSecond = () => {
+        request.emit('response', { ':status': 200 });
+        request.emit('data', '{}');
+        request.emit('end');
+      };
+    }
+  });
+  session.ping = (cb) => {
+    setTimeout(() => cb(null, 50, Buffer.alloc(8)), 55);
+    return true;
+  };
+  const transport = createApnsHttp2Transport({
+    pingTimeoutMs: 250,
+    connect: () => session,
+  });
+
+  const shortSend = apnsSend(transport, { deviceToken: 'short-expiry', timeoutMs: 15 });
+  const longSend = apnsSend(transport, { deviceToken: 'slow-ok', timeoutMs: 1_000 });
+
+  await assert.rejects(shortSend, (error) => error instanceof TransportError && error.code === 'timeout');
+  // Wait past 2x shortSend's timeout (30ms) while the PING (55ms) is still healthy.
+  await new Promise((resolve) => setTimeout(resolve, 75));
+  assert.equal(session.destroyed, false);
+  finishSecond();
+  assert.equal((await longSend).status, 200);
+});
