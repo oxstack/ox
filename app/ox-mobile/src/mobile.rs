@@ -848,14 +848,14 @@ impl Mobile {
         let find_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search loaded messages"));
         let mut subscriptions = vec![
-            cx.subscribe_in(&model_search, window, |_, _, event, _, cx| {
-                keyboard(event);
+            cx.subscribe_in(&model_search, window, |_, _, event, window, cx| {
+                keyboard(event, window, cx);
                 if matches!(event, InputEvent::Change) {
                     cx.notify();
                 }
             }),
-            cx.subscribe_in(&find_input, window, |app, _, event, _, cx| {
-                keyboard(event);
+            cx.subscribe_in(&find_input, window, |app, _, event, window, cx| {
+                keyboard(event, window, cx);
                 if matches!(event, InputEvent::Change) {
                     app.find_limit = crate::transcript_find::RESULTS_PER_PAGE;
                     app.find_results = None;
@@ -863,10 +863,14 @@ impl Mobile {
                     cx.notify();
                 }
             }),
-            cx.subscribe_in(&address, window, |_, _, event, _, _| keyboard(event)),
-            cx.subscribe_in(&code, window, |_, _, event, _, _| keyboard(event)),
-            cx.subscribe_in(&handoff_request, window, |_, _, event, _, cx| {
-                keyboard(event);
+            cx.subscribe_in(&address, window, |_, _, event, window, cx| {
+                keyboard(event, window, cx)
+            }),
+            cx.subscribe_in(&code, window, |_, _, event, window, cx| {
+                keyboard(event, window, cx)
+            }),
+            cx.subscribe_in(&handoff_request, window, |_, _, event, window, cx| {
+                keyboard(event, window, cx);
                 // The Start button follows whether a request has been typed.
                 if matches!(event, InputEvent::Change) {
                     cx.notify();
@@ -874,7 +878,7 @@ impl Mobile {
             }),
             #[cfg(target_os = "android")]
             cx.subscribe_in(&composer, window, |this, input, event, window, cx| {
-                keyboard(event);
+                keyboard(event, window, cx);
                 if matches!(event, InputEvent::Change) {
                     let owner = this.owner().map(str::to_owned);
                     let value = input.read(cx).value().to_string();
@@ -1272,6 +1276,7 @@ impl Mobile {
             copied_ask_id: None,
             gallery_scene: None,
         };
+        KEYBOARD_ROOT_FOCUS.with(|root| *root.borrow_mut() = Some(app.root_focus.clone()));
         #[cfg(target_os = "android")]
         {
             // The keyboard inset arrives from the window-insets callback, which
@@ -1285,6 +1290,14 @@ impl Mobile {
                             app.keyboard_px = bottom;
                             if let Some(providers) = &app.providers {
                                 providers.update(cx, |_, cx| cx.notify());
+                            }
+                            if let Some(terminal) = &app.host_terminal {
+                                terminal.update(cx, |_, cx| cx.notify());
+                            }
+                            if let Some(key) = &app.visible_inline_terminal
+                                && let Some(terminal) = app.inline_terminals.get(key)
+                            {
+                                terminal.update(cx, |_, cx| cx.notify());
                             }
                             cx.notify();
                         })
@@ -2661,7 +2674,7 @@ impl Mobile {
         if screen != Screen::Settings {
             self.device_protection_request = None;
         }
-        window.blur(cx);
+        Self::dismiss_keyboard(window, cx);
         // The provider screen holds the paired client it was opened for.
         // Leaving it drops the wait and the form.
         if self.screen == Screen::Providers && screen != Screen::Providers {
@@ -4887,8 +4900,8 @@ impl Mobile {
                 .collect();
             self.question_subscriptions
                 .extend(fields.iter().map(|field| {
-                    cx.subscribe_in(field, window, |_, _, event, _, cx| {
-                        keyboard(event);
+                    cx.subscribe_in(field, window, |_, _, event, window, cx| {
+                        keyboard(event, window, cx);
                         cx.notify();
                     })
                 }));
@@ -6438,10 +6451,59 @@ impl Mobile {
     }
 }
 
-pub(crate) fn keyboard(event: &InputEvent) {
+thread_local! {
+    static KEYBOARD_ROOT_FOCUS: std::cell::RefCell<Option<gpui::FocusHandle>> =
+        const { std::cell::RefCell::new(None) };
+    static KEYBOARD_GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn next_keyboard_generation() -> u64 {
+    KEYBOARD_GENERATION.with(|generation| {
+        let next = generation.get().wrapping_add(1);
+        generation.set(next);
+        next
+    })
+}
+
+fn keyboard_generation() -> u64 {
+    KEYBOARD_GENERATION.with(std::cell::Cell::get)
+}
+
+fn any_field_focused(window: &Window, cx: &App) -> bool {
+    window.focused(cx).is_some_and(|focused| {
+        KEYBOARD_ROOT_FOCUS.with(|root| root.borrow().as_ref() != Some(&focused))
+    })
+}
+
+pub(crate) fn show_keyboard() {
+    next_keyboard_generation();
+    gpui_mobile::show_keyboard();
+}
+
+pub(crate) fn hide_keyboard_now() {
+    next_keyboard_generation();
+    gpui_mobile::hide_keyboard();
+}
+
+/// Hide the software keyboard once the current focus update settles, unless
+/// another text field took focus or a newer `show_keyboard` call superseded it.
+pub(crate) fn hide_keyboard_on_blur(window: &mut Window, cx: &mut App) {
+    let generation = keyboard_generation();
+    window.defer(cx, move |window, cx| {
+        let same_generation = keyboard_generation() == generation;
+        if crate::keyboard_dismiss::should_hide_on_blur(
+            same_generation,
+            any_field_focused(window, cx),
+        ) {
+            gpui_mobile::hide_keyboard();
+        }
+    });
+}
+
+pub(crate) fn keyboard(event: &InputEvent, window: &mut Window, cx: &mut App) {
     match event {
-        InputEvent::Focus => gpui_mobile::show_keyboard(),
-        InputEvent::Blur => gpui_mobile::hide_keyboard(),
+        InputEvent::Focus => show_keyboard(),
+        InputEvent::Blur => hide_keyboard_on_blur(window, cx),
         _ => {}
     }
 }
@@ -7460,16 +7522,18 @@ impl Mobile {
             .is_some_and(|focused| focused != self.root_focus)
     }
 
-    /// Put the keyboard away and keep what was typed: blur the GPUI field, and
-    /// on iOS end editing in the native composer.
+    /// Put the keyboard away and keep what was typed: blur the GPUI field,
+    /// hide the GPUI keyboard if nothing refocuses in this turn, and on iOS
+    /// end editing in the native composer.
     pub(crate) fn dismiss_keyboard(window: &mut Window, cx: &mut App) {
         window.blur(cx);
         #[cfg(target_os = "ios")]
         ios_keyboard::end_editing();
+        hide_keyboard_on_blur(window, cx);
     }
 
-    /// Listens to every scroll before the scrolled element does, so a finger
-    /// pan anywhere hides the keyboard even when a nested list consumes it.
+    /// Listens to every scroll before the scrolled element does, so a vertical
+    /// finger pan hides the keyboard even when a nested list consumes it.
     fn keyboard_drag_dismissal(&self) -> impl IntoElement {
         #[cfg(target_os = "android")]
         let keyboard_px = self.keyboard_px;
@@ -7485,7 +7549,7 @@ impl Mobile {
                     // Read now: the native composer's keyboard changes without a render.
                     #[cfg(target_os = "ios")]
                     let keyboard_visible = gpui_mobile::keyboard_height() > 0.0;
-                    let delta = event.delta.pixel_delta(px(16.)).y;
+                    let delta = event.delta.pixel_delta(px(16.));
                     if crate::keyboard_dismiss::scroll_dismisses(
                         keyboard_visible,
                         event.source == gpui::ScrollSource::Touch,
@@ -7493,7 +7557,8 @@ impl Mobile {
                             event.touch_phase,
                             gpui::TouchPhase::Started | gpui::TouchPhase::Moved
                         ),
-                        f32::from(delta),
+                        f32::from(delta.x),
+                        f32::from(delta.y),
                     ) {
                         Self::dismiss_keyboard(window, cx);
                     }
@@ -7502,6 +7567,16 @@ impl Mobile {
         )
         .absolute()
         .size_0()
+    }
+
+    fn terminal_inline_dismiss(&self, window: &Window, cx: &App) -> bool {
+        if self.screen == Screen::Terminal {
+            return self
+                .host_terminal
+                .as_ref()
+                .is_some_and(|terminal| terminal.read(cx).is_terminal_focused(window));
+        }
+        self.inline_terminal_focused(window, cx)
     }
 
     #[cfg(target_os = "android")]
@@ -7542,7 +7617,7 @@ impl Mobile {
         if !crate::keyboard_dismiss::done_bar(
             self.field_focused(window, cx),
             visible,
-            composer_inline_dismiss || self.screen == Screen::Terminal,
+            composer_inline_dismiss || self.terminal_inline_dismiss(window, cx),
         ) {
             return None;
         }
@@ -8901,8 +8976,8 @@ impl Mobile {
                                             let sub = cx.subscribe_in(
                                                 &input,
                                                 window,
-                                                |_, _, event, _, _| {
-                                                    keyboard(event);
+                                                |_, _, event, window, cx| {
+                                                    keyboard(event, window, cx);
                                                 },
                                             );
                                             app.new_folder = Some((input, sub));

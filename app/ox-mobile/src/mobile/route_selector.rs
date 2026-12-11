@@ -50,8 +50,8 @@ impl RoutePickerWidget {
     pub(super) fn new(window: &mut Window, cx: &mut Context<Mobile>) -> Self {
         let search =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search models or providers…"));
-        let subscription = cx.subscribe_in(&search, window, |app, _, event, _, cx| {
-            keyboard(event);
+        let subscription = cx.subscribe_in(&search, window, |app, _, event, window, cx| {
+            keyboard(event, window, cx);
             if matches!(event, InputEvent::Change) {
                 app.route_picker.state.on_query_changed();
                 cx.notify();

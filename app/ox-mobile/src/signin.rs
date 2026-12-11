@@ -102,15 +102,16 @@ impl SubscriptionLogin {
                     .placeholder(placeholder)
                     .masked(true)
             });
-            login._code_events = Some(cx.subscribe_in(&code, window, |app, _, event, _, cx| {
-                super::keyboard(event);
-                if matches!(event, InputEvent::Change)
-                    && let Some(login) = app.login.as_mut()
-                {
-                    login.code_error = None;
-                }
-                cx.notify();
-            }));
+            login._code_events =
+                Some(cx.subscribe_in(&code, window, |app, _, event, window, cx| {
+                    super::keyboard(event, window, cx);
+                    if matches!(event, InputEvent::Change)
+                        && let Some(login) = app.login.as_mut()
+                    {
+                        login.code_error = None;
+                    }
+                    cx.notify();
+                }));
             login.code = Some(code);
         }
         login

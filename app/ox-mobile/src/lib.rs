@@ -227,7 +227,7 @@ fn keyboard_on_tap(input: impl IntoElement, focus: FocusHandle) -> impl IntoElem
         .child(input)
         .capture_any_mouse_down(move |event, window, _| {
             if event.button == MouseButton::Left && focus.is_focused(window) {
-                gpui_mobile::show_keyboard();
+                crate::mobile::show_keyboard();
             }
         })
 }

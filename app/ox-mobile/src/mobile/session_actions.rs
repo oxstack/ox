@@ -692,7 +692,7 @@ impl Mobile {
         input.update(cx, |input, cx| input.set_value(title, window, cx));
         let focus = input.read(cx).focus_handle(cx);
         let subscription = cx.subscribe_in(&input, window, |app, _, event, window, cx| {
-            keyboard(event);
+            keyboard(event, window, cx);
             match event {
                 InputEvent::PressEnter { .. } => app.save_rename(window, cx),
                 // The save button follows the value typed on the phone.

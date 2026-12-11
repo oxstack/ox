@@ -162,8 +162,8 @@ impl Providers {
             .chain(models_url.iter())
             .chain(advanced_inputs.values())
             .map(|input| {
-                cx.subscribe_in(input, window, |_, _, event, _, cx| {
-                    keyboard(event);
+                cx.subscribe_in(input, window, |_, _, event, window, cx| {
+                    keyboard(event, window, cx);
                     cx.notify();
                 })
             })

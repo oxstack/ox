@@ -69,8 +69,8 @@ impl WebSearch {
         let subscriptions = [&credential_env, &max_results, &timeout_seconds]
             .into_iter()
             .map(|input| {
-                cx.subscribe_in(input, window, |_, _, event, _, cx| {
-                    keyboard(event);
+                cx.subscribe_in(input, window, |_, _, event, window, cx| {
+                    keyboard(event, window, cx);
                     cx.notify();
                 })
             })

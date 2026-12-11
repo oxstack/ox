@@ -50,7 +50,7 @@ impl StarredModels {
     pub(crate) fn new(client: PairedClient, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search or enter alias"));
         let subscription = cx.subscribe_in(&search, window, |this, _, event, window, cx| {
-            keyboard(event);
+            keyboard(event, window, cx);
             match event {
                 InputEvent::Change => {
                     this.catalog_limit = CATALOG_PAGE;

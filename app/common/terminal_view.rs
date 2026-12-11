@@ -333,6 +333,11 @@ impl Display {
                 .placeholder("Terminal font family")
         });
         input.focus_handle(cx).focus(window, cx);
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        cx.subscribe_in(&input, window, |_, _, event: &InputEvent, window, cx| {
+            crate::mobile::keyboard(event, window, cx);
+        })
+        .detach();
         self.font_field = Some(input);
     }
 
@@ -350,6 +355,12 @@ impl Display {
 
     pub(crate) fn font_field(&self) -> Option<Input> {
         self.font_field.as_ref().map(Input::new)
+    }
+
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    pub(crate) fn font_focus(&self, cx: &App) -> Option<gpui::FocusHandle> {
+        use gpui::Focusable as _;
+        self.font_field.as_ref().map(|field| field.focus_handle(cx))
     }
 
     pub(crate) fn clear_selection(&mut self) {
@@ -425,7 +436,11 @@ impl Display {
         }
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("Find in viewport"));
         input.focus_handle(cx).focus(window, cx);
-        cx.subscribe(&input, |_, _, event: &InputEvent, cx| {
+        cx.subscribe_in(&input, window, |_, _, event: &InputEvent, window, cx| {
+            #[cfg(any(target_os = "ios", target_os = "android"))]
+            crate::mobile::keyboard(event, window, cx);
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
+            let _ = window;
             if matches!(event, InputEvent::Change) {
                 cx.notify();
             }
@@ -447,6 +462,12 @@ impl Display {
 
     pub(crate) fn search_field(&self) -> Option<Input> {
         self.search.as_ref().map(Input::new)
+    }
+
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    pub(crate) fn search_focus(&self, cx: &App) -> Option<gpui::FocusHandle> {
+        use gpui::Focusable as _;
+        self.search.as_ref().map(|field| field.focus_handle(cx))
     }
 
     fn selection_valid(&self, selection: Selection, grid: &Grid) -> bool {

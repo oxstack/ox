@@ -114,8 +114,8 @@ async fn project_memory(
 impl Mobile {
     fn init_memory_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter memories"));
-        let subscription = cx.subscribe_in(&input, window, |_, _, event, _, cx| {
-            keyboard(event);
+        let subscription = cx.subscribe_in(&input, window, |_, _, event, window, cx| {
+            keyboard(event, window, cx);
             if matches!(event, InputEvent::Change) {
                 cx.notify();
             }
@@ -220,16 +220,16 @@ impl Mobile {
                 .placeholder("Memory note")
                 .default_value(initial)
         });
-        let subscription = cx.subscribe_in(&text, window, |_, _, event, _, cx| {
-            keyboard(event);
+        let subscription = cx.subscribe_in(&text, window, |_, _, event, window, cx| {
+            keyboard(event, window, cx);
             if matches!(event, InputEvent::Change) {
                 cx.notify();
             }
         });
         let tags = cx
             .new(|cx| InputState::new(window, cx).placeholder("Tags, comma-separated (optional)"));
-        let tags_subscription = cx.subscribe_in(&tags, window, |_, _, event, _, cx| {
-            keyboard(event);
+        let tags_subscription = cx.subscribe_in(&tags, window, |_, _, event, window, cx| {
+            keyboard(event, window, cx);
             if matches!(event, InputEvent::Change) {
                 cx.notify();
             }

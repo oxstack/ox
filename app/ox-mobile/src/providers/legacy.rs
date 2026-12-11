@@ -66,8 +66,8 @@ impl Editor {
         let subscriptions = fields
             .iter()
             .map(|row| {
-                cx.subscribe_in(&row.input, window, |_, _, event, _, cx| {
-                    keyboard(event);
+                cx.subscribe_in(&row.input, window, |_, _, event, window, cx| {
+                    keyboard(event, window, cx);
                     cx.notify();
                 })
             })
