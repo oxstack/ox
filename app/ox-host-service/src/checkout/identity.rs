@@ -1,14 +1,283 @@
 //! A portable identity for matching registered checkouts without disclosing their URLs.
 use super::{git, line, run};
 use sha2::{Digest, Sha256};
-use std::path::Path;
+use std::{
+    collections::{HashMap, VecDeque},
+    env,
+    ffi::OsString,
+    fs,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    sync::{LazyLock, Mutex},
+};
 use url::{Host, Url};
+
+const ORIGIN_CACHE_CAPACITY: usize = 512;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileStamp {
+    path: PathBuf,
+    meta: Option<(u64, u64, u64, i64, i64, i64, i64)>,
+}
+
+impl FileStamp {
+    fn capture(path: PathBuf) -> Self {
+        let meta = fs::metadata(&path).ok().map(|m| {
+            (
+                m.dev(),
+                m.ino(),
+                m.len(),
+                m.mtime(),
+                m.mtime_nsec(),
+                m.ctime(),
+                m.ctime_nsec(),
+            )
+        });
+        Self { path, meta }
+    }
+
+    fn matches(&self) -> bool {
+        Self::capture(self.path.clone()).meta == self.meta
+    }
+}
+
+struct CachedOrigin {
+    home: Option<OsString>,
+    xdg_config_home: Option<OsString>,
+    stamps: Vec<FileStamp>,
+    origin: Option<String>,
+}
+
+#[derive(Default)]
+struct OriginCache {
+    entries: HashMap<PathBuf, CachedOrigin>,
+    order: VecDeque<PathBuf>,
+}
+
+impl OriginCache {
+    fn get(&self, project: &Path) -> Option<Option<String>> {
+        if env::var_os("GIT_CONFIG_GLOBAL").is_some()
+            || env::var_os("GIT_CONFIG_SYSTEM").is_some()
+            || env::var_os("GIT_CONFIG_NOSYSTEM").is_some()
+        {
+            return None;
+        }
+        let entry = self.entries.get(project)?;
+        if entry.home != env::var_os("HOME")
+            || entry.xdg_config_home != env::var_os("XDG_CONFIG_HOME")
+        {
+            return None;
+        }
+        entry
+            .stamps
+            .iter()
+            .all(FileStamp::matches)
+            .then(|| entry.origin.clone())
+    }
+
+    fn put(
+        &mut self,
+        project: PathBuf,
+        home: Option<OsString>,
+        xdg_config_home: Option<OsString>,
+        stamps: Vec<FileStamp>,
+        origin: Option<String>,
+    ) {
+        if !self.entries.contains_key(&project) {
+            if self.entries.len() >= ORIGIN_CACHE_CAPACITY
+                && let Some(evicted) = self.order.pop_front()
+            {
+                self.entries.remove(&evicted);
+            }
+            self.order.push_back(project.clone());
+        }
+        self.entries.insert(
+            project,
+            CachedOrigin {
+                home,
+                xdg_config_home,
+                stamps,
+                origin,
+            },
+        );
+    }
+}
+
+static ORIGIN_CACHE: LazyLock<Mutex<OriginCache>> = LazyLock::new(Mutex::default);
+
+enum GitDirLookup {
+    Found {
+        dot_git_file: Option<PathBuf>,
+        git_dir: PathBuf,
+        common_dir: PathBuf,
+    },
+    NotARepo,
+    Uncacheable,
+}
+
+fn resolve_git_dirs(project: &Path) -> GitDirLookup {
+    for ancestor in project.ancestors() {
+        let dot_git = ancestor.join(".git");
+        let Ok(meta) = fs::symlink_metadata(&dot_git) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            return GitDirLookup::Uncacheable;
+        }
+        if meta.is_dir() {
+            return GitDirLookup::Found {
+                dot_git_file: None,
+                git_dir: dot_git.clone(),
+                common_dir: dot_git,
+            };
+        }
+        if meta.is_file() {
+            let Ok(text) = fs::read_to_string(&dot_git) else {
+                return GitDirLookup::Uncacheable;
+            };
+            let Some(raw) = text
+                .lines()
+                .next()
+                .and_then(|line| line.strip_prefix("gitdir:"))
+                .map(str::trim)
+            else {
+                return GitDirLookup::Uncacheable;
+            };
+            let raw_path = Path::new(raw);
+            let git_dir = if raw_path.is_absolute() {
+                raw_path.to_path_buf()
+            } else {
+                ancestor.join(raw_path)
+            };
+            let common_dir = match fs::read_to_string(git_dir.join("commondir")) {
+                Ok(rel) => {
+                    let rel = rel.trim();
+                    let rel_path = Path::new(rel);
+                    if rel_path.is_absolute() {
+                        rel_path.to_path_buf()
+                    } else {
+                        git_dir.join(rel_path)
+                    }
+                }
+                Err(_) => git_dir.clone(),
+            };
+            return GitDirLookup::Found {
+                dot_git_file: Some(dot_git),
+                git_dir,
+                common_dir,
+            };
+        }
+        return GitDirLookup::Uncacheable;
+    }
+    GitDirLookup::NotARepo
+}
+
+fn config_uses_includes(path: &Path) -> bool {
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    let lower = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
+    lower.contains("[include]") || lower.contains("[includeif")
+}
+
+/// Build filesystem stamps covering every file that can affect
+/// `git -C <project> remote get-url origin`. Returns `None` when the
+/// environment or git config uses overrides/includes we decline to cache.
+fn origin_cache_stamps(project: &Path) -> Option<Vec<FileStamp>> {
+    if env::var_os("GIT_CONFIG_GLOBAL").is_some()
+        || env::var_os("GIT_CONFIG_SYSTEM").is_some()
+        || env::var_os("GIT_CONFIG_NOSYSTEM").is_some()
+    {
+        return None;
+    }
+    let mut watched = Vec::new();
+    let mut configs = Vec::new();
+    match resolve_git_dirs(project) {
+        GitDirLookup::Found {
+            dot_git_file,
+            git_dir,
+            common_dir,
+        } => {
+            // Also watch `project/.git` if `project` is a subdirectory of a repo,
+            // so initializing a nested repo inside `project` invalidates immediately.
+            let nested_dot_git = project.join(".git");
+            if nested_dot_git != git_dir && dot_git_file.as_ref() != Some(&nested_dot_git) {
+                watched.push(nested_dot_git);
+            }
+            if let Some(dot_git_file) = dot_git_file {
+                watched.push(dot_git_file);
+            }
+            let common_config = common_dir.join("config");
+            configs.push(common_config.clone());
+            watched.push(common_config);
+            if git_dir != common_dir {
+                let worktree_config = git_dir.join("config.worktree");
+                configs.push(worktree_config.clone());
+                watched.push(worktree_config);
+                let local_config = git_dir.join("config");
+                configs.push(local_config.clone());
+                watched.push(local_config);
+            }
+        }
+        GitDirLookup::NotARepo => {
+            // Not inside a git repo: stamp every ancestor directory so creating
+            // `.git` at any level invalidates the cached `None` immediately.
+            for ancestor in project.ancestors() {
+                watched.push(ancestor.to_path_buf());
+            }
+        }
+        GitDirLookup::Uncacheable => return None,
+    }
+    if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
+        let user_gitconfig = home.join(".gitconfig");
+        configs.push(user_gitconfig.clone());
+        watched.push(user_gitconfig);
+        let xdg_gitconfig = env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".config"))
+            .join("git/config");
+        configs.push(xdg_gitconfig.clone());
+        watched.push(xdg_gitconfig);
+    }
+    let system_gitconfig = PathBuf::from("/etc/gitconfig");
+    configs.push(system_gitconfig.clone());
+    watched.push(system_gitconfig);
+    if configs.iter().any(|path| config_uses_includes(path)) {
+        return None;
+    }
+    Some(watched.into_iter().map(FileStamp::capture).collect())
+}
 
 pub fn repository_id(project: &Path) -> Option<String> {
     identity(&origin(project)?)
 }
 
 fn origin(project: &Path) -> Option<String> {
+    if let Ok(cache) = ORIGIN_CACHE.lock()
+        && let Some(cached) = cache.get(project)
+    {
+        return cached;
+    }
+    let home = env::var_os("HOME");
+    let xdg_config_home = env::var_os("XDG_CONFIG_HOME");
+    let stamps = origin_cache_stamps(project);
+    let computed = origin_uncached(project);
+    if let Some(stamps) = stamps
+        && let Ok(mut cache) = ORIGIN_CACHE.lock()
+    {
+        cache.put(
+            project.to_path_buf(),
+            home,
+            xdg_config_home,
+            stamps,
+            computed.clone(),
+        );
+    }
+    computed
+}
+
+fn origin_uncached(project: &Path) -> Option<String> {
     let origin = line(run(git(project).args(["remote", "get-url", "origin"])).ok()?).ok()?;
     Some(origin.to_str()?.to_owned())
 }
@@ -368,5 +637,66 @@ mod tests {
                 .display,
             "git.example.test:/srv/Tool"
         );
+    }
+
+    #[test]
+    fn repository_id_cache_invalidates_on_remote_change_worktree_and_git_init() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir(&repo).unwrap();
+
+        // Initially not a git repo -> None, cached.
+        assert_eq!(repository_id(&repo), None);
+
+        // Initializing git and adding origin must invalidate the cached None.
+        run(git(&repo).args(["init", "-q"])).unwrap();
+        run(git(&repo).args([
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/oxstack/ox.git",
+        ]))
+        .unwrap();
+        let expected_ox = identity("https://github.com/oxstack/ox.git").unwrap();
+        assert_eq!(repository_id(&repo).as_deref(), Some(expected_ox.as_str()));
+
+        // Second lookup hits the cache and returns the same identity.
+        assert_eq!(repository_id(&repo).as_deref(), Some(expected_ox.as_str()));
+
+        // Changing origin URL must invalidate the cached identity.
+        run(git(&repo).args([
+            "remote",
+            "set-url",
+            "origin",
+            "https://github.com/oxstack/other.git",
+        ]))
+        .unwrap();
+        let expected_other = identity("https://github.com/oxstack/other.git").unwrap();
+        assert_ne!(expected_ox, expected_other);
+        assert_eq!(
+            repository_id(&repo).as_deref(),
+            Some(expected_other.as_str())
+        );
+
+        // Linked worktrees resolve through `.git` file + `commondir` and track updates.
+        run(git(&repo).args(["config", "user.email", "test@example.com"])).unwrap();
+        run(git(&repo).args(["config", "user.name", "Test"])).unwrap();
+        run(git(&repo).args(["commit", "--allow-empty", "-q", "-m", "init"])).unwrap();
+        let wt = dir.path().join("wt");
+        run(git(&repo)
+            .args(["worktree", "add", "-q", "-b", "wt-branch"])
+            .arg(&wt))
+        .unwrap();
+        assert_eq!(repository_id(&wt).as_deref(), Some(expected_other.as_str()));
+
+        run(git(&repo).args([
+            "remote",
+            "set-url",
+            "origin",
+            "https://github.com/oxstack/third.git",
+        ]))
+        .unwrap();
+        let expected_third = identity("https://github.com/oxstack/third.git").unwrap();
+        assert_eq!(repository_id(&wt).as_deref(), Some(expected_third.as_str()));
     }
 }

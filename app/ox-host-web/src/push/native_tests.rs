@@ -2002,3 +2002,78 @@ async fn an_opt_in_turned_off_between_attempts_sends_the_ordinary_alert() {
     assert!(calls[0].requests_approval_actions());
     assert!(!calls[1].requests_approval_actions());
 }
+
+#[test]
+fn non_alert_streaming_delta_advances_cursor_via_fast_path_without_dropping_alerts() {
+    let scope = Scope {
+        project: PathBuf::from("/work/repo"),
+        route: Route::CODEX_SUBSCRIPTION,
+    };
+    let streaming_delta = ox_desk_core::host_protocol::Server::Delta {
+        cursor: Cursor {
+            epoch: "e1".into(),
+            seq: 42,
+        },
+        scope: scope.clone(),
+        changes: vec![ox_desk_core::host_protocol::Change::Append {
+            thread: "t1".into(),
+            turn: "u1".into(),
+            id: "i1".into(),
+            text: "streaming token chunk".into(),
+            revision: 1,
+            target: ox_desk_core::host_protocol::AppendTarget::Reply,
+        }],
+    };
+    let bytes = serde_json::to_vec(&streaming_delta).unwrap();
+    assert_eq!(
+        fast_non_alert_delta_cursor(&bytes),
+        Some(Cursor {
+            epoch: "e1".into(),
+            seq: 42,
+        })
+    );
+    let mut asks = ActiveAsks::default();
+    let (advanced, alerts) = notices_native(&bytes, None, &mut asks, |_| true).unwrap();
+    assert_eq!(
+        advanced,
+        Some(Cursor {
+            epoch: "e1".into(),
+            seq: 42,
+        })
+    );
+    assert!(alerts.is_empty());
+
+    // Duplicate/older cursor is still suppressed on the fast path.
+    let (dup, dup_alerts) = notices_native(&bytes, advanced.as_ref(), &mut asks, |_| true).unwrap();
+    assert!(dup.is_none());
+    assert!(dup_alerts.is_empty());
+
+    // A delta carrying a notification bypasses the fast path and emits the alert.
+    let notification_delta = ox_desk_core::host_protocol::Server::Delta {
+        cursor: Cursor {
+            epoch: "e1".into(),
+            seq: 43,
+        },
+        scope,
+        changes: vec![ox_desk_core::host_protocol::Change::Notification {
+            thread: "t1".into(),
+            title: "Done".into(),
+            event: NotificationKind::Finished,
+            goal_reached: false,
+            detail: String::new(),
+            approval: None,
+        }],
+    };
+    let notif_bytes = serde_json::to_vec(&notification_delta).unwrap();
+    assert!(fast_non_alert_delta_cursor(&notif_bytes).is_none());
+    let (advanced2, alerts2) =
+        notices_native(&notif_bytes, advanced.as_ref(), &mut asks, |_| true).unwrap();
+    assert_eq!(
+        advanced2,
+        Some(Cursor {
+            epoch: "e1".into(),
+            seq: 43,
+        })
+    );
+    assert_eq!(alerts2.len(), 1);
+}
