@@ -196,9 +196,39 @@ impl Preferences {
     /// Ask before removing a worktree that holds uncommitted or ignored files.
     fn set_confirm_worktree_removal(&mut self, confirm: bool, cx: &mut Context<Self>) {
         self.confirm_worktree_removal = confirm;
-        self.local_error = crate::workspace_state::set_confirm_worktree_removal(confirm)
-            .err()
-            .map(|e| (e.to_string(), "worktree-confirm-error"));
+        self.confirm_worktree_seq = self.confirm_worktree_seq.wrapping_add(1);
+        let seq = self.confirm_worktree_seq;
         cx.notify();
+        let reply = crate::workspace_state::save_confirm_worktree_removal_async(confirm);
+        cx.spawn(async move |this, cx| {
+            let result = reply.recv_async().await.unwrap_or_else(|_| {
+                Err(std::io::Error::other(
+                    "Desktop state writer stopped before saving worktree preference",
+                ))
+            });
+            let _ = this.update(cx, |s, cx| {
+                match result {
+                    Ok(()) => {
+                        s.confirm_worktree_persisted = confirm;
+                        if s.confirm_worktree_seq == seq {
+                            s.message.clear();
+                            s.error = false;
+                            s.local_error = None;
+                        }
+                    }
+                    Err(e) if s.confirm_worktree_seq == seq => {
+                        s.confirm_worktree_removal = s.confirm_worktree_persisted;
+                        s.report_local_error(
+                            e.to_string(),
+                            "Desktop → Settings → New threads → Worktree removal",
+                            cx,
+                        );
+                    }
+                    Err(_) => return,
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 }

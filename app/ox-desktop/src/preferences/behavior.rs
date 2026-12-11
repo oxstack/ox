@@ -446,21 +446,47 @@ impl Preferences {
         next: crate::app::notifications::Settings,
         cx: &mut Context<Self>,
     ) {
-        match next.save(cx) {
-            Ok(()) => {
-                self.message.clear();
-                self.error = false;
-                self.saved = true;
-            }
-            Err(e) => {
-                self.report_local_error(
-                    e.to_string(),
-                    "Desktop → Settings → Notifications → Save preferences",
-                    cx,
-                );
-            }
+        if self.notifications_persisted.is_none() {
+            self.notifications_persisted =
+                Some(*cx.default_global::<crate::app::notifications::Settings>());
         }
+        next.apply(cx);
+        self.notifications_save_seq = self.notifications_save_seq.wrapping_add(1);
+        let seq = self.notifications_save_seq;
         cx.notify();
+        let reply = crate::workspace_state::save_notifications_async(next);
+        cx.spawn(async move |this, cx| {
+            let result = reply.recv_async().await.unwrap_or_else(|_| {
+                Err(std::io::Error::other(
+                    "Desktop state writer stopped before saving notification preferences",
+                ))
+            });
+            let _ = this.update(cx, |s, cx| {
+                match result {
+                    Ok(()) => {
+                        s.notifications_persisted = Some(next);
+                        if s.notifications_save_seq == seq {
+                            s.message.clear();
+                            s.error = false;
+                            s.saved = true;
+                        }
+                    }
+                    Err(e) if s.notifications_save_seq == seq => {
+                        if let Some(persisted) = s.notifications_persisted {
+                            persisted.apply(cx);
+                        }
+                        s.report_local_error(
+                            e.to_string(),
+                            "Desktop → Settings → Notifications → Save preferences",
+                            cx,
+                        );
+                    }
+                    Err(_) => return,
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
     pub(super) fn behavior_page(&self, p: Palette, cx: &mut Context<Self>) -> Div {
         let b = cx.global::<Active>().0;

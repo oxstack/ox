@@ -60,110 +60,195 @@ enum WriteTask {
         Option<ox_desk_core::conversation_drafts::DraftFile>,
         Option<(std::sync::Arc<std::sync::atomic::AtomicU64>, u64)>,
     ),
+    ConfirmWorktreeRemoval(bool, flume::Sender<io::Result<()>>),
+    Notifications(
+        crate::app::notifications::Settings,
+        flume::Sender<io::Result<()>>,
+    ),
     Flush(flume::Sender<()>),
 }
+fn coalesce_segment(tasks: Vec<WriteTask>) -> Vec<WriteTask> {
+    if tasks.len() <= 1 {
+        return tasks;
+    }
+    let mut keep = vec![true; tasks.len()];
+    let mut last_layout: std::collections::HashMap<(String, Option<PathBuf>), usize> =
+        std::collections::HashMap::new();
+    let mut last_sidebar: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    let mut last_drafts: std::collections::HashMap<PathBuf, usize> =
+        std::collections::HashMap::new();
+    let mut last_host: Option<usize> = None;
+
+    for (idx, task) in tasks.iter().enumerate() {
+        match task {
+            WriteTask::Layout(name, layout) => {
+                let key = (name.clone(), layout.active_project().map(Path::to_path_buf));
+                if let Some(prev) = last_layout.insert(key, idx) {
+                    keep[prev] = false;
+                }
+            }
+            WriteTask::Sidebar(name, _) => {
+                if let Some(prev) = last_sidebar.insert(name.clone(), idx) {
+                    keep[prev] = false;
+                }
+            }
+            WriteTask::Drafts(path, _, _) => {
+                if let Some(prev) = last_drafts.insert(path.clone(), idx) {
+                    keep[prev] = false;
+                }
+            }
+            WriteTask::Host(_) => {
+                if let Some(prev) = last_host.replace(idx) {
+                    keep[prev] = false;
+                }
+            }
+            WriteTask::Checkout(..)
+            | WriteTask::SeenResult(..)
+            | WriteTask::Save(..)
+            | WriteTask::ConfirmWorktreeRemoval(..)
+            | WriteTask::Notifications(..)
+            | WriteTask::Flush(_) => {}
+        }
+    }
+
+    tasks
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(task, kept)| kept.then_some(task))
+        .collect()
+}
+
+fn coalesce_write_tasks(tasks: Vec<WriteTask>) -> Vec<WriteTask> {
+    if tasks.len() <= 1 {
+        return tasks;
+    }
+    let mut out = Vec::with_capacity(tasks.len());
+    let mut segment = Vec::new();
+    for task in tasks {
+        if matches!(task, WriteTask::Flush(_)) {
+            out.extend(coalesce_segment(std::mem::take(&mut segment)));
+            out.push(task);
+        } else {
+            segment.push(task);
+        }
+    }
+    out.extend(coalesce_segment(segment));
+    out
+}
+
 fn writer() -> &'static std::sync::mpsc::Sender<WriteTask> {
     static WRITER: OnceLock<std::sync::mpsc::Sender<WriteTask>> = OnceLock::new();
     WRITER.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            for task in rx {
-                match task {
-                    WriteTask::Layout(name, layout) => {
-                        if let Some(path) = path()
-                            && let Err(e) = crate::views::host::layout::SavedLayouts::save_at(
-                                &path.with_file_name(name),
-                                layout,
-                            )
-                        {
-                            eprintln!("Could not save desktop layout: {e}")
-                        }
-                    }
-                    WriteTask::Checkout(repo, checkout) => {
-                        if let Some(path) = path()
-                            && let Err(e) = update_preference_at(
-                                &path.with_file_name("project-hosts.json"),
-                                ProjectHosts::new,
-                                |mut hosts| {
-                                    hosts.insert(repo, checkout);
-                                    hosts
-                                },
-                            )
-                        {
-                            eprintln!("Could not remember project host: {e}");
-                        }
-                    }
-                    WriteTask::Host(id) => {
-                        if let Some(path) = path()
-                            && let Err(e) =
-                                write_json(&path.with_file_name("selected-host.json"), &id)
-                        {
-                            eprintln!("Could not remember selected host: {e}");
-                        }
-                    }
-                    WriteTask::Sidebar(name, state) => {
-                        if let Some(path) = path()
-                            && let Err(e) = crate::sidebar_state::SidebarState::save_at(
-                                &path.with_file_name(name),
-                                state,
-                            )
-                        {
-                            eprintln!("Could not save sidebar metadata: {e}")
-                        }
-                    }
-                    WriteTask::SeenResult(name, scope, thread, result) => {
-                        if let Some(path) = path()
-                            && let Err(e) = update_preference_at(
-                                &path.with_file_name(name),
-                                SeenResults::default,
-                                |mut results| {
-                                    results.record(&scope, &thread, &result);
-                                    results
-                                },
-                            )
-                        {
-                            eprintln!("Could not remember viewed session result: {e}");
-                        }
-                    }
-                    WriteTask::Drafts(path, drafts, on_removed) => {
-                        let result = match drafts {
-                            Some(saved) => saved.save(&path),
-                            None => {
-                                ox_desk_core::conversation_drafts::remove(&path).inspect(|()| {
-                                    if let Some((empty_at, generation)) = on_removed {
-                                        empty_at.store(
-                                            generation,
-                                            std::sync::atomic::Ordering::Release,
-                                        );
-                                    }
-                                })
+            while let Ok(first) = rx.recv() {
+                let mut batch = vec![first];
+                batch.extend(rx.try_iter());
+                for task in coalesce_write_tasks(batch) {
+                    match task {
+                        WriteTask::Layout(name, layout) => {
+                            if let Some(path) = path()
+                                && let Err(e) = crate::views::host::layout::SavedLayouts::save_at(
+                                    &path.with_file_name(name),
+                                    layout,
+                                )
+                            {
+                                eprintln!("Could not save desktop layout: {e}")
                             }
-                        };
-                        if let Err(error) = result {
-                            eprintln!("ox-desktop: could not save composer drafts: {error}");
                         }
-                    }
-                    WriteTask::Flush(done) => {
-                        let _ = done.try_send(());
-                    }
-                    WriteTask::Save(name, project, route) => {
-                        if let Some(path) = path()
-                            && let Err(err) = LastWorkspace::save_at(
-                                &name
-                                    .as_ref()
-                                    .map_or(path.clone(), |name| path.with_file_name(name)),
-                                &project,
-                                &route,
-                                || {
-                                    if name.is_some() {
-                                        LastWorkspace::default()
-                                    } else {
-                                        LastWorkspace::previous()
-                                    }
-                                },
-                            )
-                        {
-                            eprintln!("Could not remember workspace selection: {err}");
+                        WriteTask::Checkout(repo, checkout) => {
+                            if let Some(path) = path()
+                                && let Err(e) = update_preference_at(
+                                    &path.with_file_name("project-hosts.json"),
+                                    ProjectHosts::new,
+                                    |mut hosts| {
+                                        hosts.insert(repo, checkout);
+                                        hosts
+                                    },
+                                )
+                            {
+                                eprintln!("Could not remember project host: {e}");
+                            }
+                        }
+                        WriteTask::Host(id) => {
+                            if let Some(path) = path()
+                                && let Err(e) =
+                                    write_json(&path.with_file_name("selected-host.json"), &id)
+                            {
+                                eprintln!("Could not remember selected host: {e}");
+                            }
+                        }
+                        WriteTask::Sidebar(name, state) => {
+                            if let Some(path) = path()
+                                && let Err(e) = crate::sidebar_state::SidebarState::save_at(
+                                    &path.with_file_name(name),
+                                    state,
+                                )
+                            {
+                                eprintln!("Could not save sidebar metadata: {e}")
+                            }
+                        }
+                        WriteTask::SeenResult(name, scope, thread, result) => {
+                            if let Some(path) = path()
+                                && let Err(e) = update_preference_at(
+                                    &path.with_file_name(name),
+                                    SeenResults::default,
+                                    |mut results| {
+                                        results.record(&scope, &thread, &result);
+                                        results
+                                    },
+                                )
+                            {
+                                eprintln!("Could not remember viewed session result: {e}");
+                            }
+                        }
+                        WriteTask::Drafts(path, drafts, on_removed) => {
+                            let result = match drafts {
+                                Some(saved) => saved.save(&path),
+                                None => {
+                                    ox_desk_core::conversation_drafts::remove(&path).inspect(|()| {
+                                        if let Some((empty_at, generation)) = on_removed {
+                                            empty_at.store(
+                                                generation,
+                                                std::sync::atomic::Ordering::Release,
+                                            );
+                                        }
+                                    })
+                                }
+                            };
+                            if let Err(error) = result {
+                                eprintln!("ox-desktop: could not save composer drafts: {error}");
+                            }
+                        }
+                        WriteTask::ConfirmWorktreeRemoval(confirm, reply) => {
+                            let _ = reply.try_send(set_confirm_worktree_removal(confirm));
+                        }
+                        WriteTask::Notifications(settings, reply) => {
+                            let _ = reply.try_send(settings.write_to_disk());
+                        }
+                        WriteTask::Flush(done) => {
+                            let _ = done.try_send(());
+                        }
+                        WriteTask::Save(name, project, route) => {
+                            if let Some(path) = path()
+                                && let Err(err) = LastWorkspace::save_at(
+                                    &name
+                                        .as_ref()
+                                        .map_or(path.clone(), |name| path.with_file_name(name)),
+                                    &project,
+                                    &route,
+                                    || {
+                                        if name.is_some() {
+                                            LastWorkspace::default()
+                                        } else {
+                                            LastWorkspace::previous()
+                                        }
+                                    },
+                                )
+                            {
+                                eprintln!("Could not remember workspace selection: {err}");
+                            }
                         }
                     }
                 }
@@ -198,6 +283,7 @@ pub(crate) struct SeenResults(std::collections::BTreeMap<String, SessionResult>)
 
 impl SeenResults {
     pub(crate) const FILE_NAME: &'static str = "seen-results.json";
+    const MAX_ENTRIES: usize = 2000;
 
     fn key(scope: &Scope, thread: &str) -> String {
         // Route includes the full API alias, which can differ for identical native IDs.
@@ -215,7 +301,24 @@ impl SeenResults {
             return false;
         }
         self.0.insert(Self::key(scope, thread), result.clone());
+        self.cap_growth();
         true
+    }
+
+    fn cap_growth(&mut self) {
+        if self.0.len() <= Self::MAX_ENTRIES {
+            return;
+        }
+        let excess = self.0.len() - Self::MAX_ENTRIES;
+        let mut by_age: Vec<(i64, String)> = self
+            .0
+            .iter()
+            .map(|(key, result)| (result.completed_at, key.clone()))
+            .collect();
+        by_age.select_nth_unstable(excess);
+        for (_, key) in by_age.into_iter().take(excess) {
+            self.0.remove(&key);
+        }
     }
 }
 
@@ -234,6 +337,40 @@ pub(crate) fn save_draft_file(
 ) {
     let _ = writer().send(WriteTask::Drafts(path, drafts, on_removed));
 }
+pub(crate) fn save_confirm_worktree_removal_async(
+    confirm: bool,
+) -> flume::Receiver<io::Result<()>> {
+    let (tx, rx) = flume::bounded(1);
+    if writer()
+        .send(WriteTask::ConfirmWorktreeRemoval(confirm, tx))
+        .is_err()
+    {
+        let (fallback_tx, fallback_rx) = flume::bounded(1);
+        let _ = fallback_tx.try_send(Err(io::Error::other(
+            "Desktop state writer thread is unavailable",
+        )));
+        return fallback_rx;
+    }
+    rx
+}
+
+pub(crate) fn save_notifications_async(
+    settings: crate::app::notifications::Settings,
+) -> flume::Receiver<io::Result<()>> {
+    let (tx, rx) = flume::bounded(1);
+    if writer()
+        .send(WriteTask::Notifications(settings, tx))
+        .is_err()
+    {
+        let (fallback_tx, fallback_rx) = flume::bounded(1);
+        let _ = fallback_tx.try_send(Err(io::Error::other(
+            "Desktop state writer thread is unavailable",
+        )));
+        return fallback_rx;
+    }
+    rx
+}
+
 pub(crate) fn flush_writes() {
     let (done, rx) = flume::bounded(1);
     if writer().send(WriteTask::Flush(done)).is_ok() {
@@ -398,5 +535,71 @@ mod tests {
             state.route(Path::new("/p3")),
             Route::codex_api("models/3".into())
         );
+    }
+
+    #[test]
+    fn coalesce_write_tasks_collapses_drag_bursts_and_respects_flush_barriers() {
+        let mut tasks = Vec::new();
+        for _ in 0..120 {
+            tasks.push(WriteTask::Layout(
+                "layout.json".into(),
+                crate::views::host::layout::Layout::default(),
+            ));
+        }
+        tasks.push(WriteTask::Host(Some("a".into())));
+        tasks.push(WriteTask::Host(Some("b".into())));
+        tasks.push(WriteTask::Sidebar(
+            "sidebar.json".into(),
+            crate::sidebar_state::SidebarState::default(),
+        ));
+        tasks.push(WriteTask::Sidebar(
+            "sidebar.json".into(),
+            crate::sidebar_state::SidebarState::default(),
+        ));
+        let (tx, _rx) = flume::bounded(1);
+        tasks.push(WriteTask::Flush(tx));
+        tasks.push(WriteTask::Host(Some("c".into())));
+
+        let coalesced = coalesce_write_tasks(tasks);
+        assert_eq!(coalesced.len(), 5);
+        assert!(matches!(coalesced[0], WriteTask::Layout(..)));
+        assert!(matches!(&coalesced[1], WriteTask::Host(Some(id)) if id == "b"));
+        assert!(matches!(coalesced[2], WriteTask::Sidebar(..)));
+        assert!(matches!(coalesced[3], WriteTask::Flush(_)));
+        assert!(matches!(&coalesced[4], WriteTask::Host(Some(id)) if id == "c"));
+    }
+
+    #[test]
+    fn seen_results_evicts_oldest_entries_beyond_cap() {
+        let scope = Scope {
+            project: "/work".into(),
+            route: Route::codex_api("provider/one".into()),
+        };
+        let mut seen = SeenResults::default();
+        for i in 0..(SeenResults::MAX_ENTRIES + 25) {
+            let result = SessionResult {
+                turn: format!("turn-{i}"),
+                completed_at: i as i64,
+                outcome: SessionOutcome::Completed,
+            };
+            assert!(seen.record(&scope, &format!("thread-{i}"), &result));
+        }
+        assert_eq!(seen.0.len(), SeenResults::MAX_ENTRIES);
+        let oldest = SessionResult {
+            turn: "turn-0".into(),
+            completed_at: 0,
+            outcome: SessionOutcome::Completed,
+        };
+        let newest = SessionResult {
+            turn: format!("turn-{}", SeenResults::MAX_ENTRIES + 24),
+            completed_at: (SeenResults::MAX_ENTRIES + 24) as i64,
+            outcome: SessionOutcome::Completed,
+        };
+        assert!(!seen.contains(&scope, "thread-0", &oldest));
+        assert!(seen.contains(
+            &scope,
+            &format!("thread-{}", SeenResults::MAX_ENTRIES + 24),
+            &newest,
+        ));
     }
 }

@@ -134,10 +134,13 @@ impl Settings {
             NotificationKind::Question => "Question from agent",
         })
     }
-    pub(crate) fn save(self, cx: &mut App) -> std::io::Result<()> {
+    pub(crate) fn write_to_disk(self) -> std::io::Result<()> {
         let dir = ox_desk_core::desktop_behavior::directory()
             .ok_or_else(|| std::io::Error::other("Desktop settings directory unavailable"))?;
-        crate::workspace_state::write_json(&dir.join("notifications.json"), &self)?;
+        crate::workspace_state::write_json(&dir.join("notifications.json"), &self)
+    }
+
+    pub(crate) fn apply(self, cx: &mut App) {
         let previous = *cx.default_global::<Self>();
         let hide_details = previous.details && !self.details;
         let hide_titles = previous.titles && !self.titles;
@@ -148,7 +151,6 @@ impl Settings {
         } else if hide_actions {
             dismiss_where(cx, |target| target.reply.is_some());
         }
-        Ok(())
     }
 }
 

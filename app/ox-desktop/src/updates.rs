@@ -178,22 +178,32 @@ fn background_enabled(cx: &App) -> bool {
         .background_updates
 }
 
-fn automatic_install_enabled(cx: &App) -> bool {
-    if !background_enabled(cx) {
-        return false;
-    }
-    if finder_install(cx) {
-        return true;
-    }
-    cx.try_global::<Updates>()
-        .and_then(|u| u.store.as_deref())
-        .and_then(|store| {
-            use ox_host_web::host_updates::preferences;
-            preferences::read(store)
-                .ok()
-                .map(|p| preferences::mode(p.as_ref()))
-        })
+fn automatic_install_mode_on_disk(store: &std::path::Path) -> bool {
+    use ox_host_web::host_updates::preferences;
+    preferences::read(store)
+        .ok()
+        .map(|p| preferences::mode(p.as_ref()))
         == Some(ox_host_web::host_updates::Mode::Automatic)
+}
+
+async fn automatic_install_enabled_async(cx: &mut AsyncApp) -> bool {
+    let store = cx.update(|cx| {
+        if !background_enabled(cx) {
+            return Err(false);
+        }
+        if finder_install(cx) {
+            return Err(true);
+        }
+        Ok(cx.try_global::<Updates>().and_then(|u| u.store.clone()))
+    });
+    match store {
+        Err(enabled) => enabled,
+        Ok(None) => false,
+        Ok(Some(store)) => {
+            cx.background_spawn(async move { automatic_install_mode_on_disk(&store) })
+                .await
+        }
+    }
 }
 
 /// Called when the local session host reports its version on connect/reconnect.
@@ -294,7 +304,7 @@ pub fn schedule_idle(cx: &mut App) {
 }
 
 fn wait_for_idle(automatic: bool, cx: &mut App) {
-    if automatic && !automatic_install_enabled(cx) {
+    if automatic && !background_enabled(cx) {
         return;
     }
     let candidate = match &cx.global::<Updates>().state {
@@ -306,6 +316,42 @@ fn wait_for_idle(automatic: bool, cx: &mut App) {
         return;
     }
     let Some(store) = u.store.clone() else { return };
+    if automatic && !finder_install(cx) {
+        // Confirm automatic mode off the UI thread before entering WaitingForIdle.
+        let check_store = store.clone();
+        cx.spawn(async move |cx| {
+            let enabled = cx
+                .background_spawn(async move { automatic_install_mode_on_disk(&check_store) })
+                .await;
+            if enabled {
+                cx.update(|cx| start_wait_for_idle(true, candidate, store, cx));
+            }
+        })
+        .detach();
+        return;
+    }
+    start_wait_for_idle(automatic, candidate, store, cx);
+}
+
+fn start_wait_for_idle(
+    automatic: bool,
+    candidate: Candidate,
+    store: std::path::PathBuf,
+    cx: &mut App,
+) {
+    if automatic && !background_enabled(cx) {
+        return;
+    }
+    let u = cx.global_mut::<Updates>();
+    if !matches!(
+        &u.state,
+        State::Ready(c) | State::IdleCheckFailed(c, _) if *c == candidate
+    ) {
+        return;
+    }
+    if automatic && u.is_deferred(&candidate) {
+        return;
+    }
     u.state = State::WaitingForIdle(candidate.clone(), WaitDetail::Idle);
     u.dismissed = None;
     u.manual = true;
@@ -314,7 +360,7 @@ fn wait_for_idle(automatic: bool, cx: &mut App) {
         let mut delay = interval;
         loop {
             cx.background_executor().timer(delay).await;
-            if automatic && !cx.update(|cx| automatic_install_enabled(cx)) {
+            if automatic && !automatic_install_enabled_async(cx).await {
                 cx.update(cancel_idle);
                 break;
             }
@@ -340,13 +386,11 @@ fn wait_for_idle(automatic: bool, cx: &mut App) {
                         == Some(candidate.version.as_str())
             });
             if host_already_updated {
-                cx.update(|cx| {
-                    if automatic && !automatic_install_enabled(cx) {
-                        cancel_idle(cx);
-                    } else {
-                        restart_desktop(&store, candidate, automatic, cx);
-                    }
-                });
+                if automatic && !automatic_install_enabled_async(cx).await {
+                    cx.update(cancel_idle);
+                } else {
+                    cx.update(|cx| restart_desktop(&store, candidate, automatic, cx));
+                }
                 break;
             }
             let path = store.clone();
@@ -368,13 +412,14 @@ fn wait_for_idle(automatic: bool, cx: &mut App) {
                     delay = interval;
                     continue;
                 }
-                Ok(platform::IdleProbe::Reserved(reservation)) => cx.update(|cx| {
-                    if automatic && !automatic_install_enabled(cx) {
-                        cancel_idle(cx);
+                Ok(platform::IdleProbe::Reserved(reservation)) => {
+                    if automatic && !automatic_install_enabled_async(cx).await {
+                        drop(reservation);
+                        cx.update(cancel_idle);
                     } else {
-                        apply(candidate, Some(reservation), automatic, cx);
+                        cx.update(|cx| apply(candidate, Some(reservation), automatic, cx));
                     }
-                }),
+                }
                 Err(e)
                     if !matches!(
                         e.kind(),
