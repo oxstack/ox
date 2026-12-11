@@ -58,6 +58,7 @@ enum WriteTask {
     Drafts(
         PathBuf,
         Option<ox_desk_core::conversation_drafts::DraftFile>,
+        Option<(std::sync::Arc<std::sync::atomic::AtomicU64>, u64)>,
     ),
     Flush(flume::Sender<()>),
 }
@@ -124,10 +125,19 @@ fn writer() -> &'static std::sync::mpsc::Sender<WriteTask> {
                             eprintln!("Could not remember viewed session result: {e}");
                         }
                     }
-                    WriteTask::Drafts(path, drafts) => {
+                    WriteTask::Drafts(path, drafts, on_removed) => {
                         let result = match drafts {
                             Some(saved) => saved.save(&path),
-                            None => ox_desk_core::conversation_drafts::remove(&path),
+                            None => {
+                                ox_desk_core::conversation_drafts::remove(&path).inspect(|()| {
+                                    if let Some((empty_at, generation)) = on_removed {
+                                        empty_at.store(
+                                            generation,
+                                            std::sync::atomic::Ordering::Release,
+                                        );
+                                    }
+                                })
+                            }
                         };
                         if let Err(error) = result {
                             eprintln!("ox-desktop: could not save composer drafts: {error}");
@@ -220,8 +230,9 @@ pub(crate) fn remember_seen_result(
 pub(crate) fn save_draft_file(
     path: PathBuf,
     drafts: Option<ox_desk_core::conversation_drafts::DraftFile>,
+    on_removed: Option<(std::sync::Arc<std::sync::atomic::AtomicU64>, u64)>,
 ) {
-    let _ = writer().send(WriteTask::Drafts(path, drafts));
+    let _ = writer().send(WriteTask::Drafts(path, drafts, on_removed));
 }
 pub(crate) fn flush_writes() {
     let (done, rx) = flume::bounded(1);

@@ -78,9 +78,12 @@ pub(super) struct Saved {
     scope: Scope,
     identity: String,
     path: PathBuf,
-    /// True once the on-disk file is known to be absent/empty, avoiding
-    /// repeated `remove_file` syscalls on actions that leave drafts empty.
-    last_empty: std::cell::Cell<bool>,
+    /// Monotonic generation bumped on every non-empty snapshot so an in-flight
+    /// background deletion from an earlier generation cannot mask a newer draft.
+    generation: std::cell::Cell<u64>,
+    /// Stores the `generation` for which on-disk deletion succeeded (or an
+    /// empty file was loaded). Updated only after deletion succeeds.
+    empty_at: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 impl Saved {
     pub(super) fn new(link: &HostLink, project: PathBuf, route: Route) -> Option<Self> {
@@ -95,7 +98,8 @@ impl Saved {
             scope,
             identity,
             path,
-            last_empty: std::cell::Cell::new(false),
+            generation: std::cell::Cell::new(1),
+            empty_at: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         })
     }
     pub(super) fn load_handle(&self) -> (PathBuf, String) {
@@ -103,10 +107,11 @@ impl Saved {
     }
     pub(super) fn apply_loaded(&self, store: &mut Store, saved: DraftFile) {
         if saved.is_empty() && saved.restored_len() == 0 {
-            self.last_empty.set(true);
+            self.empty_at
+                .store(self.generation.get(), std::sync::atomic::Ordering::Release);
             return;
         }
-        self.last_empty.set(false);
+        self.bump_generation();
         for draft in saved.for_scope(&self.scope) {
             store.edit(draft.thread(), draft.text().to_owned());
         }
@@ -116,33 +121,46 @@ impl Saved {
                 .map(|r| (r.thread().to_owned(), r.message().to_owned())),
         );
     }
-    fn snapshot(&self, store: &Store) -> Option<(PathBuf, Option<DraftFile>)> {
+    fn bump_generation(&self) -> u64 {
+        let next = self.generation.get().wrapping_add(1).max(1);
+        self.generation.set(next);
+        next
+    }
+    fn snapshot(&self, store: &Store) -> Option<(PathBuf, Option<DraftFile>, u64)> {
         let mut saved = DraftFile::empty(&self.identity);
         saved.replace_scope(&self.scope, store.unsent_drafts());
         saved.replace_restored(&self.scope, store.applied_restores());
         if saved.is_empty() && saved.restored_len() == 0 {
-            if self.last_empty.get() {
+            let generation = self.generation.get();
+            if self.empty_at.load(std::sync::atomic::Ordering::Acquire) == generation {
                 return None;
             }
-            self.last_empty.set(true);
-            Some((self.path.clone(), None))
+            Some((self.path.clone(), None, generation))
         } else {
-            self.last_empty.set(false);
-            Some((self.path.clone(), Some(saved)))
+            let generation = self.bump_generation();
+            Some((self.path.clone(), Some(saved), generation))
         }
     }
     fn save(&self, store: &Store) -> io::Result<()> {
-        let Some((path, drafts)) = self.snapshot(store) else {
+        let Some((path, drafts, generation)) = self.snapshot(store) else {
             return Ok(());
         };
         match drafts {
             Some(saved) => saved.save(&path),
-            None => ox_desk_core::conversation_drafts::remove(&path),
+            None => {
+                ox_desk_core::conversation_drafts::remove(&path)?;
+                self.empty_at
+                    .store(generation, std::sync::atomic::Ordering::Release);
+                Ok(())
+            }
         }
     }
     fn save_background(&self, store: &Store) {
-        if let Some((path, drafts)) = self.snapshot(store) {
-            crate::workspace_state::save_draft_file(path, drafts);
+        if let Some((path, drafts, generation)) = self.snapshot(store) {
+            let on_removed = drafts
+                .is_none()
+                .then(|| (std::sync::Arc::clone(&self.empty_at), generation));
+            crate::workspace_state::save_draft_file(path, drafts, on_removed);
         }
     }
 }
