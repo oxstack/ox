@@ -81,25 +81,35 @@ pub(super) struct Inventory {
 impl Inventory {
     pub fn start(link: HostLink, cx: &mut Context<Self>) -> Self {
         let mut catalog = Self {
-            recent: crate::workspace_state::read_preference(&link.state_file("workspace.json"))
-                .unwrap_or_default(),
-            saved_sidebar: crate::sidebar_state::SidebarState::load(
-                &link.state_file("sidebar.json"),
-            ),
-            link,
+            link: link.clone(),
             ..Default::default()
         };
+        let restored = cx.background_spawn(async move {
+            let recent =
+                crate::workspace_state::read_preference(&link.state_file("workspace.json"))
+                    .unwrap_or_default();
+            let saved_sidebar =
+                crate::sidebar_state::SidebarState::load(&link.state_file("sidebar.json"));
+            let snapshot = cache::Snapshot::read(&link);
+            (recent, saved_sidebar, snapshot)
+        });
         match catalog.link.watch_catalog(true) {
             Ok((watch, events)) => {
                 catalog._watch = Some(watch);
-                let link = catalog.link.clone();
-                let restored = cx.background_spawn(async move { cache::Snapshot::read(&link) });
                 cx.spawn(async move |this, cx| {
-                    if let Some(snapshot) = restored.await {
-                        let _ = this.update(cx, |s, cx| {
-                            snapshot.restore(s);
+                    let (recent, saved_sidebar, snapshot) = restored.await;
+                    if this
+                        .update(cx, |s, cx| {
+                            s.recent = recent;
+                            s.saved_sidebar = saved_sidebar;
+                            if let Some(snapshot) = snapshot {
+                                snapshot.restore(s);
+                            }
                             cx.notify();
-                        });
+                        })
+                        .is_err()
+                    {
+                        return;
                     }
                     while let Ok(first) = events.recv_async().await {
                         if this
@@ -147,7 +157,21 @@ impl Inventory {
                 })
                 .detach();
             }
-            Err(e) => catalog.error = Some(e.kind()),
+            Err(e) => {
+                catalog.error = Some(e.kind());
+                cx.spawn(async move |this, cx| {
+                    let (recent, saved_sidebar, snapshot) = restored.await;
+                    let _ = this.update(cx, |s, cx| {
+                        s.recent = recent;
+                        s.saved_sidebar = saved_sidebar;
+                        if let Some(snapshot) = snapshot {
+                            snapshot.restore(s);
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
         }
         catalog
     }
