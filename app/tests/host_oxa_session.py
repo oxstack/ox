@@ -97,7 +97,16 @@ class Provider(BaseHTTPRequestHandler):
                 self.wfile.write(end)
                 self.wfile.flush()
                 return
-            if last["role"] == "user" and last["content"].splitlines()[0] == "read the fixture":
+            if last["role"] == "user" and last["content"].splitlines()[0] == "steer during shell":
+                delta = self.tool("steer-shell", "bash", {
+                    "command": "touch steer-ready; while ! test -f steer-release; do sleep .05; done; printf shell-finished",
+                })
+                finish = "tool_calls"
+            elif last["role"] == "user" and last["content"].splitlines()[0] == "Use the updated requirement":
+                assert any("shell-finished" in m["content"] for m in messages if m["role"] == "tool")
+                delta = {"role": "assistant", "content": "updated requirement received"}
+                finish = "stop"
+            elif last["role"] == "user" and last["content"].splitlines()[0] == "read the fixture":
                 delta = self.tool("read-fixture", "read", {"path": "fixture.txt"})
                 finish = "tool_calls"
             elif last["role"] == "user" and last["content"].splitlines()[0] == "read both files":
@@ -832,6 +841,35 @@ reasoning_mandatory = true
             provider.second_part_visible.set()
             result(desktop, thread, "completed")
             provider.requests.get(timeout=10)
+            desktop.act(route, "steer-shell", {"send_text": [thread, "steer during shell"]})
+            response(desktop, "steer-shell", ["ack"])
+            deadline = time.monotonic() + 10
+            while not (project / "steer-ready").exists():
+                assert time.monotonic() < deadline, "Workspace shell did not start"
+                time.sleep(0.02)
+            try:
+                with closing(Client(env["OX_HOST_SOCKET"], 10)) as steering_phone:
+                    steering_phone.send(type="surface", surface="phone")
+                    steering_phone.open(route)
+                    scope = steering_phone.until(lambda frame: frame["type"] == "snapshot")["scopes"][0]
+                    row = next(row for row in scope["sessions"] if row["id"] == thread)
+                    assert "steer" in row["capabilities"], row
+                    steering_phone.act(route, "steer", {"send_text": [thread, "Use the updated requirement"]})
+                    response(steering_phone, "steer", ["ack"])
+            finally:
+                (project / "steer-release").touch()
+            saw_reply = saw_completion = False
+
+            def steer_finished(frame):
+                nonlocal saw_reply, saw_completion
+                saw_reply = saw_reply or item_in(frame, "assistant", "updated requirement received")
+                saw_completion = saw_completion or result_in(frame, thread, "completed")
+                return saw_reply and saw_completion
+
+            desktop.until(steer_finished)
+            provider.requests.get(timeout=10)
+            _, steered = provider.requests.get(timeout=10)
+            assert steered["messages"][-1]["content"].splitlines()[0] == "Use the updated requirement", steered
             desktop.act(route, "pending-approval", {"send_text": [thread, "stop during approval"]})
             desktop.until(lambda f: any(c["kind"] == "asks" and c["asks"] for c in f.get("changes", [])))
             provider.requests.get(timeout=10)

@@ -253,15 +253,18 @@ impl Store {
             && !self.opencode_sending(id)
             && id.is_none_or(|id| {
                 !self.moving_threads.contains(id)
-                    && self
-                        .transcripts
-                        .get(id)
-                        .is_some_and(|t| t.ready && t.active_turn().is_none())
-                    && self
-                        .opencode()
-                        .sessions
-                        .get(id)
-                        .is_some_and(|session| matches!(session.status.as_str(), "idle" | "failed"))
+                    && self.transcripts.get(id).is_some_and(|transcript| {
+                        transcript.ready
+                            && self.opencode().sessions.get(id).is_some_and(|session| {
+                                match (session.status.as_str(), transcript.active_turn()) {
+                                    ("idle" | "failed", None) => true,
+                                    ("running", Some(_)) => {
+                                        self.profile.route.runtime == crate::runtime::Runtime::Oxa
+                                    }
+                                    _ => false,
+                                }
+                            })
+                    })
                     && !self
                         .asks
                         .iter()
@@ -1126,6 +1129,9 @@ impl Store {
             session.capabilities.push("ended".into());
         }
         if self.can_send(Some(id)) {
+            if self.can_steer(id) {
+                session.capabilities.push("steer".into());
+            }
             session
                 .capabilities
                 .extend(["send".into(), "attach_file".into()]);

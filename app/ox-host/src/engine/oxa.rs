@@ -223,12 +223,17 @@ impl Worker {
                     }
                 };
                 let session = self.start(id)?;
-                if session.active.is_some() || session.prompt.is_some() {
-                    return Err(io::Error::other("Oxa is still running this turn."));
+                if session.prompt.is_some() {
+                    return Err(io::Error::other(
+                        "Oxa is still accepting the previous message.",
+                    ));
                 }
                 let prompt =
                     context.map_or_else(|| text.clone(), |context| format!("{text}\n\n{context}"));
-                session.send(json!({"type":"prompt", "id":key, "message":prompt}))?;
+                session.send(json!({
+                    "type": "prompt", "id": key, "message": prompt, "literal": true,
+                    "streamingBehavior": "steer",
+                }))?;
                 session.prompt = Some(Prompt {
                     key: key.into(),
                     new,
@@ -638,6 +643,17 @@ impl Session {
                     prompt.key,
                     Ok(prompt.new.then(|| self.id.to_string())),
                 );
+            } else if success
+                && record["data"]["disposition"] == "queued"
+                && let Some(turn) = &self.active
+            {
+                self.timeline.items.push(user_item(
+                    turn,
+                    &Uuid::new_v4().to_string(),
+                    &prompt.text,
+                ));
+                self.publish(deliver);
+                complete(deliver, prompt.key, Ok(None));
             } else {
                 complete(deliver, prompt.key, Err(failure()));
             }

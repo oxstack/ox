@@ -273,7 +273,7 @@ impl Store {
         if let Some(remote) = self.remote() {
             return remote.can(id, "steer");
         }
-        !self.is_opencode()
+        (!self.is_opencode() || self.profile().route.runtime == crate::runtime::Runtime::Oxa)
             && self
                 .transcript(id)
                 .is_some_and(|t| t.active_turn().is_some())
