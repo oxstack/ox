@@ -234,25 +234,32 @@ fn load_resolved(dir: &Path) -> io::Result<Snapshot> {
 /// Fills each project's `yolo_grant_folders`: the host's `yolo_grant_projects` entries
 /// inside its folders.
 pub(crate) fn annotate(config: &crate::runtime::RuntimeConfig, projects: &mut [Project]) {
-    let granted = config
-        .prepare()
-        .map(|p| p.yolo_grant_projects)
-        .unwrap_or_default();
+    if projects.is_empty() {
+        return;
+    }
+    let granted = config.yolo_grant_projects().unwrap_or_default();
     annotate_with(&granted, projects);
 }
 
 fn annotate_with(granted: &[PathBuf], projects: &mut [Project]) {
+    if granted.is_empty() {
+        for p in projects {
+            p.yolo_grant_folders.clear();
+        }
+        return;
+    }
+    let granted: Vec<(&PathBuf, Option<PathBuf>)> =
+        granted.iter().map(|g| (g, g.canonicalize().ok())).collect();
     for p in projects {
         p.yolo_grant_folders = granted
             .iter()
-            .filter(|g| {
-                let canonical = g.canonicalize().ok();
+            .filter(|(g, canonical)| {
                 [Some(g.as_path()), canonical.as_deref()]
                     .into_iter()
                     .flatten()
                     .any(|g| rules::owner(std::slice::from_ref(p), g).is_some())
             })
-            .cloned()
+            .map(|(g, _)| (*g).clone())
             .collect();
     }
 }
@@ -1923,6 +1930,9 @@ mod tests {
         ];
         annotate_with(&[sub.clone(), other, ox.clone()], &mut projects);
         assert_eq!(projects[0].yolo_grant_folders, [sub, ox]);
+        // Clearing grants removes previously reported folders without touching disk.
+        annotate_with(&[], &mut projects);
+        assert!(projects[0].yolo_grant_folders.is_empty());
     }
 
     #[test]
