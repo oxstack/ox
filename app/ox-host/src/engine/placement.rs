@@ -68,11 +68,15 @@ impl Engine {
         let mut prepare = || -> Result<_, String> {
             start.validate()?;
             // Before a checkout is made: a second engine opens no OpenCode route.
+            // Placement and needs are resolved after the checkout and may pick
+            // this host, so only a worker named for another host goes ahead.
+            let host_id = self.host_id.to_string();
             if start.runtime == ox_desk_core::runtime::Runtime::OpenCode
-                && start.host.is_none()
-                && start.placement.is_none()
-                && start.needs.is_none()
                 && self.state_dir != self.host_dir
+                && start
+                    .host
+                    .as_deref()
+                    .is_none_or(|host| host == "parent" || host == host_id)
             {
                 return Err(crate::rolling::OPENCODE_DURING_UPDATE.into());
             }

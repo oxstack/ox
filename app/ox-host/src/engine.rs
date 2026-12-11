@@ -2533,7 +2533,7 @@ impl Engine {
         approval: Option<String>,
     ) -> io::Result<()> {
         self.refresh_mode_policy()?;
-        let action = self.continue_unstarted(scope, action);
+        let (action, submitted) = self.continue_unstarted(scope, action);
         // A person's explicit model for a new conversation, from the picker or a
         // `/model` command, becomes that harness's start model once it applied;
         // workers and routines choose theirs through `dispatch`.
@@ -2542,6 +2542,13 @@ impl Engine {
             .get(scope)
             .and_then(|live| live.store.draft_model_choice(&action));
         self.act_with_mode_approval(id, key, scope, action, approval, None)?;
+        // The cut-off conversation's draft went out as the new one's first
+        // message; until then it stays, so a failed send loses nothing.
+        if let Some(thread) = submitted
+            && let Some(live) = self.running.get_mut(scope)
+        {
+            live.store.take_draft(&thread);
+        }
         if let Some(model) = start_model
             && let Some(live) = self.running.get_mut(scope)
             && let Err(e) = live.store.remember_start_model(&model)
@@ -2554,11 +2561,13 @@ impl Engine {
     /// Claude Code saved the prompt, has nothing to resume, and Claude Code owns
     /// its journal. A message to it starts a new conversation instead, and the
     /// interrupted one says why.
-    fn continue_unstarted(&mut self, scope: &Scope, action: Action) -> Action {
+    /// Also the conversation whose draft a submit sends, for the caller to clear
+    /// once the send succeeded.
+    fn continue_unstarted(&mut self, scope: &Scope, action: Action) -> (Action, Option<String>) {
         let Some(live) = self.running.get_mut(scope) else {
-            return action;
+            return (action, None);
         };
-        match action {
+        let action = match action {
             Action::SendText(Some(thread), text)
                 if live
                     .store
@@ -2581,13 +2590,18 @@ impl Engine {
                     .claude_unstarted(&thread, crate::claude_processes::named) =>
             {
                 live.store.mark_unstarted(&thread);
-                match live.store.take_draft(&thread) {
-                    (text, images) if images.is_empty() => Action::SendText(None, text),
-                    (text, images) => Action::SendImages(None, text, images),
-                }
+                let text = live.store.draft(Some(&thread)).to_owned();
+                let images = live.store.draft_images(Some(&thread)).to_vec();
+                let action = if images.is_empty() {
+                    Action::SendText(None, text)
+                } else {
+                    Action::SendImages(None, text, images)
+                };
+                return (action, Some(thread));
             }
             action => action,
-        }
+        };
+        (action, None)
     }
     fn act_with_mode_approval(
         &mut self,
@@ -14515,17 +14529,22 @@ for line in sys.stdin:
                 Engine::open_generation(config(root.path()), &secondary, root.path(), tx).unwrap();
             let (parent, _, _) = routes(root.path());
             with_parent(&mut engine, &parent, "workspace");
-            let mut opencode = start(false);
-            opencode.runtime = Runtime::OpenCode;
-            opencode.model = Some("fixture/model".into());
-            let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
-            engine
-                .launch(thread(&parent, "a"), opencode, Replier::Channel(reply_tx))
-                .unwrap();
-            assert_eq!(
-                reply_rx.try_recv().unwrap().unwrap_err(),
-                crate::rolling::OPENCODE_DURING_UPDATE
-            );
+            // Also with a placement rule, which could pick this host only after
+            // the checkout is made.
+            for placement in [None, Some("nearby".to_owned())] {
+                let mut opencode = start(false);
+                opencode.runtime = Runtime::OpenCode;
+                opencode.model = Some("fixture/model".into());
+                opencode.placement = placement;
+                let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+                engine
+                    .launch(thread(&parent, "a"), opencode, Replier::Channel(reply_tx))
+                    .unwrap();
+                assert_eq!(
+                    reply_rx.try_recv().unwrap().unwrap_err(),
+                    crate::rolling::OPENCODE_DURING_UPDATE
+                );
+            }
             assert!(!secondary.join("opencode").exists());
         }
 

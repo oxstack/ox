@@ -87,6 +87,9 @@ pub(super) struct Views {
     /// to the detail its own engine sent, so the other engine's are dropped.
     details: HashMap<Scope, usize>,
     heads: HashMap<Scope, Head>,
+    /// Handoff history reads this client relays, by token, with the engine
+    /// that asked: the page goes back to that engine.
+    relays: HashMap<String, usize>,
     /// A resume in progress: whether each side still owes its replay.
     resuming: Option<[bool; 2]>,
     /// The side that must be asked for a full snapshot, because the other one could
@@ -110,6 +113,7 @@ impl Views {
             sources: HashMap::new(),
             details: HashMap::new(),
             heads: HashMap::new(),
+            relays: HashMap::new(),
             resuming: None,
             resubscribe: None,
         }
@@ -173,6 +177,14 @@ impl Views {
         self.pending_bytes = 0;
         self.resuming = None;
         self.resubscribe = None;
+    }
+
+    /// The engine that asked this client to relay the handoff read `token`.
+    pub fn relay_side(&mut self, token: &str) -> Slot {
+        match self.relays.remove(token) {
+            Some(1) => Slot::Secondary,
+            _ => Slot::Primary,
+        }
     }
 
     /// The engine whose detail of `scope` the client holds.
@@ -581,6 +593,13 @@ impl Views {
                 }
             }
             Hello { .. } if remote => return Ok(None),
+            RelayHandoffRead { token, .. } => {
+                // A read that is never answered expires on its engine.
+                if self.relays.len() >= 256 {
+                    self.relays.clear();
+                }
+                self.relays.insert(token.clone(), side);
+            }
             _ => (),
         }
         Ok(Some(frame))

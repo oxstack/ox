@@ -213,6 +213,8 @@ struct Connection {
     mode: Mode,
     version: Option<u32>,
     surface: Option<Surface>,
+    /// The relay registration for handoff history reads, sent to both engines.
+    handoff_reads: Option<Client>,
     subscription: Option<Subscription>,
     /// The selection this connection last considered, accepted or not.
     seen: Option<Arc<Backend>>,
@@ -243,6 +245,7 @@ pub(super) fn serve(pool: Arc<Pool>, streams: Streams) -> io::Result<()> {
         mode: Mode::Waiting,
         version: None,
         surface: None,
+        handoff_reads: None,
         subscription: None,
         seen: None,
         refused: false,
@@ -340,6 +343,9 @@ impl Connection {
     fn merge(&mut self, backend: Arc<Backend>, mut remote: UnixStream) -> io::Result<()> {
         if let Some(surface) = self.surface {
             write_frame(&mut remote, &Client::Surface { surface })?;
+        }
+        if let Some(watch) = &self.handoff_reads {
+            write_frame(&mut remote, watch)?;
         }
         if let Some(sub) = &self.subscription {
             self.views.subscribe(!sub.primary_only());
@@ -470,6 +476,11 @@ impl Connection {
                 return self.hello(*v, &bytes);
             }
             Client::Surface { surface: s } => self.surface = Some(*s),
+            Client::WatchHandoffReads { proof } => {
+                self.handoff_reads = Some(Client::WatchHandoffReads {
+                    proof: proof.clone(),
+                })
+            }
             Client::Subscribe {
                 scope, terminal, ..
             } => self.subscription = Some(Subscription::Scope(scope.clone(), *terminal)),
@@ -609,7 +620,15 @@ pub(super) fn route(
     };
     let either = if connected { Route::Both } else { Route::Local };
     match request {
-        Client::Surface { .. } => return Ok(either),
+        // Either engine may ask this client to relay a handoff history read, and
+        // the page goes back to the engine that asked.
+        Client::Surface { .. } | Client::WatchHandoffReads { .. } => return Ok(either),
+        Client::FinishHandoffRead { token, .. } => {
+            return Ok(match views.relay_side(token) {
+                Slot::Secondary if connected => Route::Remote,
+                _ => Route::Local,
+            });
+        }
         Client::ListProcesses { id } => {
             if connected {
                 views.request_processes(id);

@@ -1210,3 +1210,61 @@ fn opencode_workers_and_message_prefixes_find_their_engine() {
         "{reply}"
     );
 }
+
+/// Either engine may ask a desktop to relay a handoff history read: both learn
+/// the desktop relays, again after the second engine reconnects, and each page
+/// goes back to the engine that asked for it.
+#[test]
+fn handoff_history_reads_are_relayed_for_both_engines() {
+    let root = tempfile::tempdir().unwrap();
+    let socket = root.path().join("new.sock");
+    let remote = engine(UnixListener::bind(&socket).unwrap(), hello());
+    let pool = pool(root.path(), Some(backend(&socket, Slot::Secondary)));
+    let mut c = merged(pool);
+    let next_remote = || remote.recv_timeout(Duration::from_secs(10)).unwrap();
+    send(
+        &mut c.public,
+        &serde_json::to_value(Client::WatchHandoffReads {
+            proof: "proof".into(),
+        })
+        .unwrap(),
+    );
+    assert_eq!(line(&mut c.local)["type"], "watch_handoff_reads");
+    let (watch, mut writer) = next_remote();
+    assert_eq!(watch["type"], "watch_handoff_reads");
+    let relay = |token: &str| {
+        serde_json::to_value(Server::RelayHandoffRead {
+            token: token.into(),
+            transfer: "transfer".into(),
+            target_host: "here".into(),
+            page: wire::HandoffPage {
+                ancestor: None,
+                item: None,
+                after: None,
+                limit: None,
+            },
+        })
+        .unwrap()
+    };
+    let finish = |token: &str| {
+        serde_json::to_value(Client::FinishHandoffRead {
+            token: token.into(),
+            result: Ok(json!({"items": []})),
+        })
+        .unwrap()
+    };
+    send(&mut writer, &relay("second"));
+    assert_eq!(line(&mut c.reader)["token"], "second");
+    send(&mut c.local_writer, &relay("first"));
+    assert_eq!(line(&mut c.reader)["token"], "first");
+    send(&mut c.public, &finish("second"));
+    assert_eq!(next_remote().0["token"], "second");
+    send(&mut c.public, &finish("first"));
+    assert_eq!(line(&mut c.local)["token"], "first");
+    // A restarted second engine hears again that this client relays.
+    writer.shutdown(std::net::Shutdown::Both).unwrap();
+    let again = (0..3)
+        .map(|_| next_remote().0)
+        .find(|frame| frame["type"] == "watch_handoff_reads");
+    assert!(again.is_some());
+}
