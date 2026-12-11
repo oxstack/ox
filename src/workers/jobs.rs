@@ -844,9 +844,32 @@ impl WorkerProcess {
         BufReader::new(self.child.stdout.take().expect("worker stdout is piped")).lines()
     }
 
-    /// Reap the direct child and clear `group` so `Drop` never sends `SIGKILL`
-    /// to a recycled PID after the child has already been reaped.
+    /// Wait for the direct child to exit, terminate any surviving descendants
+    /// in its process group before reaping the leader (while the PID/PGID is
+    /// still pinned and cannot be recycled), then reap the child and clear
+    /// `group` so `Drop` never signals a recycled PID.
     pub(super) async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        #[cfg(unix)]
+        if let Some(group) = self.group {
+            let mut delay = Duration::from_millis(1);
+            loop {
+                match probe_exited_unreaped(group) {
+                    ExitedProbe::Running => {
+                        tokio::time::sleep(delay).await;
+                        delay = (delay * 2).min(Duration::from_millis(25));
+                    }
+                    ExitedProbe::Exited => {
+                        // The leader has exited and is still an unreaped zombie, so
+                        // its PID/PGID cannot be reused yet. Kill any surviving
+                        // descendants in the process group before reaping it.
+                        unsafe { libc::kill(-(group as i32), libc::SIGKILL) };
+                        self.group = None;
+                        break;
+                    }
+                    ExitedProbe::Fallback => break,
+                }
+            }
+        }
         let status = self.child.wait().await?;
         self.group = None;
         Ok(status)
@@ -857,6 +880,39 @@ impl WorkerProcess {
         timeout: Duration,
     ) -> Option<std::io::Result<std::process::ExitStatus>> {
         tokio::time::timeout(timeout, self.wait()).await.ok()
+    }
+}
+
+#[cfg(unix)]
+enum ExitedProbe {
+    Running,
+    Exited,
+    Fallback,
+}
+
+#[cfg(unix)]
+fn probe_exited_unreaped(pid: u32) -> ExitedProbe {
+    loop {
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let ret = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+            )
+        };
+        if ret != 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return ExitedProbe::Fallback;
+        }
+        return if info.si_signo != 0 {
+            ExitedProbe::Exited
+        } else {
+            ExitedProbe::Running
+        };
     }
 }
 
@@ -2407,8 +2463,18 @@ for line in sys.stdin:
 
     #[tokio::test]
     async fn worker_process_wait_clears_group_after_reaping() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("child.pid");
         let mut command = Command::new("/bin/sh");
-        command.args(["-c", "exit 0"]).process_group(0);
+        command
+            .args([
+                "-c",
+                &format!(
+                    "sleep 60 </dev/null >/dev/null 2>&1 & echo $! > \"{}\"; exit 0",
+                    pid_file.display()
+                ),
+            ])
+            .process_group(0);
         let mut process = WorkerProcess::spawn(command).unwrap();
         assert!(process.group.is_some());
         let status = process
@@ -2421,5 +2487,25 @@ for line in sys.stdin:
             process.group.is_none(),
             "reaped WorkerProcess must clear process group to avoid PID-reuse SIGKILL on drop"
         );
+        #[cfg(unix)]
+        {
+            let grandchild_pid: i32 = std::fs::read_to_string(&pid_file)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            // Wait briefly for the kernel to finish tearing down the SIGKILLed descendant.
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                if unsafe { libc::kill(grandchild_pid, 0) } == -1 {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "surviving descendant {grandchild_pid} must be killed before reaping leader"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
     }
 }
