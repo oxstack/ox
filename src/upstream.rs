@@ -66,12 +66,87 @@ pub struct Translation<'a> {
 pub async fn translated(
     client: &Client,
     translation: Translation<'_>,
-    mut payload: Value,
+    payload: Value,
 ) -> Response<crate::RelayBody> {
+    let state = match open_translated(client, translation, payload).await {
+        Ok(state) => state,
+        Err(response) => return response,
+    };
+    let body = stream::unfold(state, |mut state| async move {
+        let deadline = tokio::time::Instant::now() + KEEPALIVE_INTERVAL;
+        loop {
+            if let Some(chunk) = state.pop_sse_chunk() {
+                return Some((Ok::<_, RelayError>(Frame::data(chunk)), state));
+            }
+            if state.done {
+                return None;
+            }
+            if tokio::time::timeout_at(deadline, state.pump())
+                .await
+                .is_err()
+            {
+                let keepalive = Bytes::from_static(b": keepalive\n\n");
+                return Some((Ok::<_, RelayError>(Frame::data(keepalive)), state));
+            }
+        }
+    });
+    let mut response = Response::new(StreamBody::new(body).boxed_unsync());
+    response
+        .headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+/// Translate and send one request to a translated vendor, yielding canonical
+/// Responses event objects directly in memory without an intermediate SSE round-trip.
+pub(crate) async fn translated_events(
+    client: &Client,
+    translation: Translation<'_>,
+    payload: Value,
+) -> Result<TranslatedEvents, Response<crate::RelayBody>> {
+    open_translated(client, translation, payload)
+        .await
+        .map(TranslatedEvents)
+}
+
+pub(crate) struct TranslatedEvents(SseState);
+
+impl TranslatedEvents {
+    pub(crate) async fn next_event(&mut self) -> Option<Value> {
+        loop {
+            if let Some(event) = self.0.queue.pop_front() {
+                return Some(event);
+            }
+            if self.0.done {
+                return None;
+            }
+            self.0.pump().await;
+        }
+    }
+
+    pub(crate) fn recycle(&mut self) {
+        if !self.0.done {
+            self.0.done = true;
+            recycle(std::mem::replace(
+                &mut self.0.upstream,
+                stream::empty().boxed(),
+            ));
+        }
+    }
+}
+
+async fn open_translated(
+    client: &Client,
+    translation: Translation<'_>,
+    mut payload: Value,
+) -> Result<SseState, Response<crate::RelayBody>> {
     let vendor = translation.vendor;
     let prepared = match prepare_body(vendor, &mut payload, translation.upstream_model) {
         Ok(prepared) => prepared,
-        Err(message) => return bad_request(&message),
+        Err(message) => return Err(bad_request(&message)),
     };
     let (mut body, map) = prepared;
     drop(payload);
@@ -83,7 +158,11 @@ pub async fn translated(
 
     let mut headers = match vendor.inference_headers(translation.key, translation.incoming) {
         Ok(headers) => headers,
-        Err(_) => return bad_gateway("could not build the upstream authentication header"),
+        Err(_) => {
+            return Err(bad_gateway(
+                "could not build the upstream authentication header",
+            ));
+        }
     };
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
@@ -101,7 +180,7 @@ pub async fn translated(
                 Ok(response) => response,
                 Err(err) => {
                     let (status, message) = transport_failure_parts(&err);
-                    return crate::error_response(status, message);
+                    return Err(crate::error_response(status, message));
                 }
             };
             if upstream.status().is_success() {
@@ -109,7 +188,7 @@ pub async fn translated(
             }
             let status = upstream.status();
             if status.is_redirection() {
-                return bad_gateway("provider returned an unexpected redirect");
+                return Err(bad_gateway("provider returned an unexpected redirect"));
             }
             let retry_after = upstream
                 .headers()
@@ -139,7 +218,12 @@ pub async fn translated(
                 }
                 continue;
             }
-            return http_failure_parts(status, retry_after, error_body, &translation.secrets);
+            return Err(http_failure_parts(
+                status,
+                retry_after,
+                error_body,
+                &translation.secrets,
+            ));
         }
     };
     if !is_event_stream(upstream.headers()) {
@@ -149,10 +233,10 @@ pub async fn translated(
             .and_then(extract_error_message)
             .map(|message| format!(": {}", truncate(&redact(message, &translation.secrets))))
             .unwrap_or_default();
-        return bad_gateway(&format!(
+        return Err(bad_gateway(&format!(
             "provider {:?} returned a non-streaming response{}",
             vendor.key, detail
-        ));
+        )));
     }
 
     let translator = match vendor.wire {
@@ -169,7 +253,7 @@ pub async fn translated(
         )),
         Wire::Responses => unreachable!("the Responses wire is not translated"),
     };
-    let state = SseState {
+    Ok(SseState {
         upstream: upstream.bytes_stream().boxed(),
         framer: SseFramer::new(MAX_EVENT_BYTES),
         translator,
@@ -183,33 +267,7 @@ pub async fn translated(
         failed: false,
         finish_grace: FINISH_GRACE,
         finish_deadline: None,
-    };
-    let body = stream::unfold(state, |mut state| async move {
-        let deadline = tokio::time::Instant::now() + KEEPALIVE_INTERVAL;
-        loop {
-            if let Some(chunk) = state.queue.pop_front() {
-                return Some((Ok::<_, RelayError>(Frame::data(chunk)), state));
-            }
-            if state.done {
-                return None;
-            }
-            if tokio::time::timeout_at(deadline, state.pump())
-                .await
-                .is_err()
-            {
-                let keepalive = Bytes::from_static(b": keepalive\n\n");
-                return Some((Ok::<_, RelayError>(Frame::data(keepalive)), state));
-            }
-        }
-    });
-    let mut response = Response::new(StreamBody::new(body).boxed_unsync());
-    response
-        .headers_mut()
-        .insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
-    response
-        .headers_mut()
-        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    response
+    })
 }
 
 /// Build the vendor request body and the tool-name mapping used to translate
@@ -407,7 +465,7 @@ struct SseState {
     rewriter: EventRewriter,
     secrets: Arc<Vec<String>>,
     requested_model: String,
-    queue: VecDeque<Bytes>,
+    queue: VecDeque<Value>,
     remaining_bytes: usize,
     done: bool,
     terminal_sent: bool,
@@ -534,6 +592,11 @@ impl SseState {
     }
 
     fn enqueue(&mut self, event: Value) {
+        self.queue.push_back(event);
+    }
+
+    fn pop_sse_chunk(&mut self) -> Option<Bytes> {
+        let event = self.queue.pop_front()?;
         let kind = event
             .get("type")
             .and_then(Value::as_str)
@@ -547,7 +610,7 @@ impl SseState {
         frame.extend_from_slice(b"\ndata: ");
         frame.extend_from_slice(data.as_bytes());
         frame.extend_from_slice(b"\n\n");
-        self.queue.push_back(Bytes::from(frame));
+        Some(Bytes::from(frame))
     }
 
     /// Emit one terminal `response.failed` and stop. The message is already
@@ -873,7 +936,7 @@ mod tests {
         };
         state.pump().await;
         assert!(state.failed && state.done);
-        let chunk = state.queue.pop_front().unwrap();
+        let chunk = state.pop_sse_chunk().unwrap();
         let event = std::str::from_utf8(&chunk).unwrap();
         assert!(event.starts_with("event: response.failed\n"));
         assert!(event.contains("translated response limit"));
@@ -923,7 +986,7 @@ mod tests {
         .expect("the response must finish once the grace period lapses");
         assert!(state.terminal_sent && !state.failed);
         let mut text = String::new();
-        while let Some(chunk) = state.queue.pop_front() {
+        while let Some(chunk) = state.pop_sse_chunk() {
             text.push_str(std::str::from_utf8(&chunk).unwrap());
         }
         assert!(text.contains("event: response.completed\n"), "{text}");
@@ -975,7 +1038,7 @@ mod tests {
         .await
         .unwrap();
         let mut text = String::new();
-        while let Some(chunk) = state.queue.pop_front() {
+        while let Some(chunk) = state.pop_sse_chunk() {
             text.push_str(std::str::from_utf8(&chunk).unwrap());
         }
         assert!(text.contains("\"total_tokens\":5"), "{text}");

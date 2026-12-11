@@ -128,6 +128,8 @@ enum Mode {
         vendors: Vec<VendorState>,
         routes: Routes,
         catalog: Value,
+        catalog_bytes: std::sync::OnceLock<Bytes>,
+        claude_models_bytes: std::sync::OnceLock<Bytes>,
     },
 }
 
@@ -960,6 +962,8 @@ impl App {
                 vendors: states,
                 routes,
                 catalog,
+                catalog_bytes: std::sync::OnceLock::new(),
+                claude_models_bytes: std::sync::OnceLock::new(),
             },
             client_kind,
             persistent: false,
@@ -1236,7 +1240,15 @@ impl App {
 
     async fn models(&self, headers: HeaderMap) -> Response<RelayBody> {
         match &self.mode {
-            Mode::Codeox { catalog, .. } => json_response(StatusCode::OK, catalog.clone()),
+            Mode::Codeox {
+                catalog,
+                catalog_bytes,
+                ..
+            } => {
+                let bytes = catalog_bytes
+                    .get_or_init(|| Bytes::from(serde_json::to_vec(catalog).unwrap_or_default()));
+                bytes_response(StatusCode::OK, bytes.clone(), "application/json")
+            }
             Mode::Legacy { provider, bundled } => {
                 let deadline = tokio::time::Instant::now() + CATALOG_TIMEOUT;
                 let mut headers = forward_headers(headers);
