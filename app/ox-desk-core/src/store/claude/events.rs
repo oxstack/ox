@@ -1655,6 +1655,10 @@ mod tests {
         s.mark_unstarted(&a);
         assert_eq!(s.transcript(&a).unwrap().error.as_deref(), Some(UNSTARTED));
         assert_eq!(std::fs::read_to_string(&journal).unwrap(), stub);
+        // A submitted draft moves to the new conversation.
+        s.edit(Some(&a), "saved draft".into());
+        assert_eq!(s.take_draft(&a), ("saved draft".to_owned(), vec![]));
+        assert_eq!(s.draft(Some(&a)), "");
 
         // A terminal client that registered the session holds it.
         let sessions = home.path().join("sessions");
@@ -1667,6 +1671,26 @@ mod tests {
         .unwrap();
         assert!(!s.claude_unstarted(&a));
         std::fs::remove_dir_all(&sessions).unwrap();
+
+        // So does a headless `claude` that outlived the engine that started it.
+        use std::os::unix::fs::PermissionsExt;
+        let claude = home.path().join("claude");
+        std::fs::write(&claude, "#!/bin/sh\nread line\n").unwrap();
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut orphan = std::process::Command::new("/bin/sh")
+            .arg(&claude)
+            .args(["--output-format", "stream-json", "--resume", A])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let held = (0..50).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            !s.claude_unstarted(&a)
+        });
+        let _ = orphan.kill();
+        let _ = orphan.wait();
+        assert!(held);
+        assert!(s.claude_unstarted(&a));
 
         // Older Claude Code releases write no journal until the prompt is saved.
         std::fs::remove_file(&journal).unwrap();

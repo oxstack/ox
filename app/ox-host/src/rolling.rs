@@ -26,6 +26,10 @@ pub(crate) fn write_frame(
     stream.write_all(&packet)
 }
 const MAX_FRAME: usize = 64 * 1024 * 1024;
+
+/// The answer to OpenCode work for a conversation on the second engine:
+/// OpenCode stays with the primary while both releases run.
+pub(crate) const OPENCODE_DURING_UPDATE: &str = "OpenCode runs on the OX release this host has run so far, and this conversation runs on the new release while an update finishes. Try again once the update completes.";
 /// One newline-terminated frame, newline included, as the peer sent it.
 pub(crate) fn read_line(reader: &mut impl BufRead) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();

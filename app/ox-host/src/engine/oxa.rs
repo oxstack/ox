@@ -29,6 +29,7 @@ use uuid::Uuid;
 pub(super) fn open(
     scope: &Scope,
     state: &Path,
+    host: &Path,
     config: &crate::runtime::RuntimeConfig,
     receive: impl Fn(LinkEvent) + Send + 'static,
 ) -> io::Result<Store> {
@@ -44,6 +45,18 @@ pub(super) fn open(
     let dir = state.join("oxa").join(format!("{route_key:x}"));
     DirBuilder::new().mode(0o700).recursive(true).create(&dir)?;
     let dir = dir.canonicalize()?;
+    // Oxa binds a session's native history to its directory. A second engine's
+    // sessions move into the host's own directory at the takeover, so they are
+    // bound to that one from the start.
+    let history = (state != host)
+        .then(|| {
+            io::Result::Ok(
+                host.canonicalize()?
+                    .join("oxa")
+                    .join(format!("{route_key:x}")),
+            )
+        })
+        .transpose()?;
     let (tx, commands) = mpsc::sync_channel(32);
     let (events, rx) = mpsc::channel();
     let forward = events.clone();
@@ -59,6 +72,7 @@ pub(super) fn open(
         })?;
     let mut worker = Worker {
         dir,
+        history,
         project: scope.project.clone(),
         alias: alias.clone(),
         config: config.clone(),
@@ -128,6 +142,7 @@ enum Input {
 
 struct Worker {
     dir: PathBuf,
+    history: Option<PathBuf>,
     project: PathBuf,
     alias: String,
     config: crate::runtime::RuntimeConfig,
@@ -169,6 +184,7 @@ impl Worker {
             session.process = Some(Process::start(
                 session,
                 &self.dir,
+                self.history.as_deref(),
                 &self.project,
                 &self.alias,
                 &self.config,
@@ -362,6 +378,7 @@ impl Process {
     fn start(
         session: &Session,
         dir: &Path,
+        history: Option<&Path>,
         project: &Path,
         alias: &str,
         config: &crate::runtime::RuntimeConfig,
@@ -403,10 +420,14 @@ impl Process {
                     Err(io::Error::other("The Oxa worker closed.")),
                 ));
             })?;
-        process.write(json!({
+        let mut launch = json!({
             "protocol":1, "stateDir":dir, "sessionId":id, "resume":session.persisted,
             "model":alias, "access":access,
-        }))?;
+        });
+        if let Some(history) = history {
+            launch["historyDir"] = json!(history);
+        }
+        process.write(launch)?;
         Ok(process)
     }
 

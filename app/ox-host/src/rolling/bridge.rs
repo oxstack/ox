@@ -807,8 +807,6 @@ fn local_opencode(start: &ox_desk_core::origin::WorkerStart) -> bool {
     start.host.is_none() && start.runtime == ox_desk_core::runtime::Runtime::OpenCode
 }
 
-const OPENCODE_WORKER: &str = "OpenCode starts on the OX release this host has run so far, and this conversation runs on the new release while the update finishes. Try again once the update completes.";
-
 /// The conversation that would start an OpenCode worker or handoff on this
 /// host, from a button or a typed `/worker` or `/handoff` command.
 fn opencode_from(action: &Action) -> Option<&str> {
@@ -841,7 +839,7 @@ fn refused(pool: &Pool, request: &Client) -> io::Result<Option<Box<Server>>> {
             if local_opencode(start)
                 && pool.owners.gateway_owner(caller)? == Some(Slot::Secondary) =>
         {
-            (id, OPENCODE_WORKER.to_owned())
+            (id, super::OPENCODE_DURING_UPDATE.to_owned())
         }
         Client::Act {
             id, scope, action, ..
@@ -855,7 +853,7 @@ fn refused(pool: &Pool, request: &Client) -> io::Result<Option<Box<Server>>> {
             }
             return Ok(Some(Box::new(Server::Error {
                 id: Some(id.clone()),
-                message: OPENCODE_WORKER.into(),
+                message: super::OPENCODE_DURING_UPDATE.into(),
             })));
         }
         Client::MessageSession { id, thread, .. } if message_owner(pool, thread)?.is_none() => (
@@ -939,13 +937,14 @@ fn destination(
     if primary_only(scope) {
         return Ok(Slot::Primary);
     }
-    if must_pin(action) && crate::action_journal::Journal::exists(&pool.state, scope, id)? {
-        return pool.owners.bind(scope, "request", id, Slot::Primary);
-    }
     let target = ownership::target(action);
     // Only where new work starts can change between a request and its retry; a
     // conversation's or an approval's owner is already recorded.
     let pin = must_pin(action) && matches!(target, Target::Draft | Target::Scope);
+    // A retry of new work the primary already journaled stays there.
+    if pin && crate::action_journal::Journal::exists(&pool.state, scope, id)? {
+        return pool.owners.bind(scope, "request", id, Slot::Primary);
+    }
     let preferred = match target {
         Target::Draft => new,
         // The engine whose scope detail the client holds; see `route`.

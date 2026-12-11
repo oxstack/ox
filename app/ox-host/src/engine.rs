@@ -2357,6 +2357,13 @@ impl Engine {
         }) {
             return Ok(false);
         }
+        // OpenCode keeps one controller per project partition, keyed by the
+        // host ID both engines share, so a second engine never opens one: its
+        // OpenCode state would not survive the takeover. Every path that opens a
+        // route ends here: clients, workers from hosted agents, handoffs, routines.
+        if scope.route.runtime == Runtime::OpenCode && self.state_dir != self.host_dir {
+            return Err(io::Error::other(crate::rolling::OPENCODE_DURING_UPDATE));
+        }
         self.launched += 1;
         let generation = self.launched;
         let notify = self.tx.clone();
@@ -2382,9 +2389,13 @@ impl Engine {
                 move |event| into.push(event),
             )?
         } else if scope.route.runtime == Runtime::Oxa {
-            oxa::open(scope, &self.state_dir, &self.config, move |event| {
-                into.push(event)
-            })?
+            oxa::open(
+                scope,
+                &self.state_dir,
+                &self.host_dir,
+                &self.config,
+                move |event| into.push(event),
+            )?
         } else {
             self.config
                 .open(scope, prepared, move |event| into.push(event))?
@@ -2557,6 +2568,13 @@ impl Engine {
             {
                 live.store.mark_unstarted(&thread);
                 Action::SendImages(None, text, images)
+            }
+            Action::Submit(Some(thread)) if live.store.claude_unstarted(&thread) => {
+                live.store.mark_unstarted(&thread);
+                match live.store.take_draft(&thread) {
+                    (text, images) if images.is_empty() => Action::SendText(None, text),
+                    (text, images) => Action::SendImages(None, text, images),
+                }
             }
             action => action,
         }
@@ -6146,6 +6164,33 @@ mod tests {
         let error = engine.ensure(&scope, None).unwrap_err();
         assert!(error.to_string().contains("Install OpenCode on this host"));
         assert!(!engine.running.contains_key(&scope));
+    }
+
+    /// Every OpenCode route a second engine would open, for a client, a hosted
+    /// agent's worker, a handoff or a routine, is refused before it writes state.
+    #[test]
+    fn a_second_engine_never_opens_an_opencode_route() {
+        let root = tempfile::tempdir().unwrap();
+        let scope = Scope {
+            project: root.path().canonicalize().unwrap(),
+            route: Runtime::OpenCode.route(Some("fixture/model".into())),
+        };
+        let config = RuntimeConfig {
+            ox: "/usr/bin/false".into(),
+            path: "/bin".into(),
+            desktop: root.path().into(),
+            home: None,
+            codex_home: None,
+            stock_clients: None,
+        };
+        let secondary = root.path().join(crate::rolling::absorb::SECONDARY);
+        ox_host_service::private_directory(&secondary).unwrap();
+        let (tx, _rx) = std::sync::mpsc::sync_channel(8);
+        let mut engine = Engine::open_generation(config, &secondary, root.path(), tx).unwrap();
+        let error = engine.ensure(&scope, None).unwrap_err();
+        assert_eq!(error.to_string(), crate::rolling::OPENCODE_DURING_UPDATE);
+        assert!(!engine.running.contains_key(&scope));
+        assert!(!secondary.join("opencode").exists());
     }
 
     #[test]
@@ -14448,6 +14493,30 @@ for line in sys.stdin:
                     .check_worker_cap(&thread(&parent, "a"), &parent_ref, rules.as_ref())
                     .is_ok()
             );
+        }
+
+        #[test]
+        fn a_hosted_agent_on_a_second_engine_cannot_start_an_opencode_worker() {
+            let root = tempfile::tempdir().unwrap();
+            let secondary = root.path().join(crate::rolling::absorb::SECONDARY);
+            ox_host_service::private_directory(&secondary).unwrap();
+            let (tx, _rx) = std::sync::mpsc::sync_channel(64);
+            let mut engine =
+                Engine::open_generation(config(root.path()), &secondary, root.path(), tx).unwrap();
+            let (parent, _, _) = routes(root.path());
+            with_parent(&mut engine, &parent, "workspace");
+            let mut opencode = start(false);
+            opencode.runtime = Runtime::OpenCode;
+            opencode.model = Some("fixture/model".into());
+            let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+            engine
+                .launch(thread(&parent, "a"), opencode, Replier::Channel(reply_tx))
+                .unwrap();
+            assert_eq!(
+                reply_rx.try_recv().unwrap().unwrap_err(),
+                crate::rolling::OPENCODE_DURING_UPDATE
+            );
+            assert!(!secondary.join("opencode").exists());
         }
 
         #[test]

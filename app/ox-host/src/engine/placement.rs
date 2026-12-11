@@ -67,6 +67,15 @@ impl Engine {
         }
         let mut prepare = || -> Result<_, String> {
             start.validate()?;
+            // Before a checkout is made: a second engine opens no OpenCode route.
+            if start.runtime == ox_desk_core::runtime::Runtime::OpenCode
+                && start.host.is_none()
+                && start.placement.is_none()
+                && start.needs.is_none()
+                && self.state_dir != self.host_dir
+            {
+                return Err(crate::rolling::OPENCODE_DURING_UPDATE.into());
+            }
             let (parent_project, parent, level, external) =
                 self.worker_source(&caller, start.mode_request())?;
             if let Caller::Hosted { hint, .. } = &mut caller {

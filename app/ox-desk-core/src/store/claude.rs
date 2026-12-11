@@ -1201,7 +1201,8 @@ impl Store {
     /// An ended conversation whose Claude Code process was killed during its first
     /// turn, before it saved the prompt: it left no journal, or one Claude Code refuses
     /// to resume or start again, and the catalog does not list it. Nothing may run it:
-    /// not OX, not a terminal client, not a process that still holds its ID.
+    /// not OX, not a terminal client, not any `claude` process that still names
+    /// its ID, such as a headless one that outlived an engine killed mid-turn.
     pub fn claude_unstarted(&self, id: &str) -> bool {
         if !self.is_session_scoped()
             || self.remote().is_some()
@@ -1232,8 +1233,14 @@ impl Store {
             &profiles.subscription
         };
         profiles.unstarted(&self.profile.project, raw, origin)
-            && !crate::claude::live::ids_in_processes().contains(raw)
+            && crate::claude::live::named_by_any_process(raw) == Some(false)
             && !crate::claude::live::ids_in_registry(home).ids.contains(raw)
+    }
+
+    /// A cut-off conversation's draft, which a submit sends as a new conversation.
+    pub fn take_draft(&mut self, id: &str) -> (String, Vec<crate::mentions::ImageInput>) {
+        let draft = self.drafts.remove(&Some(id.to_owned())).unwrap_or_default();
+        (draft.text, draft.images)
     }
 
     /// The conversation stays listed, ended, and says its first turn was cut off.

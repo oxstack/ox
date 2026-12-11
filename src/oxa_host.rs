@@ -37,6 +37,10 @@ struct Launch {
     model: String,
     reasoning_effort: Option<String>,
     access: Access,
+    /// The directory a session's native history is bound to, when it is not
+    /// `state_dir`: a second host engine's sessions move to the host's own.
+    #[serde(default)]
+    history_dir: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Deserialize, serde::Serialize)]
@@ -118,7 +122,8 @@ fn bind_session(launch: &Launch, route: &SessionRoute) -> Result<HeaderValue, Re
                 .into(),
         );
     }
-    let scope = serde_json::to_vec(&(&launch.state_dir, &launch.session_id))?;
+    let history = launch.history_dir.as_ref().unwrap_or(&launch.state_dir);
+    let scope = serde_json::to_vec(&(history, &launch.session_id))?;
     let digest = ring::digest::digest(&ring::digest::SHA256, &scope);
     Ok(HeaderValue::from_str(&hex::encode(digest.as_ref()))?)
 }
@@ -417,6 +422,39 @@ fn upstream_endpoint(vendor: &provider::Vendor) -> reqwest::Url {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A second host engine's session keeps its native history after the
+    /// takeover moves its files into the host's own directory.
+    #[test]
+    fn a_session_moved_from_a_second_engine_keeps_its_history_binding() {
+        let root = tempfile::tempdir().unwrap();
+        let host = root.path().join("oxa/route");
+        let second = root.path().join("secondary/oxa/route");
+        fs::create_dir_all(&host).unwrap();
+        fs::create_dir_all(&second).unwrap();
+        let route = SessionRoute {
+            project: "/p".into(),
+            alias: "a".into(),
+            provider: "p".into(),
+            endpoint: "https://example.invalid/v1".into(),
+            wire: "responses".into(),
+            model: "m".into(),
+        };
+        let launch = |state: &Path, history: Option<&Path>, resume: bool| -> Launch {
+            serde_json::from_value(json!({
+                "protocol": 1, "stateDir": state, "sessionId": "s-1", "resume": resume,
+                "model": "a", "reasoningEffort": null, "access": "read",
+                "historyDir": history,
+            }))
+            .unwrap()
+        };
+        let before = bind_session(&launch(&second, Some(&host), false), &route).unwrap();
+        fs::copy(second.join("route-s-1.json"), host.join("route-s-1.json")).unwrap();
+        let after = bind_session(&launch(&host, None, true), &route).unwrap();
+        assert_eq!(before, after);
+        let unbound = bind_session(&launch(&second, None, true), &route).unwrap();
+        assert_ne!(before, unbound);
+    }
 
     #[test]
     fn managed_chat_preserves_provider_preferences_and_scoped_affinity() {
