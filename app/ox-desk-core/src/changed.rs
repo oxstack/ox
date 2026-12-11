@@ -7,6 +7,11 @@ pub struct Changed {
     /// `SessionView` (turn state, error, access, options, capabilities, etc.).
     /// Pure streaming content/usage/review updates mark `transcripts` only.
     session_rows: Vec<String>,
+    /// Threads whose single-row catalog metadata changed (title, preview,
+    /// unread, status, updated_at) without altering the set of catalog rows.
+    /// Allows host projection to update only those `SessionView`s in O(1)
+    /// while still notifying catalog/sidebar views.
+    catalog_rows: Vec<String>,
     replaced: Vec<String>,
 }
 impl Changed {
@@ -32,6 +37,13 @@ impl Changed {
             self.transcripts.push(id.to_owned());
         }
     }
+    /// Mark a single thread's catalog metadata dirty (title, preview, unread,
+    /// status, etc.) without forcing a full-catalog `SessionView` rebuild.
+    pub fn catalog_row(&mut self, id: &str) {
+        if !self.catalog_rows.iter().any(|t| t == id) {
+            self.catalog_rows.push(id.to_owned());
+        }
+    }
     /// All item revisions restart when a reader replaces an existing history.
     pub(crate) fn replace_transcript(&mut self, id: &str) {
         self.transcript(id);
@@ -45,6 +57,12 @@ impl Changed {
     pub fn session_row_dirty(&self, id: &str) -> bool {
         self.session_rows.iter().any(|t| t == id)
     }
+    pub fn dirty_catalog_rows(&self) -> &[String] {
+        &self.catalog_rows
+    }
+    pub fn catalog_row_dirty(&self, id: &str) -> bool {
+        self.catalog_rows.iter().any(|t| t == id)
+    }
     pub fn merge(&mut self, other: Changed) {
         self.bits |= other.bits;
         for id in other.replaced {
@@ -56,6 +74,9 @@ impl Changed {
         for id in other.transcripts {
             self.transcript_content(&id);
         }
+        for id in other.catalog_rows {
+            self.catalog_row(&id);
+        }
     }
     pub fn dirty_threads(&self) -> &[String] {
         &self.transcripts
@@ -63,10 +84,17 @@ impl Changed {
     pub fn surfaces(&self) -> u32 {
         self.bits
     }
-    pub fn affects_catalog(&self) -> bool {
+    /// Whether a broad catalog/session refresh is needed (all `SessionView`s
+    /// may have changed, not just individual rows in `dirty_catalog_rows`).
+    pub fn affects_all_sessions(&self) -> bool {
         self.bits & (Self::THREADS | Self::ASK | Self::CONNECTION) != 0
     }
+    pub fn affects_catalog(&self) -> bool {
+        self.affects_all_sessions() || !self.catalog_rows.is_empty()
+    }
     pub fn affects_view(&self, selected: Option<&str>) -> bool {
-        self.bits != 0 || selected.is_some_and(|id| self.transcripts.iter().any(|t| t == id))
+        self.bits != 0
+            || !self.catalog_rows.is_empty()
+            || selected.is_some_and(|id| self.transcripts.iter().any(|t| t == id))
     }
 }

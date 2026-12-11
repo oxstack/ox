@@ -740,7 +740,7 @@ impl Store {
         }
         let catalog_stamp = self.catalog.stamp();
         let unpublished_stamp = self.unpublished_stamp;
-        let refresh_sessions = changed.affects_catalog()
+        let refresh_sessions = changed.affects_all_sessions()
             || state.synced.catalog != catalog_stamp
             || state.synced.unpublished != unpublished_stamp;
         if refresh_sessions {
@@ -768,6 +768,28 @@ impl Store {
             }
             state.synced.catalog = catalog_stamp;
             state.synced.unpublished = unpublished_stamp;
+        } else {
+            for id in changed.dirty_catalog_rows() {
+                if self.move_writer_is_unpublished(id) {
+                    continue;
+                }
+                if let Some(row) = self.catalog_row(id) {
+                    if let Some(prev) = state.sessions.iter_mut().find(|r| r.id == *id) {
+                        let mut next = self.session_view(row);
+                        carry_result(&mut next, &prev.detail["last_result"]);
+                        decorate(&mut next)?;
+                        if next != *prev {
+                            *prev = next.clone();
+                            out.push(Change::Session { session: next });
+                        }
+                    } else {
+                        let mut next = self.session_view(row);
+                        decorate(&mut next)?;
+                        state.sessions.push(next.clone());
+                        out.push(Change::Session { session: next });
+                    }
+                }
+            }
         }
         for id in changed.dirty_threads() {
             if self.move_writer_is_unpublished(id) {
@@ -784,6 +806,7 @@ impl Store {
                 continue;
             };
             if !refresh_sessions
+                && !changed.catalog_row_dirty(id)
                 && (changed.session_row_dirty(id) || !state.transcripts.contains_key(id))
                 && let Some(row) = self.catalog_row(id)
                 && let Some(prev) = state.sessions.iter_mut().find(|r| r.id == *id)
@@ -2489,6 +2512,152 @@ mod session_change_tests {
                 .iter()
                 .any(|c| matches!(c, Change::Session { session } if session.status == "failed")),
             "expected Change::Session with failed status, got {changes:?}"
+        );
+    }
+
+    #[test]
+    fn single_row_catalog_edits_project_in_o1_without_rebuilding_all_sessions() {
+        use crate::codex::{activity, frame::Frame, notice::Status};
+        let (mut store, scope) = lead_store();
+        let project = scope.project.clone();
+        for i in 0..40 {
+            store.catalog.insert(
+                serde_json::from_value(json!({
+                    "id": format!("thread-{i}"),
+                    "cwd": project,
+                    "modelProvider": "openai",
+                    "preview": format!("preview {i}"),
+                }))
+                .unwrap(),
+            );
+        }
+        let mut state = store.host_snapshot(&scope);
+        assert_eq!(state.sessions.len(), 41);
+
+        // 1. Single-row rename notification rebuilds only the renamed row.
+        let rename = Frame::decode(
+            &serde_json::to_vec(&json!({
+                "method": "thread/name/updated",
+                "params": {"threadId": "thread-7", "threadName": "Renamed thread"}
+            }))
+            .unwrap(),
+            |_| None,
+        )
+        .unwrap();
+        store.changed = Changed::default();
+        store.apply(crate::links::codex::LinkEvent::Frame(rename));
+        assert!(store.changed.affects_catalog());
+        assert!(store.changed.affects_view(Some("lead")));
+        assert!(!store.changed.affects_all_sessions());
+        let mut decorate_calls = 0usize;
+        let changes = store
+            .host_project_rows(&store.changed, &mut state, |_| {
+                decorate_calls += 1;
+                Ok::<_, std::convert::Infallible>(())
+            })
+            .unwrap();
+        assert_eq!(
+            decorate_calls, 1,
+            "single-row rename must decorate only the renamed row"
+        );
+        assert!(
+            matches!(changes.as_slice(), [Change::Session { session }] if session.id == "thread-7" && session.title == "Renamed thread"),
+            "{changes:?}"
+        );
+
+        // 2. Single-row catalog_activity (turn started + unread) also stays O(1).
+        store.changed = Changed::default();
+        store.catalog_activity(&activity::Activity {
+            thread: "thread-12".into(),
+            turn: "t1".into(),
+            change: activity::Change::TurnStarted,
+        });
+        assert!(store.changed.affects_catalog());
+        assert!(store.changed.affects_view(Some("lead")));
+        decorate_calls = 0;
+        let changes = store
+            .host_project_rows(&store.changed, &mut state, |_| {
+                decorate_calls += 1;
+                Ok::<_, std::convert::Infallible>(())
+            })
+            .unwrap();
+        assert_eq!(
+            decorate_calls, 1,
+            "single-row catalog_activity must decorate only the affected row"
+        );
+        assert!(
+            matches!(changes.as_slice(), [Change::Session { session }] if session.id == "thread-12" && session.status == "running"),
+            "{changes:?}"
+        );
+
+        // 3. Single-row activity_status update also stays O(1).
+        store.changed = Changed::default();
+        store.activity_status(
+            "thread-12",
+            Status {
+                kind: "idle".into(),
+                flags: Vec::new(),
+            },
+        );
+        decorate_calls = 0;
+        let changes = store
+            .host_project_rows(&store.changed, &mut state, |_| {
+                decorate_calls += 1;
+                Ok::<_, std::convert::Infallible>(())
+            })
+            .unwrap();
+        assert_eq!(decorate_calls, 1);
+        assert!(
+            matches!(changes.as_slice(), [Change::Session { session }] if session.id == "thread-12" && session.status == "idle"),
+            "{changes:?}"
+        );
+
+        // 4. Updating an existing row via record_row stays O(1); inserting a new row refreshes all.
+        store.changed = Changed::default();
+        let updated: ThreadRow = serde_json::from_value(json!({
+            "id": "thread-3",
+            "cwd": project,
+            "modelProvider": "openai",
+            "preview": "updated preview",
+        }))
+        .unwrap();
+        store.record_row(updated);
+        decorate_calls = 0;
+        let changes = store
+            .host_project_rows(&store.changed, &mut state, |_| {
+                decorate_calls += 1;
+                Ok::<_, std::convert::Infallible>(())
+            })
+            .unwrap();
+        assert_eq!(decorate_calls, 1);
+        assert!(
+            matches!(changes.as_slice(), [Change::Session { session }] if session.id == "thread-3" && session.title == "updated preview"),
+            "{changes:?}"
+        );
+
+        store.changed = Changed::default();
+        let added: ThreadRow = serde_json::from_value(json!({
+            "id": "thread-new",
+            "cwd": project,
+            "modelProvider": "openai",
+            "preview": "brand new",
+        }))
+        .unwrap();
+        store.record_row(added);
+        assert!(store.changed.affects_all_sessions());
+        decorate_calls = 0;
+        let changes = store
+            .host_project_rows(&store.changed, &mut state, |_| {
+                decorate_calls += 1;
+                Ok::<_, std::convert::Infallible>(())
+            })
+            .unwrap();
+        assert_eq!(decorate_calls, 42);
+        assert!(
+            changes
+                .iter()
+                .any(|c| matches!(c, Change::Session { session } if session.id == "thread-new")),
+            "{changes:?}"
         );
     }
 

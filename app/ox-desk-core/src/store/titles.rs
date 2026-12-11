@@ -173,7 +173,7 @@ impl Store {
         }
         pending.insert(job.clone(), vec![deliver]);
         drop(pending);
-        self.changed.mark(Changed::THREADS);
+        self.changed.catalog_row(id);
         thread::spawn(move || {
             let name = titles::generate(&launch, &route, &model, &text)
                 .and_then(|name| {
@@ -224,6 +224,6 @@ impl Store {
             self.notice = Some("The session’s runtime could not generate a title.".into());
             self.changed.mark(Changed::NOTICE);
         }
-        self.changed.mark(Changed::THREADS);
+        self.changed.catalog_row(&id);
     }
 }
