@@ -224,65 +224,73 @@ impl Workbench {
             .unwrap_or_default();
         let linked: Vec<LinkedWorkerSummary> = store
             .session_mark(id, "linked_workers")
-            .and_then(|value| serde_json::from_value(value.clone()).ok())
+            .and_then(|value| serde::Deserialize::deserialize(value).ok())
             .unwrap_or_default();
+        let is_open = self.worker_results_open.as_deref() == Some(id);
         let index = self.workers.read(cx);
-        let mut subagents: Vec<WorkerRow> = store
-            .threads()
-            .iter()
-            .filter(|row| {
-                row.parent_thread_id.as_deref() == Some(id)
-                    && !index.origins.contains_key(&(
-                        self.project.clone(),
-                        (&self.route).into(),
-                        row.id.clone(),
-                    ))
-                    && !workers
-                        .iter()
-                        .any(|w| w.target.project == self.project && w.target.id == row.id)
-            })
-            .map(|row| {
-                let active = store
-                    .transcript(&row.id)
-                    .is_some_and(|t| t.active_turn().is_some())
-                    || row.status.as_ref().is_some_and(|s| s.kind == "active");
-                let waiting = store
-                    .asks()
+        let native_results = index
+            .native_results
+            .get(&(self.project.clone(), (&self.route).into(), owner.clone()))
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let is_untracked_subagent = |row: &&ox_desk_core::store::ThreadRow| {
+            row.parent_thread_id.as_deref() == Some(id)
+                && !index.origins.contains_key(&(
+                    self.project.clone(),
+                    (&self.route).into(),
+                    row.id.clone(),
+                ))
+                && !workers
                     .iter()
-                    .any(|ask| ask.thread.as_deref() == Some(row.id.as_str()));
-                let status = if waiting {
-                    "Needs you"
-                } else if active {
-                    "Running"
-                } else {
-                    "Subagent"
-                };
-                WorkerRow {
-                    target: ParentLink {
-                        project: self.project.clone(),
-                        route: Some(self.route.clone()),
-                        id: row.id.clone(),
-                        title: Some(row.title().to_owned()),
-                    },
-                    status,
-                    active: active || waiting,
-                    billing: self.route.label(),
-                    access: "Subagent".into(),
-                    model: row.model.clone(),
-                }
-            })
-            .collect();
-        if let Some(native) =
-            index
-                .native_results
-                .get(&(self.project.clone(), (&self.route).into(), owner.clone()))
-        {
+                    .any(|w| w.target.project == self.project && w.target.id == row.id)
+        };
+        let (subagents, subagent_count) = if is_open {
+            let mut list: Vec<WorkerRow> = store
+                .threads()
+                .iter()
+                .filter(is_untracked_subagent)
+                .map(|row| {
+                    let active = store
+                        .transcript(&row.id)
+                        .is_some_and(|t| t.active_turn().is_some())
+                        || row.status.as_ref().is_some_and(|s| s.kind == "active");
+                    let waiting = store
+                        .asks()
+                        .iter()
+                        .any(|ask| ask.thread.as_deref() == Some(row.id.as_str()));
+                    let status = if waiting {
+                        "Needs you"
+                    } else if active {
+                        "Running"
+                    } else {
+                        "Subagent"
+                    };
+                    WorkerRow {
+                        target: ParentLink {
+                            project: self.project.clone(),
+                            route: Some(self.route.clone()),
+                            id: row.id.clone(),
+                            title: Some(row.title().to_owned()),
+                        },
+                        status,
+                        active: active || waiting,
+                        billing: self.route.label(),
+                        access: "Subagent".into(),
+                        model: row.model.clone(),
+                    }
+                })
+                .collect();
             // The host index also sees native children that run in another checkout.
-            subagents.extend(native.iter().cloned());
-        }
-        let count = workers.len() + subagents.len() + linked.len();
+            list.extend(native_results.iter().cloned());
+            let len = list.len();
+            (list, len)
+        } else {
+            let count =
+                store.threads().iter().filter(is_untracked_subagent).count() + native_results.len();
+            (Vec::new(), count)
+        };
+        let count = workers.len() + subagent_count + linked.len();
         if count > 0 {
-            let is_open = self.worker_results_open.as_deref() == Some(id);
             let label = format!("Workers ({count}) {}", if is_open { "▾" } else { "▸" });
             let mut panel = col().gap_1().child(row().child(button(
                 p,

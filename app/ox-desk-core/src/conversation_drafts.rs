@@ -270,7 +270,7 @@ impl DraftFile {
             };
             let bytes = serde_json::to_vec(&saved)?;
             if bytes.len() <= MAX_FILE_BYTES {
-                return crate::state_file::write_json(path, &saved);
+                return crate::state_file::write_bytes(path, &bytes);
             }
             let oldest_draft = drafts
                 .iter()

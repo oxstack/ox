@@ -11,8 +11,11 @@ pub fn write_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
     let mut temp = tempfile::Builder::new()
         .prefix(".desktop-")
         .tempfile_in(dir)?;
-    serde_json::to_writer(&mut temp, value)?;
-    temp.flush()?;
+    {
+        let mut writer = io::BufWriter::new(&mut temp);
+        serde_json::to_writer(&mut writer, value)?;
+        writer.flush()?;
+    }
     temp.persist(path)?;
     Ok(())
 }

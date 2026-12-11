@@ -52,6 +52,7 @@ pub(crate) fn block_reason(cx: &App, automatic: bool) -> Option<&'static str> {
 }
 
 pub(crate) fn save_all(cx: &App) -> io::Result<()> {
+    crate::workspace_state::flush_writes();
     if let Some(panes) = cx.try_global::<OpenPanes>() {
         for pane in panes.0.iter().filter_map(WeakEntity::upgrade) {
             pane.read(cx).write_drafts()?;
@@ -77,6 +78,12 @@ pub(super) struct Saved {
     scope: Scope,
     identity: String,
     path: PathBuf,
+    /// Monotonic generation bumped on every non-empty snapshot so an in-flight
+    /// background deletion from an earlier generation cannot mask a newer draft.
+    generation: std::cell::Cell<u64>,
+    /// Stores the `generation` for which on-disk deletion succeeded (or an
+    /// empty file was loaded). Updated only after deletion succeeds.
+    empty_at: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 impl Saved {
     pub(super) fn new(link: &HostLink, project: PathBuf, route: Route) -> Option<Self> {
@@ -91,10 +98,20 @@ impl Saved {
             scope,
             identity,
             path,
+            generation: std::cell::Cell::new(1),
+            empty_at: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         })
     }
-    pub(super) fn restore(&self, store: &mut Store) -> io::Result<()> {
-        let saved = DraftFile::load(&self.path, &self.identity)?;
+    pub(super) fn load_handle(&self) -> (PathBuf, String) {
+        (self.path.clone(), self.identity.clone())
+    }
+    pub(super) fn apply_loaded(&self, store: &mut Store, saved: DraftFile) {
+        if saved.is_empty() && saved.restored_len() == 0 {
+            self.empty_at
+                .store(self.generation.get(), std::sync::atomic::Ordering::Release);
+            return;
+        }
+        self.bump_generation();
         for draft in saved.for_scope(&self.scope) {
             store.edit(draft.thread(), draft.text().to_owned());
         }
@@ -103,16 +120,47 @@ impl Saved {
                 .restored_for_scope(&self.scope)
                 .map(|r| (r.thread().to_owned(), r.message().to_owned())),
         );
-        Ok(())
     }
-    fn save(&self, store: &Store) -> io::Result<()> {
+    fn bump_generation(&self) -> u64 {
+        let next = self.generation.get().wrapping_add(1).max(1);
+        self.generation.set(next);
+        next
+    }
+    fn snapshot(&self, store: &Store) -> Option<(PathBuf, Option<DraftFile>, u64)> {
         let mut saved = DraftFile::empty(&self.identity);
         saved.replace_scope(&self.scope, store.unsent_drafts());
         saved.replace_restored(&self.scope, store.applied_restores());
         if saved.is_empty() && saved.restored_len() == 0 {
-            ox_desk_core::conversation_drafts::remove(&self.path)
+            let generation = self.generation.get();
+            if self.empty_at.load(std::sync::atomic::Ordering::Acquire) == generation {
+                return None;
+            }
+            Some((self.path.clone(), None, generation))
         } else {
-            saved.save(&self.path)
+            let generation = self.bump_generation();
+            Some((self.path.clone(), Some(saved), generation))
+        }
+    }
+    fn save(&self, store: &Store) -> io::Result<()> {
+        let Some((path, drafts, generation)) = self.snapshot(store) else {
+            return Ok(());
+        };
+        match drafts {
+            Some(saved) => saved.save(&path),
+            None => {
+                ox_desk_core::conversation_drafts::remove(&path)?;
+                self.empty_at
+                    .store(generation, std::sync::atomic::Ordering::Release);
+                Ok(())
+            }
+        }
+    }
+    fn save_background(&self, store: &Store) {
+        if let Some((path, drafts, generation)) = self.snapshot(store) {
+            let on_removed = drafts
+                .is_none()
+                .then(|| (std::sync::Arc::clone(&self.empty_at), generation));
+            crate::workspace_state::save_draft_file(path, drafts, on_removed);
         }
     }
 }
@@ -124,7 +172,11 @@ impl Workbench {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(350))
                 .await;
-            let _ = pane.update(cx, |s, _| s.save_drafts());
+            let _ = pane.update(cx, |s, _| {
+                if let (Some(saved), Some(store)) = (&s.saved_drafts, &s.store) {
+                    saved.save_background(store);
+                }
+            });
         }));
     }
     fn write_drafts(&self) -> io::Result<()> {
@@ -135,6 +187,7 @@ impl Workbench {
     }
 
     pub(super) fn save_drafts(&self) {
+        crate::workspace_state::flush_writes();
         if let Err(error) = self.write_drafts() {
             eprintln!("ox-desktop: could not save composer drafts: {error}");
         }

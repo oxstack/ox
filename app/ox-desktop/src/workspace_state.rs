@@ -44,7 +44,7 @@ pub fn read_preference<T: serde::de::DeserializeOwned>(name: &str) -> io::Result
     let path = path()
         .ok_or_else(|| io::Error::other("Desktop state directory unavailable"))?
         .with_file_name(name);
-    serde_json::from_reader(fs::File::open(path)?).map_err(io::Error::from)
+    serde_json::from_reader(io::BufReader::new(fs::File::open(path)?)).map_err(io::Error::from)
 }
 pub(crate) use ox_desk_core::state_file::{update_preference_at, write_json};
 
@@ -55,6 +55,11 @@ enum WriteTask {
     Checkout(String, Checkout),
     Sidebar(String, crate::sidebar_state::SidebarState),
     SeenResult(String, Scope, String, SessionResult),
+    Drafts(
+        PathBuf,
+        Option<ox_desk_core::conversation_drafts::DraftFile>,
+        Option<(std::sync::Arc<std::sync::atomic::AtomicU64>, u64)>,
+    ),
     Flush(flume::Sender<()>),
 }
 fn writer() -> &'static std::sync::mpsc::Sender<WriteTask> {
@@ -118,6 +123,24 @@ fn writer() -> &'static std::sync::mpsc::Sender<WriteTask> {
                             )
                         {
                             eprintln!("Could not remember viewed session result: {e}");
+                        }
+                    }
+                    WriteTask::Drafts(path, drafts, on_removed) => {
+                        let result = match drafts {
+                            Some(saved) => saved.save(&path),
+                            None => {
+                                ox_desk_core::conversation_drafts::remove(&path).inspect(|()| {
+                                    if let Some((empty_at, generation)) = on_removed {
+                                        empty_at.store(
+                                            generation,
+                                            std::sync::atomic::Ordering::Release,
+                                        );
+                                    }
+                                })
+                            }
+                        };
+                        if let Err(error) = result {
+                            eprintln!("ox-desktop: could not save composer drafts: {error}");
                         }
                     }
                     WriteTask::Flush(done) => {
@@ -204,6 +227,19 @@ pub(crate) fn remember_seen_result(
 ) {
     let _ = writer().send(WriteTask::SeenResult(name, scope, thread, result));
 }
+pub(crate) fn save_draft_file(
+    path: PathBuf,
+    drafts: Option<ox_desk_core::conversation_drafts::DraftFile>,
+    on_removed: Option<(std::sync::Arc<std::sync::atomic::AtomicU64>, u64)>,
+) {
+    let _ = writer().send(WriteTask::Drafts(path, drafts, on_removed));
+}
+pub(crate) fn flush_writes() {
+    let (done, rx) = flume::bounded(1);
+    if writer().send(WriteTask::Flush(done)).is_ok() {
+        let _ = rx.recv();
+    }
+}
 pub fn finish_writes(cx: &gpui::App) {
     cx.on_app_quit(|_| {
         let (done, rx) = flume::bounded(1);
@@ -217,7 +253,7 @@ pub fn finish_writes(cx: &gpui::App) {
 
 impl LastWorkspace {
     fn read(path: &Path) -> io::Result<Self> {
-        serde_json::from_reader(fs::File::open(path)?).map_err(io::Error::from)
+        serde_json::from_reader(io::BufReader::new(fs::File::open(path)?)).map_err(io::Error::from)
     }
     fn previous() -> Self {
         static PREVIOUS: OnceLock<LastWorkspace> = OnceLock::new();
