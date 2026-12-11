@@ -642,6 +642,9 @@ impl Pool {
         let Some((other_lease, bound)) = quiesce(&other, force)? else {
             return Ok(None);
         };
+        // An engine the primary could not take over keeps serving, rather than
+        // stopping for a restart that would start it again.
+        absorb::check(&self.state, &other.state_dir)?;
         // An idle engine retires only when this host is idle too, since it restarts
         // right after. A forced drain runs first, with this host still serving.
         let primary = if bound.is_zero() {

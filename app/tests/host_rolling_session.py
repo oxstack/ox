@@ -23,7 +23,7 @@ import threading
 import time
 
 from claude_stock_session import setup
-from host_fixture import session_host
+from host_fixture import descendants, session_host
 from host_stock_session import change
 from host_upgrade_session import hello, ready, finish
 
@@ -58,6 +58,15 @@ exec {shlex.quote(str(ox))} "$@"
 """)
     helper.chmod(0o755)
     return bin_dir / "ox-host"
+
+
+def executable(pid):
+    """The name of a process's executable, or None once it has exited: a short-lived
+    child, such as a native client's helper, can exit while it is listed."""
+    try:
+        return Path(f"/proc/{pid}/exe").resolve(strict=True).name
+    except (FileNotFoundError, ProcessLookupError, PermissionError):
+        return None
 
 
 def launched(trace, start=0):
@@ -306,10 +315,9 @@ def run(root, before, after, ox, claude, third=None):
                         assert not (state_dir / "session-generations/secondary").exists()
                         assert not any((state_dir / "session-owners-v1").iterdir())
                         assert not [
-                            p
-                            for p in Path(f"/proc/{primary.pid}/task").iterdir()
-                            for child in (p / "children").read_text().split()
-                            if Path(f"/proc/{child}/exe").resolve().name == "ox-host"
+                            child
+                            for child in descendants(primary.pid)
+                            if executable(child) == "ox-host"
                         ], "the second engine is still running"
                         ids = {row["id"] for row in ready(sole, scope)["sessions"]}
                         assert {first_id, response["thread"]} <= ids, ids

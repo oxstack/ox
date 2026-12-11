@@ -16,6 +16,68 @@ pub(crate) const SECONDARY: &str = "session-generations/secondary";
 const ABSORBED: &str = "session-generations/absorbed";
 pub(super) const SELECTION: &str = "session-generation.json";
 const OWNERS: &str = "session-owners-v1";
+/// Native session storage kept in the engine's own state directory: Oxa's
+/// session files and OpenCode's partitions. Claude Code and Codex keep theirs
+/// in the user's home, which both engines share.
+const NATIVE: [&str; 2] = ["oxa", "opencode"];
+
+/// Whether the stopped or running engine in `other` can be taken over now.
+/// `WouldBlock` with the reason when it cannot.
+pub(crate) fn check(state: &Path, other: &Path) -> io::Result<()> {
+    if !other.join(crate::durable::LEDGER).exists() {
+        return Ok(());
+    }
+    let mut ours = Ledger::open(state)?.data;
+    ours.absorb(Ledger::open(other)?.data).map_err(blocked)?;
+    for dir in NATIVE {
+        if let Some(path) = conflict(&other.join(dir), &state.join(dir))? {
+            return Err(blocked(format!(
+                "both releases keep {}, which cannot be merged",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn blocked(why: String) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::WouldBlock,
+        format!("The other host release cannot retire yet: {why}"),
+    )
+}
+
+/// A file both trees hold with different contents, such as an OpenCode
+/// database. Caches are rebuilt, so they never conflict.
+fn conflict(from: &Path, to: &Path) -> io::Result<Option<PathBuf>> {
+    let entries = match fs::read_dir(from) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            if entry.file_name() == "cache" {
+                continue;
+            }
+            if let Some(path) = conflict(&entry.path(), &target)? {
+                return Ok(Some(path));
+            }
+            continue;
+        }
+        let ours = match fs::metadata(&target) {
+            Ok(ours) => ours,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        if ours.len() != entry.metadata()?.len() || fs::read(&target)? != fs::read(entry.path())? {
+            return Ok(Some(target));
+        }
+    }
+    Ok(None)
+}
 
 /// Merge the stopped engine's state in `other` into the primary's `state`.
 /// `WouldBlock` when that engine holds work another host waits on.
@@ -23,15 +85,15 @@ pub(crate) fn merge(state: &Path, other: &Path) -> io::Result<()> {
     if !other.join(crate::durable::LEDGER).exists() {
         return Ok(());
     }
+    check(state, other)?;
     let theirs = Ledger::open(other)?;
     let mut ours = Ledger::open(state)?;
     let mut merged = ours.data.clone();
-    merged.absorb(theirs.data).map_err(|why| {
-        io::Error::new(
-            io::ErrorKind::WouldBlock,
-            format!("The other host release cannot retire yet: {why}"),
-        )
-    })?;
+    merged.absorb(theirs.data).map_err(blocked)?;
+    // Conversations' native storage first: a listed conversation always has it.
+    for dir in NATIVE {
+        copy_missing(&other.join(dir), &state.join(dir))?;
+    }
     ours.change(|data| *data = merged)?;
     for dir in ["action-receipts-v1", "handoff-exports"] {
         copy_missing(&other.join(dir), &state.join(dir))?;
@@ -291,5 +353,73 @@ mod tests {
         let error = merge(state, &other).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
         assert!(sessions(state).is_empty());
+    }
+
+    #[test]
+    fn opencode_and_oxa_conversations_move_with_the_ledger() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path();
+        let other = state.join(SECONDARY);
+        ledger(state, json!({"scopes": [], "reserved": 0}));
+        ledger(
+            &other,
+            json!({"scopes": [{"scope": scope("/b"), "sessions": [session("g2")], "pending": []}],
+                   "reserved": 0}),
+        );
+        let write = |path: PathBuf, text: &str| {
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(path.parent().unwrap())
+                .unwrap();
+            fs::write(path, text).unwrap();
+        };
+        // Each release ran its own OpenCode partition and Oxa sessions.
+        write(other.join("oxa/route/g2.json"), "second");
+        write(state.join("oxa/route/p1.json"), "primary");
+        write(
+            other.join("opencode/owner-b/data/opencode/opencode.db"),
+            "b",
+        );
+        write(
+            state.join("opencode/owner-a/data/opencode/opencode.db"),
+            "a",
+        );
+        // Caches differ and are left behind.
+        write(other.join("opencode/owner-a/cache/models.json"), "new");
+        write(state.join("opencode/owner-a/cache/models.json"), "old");
+        check(state, &other).unwrap();
+        merge(state, &other).unwrap();
+        finish(state).unwrap();
+        let read = |path: &str| fs::read_to_string(state.join(path)).unwrap();
+        assert_eq!(read("oxa/route/g2.json"), "second");
+        assert_eq!(read("oxa/route/p1.json"), "primary");
+        assert_eq!(read("opencode/owner-b/data/opencode/opencode.db"), "b");
+        assert_eq!(read("opencode/owner-a/data/opencode/opencode.db"), "a");
+        assert_eq!(read("opencode/owner-a/cache/models.json"), "old");
+        assert_eq!(sessions(state), vec![("/b".into(), vec!["g2".into()])]);
+
+        // One OpenCode database on each release cannot be merged: the second
+        // engine keeps serving its conversations, and nothing moves.
+        let other = state.join(SECONDARY);
+        ledger(
+            &other,
+            json!({"scopes": [{"scope": scope("/c"), "sessions": [session("g3")], "pending": []}],
+                   "reserved": 0}),
+        );
+        write(
+            other.join("opencode/owner-a/data/opencode/opencode.db"),
+            "c",
+        );
+        write(other.join("oxa/route/g3.json"), "third");
+        let error = check(state, &other).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(
+            merge(state, &other).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(!state.join("oxa/route/g3.json").exists());
+        assert_eq!(sessions(state), vec![("/b".into(), vec!["g2".into()])]);
     }
 }

@@ -130,9 +130,11 @@ fn connect(pool: Arc<Pool>) -> Connection {
     }
 }
 
+/// The bridge looks owners up by canonical scope. On macOS a temporary directory
+/// is under `/var`, a link to `/private/var`.
 fn scope(root: &Path) -> Scope {
     Scope {
-        project: root.into(),
+        project: root.canonicalize().unwrap_or_else(|_| root.into()),
         route: Route::CODEX_SUBSCRIPTION,
     }
 }
