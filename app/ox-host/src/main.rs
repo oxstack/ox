@@ -1,5 +1,6 @@
 mod action_journal;
 mod attachments;
+mod claude_processes;
 mod control;
 mod doctor;
 mod durable;

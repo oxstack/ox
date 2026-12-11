@@ -34,52 +34,8 @@ pub fn ids_in_processes() -> HashSet<String> {
     HashSet::new()
 }
 
-/// Whether any running `claude` process names `id` on its command line, OX's own
-/// headless clients included, whoever started them. `None` when the platform
-/// cannot list processes. Uses /proc on Linux and `ps` elsewhere.
-pub fn named_by_any_process(id: &str) -> Option<bool> {
-    #[cfg(target_os = "linux")]
-    {
-        let entries = std::fs::read_dir("/proc").ok()?;
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            if !name.as_encoded_bytes().iter().all(u8::is_ascii_digit) {
-                continue;
-            }
-            if let Ok(raw) = std::fs::read(entry.path().join("cmdline")) {
-                let args: Vec<&str> = raw
-                    .split(|b| *b == 0)
-                    .filter_map(|a| std::str::from_utf8(a).ok())
-                    .filter(|a| !a.is_empty())
-                    .collect();
-                if argv_names(&args, id) {
-                    return Some(true);
-                }
-            }
-        }
-        Some(false)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let output = std::process::Command::new("ps")
-            .args(["-axww", "-o", "command="])
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        let listing = String::from_utf8_lossy(&output.stdout);
-        Some(listing.lines().any(|line| {
-            let args: Vec<&str> = line.split_whitespace().collect();
-            argv_names(&args, id)
-        }))
-    }
-}
-
 /// `claude ...` or `node /path/claude ...` with `id` among its arguments.
-fn argv_names(args: &[&str], id: &str) -> bool {
+pub fn argv_names(args: &[&str], id: &str) -> bool {
     let is_claude = args.iter().take(2).any(|a| {
         std::path::Path::new(a)
             .file_name()
@@ -225,33 +181,22 @@ mod tests {
     const ID: &str = "01234567-abcd-4567-abcd-0123456789ab";
 
     #[test]
-    fn a_headless_claude_process_names_its_session() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let claude = dir.path().join("claude");
-        std::fs::write(&claude, "#!/bin/sh\nread line\n").unwrap();
-        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+    fn a_claude_argv_names_its_session_headless_or_not() {
         let id = "21234567-abcd-4567-abcd-0123456789ab";
-        assert_eq!(named_by_any_process(id), Some(false));
-        let mut child = std::process::Command::new("/bin/sh")
-            .arg(&claude)
-            .args(["-p", "--output-format", "stream-json", "--resume", id])
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        // The shell waits on its input with this argv until it is stopped.
-        let named = (0..50).any(|_| {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-            named_by_any_process(id) == Some(true)
-        });
-        let _ = child.kill();
-        let _ = child.wait();
-        assert!(named);
+        let resume = format!("--resume={id}");
         assert!(argv_names(
-            &["node", "/x/claude", &format!("--resume={id}")],
+            &[
+                "claude",
+                "-p",
+                "--output-format",
+                "stream-json",
+                "--resume",
+                id
+            ],
             id
         ));
-        assert!(!argv_names(&["sleep", &format!("--resume={id}")], id));
+        assert!(argv_names(&["node", "/x/claude", &resume], id));
+        assert!(!argv_names(&["sleep", &resume], id));
     }
 
     #[test]

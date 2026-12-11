@@ -1203,7 +1203,11 @@ impl Store {
     /// to resume or start again, and the catalog does not list it. Nothing may run it:
     /// not OX, not a terminal client, not any `claude` process that still names
     /// its ID, such as a headless one that outlived an engine killed mid-turn.
-    pub fn claude_unstarted(&self, id: &str) -> bool {
+    ///
+    /// `named` tells whether any running `claude` process names a native session
+    /// ID on its command line; `None` when the platform cannot tell, which
+    /// counts as held.
+    pub fn claude_unstarted(&self, id: &str, named: impl Fn(&str) -> Option<bool>) -> bool {
         if !self.is_session_scoped()
             || self.remote().is_some()
             || !self.ended_threads.contains(id)
@@ -1233,7 +1237,7 @@ impl Store {
             &profiles.subscription
         };
         profiles.unstarted(&self.profile.project, raw, origin)
-            && crate::claude::live::named_by_any_process(raw) == Some(false)
+            && named(raw) == Some(false)
             && !crate::claude::live::ids_in_registry(home).ids.contains(raw)
     }
 

@@ -1623,6 +1623,7 @@ mod tests {
     /// no process holds it, and its journal is never touched.
     #[test]
     fn a_session_killed_before_its_first_prompt_was_saved_is_found_and_left_alone() {
+        let free = |_: &str| Some(false);
         let (mut s, a, _b) = fixture();
         let home = tempfile::tempdir().unwrap();
         let journals = home.path().join("projects/-fixture");
@@ -1645,13 +1646,16 @@ mod tests {
         };
         s.claude_mut().launcher = Arc::new(launcher);
         s.state = Connection::Ready;
-        assert!(!s.claude_unstarted(&a), "OX's own process still holds it");
+        assert!(
+            !s.claude_unstarted(&a, free),
+            "OX's own process still holds it"
+        );
         s.claude_mut().sessions.remove(&a);
         s.mark_ended(&a);
-        assert!(!s.claude_unstarted(&a), "the catalog lists it");
+        assert!(!s.claude_unstarted(&a, free), "the catalog lists it");
         // The catalog lists only sessions whose journal has a conversation.
         s.catalog.remove(&a);
-        assert!(s.claude_unstarted(&a));
+        assert!(s.claude_unstarted(&a, free));
         s.mark_unstarted(&a);
         assert_eq!(s.transcript(&a).unwrap().error.as_deref(), Some(UNSTARTED));
         assert_eq!(std::fs::read_to_string(&journal).unwrap(), stub);
@@ -1669,32 +1673,18 @@ mod tests {
                 .to_string(),
         )
         .unwrap();
-        assert!(!s.claude_unstarted(&a));
+        assert!(!s.claude_unstarted(&a, free));
         std::fs::remove_dir_all(&sessions).unwrap();
 
-        // So does a headless `claude` that outlived the engine that started it.
-        use std::os::unix::fs::PermissionsExt;
-        let claude = home.path().join("claude");
-        std::fs::write(&claude, "#!/bin/sh\nread line\n").unwrap();
-        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let mut orphan = std::process::Command::new("/bin/sh")
-            .arg(&claude)
-            .args(["--output-format", "stream-json", "--resume", A])
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        let held = (0..50).any(|_| {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-            !s.claude_unstarted(&a)
-        });
-        let _ = orphan.kill();
-        let _ = orphan.wait();
-        assert!(held);
-        assert!(s.claude_unstarted(&a));
+        // So does a headless `claude` that outlived the engine that started it,
+        // and a platform that cannot list processes counts as one.
+        assert!(!s.claude_unstarted(&a, |id| Some(id == A)));
+        assert!(!s.claude_unstarted(&a, |_| None));
+        assert!(s.claude_unstarted(&a, free));
 
         // Older Claude Code releases write no journal until the prompt is saved.
         std::fs::remove_file(&journal).unwrap();
-        assert!(s.claude_unstarted(&a));
+        assert!(s.claude_unstarted(&a, free));
 
         // A journal with a conversation resumes as usual.
         std::fs::write(
@@ -1702,7 +1692,7 @@ mod tests {
             "{\"type\":\"user\",\"message\":{\"content\":\"hi\"}}\n",
         )
         .unwrap();
-        assert!(!s.claude_unstarted(&a));
+        assert!(!s.claude_unstarted(&a, free));
     }
     #[test]
     fn a_resumed_claude_send_waits_with_its_sender_statement() {

@@ -2559,17 +2559,27 @@ impl Engine {
             return action;
         };
         match action {
-            Action::SendText(Some(thread), text) if live.store.claude_unstarted(&thread) => {
+            Action::SendText(Some(thread), text)
+                if live
+                    .store
+                    .claude_unstarted(&thread, crate::claude_processes::named) =>
+            {
                 live.store.mark_unstarted(&thread);
                 Action::SendText(None, text)
             }
             Action::SendImages(Some(thread), text, images)
-                if live.store.claude_unstarted(&thread) =>
+                if live
+                    .store
+                    .claude_unstarted(&thread, crate::claude_processes::named) =>
             {
                 live.store.mark_unstarted(&thread);
                 Action::SendImages(None, text, images)
             }
-            Action::Submit(Some(thread)) if live.store.claude_unstarted(&thread) => {
+            Action::Submit(Some(thread))
+                if live
+                    .store
+                    .claude_unstarted(&thread, crate::claude_processes::named) =>
+            {
                 live.store.mark_unstarted(&thread);
                 match live.store.take_draft(&thread) {
                     (text, images) if images.is_empty() => Action::SendText(None, text),
