@@ -477,10 +477,10 @@ pub(super) async fn settings(
         Ok(reply) => {
             let mut response = reply.into_response();
             if wants_next && let Ok(id) = device(&app, &headers) {
-                let mut state = app.state.lock().unwrap();
                 if let Some(axum::Extension(peer)) = &peer {
-                    state.note_endpoint(&id, &peer.0);
+                    super::note_endpoint(&app, &id, &peer.0).await;
                 }
+                let mut state = app.state.lock().unwrap();
                 if let Some(nonce) = state
                     .challenge(
                         &id,

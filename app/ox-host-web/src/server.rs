@@ -212,6 +212,16 @@ async fn serve(
     tokio::spawn(crate::push_relay::service::watch(app.clone()));
     tokio::spawn(crate::relay::watch(app.clone()));
     crate::host_shell::watch(app.clone());
+    let (use_tx, mut use_rx) = tokio::sync::mpsc::channel::<()>(1);
+    app.state.lock().unwrap().enable_deferred_use_flush(use_tx);
+    tokio::spawn({
+        let app = app.clone();
+        async move {
+            while use_rx.recv().await.is_some() {
+                let _ = run_state(&app, |s| s.flush_pending_use()).await;
+            }
+        }
+    });
     loop {
         let mut stream = match admin.accept().await {
             Ok((stream, _)) => stream,
@@ -322,7 +332,7 @@ async fn read_request(stream: &mut BufReader<UnixStream>) -> io::Result<Request>
 /// Run a synchronous `State` operation (typically involving `write_registry`
 /// fsyncs) on Tokio's blocking pool so the single-threaded remote reactor stays
 /// responsive to live iroh and HTTP streams.
-async fn run_state<T: Send + 'static>(
+pub(crate) async fn run_state<T: Send + 'static>(
     app: &App,
     f: impl FnOnce(&mut State) -> io::Result<T> + Send + 'static,
 ) -> io::Result<T> {
@@ -330,6 +340,20 @@ async fn run_state<T: Send + 'static>(
     tokio::task::spawn_blocking(move || f(&mut state.lock().unwrap()))
         .await
         .map_err(|_| io::Error::other("Remote state task stopped"))?
+}
+
+/// Record a peer's iroh endpoint off the single-threaded reactor when it changed.
+pub(crate) async fn note_endpoint(app: &App, id: &str, endpoint: &str) {
+    if !app.state.lock().unwrap().needs_endpoint(id, endpoint) {
+        return;
+    }
+    let id = id.to_owned();
+    let endpoint = endpoint.to_owned();
+    let _ = run_state(app, move |s| {
+        s.note_endpoint(&id, &endpoint);
+        Ok(())
+    })
+    .await;
 }
 
 /// Start answering on the host key and record its address.
@@ -669,25 +693,28 @@ async fn pair(
     headers: HeaderMap,
     Json(p): Json<Pair>,
 ) -> Result<Response, ErrCode> {
-    let enrollment = enrollment(
-        p.role,
-        p.kind,
-        p.class,
-        p.source.as_deref(),
-        reported_identity(&headers),
-    )?;
-    let (token, grants, host_name) = {
-        let mut state = app.state.lock().unwrap();
+    let client = reported_identity(&headers);
+    // Validate enrollment fields synchronously before spawning blocking state work.
+    let _ = enrollment(p.role, p.kind, p.class, p.source.as_deref(), client.clone())?;
+    let peer = peer.map(|axum::Extension(peer)| peer.0);
+    let (token, grants, host_name) = run_state(&app, move |state| {
+        let enrollment = enrollment(p.role, p.kind, p.class, p.source.as_deref(), client)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid enrollment"))?;
         let grants = state.invitation_grants(&p.code);
-        let token = state
-            .pair(&p.code, &p.key, &p.signature, &p.label, enrollment)
-            .ok_or(DENY)?;
+        let Some(token) = state.pair(&p.code, &p.key, &p.signature, &p.label, enrollment) else {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "pairing denied",
+            ));
+        };
         // Vouched for at the relay's gate from now on.
-        if let (Some(axum::Extension(peer)), Some(id)) = (peer, state.identity(&token)) {
-            state.note_endpoint(&id, &peer.0);
+        if let (Some(peer), Some(id)) = (peer, state.identity(&token)) {
+            state.note_endpoint(&id, &peer);
         }
-        (token, grants, state.display_name())
-    };
+        Ok((token, grants, state.display_name()))
+    })
+    .await
+    .map_err(|_| DENY)?;
     Ok((
         [(
             header::SET_COOKIE,
@@ -787,9 +814,12 @@ async fn challenge(
     Json(c): Json<Challenge>,
 ) -> Result<Response, ErrCode> {
     let id = paired_identity(&app, &h)?;
-    let mut s = app.state.lock().unwrap();
     if let Some(axum::Extension(peer)) = peer {
-        s.note_endpoint(&id, &peer.0);
+        note_endpoint(&app, &id, &peer.0).await;
+    }
+    let mut s = app.state.lock().unwrap();
+    if !s.alive(&id) {
+        return Err(DENY);
     }
     if (s.device_class(&id) == Some(crate::admin::DeviceClass::Host))
         != (c.purpose == Purpose::Worker)
@@ -845,13 +875,13 @@ async fn worker_link(
         RevokeSelf,
     }
     let call = serde_json::from_str(&body.request).map_err(|_| StatusCode::BAD_REQUEST)?;
-    let (project, fresh) = {
+    let revoke_self = {
         let mut state = app.state.lock().unwrap();
         if !state.prove_worker(&id, &body.proof.nonce, &body.proof.signature, &body.request) {
             return Err(DENY);
         }
         match call {
-            Call::Inventory { project, fresh } => (project, fresh),
+            Call::Inventory { project, fresh } => Some((project, fresh)),
             Call::Info => {
                 let profile = state
                     .host_profile(None)
@@ -861,13 +891,15 @@ async fn worker_link(
                 "policy":state.mode_policy(None).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?, "grant":state.worker_grant(&id)}),
                 ));
             }
-            Call::RevokeSelf => {
-                state
-                    .revoke(&id)
-                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-                return Ok(Json(json!({"revoked":true})));
-            }
+            Call::RevokeSelf => None,
         }
+    };
+    let Some((project, fresh)) = revoke_self else {
+        let revoke_id = id.clone();
+        run_state(&app, move |state| state.revoke(&revoke_id))
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        return Ok(Json(json!({"revoked":true})));
     };
     if project.as_ref().is_some_and(|id| {
         id.len() != 64

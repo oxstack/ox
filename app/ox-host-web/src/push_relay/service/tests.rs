@@ -27,6 +27,39 @@ fn routing_hint_v1_matches_the_wire_vector() {
     );
 }
 
+#[tokio::test]
+async fn disable_persists_revocation_before_notifying_reconciler() {
+    let dir = state_dir();
+    write_config(dir.path());
+    let service = Service::new(dir.path().to_path_buf());
+    let status = service
+        .enable(
+            "phone-1",
+            Provider::Apns,
+            routing("deadbeefdeadbeefdeadbeefdeadbeef"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status, Status::Pending);
+    // Drain the notification stored by enable().
+    service.notify.notified().await;
+
+    let notified = service.notify.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+
+    let disable = service.disable("phone-1");
+    let (_, res) = tokio::join!(
+        async {
+            notified.await;
+            // By the time the reconciler wakes, the local revocation must already be persisted.
+            assert_eq!(service.status("phone-1").await, Status::Disabled);
+        },
+        disable
+    );
+    assert_eq!(res.unwrap(), Status::Disabled);
+}
+
 fn state_dir() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();

@@ -710,6 +710,27 @@ pub struct Client {
     http: reqwest::Client,
 }
 
+fn shared_http() -> std::io::Result<reqwest::Client> {
+    static HTTP: std::sync::Mutex<Option<reqwest::Client>> = std::sync::Mutex::new(None);
+    let mut guard = HTTP.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(client) = guard.as_ref() {
+        return Ok(client.clone());
+    }
+    let client = reqwest::Client::builder()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        // The trusted origin is contacted directly. An environment proxy
+        // is not part of that configuration and must not pick a different
+        // destination for the bearer credential.
+        .no_proxy()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(REQUEST_TIMEOUT)
+        .build()
+        .map_err(|_| std::io::Error::other("approval relay transport"))?;
+    *guard = Some(client.clone());
+    Ok(client)
+}
+
 impl Client {
     /// Build the HTTPS transport. Redirects are never followed, the scheme is
     /// pinned to HTTPS and both connecting and the whole request are bounded.
@@ -722,17 +743,7 @@ impl Client {
                     .map_err(|_| std::io::Error::other("approval relay credential"))
             })
             .transpose()?;
-        let http = reqwest::Client::builder()
-            .https_only(true)
-            .redirect(reqwest::redirect::Policy::none())
-            // The trusted origin is contacted directly. An environment proxy
-            // is not part of that configuration and must not pick a different
-            // destination for the bearer credential.
-            .no_proxy()
-            .connect_timeout(CONNECT_TIMEOUT)
-            .timeout(REQUEST_TIMEOUT)
-            .build()
-            .map_err(|_| std::io::Error::other("approval relay transport"))?;
+        let http = shared_http()?;
         Ok(Self::with_http(config, authorization, http))
     }
 
