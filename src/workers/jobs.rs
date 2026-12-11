@@ -121,15 +121,89 @@ enum Mode {
     Workflow,
 }
 
+/// Keep generated worker job IDs within 46 bits (1..=70_368_744_177_663, at most
+/// 14 decimal digits, strictly below 10^14) so IEEE-754 doubles and 15-significant-digit
+/// JSON/float formatters never round them or emit scientific notation.
+pub(crate) const MAX_JOB_ID: u64 = (1u64 << 46) - 1;
+
+pub(super) fn next_random_job_id() -> Result<u64, String> {
+    loop {
+        let candidate = getrandom::u64().map_err(|e| e.to_string())? & MAX_JOB_ID;
+        if candidate > 0 {
+            return Ok(candidate);
+        }
+    }
+}
+
+fn parse_job_id_str(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('0')
+        || !trimmed.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    trimmed.parse::<u64>().ok().filter(|id| *id > 0)
+}
+
+fn deserialize_job_id<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct JobIdVisitor;
+
+    impl serde::de::Visitor<'_> for JobIdVisitor {
+        type Value = u64;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a positive integer or decimal string worker job ID")
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<u64, E> {
+            (value > 0)
+                .then_some(value)
+                .ok_or_else(|| E::custom("job_id must be a positive integer"))
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<u64, E> {
+            u64::try_from(value)
+                .ok()
+                .filter(|id| *id > 0)
+                .ok_or_else(|| E::custom("job_id must be a positive integer"))
+        }
+
+        fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<u64, E> {
+            if value.is_finite()
+                && value >= 1.0
+                && value < ((1u64 << 53) as f64)
+                && value.fract() == 0.0
+            {
+                Ok(value as u64)
+            } else {
+                Err(E::custom("job_id must be an exact positive integer"))
+            }
+        }
+
+        fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<u64, E> {
+            parse_job_id_str(value)
+                .ok_or_else(|| E::custom("job_id must be a positive decimal integer string"))
+        }
+    }
+
+    deserializer.deserialize_any(JobIdVisitor)
+}
+
 #[derive(Clone, Copy, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct JobId {
+    #[serde(deserialize_with = "deserialize_job_id")]
     pub job_id: u64,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Steer {
+    #[serde(deserialize_with = "deserialize_job_id")]
     pub job_id: u64,
     pub text: String,
 }
@@ -137,6 +211,7 @@ pub(super) struct Steer {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Answer {
+    #[serde(deserialize_with = "deserialize_job_id")]
     pub job_id: u64,
     pub request_id: Value,
     #[serde(default)]
@@ -346,8 +421,8 @@ impl Jobs {
             .map_err(|error| error.to_string())?;
         // Worker IDs appear in archived transcripts. Never recycle a small counter on reconnect.
         let id = loop {
-            let candidate = getrandom::u64().map_err(|e| e.to_string())? & ((1u64 << 52) - 1);
-            if candidate > 0 && !self.entries.contains_key(&candidate) {
+            let candidate = next_random_job_id()?;
+            if !self.entries.contains_key(&candidate) {
                 break candidate;
             }
         };

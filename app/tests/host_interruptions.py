@@ -814,7 +814,7 @@ def start_result(ctx):
                     c = x["content"]
                     c = c if isinstance(c, str) else c[0]["text"]
                     result = json.loads(c)
-                    assert isinstance(result.get("job_id"), int) and result["job_id"] > 0, result
+                    assert isinstance(result.get("job_id"), int) and 1 <= result["job_id"] < 10**14, result
                     return result
     raise AssertionError("the lead never received a start_ox_worker result")
 
