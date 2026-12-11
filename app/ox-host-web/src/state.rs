@@ -245,6 +245,7 @@ pub(crate) struct StagedDiskWrite {
     plan: DiskWritePlan,
     next_disk: Disk,
     flushed_use: HashMap<String, (i64, ClientIdentity)>,
+    base_last_seen: HashMap<String, i64>,
 }
 
 impl StagedDiskWrite {
@@ -483,6 +484,12 @@ impl State {
     }
     fn prepare_update(&self, change: impl FnOnce(&mut Disk)) -> io::Result<StagedDiskWrite> {
         let mut disk = self.disk.clone();
+        let base_last_seen: HashMap<String, i64> = self
+            .disk
+            .devices
+            .iter()
+            .map(|(id, reg)| (id.clone(), reg.last_seen))
+            .collect();
         let mut flushed_use = HashMap::with_capacity(self.pending_use.len());
         for (id, reported) in &self.pending_use {
             if let Some(reg) = disk.devices.get_mut(id) {
@@ -512,13 +519,19 @@ impl State {
             },
             next_disk: disk,
             flushed_use,
+            base_last_seen,
         })
     }
     pub(crate) fn commit_update(&mut self, mut staged: StagedDiskWrite) {
-        // Preserve any concurrent `record_use` timestamps that arrived while
-        // `write_to_disk` was running with `State`'s mutex released.
+        // Preserve any concurrent `record_use` timestamps that actually
+        // advanced after `prepare_update` while `State`'s mutex was released.
         for (id, next_reg) in &mut staged.next_disk.devices {
-            if let Some(live_reg) = self.disk.devices.get(id) {
+            if let Some(live_reg) = self.disk.devices.get(id)
+                && staged
+                    .base_last_seen
+                    .get(id)
+                    .is_some_and(|&base| live_reg.last_seen > base)
+            {
                 next_reg.last_seen = next_reg.last_seen.max(live_reg.last_seen);
             }
         }

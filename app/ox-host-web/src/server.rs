@@ -335,44 +335,59 @@ async fn read_request(stream: &mut BufReader<UnixStream>) -> io::Result<Request>
     Ok(serde_json::from_slice(&bytes)?)
 }
 /// Run a synchronous `State` operation on Tokio's blocking pool, serialized
-/// behind `persist_lock` so disk writes never race across concurrent callers.
+/// behind `persist_lock` inside an independent task so cancelling a remote
+/// request never drops the persistence guard before the disk write finishes.
 pub(crate) async fn run_state<T: Send + 'static>(
     app: &App,
     f: impl FnOnce(&mut State) -> io::Result<T> + Send + 'static,
 ) -> io::Result<T> {
-    let persist_lock = { app.state.lock().unwrap().persist_lock() };
-    let _guard = persist_lock.lock().await;
     let state = Arc::clone(&app.state);
-    tokio::task::spawn_blocking(move || f(&mut state.lock().unwrap()))
-        .await
-        .map_err(|_| io::Error::other("Remote state task stopped"))?
+    let persist_lock = { state.lock().unwrap().persist_lock() };
+    tokio::spawn(async move {
+        let _guard = persist_lock.lock_owned().await;
+        tokio::task::spawn_blocking(move || f(&mut state.lock().unwrap()))
+            .await
+            .map_err(|_| io::Error::other("Remote state task stopped"))?
+    })
+    .await
+    .map_err(|_| io::Error::other("Remote state task stopped"))?
 }
 
 /// Run a disk-persisting `State` mutation without holding `app.state`'s mutex
 /// across `fsync`: `prepare` runs in memory under `app.state`, `write_to_disk`
 /// runs on Tokio's blocking pool with `app.state` unlocked, and `commit`
 /// applies the durable state under `app.state`.
+///
+/// The serialized prepare -> write -> commit pipeline runs inside an
+/// independent `tokio::spawn` task so dropping/cancelling the caller's request
+/// future (e.g. on remote disconnect) never abandons an in-flight disk write
+/// without committing it to memory or releasing `persist_lock` in order.
 pub(crate) async fn run_state_disk<T: Send + 'static>(
     app: &App,
-    prepare: impl FnOnce(&State) -> io::Result<(Option<state::StagedDiskWrite>, T)>,
-    commit: impl FnOnce(&mut State, &T),
+    prepare: impl FnOnce(&State) -> io::Result<(Option<state::StagedDiskWrite>, T)> + Send + 'static,
+    commit: impl FnOnce(&mut State, &T) + Send + 'static,
 ) -> io::Result<T> {
-    let persist_lock = { app.state.lock().unwrap().persist_lock() };
-    let _guard = persist_lock.lock().await;
-    let (staged, value) = {
-        let state = app.state.lock().unwrap();
-        prepare(&state)?
-    };
-    if let Some(mut staged) = staged {
-        let plan = staged.take_plan();
-        tokio::task::spawn_blocking(move || plan.write_to_disk())
-            .await
-            .map_err(|_| io::Error::other("Remote state task stopped"))??;
-        let mut state = app.state.lock().unwrap();
-        state.commit_update(staged);
-        commit(&mut state, &value);
-    }
-    Ok(value)
+    let state = Arc::clone(&app.state);
+    let persist_lock = { state.lock().unwrap().persist_lock() };
+    tokio::spawn(async move {
+        let _guard = persist_lock.lock_owned().await;
+        let (staged, value) = {
+            let state = state.lock().unwrap();
+            prepare(&state)?
+        };
+        if let Some(mut staged) = staged {
+            let plan = staged.take_plan();
+            tokio::task::spawn_blocking(move || plan.write_to_disk())
+                .await
+                .map_err(|_| io::Error::other("Remote state task stopped"))??;
+            let mut state = state.lock().unwrap();
+            state.commit_update(staged);
+            commit(&mut state, &value);
+        }
+        Ok(value)
+    })
+    .await
+    .map_err(|_| io::Error::other("Remote state task stopped"))?
 }
 
 /// Record a peer's iroh endpoint off the single-threaded reactor without
@@ -381,9 +396,11 @@ pub(crate) async fn note_endpoint(app: &App, id: &str, endpoint: &str) {
     if !app.state.lock().unwrap().needs_endpoint(id, endpoint) {
         return;
     }
+    let id = id.to_owned();
+    let endpoint = endpoint.to_owned();
     let _ = run_state_disk(
         app,
-        |s| Ok((s.prepare_note_endpoint(id, endpoint)?, ())),
+        move |s| Ok((s.prepare_note_endpoint(&id, &endpoint)?, ())),
         |s, _| s.signal(),
     )
     .await;
@@ -393,7 +410,13 @@ pub(crate) async fn note_endpoint(app: &App, id: &str, endpoint: &str) {
 async fn start_iroh(app: &App) -> io::Result<iroh_serve::Listener> {
     let (origin, listener) = iroh_serve::start(app.clone()).await?;
     let next = Some(origin);
-    let saved = run_state_disk(app, |s| Ok((s.prepare_set_iroh(&next)?, ())), |_, _| {}).await;
+    let next_for_prep = next.clone();
+    let saved = run_state_disk(
+        app,
+        move |s| Ok((s.prepare_set_iroh(&next_for_prep)?, ())),
+        |_, _| {},
+    )
+    .await;
     if let Err(e) = saved {
         listener.stop().await;
         return Err(e);
@@ -418,7 +441,7 @@ async fn administer(
         } => {
             run_state_disk(
                 app,
-                |s| {
+                move |s| {
                     Ok((
                         Some(s.prepare_edit_worker(
                             &id,
@@ -442,7 +465,7 @@ async fn administer(
         } => {
             run_state_disk(
                 app,
-                |s| Ok((Some(s.prepare_routine_access(&id, &before, enabled)?), ())),
+                move |s| Ok((Some(s.prepare_routine_access(&id, &before, enabled)?), ())),
                 |s, _| s.signal(),
             )
             .await?;
@@ -454,7 +477,7 @@ async fn administer(
         } => {
             run_state_disk(
                 app,
-                |s| Ok((Some(s.prepare_command_access(&id, &before, enabled)?), ())),
+                move |s| Ok((Some(s.prepare_command_access(&id, &before, enabled)?), ())),
                 |s, _| s.signal(),
             )
             .await?;
@@ -510,7 +533,13 @@ async fn administer(
             })
             .await?;
         }
-        Request::DenyPending { id } => app.state.lock().unwrap().deny_pending(&id),
+        Request::DenyPending { id } => {
+            run_state(app, move |s| {
+                s.deny_pending(&id);
+                Ok(())
+            })
+            .await?;
+        }
         Request::Iroh { enabled: true } => {
             if iroh.is_none() {
                 *iroh = Some(start_iroh(app).await?);
@@ -545,17 +574,18 @@ async fn administer(
             pairing = Some(run_state(app, move |s| s.invite(grants)).await?);
         }
         Request::TerminalGrant { id, enabled } => {
+            let id_commit = id.clone();
             run_state_disk(
                 app,
-                |s| Ok((s.prepare_terminal_grant(&id, enabled)?, ())),
-                |s, _| s.commit_terminal_grant(&id),
+                move |s| Ok((s.prepare_terminal_grant(&id, enabled)?, ())),
+                move |s, _| s.commit_terminal_grant(&id_commit),
             )
             .await?
         }
         Request::ConfirmTerminalStart { enabled } => {
             run_state_disk(
                 app,
-                |s| Ok((s.prepare_set_confirm_terminal_start(enabled)?, ())),
+                move |s| Ok((s.prepare_set_confirm_terminal_start(enabled)?, ())),
                 |s, _| s.signal(),
             )
             .await?;
@@ -563,7 +593,7 @@ async fn administer(
         Request::PairingExpiry { days } => {
             run_state_disk(
                 app,
-                |s| Ok((s.prepare_set_inactive_expiry_days(days)?, ())),
+                move |s| Ok((s.prepare_set_inactive_expiry_days(days)?, ())),
                 |s, _| s.signal(),
             )
             .await?;
@@ -571,7 +601,7 @@ async fn administer(
         Request::RenameDevice { id, label } => {
             run_state_disk(
                 app,
-                |s| Ok((s.prepare_rename_device(&id, &label)?, ())),
+                move |s| Ok((s.prepare_rename_device(&id, &label)?, ())),
                 |_, _| {},
             )
             .await?
@@ -579,16 +609,17 @@ async fn administer(
         Request::DismissLegacyPairing { id } => {
             run_state_disk(
                 app,
-                |s| Ok((s.prepare_dismiss_legacy_pairing(&id)?, ())),
+                move |s| Ok((s.prepare_dismiss_legacy_pairing(&id)?, ())),
                 |_, _| {},
             )
             .await?
         }
         Request::Revoke { id } => {
+            let id_commit = id.clone();
             run_state_disk(
                 app,
-                |s| Ok((Some(s.prepare_revoke(&id)?), ())),
-                |s, _| s.commit_revoke(&id),
+                move |s| Ok((Some(s.prepare_revoke(&id)?), ())),
+                move |s, _| s.commit_revoke(&id_commit),
             )
             .await?;
             app.shells.end_denied(&app.state);
@@ -882,7 +913,12 @@ async fn pair_window_poll(
 }
 /// The asking device stopped waiting; its request id is its own secret.
 async fn pair_window_cancel(Extract(app): Extract<App>, Json(p): Json<WindowPoll>) -> StatusCode {
-    app.state.lock().unwrap().cancel_window(&p.request);
+    let request = p.request;
+    let _ = run_state(&app, move |state| {
+        state.cancel_window(&request);
+        Ok(())
+    })
+    .await;
     StatusCode::NO_CONTENT
 }
 #[derive(Deserialize)]
@@ -978,10 +1014,12 @@ async fn worker_link(
         }
     };
     let Some((project, fresh)) = revoke_self else {
+        let revoke_id = id.clone();
+        let commit_id = id.clone();
         run_state_disk(
             &app,
-            |state| Ok((Some(state.prepare_revoke(&id)?), ())),
-            |state, _| state.commit_revoke(&id),
+            move |state| Ok((Some(state.prepare_revoke(&revoke_id)?), ())),
+            move |state, _| state.commit_revoke(&commit_id),
         )
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;

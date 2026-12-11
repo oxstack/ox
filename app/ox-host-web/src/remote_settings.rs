@@ -597,10 +597,6 @@ async fn settings_request(
                     state.close_window();
                     return Ok(Json(json!({"status":"closed"})));
                 }
-                DeviceAction::DenyPending { id: pending_id } => {
-                    state.deny_pending(pending_id);
-                    return Ok(Json(json!({"status":"denied"})));
-                }
                 _ => {}
             }
         }
@@ -618,14 +614,38 @@ async fn settings_request(
             | DeviceAction::TrackLiveActivity { .. }
             | DeviceAction::SetLiveActivityAnchor { .. }
             | DeviceAction::StopLiveActivity { .. } => None,
-            DeviceAction::ClosePairingWindow | DeviceAction::DenyPending { .. } => {
+            DeviceAction::ClosePairingWindow => {
                 unreachable!("handled under fast lock above")
             }
+            DeviceAction::DenyPending { id: pending_id } => {
+                let caller = id.clone();
+                let pending_id = pending_id.clone();
+                super::run_state(&app, move |state| {
+                    if !state.alive(&caller) {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "Device expired",
+                        ));
+                    }
+                    state.deny_pending(&pending_id);
+                    Ok(())
+                })
+                .await
+                .map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::PermissionDenied {
+                        DENY
+                    } else {
+                        StatusCode::INTERNAL_SERVER_ERROR
+                    }
+                })?;
+                Some(json!({"status":"denied"}))
+            }
             DeviceAction::PushPreferences { change } => {
+                let caller = id.clone();
                 let change = *change;
                 let pref = super::run_state_disk(
                     &app,
-                    |state| state.prepare_push_preferences(&id, change),
+                    move |state| state.prepare_push_preferences(&caller, change),
                     |state, _| state.signal(),
                 )
                 .await
@@ -662,10 +682,11 @@ async fn settings_request(
                 if support == Some(false) && *enabled == Some(true) {
                     return Err(StatusCode::BAD_REQUEST);
                 }
+                let caller = id.clone();
                 let enabled = *enabled;
                 let enabled = super::run_state_disk(
                     &app,
-                    |state| state.prepare_approval_actions(&id, enabled),
+                    move |state| state.prepare_approval_actions(&caller, enabled),
                     |_, _| {},
                 )
                 .await
@@ -861,19 +882,22 @@ async fn settings_request(
                 Some(json!({"status":"approved"}))
             }
             DeviceAction::TerminalGrant { device_id, allow } => {
+                let caller = id.clone();
+                let target = device_id.clone();
+                let target_commit = device_id.clone();
                 let allow = *allow;
                 let res = super::run_state_disk(
                     &app,
-                    |state| {
-                        if state.terminal_generation(&id).is_none() {
+                    move |state| {
+                        if state.terminal_generation(&caller).is_none() {
                             return Err(std::io::Error::new(
                                 std::io::ErrorKind::PermissionDenied,
                                 "Denied",
                             ));
                         }
-                        Ok((state.prepare_terminal_grant(device_id, allow)?, ()))
+                        Ok((state.prepare_terminal_grant(&target, allow)?, ()))
                     },
-                    |state, _| state.commit_terminal_grant(device_id),
+                    move |state, _| state.commit_terminal_grant(&target_commit),
                 )
                 .await;
                 Some(match res {
@@ -886,10 +910,11 @@ async fn settings_request(
             }
             DeviceAction::ConfirmTerminalStart { enabled } => {
                 if let Some(enabled) = *enabled {
+                    let caller = id.clone();
                     super::run_state_disk(
                         &app,
-                        |state| {
-                            if !state.alive(&id) {
+                        move |state| {
+                            if !state.alive(&caller) {
                                 return Err(std::io::Error::new(
                                     std::io::ErrorKind::PermissionDenied,
                                     "Device expired",
@@ -915,10 +940,11 @@ async fn settings_request(
             }
             DeviceAction::PairingExpiry { days } => {
                 if let Some(days) = *days {
+                    let caller = id.clone();
                     super::run_state_disk(
                         &app,
-                        |state| {
-                            if !state.alive(&id) {
+                        move |state| {
+                            if !state.alive(&caller) {
                                 return Err(std::io::Error::new(
                                     std::io::ErrorKind::PermissionDenied,
                                     "Device expired",
@@ -1000,13 +1026,16 @@ async fn settings_request(
                 may_sync_memory,
                 may_accept_moves,
             } => {
+                let caller = id.clone();
+                let target = target.clone();
+                let before = before.clone();
                 let (may_launch, ceiling, may_sync_memory, may_accept_moves) =
                     (*may_launch, *ceiling, *may_sync_memory, *may_accept_moves);
                 Some(
                     match super::run_state_disk(
                         &app,
-                        |state| {
-                            if !state.alive(&id) {
+                        move |state| {
+                            if !state.alive(&caller) {
                                 return Err(std::io::Error::new(
                                     std::io::ErrorKind::PermissionDenied,
                                     "Device expired",
@@ -1014,8 +1043,8 @@ async fn settings_request(
                             }
                             Ok((
                                 Some(state.prepare_edit_worker(
-                                    target,
-                                    before,
+                                    &target,
+                                    &before,
                                     may_launch,
                                     ceiling,
                                     may_sync_memory,
@@ -1044,19 +1073,22 @@ async fn settings_request(
                 before,
                 enabled,
             } => {
+                let caller = id.clone();
+                let target = target.clone();
+                let before = before.clone();
                 let enabled = *enabled;
                 Some(
                     match super::run_state_disk(
                         &app,
-                        |state| {
-                            if !state.alive(&id) {
+                        move |state| {
+                            if !state.alive(&caller) {
                                 return Err(std::io::Error::new(
                                     std::io::ErrorKind::PermissionDenied,
                                     "Device expired",
                                 ));
                             }
                             Ok((
-                                Some(state.prepare_routine_access(target, before, enabled)?),
+                                Some(state.prepare_routine_access(&target, &before, enabled)?),
                                 (),
                             ))
                         },
@@ -1080,15 +1112,18 @@ async fn settings_request(
                 before,
                 enabled,
             } => {
+                let caller = id.clone();
+                let target = target.clone();
+                let before = before.clone();
                 let enabled = *enabled;
                 // The host's shell watcher ends the link's shells on
                 // the change this signals.
                 Some(
                     match super::run_state_disk(
                         &app,
-                        |state| {
-                            if !state.alive(&id)
-                                || (enabled && state.terminal_generation(&id).is_none())
+                        move |state| {
+                            if !state.alive(&caller)
+                                || (enabled && state.terminal_generation(&caller).is_none())
                             {
                                 return Err(std::io::Error::new(
                                     std::io::ErrorKind::PermissionDenied,
@@ -1096,7 +1131,7 @@ async fn settings_request(
                                 ));
                             }
                             Ok((
-                                Some(state.prepare_command_access(target, before, enabled)?),
+                                Some(state.prepare_command_access(&target, &before, enabled)?),
                                 (),
                             ))
                         },
@@ -1115,46 +1150,55 @@ async fn settings_request(
                     },
                 )
             }
-            DeviceAction::RenameDevice { id: target, label } => Some(match super::run_state_disk(
-                &app,
-                |state| {
-                    if !state.alive(&id) {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::PermissionDenied,
-                            "Device expired",
-                        ));
-                    }
-                    Ok((state.prepare_rename_device(target, label)?, ()))
-                },
-                |_, _| {},
-            )
-            .await
-            {
-                Ok(()) => json!({"status":"applied"}),
-                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                    return Err(DENY);
-                }
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::InvalidInput | std::io::ErrorKind::NotFound
-                    ) =>
-                {
-                    json!({"error": error.to_string()})
-                }
-                Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
-            }),
+            DeviceAction::RenameDevice { id: target, label } => {
+                let caller = id.clone();
+                let target = target.clone();
+                let label = label.clone();
+                Some(
+                    match super::run_state_disk(
+                        &app,
+                        move |state| {
+                            if !state.alive(&caller) {
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::PermissionDenied,
+                                    "Device expired",
+                                ));
+                            }
+                            Ok((state.prepare_rename_device(&target, &label)?, ()))
+                        },
+                        |_, _| {},
+                    )
+                    .await
+                    {
+                        Ok(()) => json!({"status":"applied"}),
+                        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                            return Err(DENY);
+                        }
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                std::io::ErrorKind::InvalidInput | std::io::ErrorKind::NotFound
+                            ) =>
+                        {
+                            json!({"error": error.to_string()})
+                        }
+                        Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
+                    },
+                )
+            }
             DeviceAction::DismissLegacyPairing { id: target } => {
+                let caller = id.clone();
+                let target = target.clone();
                 super::run_state_disk(
                     &app,
-                    |state| {
-                        if !state.alive(&id) {
+                    move |state| {
+                        if !state.alive(&caller) {
                             return Err(std::io::Error::new(
                                 std::io::ErrorKind::PermissionDenied,
                                 "Device expired",
                             ));
                         }
-                        Ok((state.prepare_dismiss_legacy_pairing(target)?, ()))
+                        Ok((state.prepare_dismiss_legacy_pairing(&target)?, ()))
                     },
                     |_, _| {},
                 )
@@ -1169,18 +1213,21 @@ async fn settings_request(
                 Some(json!({"status":"applied"}))
             }
             DeviceAction::RevokeDevice { id: target } => {
+                let caller = id.clone();
+                let target_prep = target.clone();
+                let target_commit = target.clone();
                 super::run_state_disk(
                     &app,
-                    |state| {
-                        if !state.alive(&id) {
+                    move |state| {
+                        if !state.alive(&caller) {
                             return Err(std::io::Error::new(
                                 std::io::ErrorKind::PermissionDenied,
                                 "Device expired",
                             ));
                         }
-                        Ok((Some(state.prepare_revoke(target)?), ()))
+                        Ok((Some(state.prepare_revoke(&target_prep)?), ()))
                     },
-                    |state, _| state.commit_revoke(target),
+                    move |state, _| state.commit_revoke(&target_commit),
                 )
                 .await
                 .map_err(|e| {
@@ -1714,21 +1761,23 @@ async fn apply_native_fcm_session_alerts(
 /// Read or change one live phone's stored session-alert opt-in without holding
 /// `app.state`'s mutex across disk `fsync`.
 async fn fcm_session_alerts(app: &App, id: &str, enabled: Option<bool>) -> Result<bool, ErrCode> {
+    let id = id.to_owned();
     let change = enabled.map(|value| crate::push::PreferenceEdit {
         event: crate::push::Preference::FcmSessionAlerts,
         value,
     });
     super::run_state_disk(
         app,
-        |state| {
-            if !state.alive(id) || state.device_class(id) != Some(crate::admin::DeviceClass::Phone)
+        move |state| {
+            if !state.alive(&id)
+                || state.device_class(&id) != Some(crate::admin::DeviceClass::Phone)
             {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
                     "The session alert opt-in is for a paired phone",
                 ));
             }
-            state.prepare_push_preferences(id, change)
+            state.prepare_push_preferences(&id, change)
         },
         |state, _| state.signal(),
     )
