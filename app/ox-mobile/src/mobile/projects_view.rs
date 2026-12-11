@@ -210,6 +210,8 @@ pub(super) struct ProjectsUi {
     /// The open project's worktrees, and a removal awaiting confirmation.
     worktrees: Vec<ox_desk_core::host_protocol::WorktreeInfo>,
     worktrees_for: Option<String>,
+    worktrees_generation: u64,
+    worktrees_task: Option<Task<()>>,
     worktree_name: Option<Field>,
     /// Why the listing failed; cleared by the next successful listing.
     worktree_error: Option<String>,
@@ -625,11 +627,23 @@ impl Mobile {
             return;
         };
         self.projects_ui.worktrees_for = Some(project.clone());
+        self.projects_ui.worktrees_generation =
+            self.projects_ui.worktrees_generation.wrapping_add(1);
+        let generation = self.projects_ui.worktrees_generation;
+        let epoch = self.pairing_epoch;
+        let pairing = client.local_pairing_id().to_owned();
         let task = cx.background_spawn(async move { remote::worktrees(client, source) });
-        let request = cx.spawn_in(window, async move |this, cx| {
+        self.projects_ui.worktrees_task = Some(cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |app, _, cx| {
-                if app.projects_ui.worktrees_for.as_deref() != Some(project.as_str()) {
+                if app.pairing_epoch != epoch
+                    || app.projects_ui.worktrees_generation != generation
+                    || app.projects_ui.worktrees_for.as_deref() != Some(project.as_str())
+                    || app
+                        .client
+                        .as_ref()
+                        .is_none_or(|c| c.local_pairing_id() != pairing)
+                {
                     return;
                 }
                 match result {
@@ -641,8 +655,7 @@ impl Mobile {
                 }
                 cx.notify();
             });
-        });
-        request.detach();
+        }));
     }
 
     fn create_worktree(&mut self, window: &mut Window, cx: &mut Context<Self>) {

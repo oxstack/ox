@@ -11,8 +11,8 @@ use crate::{
     mobile::{Mobile, button, scroll},
 };
 use gpui::{
-    AppContext as _, Context, IntoElement, ParentElement as _, Styled as _, Task, Window, div,
-    prelude::FluentBuilder as _, rgb,
+    AppContext as _, Context, IntoElement, ParentElement as _, Styled as _, Subscription, Task,
+    Window, div, prelude::FluentBuilder as _, rgb,
 };
 use gpui_component::{ActiveTheme as _, Disableable as _, Selectable as _};
 use ox_host_web::{
@@ -22,6 +22,8 @@ use ox_host_web::{
 use std::{io, time::Duration};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(3);
+const MAX_POLL_INTERVAL: Duration = Duration::from_secs(30);
+const MAX_POLL_FAILURES: u32 = 8;
 
 fn status_in_progress(status: &Status) -> bool {
     status.scheduled
@@ -42,8 +44,12 @@ pub(crate) struct Updates {
     /// Bumped when the paired host or this screen changes, so a reply that
     /// belongs to the previous one is dropped instead of shown.
     generation: u64,
+    poll_failures: u32,
     request: Option<Task<()>>,
     poll: Option<Task<()>>,
+    /// Waits passively for foreground reactivation when backgrounded during an
+    /// active update, avoiding radio wakeups while the app is inactive.
+    resume: Option<Subscription>,
 }
 
 impl Updates {
@@ -51,7 +57,9 @@ impl Updates {
     pub(crate) fn cancel(&mut self) {
         self.request = None;
         self.poll = None;
+        self.resume = None;
         self.busy = false;
+        self.poll_failures = 0;
         self.generation = self.generation.wrapping_add(1);
     }
 
@@ -72,15 +80,57 @@ pub(crate) fn refresh(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mo
     perform(app, window, cx, Command::Status);
 }
 
+fn defer_poll_until_active(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mobile>) {
+    app.updates.poll = None;
+    let origin = app.origin.clone();
+    let generation = app.updates.generation;
+    app.updates.resume = Some(
+        cx.observe_window_activation(window, move |app, window, cx| {
+            if !window.is_window_active() {
+                return;
+            }
+            app.updates.resume = None;
+            if app.origin == origin && app.updates.generation == generation && !app.updates.busy {
+                refresh(app, window, cx);
+            }
+        }),
+    );
+}
+
 fn schedule_poll(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mobile>) {
     let Some(client) = app.client.clone() else {
         app.updates.poll = None;
+        app.updates.resume = None;
         return;
     };
+    if !window.is_window_active() {
+        defer_poll_until_active(app, window, cx);
+        return;
+    }
+    app.updates.resume = None;
     let origin = app.origin.clone();
     let generation = app.updates.generation;
+    let delay = POLL_INTERVAL
+        .saturating_mul(1u32 << app.updates.poll_failures.min(4))
+        .min(MAX_POLL_INTERVAL);
     app.updates.poll = Some(cx.spawn_in(window, async move |view, cx| {
-        cx.background_executor().timer(POLL_INTERVAL).await;
+        cx.background_executor().timer(delay).await;
+        let active = view
+            .update_in(cx, |app, window, cx| {
+                if app.origin != origin || app.updates.generation != generation || app.updates.busy
+                {
+                    return false;
+                }
+                if !window.is_window_active() {
+                    defer_poll_until_active(app, window, cx);
+                    return false;
+                }
+                true
+            })
+            .unwrap_or(false);
+        if !active {
+            return;
+        }
         let result = cx
             .background_spawn(
                 async move { client::runtime()?.block_on(send(client, Command::Status)) },
@@ -92,6 +142,7 @@ fn schedule_poll(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mobile>
             }
             match result {
                 Ok(status) => {
+                    app.updates.poll_failures = 0;
                     let keep_polling = status_in_progress(&status);
                     app.updates.status = Some(status);
                     app.updates.load_error = None;
@@ -102,13 +153,20 @@ fn schedule_poll(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mobile>
                     }
                     cx.notify();
                 }
-                Err(_) => {
+                Err(error) => {
                     // During an in-place host restart the connection drops briefly;
-                    // keep polling quietly while the host comes back on the new build.
-                    if app.updates.status.as_ref().is_some_and(status_in_progress) {
+                    // back off up to `MAX_POLL_FAILURES` before surfacing a retryable error.
+                    app.updates.poll_failures = app.updates.poll_failures.saturating_add(1);
+                    if app.updates.status.as_ref().is_some_and(status_in_progress)
+                        && app.updates.poll_failures < MAX_POLL_FAILURES
+                    {
                         schedule_poll(app, window, cx);
                     } else {
                         app.updates.poll = None;
+                        if app.updates.status.as_ref().is_some_and(status_in_progress) {
+                            app.updates.load_error = Some(error.to_string());
+                            cx.notify();
+                        }
                     }
                 }
             }
@@ -123,6 +181,8 @@ fn perform(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mobile>, comm
         return;
     };
     app.updates.poll = None;
+    app.updates.resume = None;
+    app.updates.poll_failures = 0;
     app.updates.busy = true;
     app.updates.load_error = None;
     app.clear_error();

@@ -93,6 +93,7 @@ pub(crate) struct Devices {
     pub notice: Option<String>,
     request: Option<Task<()>>,
     polling: Option<Task<()>>,
+    resume: Option<Subscription>,
     visible: bool,
     invitation: invitation::State,
     rename: Option<Rename>,
@@ -102,6 +103,7 @@ impl Devices {
     pub(crate) fn leave(&mut self) {
         self.visible = false;
         self.polling = None;
+        self.resume = None;
         self.invitation.leave();
         self.close_rename();
     }
@@ -293,6 +295,19 @@ fn perform(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mobile>, acti
     cx.notify();
 }
 
+fn defer_poll_until_active(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mobile>) {
+    app.devices.polling = None;
+    app.devices.resume = Some(cx.observe_window_activation(window, |app, window, cx| {
+        if !window.is_window_active() {
+            return;
+        }
+        app.devices.resume = None;
+        if app.devices.visible && !app.devices.busy {
+            refresh(app, window, cx);
+        }
+    }));
+}
+
 /// Check for incoming requests while the host has a pairing window open.
 fn poll_window(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mobile>) {
     if !app.devices.visible
@@ -302,15 +317,45 @@ fn poll_window(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mobile>) 
             .as_ref()
             .is_none_or(|reply| reply.window.is_none())
     {
+        app.devices.polling = None;
+        app.devices.resume = None;
         return;
     }
     let Some(client) = app.client.clone() else {
+        app.devices.polling = None;
+        app.devices.resume = None;
         return;
     };
+    if !window.is_window_active() {
+        defer_poll_until_active(app, window, cx);
+        return;
+    }
+    app.devices.resume = None;
     let pairing = client.local_pairing_id().to_owned();
     let pause = cx.background_executor().timer(Duration::from_secs(3));
     app.devices.polling = Some(cx.spawn_in(window, async move |view, cx| {
         pause.await;
+        let active = view
+            .update_in(cx, |app, window, cx| {
+                if !app.devices.visible
+                    || app.devices.busy
+                    || app
+                        .client
+                        .as_ref()
+                        .is_none_or(|client| client.local_pairing_id() != pairing)
+                {
+                    return false;
+                }
+                if !window.is_window_active() {
+                    defer_poll_until_active(app, window, cx);
+                    return false;
+                }
+                true
+            })
+            .unwrap_or(false);
+        if !active {
+            return;
+        }
         let result = cx
             .background_spawn(async move { client::runtime()?.block_on(load(client)) })
             .await;
