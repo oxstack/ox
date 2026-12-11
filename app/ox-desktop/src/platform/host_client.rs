@@ -645,22 +645,70 @@ fn connect_existing(paths: &Paths) -> io::Result<BufReader<UnixStream>> {
     };
     handshake_stream(stream, None).map(|((input, _, _, _), _)| input)
 }
-/// Read one server frame while enforcing a cumulative wall-clock `deadline`, so
-/// unrelated server frames cannot reset `SO_RCVTIMEO` indefinitely.
+struct DeadlineReader<'a> {
+    inner: &'a mut BufReader<UnixStream>,
+    deadline: std::time::Instant,
+}
+
+impl DeadlineReader<'_> {
+    fn arm_timeout(&self) -> io::Result<()> {
+        let Some(remaining) = self
+            .deadline
+            .checked_duration_since(std::time::Instant::now())
+        else {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "The session host did not answer in time.",
+            ));
+        };
+        match self
+            .inner
+            .get_ref()
+            .set_read_timeout(Some(remaining.max(Duration::from_millis(1))))
+        {
+            Ok(()) => Ok(()),
+            // On macOS, setsockopt(SO_RCVTIMEO) returns EINVAL once the peer has
+            // already closed; let the upcoming read observe EOF cleanly.
+            Err(err) if err.kind() == io::ErrorKind::InvalidInput => Ok(()),
+            Err(err) => Err(err),
+        }
+    }
+}
+
+impl io::Read for DeadlineReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.inner.buffer().is_empty() {
+            self.arm_timeout()?;
+        }
+        self.inner.read(buf)
+    }
+}
+
+impl io::BufRead for DeadlineReader<'_> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        if self.inner.buffer().is_empty() {
+            self.arm_timeout()?;
+        }
+        self.inner.fill_buf()
+    }
+
+    fn consume(&mut self, amt: usize) {
+        self.inner.consume(amt);
+    }
+}
+
+/// Read one server frame while enforcing a cumulative wall-clock `deadline` across
+/// every underlying socket read, so neither unrelated frames nor a trickled single
+/// frame can reset `SO_RCVTIMEO` indefinitely.
 fn read_frame_until(
     input: &mut BufReader<UnixStream>,
     deadline: std::time::Instant,
 ) -> io::Result<Server> {
-    let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
-        return Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "The session host did not answer in time.",
-        ));
+    let mut reader = DeadlineReader {
+        inner: input,
+        deadline,
     };
-    input
-        .get_ref()
-        .set_read_timeout(Some(remaining.max(Duration::from_millis(1))))?;
-    read_frame(input)
+    read_frame(&mut reader)
 }
 fn handshake_stream(
     mut socket: UnixStream,
@@ -1860,6 +1908,42 @@ mod process_monitor_tests {
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "cumulative deadline must not be extended by unrelated frames"
+        );
+        drop(input);
+        let _ = peer.join();
+    }
+
+    #[test]
+    fn read_frame_until_enforces_cumulative_deadline_across_trickled_single_frame() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let peer = thread::spawn(move || {
+            let chunk = br#"{"type":"ack","id":""#;
+            if server.write_all(chunk).is_err() {
+                return;
+            }
+            for _ in 0..30 {
+                thread::sleep(Duration::from_millis(20));
+                if server.write_all(b"a").is_err() {
+                    return;
+                }
+            }
+            let _ = server.write_all(b"\"}\n");
+        });
+        let mut input = BufReader::new(client);
+        let started = std::time::Instant::now();
+        let deadline = started + Duration::from_millis(120);
+        let err = read_frame_until(&mut input, deadline).unwrap_err();
+        assert!(
+            matches!(
+                err.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            ),
+            "expected timeout on trickled single frame, got {err:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(400),
+            "trickled bytes inside a single frame must not extend the cumulative deadline (took {:?})",
+            started.elapsed()
         );
         drop(input);
         let _ = peer.join();
