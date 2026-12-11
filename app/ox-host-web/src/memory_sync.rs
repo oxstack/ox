@@ -114,6 +114,22 @@ pub fn apply_sync(memory_path: &Path, request: &SyncRequest) -> Result<SyncRespo
     apply_sync_bounded(memory_path, request, MAX_SYNC_ENTRIES)
 }
 
+/// True when two memory records carry the exact same replicated state
+/// (ignoring the store-local `seq`). Used to avoid echoing a peer's own
+/// entries back to it while still returning newer LWW winners or raised
+/// sensitivity levels.
+fn same_synced_entry(a: &MemoryEntry, b: &MemoryEntry) -> bool {
+    a.id == b.id
+        && a.updated_at_ms == b.updated_at_ms
+        && a.source_host == b.source_host
+        && a.deleted == b.deleted
+        && a.scope == b.scope
+        && a.kind == b.kind
+        && a.sensitivity == b.sensitivity
+        && a.created_at_ms == b.created_at_ms
+        && (a.deleted || (a.text == b.text && a.tags == b.tags && a.pin == b.pin))
+}
+
 fn apply_sync_bounded(
     memory_path: &Path,
     request: &SyncRequest,
@@ -126,6 +142,18 @@ fn apply_sync_bounded(
     let (mut entries, store_seq) = store
         .export_peer_since(request.since_seq)
         .map_err(|e| e.to_string())?;
+    if !request.entries.is_empty() && !entries.is_empty() {
+        let mut incoming: std::collections::HashMap<&str, Vec<&MemoryEntry>> =
+            std::collections::HashMap::with_capacity(request.entries.len());
+        for entry in &request.entries {
+            incoming.entry(entry.id.as_str()).or_default().push(entry);
+        }
+        entries.retain(|entry| {
+            !incoming
+                .get(entry.id.as_str())
+                .is_some_and(|sent| sent.iter().any(|s| same_synced_entry(entry, s)))
+        });
+    }
     let has_more = entries.len() > max_entries;
     if has_more {
         entries.truncate(max_entries);
@@ -201,10 +229,19 @@ pub fn sync_all_peers(
         let outcome = (|| -> Result<MergeStats, String> {
             let mut total = MergeStats::default();
             let mut outbound_cursor = cursor.local_seq;
+            let mut received_from_peer: std::collections::HashMap<String, Vec<MemoryEntry>> =
+                std::collections::HashMap::new();
             loop {
-                let (all_outbound, store_local_seq) = store
+                let (mut all_outbound, store_local_seq) = store
                     .export_peer_since(outbound_cursor)
                     .map_err(|e| e.to_string())?;
+                if !received_from_peer.is_empty() && !all_outbound.is_empty() {
+                    all_outbound.retain(|entry| {
+                        !received_from_peer
+                            .get(&entry.id)
+                            .is_some_and(|seen| seen.iter().any(|s| same_synced_entry(entry, s)))
+                    });
+                }
                 let (batch, next_local_seq, outbound_has_more) = take_outbound_batch(
                     all_outbound,
                     outbound_cursor,
@@ -232,6 +269,12 @@ pub fn sync_all_peers(
                 cursor.local_seq = outbound_cursor;
                 if !outbound_has_more && !resp.has_more {
                     break;
+                }
+                for entry in resp.entries {
+                    received_from_peer
+                        .entry(entry.id.clone())
+                        .or_default()
+                        .push(entry);
                 }
             }
             cursors.peers.insert(host.id.clone(), cursor);
@@ -395,7 +438,23 @@ mod tests {
         .unwrap();
         assert_eq!(resp.stats.inserted, 1);
         assert_eq!(resp.stats.rejected_local_only, 0);
-        assert_eq!(resp.entries.len(), 2);
+        // Host B returns only its own delta without echoing Host A's entry back.
+        assert_eq!(resp.entries.len(), 1);
+        assert_eq!(resp.entries[0].source_host, "host-b");
+
+        // A follow-up sync from latest_seq returns no echoed entries either.
+        let follow_up = apply_sync(
+            &path_b,
+            &SyncRequest {
+                source: "host-a".into(),
+                target: "host-b".into(),
+                request_id: "ddcba183-5073-4e9a-9825-e8730784ce5f".into(),
+                since_seq: resp.latest_seq,
+                entries: vec![],
+            },
+        )
+        .unwrap();
+        assert!(follow_up.entries.is_empty());
 
         // Merge host B's response back into host A
         let stats_a = store_a.merge_remote(&resp.entries).unwrap();
@@ -407,6 +466,45 @@ mod tests {
                 .iter()
                 .all(|e| e.sensitivity != Sensitivity::LocalOnly)
         );
+    }
+
+    #[test]
+    fn apply_sync_still_returns_peer_entry_when_receiver_wins_conflict_or_raises_sensitivity() {
+        let dir = tempfile::tempdir().unwrap();
+        let path_b = dir.path().join("b.json");
+        let store_b = MemoryStore::open(&path_b);
+        let entry_b = store_b
+            .upsert(NewMemory {
+                id: None,
+                scope: Scope::Global,
+                kind: Kind::Fact,
+                sensitivity: Sensitivity::Private,
+                text: "receiver newer version".into(),
+                tags: vec![],
+                pin: false,
+                source_host: "host-b".into(),
+            })
+            .unwrap()
+            .entry()
+            .clone();
+        let mut stale_from_a = entry_b.clone();
+        stale_from_a.updated_at_ms = entry_b.updated_at_ms.saturating_sub(1000);
+        stale_from_a.source_host = "host-a".into();
+        stale_from_a.text = "sender older version".into();
+
+        let resp = apply_sync(
+            &path_b,
+            &SyncRequest {
+                source: "host-a".into(),
+                target: "host-b".into(),
+                request_id: "ddcba183-5073-4e9a-9825-e8730784ce60".into(),
+                since_seq: 0,
+                entries: vec![stale_from_a],
+            },
+        )
+        .unwrap();
+        assert_eq!(resp.entries.len(), 1);
+        assert_eq!(resp.entries[0].text, "receiver newer version");
     }
 
     #[test]
