@@ -3,15 +3,16 @@
 use serde_json::{Value, json};
 use std::{
     env,
-    io::{self, Read, Write},
+    io::{self, BufRead, Read, Write},
     os::unix::net::UnixStream,
     path::Path,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 static LEASE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 const PARENT_LEASE: &str = "OX_HOST_PARENT_LEASE";
 const ENDPOINT: &str = "OX_HOST_LIFETIME_SOCKET";
+const MAX_WORKER_REPLY_BYTES: usize = 16 * 1024 * 1024;
 
 fn request(addr: &std::ffi::OsStr, body: Value) -> io::Result<UnixStream> {
     let mut socket = UnixStream::connect(Path::new(addr))?;
@@ -293,6 +294,9 @@ impl HostLink {
                 socket
                     .set_read_timeout(Some(wait))
                     .map_err(|e| e.to_string())?;
+                socket
+                    .set_write_timeout(Some(wait))
+                    .map_err(|e| e.to_string())?;
                 let body = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
                 socket
                     .write_all(&(body.len() as u32).to_be_bytes())
@@ -303,7 +307,7 @@ impl HostLink {
                     .read_exact(&mut size)
                     .map_err(|_| "The session host closed the worker request.")?;
                 let n = u32::from_be_bytes(size) as usize;
-                if n > 16 * 1024 * 1024 {
+                if n > MAX_WORKER_REPLY_BYTES {
                     return Err("The session host sent an oversized worker reply.".into());
                 }
                 let mut data = vec![0; n];
@@ -311,9 +315,13 @@ impl HostLink {
                 decode(serde_json::from_slice(&data).map_err(|e| e.to_string())?)
             }
             Self::External { socket } => {
-                let mut stream = UnixStream::connect(&socket).map_err(|e| e.to_string())?;
+                let deadline = Instant::now() + wait;
+                let stream = UnixStream::connect(&socket).map_err(|e| e.to_string())?;
                 stream
                     .set_read_timeout(Some(wait))
+                    .map_err(|e| e.to_string())?;
+                stream
+                    .set_write_timeout(Some(wait))
                     .map_err(|e| e.to_string())?;
                 let id = format!(
                     "worker-{}",
@@ -328,15 +336,20 @@ impl HostLink {
                     }
                 };
                 let hello = json!({"type": "hello", "version": crate::ps::PROTOCOL_VERSION});
-                stream
+                let mut reader = io::BufReader::new(stream);
+                reader
+                    .get_mut()
                     .write_all(format!("{hello}\n").as_bytes())
                     .map_err(|e| e.to_string())?;
-                let mut reader = io::BufReader::new(stream);
+                let mut buf = Vec::new();
                 let mut frame = frame;
                 if placement || explicit_parent || routine {
-                    let mut hello = String::new();
-                    io::BufRead::read_line(&mut reader, &mut hello).map_err(|e| e.to_string())?;
-                    let hello: Value = serde_json::from_str(&hello).map_err(|e| e.to_string())?;
+                    let hello = read_bounded_line(&mut reader, &mut buf, deadline)
+                        .map_err(|e| e.to_string())?;
+                    if !hello {
+                        return Err("The session host closed the worker request.".into());
+                    }
+                    let hello: Value = serde_json::from_slice(&buf).map_err(|e| e.to_string())?;
                     if hello["type"] != "hello" {
                         return Err(hello["message"]
                             .as_str()
@@ -364,10 +377,22 @@ impl HostLink {
                     .get_mut()
                     .write_all(&bytes)
                     .map_err(|e| e.to_string())?;
-                for line in io::BufRead::lines(reader) {
-                    let line =
-                        line.map_err(|_| "The session host did not answer the worker request.")?;
-                    let Ok(frame) = serde_json::from_str::<Value>(&line) else {
+                loop {
+                    match read_bounded_line(&mut reader, &mut buf, deadline) {
+                        Ok(false) => {
+                            return Err("The session host closed the worker request.".into());
+                        }
+                        Ok(true) => {}
+                        Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                            return Err("The session host sent an oversized worker reply.".into());
+                        }
+                        Err(_) => {
+                            return Err(
+                                "The session host did not answer the worker request.".into()
+                            );
+                        }
+                    }
+                    let Ok(frame) = serde_json::from_slice::<Value>(&buf) else {
                         continue;
                     };
                     match frame["type"].as_str() {
@@ -383,7 +408,6 @@ impl HostLink {
                         _ => continue,
                     }
                 }
-                Err("The session host closed the worker request.".into())
             }
         })
         .await
@@ -395,6 +419,55 @@ fn decode(reply: Value) -> Result<Value, String> {
     match reply.get("error").and_then(Value::as_str) {
         Some(error) => Err(error.to_owned()),
         None => Ok(reply.get("result").cloned().unwrap_or(Value::Null)),
+    }
+}
+
+/// Read one newline-delimited frame into `buf` up to `MAX_WORKER_REPLY_BYTES`
+/// while enforcing a cumulative wall-clock `deadline` across intervening reads.
+fn read_bounded_line(
+    reader: &mut io::BufReader<UnixStream>,
+    buf: &mut Vec<u8>,
+    deadline: Instant,
+) -> io::Result<bool> {
+    buf.clear();
+    loop {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "The session host did not answer in time.",
+            ));
+        };
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "The session host did not answer in time.",
+            ));
+        }
+        reader.get_ref().set_read_timeout(Some(remaining))?;
+        let available = match reader.fill_buf() {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if available.is_empty() {
+            return Ok(!buf.is_empty());
+        }
+        let newline = available.iter().position(|&b| b == b'\n');
+        let take = newline.unwrap_or(available.len());
+        if buf.len() + take > MAX_WORKER_REPLY_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Oversized worker reply frame",
+            ));
+        }
+        buf.extend_from_slice(&available[..take]);
+        reader.consume(take + usize::from(newline.is_some()));
+        if newline.is_some() {
+            if buf.last() == Some(&b'\r') {
+                buf.pop();
+            }
+            return Ok(true);
+        }
     }
 }
 
@@ -495,5 +568,43 @@ mod parent_lease_tests {
         set_parent_lease_from(&mut command, true, Some("gateway-lease"));
         isolate_stock(&mut command);
         assert_eq!(parent_env(&command), None);
+    }
+
+    #[test]
+    fn read_bounded_line_enforces_cumulative_deadline_across_chatter() {
+        let (mut writer, reader) = UnixStream::pair().unwrap();
+        let chatter = thread::spawn(move || {
+            for _ in 0..8 {
+                if writeln!(writer, "{{\"type\":\"host_status\"}}").is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(40));
+            }
+        });
+        let mut reader = io::BufReader::new(reader);
+        let mut buf = Vec::new();
+        let deadline = Instant::now() + Duration::from_millis(120);
+        let mut timed_out = false;
+        for _ in 0..16 {
+            match read_bounded_line(&mut reader, &mut buf, deadline) {
+                Ok(true) => continue,
+                Ok(false) => break,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    timed_out = true;
+                    break;
+                }
+                Err(e) => panic!("unexpected error: {e}"),
+            }
+        }
+        assert!(
+            timed_out,
+            "cumulative deadline must expire despite periodic frames"
+        );
+        chatter.join().unwrap();
     }
 }
