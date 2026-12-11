@@ -168,12 +168,19 @@ export function createApnsHttp2Transport({
       const startedAt = now();
       let { current, meta } = acquire();
       if (needsProbe(current, meta)) {
-        const healthy = await probeSession(current, meta, deadline);
+        const probeRemaining = deadline - Math.max(0, now() - startedAt);
+        if (probeRemaining <= 0) throw new TransportError('timeout');
+        const healthy = await waitWithin(
+          probeSession(current, meta, deadline),
+          probeRemaining,
+        );
+        if (healthy === 'timeout') throw new TransportError('timeout');
         if (!healthy) {
           ({ current, meta } = acquire());
         }
       }
-      const remaining = Math.max(1, deadline - Math.max(0, now() - startedAt));
+      const remaining = deadline - Math.max(0, now() - startedAt);
+      if (remaining <= 0) throw new TransportError('timeout');
 
       return await new Promise((resolve, reject) => {
         let settled = false;
@@ -285,4 +292,16 @@ export function createApnsHttp2Transport({
 
 function toBuffer(chunk) {
   return Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+}
+
+/**
+ * Bound one caller's wait on a shared probe without cancelling the probe
+ * itself, while keeping the event loop alive for the caller's deadline.
+ */
+function waitWithin(promise, timeoutMs) {
+  let timer;
+  const timeout = new Promise((resolve) => {
+    timer = setTimeout(() => resolve('timeout'), timeoutMs);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }

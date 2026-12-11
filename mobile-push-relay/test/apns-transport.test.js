@@ -308,3 +308,39 @@ test('APNs transport probes an idle session before sending and reconnects if dea
   assert.equal(staleSession.destroyed, true);
   assert.equal(connectCount, 2);
 });
+
+test('APNs transport bounds each caller independently when joining an in-flight PING probe', async () => {
+  let releasePing;
+  const { session, requests } = fakeSession(OK);
+  session.ping = (cb) => {
+    releasePing = () => cb(null, 1, Buffer.alloc(8));
+    return true;
+  };
+  let clock = 1_000_000;
+  const transport = createApnsHttp2Transport({
+    now: () => clock,
+    idlePingMs: 60_000,
+    pingTimeoutMs: 500,
+    connect: () => session,
+  });
+
+  assert.equal((await apnsSend(transport)).status, 200);
+  clock += 61_000;
+
+  // Caller A starts the shared idle PING probe with a generous deadline;
+  // caller B joins with a short deadline and must time out without sending.
+  const callerA = apnsSend(transport, { timeoutMs: 500 });
+  const callerB = apnsSend(transport, { timeoutMs: 25 });
+
+  await assert.rejects(callerB, (error) => {
+    assert.ok(error instanceof TransportError);
+    assert.equal(error.code, 'timeout');
+    return true;
+  });
+  // Only the first request ran before the probe; caller B never opened a stream.
+  assert.equal(requests.length, 1);
+
+  releasePing();
+  assert.equal((await callerA).status, 200);
+  assert.equal(requests.length, 2);
+});
