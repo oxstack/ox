@@ -848,7 +848,7 @@ reasoning_mandatory = true
                 assert time.monotonic() < deadline, "Workspace shell did not start"
                 time.sleep(0.02)
             try:
-                with closing(Client(env["OX_HOST_SOCKET"], 10)) as steering_phone:
+                with closing(Client(env["OX_HOST_SOCKET"], desktop.hello["version"])) as steering_phone:
                     steering_phone.send(type="surface", surface="phone")
                     steering_phone.open(route)
                     scope = steering_phone.until(lambda frame: frame["type"] == "snapshot")["scopes"][0]
