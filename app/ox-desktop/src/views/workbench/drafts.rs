@@ -168,6 +168,8 @@ impl Saved {
 impl Workbench {
     pub(crate) fn schedule_draft_save(&mut self, cx: &mut Context<Self>) {
         self.last_draft_edit = Some(Instant::now());
+        self.draft_save_gen = self.draft_save_gen.wrapping_add(1);
+        let generation = self.draft_save_gen;
         self.draft_save = Some(cx.spawn(async move |pane, cx| {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(350))
@@ -175,6 +177,9 @@ impl Workbench {
             let _ = pane.update(cx, |s, _| {
                 if let (Some(saved), Some(store)) = (&s.saved_drafts, &s.store) {
                     saved.save_background(store);
+                }
+                if s.draft_save_gen == generation {
+                    s.draft_save = None;
                 }
             });
         }));

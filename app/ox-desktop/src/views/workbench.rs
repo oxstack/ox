@@ -415,6 +415,7 @@ pub struct Workbench {
     pending_row_action: Option<(String, DeferredRowAction)>,
     saved_drafts: Option<drafts::Saved>,
     draft_save: Option<Task<()>>,
+    draft_save_gen: u64,
     last_draft_edit: Option<Instant>,
     pending_draft: Option<(String, Vec<ox_desk_core::mentions::ImageInput>)>,
     pub(super) store: Option<Store>,
@@ -653,6 +654,7 @@ impl Workbench {
             pending_row_action: None,
             saved_drafts,
             draft_save: None,
+            draft_save_gen: 0,
             last_draft_edit: None,
             pending_draft: None,
             project,
@@ -1323,6 +1325,7 @@ impl Workbench {
         self.pending_selection
             .as_ref()
             .map(|(row, _)| row)
+            .or(self.hibernated_selection.as_ref())
             .or_else(|| {
                 let store = self.store.as_ref()?;
                 store.catalog_row(store.selected()?)
