@@ -223,6 +223,19 @@ def run(root, new, ox, claude, previous=None):
         assert answer["type"] != "error", answer
         assert four[0].wait(30), "The turn never reached the provider"
         assert ran_on_second_engine(count, primary), launches.read_text()
+        journals = next((root / "codex/ox-clients/claude/projects").iterdir())
+        journal = journals / (t2.rsplit(":", 1)[-1] + ".jsonl")
+        if answer["type"] == "opened":
+            # Claude Code had not saved the prompt, so nothing could resume it: the
+            # message started a new conversation, and the first says why.
+            t4 = answer["thread"]
+            assert t4 != t2, answer
+            assert '"type":"user"' not in journal.read_text(), "Claude Code saved the prompt"
+            detail = phone.details.get((json.dumps(state["scope"], sort_keys=True), t2)) or {}
+            assert "cut off" in str(detail.get("error")), detail
+            print("Claude Code had not saved the first prompt: the message started a new conversation", flush=True)
+        else:
+            t4 = t2
         print("A killed second engine came back, the retry was not replayed and the conversation continued", flush=True)
 
         # 2. Kill the primary while both releases run a turn: the crash during a
@@ -242,15 +255,15 @@ def run(root, new, ox, claude, previous=None):
         assert again["host"]["id"] == identity["host"]["id"]
         assert sole(primary), "The restarted primary did not take the second engine over"
         state = ready(client, scope)
-        rows = {t: row(state, t) for t in (t1, t2)}
+        rows = {t: row(state, t) for t in (t1, t2, t4)}
         assert all(rows.values()), state["sessions"]
         assert all(r["status"] != "running" for r in rows.values()), rows
         client.act(scope, "four", {"send_text": [t2, "HOLD-FOUR on the second engine"]})
-        opened(client, "four")
+        assert opened(client, "four").get("thread", t4) == t4
         time.sleep(1)
         assert sum(p.startswith("HOLD-FOUR") for p in deliveries) == 1, deliveries
         count = len(launched(launches))
-        client.act(scope, "after-crash", {"send_text": [t2, "AFTER-CRASH continue"]})
+        client.act(scope, "after-crash", {"send_text": [t4, "AFTER-CRASH continue"]})
         finish(client, scope)
         assert ran_on_primary(count, primary), launches.read_text()
         print("After the restart the primary listed both conversations, did not replay the retry and continued the second", flush=True)

@@ -2522,6 +2522,7 @@ impl Engine {
         approval: Option<String>,
     ) -> io::Result<()> {
         self.refresh_mode_policy()?;
+        let action = self.continue_unstarted(scope, action);
         // A person's explicit model for a new conversation, from the picker or a
         // `/model` command, becomes that harness's start model once it applied;
         // workers and routines choose theirs through `dispatch`.
@@ -2537,6 +2538,28 @@ impl Engine {
             eprintln!("ox host: could not save the start model: {e}");
         }
         Ok(())
+    }
+    /// A Claude conversation whose process was killed in its first turn, before
+    /// Claude Code saved the prompt, has nothing to resume, and Claude Code owns
+    /// its journal. A message to it starts a new conversation instead, and the
+    /// interrupted one says why.
+    fn continue_unstarted(&mut self, scope: &Scope, action: Action) -> Action {
+        let Some(live) = self.running.get_mut(scope) else {
+            return action;
+        };
+        match action {
+            Action::SendText(Some(thread), text) if live.store.claude_unstarted(&thread) => {
+                live.store.mark_unstarted(&thread);
+                Action::SendText(None, text)
+            }
+            Action::SendImages(Some(thread), text, images)
+                if live.store.claude_unstarted(&thread) =>
+            {
+                live.store.mark_unstarted(&thread);
+                Action::SendImages(None, text, images)
+            }
+            action => action,
+        }
     }
     fn act_with_mode_approval(
         &mut self,

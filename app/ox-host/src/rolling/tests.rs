@@ -862,3 +862,52 @@ fn a_scope_detail_follows_the_engine_whose_detail_the_client_holds() {
     let (asked, _) = remote.recv_timeout(Duration::from_secs(10)).unwrap();
     assert_eq!(asked["id"], "both");
 }
+
+/// OpenCode keeps one controller per project partition: opening an OpenCode
+/// project during an update must leave the second engine nothing to hand over.
+#[test]
+fn an_opencode_project_stays_with_the_primary_during_an_update() {
+    use ox_desk_core::actions::Action;
+    let root = tempfile::tempdir().unwrap();
+    let socket = root.path().join("new.sock");
+    let remote = engine(UnixListener::bind(&socket).unwrap(), hello());
+    let pool = pool(root.path(), Some(backend(&socket, Slot::Secondary)));
+    let scope = Scope {
+        project: root.path().canonicalize().unwrap(),
+        route: Runtime::OpenCode.route(Some("fixture/model".into())),
+    };
+    let mut c = merged(pool);
+    send(
+        &mut c.public,
+        &serde_json::to_value(Client::Subscribe {
+            scope: Some(scope.clone()),
+            after: None,
+            terminal: false,
+        })
+        .unwrap(),
+    );
+    assert_eq!(line(&mut c.local)["type"], "subscribe");
+    send(
+        &mut c.local_writer,
+        &serde_json::to_value(Server::Snapshot {
+            cursor: wire::Cursor {
+                epoch: "local".into(),
+                seq: 1,
+            },
+            scopes: vec![],
+        })
+        .unwrap(),
+    );
+    // The primary's snapshot alone is the client's.
+    assert_eq!(line(&mut c.reader)["type"], "snapshot");
+    // A new conversation starts on the primary too.
+    send(
+        &mut c.public,
+        &act("new", &scope, Action::SendText(None, "hello".into())),
+    );
+    assert_eq!(line(&mut c.local)["id"], "new");
+    assert!(
+        remote.recv_timeout(Duration::from_millis(500)).is_err(),
+        "the second engine opened an OpenCode route"
+    );
+}

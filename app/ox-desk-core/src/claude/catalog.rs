@@ -497,15 +497,6 @@ impl Profiles {
         self.unstarted_journal(project, id, origin).is_some()
     }
 
-    /// Move an unstarted journal aside, so Claude Code can start the session
-    /// under the same ID. The file is kept beside it.
-    pub fn set_aside_unstarted(&self, project: &Path, id: &str, origin: Origin) -> io::Result<()> {
-        if let Some(path) = self.unstarted_journal(project, id, origin) {
-            fs::rename(&path, path.with_extension("jsonl.unstarted"))?;
-        }
-        Ok(())
-    }
-
     /// The `entrypoint` the last conversation row was written by: `sdk-cli` for a headless
     /// stream-json client such as OX, `cli` for a terminal. Read from the journal tail, so
     /// it survives restarts of whoever drove the session.

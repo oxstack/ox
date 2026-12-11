@@ -17,9 +17,10 @@ const ABSORBED: &str = "session-generations/absorbed";
 pub(super) const SELECTION: &str = "session-generation.json";
 const OWNERS: &str = "session-owners-v1";
 /// Native session storage kept in the engine's own state directory: Oxa's
-/// session files and OpenCode's partitions. Claude Code and Codex keep theirs
-/// in the user's home, which both engines share.
-const NATIVE: [&str; 2] = ["oxa", "opencode"];
+/// session files, one per session. Claude Code and Codex keep theirs in the
+/// user's home, which both engines share, and OpenCode routes stay with the
+/// primary during an update (`bridge::primary_only`).
+const NATIVE: [&str; 1] = ["oxa"];
 
 /// Whether the stopped or running engine in `other` can be taken over now.
 /// `WouldBlock` with the reason when it cannot.
@@ -47,8 +48,8 @@ fn blocked(why: String) -> io::Error {
     )
 }
 
-/// A file both trees hold with different contents, such as an OpenCode
-/// database. Caches are rebuilt, so they never conflict.
+/// A file both trees hold with different contents. Caches are rebuilt, so they
+/// never conflict.
 fn conflict(from: &Path, to: &Path) -> io::Result<Option<PathBuf>> {
     let entries = match fs::read_dir(from) {
         Ok(entries) => entries,
@@ -356,7 +357,7 @@ mod tests {
     }
 
     #[test]
-    fn opencode_and_oxa_conversations_move_with_the_ledger() {
+    fn oxa_conversations_move_with_the_ledger() {
         let root = tempfile::tempdir().unwrap();
         let state = root.path();
         let other = state.join(SECONDARY);
@@ -375,32 +376,18 @@ mod tests {
                 .unwrap();
             fs::write(path, text).unwrap();
         };
-        // Each release ran its own OpenCode partition and Oxa sessions.
+        // Each release ran Oxa sessions on the same route.
         write(other.join("oxa/route/g2.json"), "second");
         write(state.join("oxa/route/p1.json"), "primary");
-        write(
-            other.join("opencode/owner-b/data/opencode/opencode.db"),
-            "b",
-        );
-        write(
-            state.join("opencode/owner-a/data/opencode/opencode.db"),
-            "a",
-        );
-        // Caches differ and are left behind.
-        write(other.join("opencode/owner-a/cache/models.json"), "new");
-        write(state.join("opencode/owner-a/cache/models.json"), "old");
         check(state, &other).unwrap();
         merge(state, &other).unwrap();
         finish(state).unwrap();
         let read = |path: &str| fs::read_to_string(state.join(path)).unwrap();
         assert_eq!(read("oxa/route/g2.json"), "second");
         assert_eq!(read("oxa/route/p1.json"), "primary");
-        assert_eq!(read("opencode/owner-b/data/opencode/opencode.db"), "b");
-        assert_eq!(read("opencode/owner-a/data/opencode/opencode.db"), "a");
-        assert_eq!(read("opencode/owner-a/cache/models.json"), "old");
         assert_eq!(sessions(state), vec![("/b".into(), vec!["g2".into()])]);
 
-        // One OpenCode database on each release cannot be merged: the second
+        // A file both releases hold differently cannot be merged: the second
         // engine keeps serving its conversations, and nothing moves.
         let other = state.join(SECONDARY);
         ledger(
@@ -408,10 +395,7 @@ mod tests {
             json!({"scopes": [{"scope": scope("/c"), "sessions": [session("g3")], "pending": []}],
                    "reserved": 0}),
         );
-        write(
-            other.join("opencode/owner-a/data/opencode/opencode.db"),
-            "c",
-        );
+        write(other.join("oxa/route/p1.json"), "changed");
         write(other.join("oxa/route/g3.json"), "third");
         let error = check(state, &other).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);

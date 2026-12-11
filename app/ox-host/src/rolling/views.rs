@@ -297,16 +297,19 @@ impl Views {
         let tracking = pool.tracking();
         use Server::*;
         match &mut frame {
-            Opened { scope, thread, .. } => {
+            Opened { id, scope, thread } => {
                 let owner = if remote {
                     Slot::Secondary
                 } else {
                     Slot::Primary
                 };
                 if tracking && pool.owners.bind(scope, "native", thread, owner)? != owner {
-                    return Err(io::Error::other(
-                        "Two host generations reported the same conversation",
-                    ));
+                    // The client keeps its connection; this request failed.
+                    return Ok(Some(Error {
+                        id: Some(std::mem::take(id)),
+                        message: "Two host releases reported the same conversation. Try again."
+                            .into(),
+                    }));
                 }
                 self.sources.insert((scope.clone(), thread.clone()), side);
             }
@@ -403,7 +406,6 @@ impl Views {
                         | Change::TimelineState { thread, .. }
                         | Change::Retired { thread }
                         | Change::Notification { thread, .. } => Some(thread),
-                        Change::Session { session } => Some(&session.id),
                         Change::State { .. }
                             if *self.details.entry(scope.clone()).or_insert(side) != side =>
                         {
@@ -436,6 +438,8 @@ impl Views {
                                 std::mem::take(sessions);
                             *sessions = self.sessions(scope);
                         }
+                        // Both engines list a journal both can read. Each engine's row is
+                        // kept, and the client gets the row the merged list shows.
                         Change::Session { session } => {
                             let rows =
                                 &mut self.rows[side].entry(scope.clone()).or_default().sessions;
@@ -443,6 +447,13 @@ impl Views {
                                 *row = session.clone();
                             } else {
                                 rows.push(session.clone());
+                            }
+                            if let Some(shown) = self
+                                .sessions(scope)
+                                .into_iter()
+                                .find(|r| r.id == session.id)
+                            {
+                                *session = shown;
                             }
                         }
                         Change::Asks { asks } => {

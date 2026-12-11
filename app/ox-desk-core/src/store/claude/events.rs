@@ -1619,16 +1619,17 @@ mod tests {
         assert!(!s.claude().sessions.contains_key(&a));
     }
     /// Claude Code killed during a session's first turn can leave a journal without
-    /// the prompt. Nothing can resume it, so the next send starts it again under the
-    /// same ID, with the empty journal set aside.
+    /// the prompt, which nothing can resume. Such a conversation is found only when
+    /// no process holds it, and its journal is never touched.
     #[test]
-    fn a_send_restarts_a_session_killed_before_its_first_prompt_was_saved() {
+    fn a_session_killed_before_its_first_prompt_was_saved_is_found_and_left_alone() {
         let (mut s, a, _b) = fixture();
         let home = tempfile::tempdir().unwrap();
         let journals = home.path().join("projects/-fixture");
         std::fs::create_dir_all(&journals).unwrap();
         let journal = journals.join(format!("{A}.jsonl"));
-        std::fs::write(&journal, "{\"type\":\"api-request-route\"}\n").unwrap();
+        let stub = "{\"type\":\"api-request-route\"}\n";
+        std::fs::write(&journal, stub).unwrap();
         let old = &s.claude().launcher;
         let launcher = Launcher {
             ox: old.ox.clone(),
@@ -1643,35 +1644,36 @@ mod tests {
             stock_clients: None,
         };
         s.claude_mut().launcher = Arc::new(launcher);
-        let (tx, rx) = std::sync::mpsc::channel();
-        let tx = std::sync::Mutex::new(tx);
-        s.claude_mut().deliver = Arc::new(move |event| {
-            let _ = tx.lock().unwrap().send(event);
-        });
         s.state = Connection::Ready;
+        assert!(!s.claude_unstarted(&a), "OX's own process still holds it");
         s.claude_mut().sessions.remove(&a);
         s.mark_ended(&a);
+        assert!(!s.claude_unstarted(&a), "the catalog lists it");
         // The catalog lists only sessions whose journal has a conversation.
         s.catalog.remove(&a);
-        s.edit(Some(&a), "again".into());
-        s.submit(Some(&a)).unwrap();
-        let process = &s.claude().sessions[&a];
-        assert!(process.started_new, "a new session under the same ID");
-        assert_eq!(process.first.as_ref().map(|f| f.1.as_str()), Some("again"));
-        assert!(!journal.exists());
-        assert!(journals.join(format!("{A}.jsonl.unstarted")).exists());
-        // The fixture has no Claude Code: the message returns to the composer.
-        let event = rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
-        s.apply(event);
-        assert_eq!(s.draft(Some(&a)), "again");
+        assert!(s.claude_unstarted(&a));
+        s.mark_unstarted(&a);
+        assert_eq!(s.transcript(&a).unwrap().error.as_deref(), Some(UNSTARTED));
+        assert_eq!(std::fs::read_to_string(&journal).unwrap(), stub);
 
-        // A journal with a conversation resumes as usual, never restarts.
+        // A terminal client that registered the session holds it.
+        let sessions = home.path().join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::write(
+            sessions.join("1.json"),
+            serde_json::json!({"pid": std::process::id(), "sessionId": A, "entrypoint": "cli"})
+                .to_string(),
+        )
+        .unwrap();
+        assert!(!s.claude_unstarted(&a));
+        std::fs::remove_dir_all(&sessions).unwrap();
+
+        // A journal with a conversation resumes as usual.
         std::fs::write(
             &journal,
             "{\"type\":\"user\",\"message\":{\"content\":\"hi\"}}\n",
         )
         .unwrap();
-        s.mark_ended(&a);
         assert!(!s.claude_unstarted(&a));
     }
     #[test]

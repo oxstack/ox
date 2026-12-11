@@ -79,6 +79,13 @@ impl Owned {
                 }
             }
         }
+        // A YOLO request the retired engine was asking: the next start declines it
+        // with the primary's own, so its parent learns why.
+        for origin in other.asking {
+            if !self.asking.contains(&origin) {
+                self.asking.push(origin);
+            }
+        }
         for outcome in other.outcomes {
             if !self.outcomes.contains(&outcome) {
                 self.outcomes.push(outcome);

@@ -101,6 +101,16 @@ impl Subscription {
             Self::Catalog => Client::WatchCatalog,
         }
     }
+    fn primary_only(&self) -> bool {
+        matches!(self, Self::Scope(Some(scope), _) if primary_only(scope))
+    }
+}
+
+/// OpenCode keeps one controller per project partition, shared by both engines'
+/// host ID, so its routes stay with the primary during an update: the second
+/// engine never opens one, and has no OpenCode state to hand over.
+fn primary_only(scope: &Scope) -> bool {
+    scope.route.runtime == ox_desk_core::runtime::Runtime::OpenCode
 }
 
 enum Mode {
@@ -332,8 +342,10 @@ impl Connection {
             write_frame(&mut remote, &Client::Surface { surface })?;
         }
         if let Some(sub) = &self.subscription {
-            self.views.subscribe(true);
-            write_frame(&mut remote, &sub.frame())?;
+            self.views.subscribe(!sub.primary_only());
+            if !sub.primary_only() {
+                write_frame(&mut remote, &sub.frame())?;
+            }
             write_frame(&mut self.streams.local, &sub.frame())?;
         }
         if let Some(old) = self.streams.remote.replace(remote) {
@@ -614,6 +626,11 @@ pub(super) fn route(
             views.subscribe(connected);
             return Ok(either);
         }
+        Client::Subscribe { scope, after, .. } if scope.as_ref().is_some_and(primary_only) => {
+            views.subscribe(false);
+            *after = None;
+            return Ok(Route::Local);
+        }
         Client::Subscribe {
             scope,
             after,
@@ -815,10 +832,17 @@ fn destination(
     id: &str,
     approval: Option<&str>,
 ) -> io::Result<Slot> {
+    if primary_only(scope) {
+        return Ok(Slot::Primary);
+    }
     if must_pin(action) && crate::action_journal::Journal::exists(&pool.state, scope, id)? {
         return pool.owners.bind(scope, "request", id, Slot::Primary);
     }
-    let preferred = match ownership::target(action) {
+    let target = ownership::target(action);
+    // Only where new work starts can change between a request and its retry; a
+    // conversation's or an approval's owner is already recorded.
+    let pin = must_pin(action) && matches!(target, Target::Draft | Target::Scope);
+    let preferred = match target {
         Target::Draft => new,
         // The engine whose scope detail the client holds; see `route`.
         Target::Scope => new,
@@ -848,7 +872,7 @@ fn destination(
             _ => Slot::Primary,
         },
     };
-    if must_pin(action) {
+    if pin {
         pool.owners.bind(scope, "request", id, preferred)
     } else {
         Ok(preferred)
