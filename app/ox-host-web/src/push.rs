@@ -933,6 +933,16 @@ fn notices_native<F>(
 where
     F: FnMut(&Scope) -> bool,
 {
+    // Fast path for the ~99% of global subscription deltas that carry only
+    // streaming transcript/item/state updates (no `asks` or `notification`
+    // changes): advance the replay cursor from the frame header without
+    // deserializing potentially multi-MB `changes` arrays or allocating `Scope`.
+    if let Some(c) = fast_non_alert_delta_cursor(bytes) {
+        if cursor.is_some_and(|old| old.epoch == c.epoch && old.seq >= c.seq) {
+            return Ok((None, Vec::new()));
+        }
+        return Ok((Some(c), Vec::new()));
+    }
     let frame: NoticeFrame = serde_json::from_slice(bytes)?;
     let Some(c) = frame.cursor else {
         if frame.kind == "error" {
@@ -1045,6 +1055,48 @@ struct NoticeChange {
     goal_reached: bool,
     #[serde(default)]
     asks: Vec<NoticeAsk>,
+}
+
+/// Extract `cursor` from a standard host `Server::Delta` frame when the raw
+/// payload cannot contain any `asks` or `notification` change.
+///
+/// Any frame that mentions `"asks"` or `"notification"` (even inside user text)
+/// or uses a non-canonical field order falls back to full `NoticeFrame` parsing
+/// so there are zero false negatives.
+fn fast_non_alert_delta_cursor(bytes: &[u8]) -> Option<Cursor> {
+    const PREFIX: &[u8] = br#"{"type":"delta","cursor":{"#;
+    if !bytes.starts_with(PREFIX) || bytes.last() != Some(&b'}') {
+        return None;
+    }
+    let cursor_start = PREFIX.len() - 1;
+    let search_end = bytes.len().min(cursor_start + 256);
+    let cursor_rel_end = bytes[cursor_start..search_end]
+        .iter()
+        .position(|&b| b == b'}')?;
+    let cursor_end = cursor_start + cursor_rel_end;
+    let rest = &bytes[cursor_end + 1..];
+    if !rest.starts_with(br#","scope":{"#) {
+        return None;
+    }
+    if contains_bytes(rest, b"asks") || contains_bytes(rest, b"notification") {
+        return None;
+    }
+    serde_json::from_slice::<Cursor>(&bytes[cursor_start..=cursor_end]).ok()
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    let Some((&first, tail)) = needle.split_first() else {
+        return true;
+    };
+    let mut rest = haystack;
+    while let Some(pos) = rest.iter().position(|&b| b == first) {
+        let after = &rest[pos + 1..];
+        if after.starts_with(tail) {
+            return true;
+        }
+        rest = after;
+    }
+    false
 }
 
 #[cfg(test)]

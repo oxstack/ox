@@ -25,7 +25,14 @@ use std::{
 };
 use uuid::Uuid;
 
+/// Poll interval when the SSE event stream is unavailable (fallback mode) and
+/// minimum coalescing gap between consecutive SSE-dirty refreshes of one session.
 const ACTIVE_REFRESH: Duration = Duration::from_millis(250);
+/// Slow safety reconcile interval while the SSE event stream is connected:
+/// streaming text arrives via `Event::StreamText` and non-text state changes
+/// (tool updates, permissions, questions, session idle) trigger immediate dirty
+/// refreshes instead of unconditional 4 Hz full-history HTTP polling.
+const SSE_RECONCILE_REFRESH: Duration = Duration::from_secs(2);
 const DISPLAY_REFRESH: Duration = Duration::from_millis(50);
 
 pub(super) fn open(
@@ -70,6 +77,8 @@ pub(super) fn open(
                 owner,
                 active: HashSet::new(),
                 cached: HashMap::new(),
+                pending_dirty: HashSet::new(),
+                last_refreshed: HashMap::new(),
                 observer: Observer::default(),
                 deliver: &deliver,
             };
@@ -102,6 +111,8 @@ struct Worker<'a> {
     owner: Owner,
     active: HashSet<Uuid>,
     cached: HashMap<Uuid, Cached>,
+    pending_dirty: HashSet<Uuid>,
+    last_refreshed: HashMap<Uuid, Instant>,
     observer: Observer,
     deliver: &'a dyn Fn(Event),
 }
@@ -144,16 +155,23 @@ impl Worker<'_> {
             }
             if !self.active.is_empty() && Instant::now() >= next_display {
                 if self.refresh_observations()? {
-                    next_refresh = Instant::now() + ACTIVE_REFRESH;
+                    next_refresh = Instant::now() + self.refresh_interval();
                 }
                 next_display = Instant::now() + DISPLAY_REFRESH;
             }
             if !self.active.is_empty() && Instant::now() >= next_refresh {
+                let interval = self.refresh_interval();
                 let active: Vec<_> = self.active.iter().copied().collect();
                 for id in active {
-                    self.refresh(id, false)?;
+                    if self
+                        .last_refreshed
+                        .get(&id)
+                        .is_none_or(|last| last.elapsed() >= interval)
+                    {
+                        self.refresh(id, false)?;
+                    }
                 }
-                next_refresh = Instant::now() + ACTIVE_REFRESH;
+                next_refresh = Instant::now() + self.refresh_interval();
             }
         }
         Ok(())
@@ -324,10 +342,20 @@ impl Worker<'_> {
                 }
                 self.active.remove(&id);
                 self.cached.remove(&id);
+                self.pending_dirty.remove(&id);
+                self.last_refreshed.remove(&id);
                 self.runtime.close(id);
             }
         }
         Ok(None)
+    }
+
+    fn refresh_interval(&self) -> Duration {
+        if self.observer.is_connected() {
+            SSE_RECONCILE_REFRESH
+        } else {
+            ACTIVE_REFRESH
+        }
     }
 
     fn refresh_observations(&mut self) -> Result<bool, Error> {
@@ -340,10 +368,28 @@ impl Worker<'_> {
             (self.deliver)(Event::StreamLost);
         }
         self.observer.connect(&self.runtime, &self.owner);
+        let dirty = self
+            .observer
+            .take_dirty(&self.runtime, &self.owner, &self.active);
+        self.pending_dirty.extend(dirty);
+        self.pending_dirty.retain(|id| self.active.contains(id));
         let missing = self
             .observer
             .unknown_parts(|id, part| known_part(&self.cached, id, part));
         for id in missing {
+            self.refresh(id, false)?;
+        }
+        let due_dirty: Vec<_> = self
+            .pending_dirty
+            .iter()
+            .copied()
+            .filter(|id| {
+                self.last_refreshed
+                    .get(id)
+                    .is_none_or(|last| last.elapsed() >= ACTIVE_REFRESH)
+            })
+            .collect();
+        for id in due_dirty {
             self.refresh(id, false)?;
         }
         self.observer.flush(
@@ -394,6 +440,8 @@ impl Worker<'_> {
 
     fn refresh(&mut self, id: Uuid, older: bool) -> Result<(), Error> {
         let mut snapshot = self.runtime.read(&self.owner, id)?;
+        self.last_refreshed.insert(id, Instant::now());
+        self.pending_dirty.remove(&id);
         if snapshot
             .receipt
             .is_some_and(|receipt| in_progress(receipt.phase))
@@ -403,6 +451,18 @@ impl Worker<'_> {
             self.active.remove(&id);
         }
         let mut before = snapshot.before.take();
+        if !older
+            && let Some(cached) = self.cached.get(&id)
+            && tail_matches_cached(
+                &snapshot.session,
+                &snapshot.transcript,
+                &snapshot.asks,
+                before.as_deref(),
+                cached,
+            )
+        {
+            return Ok(());
+        }
         if let Some(cached) = self.cached.get(&id) {
             before = extend_history(&mut snapshot.transcript, before, cached);
         }
@@ -479,4 +539,176 @@ fn extend_history(
         return cached.before.clone();
     }
     before
+}
+
+/// Fast-path equality check before splicing older cached history and running
+/// `rebuild_reviews`: when the recent tail page, session metadata, asks, and
+/// non-derived detail keys all match `cached`, splicing older items would
+/// produce an identical timeline, so skip cloning older pages altogether.
+fn tail_matches_cached(
+    session: &SessionView,
+    tail: &Timeline,
+    asks: &[AskView],
+    tail_before: Option<&str>,
+    cached: &Cached,
+) -> bool {
+    if cached.session != *session || cached.asks != asks {
+        return false;
+    }
+    let (start_index, effective_before) = match tail.items.first() {
+        Some(first) => {
+            let Some(index) = cached
+                .timeline
+                .items
+                .iter()
+                .position(|item| item.id == first.id && item.turn == first.turn)
+            else {
+                return false;
+            };
+            (index, cached.before.as_deref())
+        }
+        None => (0, tail_before),
+    };
+    if cached.before.as_deref() != effective_before {
+        return false;
+    }
+    if cached.timeline.items.len() - start_index != tail.items.len()
+        || cached.timeline.items[start_index..] != tail.items[..]
+    {
+        return false;
+    }
+    detail_matches_ignoring_derived(
+        &cached.timeline.detail,
+        &tail.detail,
+        effective_before.is_some(),
+    )
+}
+
+fn detail_matches_ignoring_derived(
+    cached: &serde_json::Value,
+    tail: &serde_json::Value,
+    has_older: bool,
+) -> bool {
+    let (Some(cached_obj), Some(tail_obj)) = (cached.as_object(), tail.as_object()) else {
+        return cached == tail;
+    };
+    if cached_obj.get("older").and_then(serde_json::Value::as_bool) != Some(has_older) {
+        return false;
+    }
+    for (key, value) in cached_obj {
+        if key == "reviews" || key == "older" {
+            continue;
+        }
+        if tail_obj.get(key) != Some(value) {
+            return false;
+        }
+    }
+    for (key, value) in tail_obj {
+        if key == "reviews" || key == "older" {
+            continue;
+        }
+        if cached_obj.get(key) != Some(value) {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ox_desk_core::host_protocol::TimelineItem;
+    use serde_json::json;
+
+    fn item(turn: &str, id: &str, text: &str) -> TimelineItem {
+        TimelineItem {
+            id: id.into(),
+            turn: turn.into(),
+            role: "assistant".into(),
+            text: text.into(),
+            detail: json!({}),
+            revision: 1,
+        }
+    }
+
+    fn session(status: &str) -> SessionView {
+        SessionView {
+            id: "s1".into(),
+            title: "T".into(),
+            parent: None,
+            status: status.into(),
+            updated_at: 0,
+            capabilities: Vec::new(),
+            detail: json!({}),
+        }
+    }
+
+    #[test]
+    fn unchanged_tail_matches_cached_with_older_prefix_and_ignores_derived_reviews() {
+        let cached = Cached {
+            session: session("running"),
+            timeline: Timeline {
+                items: vec![
+                    item("t1", "old_1", "older page"),
+                    item("t2", "recent_1", "hello"),
+                    item("t2", "recent_2", "world"),
+                ],
+                detail: json!({
+                    "active": "t2",
+                    "older": true,
+                    "reviews": {"files": [{"path": "from_old_page.rs"}]}
+                }),
+                hidden: 0,
+                synced: Default::default(),
+            },
+            asks: Vec::new(),
+            before: Some("cursor_older".into()),
+        };
+        let tail = Timeline {
+            items: vec![
+                item("t2", "recent_1", "hello"),
+                item("t2", "recent_2", "world"),
+            ],
+            detail: json!({
+                "active": "t2",
+                "reviews": {"files": []}
+            }),
+            hidden: 0,
+            synced: Default::default(),
+        };
+        assert!(tail_matches_cached(
+            &session("running"),
+            &tail,
+            &[],
+            Some("cursor_recent"),
+            &cached
+        ));
+
+        // Changing a tail item, session status, or non-derived detail key invalidates the fast path.
+        let mut changed_tail = tail.clone();
+        changed_tail.items[1].text = "world!".into();
+        assert!(!tail_matches_cached(
+            &session("running"),
+            &changed_tail,
+            &[],
+            Some("cursor_recent"),
+            &cached
+        ));
+        assert!(!tail_matches_cached(
+            &session("idle"),
+            &tail,
+            &[],
+            Some("cursor_recent"),
+            &cached
+        ));
+        let mut changed_detail = tail;
+        changed_detail.detail["active"] = json!(null);
+        assert!(!tail_matches_cached(
+            &session("running"),
+            &changed_detail,
+            &[],
+            Some("cursor_recent"),
+            &cached
+        ));
+    }
 }
