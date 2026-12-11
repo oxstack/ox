@@ -35,6 +35,12 @@ impl Draft {
             .any(|image| matches!(image, crate::mentions::ImageInput::Clipboard(..)))
     }
 
+    pub(super) fn has_unsent_or_pending(&self) -> bool {
+        !self.text.is_empty()
+            || !self.images.is_empty()
+            || matches!(self.delivery, InputDelivery::Waiting)
+    }
+
     pub(super) fn with_input(text: String, images: Vec<crate::mentions::ImageInput>) -> Self {
         Self {
             text,

@@ -491,6 +491,30 @@ impl Store {
     pub fn asks(&self) -> &[Ask] {
         &self.asks
     }
+    /// Whether this scope currently holds live work, pending requests, or
+    /// unsent local drafts that should keep its desktop pane pinned rather
+    /// than hibernated in the background.
+    pub fn has_pinned_activity(&self) -> bool {
+        !self.asks.is_empty()
+            || self.opening_thread()
+            || !self.pending.is_empty()
+            || self.remote().is_some_and(replica::Remote::has_pending)
+            || self.queued_open.is_some()
+            || !self.moving_threads.is_empty()
+            || !self.resume_sends.is_empty()
+            || !self.restored_drafts.is_empty()
+            || self
+                .drafts
+                .values()
+                .any(compose::Draft::has_unsent_or_pending)
+            || self.transcripts.values().any(|t| t.active_turn().is_some())
+            || self.catalog.rows.iter().any(|row| {
+                row.status
+                    .as_ref()
+                    .and_then(|status| status.label())
+                    .is_some_and(|label| matches!(label, "Running" | "Needs you"))
+            })
+    }
     /// What an ask would do, beyond its own detail: the diff of the file changes
     /// it applies, or the command of the item it names when the detail lacks it.
     /// The item comes from the thread's transcript; a replica that was not sent the

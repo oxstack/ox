@@ -142,6 +142,15 @@ pub fn row(view: &SessionView) -> Option<ThreadRow> {
         .unwrap_or_default();
     Some(row)
 }
+impl Remote {
+    pub(super) fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+            || !self.sending.is_empty()
+            || !self.answering_asks.is_empty()
+            || !self.unconfirmed.is_empty()
+    }
+}
+
 impl Store {
     pub fn remote_client(
         profile: Profile,

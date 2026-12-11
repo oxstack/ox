@@ -97,6 +97,33 @@ pub(super) fn editor_evictions(
     *order = next;
     evicted
 }
+
+/// Choose idle background pane indices to hibernate:
+/// - always keep `active` and any pane for which `keep(idx)` returns true
+///   (e.g. unsent draft, live turn, pending approval, inline terminal, connecting)
+/// - hibernate oldest evictable panes until at most `max_idle` evictable panes remain
+pub(super) fn pane_hibernations(
+    order: &mut VecDeque<usize>,
+    active: usize,
+    max_idle: usize,
+    mut keep: impl FnMut(usize) -> bool,
+) -> Vec<usize> {
+    let mut hibernated = Vec::new();
+    let mut kept_idle = 0usize;
+    let mut next = VecDeque::with_capacity(order.len());
+    while let Some(idx) = order.pop_front() {
+        if idx == active || keep(idx) {
+            next.push_back(idx);
+        } else if kept_idle < max_idle {
+            kept_idle += 1;
+            next.push_back(idx);
+        } else {
+            hibernated.push(idx);
+        }
+    }
+    *order = next;
+    hibernated
+}
 const RETRY_DELAYS: [Duration; 3] = [
     Duration::from_secs(1),
     Duration::from_secs(3),
@@ -382,6 +409,9 @@ pub struct Workbench {
     pending_new: bool,
     pending_error_report: Option<String>,
     pending_selection: Option<(ox_desk_core::store::ThreadRow, bool)>,
+    /// Selected thread remembered when this background pane hibernates, so
+    /// switching back to the pane directly restores the conversation shown before.
+    hibernated_selection: Option<ox_desk_core::store::ThreadRow>,
     pending_row_action: Option<(String, DeferredRowAction)>,
     saved_drafts: Option<drafts::Saved>,
     draft_save: Option<Task<()>>,
@@ -619,6 +649,7 @@ impl Workbench {
             pending_new: false,
             pending_error_report: None,
             pending_selection: None,
+            hibernated_selection: None,
             pending_row_action: None,
             saved_drafts,
             draft_save: None,
@@ -1207,6 +1238,7 @@ impl Workbench {
     }
 
     pub(super) fn start_project_draft(&mut self, cx: &mut Context<Self>) {
+        self.hibernated_selection = None;
         self.pending_error_report = None;
         self.pending_selection = None;
         self.focus_editor_for = Some(None);
@@ -1229,6 +1261,7 @@ impl Workbench {
     ) {
         self.pending_new = false;
         self.pending_error_report = None;
+        self.hibernated_selection = None;
         if self
             .store
             .as_ref()
@@ -1555,6 +1588,71 @@ impl Workbench {
         }
     }
 
+    /// Whether this background pane is safe to hibernate (disconnect its
+    /// host subscription and drop cached views/editors) without losing drafts,
+    /// active turns, approvals, terminals, or in-flight actions.
+    pub(super) fn can_hibernate(&self, cx: &App) -> bool {
+        if self.front
+            || self.connecting
+            || self.awaiting_login
+            || self.pending_new
+            || self.pending_selection.is_some()
+            || self.pending_row_action.is_some()
+            || self.pending_draft.is_some()
+            || self.pending_command.is_some()
+            || self.pending_local_command.is_some()
+            || self.pending_error_report.is_some()
+            || self.handoff_pending.is_some()
+            || self.draft_save.is_some()
+            || !self.image_work.is_empty()
+            || !self.inline_terminals.is_empty()
+            || self.browser_preview.is_some()
+        {
+            return false;
+        }
+        let Some(store) = self.store.as_ref() else {
+            return false;
+        };
+        if store.has_pinned_activity() {
+            return false;
+        }
+        self.editors
+            .values()
+            .all(|editor| editor.read(cx).value().is_empty())
+    }
+
+    /// Hibernate an idle background pane: close its host subscription and
+    /// release cached transcript views and empty editors while preserving the
+    /// pane slot and last selected thread for seamless reconnect on return.
+    pub(super) fn hibernate(&mut self, cx: &mut Context<Self>) {
+        if !self.can_hibernate(cx) {
+            return;
+        }
+        self.hibernated_selection = self.store.as_ref().and_then(|store| {
+            let selected = store.selected()?;
+            store.catalog_row(selected).cloned()
+        });
+        self.store = None;
+        self._pump = Task::ready(());
+        self.retry_timer = None;
+        self.mention_task = None;
+        self.launch_error = None;
+        self.launch_notice = None;
+        self.transcript_views.clear();
+        self.transcript_view_order.clear();
+        self.editors.clear();
+        self.editor_order.clear();
+        self.file_size_cache.clear();
+        self.file_preview = None;
+        self.answer_fields.clear();
+        self.runner = None;
+        self.fire = None;
+        self.finale = None;
+        self.finale_watch = None;
+        self.runner_play = None;
+        cx.notify();
+    }
+
     pub(super) fn set_front_in(
         &mut self,
         front: bool,
@@ -1574,6 +1672,12 @@ impl Workbench {
             store.set_front(front);
         }
         if front && self.store.is_none() && !self.connecting {
+            if let Some(row) = self.hibernated_selection.take()
+                && self.pending_selection.is_none()
+                && !self.pending_new
+            {
+                self.pending_selection = Some((row, false));
+            }
             self.reconnect(window, cx);
         }
         if front {
