@@ -3602,22 +3602,49 @@ impl Engine {
 
     /// Whether a host that has already chosen its successor may exec it now.
     ///
-    /// Only work that this process would destroy keeps it alive: a turn that is
-    /// actually running, a worker with a preparing forwarded job, and a live
-    /// terminal. A held approval, a pending send or a parked worker session is
-    /// state, not work: it lives in the ledger and the next send reopens it. A
-    /// drain that also waited for those never came, so an update that had
-    /// already staged stayed unapplied and every agent on the host sat parked
-    /// until someone spoke to it by hand.
+    /// Only work this process would destroy keeps it alive: a turn that is
+    /// running, a send the runtime accepted but has not started (`has_pending_turn`
+    /// covers that window and the ledger does not carry its prompt text), a
+    /// worker with a preparing forwarded job, and a live terminal.
+    ///
+    /// A parked session row and a held approval are state, not work: the ledger
+    /// keeps them and the next send reopens them. Waiting for those never ended,
+    /// so a staged update stayed unapplied and every agent on the host sat
+    /// parked until someone spoke to it by hand, which is the restart this
+    /// replaces.
     fn settled_for_replacement(&self) -> bool {
-        self.running_turns() == 0 && self.terminals.active_count() == 0
+        self.running_turns() == 0 && self.pending_sends() == 0 && self.terminals.active_count() == 0
     }
 
-    /// How long a forced replacement lets running work finish. A turn gets the
-    /// normal drain bound: ending it mid-flight is what reported every agent as
-    /// interrupted and left the work with nobody to carry it on.
+    /// Sends a runtime accepted but has not started, per connected scope.
+    fn pending_sends(&self) -> usize {
+        self.running
+            .values()
+            .filter(|live| {
+                !matches!(
+                    live.store.state(),
+                    Connection::Closed(_) | Connection::SignInRequired
+                )
+            })
+            .map(|live| usize::from(live.store.has_pending_turn()))
+            .sum()
+    }
+
+    /// How long a forced replacement waits for work that is already running.
+    ///
+    /// This is not a new bound. `control::DEFAULT_BOUND` is the same ten minutes
+    /// `ox host restart` writes and every idle drain already honours, so it is
+    /// the wait the product already promises a running turn. The old 30 second
+    /// grace here was shorter than a single model reply, which is why an update
+    /// that arrived mid-turn cut the turn off, recorded it interrupted, and left
+    /// the agent with nothing running. With no running turn the update still
+    /// takes the same 30 seconds.
+    ///
+    /// The bound is a ceiling, not a delay: `settled_for_replacement` ends the
+    /// drain as soon as the turn finishes or starts, and an accepted send that
+    /// has not become a turn needs the same room to become one.
     fn forced_grace(&self) -> Duration {
-        if self.running_turns() > 0 {
+        if self.running_turns() > 0 || self.pending_sends() > 0 {
             crate::control::DEFAULT_BOUND
         } else {
             Duration::from_secs(30)
@@ -6877,6 +6904,7 @@ mod tests {
             let (live, _) = live(&scope, vec![parked], &[], vec![ask]);
             engine.running.insert(scope.clone(), live);
             assert!(engine.work_blockers().is_some(), "the host is not idle");
+            assert_eq!(engine.pending_sends(), 0);
             assert!(engine.settled_for_replacement(), "nothing is running");
             tx.send(Message::Replace("/unused".into(), None)).unwrap();
             engine.serve(rx).unwrap();
@@ -6885,6 +6913,65 @@ mod tests {
                 crate::handover::peek(root.path()).unwrap().reason,
                 "upgrade"
             );
+        }
+
+        /// A send the runtime accepted but has not started is the one kind of
+        /// state the successor cannot recover: the ledger keeps session rows and
+        /// approval tokens, not the draft text or its images. The forced path
+        /// must wait for it instead of dropping the prompt.
+        #[test]
+        fn an_accepted_send_that_has_not_started_holds_a_forced_update() {
+            let root = tempfile::tempdir().unwrap();
+            let (tx, _rx) = std::sync::mpsc::sync_channel(8);
+            let mut engine = Engine::open(config(root.path()), root.path(), tx).unwrap();
+            let (scope, _) = scopes(root.path());
+            let link =
+                codex::Link::from_command(std::process::Command::new("/bin/cat"), |_| {}).unwrap();
+            let mut store = Store::open(
+                Profile {
+                    project: scope.project.clone(),
+                    route: scope.route.clone(),
+                    provider: "openai".into(),
+                },
+                link,
+            )
+            .unwrap();
+            store.use_preferences_in(engine.config.desktop.clone());
+            use ox_desk_core::codex::reply::Reply;
+            store.apply(LinkEvent::Frame(Frame::Reply {
+                id: RequestId::Number(1),
+                result: Ok(Reply::Acknowledged),
+            }));
+            store.apply(LinkEvent::Frame(Frame::Reply {
+                id: RequestId::Number(2),
+                result: Ok(Reply::Account(
+                    serde_json::from_value(json!({"account": {"type": "chatgpt"}})).unwrap(),
+                )),
+            }));
+            assert_eq!(store.state(), &Connection::Ready);
+            let (mut live, _) = live(
+                &scope,
+                vec![view(&scope, "lead", "idle", "normal")],
+                &[],
+                vec![],
+            );
+            live.store = store;
+            live.state = live.store.host_snapshot(&scope);
+            engine.running.insert(scope.clone(), live);
+            let live = engine.running.get_mut(&scope).unwrap();
+            // A new session opened by a send is the same window: the host
+            // accepted the prompt and the runtime has not started the turn.
+            live.store.edit(None, "keep working".into());
+            live.store.submit(None).unwrap();
+            assert!(live.store.has_pending_turn(), "the send is in flight");
+            assert_eq!(engine.running_turns(), 0, "no turn has started yet");
+            assert_eq!(engine.pending_sends(), 1);
+            assert!(
+                !engine.settled_for_replacement(),
+                "an accepted send must not be discarded"
+            );
+            // The bound is a ceiling: the drain ends as soon as the send starts.
+            assert!(engine.forced_grace() >= crate::control::DEFAULT_BOUND);
         }
         fn view(scope: &Scope, id: &str, status: &str, access: &str) -> wire::SessionView {
             let row = ThreadRow {
