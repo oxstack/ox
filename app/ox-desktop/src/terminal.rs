@@ -19,6 +19,7 @@ use crate::{
 };
 use gpui::{prelude::FluentBuilder, *};
 use std::{
+    collections::VecDeque,
     path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
@@ -42,7 +43,8 @@ pub(crate) struct Panel {
     screen: Option<Arc<Mutex<pty::Screen>>>,
     viewport: pty::ViewportState,
     viewport_seq: u64,
-    find_seq: u64,
+    pending_finds: VecDeque<(String, bool)>,
+    find_running: bool,
     terminal: Option<pty::Terminal>,
     status: Option<String>,
     display: display::Display,
@@ -389,7 +391,8 @@ impl Panel {
             screen: None,
             viewport: pty::ViewportState::default(),
             viewport_seq: 0,
-            find_seq: 0,
+            pending_finds: VecDeque::new(),
+            find_running: false,
             terminal: None,
             status: None,
             display: display::Display::default(),
@@ -501,6 +504,8 @@ impl Panel {
                 self.screen = Some(screen.clone());
                 self.viewport = pty::ViewportState::default();
                 self.viewport_seq = 0;
+                self.pending_finds.clear();
+                self.find_running = false;
                 if focus {
                     self.focus.focus(window, cx);
                 }
@@ -565,26 +570,8 @@ impl Panel {
             match action {
                 DisplayAction::FindMatch(backwards) => {
                     if let Some(query) = self.display.query(cx) {
-                        self.find_seq = self.find_seq.wrapping_add(1);
-                        let seq = self.find_seq;
-                        let screen = Arc::clone(screen);
-                        let task = cx.background_spawn(async move {
-                            screen
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .find_history(&query, backwards)
-                                .unwrap_or(false)
-                        });
-                        cx.spawn(async move |view, cx| {
-                            let found = task.await;
-                            let _ = view.update(cx, |s, cx| {
-                                if s.find_seq == seq {
-                                    s.status = (!found).then(|| "No match in scrollback.".into());
-                                    cx.notify();
-                                }
-                            });
-                        })
-                        .detach();
+                        self.pending_finds.push_back((query.to_string(), backwards));
+                        self.start_next_find(cx);
                     }
                 }
                 DisplayAction::Prompt(backwards) => {
@@ -607,6 +594,50 @@ impl Panel {
             }
         }
         action.apply(&mut self.display, &self.focus, window, cx);
+    }
+
+    /// Run queued scrollback searches strictly one at a time in submission
+    /// order so background tasks cannot reorder `find_history` viewport and
+    /// search-cursor mutations.
+    fn start_next_find(&mut self, cx: &mut Context<Self>) {
+        if self.find_running {
+            return;
+        }
+        let Some(screen) = self.screen.as_ref().map(Arc::clone) else {
+            self.pending_finds.clear();
+            return;
+        };
+        let Some((query, backwards)) = self.pending_finds.pop_front() else {
+            return;
+        };
+        self.find_running = true;
+        let task_screen = Arc::clone(&screen);
+        let task = cx.background_spawn(async move {
+            task_screen
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .find_history(&query, backwards)
+                .unwrap_or(false)
+        });
+        cx.spawn(async move |view, cx| {
+            let found = task.await;
+            let _ = view.update(cx, |s, cx| {
+                if !s
+                    .screen
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, &screen))
+                {
+                    return;
+                }
+                s.find_running = false;
+                if s.pending_finds.is_empty() {
+                    s.status = (!found).then(|| "No match in scrollback.".into());
+                }
+                cx.notify();
+                s.start_next_find(cx);
+            });
+        })
+        .detach();
     }
 
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
