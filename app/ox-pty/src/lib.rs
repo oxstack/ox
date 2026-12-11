@@ -748,6 +748,7 @@ fn pump(
 ) -> io::Result<bool> {
     let mut pending = VecDeque::<u8>::new();
     let mut buffer = [0; 16384];
+    let mut overflow = [0; 16384];
     let mut batch = Vec::<u8>::new();
     let (mut size, mut last_echo) = {
         let view = screen.lock().unwrap();
@@ -809,6 +810,9 @@ fn pump(
             }
             return Err(e);
         }
+        if ready == 0 && batch.capacity() > 0 {
+            batch = Vec::new();
+        }
         if observe_echo {
             let should_check = ready == 0
                 || fds[0].revents & libc::POLLIN == 0
@@ -850,25 +854,29 @@ fn pump(
         if fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
             batch.clear();
             let mut total = 0usize;
-            let mut first_len = 0usize;
             let mut read_err: Option<io::Error> = None;
             loop {
-                if total > 0 && batch.is_empty() {
-                    batch.reserve((first_len * 2).min(READ_BATCH_LIMIT));
-                    batch.extend_from_slice(&buffer[..first_len]);
-                }
-                match master.read(&mut buffer) {
+                let result = if batch.is_empty() && total < buffer.len() {
+                    master.read(&mut buffer[total..])
+                } else {
+                    master.read(&mut overflow)
+                };
+                match result {
                     Ok(0) => {
                         slave_open = false;
                         break;
                     }
                     Ok(n) => {
-                        if total == 0 {
-                            first_len = n;
+                        if batch.is_empty() && total < buffer.len() {
+                            total += n;
                         } else {
-                            batch.extend_from_slice(&buffer[..n]);
+                            if batch.is_empty() {
+                                batch.reserve((total + n).clamp(64 * 1024, READ_BATCH_LIMIT));
+                                batch.extend_from_slice(&buffer[..total]);
+                            }
+                            batch.extend_from_slice(&overflow[..n]);
+                            total += n;
                         }
-                        total += n;
                         if total >= READ_BATCH_LIMIT {
                             break;
                         }
@@ -892,7 +900,7 @@ fn pump(
             if total > 0 {
                 activity.touch();
                 let data = if batch.is_empty() {
-                    &buffer[..first_len]
+                    &buffer[..total]
                 } else {
                     &batch[..]
                 };
