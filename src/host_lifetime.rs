@@ -431,19 +431,34 @@ fn read_bounded_line(
 ) -> io::Result<bool> {
     buf.clear();
     loop {
-        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "The session host did not answer in time.",
-            ));
-        };
-        if remaining.is_zero() {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "The session host did not answer in time.",
-            ));
+        if reader.buffer().is_empty() {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "The session host did not answer in time.",
+                ));
+            };
+            if remaining.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "The session host did not answer in time.",
+                ));
+            }
+            // On macOS, `setsockopt(SO_RCVTIMEO)` on a Unix socket whose peer
+            // already wrote its reply and closed can return `EINVAL` even while
+            // unread reply bytes remain in the kernel receive buffer. Keep the
+            // earlier connect-time timeout and let `fill_buf` drain or see EOF.
+            if let Err(err) = reader.get_ref().set_read_timeout(Some(remaining))
+                && !matches!(
+                    err.kind(),
+                    io::ErrorKind::InvalidInput
+                        | io::ErrorKind::NotConnected
+                        | io::ErrorKind::ConnectionReset
+                )
+            {
+                return Err(err);
+            }
         }
-        reader.get_ref().set_read_timeout(Some(remaining))?;
         let available = match reader.fill_buf() {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -606,5 +621,18 @@ mod parent_lease_tests {
             "cumulative deadline must expire despite periodic frames"
         );
         chatter.join().unwrap();
+    }
+
+    #[test]
+    fn read_bounded_line_reads_reply_after_peer_closes() {
+        let (mut writer, reader) = UnixStream::pair().unwrap();
+        writeln!(writer, "{{\"type\":\"worker_reply\",\"ok\":true}}").unwrap();
+        drop(writer);
+        let mut reader = io::BufReader::new(reader);
+        let mut buf = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert!(read_bounded_line(&mut reader, &mut buf, deadline).unwrap());
+        assert_eq!(buf, br#"{"type":"worker_reply","ok":true}"#);
+        assert!(!read_bounded_line(&mut reader, &mut buf, deadline).unwrap());
     }
 }
