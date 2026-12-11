@@ -25,7 +25,7 @@
 //! the client.
 
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Mutex;
 
 /// How many times one request may be sent: the original plus two adaptations.
@@ -323,34 +323,70 @@ fn mentions_reasoning_shutdown(text: &str) -> bool {
     )
 }
 
+/// Maximum distinct `(vendor, model)` entries retained in `Memory`. Internal
+/// cache bound so a long-running gateway cannot accumulate unbounded entries
+/// across arbitrary model names; evicts oldest entries without rejecting requests.
+const MAX_MEMORY_ENTRIES: usize = 512;
+
+#[derive(Default)]
+struct MemoryState {
+    rules: BTreeMap<String, BTreeMap<String, BTreeSet<Action>>>,
+    order: VecDeque<(String, String)>,
+}
+
 /// Learned rules for this process, keyed by provider and upstream model.
 #[derive(Default)]
 pub struct Memory {
-    rules: Mutex<BTreeMap<(String, String), BTreeSet<Action>>>,
+    state: Mutex<MemoryState>,
 }
 
 impl Memory {
     /// Records a rule. Returns true only the first time this provider/model
     /// needs it, which is when the caller should explain the change.
     pub fn learn(&self, vendor: &str, model: &str, action: Action) -> bool {
-        self.rules
+        let mut state = self
+            .state
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .entry((vendor.to_owned(), model.to_owned()))
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let is_new_entry = !state
+            .rules
+            .get(vendor)
+            .is_some_and(|models| models.contains_key(model));
+        if is_new_entry {
+            while state.order.len() >= MAX_MEMORY_ENTRIES {
+                if let Some((old_vendor, old_model)) = state.order.pop_front()
+                    && let Some(models) = state.rules.get_mut(&old_vendor)
+                {
+                    models.remove(&old_model);
+                    if models.is_empty() {
+                        state.rules.remove(&old_vendor);
+                    }
+                }
+            }
+            state.order.push_back((vendor.to_owned(), model.to_owned()));
+        }
+        state
+            .rules
+            .entry(vendor.to_owned())
+            .or_default()
+            .entry(model.to_owned())
             .or_default()
             .insert(action)
     }
 
     /// Applies every rule learned for this provider/model so far.
     pub fn apply_known(&self, vendor: &str, model: &str, body: &mut Value) -> Vec<Action> {
-        let rules = self
-            .rules
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(&(vendor.to_owned(), model.to_owned()))
-            .cloned()
-            .unwrap_or_default();
-        rules
+        let actions: Vec<Action> = {
+            let state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(rules) = state.rules.get(vendor).and_then(|models| models.get(model)) else {
+                return Vec::new();
+            };
+            rules.iter().copied().collect()
+        };
+        actions
             .into_iter()
             .filter(|action| apply(*action, body))
             .collect()
@@ -582,5 +618,28 @@ mod tests {
         let mut other = json!({"reasoning": {"effort": "none"}});
         assert!(memory.apply_known("openrouter", "b", &mut other).is_empty());
         assert!(other.get("reasoning").is_some());
+    }
+
+    #[test]
+    fn memory_evicts_oldest_entries_above_internal_cap() {
+        let memory = Memory::default();
+        for i in 0..=MAX_MEMORY_ENTRIES {
+            assert!(memory.learn("openrouter", &format!("m-{i}"), Action::Drop("store")));
+        }
+        let mut oldest = json!({"store": true});
+        assert!(
+            memory
+                .apply_known("openrouter", "m-0", &mut oldest)
+                .is_empty()
+        );
+        let mut newest = json!({"store": true});
+        assert_eq!(
+            memory.apply_known(
+                "openrouter",
+                &format!("m-{MAX_MEMORY_ENTRIES}"),
+                &mut newest
+            ),
+            vec![Action::Drop("store")]
+        );
     }
 }
