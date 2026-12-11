@@ -19,7 +19,7 @@ use std::{
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::PathBuf,
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -54,8 +54,23 @@ struct CachedSnapshot {
     yolo_grant_projects: Vec<PathBuf>,
 }
 type OxMeta = (u64, u64, u64, i64, i64);
-type SnapshotCache = HashMap<(PathBuf, OsString), (OxMeta, RouteInputs, Instant, CachedSnapshot)>;
+type SnapshotKey = (PathBuf, OsString);
+type SnapshotCache = HashMap<SnapshotKey, (OxMeta, RouteInputs, Instant, CachedSnapshot)>;
+type SnapshotFlights = HashMap<SnapshotKey, Weak<Mutex<()>>>;
 static SNAPSHOT_CACHE: OnceLock<Mutex<SnapshotCache>> = OnceLock::new();
+static SNAPSHOT_FLIGHTS: OnceLock<Mutex<SnapshotFlights>> = OnceLock::new();
+
+fn snapshot_flight(key: &SnapshotKey) -> Arc<Mutex<()>> {
+    let flights = SNAPSHOT_FLIGHTS.get_or_init(Default::default);
+    let mut guard = flights.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(flight) = guard.get(key).and_then(Weak::upgrade) {
+        return flight;
+    }
+    guard.retain(|_, w| w.strong_count() > 0);
+    let flight = Arc::new(Mutex::new(()));
+    guard.insert(key.clone(), Arc::downgrade(&flight));
+    flight
+}
 
 fn ox_meta(ox: &std::path::Path) -> Option<OxMeta> {
     let m = std::fs::metadata(ox).ok()?;
@@ -156,7 +171,7 @@ impl RuntimeConfig {
         let Ok(f) = std::fs::File::open(self.desktop.join("workspace.json")) else {
             return vec![];
         };
-        let Ok(v) = serde_json::from_reader::<_, serde_json::Value>(f) else {
+        let Ok(v) = serde_json::from_reader::<_, serde_json::Value>(io::BufReader::new(f)) else {
             return vec![];
         };
         std::iter::once(&v)
@@ -285,47 +300,72 @@ impl RuntimeConfig {
     pub(crate) fn prepare(&self) -> io::Result<Prepared> {
         self.prepare_with_inputs(route_inputs, route_inputs)
     }
-    fn prepare_with_inputs(
+    /// `[workers] yolo_grant_projects` from `codeox.toml`. Because those grants
+    /// depend only on `codeox.toml` (tracked by `route_inputs()`), a cached
+    /// snapshot with matching helper metadata and route inputs remains valid
+    /// past `PREPARED_TTL`, avoiding `ox` spawns, catalog refreshes, and PATH
+    /// scans on project listing and editing.
+    pub(crate) fn yolo_grant_projects(&self) -> io::Result<Vec<PathBuf>> {
+        self.yolo_grant_projects_with_inputs(route_inputs, route_inputs)
+    }
+    fn yolo_grant_projects_with_inputs(
         &self,
         read_before: impl FnOnce() -> Option<RouteInputs>,
         read_after: impl FnOnce() -> Option<RouteInputs>,
-    ) -> io::Result<Prepared> {
+    ) -> io::Result<Vec<PathBuf>> {
+        let (snap, _) = self.cached_snapshot_with_inputs(true, read_before, read_after)?;
+        Ok(snap.yolo_grant_projects)
+    }
+    fn cached_snapshot_with_inputs(
+        &self,
+        allow_stale_if_inputs_match: bool,
+        read_before: impl FnOnce() -> Option<RouteInputs>,
+        read_after: impl FnOnce() -> Option<RouteInputs>,
+    ) -> io::Result<(CachedSnapshot, Option<RouteInputs>)> {
         let before = read_before();
         let meta = ox_meta(&self.ox);
-        let (s, inputs) = if let (Some(inputs), Some(meta)) = (before, meta) {
+        if let (Some(inputs), Some(meta)) = (before, meta) {
             let cache = SNAPSHOT_CACHE.get_or_init(Default::default);
-            let hit = {
-                let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            let key = (self.ox.clone(), self.path.clone());
+            let lookup = |guard: &SnapshotCache| {
                 guard
-                    .get(&(self.ox.clone(), self.path.clone()))
+                    .get(&key)
                     .filter(|(m, cached_inputs, at, _)| {
-                        *m == meta && *cached_inputs == inputs && at.elapsed() < PREPARED_TTL
+                        *m == meta
+                            && *cached_inputs == inputs
+                            && (allow_stale_if_inputs_match || at.elapsed() < PREPARED_TTL)
                     })
                     .map(|(_, _, _, snap)| snap.clone())
             };
-            if let Some(snap) = hit {
-                (snap, Some(inputs))
-            } else {
-                let fresh = ox::snapshot(&self.ox, &self.path).map_err(io::Error::other)?;
-                let after = read_after();
-                let alias_efforts = ox::model_efforts_from_snapshot(&fresh);
-                let snap = CachedSnapshot {
-                    models: fresh.models,
-                    alias_efforts,
-                    api_provider: fresh.api_provider,
-                    chatgpt_account: fresh.chatgpt_account.is_some(),
-                    claude_account: fresh.claude_account,
-                    yolo_grant_projects: fresh.yolo_grant_projects,
-                };
-                let stable = if before == after { after } else { None };
-                if let Some(stable_inputs) = stable {
-                    cache.lock().unwrap_or_else(|e| e.into_inner()).insert(
-                        (self.ox.clone(), self.path.clone()),
-                        (meta, stable_inputs, Instant::now(), snap.clone()),
-                    );
-                }
-                (snap, stable)
+            if let Some(snap) = lookup(&cache.lock().unwrap_or_else(|e| e.into_inner())) {
+                return Ok((snap, Some(inputs)));
             }
+            // Coalesce concurrent cold or expired refreshes for the same helper
+            // binary so bursts spawn one `ox` settings subprocess instead of N.
+            let flight = snapshot_flight(&key);
+            let _flight_guard = flight.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(snap) = lookup(&cache.lock().unwrap_or_else(|e| e.into_inner())) {
+                return Ok((snap, Some(inputs)));
+            }
+            let fresh = ox::snapshot(&self.ox, &self.path).map_err(io::Error::other)?;
+            let after = read_after();
+            let alias_efforts = ox::model_efforts_from_snapshot(&fresh);
+            let snap = CachedSnapshot {
+                models: fresh.models,
+                alias_efforts,
+                api_provider: fresh.api_provider,
+                chatgpt_account: fresh.chatgpt_account.is_some(),
+                claude_account: fresh.claude_account,
+                yolo_grant_projects: fresh.yolo_grant_projects,
+            };
+            let stable = if before == after { after } else { None };
+            if let Some(stable_inputs) = stable {
+                cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(key, (meta, stable_inputs, Instant::now(), snap.clone()));
+            }
+            Ok((snap, stable))
         } else {
             let fresh = ox::snapshot(&self.ox, &self.path).map_err(io::Error::other)?;
             let after = read_after();
@@ -338,8 +378,15 @@ impl RuntimeConfig {
                 claude_account: fresh.claude_account,
                 yolo_grant_projects: fresh.yolo_grant_projects,
             };
-            (snap, if before == after { after } else { None })
-        };
+            Ok((snap, if before == after { after } else { None }))
+        }
+    }
+    fn prepare_with_inputs(
+        &self,
+        read_before: impl FnOnce() -> Option<RouteInputs>,
+        read_after: impl FnOnce() -> Option<RouteInputs>,
+    ) -> io::Result<Prepared> {
+        let (s, inputs) = self.cached_snapshot_with_inputs(false, read_before, read_after)?;
         // Stars only order: the snapshot's static and starred aliases first, then every other
         // catalog alias. Discovery asks the providers, so it runs off the caller's thread and
         // the list fills in once it lands.
@@ -875,6 +922,156 @@ else:
             .prepare_with_inputs(|| Some(inputs_b), || Some(inputs_b))
             .unwrap();
         assert_eq!(std::fs::read_to_string(&counter).unwrap(), "2");
+    }
+
+    #[test]
+    fn concurrent_prepare_coalesces_into_one_snapshot_subprocess() {
+        let dir = tempfile::tempdir().unwrap();
+        let counter = dir.path().join("read_rows.ticks");
+        let snapshot = Snapshot {
+            version: VERSION,
+            models: vec![STOCK.into()],
+            api_provider: Some("codeox".into()),
+            claude_account: true,
+            chatgpt_account: Some("me".into()),
+            ..Default::default()
+        };
+        script(
+            &dir.path().join("ox"),
+            &format!(
+                r#"import json, sys, time
+req = json.load(sys.stdin)
+a = req["action"]
+if a == "read_rows":
+    time.sleep(0.15)
+    with open({counter:?}, "ab") as f:
+        f.write(b"x")
+    print({snap:?})
+elif a == "models":
+    print(json.dumps(["{STOCK}"]))
+else:
+    sys.exit("unsupported")
+"#,
+                counter = counter.display().to_string(),
+                snap = serde_json::to_string(&snapshot).unwrap(),
+            ),
+        );
+        let config = Arc::new(RuntimeConfig {
+            ox: dir.path().join("ox"),
+            path: std::env::join_paths([
+                dir.path(),
+                std::path::Path::new("/usr/bin"),
+                "/bin".as_ref(),
+            ])
+            .unwrap(),
+            desktop: dir.path().join("state"),
+            home: None,
+            codex_home: None,
+            stock_clients: None,
+        });
+        let inputs: RouteInputs = [Some((11, 22, 33, 44, 55, 66, 77)), None, None, None];
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let config = Arc::clone(&config);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    config
+                        .prepare_with_inputs(|| Some(inputs), || Some(inputs))
+                        .unwrap()
+                        .routes
+                })
+            })
+            .collect();
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert!(results.windows(2).all(|w| w[0] == w[1]));
+        assert_eq!(std::fs::read(&counter).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn yolo_grant_projects_reuses_expired_snapshot_until_route_inputs_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let counter = dir.path().join("read_rows.ticks");
+        let grant = dir.path().join("granted-project");
+        let snapshot = Snapshot {
+            version: VERSION,
+            models: vec![STOCK.into()],
+            api_provider: Some("codeox".into()),
+            yolo_grant_projects: vec![grant.clone()],
+            ..Default::default()
+        };
+        script(
+            &dir.path().join("ox"),
+            &format!(
+                r#"import json, sys
+req = json.load(sys.stdin)
+a = req["action"]
+if a == "read_rows":
+    with open({counter:?}, "ab") as f:
+        f.write(b"x")
+    print({snap:?})
+elif a == "models":
+    print(json.dumps(["{STOCK}"]))
+else:
+    sys.exit("unsupported")
+"#,
+                counter = counter.display().to_string(),
+                snap = serde_json::to_string(&snapshot).unwrap(),
+            ),
+        );
+        let config = RuntimeConfig {
+            ox: dir.path().join("ox"),
+            path: std::env::join_paths([
+                dir.path(),
+                std::path::Path::new("/usr/bin"),
+                "/bin".as_ref(),
+            ])
+            .unwrap(),
+            desktop: dir.path().join("state"),
+            home: None,
+            codex_home: None,
+            stock_clients: None,
+        };
+        let inputs_a: RouteInputs = [Some((9, 8, 7, 6, 5, 4, 3)), None, None, None];
+        let inputs_b: RouteInputs = [Some((9, 8, 8, 6, 5, 4, 3)), None, None, None];
+
+        // Cold read populates SNAPSHOT_CACHE once.
+        assert_eq!(
+            config
+                .yolo_grant_projects_with_inputs(|| Some(inputs_a), || Some(inputs_a))
+                .unwrap(),
+            vec![grant.clone()]
+        );
+        assert_eq!(std::fs::read(&counter).unwrap().len(), 1);
+
+        // Age the entry past PREPARED_TTL: yolo_grant_projects still hits because
+        // RouteInputs (including codeox.toml) is unchanged, while prepare refreshes.
+        let key = (config.ox.clone(), config.path.clone());
+        {
+            let cache = SNAPSHOT_CACHE.get_or_init(Default::default);
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = guard.get_mut(&key).unwrap();
+            entry.2 = Instant::now()
+                .checked_sub(PREPARED_TTL + Duration::from_secs(1))
+                .unwrap();
+        }
+        assert_eq!(
+            config
+                .yolo_grant_projects_with_inputs(|| Some(inputs_a), || Some(inputs_a))
+                .unwrap(),
+            vec![grant.clone()]
+        );
+        assert_eq!(std::fs::read(&counter).unwrap().len(), 1);
+
+        // Changing RouteInputs invalidates yolo_grant_projects immediately.
+        assert_eq!(
+            config
+                .yolo_grant_projects_with_inputs(|| Some(inputs_b), || Some(inputs_b))
+                .unwrap(),
+            vec![grant]
+        );
+        assert_eq!(std::fs::read(&counter).unwrap().len(), 2);
     }
 
     /// A settings helper whose snapshot names `credentials` and, as the
