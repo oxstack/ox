@@ -650,7 +650,7 @@ impl Engine {
             if let Some(at) = self.draining {
                 let running = self.running_turns();
                 let settled = if self.replacement.is_some() {
-                    self.work_blockers().is_none() && self.terminals.active_count() == 0
+                    self.settled_for_replacement()
                 } else {
                     running == 0
                 };
@@ -781,8 +781,11 @@ impl Engine {
                     if reservation.is_none() {
                         // A forced or overdue update gives outstanding operations
                         // a short opportunity to finish after closing admission.
+                        // A turn that is actually running gets the normal drain
+                        // bound instead: ending it reported every agent as
+                        // interrupted and left nobody to continue the work.
                         self.replacement = Some(binary);
-                        let until = Instant::now() + Duration::from_secs(30);
+                        let until = Instant::now() + self.forced_grace();
                         self.draining = Some(self.draining.map_or(until, |at| at.min(until)));
                         continue;
                     }
@@ -3595,6 +3598,30 @@ impl Engine {
             return Some("another update is in progress".into());
         }
         self.work_blockers()
+    }
+
+    /// Whether a host that has already chosen its successor may exec it now.
+    ///
+    /// Only work that this process would destroy keeps it alive: a turn that is
+    /// actually running, a worker with a preparing forwarded job, and a live
+    /// terminal. A held approval, a pending send or a parked worker session is
+    /// state, not work: it lives in the ledger and the next send reopens it. A
+    /// drain that also waited for those never came, so an update that had
+    /// already staged stayed unapplied and every agent on the host sat parked
+    /// until someone spoke to it by hand.
+    fn settled_for_replacement(&self) -> bool {
+        self.running_turns() == 0 && self.terminals.active_count() == 0
+    }
+
+    /// How long a forced replacement lets running work finish. A turn gets the
+    /// normal drain bound: ending it mid-flight is what reported every agent as
+    /// interrupted and left the work with nobody to carry it on.
+    fn forced_grace(&self) -> Duration {
+        if self.running_turns() > 0 {
+            crate::control::DEFAULT_BOUND
+        } else {
+            Duration::from_secs(30)
+        }
     }
 
     fn work_blockers(&self) -> Option<String> {
@@ -6833,6 +6860,31 @@ mod tests {
             engine.serve(rx).unwrap();
             assert!(engine.replacement.is_none());
             assert_eq!(crate::handover::peek(root.path()).unwrap().reason, "stop");
+        }
+
+        /// A staged update must apply on its own. A parked agent session and an
+        /// unanswered approval are state the ledger keeps, not work the drain
+        /// waits for; waiting on them left every agent parked until a person
+        /// sent it a message, which is the restart this test rules out.
+        #[test]
+        fn a_parked_session_and_a_held_approval_do_not_hold_a_forced_update() {
+            let root = tempfile::tempdir().unwrap();
+            let (tx, rx) = std::sync::mpsc::sync_channel(8);
+            let mut engine = Engine::open(config(root.path()), root.path(), tx.clone()).unwrap();
+            let (scope, _) = scopes(root.path());
+            let parked = view(&scope, "lead", "interrupted", "normal");
+            let ask = ask_view(7, "lead");
+            let (live, _) = live(&scope, vec![parked], &[], vec![ask]);
+            engine.running.insert(scope.clone(), live);
+            assert!(engine.work_blockers().is_some(), "the host is not idle");
+            assert!(engine.settled_for_replacement(), "nothing is running");
+            tx.send(Message::Replace("/unused".into(), None)).unwrap();
+            engine.serve(rx).unwrap();
+            assert_eq!(engine.replacement.as_deref(), Some(Path::new("/unused")));
+            assert_eq!(
+                crate::handover::peek(root.path()).unwrap().reason,
+                "upgrade"
+            );
         }
         fn view(scope: &Scope, id: &str, status: &str, access: &str) -> wire::SessionView {
             let row = ThreadRow {
