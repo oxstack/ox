@@ -334,6 +334,13 @@ fn entry() -> io::Result<()> {
             .arg("--ox-oxa-host-v1")
             .exec());
     }
+    // The protocol versions this release's engine accepts. A running host asks a
+    // package before it serves conversations from it beside its own engine.
+    if op == "protocol-range" && args.len() == 0 {
+        use ox_desk_core::host_protocol::{MIN_VERSION, VERSION};
+        println!("{MIN_VERSION} {VERSION}");
+        return Ok(());
+    }
     let mut paths = Paths::discover()?;
     let mut args = args.peekable();
     while let Some(flag) = args.next_if(|a| a == "--socket" || a == "--state-dir") {

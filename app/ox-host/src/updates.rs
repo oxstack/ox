@@ -1,6 +1,6 @@
 //! The host stages the release in the background, takes its normal idle reservation,
 //! then execs the verified generation in place. The login service keeps the same PID.
-use crate::engine::Message;
+use crate::{engine::Message, rolling::Staged};
 use ox_desk_core::host_protocol::{self as wire, Client, Server};
 use ox_host_service::{
     Paths,
@@ -266,8 +266,22 @@ fn check(
             return Ok(CheckOutcome::RetrySoon);
         }
         let expired = retirement_due(prefs.mode, retire_by, std::time::SystemTime::now());
+        let automatic = prefs.mode == Mode::Automatic;
         let reservation = if immediate || expired {
-            None
+            // Work that is still running gets the forced path. New conversations
+            // already start on the selected release while it finishes.
+            match (pool, reserve(paths)) {
+                (_, Ok(IdleProbe::Reserved(socket))) => Some(socket),
+                (Some(pool), Ok(IdleProbe::Busy(_))) => {
+                    if let Err(e) = pool.stage(&target, &version, retire_by, rev, automatic) {
+                        ox_host_service::errlog::record(&format!(
+                            "Could not serve new conversations on {version}: {e}"
+                        ));
+                    }
+                    None
+                }
+                _ => None,
+            }
         } else {
             match reserve(paths) {
                 Ok(IdleProbe::Reserved(socket)) => {
@@ -275,13 +289,27 @@ fn check(
                     Some(socket)
                 }
                 Ok(IdleProbe::Busy(reason)) => {
-                    if let Some(pool) = pool {
-                        pool.stage(&target, &version, retire_by, rev)?;
-                    }
+                    let staged =
+                        pool.map(|pool| pool.stage(&target, &version, retire_by, rev, automatic));
                     error_retry = IDLE_POLL_BASE;
-                    let status = match reason {
-                        Some(detail) => format!("Waiting to install {version} ({detail})"),
-                        None => format!("Waiting for idle to install {version}"),
+                    let status = match (staged, reason) {
+                        (Some(Ok(Staged::Serving)), Some(detail)) => format!(
+                            "New conversations use {version}. The previous release finishes its work ({detail})"
+                        ),
+                        (Some(Ok(Staged::Serving)), None) => format!(
+                            "New conversations use {version}. The previous release finishes its work"
+                        ),
+                        (Some(Ok(Staged::Busy)), _) => format!(
+                            "Waiting to install {version}. New conversations use the newest running release until another finishes its work"
+                        ),
+                        (Some(Ok(Staged::Incompatible)), _) => format!(
+                            "Waiting for idle to install {version}, which changes the client protocol"
+                        ),
+                        (Some(Err(e)), _) => format!(
+                            "Waiting for idle to install {version} (could not start it beside this release: {e})"
+                        ),
+                        (None, Some(detail)) => format!("Waiting to install {version} ({detail})"),
+                        (None, None) => format!("Waiting for idle to install {version}"),
                     };
                     let status = match retire_by.filter(|_| prefs.mode == Mode::Automatic) {
                         Some(at) => format!(
@@ -315,6 +343,22 @@ fn check(
         // probe never binds the live endpoint, opens a runtime or writes state.
         if expired {
             verify_replacement(&target, &paths.state_dir, &version)?;
+        }
+        // A successor that cannot greet the other engine takes its ledger over
+        // first, once that engine is idle or its deadline has passed.
+        if let Some(pool) = pool
+            && !pool.prepare_switch(&target, &version, immediate || expired)?
+        {
+            drop(reservation);
+            controller.message(
+                rev,
+                format!(
+                    "Waiting for conversations on the other release to finish before installing {version}"
+                ),
+            );
+            controller.wait_idle(rev, retry);
+            retry = (retry + Duration::from_secs(1)).min(IDLE_POLL_MAX);
+            continue;
         }
         // Serialize the actual package switch with operator preference/cancel changes
         // while Command::Status continues serving lock-free snapshots.
@@ -352,10 +396,16 @@ fn check(
             }
             Ok(None) => {
                 drop(reservation);
+                if let Some(pool) = pool {
+                    pool.abandon_switch();
+                }
                 break;
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 drop(reservation);
+                if let Some(pool) = pool {
+                    pool.abandon_switch();
+                }
                 controller.message(
                     rev,
                     format!("Waiting for another update before installing {version}"),
@@ -364,6 +414,9 @@ fn check(
             }
             Err(e) => {
                 drop(reservation);
+                if let Some(pool) = pool {
+                    pool.abandon_switch();
+                }
                 return Err(e);
             }
         }

@@ -2,7 +2,9 @@
 //! Keep each sender's rows before projecting one list onto the public socket.
 use super::{Backend, Pool, ownership::Slot};
 use ox_desk_core::{
-    host_protocol::{AskView, Change, Cursor, ProcessView, Scope, ScopeState, Server, SessionView},
+    host_protocol::{
+        AskView, Change, Cursor, FleetSummary, ProcessView, Scope, ScopeState, Server, SessionView,
+    },
     runtime::RequestId,
 };
 use std::{collections::HashMap, io};
@@ -18,6 +20,7 @@ pub(super) struct Views {
     pending: Option<Vec<(bool, Server)>>,
     pending_bytes: usize,
     processes: HashMap<String, (String, Option<Vec<ProcessView>>)>,
+    fleet: HashMap<String, (String, Option<(bool, FleetSummary)>)>,
     seq: u64,
     epoch: String,
 }
@@ -30,6 +33,7 @@ impl Views {
             pending: None,
             pending_bytes: 0,
             processes: HashMap::new(),
+            fleet: HashMap::new(),
             seq: 0,
             epoch: uuid::Uuid::new_v4().to_string(),
         }
@@ -72,6 +76,13 @@ impl Views {
         let key = uuid::Uuid::new_v4().to_string();
         let original = std::mem::replace(id, key.clone());
         self.processes.insert(key, (original, None));
+    }
+
+    /// One fleet card for the host: both engines' activity, the primary's resources.
+    pub fn request_fleet(&mut self, id: &mut String) {
+        let key = uuid::Uuid::new_v4().to_string();
+        let original = std::mem::replace(id, key.clone());
+        self.fleet.insert(key, (original, None));
     }
 
     pub fn subscribe(&mut self) {
@@ -277,6 +288,23 @@ impl Views {
                     other.append(processes);
                     other.sort_by_key(|p| std::cmp::Reverse(p.started_at));
                     *processes = other;
+                    *id = original;
+                }
+            }
+            FleetSummary { id, summary } => {
+                if let Some((original, first)) = self.fleet.remove(id) {
+                    let Some((first_remote, mut other)) = first else {
+                        self.fleet.insert(
+                            id.clone(),
+                            (original, Some((remote, std::mem::take(summary)))),
+                        );
+                        return Ok(None);
+                    };
+                    if first_remote {
+                        std::mem::swap(summary, &mut other);
+                    }
+                    summary.activity.approvals += other.activity.approvals;
+                    summary.activity.running += other.activity.running;
                     *id = original;
                 }
             }

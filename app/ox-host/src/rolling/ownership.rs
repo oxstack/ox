@@ -85,14 +85,38 @@ impl Ownership {
         }
         Ok(())
     }
-    fn path(&self, scope: &Scope, kind: &str, id: &str) -> io::Result<PathBuf> {
+    fn path(&self, key: &impl serde::Serialize) -> io::Result<PathBuf> {
         let mut hash = Sha256::new();
-        serde_json::to_writer(&mut hash, &(kind, scope, id))?;
+        serde_json::to_writer(&mut hash, key)?;
         Ok(self.directory.join(hex::encode(hash.finalize())))
     }
 
     pub fn owner(&self, scope: &Scope, kind: &str, id: &str) -> io::Result<Option<Slot>> {
-        let path = self.path(scope, kind, id)?;
+        self.read(&self.path(&(kind, scope, id))?)
+    }
+
+    /// The owner of a native conversation when the request names no project or route.
+    pub fn thread_owner(&self, thread: &str) -> io::Result<Option<Slot>> {
+        self.read(&self.path(&("thread", thread))?)
+    }
+
+    /// The engine that serves a worker gateway the host does not run. Its job numbers
+    /// come from that engine's ledger, so every call from the gateway goes there.
+    pub fn bind_gateway(
+        &self,
+        caller: &ox_desk_core::origin::ExternalCaller,
+        selected: Slot,
+    ) -> io::Result<Slot> {
+        self.bind_path(&self.path(&("gateway", caller))?, selected)
+    }
+    pub fn gateway_owner(
+        &self,
+        caller: &ox_desk_core::origin::ExternalCaller,
+    ) -> io::Result<Option<Slot>> {
+        self.read(&self.path(&("gateway", caller))?)
+    }
+
+    fn read(&self, path: &Path) -> io::Result<Option<Slot>> {
         match File::open(path) {
             Ok(f) => Ok(Some(serde_json::from_reader(f)?)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -101,25 +125,29 @@ impl Ownership {
     }
 
     pub fn bind(&self, scope: &Scope, kind: &str, id: &str, selected: Slot) -> io::Result<Slot> {
-        if let Some(owner) = self.owner(scope, kind, id)? {
+        let owner = self.bind_path(&self.path(&(kind, scope, id))?, selected)?;
+        if kind == "native" {
+            // Thread IDs are unique across projects. The first binding decides both.
+            self.bind_path(&self.path(&("thread", id))?, owner)?;
+        }
+        Ok(owner)
+    }
+
+    fn bind_path(&self, path: &Path, selected: Slot) -> io::Result<Slot> {
+        if let Some(owner) = self.read(path)? {
             return Ok(owner);
         }
-        let path = self.path(scope, kind, id)?;
         let mut record = tempfile::NamedTempFile::new_in(&self.directory)?;
         serde_json::to_writer(record.as_file_mut(), &selected)?;
         record.flush()?;
         record.as_file().sync_all()?;
         match record.persist_noclobber(path) {
             Ok(_) => {
-                let dir = File::open(&self.directory)?;
-                use std::os::fd::AsRawFd;
-                if unsafe { libc::fsync(dir.as_raw_fd()) } != 0 {
-                    return Err(io::Error::last_os_error());
-                }
+                File::open(&self.directory)?.sync_all()?;
                 Ok(selected)
             }
             Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => self
-                .owner(scope, kind, id)?
+                .read(path)?
                 .ok_or_else(|| io::Error::other("The conversation owner disappeared")),
             Err(e) => Err(e.error),
         }

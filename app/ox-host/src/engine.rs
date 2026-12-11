@@ -474,6 +474,9 @@ pub(crate) struct Engine {
         crate::rolling::ownership::Ownership,
         crate::rolling::ownership::Slot,
     )>,
+    /// The public socket of the engine that keeps the routine schedule, when this
+    /// engine serves conversations beside it during an update.
+    routine_owner: Option<PathBuf>,
     idle: Duration,
     next_reap: Instant,
     /// When a move that waits on this host is looked at again.
@@ -647,6 +650,9 @@ impl Engine {
             } else {
                 None
             },
+            routine_owner: (dir != host_dir)
+                .then(|| std::env::var_os("OX_SESSION_PRIMARY_SOCKET").map(PathBuf::from))
+                .flatten(),
             idle,
             next_reap: Instant::now() + REAP_EVERY,
             next_move_check: Instant::now(),
@@ -2069,6 +2075,14 @@ impl Engine {
                 host,
                 request,
             } => self.routine_client(id, key, host, request),
+            Client::EngineRoutine {
+                id: key,
+                request,
+                level,
+                project,
+                folder,
+                identity,
+            } => self.engine_routine(id, key, request, level, project, folder, identity),
             Client::EditProject {
                 id: key,
                 edit,
@@ -7092,6 +7106,76 @@ mod tests {
                 codex_home: None,
                 stock_clients: None,
             }
+        }
+        /// An agent on the second engine of an update saves its routine in the
+        /// primary's schedule, with the agent's identity and the agent's limits.
+        #[test]
+        fn a_routine_from_the_second_engine_joins_the_primary_schedule_as_the_agent() {
+            let root = tempfile::tempdir().unwrap();
+            let folder = root.path().canonicalize().unwrap().join("work");
+            std::fs::create_dir(&folder).unwrap();
+            let (tx, _rx) = std::sync::mpsc::sync_channel(8);
+            let mut engine = Engine::open(config(root.path()), root.path(), tx).unwrap();
+            let (peer, out) = crate::transport::test_peer();
+            engine.clients.insert(
+                1,
+                ClientState {
+                    update_lease: None,
+                    peer,
+                    version: Some(wire::VERSION),
+                    prepared: None,
+                    subscription: None,
+                    catalog: false,
+                    watch_resources: false,
+                    terminal: false,
+                    surface: None,
+                },
+            );
+            let definition = |title: &str| {
+                serde_json::from_value::<ox_desk_core::routines::RoutineDefinition>(json!({
+                    "title": title,
+                    "instructions": "Read the notes in the workspace",
+                    "folder": folder,
+                    "primary": {
+                        "route": ox_desk_core::runtime::Route::CODEX_SUBSCRIPTION,
+                        "access": ox_desk_core::runtime::Access::ReadOnly,
+                    },
+                }))
+                .unwrap()
+            };
+            let mut save = |id: &str, level, title: &str| {
+                engine
+                    .request(
+                        1,
+                        Client::EngineRoutine {
+                            id: id.into(),
+                            request: ox_desk_core::routines::RoutineRequest::Save {
+                                definition: Box::new(definition(title)),
+                            },
+                            level: Some(level),
+                            project: None,
+                            folder: folder.clone(),
+                            identity: "agent:second-engine".into(),
+                        },
+                    )
+                    .unwrap();
+                serde_json::from_slice::<Server>(&out.try_recv().unwrap()).unwrap()
+            };
+            let refused = save("read", Level::Read, "Refused");
+            assert!(
+                matches!(&refused, Server::WorkerReply { id, error: Some(_), .. } if id == "read"),
+                "{refused:?}"
+            );
+            let saved = save("write", Level::Write, "Saved");
+            assert!(
+                matches!(&saved, Server::WorkerReply { id, error: None, .. } if id == "write"),
+                "{saved:?}"
+            );
+            let definitions = &engine.ledger.data.routines.definitions;
+            assert_eq!(definitions.len(), 1);
+            let saved = definitions.values().next().unwrap();
+            assert_eq!(saved.title, "Saved");
+            assert_eq!(saved.updated_by, "agent:second-engine");
         }
         #[test]
         fn an_explicit_stop_during_forced_retirement_keeps_the_host_stopped() {
