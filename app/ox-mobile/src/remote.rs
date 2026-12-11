@@ -32,6 +32,7 @@ use std::{
 
 use crate::read_link;
 use crate::session_end::{self, Attempt, BulkAttempt, Target};
+use crate::standby_link::{self, SubscribeFailure};
 
 /// The saved host list type, re-exported so the screen does not reach into the
 /// private credentials model.
@@ -809,6 +810,21 @@ struct Hello {
 
 /// Every paired host's read link, by the local id of its credential.
 static READ_LINKS: read_link::Pool<Hello> = read_link::Pool::new();
+/// One short-lived warm standby session link per active paired host so tapping
+/// a project or session sends `Client::Subscribe` immediately without waiting
+/// for a WebSocket upgrade, connect challenge, or `Hello`.
+static STANDBY_LINKS: standby_link::Pool<Link> = standby_link::Pool::new();
+
+/// Pre-open a warm standby session link for `client` in the background if one
+/// is not already parked or opening.
+pub(crate) fn warm_session_link(client: PairedClient) {
+    STANDBY_LINKS.warm(client.local_pairing_id(), || Link::open(&client));
+}
+
+/// Close parked standby session links for every host except `keep`.
+pub(crate) fn close_standby_links(keep: Option<&str>) {
+    STANDBY_LINKS.close_except(keep);
+}
 
 /// Run one read on `client`'s host over its long-lived read link. `retry` runs
 /// it again on a new link when a reused one turns out to be lost: only for
@@ -886,11 +902,12 @@ fn read_project<T>(
     result
 }
 
-/// Close the read links of every host but `keep` (a credential's local id):
-/// when the app leaves the foreground, the current host changes, or the hosts
-/// screen closes.
+/// Close the read and standby links of every host but `keep` (a credential's
+/// local id): when the app leaves the foreground, the current host changes, or
+/// the hosts screen closes.
 pub(crate) fn close_read_links(keep: Option<&str>) {
     READ_LINKS.close_except(keep);
+    STANDBY_LINKS.close_except(keep);
 }
 
 struct Link {
@@ -1261,11 +1278,22 @@ impl Drop for Session {
 
 pub(crate) fn subscribe(
     client: PairedClient,
-    mut scope: Scope,
+    scope: Scope,
 ) -> io::Result<(Session, Receiver<LinkEvent>)> {
-    scope.project =
-        client::runtime()?.block_on(client.choose_project(&scope.project, &scope.route))?;
-    resubscribe(&client, scope, None)
+    standby_link::subscribe_with_fallback(
+        scope,
+        || STANDBY_LINKS.take(client.local_pairing_id()),
+        || Link::open(&client),
+        |link, target| {
+            standby_link::scope_reachable_from_hello(
+                &link.directory.projects,
+                &link.directory.routes,
+                target,
+            )
+        },
+        |target| client::runtime()?.block_on(client.choose_project(&target.project, &target.route)),
+        |link, target| subscribe_link_after_classified(link, target, None, None),
+    )
 }
 
 /// Reopen the already resolved scope without selecting a project again. `resume` is
@@ -1276,6 +1304,23 @@ pub(crate) fn resubscribe(
     scope: Scope,
     resume: Option<(Scope, Cursor)>,
 ) -> io::Result<(Session, Receiver<LinkEvent>)> {
+    // Recovery paths pass a resume cursor (or have just noticed a broken link);
+    // only non-resume reopens (e.g. same-host notification taps) try a standby
+    // link, with one transparent fallback to a fresh link on transport error.
+    if resume.is_none()
+        && let Some(link) = STANDBY_LINKS.take(client.local_pairing_id())
+        && standby_link::scope_reachable_from_hello(
+            &link.directory.projects,
+            &link.directory.routes,
+            &scope,
+        )
+    {
+        match subscribe_link_after_classified(link, scope.clone(), None, None) {
+            Ok(session) => return Ok(session),
+            Err(SubscribeFailure::Refused(error)) => return Err(error),
+            Err(SubscribeFailure::Transport(_)) => {}
+        }
+    }
     let link = Link::open(client)?;
     let after = resume
         .filter(|(at, _)| {
@@ -1530,13 +1575,25 @@ fn subscribe_link(
 /// Subscribe on `link`. With `after`, the first frame is the host's replay (deltas,
 /// ending in an empty one) or, when it cannot replay, a snapshot.
 fn subscribe_link_after(
-    mut link: Link,
+    link: Link,
     scope: Scope,
     scope_check: Option<SnapshotCheck<'_>>,
     after: Option<Cursor>,
 ) -> io::Result<(Session, Receiver<LinkEvent>)> {
+    subscribe_link_after_classified(link, scope, scope_check, after)
+        .map_err(SubscribeFailure::into_error)
+}
+
+fn subscribe_link_after_classified(
+    mut link: Link,
+    scope: Scope,
+    scope_check: Option<SnapshotCheck<'_>>,
+    after: Option<Cursor>,
+) -> Result<(Session, Receiver<LinkEvent>), SubscribeFailure> {
     if !ox_desk_core::host_protocol::supports_route(link.version, &scope.route) {
-        return Err(io::Error::other("Update the OX host to use this route."));
+        return Err(SubscribeFailure::Refused(io::Error::other(
+            "Update the OX host to use this route.",
+        )));
     }
     write_frame(
         &mut link.socket,
@@ -1545,23 +1602,31 @@ fn subscribe_link_after(
             after: after.clone(),
             terminal: false,
         },
-    )?;
+    )
+    .map_err(SubscribeFailure::Transport)?;
     // Validate the first host frame with a timeout before starting the idle stream.
-    let first = read_frame(&mut link.input)?;
+    let first = read_frame(&mut link.input).map_err(SubscribeFailure::Transport)?;
     if let Server::Error { message, .. } = first {
-        return Err(io::Error::other(message));
+        return Err(SubscribeFailure::Refused(io::Error::other(message)));
     }
     let first = match scope_check {
-        Some(has_thread) => verified_snapshot(&mut link, &scope, has_thread, first)?,
+        Some(has_thread) => verified_snapshot(&mut link, &scope, has_thread, first)
+            .map_err(SubscribeFailure::Refused)?,
         None => first,
     };
-    link.socket.set_read_timeout(None)?;
-    let close = link.socket.try_clone()?;
+    link.socket
+        .set_read_timeout(None)
+        .map_err(SubscribeFailure::Transport)?;
+    let close = link
+        .socket
+        .try_clone()
+        .map_err(SubscribeFailure::Transport)?;
     let (events, incoming) = flume::bounded::<LinkEvent>(256);
     events
         .send(LinkEvent::Host(Box::new(first)))
-        .map_err(io::Error::other)?;
-    let client_id = getrandom::u64().map_err(io::Error::other)?;
+        .map_err(|error| SubscribeFailure::Transport(io::Error::other(error)))?;
+    let client_id =
+        getrandom::u64().map_err(|error| SubscribeFailure::Transport(io::Error::other(error)))?;
     let caps = link.caps.clone();
     let host_start = link.host_start;
     let host_id = link.host_id;
@@ -1575,7 +1640,8 @@ fn subscribe_link_after(
     }
     .attach(scope, link.input, link.socket, move |event| {
         let _ = events.send(event);
-    })?;
+    })
+    .map_err(SubscribeFailure::Transport)?;
     store.set_host_start(host_start);
     Ok((
         Session {
