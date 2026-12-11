@@ -900,7 +900,16 @@ async fn attach(
                                 continue;
                             }
                             Ok(Input::Find { query, backwards }) if query.len() <= MAX_KEY_BYTES => {
-                                let found = screen.lock().unwrap().find_history(&query, backwards).unwrap_or(false);
+                                let screen = std::sync::Arc::clone(screen);
+                                let found = tokio::task::spawn_blocking(move || {
+                                    screen
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .find_history(&query, backwards)
+                                        .unwrap_or(false)
+                                })
+                                .await
+                                .unwrap_or(false);
                                 if found {
                                     session.scrolled.store(true, Ordering::Relaxed);
                                     session.refresh();

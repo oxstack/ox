@@ -61,7 +61,7 @@ pub fn list() -> io::Result<Vec<SavedHost>> {
 }
 pub(crate) fn read_hosts(path: &Path) -> io::Result<Vec<SavedHost>> {
     match std::fs::File::open(path) {
-        Ok(file) => Ok(serde_json::from_reader(file)?),
+        Ok(file) => Ok(serde_json::from_reader(io::BufReader::new(file))?),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(e) => Err(e),
     }

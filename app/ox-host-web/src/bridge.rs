@@ -78,9 +78,9 @@ fn history_prefix(bytes: &[u8]) -> bool {
     bytes.starts_with(br#"{"type":"snapshot","#) || bytes.starts_with(br#"{"type":"delta","#)
 }
 
-enum HostOutput {
-    Line(Vec<u8>),
-    HistoryBlock(Vec<u8>),
+enum HostOutputKind {
+    Line,
+    HistoryBlock,
 }
 
 async fn host_output(
@@ -88,17 +88,21 @@ async fn host_output(
     buf: &mut Vec<u8>,
     can_stream: bool,
     in_history: bool,
-) -> io::Result<HostOutput> {
+) -> io::Result<HostOutputKind> {
     if can_stream {
         let ended = read_to_boundary(reader, buf, BLOCK_BYTES).await?;
         if in_history || (!ended && history_prefix(buf)) {
-            return Ok(HostOutput::HistoryBlock(std::mem::take(buf)));
+            return Ok(HostOutputKind::HistoryBlock);
         }
         if ended {
-            return Ok(HostOutput::Line(std::mem::take(buf)));
+            return Ok(HostOutputKind::Line);
         }
     }
-    line(reader, buf).await.map(HostOutput::Line)
+    if read_to_boundary(reader, buf, 64 * 1024 * 1024 + 1).await? {
+        Ok(HostOutputKind::Line)
+    } else {
+        Err(io::Error::other("Oversized session-host frame"))
+    }
 }
 /// The largest message a client may send. One attachment batch is base64, which
 /// grows the decoded upload limit by a third, and the envelope around it is small.
@@ -208,12 +212,28 @@ impl Access {
                 _ => return Err(io::Error::other("Incompatible session host")),
             }
         } else if self.discovery.is_some() {
-            match serde_json::from_slice::<Server>(bytes)? {
-                Server::Discovered { id, scope, .. } if Some(&id) == self.discovery.as_ref() => {
-                    app.discovered.lock().unwrap().insert(scope);
+            // Only discovery and error frames affect discovery state; parsing a narrow
+            // envelope keeps mixed-release or unrelated frames from breaking the socket.
+            #[derive(serde::Deserialize)]
+            struct DiscoveryFrame {
+                #[serde(rename = "type")]
+                kind: String,
+                #[serde(default)]
+                id: Option<String>,
+                #[serde(default)]
+                scope: Option<Scope>,
+            }
+            let Ok(frame) = serde_json::from_slice::<DiscoveryFrame>(bytes) else {
+                return Ok(None);
+            };
+            match frame.kind.as_str() {
+                "discovered" if frame.id == self.discovery => {
+                    if let Some(scope) = frame.scope {
+                        app.discovered.lock().unwrap().insert(scope);
+                    }
                 }
-                Server::DiscoveredEnd { id, .. } if Some(&id) == self.discovery.as_ref() => {
-                    self.discovery = None
+                "discovered_end" | "error" if frame.id == self.discovery => {
+                    self.discovery = None;
                 }
                 _ => {}
             }
@@ -623,7 +643,7 @@ pub(crate) async fn session(app: App, id: String, mut ws: WebSocket, compressed:
         return;
     };
     let (r, mut w) = host.into_split();
-    let mut r = BufReader::new(r);
+    let mut r = BufReader::with_capacity(64 * 1024, r);
     let mut buf = Vec::new();
     let mut access = Access {
         class,
@@ -659,20 +679,24 @@ pub(crate) async fn session(app: App, id: String, mut ws: WebSocket, compressed:
                 }
             },
             frame=host_output(&mut r,&mut buf,access.ready,in_history)=>{
-                let Ok(frame)=frame else{break};
-                let compressed = match frame {
-                    HostOutput::HistoryBlock(bytes) => {
+                let Ok(kind)=frame else{break};
+                let compressed = match kind {
+                    HostOutputKind::HistoryBlock => {
                         let marker: &[u8] = if in_history { &[] } else { &[history_stream::MARKER] };
-                        in_history = bytes.len() == BLOCK_BYTES;
-                        compressor.message_in_steps(&[marker, &(bytes.len() as u32).to_be_bytes(), &bytes]).await
+                        in_history = buf.len() == BLOCK_BYTES;
+                        compressor.message_in_steps(&[marker, &(buf.len() as u32).to_be_bytes(), &buf]).await
                     }
-                    HostOutput::Line(bytes) => {
-                        let Ok(declare)=access.host(&app,&bytes) else{break};
+                    HostOutputKind::Line => {
+                        let Ok(declare)=access.host(&app,&buf) else{break};
                         if let Some(declare)=declare
                             && (!app.state.lock().unwrap().alive(&id) || !matches!(timeout(Duration::from_secs(5),write(&mut w,&declare)).await,Ok(Ok(())))){break}
-                        compressor.message_in_steps(&[&bytes, b"\n"]).await
+                        compressor.message_in_steps(&[&buf, b"\n"]).await
                     }
                 };
+                buf.clear();
+                if buf.capacity() > BLOCK_BYTES {
+                    buf.shrink_to(BLOCK_BYTES);
+                }
                 let Ok(compressed)=compressed else{break};
                 let message = Message::Binary(compressed.into());
                 if !app.state.lock().unwrap().alive(&id){break}
@@ -705,17 +729,22 @@ mod tests {
                     .await
                     .unwrap()
                 {
-                    HostOutput::Line(bytes) => {
+                    HostOutputKind::Line => {
                         assert!(!requested || !history);
-                        assert_eq!(bytes.len(), BLOCK_BYTES);
+                        assert_eq!(partial.len(), BLOCK_BYTES);
+                        partial.clear();
                     }
-                    HostOutput::HistoryBlock(bytes) => {
+                    HostOutputKind::HistoryBlock => {
                         assert!(requested && history);
-                        assert_eq!(bytes.len(), BLOCK_BYTES);
-                        assert!(
-                            matches!(host_output(&mut input, &mut partial, requested, true).await.unwrap(),
-                            HostOutput::HistoryBlock(end) if end.is_empty())
-                        );
+                        assert_eq!(partial.len(), BLOCK_BYTES);
+                        partial.clear();
+                        assert!(matches!(
+                            host_output(&mut input, &mut partial, requested, true)
+                                .await
+                                .unwrap(),
+                            HostOutputKind::HistoryBlock
+                        ));
+                        assert!(partial.is_empty());
                     }
                 }
                 assert!(input.is_empty());
@@ -1774,5 +1803,47 @@ mod tests {
             assert_eq!(a.permit(&app, &finish), expected, "finish for {class:?}");
             assert_eq!(a.permit(&app, &read), expected, "read for {class:?}");
         }
+    }
+
+    #[test]
+    fn discovery_tolerates_unknown_frames_and_clears_on_error() {
+        let (_dir, app) = cold_app();
+        let mut a = Access {
+            class: crate::admin::DeviceClass::Phone,
+            ..Access::default()
+        };
+        assert!(a.permit(&app, &Client::Hello { version: VERSION }));
+        let hello = Server::Hello {
+            version: VERSION,
+            projects: vec!["/approved".into()],
+            routes: vec![Runtime::Codex.route(None)],
+            capabilities: vec![],
+            host: None,
+        };
+        a.host(&app, &serde_json::to_vec(&hello).unwrap()).unwrap();
+        let discover = Client::Discover {
+            id: "disc-1".into(),
+            projects: None,
+        };
+        assert!(a.permit(&app, &discover));
+        // Unrecognized future Server variant must not abort the bridge.
+        a.host(
+            &app,
+            br#"{"type":"future_notice","id":"disc-1","extra":42}"#,
+        )
+        .unwrap();
+        // Matching error clears in-flight discovery so a subsequent Discover is permitted.
+        let err = Server::Error {
+            id: Some("disc-1".into()),
+            message: "discovery failed".into(),
+        };
+        a.host(&app, &serde_json::to_vec(&err).unwrap()).unwrap();
+        assert!(a.permit(
+            &app,
+            &Client::Discover {
+                id: "disc-2".into(),
+                projects: None,
+            },
+        ));
     }
 }

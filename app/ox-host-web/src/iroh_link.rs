@@ -528,15 +528,21 @@ impl Admission {
 }
 
 async fn request_admission(endpoint: &Endpoint, gate: &str) -> bool {
+    static ADMISSION_HTTP: OnceLock<Option<reqwest::Client>> = OnceLock::new();
     let issued_at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as i64;
-    let Ok(http) = reqwest::Client::builder()
-        .https_only(true)
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(GATE_TIMEOUT)
-        .build()
+    let Some(http) = ADMISSION_HTTP
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .https_only(true)
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(GATE_TIMEOUT)
+                .build()
+                .ok()
+        })
+        .as_ref()
     else {
         return false;
     };
@@ -548,6 +554,24 @@ async fn request_admission(endpoint: &Endpoint, gate: &str) -> bool {
 }
 
 static LIVE: Mutex<Option<HashMap<EndpointId, Connection>>> = Mutex::new(None);
+static WATCHERS: Mutex<Option<HashMap<usize, std::sync::Arc<tokio::sync::Notify>>>> =
+    Mutex::new(None);
+
+struct WatcherGuard(usize);
+impl Drop for WatcherGuard {
+    fn drop(&mut self) {
+        if let Some(watchers) = WATCHERS.lock().unwrap().as_mut() {
+            watchers.remove(&self.0);
+        }
+    }
+}
+
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 
 fn live(id: EndpointId) -> Option<Connection> {
     LIVE.lock()
@@ -665,10 +689,15 @@ async fn answers(connection: &Connection) -> bool {
 /// A connection requests no longer use is kept open only by the streams
 /// still on it: the watcher then holds it just while it looks, so it closes
 /// with its last stream.
-async fn watch(id: EndpointId, connection: Connection) {
+async fn watch(
+    id: EndpointId,
+    connection: Connection,
+    local_check: std::sync::Arc<tokio::sync::Notify>,
+) {
     let heard = |c: &Connection| c.stats().udp_rx.datagrams;
     let weak = connection.weak_handle();
     let stable = connection.stable_id();
+    let _guard = WatcherGuard(stable);
     let closed = weak.closed();
     tokio::pin!(closed);
     let mut packets = heard(&connection);
@@ -682,17 +711,26 @@ async fn watch(id: EndpointId, connection: Connection) {
     // so a change reported during it asks again.
     let check = CHECK.notified();
     tokio::pin!(check);
+    let local = local_check.notified();
+    tokio::pin!(local);
     loop {
         if kept.is_some() && !live(id).is_some_and(|c| c.stable_id() == stable) {
             kept = None;
         }
         let asked = tokio::select! {
             _ = &mut closed => break,
-            _ = check.as_mut() => true,
+            _ = check.as_mut() => {
+                check.set(CHECK.notified());
+                true
+            }
+            _ = local.as_mut() => {
+                local.set(local_check.notified());
+                true
+            }
             _ = tick.tick() => false,
         };
-        if asked {
-            check.set(CHECK.notified());
+        if kept.is_some() && !live(id).is_some_and(|c| c.stable_id() == stable) {
+            kept = None;
         }
         let Some(connection) = kept.clone().or_else(|| weak.upgrade()) else {
             break;
@@ -814,11 +852,17 @@ async fn connect(id: EndpointId, first_contact: bool) -> io::Result<Connection> 
                 .unwrap_or(false)
         };
         let connection = race_admission(dial, admission).await?;
+        let local_check = std::sync::Arc::new(tokio::sync::Notify::new());
+        WATCHERS
+            .lock()
+            .unwrap()
+            .get_or_insert_default()
+            .insert(connection.stable_id(), local_check.clone());
         LIVE.lock()
             .unwrap()
             .get_or_insert_default()
             .insert(id, connection.clone());
-        tokio::spawn(watch(id, connection.clone()));
+        tokio::spawn(watch(id, connection.clone(), local_check));
         // Once now, for the relay it answered on, and once when a direct
         // path has had time to open.
         tokio::spawn(async move {
@@ -837,9 +881,19 @@ async fn connect(id: EndpointId, first_contact: bool) -> io::Result<Connection> 
 /// connection is asked for an answer so its other streams do not wait.
 /// `connection` is [`Stream::connection`]; a newer connection is kept.
 pub(crate) fn forget(origin: &str, connection: usize) {
+    if connection == 0 {
+        return;
+    }
     if let Ok(id) = id(origin) {
         evict(id, connection);
-        CHECK.notify_waiters();
+        let watcher = WATCHERS
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|map| map.get(&connection).cloned());
+        if let Some(watcher) = watcher {
+            watcher.notify_one();
+        }
     }
 }
 
@@ -873,10 +927,11 @@ async fn open_for(origin: &str, first_contact: bool) -> io::Result<Stream> {
         tokio::time::sleep(delay).await;
     }
     let id = id(origin)?;
-    if let Some(connection) = live(id)
-        && let Ok((send, recv)) = connection.open_bi().await
-    {
-        return Ok(Stream::on(&connection, send, recv));
+    if let Some(connection) = live(id) {
+        match connection.open_bi().await {
+            Ok((send, recv)) => return Ok(Stream::on(&connection, send, recv)),
+            Err(_) => evict(id, connection.stable_id()),
+        }
     }
     let connection = connect(id, first_contact).await?;
     let (send, recv) = connection.open_bi().await.map_err(unreachable)?;
@@ -961,7 +1016,7 @@ pub(crate) async fn post(
             hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
                 .await
                 .map_err(unreachable)?;
-        let driver = tokio::spawn(connection);
+        let _driver = AbortOnDrop(tokio::spawn(connection));
         let mut request = hyper::Request::post(format!("/api/{path}"))
             .header(hyper::header::HOST, &origin[SCHEME.len()..])
             .header(hyper::header::ORIGIN, origin)
@@ -991,7 +1046,6 @@ pub(crate) async fn post(
             .await
             .map_err(|_| io::Error::other("The OX host sent an unreadable reply."))?
             .to_bytes();
-        driver.abort();
         Ok(Answer {
             status: parts.status,
             headers: parts.headers,
