@@ -395,6 +395,7 @@ impl Mobile {
                     .clone()
                     .map(SharedString::from)
                     .unwrap_or_default();
+                let scrollable = text.len() >= crate::markdown_cache::SCROLLABLE_THRESHOLD_BYTES;
                 let base_dir = file
                     .path
                     .parent()
@@ -409,6 +410,7 @@ impl Mobile {
                 .w_full()
                 .min_w_0()
                 .whitespace_normal()
+                .when(scrollable, |view| view.scrollable(true).h(px(480.)))
                 .on_link_click(move |url, event, window, cx| {
                     let activate = match event {
                         ClickEvent::Mouse(click) => {

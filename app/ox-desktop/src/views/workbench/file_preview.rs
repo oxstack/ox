@@ -814,6 +814,8 @@ impl Workbench {
             }
             LoadState::Loaded(file) if preview.view_mode == ViewMode::Rendered => {
                 let text = preview.rendered_text.clone();
+                let scrollable = text.len() >= 16 * 1024;
+                let rendered_height = (max_height - px(140.)).max(px(240.));
                 let base_dir = file
                     .path
                     .parent()
@@ -825,6 +827,7 @@ impl Workbench {
                     text,
                 )
                 .selectable(true)
+                .when(scrollable, |view| view.scrollable(true).h(rendered_height))
                 .on_link_click(move |url, event, window, cx| {
                     let activate = match event {
                         ClickEvent::Mouse(click) => {

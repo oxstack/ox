@@ -123,13 +123,6 @@ fn family_version(id: &str) -> (String, Vec<u32>) {
     (words.join("-"), version)
 }
 
-/// Recency of a model: its catalog release time, then its version, newest greatest.
-fn recency(entry: &Entry) -> Option<(i64, Vec<u32>)> {
-    let (_, version) = family_version(&entry.id);
-    (entry.created.is_some() || !version.is_empty())
-        .then(|| (entry.created.unwrap_or(i64::MIN), version))
-}
-
 /// Order one section's entries (indices) and split off the older versions of crowded families.
 /// Returns the visible indices and the older ones.
 fn order_section(entries: &[Entry], mut section: Vec<usize>) -> (Vec<usize>, Vec<usize>) {
@@ -137,33 +130,46 @@ fn order_section(entries: &[Entry], mut section: Vec<usize>) -> (Vec<usize>, Vec
         section.sort_by_key(|&i| (!entries[i].recommended, entries[i].rank));
         return (section, vec![]);
     }
+    // Precompute `(family, recency)` once per entry instead of recomputing
+    // inside O(N log N) sort comparators.
+    let mut recencies: std::collections::HashMap<usize, Option<(i64, Vec<u32>)>> =
+        std::collections::HashMap::with_capacity(section.len());
+    let mut family_index: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
     // Families, newest first; models with no version or release time come last, alphabetically.
     let mut families: Vec<(String, Vec<usize>)> = Vec::new();
     let mut unknown = Vec::new();
     for index in section {
-        if recency(&entries[index]).is_none() {
+        let entry = &entries[index];
+        let (family, version) = family_version(&entry.id);
+        let rec = (entry.created.is_some() || !version.is_empty())
+            .then(|| (entry.created.unwrap_or(i64::MIN), version));
+        if rec.is_none() {
             unknown.push(index);
             continue;
         }
-        let family = family_version(&entries[index].id).0;
-        match families.iter_mut().find(|(name, _)| *name == family) {
-            Some((_, members)) => members.push(index),
-            None => families.push((family, vec![index])),
+        recencies.insert(index, rec);
+        if let Some(&pos) = family_index.get(&family) {
+            families[pos].1.push(index);
+        } else {
+            let pos = families.len();
+            family_index.insert(family.clone(), pos);
+            families.push((family, vec![index]));
         }
     }
     for (_, members) in &mut families {
         members.sort_by(|&a, &b| {
-            recency(&entries[b])
-                .cmp(&recency(&entries[a]))
+            recencies[&b]
+                .cmp(&recencies[&a])
                 .then_with(|| entries[a].id.cmp(&entries[b].id))
         });
     }
     families.sort_by(|(na, a), (nb, b)| {
-        recency(&entries[b[0]])
-            .cmp(&recency(&entries[a[0]]))
+        recencies[&b[0]]
+            .cmp(&recencies[&a[0]])
             .then_with(|| na.cmp(nb))
     });
-    unknown.sort_by_key(|&i| entries[i].id.to_lowercase());
+    unknown.sort_by_cached_key(|&i| entries[i].id.to_lowercase());
     let (mut shown, mut older) = (Vec::new(), Vec::new());
     for (_, members) in families {
         let crowded = members.len() > 2;
@@ -217,14 +223,27 @@ pub(super) fn arrange(
                     .is_some_and(|s| s.to_lowercase().contains(&needle)))
     };
     let show_older = show_older || !needle.is_empty();
+    let favorite_set: HashSet<&str> = favorites.iter().map(String::as_str).collect();
+    let mut api_star_keys: HashSet<&str> = HashSet::new();
+    let mut first_api_by_star: std::collections::HashMap<&str, usize> =
+        std::collections::HashMap::new();
+    let mut first_any_by_star: std::collections::HashMap<&str, usize> =
+        std::collections::HashMap::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let key = entry.star_key();
+        first_any_by_star.entry(key).or_insert(index);
+        if entry.section.is_none() {
+            first_api_by_star.entry(key).or_insert(index);
+            if !entry.is_plan() {
+                api_star_keys.insert(key);
+            }
+        }
+    }
     // A runtime row is starred only when no API row shares its bare id.
     let is_starred = |index: usize| {
         let key = entries[index].star_key();
-        favorites.iter().any(|f| f == key)
-            && (entries[index].section.is_none()
-                || !entries
-                    .iter()
-                    .any(|e| e.section.is_none() && !e.is_plan() && e.star_key() == key))
+        favorite_set.contains(key)
+            && (entries[index].section.is_none() || !api_star_keys.contains(key))
     };
     let mut seen = HashSet::new();
     let mut rows = Vec::new();
@@ -232,10 +251,10 @@ pub(super) fn arrange(
         .iter()
         .filter_map(|id| {
             // An API row is the starred one when a runtime row shares its bare id.
-            let index = entries
-                .iter()
-                .position(|entry| entry.star_key() == id && entry.section.is_none())
-                .or_else(|| entries.iter().position(|entry| entry.star_key() == id))?;
+            let index = first_api_by_star
+                .get(id.as_str())
+                .or_else(|| first_any_by_star.get(id.as_str()))
+                .copied()?;
             (!entries[index].is_plan() && matches(&entries[index]) && seen.insert(index))
                 .then_some(index)
         })
@@ -268,14 +287,19 @@ pub(super) fn arrange(
             })
     };
     let mut sections: Vec<(String, Vec<usize>)> = Vec::new();
+    let mut section_index: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
     for (index, entry) in entries.iter().enumerate() {
         if entry.is_plan() || !matches(entry) {
             continue;
         }
         let name = section_of(entry);
-        match sections.iter_mut().find(|(n, _)| *n == name) {
-            Some((_, members)) => members.push(index),
-            None => sections.push((name, vec![index])),
+        if let Some(&pos) = section_index.get(&name) {
+            sections[pos].1.push(index);
+        } else {
+            let pos = sections.len();
+            section_index.insert(name.clone(), pos);
+            sections.push((name, vec![index]));
         }
     }
     let api = |name: &str| name.starts_with("API MODELS");
@@ -367,10 +391,30 @@ pub(super) fn footer(entries: &[Entry], providers_configured: bool) -> Footer {
     }
 }
 
+#[derive(PartialEq, Eq)]
+struct RowsCacheKey {
+    data_rev: u64,
+    query: SharedString,
+    show_older: bool,
+    runtime: Option<Runtime>,
+    overlay_runtime: Option<Runtime>,
+    host_opencode: Option<bool>,
+    host_oxa: bool,
+    oxa_provider: bool,
+}
+
+struct CachedRows {
+    key: RowsCacheKey,
+    rows: Rc<Vec<Row>>,
+    models: Rc<Vec<usize>>,
+}
+
 pub(super) struct ModelPicker {
     link: crate::platform::HostLink,
     entries: Vec<Entry>,
     favorites: Vec<String>,
+    data_rev: u64,
+    cached_rows: Option<CachedRows>,
     search: Entity<InputState>,
     /// Index into the model rows (headings are skipped).
     cursor: usize,
@@ -431,6 +475,7 @@ impl ModelPicker {
                 match result {
                     Ok(settings) => {
                         this.favorites = settings.favorites;
+                        this.data_rev = this.data_rev.wrapping_add(1);
                         if !this.target_catalog {
                             this.providers = settings.providers;
                             this.oxa_provider = settings.oxa_provider;
@@ -447,6 +492,8 @@ impl ModelPicker {
             link,
             entries: dedup(entries),
             favorites: vec![],
+            data_rev: 0,
+            cached_rows: None,
             search,
             cursor: 0,
             scroll: UniformListScrollHandle::new(),
@@ -564,6 +611,7 @@ impl ModelPicker {
     /// Replace the catalog, keeping the search text and cursor position.
     pub(super) fn set_entries(&mut self, entries: Vec<Entry>, cx: &mut Context<Self>) {
         self.entries = dedup(entries);
+        self.data_rev = self.data_rev.wrapping_add(1);
         self.cursor = 0;
         cx.notify();
     }
@@ -578,37 +626,69 @@ impl ModelPicker {
         cx.notify();
     }
 
-    fn query(&self, cx: &App) -> String {
-        self.search.read(cx).value().to_string()
-    }
-
-    fn rows(&self, cx: &App) -> Vec<Row> {
-        let configured = match self.runtime.or(self.overlay_runtime) {
-            Some(Runtime::Oxa) if !self.host_oxa_available() => return vec![],
-            Some(Runtime::Oxa) => Some(
-                self.entries
+    fn rows(&mut self, cx: &App) -> (Rc<Vec<Row>>, Rc<Vec<usize>>) {
+        let query = self.search.read(cx).value();
+        let key = RowsCacheKey {
+            data_rev: self.data_rev,
+            query: query.clone(),
+            show_older: self.show_older,
+            runtime: self.runtime,
+            overlay_runtime: self.overlay_runtime,
+            host_opencode: self.host_opencode,
+            host_oxa: self.host_oxa,
+            oxa_provider: self.oxa_provider,
+        };
+        if let Some(cached) = &self.cached_rows
+            && cached.key == key
+        {
+            return (Rc::clone(&cached.rows), Rc::clone(&cached.models));
+        }
+        let rows = match self.runtime.or(self.overlay_runtime) {
+            Some(Runtime::Oxa) if !self.host_oxa_available() => vec![],
+            Some(Runtime::Oxa) => {
+                let configured: HashSet<&str> = self
+                    .entries
                     .iter()
                     .filter_map(|entry| entry.id.strip_prefix(API_PREFIX))
-                    .collect(),
-            ),
-            Some(Runtime::OpenCode) if self.runtime.is_some() => {
-                let Some(catalog) = &self.route_catalog else {
-                    return vec![];
-                };
-                if !self.host_opencode_available() {
-                    return vec![];
-                }
-                Some(catalog.read(cx).iter().map(String::as_str).collect())
+                    .collect();
+                arrange(
+                    &self.entries,
+                    &self.favorites,
+                    &query,
+                    self.show_older,
+                    Some(&configured),
+                )
             }
-            _ => None,
+            Some(Runtime::OpenCode) if self.runtime.is_some() => match &self.route_catalog {
+                Some(catalog) if self.host_opencode_available() => {
+                    let configured: HashSet<&str> =
+                        catalog.read(cx).iter().map(String::as_str).collect();
+                    arrange(
+                        &self.entries,
+                        &self.favorites,
+                        &query,
+                        self.show_older,
+                        Some(&configured),
+                    )
+                }
+                _ => vec![],
+            },
+            _ => arrange(
+                &self.entries,
+                &self.favorites,
+                &query,
+                self.show_older,
+                None,
+            ),
         };
-        arrange(
-            &self.entries,
-            &self.favorites,
-            &self.query(cx),
-            self.show_older,
-            configured.as_ref(),
-        )
+        let models = Rc::new(model_rows(&rows));
+        let rows = Rc::new(rows);
+        self.cached_rows = Some(CachedRows {
+            key,
+            rows: Rc::clone(&rows),
+            models: Rc::clone(&models),
+        });
+        (rows, models)
     }
 
     /// List API aliases the catalog lacks, so every configured model can be chosen.
@@ -625,6 +705,7 @@ impl ModelPicker {
                     ..api_entry(&id)
                 }),
         );
+        self.data_rev = self.data_rev.wrapping_add(1);
     }
 
     /// Refresh the API model list from the installed `ox`.
@@ -651,8 +732,7 @@ impl ModelPicker {
     }
 
     fn choose_current(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        let rows = self.rows(cx);
-        let models = model_rows(&rows);
+        let (rows, models) = self.rows(cx);
         if let Some(Row::Model { entry, .. }) = models
             .get(self.cursor.min(models.len().saturating_sub(1)))
             .map(|&ix| &rows[ix])
@@ -662,8 +742,7 @@ impl ModelPicker {
     }
 
     fn move_cursor(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let rows = self.rows(cx);
-        let models = model_rows(&rows);
+        let (_rows, models) = self.rows(cx);
         if models.is_empty() {
             return;
         }
@@ -683,6 +762,7 @@ impl ModelPicker {
         let id = bare(id);
         let add = !self.favorites.iter().any(|f| f == id);
         self.favorites = apply_delta(&self.favorites, id, add);
+        self.data_rev = self.data_rev.wrapping_add(1);
         self.pending_stars += 1;
         let id = id.to_owned();
         let link = self.link.clone();
@@ -697,6 +777,7 @@ impl ModelPicker {
                         // the last write reports the saved list.
                         if this.pending_stars == 0 {
                             this.favorites = saved.clone();
+                            this.data_rev = this.data_rev.wrapping_add(1);
                         }
                         this.notice = None;
                         cx.emit(ModelPickerEvent::Starred(saved));
@@ -711,6 +792,7 @@ impl ModelPicker {
                                     let _ = this.update(cx, |s, cx| {
                                         if s.pending_stars == 0 {
                                             s.favorites = snapshot.favorites;
+                                            s.data_rev = s.data_rev.wrapping_add(1);
                                             cx.notify()
                                         }
                                     });
@@ -956,12 +1038,10 @@ fn write_star(
 impl Render for ModelPicker {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::get(cx);
-        let rows = self.rows(cx);
-        let models = model_rows(&rows);
+        let (rows, models) = self.rows(cx);
         self.cursor = self.cursor.min(models.len().saturating_sub(1));
         let selected = models.get(self.cursor).copied();
         let count = rows.len();
-        let rows = Rc::new(rows);
         let mut view = kit::col()
             .id("model-picker")
             .w_full()
