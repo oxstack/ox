@@ -335,6 +335,19 @@ fn terminal_toolbar(
         }))
 }
 
+#[derive(Default)]
+struct LocalPanels(Vec<WeakEntity<Panel>>);
+impl Global for LocalPanels {}
+
+pub(crate) fn has_live_panel(cx: &App) -> bool {
+    cx.try_global::<LocalPanels>().is_some_and(|panels| {
+        panels.0.iter().filter_map(WeakEntity::upgrade).any(|p| {
+            let panel = p.read(cx);
+            panel.is_running() || panel.prepare.is_some()
+        })
+    })
+}
+
 impl Panel {
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -347,6 +360,10 @@ impl Panel {
         inline: bool,
         cx: &mut Context<Self>,
     ) -> Self {
+        let weak = cx.weak_entity();
+        let panels = cx.default_global::<LocalPanels>();
+        panels.0.retain(|p| p.upgrade().is_some());
+        panels.0.push(weak);
         cx.on_release(|s: &mut Panel, cx| {
             s.terminal.take();
             if let Some(callback) = s.on_exit.take() {

@@ -38,6 +38,7 @@ pub struct Updates {
     dismissed: Option<String>,
     manual: bool,
     idle_wait: Option<Task<()>>,
+    relaunch_hold: Option<std::process::ChildStdin>,
 }
 impl Global for Updates {}
 
@@ -120,11 +121,12 @@ fn automatic_install_enabled(cx: &App) -> bool {
     cx.try_global::<Updates>()
         .and_then(|u| u.store.as_deref())
         .and_then(|store| {
-            ox_host_web::host_updates::preferences::read(store)
+            use ox_host_web::host_updates::preferences;
+            preferences::read(store)
                 .ok()
-                .flatten()
+                .map(|p| preferences::mode(p.as_ref()))
         })
-        .is_some_and(|prefs| prefs.mode == ox_host_web::host_updates::Mode::Automatic)
+        == Some(ox_host_web::host_updates::Mode::Automatic)
 }
 
 /// Called when the local session host reports its version on connect/reconnect.
@@ -154,8 +156,14 @@ pub fn can_act(cx: &App) -> bool {
     })
 }
 
-fn restart_desktop(store: &std::path::Path, cx: &mut App) {
-    crate::views::workbench::drafts::save_all(cx);
+fn restart_desktop(store: &std::path::Path, candidate: Candidate, automatic: bool, cx: &mut App) {
+    if let Err(e) = crate::views::workbench::drafts::save_all(cx) {
+        cx.global_mut::<Updates>().state = State::RestartFailed(
+            candidate,
+            format!("Could not save the draft before restarting: {e}"),
+        );
+        return;
+    }
     #[cfg(target_os = "macos")]
     let path = cx
         .global::<Updates>()
@@ -164,6 +172,19 @@ fn restart_desktop(store: &std::path::Path, cx: &mut App) {
         .unwrap_or_else(|| store.join("current/OX Desktop.app"));
     #[cfg(not(target_os = "macos"))]
     let path = ox_host_service::managed_install::active_binary(store, "ox-desktop");
+    if automatic && cx.active_window().is_none() {
+        match versions::restart_in_background(&path, cx.global::<crate::app::ClientOnly>().0) {
+            Ok(hold) => {
+                cx.global_mut::<Updates>().relaunch_hold = Some(hold);
+                cx.quit();
+            }
+            Err(e) => {
+                cx.global_mut::<Updates>().state =
+                    State::RestartFailed(candidate, format!("Could not relaunch Desktop: {e}"))
+            }
+        }
+        return;
+    }
     cx.set_restart_path(path);
     cx.restart();
 }
@@ -261,7 +282,7 @@ fn wait_for_idle(automatic: bool, cx: &mut App) {
                     if automatic && !automatic_install_enabled(cx) {
                         cancel_idle(cx);
                     } else {
-                        restart_desktop(&store, cx);
+                        restart_desktop(&store, candidate, automatic, cx);
                     }
                 });
                 break;
@@ -349,7 +370,7 @@ fn apply(
     let host_already_updated = candidate.digest == "current"
         && u.local_host_version.as_deref() == Some(candidate.version.as_str());
     if host_already_updated {
-        restart_desktop(&store, cx);
+        restart_desktop(&store, candidate, automatic, cx);
         return;
     }
     let finder = u.finder_bundle.is_some();
@@ -384,15 +405,16 @@ fn apply(
                 if automatic
                     && crate::views::workbench::drafts::block_reason(cx, true).is_some() =>
             {
-                // Activation succeeded while the user was typing or attaching an image.
-                // The installed version is available on the next normal restart.
+                // Input may have arrived during activation. Resume the idle wait
+                // for the installed package as soon as this callback returns.
                 cx.global_mut::<Updates>().state = State::Ready(Candidate {
                     digest: "current".into(),
                     ..candidate
                 });
+                wait_for_idle(true, cx);
             }
             Ok(true) => {
-                restart_desktop(&store, cx);
+                restart_desktop(&store, candidate, automatic, cx);
             }
             Err(e) => {
                 let active = store.join("current").canonicalize().ok();
