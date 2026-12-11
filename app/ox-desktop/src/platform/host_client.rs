@@ -1952,6 +1952,7 @@ mod process_monitor_tests {
     #[test]
     fn handshake_stream_keeps_write_timeout_configured() {
         let (client, mut server) = UnixStream::pair().unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
         let peer = thread::spawn(move || {
             server
                 .set_read_timeout(Some(Duration::from_secs(5)))
@@ -1964,6 +1965,10 @@ mod process_monitor_tests {
                 r#"{{"type":"hello","version":{VERSION},"capabilities":[],"routes":{{"aliases":[],"runtimes":[]}},"projects":[]}}"#
             )
             .unwrap();
+            // Keep the peer socket open until the client finishes clearing its
+            // post-handshake read timeout (macOS returns EINVAL on setsockopt
+            // after the peer closes).
+            let _ = done_rx.recv_timeout(Duration::from_secs(5));
         });
         let ((_input, socket, _, _), _) = handshake_stream(client, None).unwrap();
         assert_eq!(
@@ -1971,6 +1976,7 @@ mod process_monitor_tests {
             Some(Duration::from_secs(15))
         );
         assert_eq!(socket.read_timeout().unwrap(), None);
+        let _ = done_tx.send(());
         peer.join().unwrap();
     }
 }
