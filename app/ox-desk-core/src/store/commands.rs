@@ -302,7 +302,7 @@ impl Store {
             {
                 status.kind = "idle".into();
                 self.catalog_revision += 1;
-                self.changed.mark(Changed::THREADS);
+                self.changed.catalog_row(id);
             }
             let _ = self.forward(crate::actions::Action::DismissError(id.to_owned()));
         } else if matches!(self.link, crate::links::Link::Claude(_)) {
@@ -317,11 +317,11 @@ impl Store {
         {
             status.kind = "idle".into();
             self.catalog_revision += 1;
-            self.changed.mark(Changed::THREADS);
+            self.changed.catalog_row(id);
         }
         if cleared {
             self.changed.transcript(id);
-            self.changed.mark(Changed::THREADS);
+            self.changed.catalog_row(id);
         }
     }
     pub(crate) fn run_command(

@@ -550,10 +550,10 @@ impl Store {
                 if let Some(row) = self.catalog.get_mut(&thread) {
                     row.name = name;
                     self.catalog_revision += 1;
+                    self.changed.catalog_row(&thread);
                     if self.listing {
                         self.created_while_listing.insert(thread);
                     }
-                    self.changed.mark(Changed::THREADS);
                 }
             }
             Notification::Archived(id) => {

@@ -55,6 +55,9 @@ impl Catalog {
     pub(super) fn get(&self, id: &str) -> Option<&ThreadRow> {
         self.rows.get(*self.positions.get(id)?)
     }
+    pub(super) fn position(&self, id: &str) -> Option<usize> {
+        self.positions.get(id).copied()
+    }
     pub(super) fn get_mut(&mut self, id: &str) -> Option<&mut ThreadRow> {
         self.rows.get_mut(*self.positions.get(id)?)
     }
@@ -70,6 +73,19 @@ impl Catalog {
                 self.rows.push(row);
             }
             std::collections::hash_map::Entry::Occupied(pos) => self.rows[*pos.get()] = row,
+        }
+    }
+    /// Replace an existing row in place without bumping `self.stamp`, so callers
+    /// that mark `Changed::catalog_row` can take the O(1) single-row projection path.
+    /// Falls back to [`Self::insert`] if the row is not yet present.
+    pub(super) fn replace_existing(&mut self, mut row: ThreadRow) -> bool {
+        if let Some(&pos) = self.positions.get(&row.id) {
+            self.titles.decorate(&mut row);
+            self.rows[pos] = row;
+            true
+        } else {
+            self.insert(row);
+            false
         }
     }
     /// A late list/read can enrich a placeholder without undoing a live rename.
@@ -185,17 +201,17 @@ impl super::Store {
             && row.model.is_none()
         {
             row.model = Some(model.clone());
-            self.title_changed();
+            self.title_changed(&source.id);
         }
         if source.worker
             && let Some(row) = self.catalog.get_mut(&source.id)
             && !row.worker
         {
             row.worker = true;
-            self.title_changed();
+            self.title_changed(&source.id);
         }
         if self.catalog.merge_title(source) {
-            self.title_changed();
+            self.title_changed(&source.id);
         }
         if source.parent_thread_id.is_some()
             && let Some(row) = self.catalog.get_mut(&source.id)
@@ -203,12 +219,12 @@ impl super::Store {
         {
             row.parent_thread_id.clone_from(&source.parent_thread_id);
             self.record_lineage(source);
-            self.title_changed();
+            self.title_changed(&source.id);
         }
     }
-    fn title_changed(&mut self) {
+    fn title_changed(&mut self, id: &str) {
         self.catalog_revision += 1;
-        self.changed.mark(crate::changed::Changed::THREADS);
+        self.changed.catalog_row(id);
     }
     pub(super) fn prompt_preview<'a>(
         &mut self,
@@ -217,7 +233,7 @@ impl super::Store {
         line: impl FnOnce() -> Option<&'a str>,
     ) {
         if self.catalog.infer_preview(id, source, line) {
-            self.title_changed();
+            self.title_changed(id);
         }
     }
     pub fn catalog_row(&self, id: &str) -> Option<&ThreadRow> {
@@ -245,7 +261,7 @@ impl super::Store {
     pub(super) fn activity_status(&mut self, id: &str, status: Status) {
         if let Some(row) = self.catalog.get_mut(id) {
             row.status = Some(status);
-            self.changed.mark(crate::changed::Changed::THREADS);
+            self.changed.catalog_row(id);
         }
     }
     pub(super) fn observed_row(&mut self, row: ThreadRow) {
@@ -306,9 +322,13 @@ impl super::Store {
             }
         }
         self.record_lineage(&row);
-        self.catalog.insert(row);
+        let id = row.id.clone();
         self.catalog_revision += 1;
-        self.changed.mark(crate::changed::Changed::THREADS);
+        if self.catalog.replace_existing(row) {
+            self.changed.catalog_row(&id);
+        } else {
+            self.changed.mark(crate::changed::Changed::THREADS);
+        }
     }
 }
 
@@ -346,7 +366,7 @@ impl super::Store {
         let unread = !self.front || self.selected.as_ref() != Some(&activity.thread);
         if unread && !row.unread {
             row.unread = true;
-            self.changed.mark(crate::changed::Changed::THREADS);
+            self.changed.catalog_row(&activity.thread);
         }
         let kind = match &activity.change {
             Change::TurnStarted => "active",
@@ -364,7 +384,7 @@ impl super::Store {
         row.updated_at = elapsed.as_secs() as i64;
         row.activity_order = elapsed.as_nanos();
         self.catalog_revision += 1;
-        self.changed.mark(crate::changed::Changed::THREADS);
+        self.changed.catalog_row(&activity.thread);
     }
 }
 

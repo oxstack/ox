@@ -911,7 +911,7 @@ impl Store {
             }
         }
         self.changed.transcript(&id);
-        self.changed.mark(Changed::THREADS);
+        self.changed.catalog_row(&id);
         Ok(())
     }
 
@@ -2073,7 +2073,7 @@ impl Store {
                         ));
                     }
                     self.catalog_revision += 1;
-                    self.changed.mark(Changed::THREADS);
+                    self.changed.catalog_row(&id);
                 }
             }
             wire::Update::Usage { used, size } => {

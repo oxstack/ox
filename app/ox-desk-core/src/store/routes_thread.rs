@@ -1,7 +1,7 @@
 //! The operator's explicit model choice belongs to one thread on one billing provider.
 use super::{Pending, Route, Store};
+use crate::codex::request::Call;
 use crate::runtime::Billing;
-use crate::{changed::Changed, codex::request::Call};
 use serde::Deserialize;
 use std::io;
 
@@ -373,7 +373,7 @@ impl Store {
             if let Some(row) = self.catalog.get_mut(id) {
                 row.model = Some(next.model.clone());
                 self.catalog_revision += 1;
-                self.changed.mark(Changed::THREADS);
+                self.changed.catalog_row(id);
             }
             t.error = None;
             t.model = Some(next.model);
