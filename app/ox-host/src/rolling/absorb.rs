@@ -96,7 +96,12 @@ pub(crate) fn merge(state: &Path, other: &Path) -> io::Result<()> {
         copy_missing(&other.join(dir), &state.join(dir))?;
     }
     ours.change(|data| *data = merged)?;
-    for dir in ["action-receipts-v1", "handoff-exports"] {
+    // A committed move whose destination was away resumes from its bundle.
+    for dir in [
+        "action-receipts-v1",
+        "handoff-exports",
+        crate::move_bundle::OUTGOING,
+    ] {
         copy_missing(&other.join(dir), &state.join(dir))?;
     }
     let mut worktrees = crate::worktrees::load(state);
@@ -316,6 +321,13 @@ mod tests {
         ledger(&other, data);
         fs::create_dir_all(other.join("action-receipts-v1")).unwrap();
         fs::write(other.join("action-receipts-v1/abc"), "receipt").unwrap();
+        // A committed move whose destination was away still has its bundle.
+        fs::create_dir_all(other.join("outgoing-session-moves/m")).unwrap();
+        fs::write(
+            other.join("outgoing-session-moves/m/manifest.json"),
+            "bundle",
+        )
+        .unwrap();
         fs::write(
             other.join("session-moves-v1.json"),
             json!({"host": uuid::Uuid::nil(), "moves": {"m": {"kept": true}}}).to_string(),
@@ -344,6 +356,10 @@ mod tests {
         assert_eq!(
             fs::read_to_string(state.join("action-receipts-v1/abc")).unwrap(),
             "receipt"
+        );
+        assert_eq!(
+            fs::read_to_string(state.join("outgoing-session-moves/m/manifest.json")).unwrap(),
+            "bundle"
         );
         let moves: Value =
             serde_json::from_slice(&fs::read(state.join("session-moves-v1.json")).unwrap())

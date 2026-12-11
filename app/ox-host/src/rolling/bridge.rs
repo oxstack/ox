@@ -807,7 +807,26 @@ fn local_opencode(start: &ox_desk_core::origin::WorkerStart) -> bool {
     start.host.is_none() && start.runtime == ox_desk_core::runtime::Runtime::OpenCode
 }
 
-const OPENCODE_WORKER: &str = "OpenCode workers start on the OX release this host has run so far, and this parent runs on the new release while the update finishes. Try again once the update completes.";
+const OPENCODE_WORKER: &str = "OpenCode starts on the OX release this host has run so far, and this conversation runs on the new release while the update finishes. Try again once the update completes.";
+
+/// The conversation that would start an OpenCode worker or handoff on this
+/// host, from a button or a typed `/worker` or `/handoff` command.
+fn opencode_from(action: &Action) -> Option<&str> {
+    use ox_desk_core::{handoff::HandoffStart, origin::WorkerStart};
+    let local_handoff = |h: &HandoffStart| {
+        h.host.is_none() && h.runtime == ox_desk_core::runtime::Runtime::OpenCode
+    };
+    match action {
+        Action::StartWorker(start) => local_opencode(start).then_some(start.parent.as_str()),
+        Action::StartHandoff(start) => local_handoff(start).then_some(start.source.as_str()),
+        Action::SendText(Some(thread), text) | Action::SendImages(Some(thread), text, _) => {
+            let worker = matches!(WorkerStart::parse_command(thread, text), Some(Ok(s)) if local_opencode(&s));
+            let handoff = matches!(HandoffStart::parse_command(thread, text), Some(Ok(h)) if local_handoff(&h));
+            (worker || handoff).then_some(thread.as_str())
+        }
+        _ => None,
+    }
+}
 
 /// A request no engine can take while both run: an OpenCode worker for a
 /// parent on the second engine (OpenCode stays with the primary, see
@@ -825,17 +844,15 @@ fn refused(pool: &Pool, request: &Client) -> io::Result<Option<Box<Server>>> {
             (id, OPENCODE_WORKER.to_owned())
         }
         Client::Act {
-            id,
-            scope,
-            action: Action::StartWorker(start),
-            ..
-        } if local_opencode(start)
-            && pool.owners.owner(
-                &crate::runtime::canonical_scope(scope.clone())?,
-                "native",
-                &start.parent,
-            )? == Some(Slot::Secondary) =>
-        {
+            id, scope, action, ..
+        } => {
+            let Some(parent) = opencode_from(action) else {
+                return Ok(None);
+            };
+            let scope = crate::runtime::canonical_scope(scope.clone())?;
+            if pool.owners.owner(&scope, "native", parent)? != Some(Slot::Secondary) {
+                return Ok(None);
+            }
             return Ok(Some(Box::new(Server::Error {
                 id: Some(id.clone()),
                 message: OPENCODE_WORKER.into(),

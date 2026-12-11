@@ -2851,7 +2851,9 @@ impl Engine {
         let sender = approved_mode
             .as_ref()
             .map_or_else(|| self.sender(id), |(_, sender)| sender.clone());
-        let upload = crate::attachments::stage(&self.state_dir, &action)?;
+        // Prompts name the files by path, so they stay in the host's own state
+        // directory, which a second engine shares and which outlives it.
+        let upload = crate::attachments::stage(&self.host_dir, &action)?;
         let submitted = upload.as_ref().map_or(&action, |(prompt, _)| prompt);
         let first_moved_input = self.moved_claude_input(scope, submitted)?;
         let live = self.running.get_mut(scope).expect("validated live scope");

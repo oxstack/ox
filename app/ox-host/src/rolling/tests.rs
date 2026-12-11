@@ -1150,6 +1150,46 @@ fn opencode_workers_and_message_prefixes_find_their_engine() {
         (reply["type"].as_str(), reply["id"].as_str()),
         (Some("error"), Some("worker"))
     );
+    // Or hands its conversation to OpenCode, with the button or a command.
+    let handoff = ox_desk_core::handoff::HandoffStart::parse_command(
+        "claude:api:abc123",
+        "/handoff opencode:fixture/model carry on",
+    )
+    .unwrap()
+    .unwrap();
+    for (id, action) in [
+        (
+            "handoff",
+            ox_desk_core::actions::Action::StartHandoff(handoff),
+        ),
+        (
+            "typed",
+            ox_desk_core::actions::Action::SendText(
+                Some("claude:api:abc123".into()),
+                "/worker opencode:fixture/model fix the tests".into(),
+            ),
+        ),
+    ] {
+        send(&mut c.public, &act(id, &scope, action));
+        let reply = line(&mut c.reader);
+        assert_eq!(
+            (reply["type"].as_str(), reply["id"].as_str()),
+            (Some("error"), Some(id))
+        );
+    }
+    // Its other messages reach it.
+    send(
+        &mut c.public,
+        &act(
+            "plain",
+            &scope,
+            ox_desk_core::actions::Action::SendText(
+                Some("claude:api:abc123".into()),
+                "fix the tests".into(),
+            ),
+        ),
+    );
+    assert_eq!(next_remote().0["id"], "plain");
     // A unique prefix reaches the engine that runs the conversation.
     let message = |id: &str, thread: &str| {
         serde_json::to_value(Client::MessageSession {
