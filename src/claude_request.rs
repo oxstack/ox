@@ -813,9 +813,9 @@ fn tool_result_output(
         Value::String(text) => Ok(json!(text)),
         Value::Null => Ok(json!("")),
         Value::Array(blocks) => {
-            let mut text = String::new();
-            let mut parts = Vec::new();
-            let mut has_image = false;
+            let mut text_blocks: Vec<std::borrow::Cow<'_, str>> = Vec::new();
+            let mut total_len = 0usize;
+            let mut parts: Option<Vec<Value>> = None;
             for (index, block) in blocks.iter().enumerate() {
                 let block_path = format!("{path}.content[{index}]");
                 let block = block
@@ -824,19 +824,34 @@ fn tool_result_output(
                 match required_str(block, "type", &block_path)? {
                     "text" => {
                         let value = field_str(block, "text", &block_path)?;
-                        text.push_str(value);
-                        parts.push(json!({ "type": "input_text", "text": value }));
+                        if let Some(parts) = parts.as_mut() {
+                            parts.push(json!({ "type": "input_text", "text": value }));
+                        } else {
+                            total_len += value.len();
+                            text_blocks.push(std::borrow::Cow::Borrowed(value));
+                        }
                     }
                     "image" => {
-                        has_image = true;
-                        parts.push(image_part(block, &block_path)?);
+                        let image = image_part(block, &block_path)?;
+                        let parts = parts.get_or_insert_with(|| {
+                            let mut seeded = Vec::with_capacity(blocks.len());
+                            for prev in text_blocks.drain(..) {
+                                seeded.push(json!({ "type": "input_text", "text": prev }));
+                            }
+                            seeded
+                        });
+                        parts.push(image);
                     }
                     "tool_reference" => {
                         let name = required_str(block, "tool_name", &block_path)?;
                         tools.activate(name);
                         let value = tool_reference_text(name);
-                        text.push_str(&value);
-                        parts.push(json!({ "type": "input_text", "text": value }));
+                        if let Some(parts) = parts.as_mut() {
+                            parts.push(json!({ "type": "input_text", "text": value }));
+                        } else {
+                            total_len += value.len();
+                            text_blocks.push(std::borrow::Cow::Owned(value));
+                        }
                     }
                     other => {
                         return Err(format!(
@@ -845,10 +860,18 @@ fn tool_result_output(
                     }
                 }
             }
-            if has_image {
+            if let Some(parts) = parts {
                 Ok(Value::Array(parts))
+            } else if text_blocks.is_empty() {
+                Ok(Value::String(String::new()))
+            } else if text_blocks.len() == 1 {
+                Ok(Value::String(text_blocks.pop().unwrap().into_owned()))
             } else {
-                Ok(json!(text))
+                let mut text = String::with_capacity(total_len);
+                for block in text_blocks {
+                    text.push_str(&block);
+                }
+                Ok(Value::String(text))
             }
         }
         _ => Err(format!(
