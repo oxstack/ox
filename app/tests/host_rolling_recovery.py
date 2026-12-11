@@ -6,10 +6,10 @@ With the real host, OX helper and installed Claude Code against a local
 Messages API, the fixture:
 
 - holds a turn on the primary, stages a second copy of the release beside it
-  and starts a conversation there. It holds that conversation's next turn and
-  kills the second engine with SIGKILL. The next client connection starts it
-  again, the retried send is not replayed, and the conversation continues on
-  the restarted engine;
+  and holds the first turn of a conversation there too, then kills the second
+  engine with SIGKILL before Claude Code has saved the prompt. The next client
+  connection starts it again, the retried start is not replayed, and the
+  conversation continues on the restarted engine;
 - kills the primary with SIGKILL while both run a turn: a crash during the
   switch. Every engine and native client stops with it: no orphan keeps writing
   either ledger. The login service's restart starts the selected package, the
@@ -195,33 +195,27 @@ def run(root, new, ox, claude, previous=None):
         )
         phone, _ = connect(endpoint)
         ready(phone, scope)
+        # Killed during its first turn, before Claude Code saved the prompt.
+        two = hold("HOLD-TWO")
         count = len(launched(launches))
-        phone.act(scope, "two", {"send_text": [None, "TWO on the second engine"]})
+        phone.act(scope, "two", {"send_text": [None, "HOLD-TWO on the second engine"]})
         t2 = opened(phone, "two")["thread"]
-        finish(phone, scope)
+        assert two[0].wait(30), "The second conversation waited for the first turn"
         assert ran_on_second_engine(count, primary), launches.read_text()
-        three = hold("HOLD-THREE")
-        count = len(launched(launches))
-        phone.act(scope, "three", {"send_text": [t2, "HOLD-THREE on the second engine"]})
-        assert opened(phone, "three")["type"] != "error"
-        assert three[0].wait(30), "The second engine's turn never reached the provider"
-        # The second engine's Claude Code process stays open between turns.
-        assert primary.pid not in launcher_pids(launches, count), launches.read_text()
         [engine] = engines(primary.pid)
         children = descendants(engine) | {engine}
-        assert len(children) > 1, "The second engine ran no native client"
         os.kill(engine, signal.SIGKILL)
         assert not wait_gone(children, 20), "The second engine's clients outlived it"
-        three[1].set()
+        two[1].set()
         phone.close()
         phone, _ = connect(endpoint)
         wait(lambda: engines(primary.pid), 15, "The second engine was not started again")
         state = ready(phone, scope)
         assert row(state, t2) and row(state, t2)["status"] != "running", row(state, t2)
-        phone.act(scope, "three", {"send_text": [t2, "HOLD-THREE on the second engine"]})
-        opened(phone, "three")
+        phone.act(scope, "two", {"send_text": [None, "HOLD-TWO on the second engine"]})
+        assert opened(phone, "two").get("thread") == t2
         time.sleep(1)
-        assert sum(p.startswith("HOLD-THREE") for p in deliveries) == 1, deliveries
+        assert sum(p.startswith("HOLD-TWO") for p in deliveries) == 1, deliveries
         four = hold("HOLD-FOUR")
         count = len(launched(launches))
         phone.act(scope, "four", {"send_text": [t2, "HOLD-FOUR on the second engine"]})

@@ -26,6 +26,8 @@ from claude_stock_session import setup
 from host_fixture import descendants, session_host
 from host_stock_session import change
 from host_upgrade_session import hello, ready, finish
+import copy
+import uuid
 
 
 def install(store, name, host, ox, trace):
@@ -69,6 +71,72 @@ def executable(pid):
         return None
 
 
+def tracked(client):
+    """`client`, remembering the cursor of the last frame it read."""
+    read = client.read
+
+    def reading():
+        frame = read()
+        if "cursor" in frame:
+            client.cursor = frame["cursor"]
+        for update in frame.get("changes", []):
+            if update["kind"] in ("state", "timeline_state"):
+                client.patched.add(update.get("thread"))
+        return frame
+
+    client.patched = set()
+    client.read = reading
+    return client
+
+
+def normal(detail):
+    """A detail as both sides compare it: a null member reads as a missing one, and
+    reviews come with a thread's items, not with its snapshot."""
+    if isinstance(detail, dict):
+        return {k: normal(v) for k, v in detail.items() if v is not None and k != "reviews"}
+    if isinstance(detail, list):
+        return [normal(v) for v in detail]
+    return detail
+
+
+def same_details(client, endpoint, scope, threads):
+    """The scope and thread details `client` merged from both engines' patches are
+    the whole details a new client is sent."""
+    until = time.monotonic() + 20
+    while True:
+        fresh, _ = hello(endpoint)
+        try:
+            state = ready(fresh, scope)
+        finally:
+            fresh.close()
+        # Both engines answer after the frames they sent before.
+        key = uuid.uuid4().hex
+        client.send(type="list_processes", id=key)
+        client.until(lambda f: f.get("id") == key)
+        held = json.dumps(state["scope"], sort_keys=True)
+        theirs = [state["detail"]] + [state["transcripts"][t]["detail"] for t in threads]
+        ours = [client.details.get(held)] + [client.details.get((held, t)) for t in threads]
+        if normal(theirs) == normal(ours):
+            return
+        assert time.monotonic() < until, (normal(ours), normal(theirs))
+        time.sleep(0.5)
+
+
+def resumed(client, endpoint, scope):
+    """`client` closed and reconnected from its last cursor across both engines: the
+    replay ends without a snapshot."""
+    client.close()
+    again, _ = hello(endpoint)
+    again = tracked(again)
+    again.details = copy.deepcopy(client.details)
+    again.open(scope, client.cursor)
+    end = again.until(
+        lambda f: f["type"] == "snapshot" or (f["type"] == "delta" and not f["changes"])
+    )
+    assert end["type"] == "delta", "A merged connection could not resume"
+    return again
+
+
 def launched(trace, start=0):
     """The ox-host executable that started each native client, from `start` on."""
     if not trace.exists():
@@ -102,12 +170,20 @@ def run(root, before, after, ox, claude, third=None):
         held, release, second = threading.Event(), threading.Event(), threading.Event()
 
         release_second = threading.Event()
+        other, release_other = threading.Event(), threading.Event()
+        quick, release_quick = threading.Event(), threading.Event()
         deliveries = []
 
         def respond(body, prompt):
             if prompt.startswith("FIRST-RELEASE"):
                 held.set()
                 release.wait(90)
+            if prompt.startswith("OTHER-FIRST"):
+                other.set()
+                release_other.wait(90)
+            if prompt.startswith("QUICK-NEW"):
+                quick.set()
+                release_quick.wait(90)
             if prompt.startswith("SECOND-RELEASE"):
                 deliveries.append(prompt)
                 second.set()
@@ -123,6 +199,8 @@ def run(root, before, after, ox, claude, third=None):
         with session_host(old, root, env, log) as primary:
             resources.callback(release.set)
             resources.callback(release_second.set)
+            resources.callback(release_other.set)
+            resources.callback(release_quick.set)
             client, identity = hello(env["OX_HOST_SOCKET"])
             ready(client, scope)
             client.act(
@@ -132,6 +210,13 @@ def run(root, before, after, ox, claude, third=None):
                 lambda f: f.get("id") == "first" and f["type"] == "opened"
             )["thread"]
             assert held.wait(30), "first turn never reached the provider"
+            # A second turn on the primary ends while the primary stays busy, so a
+            # merged client gets thread patches from both engines.
+            client.act(scope, "other", {"send_text": [None, "OTHER-FIRST hold this"]})
+            other_id = client.until(
+                lambda f: f.get("id") == "other" and f["type"] == "opened"
+            )["thread"]
+            assert other.wait(30), "the other turn never reached the provider"
             assert str(old) in launched(launches)
             (store / "previous").symlink_to(old.parent.parent)
             (store / "selected").symlink_to(new.parent.parent)
@@ -165,6 +250,7 @@ def run(root, before, after, ox, claude, third=None):
             previous_launches = len(launched(launches))
             endpoint = env["OX_HOST_SOCKET"]
             phone, successor = hello(endpoint)
+            phone = tracked(phone)
             assert identity["host"]["id"] == successor["host"]["id"]
             ready(phone, scope)
             try:
@@ -219,8 +305,36 @@ def run(root, before, after, ox, claude, third=None):
                     thread for process in processes for thread in process["threads"]
                 }
                 assert {first_id, response["thread"]}.issubset(threads), threads
+                # One turn ends on each engine while both stay busy.
+                phone.act(scope, "quick", {"send_text": [None, "QUICK-NEW on the new release"]})
+                quick_id = phone.until(
+                    lambda f: f.get("id") == "quick" and f["type"] == "opened"
+                )["thread"]
+                assert quick.wait(30), "the quick turn never reached the provider"
+                both = [other_id, quick_id]
+                for thread in both:
+                    phone.read_items(scope, thread)
+                for done, thread in ((release_other, other_id), (release_quick, quick_id)):
+                    done.set()
+                    phone.until(
+                        lambda f: (n := change(f, "notification"))
+                        and n["thread"] == thread
+                        and n["event"] == "finished"
+                    )
+                assert set(both) <= phone.patched, (phone.patched, both)
+                same_details(phone, endpoint, scope, both)
+                phone = resumed(phone, endpoint, scope)
+                same_details(phone, endpoint, scope, both)
+                print(
+                    "A client merged both engines' detail patches and resumed across them",
+                    flush=True,
+                )
                 release.set()
-                finish(client, scope)
+                client.until(
+                    lambda f: (n := change(f, "notification"))
+                    and n["thread"] == first_id
+                    and n["event"] == "finished"
+                )
                 print("First conversation completed on the old release", flush=True)
                 until = time.monotonic() + 25
                 while Path(f"/proc/{primary.pid}/exe").resolve() != new:
@@ -384,6 +498,7 @@ def run_codex(root, before, after, ox, codex):
 
     first, second = "FIRST-RELEASE hold this reply", "SECOND-RELEASE start immediately"
     held, release, reached = threading.Event(), threading.Event(), threading.Event()
+    go_on = threading.Event()
     prompts = []
 
     def on_turn(body):
@@ -399,6 +514,7 @@ def run_codex(root, before, after, ox, codex):
             release.wait(90)
         if texts and texts[-1] == second:
             reached.set()
+            go_on.wait(90)
 
     with ExitStack() as resources:
         provider = resources.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), Fixture))
@@ -406,6 +522,7 @@ def run_codex(root, before, after, ox, codex):
         threading.Thread(target=provider.serve_forever, daemon=True).start()
         resources.callback(provider.shutdown)
         resources.callback(release.set)
+        resources.callback(go_on.set)
         for name in ("bin", "home", "codex", "project", "state"):
             (root / name).mkdir()
         launches = root / "launches"
@@ -473,7 +590,7 @@ def run_codex(root, before, after, ox, codex):
                 assert time.monotonic() < deadline, "The new release was never staged"
                 time.sleep(0.05)
             phone, successor = hello(env["OX_HOST_SOCKET"])
-            resources.callback(phone.close)
+            phone = tracked(phone)
             assert identity["host"]["id"] == successor["host"]["id"]
             ready(phone, scope)
             phone.act(scope, "second", {"send_text": [None, second]})
@@ -489,12 +606,22 @@ def run_codex(root, before, after, ox, codex):
             assert started and all(
                 exe == str(new) and pid != primary.pid for exe, pid in started
             ), launches.read_text()
+            # Opened while it runs, the thread's detail then arrives as patches.
+            phone.read_items(scope, opened["thread"])
+            go_on.set()
             phone.until(
                 lambda f: (n := change(f, "notification"))
                 and n["thread"] == opened["thread"]
                 and n["event"] == "finished"
             )
+            assert opened["thread"] in phone.patched, phone.patched
             print("Codex started the second conversation on the new release", flush=True)
+            both = [first_id, opened["thread"]]
+            same_details(phone, env["OX_HOST_SOCKET"], scope, both)
+            phone = resumed(phone, env["OX_HOST_SOCKET"], scope)
+            resources.callback(phone.close)
+            same_details(phone, env["OX_HOST_SOCKET"], scope, both)
+            print("A Codex client merged both engines' detail patches and resumed", flush=True)
             release.set()
             client.until(
                 lambda f: (n := change(f, "notification"))

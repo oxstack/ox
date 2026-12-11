@@ -464,6 +464,48 @@ impl Profiles {
         Err(io::ErrorKind::NotFound.into())
     }
 
+    /// The journal of a session that never got a conversation row: Claude Code
+    /// starts it before it writes the first prompt, so a process killed during
+    /// its first turn can leave only that. `None` when there is no such journal,
+    /// or when the session has a conversation and resumes as usual.
+    fn unstarted_journal(&self, project: &Path, id: &str, origin: Origin) -> Option<PathBuf> {
+        let profile = match origin {
+            Origin::Subscription => &self.subscription,
+            Origin::Api => &self.api,
+            Origin::Ambiguous => return None,
+        };
+        if !valid_session_id(id) {
+            return None;
+        }
+        let path = candidates(profile, project)
+            .ok()?
+            .into_iter()
+            .map(|d| d.join(format!("{id}.jsonl")))
+            .find(|p| fs::symlink_metadata(p).is_ok_and(|m| m.is_file()))?;
+        let file = open_transcript(&path).ok()?;
+        let mut started = false;
+        records(BufReader::new(file), |row| {
+            started |= is_message(&row);
+            Ok(())
+        })
+        .ok()?;
+        (!started).then_some(path)
+    }
+
+    /// Whether `id` has a journal without a conversation for Claude Code to resume.
+    pub fn unstarted(&self, project: &Path, id: &str, origin: Origin) -> bool {
+        self.unstarted_journal(project, id, origin).is_some()
+    }
+
+    /// Move an unstarted journal aside, so Claude Code can start the session
+    /// under the same ID. The file is kept beside it.
+    pub fn set_aside_unstarted(&self, project: &Path, id: &str, origin: Origin) -> io::Result<()> {
+        if let Some(path) = self.unstarted_journal(project, id, origin) {
+            fs::rename(&path, path.with_extension("jsonl.unstarted"))?;
+        }
+        Ok(())
+    }
+
     /// The `entrypoint` the last conversation row was written by: `sdk-cli` for a headless
     /// stream-json client such as OX, `cli` for a terminal. Read from the journal tail, so
     /// it survives restarts of whoever drove the session.

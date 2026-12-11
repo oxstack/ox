@@ -1204,6 +1204,59 @@ impl Store {
             .ok_or_else(|| io::Error::other("Thread is outside this catalog"))?
             .clone();
         self.check_route(&row)?;
+        self.claude_reopen_send(id, command)
+    }
+
+    /// An ended conversation whose Claude Code process was killed during its first
+    /// turn, before it wrote the prompt: its journal has nothing to resume, so the
+    /// catalog does not list it. A send starts it again under the same ID.
+    fn claude_unstarted(&self, id: &str) -> bool {
+        if !self.is_session_scoped()
+            || self.remote().is_some()
+            || !self.ended_threads.contains(id)
+            || self.catalog.get(id).is_some()
+            || self.moving_threads.contains(id)
+            || self.is_native_live(id)
+            || self.has_live_session(id)
+            || self.in_terminal(id)
+            || self.sending(Some(id))
+            || !matches!(self.state, Connection::Ready | Connection::Connecting)
+        {
+            return false;
+        }
+        let Ok(raw) = stock_id(id) else {
+            return false;
+        };
+        if session_key(&self.profile.route.billing, raw) != id {
+            return false;
+        }
+        self.claude()
+            .launcher
+            .profiles
+            .unstarted(&self.profile.project, raw, self.claude_origin())
+    }
+
+    fn claude_origin(&self) -> Origin {
+        if self.profile.route.is_api() {
+            Origin::Api
+        } else {
+            Origin::Subscription
+        }
+    }
+
+    fn claude_restart_unstarted(&mut self, id: &str, command: Option<&str>) -> io::Result<()> {
+        let raw = stock_id(id)?.to_owned();
+        self.claude().launcher.profiles.set_aside_unstarted(
+            &self.profile.project,
+            &raw,
+            self.claude_origin(),
+        )?;
+        // A reserved ID without a stock journal: the launch creates it again.
+        self.unsaved_claude_drafts.insert(id.to_owned());
+        self.claude_reopen_send(id, command)
+    }
+
+    fn claude_reopen_send(&mut self, id: &str, command: Option<&str>) -> io::Result<()> {
         if self.native_live_now(id) {
             return Err(io::Error::other(native::HINT));
         }
@@ -1254,6 +1307,11 @@ impl Store {
             && self.can_configure_saved_claude(id)
         {
             return self.claude_resume_send(id, Some(command));
+        }
+        if let Some(id) = id
+            && self.claude_unstarted(id)
+        {
+            return self.claude_restart_unstarted(id, command);
         }
         if !self.can_send(id) || id.is_some_and(|s| s.contains('/')) {
             return Err(io::Error::other(
