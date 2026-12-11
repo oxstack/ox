@@ -47,7 +47,7 @@ impl Snapshot {
     pub(super) fn read(link: &HostLink) -> Option<Self> {
         let host = link.remote()?;
         let file = std::fs::File::open(Self::path(link)?).ok()?;
-        let snapshot: Self = serde_json::from_reader(file).ok()?;
+        let snapshot: Self = serde_json::from_reader(std::io::BufReader::new(file)).ok()?;
         (snapshot.origin == host.origin && snapshot.pairing == host.pairing_id())
             .then_some(snapshot)
     }
@@ -155,9 +155,9 @@ impl Inventory {
                 {
                     return Ok(());
                 }
-                let prior = std::fs::File::open(&path)
-                    .ok()
-                    .and_then(|f| serde_json::from_reader::<_, Snapshot>(f).ok());
+                let prior = std::fs::File::open(&path).ok().and_then(|f| {
+                    serde_json::from_reader::<_, Snapshot>(std::io::BufReader::new(f)).ok()
+                });
                 if prior.is_none_or(|p| p.seen <= value.seen) {
                     crate::workspace_state::write_json(&path, &value)?;
                 }

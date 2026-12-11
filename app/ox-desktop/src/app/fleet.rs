@@ -723,6 +723,13 @@ pub(super) enum Page {
     Inbox,
 }
 
+pub(super) struct PageCache {
+    page: Page,
+    query: String,
+    revision: u64,
+    rows: std::sync::Arc<Vec<PaletteRow>>,
+}
+
 impl super::Workspace {
     pub(super) fn ensure_library(&mut self, query: Option<&Query>, cx: &mut Context<Self>) {
         if query.is_none_or(Query::scoped)
@@ -780,6 +787,29 @@ impl super::Workspace {
             .retain(&self.inventory.values().map(Entity::entity_id).collect());
     }
     pub(crate) fn palette_rows(
+        &self,
+        query: &Query,
+        current: Option<(Option<&str>, &crate::sidebar_state::SidebarState)>,
+        cx: &App,
+    ) -> Vec<PaletteRow> {
+        let mut rows = self.palette_rows_unsorted(query, current, cx);
+        rows.sort_by(|a, b| {
+            a.target
+                .scope
+                .is_some()
+                .cmp(&b.target.scope.is_some())
+                .then_with(|| {
+                    (&a.title, &a.context, &a.target.host, &a.target.thread).cmp(&(
+                        &b.title,
+                        &b.context,
+                        &b.target.host,
+                        &b.target.thread,
+                    ))
+                })
+        });
+        rows
+    }
+    fn palette_rows_unsorted(
         &self,
         query: &Query,
         current: Option<(Option<&str>, &crate::sidebar_state::SidebarState)>,
@@ -922,20 +952,6 @@ impl super::Workspace {
             }
         }
         resolve_palette_parents(&mut rows, pending_parents, &aliases);
-        rows.sort_by(|a, b| {
-            a.target
-                .scope
-                .is_some()
-                .cmp(&b.target.scope.is_some())
-                .then_with(|| {
-                    (&a.title, &a.context, &a.target.host, &a.target.thread).cmp(&(
-                        &b.title,
-                        &b.context,
-                        &b.target.host,
-                        &b.target.thread,
-                    ))
-                })
-        });
         rows
     }
     pub(crate) fn handoff_destinations(
@@ -1147,11 +1163,19 @@ impl super::Workspace {
             cx.notify();
         }
     }
-    pub(super) fn page_rows(&self, page: Page, cx: &App) -> Vec<PaletteRow> {
+    pub(super) fn page_rows(&self, page: Page, cx: &App) -> std::sync::Arc<Vec<PaletteRow>> {
         let value = self.filter.read(cx).value().trim().to_lowercase();
+        let revision = self.navigation_revision();
+        if let Some(cache) = self.fleet_page_cache.borrow().as_ref()
+            && cache.page == page
+            && cache.revision == revision
+            && cache.query == value
+        {
+            return std::sync::Arc::clone(&cache.rows);
+        }
         let mut query = Query::parse(&value);
         query.waiting |= page == Page::Inbox;
-        let mut rows = self.palette_rows(&query, None, cx);
+        let mut rows = self.palette_rows_unsorted(&query, None, cx);
         rows.sort_by(|a, b| {
             (
                 &a.target.host,
@@ -1184,24 +1208,33 @@ impl super::Workspace {
         let projection = crate::session_forest::project(&forest);
         let matched: Vec<_> = forest.iter().map(|row| row.3).collect();
         let mut rows: Vec<_> = rows.into_iter().map(Some).collect();
-        projection
-            .into_iter()
-            .map(|node| {
-                let mut row = rows[node.index].take().expect("forest rows are unique");
-                row.depth = node.depth;
-                row.detached = node.detached;
-                row.eligible = matched[node.index];
-                if let Some(role) = row.role {
-                    let label = if node.detached && node.index == node.root {
-                        format!("{role} without a visible lead")
-                    } else {
-                        role.to_owned()
-                    };
-                    row.context = format!("{label} · {}", row.context);
-                }
-                row
-            })
-            .collect()
+        let projected = std::sync::Arc::new(
+            projection
+                .into_iter()
+                .map(|node| {
+                    let mut row = rows[node.index].take().expect("forest rows are unique");
+                    row.depth = node.depth;
+                    row.detached = node.detached;
+                    row.eligible = matched[node.index];
+                    if let Some(role) = row.role {
+                        let label = if node.detached && node.index == node.root {
+                            format!("{role} without a visible lead")
+                        } else {
+                            role.to_owned()
+                        };
+                        row.context = format!("{label} · {}", row.context);
+                    }
+                    row
+                })
+                .collect::<Vec<_>>(),
+        );
+        *self.fleet_page_cache.borrow_mut() = Some(PageCache {
+            page,
+            query: value,
+            revision,
+            rows: std::sync::Arc::clone(&projected),
+        });
+        projected
     }
     pub(super) fn fleet_view(&self, page: Page, cx: &mut Context<Self>) -> impl IntoElement {
         use crate::{
