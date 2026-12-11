@@ -132,7 +132,22 @@ mod platform {
 #[cfg(target_os = "android")]
 mod platform {
     use super::Protection;
-    use std::{fs, io, path::PathBuf};
+    use std::{
+        fs, io,
+        path::PathBuf,
+        sync::atomic::{AtomicU8, Ordering},
+    };
+
+    // 0 = uncached, 1 = false, 2 = true.
+    static TERMINAL_REQUIRED: AtomicU8 = AtomicU8::new(0);
+    static KEY_TRANSFER_REQUIRED: AtomicU8 = AtomicU8::new(0);
+
+    fn cache_slot(protection: Protection) -> &'static AtomicU8 {
+        match protection {
+            Protection::Terminal => &TERMINAL_REQUIRED,
+            Protection::KeyTransfer => &KEY_TRANSFER_REQUIRED,
+        }
+    }
 
     fn path(protection: Protection) -> io::Result<PathBuf> {
         let name = match protection {
@@ -143,16 +158,32 @@ mod platform {
     }
 
     pub(super) fn required(protection: Protection) -> bool {
+        let slot = cache_slot(protection);
+        match slot.load(Ordering::Acquire) {
+            1 => return false,
+            2 => return true,
+            _ => {}
+        }
         // Existing installs start with both options off. An unreadable or
         // corrupt stored preference must not silently remove a protection.
-        match path(protection).and_then(fs::read) {
-            Ok(data) => serde_json::from_slice(&data).unwrap_or(true),
-            Err(error) => error.kind() != io::ErrorKind::NotFound,
+        let (value, cacheable) = match path(protection).and_then(fs::read) {
+            Ok(data) => match serde_json::from_slice::<bool>(&data) {
+                Ok(v) => (v, true),
+                Err(_) => (true, false),
+            },
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (false, true),
+            Err(_) => (true, false),
+        };
+        if cacheable {
+            slot.store(if value { 2 } else { 1 }, Ordering::Release);
         }
+        value
     }
 
     pub(super) fn set_required(protection: Protection, required: bool) -> io::Result<()> {
-        ox_desk_core::state_file::write_json(&path(protection)?, &required)
+        ox_desk_core::state_file::write_json(&path(protection)?, &required)?;
+        cache_slot(protection).store(if required { 2 } else { 1 }, Ordering::Release);
+        Ok(())
     }
 
     pub(super) use crate::android_device_prompt::authenticate;

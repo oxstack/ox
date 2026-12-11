@@ -761,6 +761,7 @@ impl Mobile {
         if let Some(error) = &self.projects_ui.worktree_error {
             card = card.child(note(error.clone(), palette));
         }
+        let confirm_setting = crate::preferences::load_confirm_worktree_removal().confirms();
         for worktree in linked {
             let name = worktree
                 .path
@@ -787,7 +788,6 @@ impl Mobile {
                 || !worktree.ox;
             let confirming =
                 self.projects_ui.confirming_worktree.as_deref() == Some(worktree.path.as_path());
-            let confirm_setting = crate::preferences::load_confirm_worktree_removal().confirms();
             let path = worktree.path.clone();
             let for_remove = path.clone();
             let for_force = path.clone();

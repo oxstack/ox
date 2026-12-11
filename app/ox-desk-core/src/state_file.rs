@@ -17,6 +17,18 @@ pub fn write_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
     Ok(())
 }
 
+pub fn write_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let dir = path.parent().unwrap();
+    fs::create_dir_all(dir)?;
+    let mut temp = tempfile::Builder::new()
+        .prefix(".desktop-")
+        .tempfile_in(dir)?;
+    temp.write_all(bytes)?;
+    temp.flush()?;
+    temp.persist(path)?;
+    Ok(())
+}
+
 pub fn update_preference_at<T: serde::de::DeserializeOwned + Serialize>(
     path: &Path,
     initial: impl FnOnce() -> T,

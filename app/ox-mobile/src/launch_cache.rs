@@ -18,10 +18,36 @@ use ox_desk_core::{
     runtime::Route,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
     fs, io,
     path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
 };
+
+struct DigestWriter(Sha256);
+
+impl io::Write for DigestWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+type SavedDigestCache = HashMap<PathBuf, ([u8; 32], [u8; 32])>;
+
+/// Remembers `(raw_digest, saved_digest)` for each launch-cache file written or
+/// loaded in this process so unchanged saves skip re-reading up to 16 MiB from disk.
+static LAST_SAVED: OnceLock<Mutex<SavedDigestCache>> = OnceLock::new();
+
+fn last_saved() -> &'static Mutex<SavedDigestCache> {
+    LAST_SAVED.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 /// The file format. A file of any other version is ignored and removed.
 pub(crate) const VERSION: u32 = 1;
@@ -143,11 +169,31 @@ impl LaunchCache {
             .filter(|cache| {
                 cache.version == VERSION && cache.identity == identity && cache.origin == origin
             });
-        if cache.is_none() {
+        if let Some(loaded) = &cache
+            && let Ok(digest) = loaded.content_digest()
+            && let Ok(mut guard) = last_saved().lock()
+        {
+            guard.insert(path.clone(), (digest, digest));
+        } else if cache.is_none() {
             // Not this credential's, not this format, or damaged: no use to anyone.
             let _ = remove(&path);
         }
         cache
+    }
+
+    fn content_digest(&self) -> io::Result<[u8; 32]> {
+        let mut writer = DigestWriter(Sha256::new());
+        serde_json::to_writer(
+            &mut writer,
+            &(
+                &self.identity,
+                &self.origin,
+                &self.directory,
+                &self.activity,
+            ),
+        )
+        .map_err(io::Error::other)?;
+        Ok(writer.0.finalize().into())
     }
 
     /// Save this for the next launch while `paired` says the pairing still
@@ -182,14 +228,26 @@ impl LaunchCache {
                 "The pairing reference is not a local pairing identifier.",
             )
         })?);
-        if let Some(saved) = Self::load_in(directory, pairing, &self.identity, &self.origin)
-            && saved.directory == self.directory
-            && saved.activity == self.activity
-        {
-            return Ok(None);
+        let raw_digest = self.content_digest()?;
+        if path.exists() {
+            if let Ok(guard) = last_saved().lock()
+                && let Some(&(cached_raw, cached_saved)) = guard.get(&path)
+                && (cached_raw == raw_digest || cached_saved == raw_digest)
+            {
+                return Ok(None);
+            }
+            // Cache miss on an existing file (e.g. written externally): fall back
+            // once to reading disk so unchanged content is still not rewritten.
+            if let Some(saved) = Self::load_in(directory, pairing, &self.identity, &self.origin)
+                && saved.directory == self.directory
+                && saved.activity == self.activity
+            {
+                return Ok(None);
+            }
         }
         let mut fitted = std::borrow::Cow::Borrowed(self);
-        while serde_json::to_vec(fitted.as_ref())?.len() as u64 > MAX_FILE_BYTES {
+        let mut encoded = serde_json::to_vec(fitted.as_ref())?;
+        while encoded.len() as u64 > MAX_FILE_BYTES {
             let cache = fitted.to_mut();
             if cache.activity.is_empty() {
                 return Err(io::Error::other("Home is too large to save."));
@@ -198,10 +256,27 @@ impl LaunchCache {
                 .activity
                 .sort_by_key(|(_, row)| std::cmp::Reverse(row.updated_at));
             cache.activity.truncate(cache.activity.len() * 3 / 4);
+            encoded = serde_json::to_vec(cache)?;
+        }
+        let saved_digest = match &fitted {
+            std::borrow::Cow::Borrowed(_) => raw_digest,
+            std::borrow::Cow::Owned(cache) => cache.content_digest()?,
+        };
+        if path.exists()
+            && let Ok(mut guard) = last_saved().lock()
+            && guard
+                .get(&path)
+                .is_some_and(|&(_, cached_saved)| cached_saved == saved_digest)
+        {
+            guard.insert(path, (raw_digest, saved_digest));
+            return Ok(None);
         }
         // Written to a temporary file, which is private to this user (mode
         // 0600), and renamed into place.
-        ox_desk_core::state_file::write_json(&path, fitted.as_ref())?;
+        ox_desk_core::state_file::write_bytes(&path, &encoded)?;
+        if let Ok(mut guard) = last_saved().lock() {
+            guard.insert(path.clone(), (raw_digest, saved_digest));
+        }
         Ok(Some(path))
     }
 }
@@ -291,12 +366,15 @@ fn clear_all_in(directory: &Path) {
             .strip_prefix(PREFIX)
             .and_then(|rest| rest.strip_suffix(SUFFIX));
         if pairing.is_some_and(pairing_is_valid) {
-            let _ = fs::remove_file(entry.path());
+            let _ = remove(&entry.path());
         }
     }
 }
 
 fn remove(path: &Path) -> io::Result<()> {
+    if let Ok(mut guard) = last_saved().lock() {
+        guard.remove(path);
+    }
     match fs::remove_file(path) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
         _ => Ok(()),
@@ -541,6 +619,9 @@ mod tests {
             &[(scope("/work/ox"), row("a", "idle", 4))],
             Vec::new(),
         );
+        assert!(changed.save_in(dir.path(), A).unwrap().is_some());
+        // Removing the file on disk invalidates the in-memory digest cache.
+        fs::remove_file(dir.path().join(file_name(A).unwrap())).unwrap();
         assert!(changed.save_in(dir.path(), A).unwrap().is_some());
     }
 

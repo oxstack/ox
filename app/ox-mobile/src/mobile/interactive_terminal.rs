@@ -58,11 +58,11 @@ impl Mobile {
     }
 
     pub(super) fn sync_inline_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let current = self.inline_terminal_key();
-        if self.composer_over_inline_terminal != current {
+        let conversation_key = self.inline_terminal_key();
+        if self.composer_over_inline_terminal != conversation_key {
             self.composer_over_inline_terminal = None;
         }
-        let current = current.filter(|key| {
+        let current = conversation_key.clone().filter(|key| {
             self.file_preview.current().is_none()
                 && self.composer_over_inline_terminal.as_ref() != Some(key)
                 && self.inline_terminals.contains_key(key)
@@ -71,6 +71,12 @@ impl Mobile {
             return;
         }
         self.hide_inline_terminal(window, cx);
+        // Reclaim ended/failed inline terminals from conversations the user left,
+        // keeping the current conversation's terminal intact when temporarily
+        // hidden behind the composer or a file preview.
+        self.inline_terminals.retain(|key, terminal| {
+            conversation_key.as_ref() == Some(key) || !terminal.read(cx).is_ended()
+        });
         if let Some(key) = &current
             && let Some(terminal) = self.inline_terminals.get(key)
         {
