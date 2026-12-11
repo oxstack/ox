@@ -3826,9 +3826,15 @@ impl Engine {
             Err(e) => self.answer(reply, Err(e)),
         }
     }
+    /// Constrain generated job IDs to 46 bits (1..=70_368_744_177_663, at most
+    /// 14 decimal digits, strictly below 10^14) so IEEE-754 doubles and
+    /// 15-significant-digit JSON/float formatters never round them or emit
+    /// scientific notation.
+    const MAX_JOB_ID: u64 = (1u64 << 46) - 1;
+
     fn new_job_id(&self) -> Result<u64, String> {
         loop {
-            let candidate = getrandom::u64().map_err(|e| e.to_string())? & ((1u64 << 52) - 1);
+            let candidate = getrandom::u64().map_err(|e| e.to_string())? & Self::MAX_JOB_ID;
             if candidate > 0 && !self.job_in_use(candidate) {
                 return Ok(candidate);
             }
@@ -16494,5 +16500,29 @@ for line in sys.stdin:
         );
         assert!(engine.withdraw(702).unwrap().is_some());
         assert!(!engine.launch_warnings.contains_key(&702));
+    }
+
+    #[test]
+    fn new_job_ids_fit_in_14_decimal_digits_for_lossless_json_roundtrip() {
+        const TEN_TO_14: u64 = 100_000_000_000_000;
+        let dir = tempfile::tempdir().unwrap();
+        let config = RuntimeConfig {
+            ox: "/usr/bin/false".into(),
+            path: "/nonexistent".into(),
+            desktop: dir.path().join("desktop"),
+            home: None,
+            codex_home: None,
+            stock_clients: None,
+        };
+        let (tx, _rx) = std::sync::mpsc::sync_channel(16);
+        let engine = Engine::open(config, dir.path(), tx).unwrap();
+        const { assert!(Engine::MAX_JOB_ID < TEN_TO_14) };
+        for _ in 0..10_000 {
+            let id = engine.new_job_id().unwrap();
+            assert!((1..=Engine::MAX_JOB_ID).contains(&id), "{id}");
+            assert!(id < TEN_TO_14, "{id}");
+            assert!(id.to_string().len() <= 14, "{id}");
+            assert_eq!((id as f64) as u64, id, "{id}");
+        }
     }
 }

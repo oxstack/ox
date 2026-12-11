@@ -247,6 +247,12 @@ for line in sys.stdin:
                     "host": "parent", "task": "Report the fixture result."})
                 assert not started.get("isError"), started
                 job_id = started["structuredContent"]["job_id"]
+                assert isinstance(job_id, int) and 1 <= job_id < 10**14, started
+                # Both integer and decimal string job_id forms work over Antigravity MCP.
+                for raw_job_id in (job_id, str(job_id)):
+                    st = call("tools/call", name="ox_worker_status", arguments={"job_id": raw_job_id})
+                    assert not st.get("isError"), st
+                    assert st["structuredContent"]["job_id"] == job_id, st
             chunk("agent", "Started the fixture worker.", "worker-started")
             reply(key, stopReason="end_turn")
         elif text.startswith(f"OX worker #{job_id}: completed"):
