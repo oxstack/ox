@@ -2166,21 +2166,38 @@ impl Host {
         scope: Scope,
         cx: &App,
     ) -> (Option<Route>, Option<&'static str>) {
+        let matching: Vec<&Workbench> = self
+            .panes
+            .iter()
+            .map(|pane| pane.read(cx))
+            .filter(|view| {
+                view.project == project
+                    && scope.matches(&view.route)
+                    && view
+                        .store
+                        .as_ref()
+                        .is_some_and(|s| s.profile().provider == t.model_provider)
+            })
+            .collect();
+        self.project_row_state_for_panes(project, t, scope, &matching, self.models.read(cx))
+    }
+
+    pub(super) fn project_row_state_for_panes(
+        &self,
+        project: &std::path::Path,
+        t: &ThreadRow,
+        scope: Scope,
+        panes: &[&Workbench],
+        models: &[String],
+    ) -> (Option<Route>, Option<&'static str>) {
         let hosted = self.discovery.route_status(project, scope, t);
         let mut status = hosted
             .as_ref()
             .and_then(|h| h.1)
             .or_else(|| t.status.as_ref().and_then(|s| s.label()));
         let mut owner = hosted.map(|h| h.0);
-        for pane in &self.panes {
-            let view = pane.read(cx);
-            if view.project != project || !scope.matches(&view.route) {
-                continue;
-            }
+        for view in panes {
             let Some(store) = &view.store else { continue };
-            if store.profile().provider != t.model_provider {
-                continue;
-            }
             if store
                 .asks()
                 .iter()
@@ -2220,9 +2237,7 @@ impl Host {
         (
             owner
                 .or_else(|| self.discovery.historical_route(project, scope, t).cloned())
-                .or_else(|| {
-                    scope.saved_route(t, self.models.read(cx), self.api_provider.as_deref())
-                }),
+                .or_else(|| scope.saved_route(t, models, self.api_provider.as_deref())),
             status,
         )
     }

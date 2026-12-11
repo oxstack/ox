@@ -572,6 +572,13 @@ struct Indexed {
     parent: Option<String>,
     worker: bool,
     route: Option<Route>,
+    /// Route computed by `project_row_state` for the winning `loc` (before
+    /// `Location::Saved::available_route` override), kept so later passes avoid
+    /// recomputing `project_row_state`.
+    row_route: Option<Route>,
+    /// Status computed by `project_row_state` for the winning `loc`, kept so
+    /// later passes avoid recomputing `status_at`.
+    status: Option<&'static str>,
     quality: (bool, bool, bool, bool, bool, bool, i64),
     origin: Option<Origin>,
     result: Option<(HostScope, SessionResult)>,
@@ -1289,15 +1296,11 @@ impl Host {
         None
     }
 
-    fn status_at(&self, loc: Location, cx: &App) -> Option<&'static str> {
-        let (row, project, scope) = self.located(loc, cx)?;
-        self.project_row_state(project, row, scope, cx).1
-    }
-
     /// Aggregate of everything under `key`, recording every parent that has children.
     fn walk_tree(
         &self,
         key: &Key,
+        entries: &HashMap<Key, Indexed>,
         children: &HashMap<&Key, Vec<(&Key, i64, Location)>>,
         linked: &HashMap<&Key, Vec<&LinkedWorkerSummary>>,
         cx: &App,
@@ -1305,8 +1308,9 @@ impl Host {
     ) -> Tree {
         let mut total = Tree::default();
         for (child, ts, loc) in children.get(key).into_iter().flatten() {
-            let own = self.status_at(*loc, cx);
-            let below = self.walk_tree(child, children, linked, cx, out);
+            let child_entry = &entries[*child];
+            let own = child_entry.status;
+            let below = self.walk_tree(child, entries, children, linked, cx, out);
             let running = own == Some("Running");
             total.children += 1;
             total.descendants += 1 + below.descendants;
@@ -1315,11 +1319,11 @@ impl Host {
             total.latest_activity = total.latest_activity.max(*ts).max(below.latest_activity);
             if running
                 && total.first_running.is_none()
-                && let Some((row, project, scope)) = self.located(*loc, cx)
+                && let Some((row, project, _)) = self.located(*loc, cx)
             {
                 total.first_running = Some(ParentLink {
                     project: project.to_path_buf(),
-                    route: self.project_row_state(project, row, scope, cx).0,
+                    route: child_entry.row_route.clone(),
                     id: row.id.clone(),
                     title: Some(row.title().to_owned()),
                 });
@@ -1510,119 +1514,181 @@ impl Host {
         // query leaves, before the `is:` status filter narrows the list.
         let mut count_keys: HashMap<Key, (Option<&'static str>, bool, bool)> = HashMap::new();
         let defined = self.discovery.defined.as_ref();
-        for loc in locations {
-            let Some((r, project, scope)) = self.located(loc, cx) else {
-                continue;
-            };
-            if self.archived(project, scope, &r.id, cx) {
-                continue;
-            }
-            let meta_key = ThreadMetaKey::new(project.to_path_buf(), scope.runtime, r.id.clone());
-            let meta = self.sidebar.thread(&meta_key);
-            if meta.is_some_and(|m| m.hidden) {
-                continue;
-            }
-            if matches!(loc, Location::PinnedCache(_))
-                && entries
-                    .keys()
-                    .any(|k| k.0 == project && k.1.runtime == scope.runtime && k.2 == r.id)
-            {
-                continue;
-            }
-            let custom_title = meta.and_then(|m| m.custom_title.as_deref());
-            let project_path = project.to_string_lossy();
-            let (mut owner_route, state) = self.project_row_state(project, r, scope, cx);
-            if let Location::Saved(index) = loc
-                && let Some(verified) = &self.discovery.rows[index].available_route
-            {
-                owner_route = Some(verified.clone());
-            }
-            let route = owner_route.as_ref().map(Route::label).unwrap_or_default();
-            let project_name = self
-                .defined_owner(project)
-                .map(|project| project.name.as_str())
-                .unwrap_or_default();
-            let fields = [
-                project_name,
-                host.as_str(),
-                r.title(),
-                custom_title.unwrap_or_default(),
-                r.preview.as_str(),
-                project_path.as_ref(),
-                route.as_str(),
-                r.model_provider.as_str(),
-                scope.runtime.name(),
-            ];
-            let text_match = query.is_empty()
-                || matches_all_words(&query, fields)
-                || matches!(loc, Location::Live(i, _) if self.panes[i].read(cx).query.to_lowercase() == query);
-            let result = self.result_at(loc, r, cx);
-            let running = matches!(state, Some("Running")) || result.is_some();
-            let needs = matches!(state, Some("Needs you"));
-            if text_match {
-                count_keys
-                    .entry((
-                        project.to_owned(),
-                        scope,
-                        r.id.clone(),
-                        r.model_provider.clone(),
-                    ))
-                    .and_modify(|slot| {
-                        slot.0 = slot.0.or(state);
-                        slot.1 |= running;
-                        slot.2 |= needs;
-                    })
-                    .or_insert((state, running, needs));
-            }
-            let status_match = match status_filter {
-                None => true,
-                Some(wanted) => match wanted {
-                    StatusFilter::Running => running,
-                    StatusFilter::Waiting => needs,
-                    StatusFilter::Finished => !matches!(state, Some("Running" | "Needs you")),
-                    StatusFilter::Pinned => meta.and_then(|m| m.pinned_at).is_some(),
-                },
-            };
-            let matched = text_match && status_match;
-            let key = (
-                project.to_owned(),
-                scope,
-                r.id.clone(),
-                r.model_provider.clone(),
-            );
-            let activity_at = result.as_ref().map_or(r.updated_at, |(_, result)| {
-                r.updated_at.max(result.completed_at)
-            });
-            let order = (activity_at, r.activity_order);
-            // Prefer authoritative, richer identity for rendering. Keep the newest
-            // positive activity date independently when two catalogs describe the same row.
-            let quality = (
-                !matches!(loc, Location::PinnedCache(_)),
-                r.worker || r.activity_order != 0,
-                r.name.is_some() || r.agent_nickname.is_some(),
-                r.generated_title.is_some(),
-                !r.preview.trim().is_empty(),
-                matches!(loc, Location::Live(..) | Location::Hosted(..)),
-                r.updated_at,
-            );
-            let candidate = Indexed {
-                order,
-                loc,
-                parent: r.parent_thread_id.clone(),
-                worker: r.worker,
-                route: owner_route,
-                quality,
-                origin: self.origin_at(loc, cx),
-                result,
-                matched,
-                linked: self.linked_at(loc, cx),
-            };
-            match entries.entry(key) {
-                std::collections::hash_map::Entry::Occupied(mut slot) => {
-                    slot.get_mut().merge(candidate)
+        {
+            // Pre-index panes, archived IDs, and defined project names once per pass
+            // so the per-row loop stays O(1) instead of scanning all panes/archives N times.
+            let models = self.models.read(cx);
+            let mut panes_by_key: HashMap<(&Path, Scope, &str), Vec<&Workbench>> = HashMap::new();
+            let mut archived_lookup: HashSet<(&Path, Scope, &str)> = HashSet::new();
+            for (origin, ids) in &self.discovery.archived {
+                let scope: Scope = (&origin.route).into();
+                for id in ids {
+                    archived_lookup.insert((origin.project.as_path(), scope, id.as_str()));
                 }
-                std::collections::hash_map::Entry::Vacant(slot) => {
-                    slot.insert(candidate);
+            }
+            for pane in &self.panes {
+                let view = pane.read(cx);
+                let scope: Scope = (&view.route).into();
+                if let Some(store) = &view.store {
+                    panes_by_key
+                        .entry((
+                            view.project.as_path(),
+                            scope,
+                            store.profile().provider.as_str(),
+                        ))
+                        .or_default()
+                        .push(view);
+                    for id in store.archived_threads() {
+                        archived_lookup.insert((view.project.as_path(), scope, id.as_str()));
+                    }
+                }
+            }
+            let has_removed = !self.discovery.removed.is_empty();
+            let track_pinned = !self.discovery.pinned_cache.is_empty();
+            let mut seen_non_pinned: HashSet<(&Path, Runtime, &str)> = HashSet::new();
+            let mut defined_names: HashMap<&Path, &str> = HashMap::new();
+
+            for loc in locations {
+                let Some((r, project, scope)) = self.located(loc, cx) else {
+                    continue;
+                };
+                let is_archived = archived_lookup.contains(&(project, scope, r.id.as_str()))
+                    || (has_removed
+                        && self.discovery.removed(project, scope, &r.id)
+                        && !self
+                            .discovery
+                            .hosted_by_id
+                            .get(&r.id)
+                            .is_some_and(|indices| {
+                                indices
+                                    .iter()
+                                    .filter_map(|&i| self.discovery.hosted.get(i))
+                                    .any(|h| {
+                                        h.saved.row.id == r.id
+                                            && h.saved.scope == scope
+                                            && h.saved.row.cwd == project
+                                    })
+                            }));
+                if is_archived {
+                    continue;
+                }
+                let meta_key =
+                    ThreadMetaKey::new(project.to_path_buf(), scope.runtime, r.id.clone());
+                let meta = self.sidebar.thread(&meta_key);
+                if meta.is_some_and(|m| m.hidden) {
+                    continue;
+                }
+                if matches!(loc, Location::PinnedCache(_)) {
+                    if seen_non_pinned.contains(&(project, scope.runtime, r.id.as_str())) {
+                        continue;
+                    }
+                } else if track_pinned {
+                    seen_non_pinned.insert((project, scope.runtime, r.id.as_str()));
+                }
+                let custom_title = meta.and_then(|m| m.custom_title.as_deref());
+                let project_path = project.to_string_lossy();
+                let matching_panes = panes_by_key
+                    .get(&(project, scope, r.model_provider.as_str()))
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                let (row_route, state) =
+                    self.project_row_state_for_panes(project, r, scope, matching_panes, models);
+                let mut owner_route = row_route.clone();
+                if let Location::Saved(index) = loc
+                    && let Some(verified) = &self.discovery.rows[index].available_route
+                {
+                    owner_route = Some(verified.clone());
+                }
+                let route = owner_route.as_ref().map(Route::label).unwrap_or_default();
+                let project_name = *defined_names.entry(project).or_insert_with(|| {
+                    self.defined_owner(project)
+                        .map(|project| project.name.as_str())
+                        .unwrap_or_default()
+                });
+                let fields = [
+                    project_name,
+                    host.as_str(),
+                    r.title(),
+                    custom_title.unwrap_or_default(),
+                    r.preview.as_str(),
+                    project_path.as_ref(),
+                    route.as_str(),
+                    r.model_provider.as_str(),
+                    scope.runtime.name(),
+                ];
+                let text_match = query.is_empty()
+                    || matches_all_words(&query, fields)
+                    || matches!(loc, Location::Live(i, _) if self.panes[i].read(cx).query.to_lowercase() == query);
+                let result = self.result_at(loc, r, cx);
+                let running = matches!(state, Some("Running")) || result.is_some();
+                let needs = matches!(state, Some("Needs you"));
+                if text_match {
+                    count_keys
+                        .entry((
+                            project.to_owned(),
+                            scope,
+                            r.id.clone(),
+                            r.model_provider.clone(),
+                        ))
+                        .and_modify(|slot| {
+                            slot.0 = slot.0.or(state);
+                            slot.1 |= running;
+                            slot.2 |= needs;
+                        })
+                        .or_insert((state, running, needs));
+                }
+                let status_match = match status_filter {
+                    None => true,
+                    Some(wanted) => match wanted {
+                        StatusFilter::Running => running,
+                        StatusFilter::Waiting => needs,
+                        StatusFilter::Finished => !matches!(state, Some("Running" | "Needs you")),
+                        StatusFilter::Pinned => meta.and_then(|m| m.pinned_at).is_some(),
+                    },
+                };
+                let matched = text_match && status_match;
+                let key = (
+                    project.to_owned(),
+                    scope,
+                    r.id.clone(),
+                    r.model_provider.clone(),
+                );
+                let activity_at = result.as_ref().map_or(r.updated_at, |(_, result)| {
+                    r.updated_at.max(result.completed_at)
+                });
+                let order = (activity_at, r.activity_order);
+                // Prefer authoritative, richer identity for rendering. Keep the newest
+                // positive activity date independently when two catalogs describe the same row.
+                let quality = (
+                    !matches!(loc, Location::PinnedCache(_)),
+                    r.worker || r.activity_order != 0,
+                    r.name.is_some() || r.agent_nickname.is_some(),
+                    r.generated_title.is_some(),
+                    !r.preview.trim().is_empty(),
+                    matches!(loc, Location::Live(..) | Location::Hosted(..)),
+                    r.updated_at,
+                );
+                let candidate = Indexed {
+                    order,
+                    loc,
+                    parent: r.parent_thread_id.clone(),
+                    worker: r.worker,
+                    route: owner_route,
+                    row_route,
+                    status: state,
+                    quality,
+                    origin: self.origin_at(loc, cx),
+                    result,
+                    matched,
+                    linked: self.linked_at(loc, cx),
+                };
+                match entries.entry(key) {
+                    std::collections::hash_map::Entry::Occupied(mut slot) => {
+                        slot.get_mut().merge(candidate)
+                    }
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        slot.insert(candidate);
+                    }
                 }
             }
         }
@@ -1642,7 +1708,7 @@ impl Host {
             .filter_map(|(key, entry)| {
                 let (scope, result) = entry.result.as_ref()?;
                 (!self.seen_results.contains(scope, &key.2, result)
-                    && !matches!(self.status_at(entry.loc, cx), Some("Running" | "Needs you")))
+                    && !matches!(entry.status, Some("Running" | "Needs you")))
                 .then_some((key, result))
             })
             .collect();
@@ -1714,7 +1780,7 @@ impl Host {
                     && key.0 != parent_key.0
                     && let Some((row, _, _)) = self.located(entry.loc, cx)
                 {
-                    let status = self.status_at(entry.loc, cx);
+                    let status = entry.status;
                     native_results
                         .entry((parent_key.0.clone(), parent_key.1, parent_key.2.clone()))
                         .or_default()
@@ -1753,17 +1819,16 @@ impl Host {
                 && let Some(parent_id) = &entry.parent
             {
                 let (title, route, project) = resolved
-                    .and_then(|k| self.located(entries[k].loc, cx))
-                    .map_or_else(
-                        || (None, None, key.0.clone()),
-                        |(row, project, scope)| {
-                            (
-                                Some(row.title().to_owned()),
-                                self.project_row_state(project, row, scope, cx).0,
-                                project.to_path_buf(),
-                            )
-                        },
-                    );
+                    .and_then(|k| {
+                        let parent_entry = &entries[k];
+                        let (row, project, _) = self.located(parent_entry.loc, cx)?;
+                        Some((
+                            Some(row.title().to_owned()),
+                            parent_entry.row_route.clone(),
+                            project.to_path_buf(),
+                        ))
+                    })
+                    .unwrap_or_else(|| (None, None, key.0.clone()));
                 links.insert(
                     (key.0.clone(), key.1, key.2.clone()),
                     ParentLink {
@@ -1885,7 +1950,7 @@ impl Host {
                 continue;
             }
             if running_only {
-                let status = self.status_at(entry.loc, cx);
+                let status = entry.status;
                 if status == Some("Running") {
                     matched_main.insert(key);
                 } else if let Some(result) = unseen_results.get(key) {
@@ -1983,7 +2048,7 @@ impl Host {
         // say what is running under it.
         let mut tree = HashMap::new();
         for (key, _, _) in roots.iter().chain(&detached) {
-            self.walk_tree(key, &children, &linked, cx, &mut tree);
+            self.walk_tree(key, &entries, &children, &linked, cx, &mut tree);
         }
         let worker_results = self.discovery.worker_results(|origin| {
             let parent = ParentLink::from_origin(origin)?;
@@ -2003,30 +2068,16 @@ impl Host {
                 ))
             })
             .collect();
-        self.workers.update(cx, |index, cx| {
-            let changed = index.results != worker_results
-                || index.native_results != native_results
-                || index.parents != links;
-            index.results = worker_results;
-            index.native_results = native_results;
-            index.trees = tree;
-            index.parents = links;
-            index.origins = origins;
-            if changed {
-                cx.notify();
-            }
-        });
         let selected_ancestors = active_selection
             .map(|sel| ancestor_chain(&parents, sel))
             .unwrap_or_default();
         self.discovery.parents = parents;
         self.discovery.selected_ancestors = selected_ancestors;
         self.discovery.selected_ancestors.extend(open_for_context);
-        let tree_snapshot = self.workers.read(cx).trees.clone();
         // Roll newest descendant activity onto each root so a lead whose workers are
         // actively working stays near the top of its folder even when folded.
         for (key, timestamp, _) in &mut roots {
-            if let Some(sub) = tree_snapshot.get(&(key.0.clone(), key.1, key.2.clone())) {
+            if let Some(sub) = tree.get(&(key.0.clone(), key.1, key.2.clone())) {
                 *timestamp = (*timestamp).max(sub.latest_activity);
             }
         }
@@ -2107,8 +2158,7 @@ impl Host {
                 return false;
             };
             let fold_key = (key.0.clone(), key.1, key.2.clone());
-            tree_snapshot
-                .get(&fold_key)
+            tree.get(&fold_key)
                 .is_some_and(|sub| self.discovery.is_branch_expanded(&fold_key, sub, filtering))
         };
         let push_tree = |catalog: &mut Vec<CatalogEntry>,
@@ -2139,8 +2189,8 @@ impl Host {
         let node_rollup = |nodes: &[(&Key, i64, Location)], tree: &HashMap<WorkerKey, Tree>| {
             let mut running = 0;
             let mut waiting = 0;
-            for (key, _, loc) in nodes {
-                let own = self.status_at(*loc, cx);
+            for (key, _, _) in nodes {
+                let own = entries[*key].status;
                 if own == Some("Running") {
                     running += 1;
                 } else if own == Some("Needs you") {
@@ -2155,7 +2205,7 @@ impl Host {
         };
         if self.navigator.project.is_none() && !pinned_roots.is_empty() {
             let nodes: Vec<_> = pinned_roots.iter().map(|(_, _, r)| *r).collect();
-            let (running, waiting) = node_rollup(&nodes, &tree_snapshot);
+            let (running, waiting) = node_rollup(&nodes, &tree);
             let folded = !filtering && self.sidebar.pinned_collapsed;
             catalog.push(CatalogEntry::Pinned {
                 count: nodes.len(),
@@ -2178,7 +2228,7 @@ impl Host {
                     .map(|(_, _, node)| node)
                     .chain(unpinned_roots)
                 {
-                    let (running, waiting) = node_rollup(&[node], &tree_snapshot);
+                    let (running, waiting) = node_rollup(&[node], &tree);
                     let bucket = if waiting > 0 {
                         0
                     } else if running > 0 {
@@ -2368,7 +2418,7 @@ impl Host {
                                   group: Group,
                                   mut list: Vec<_>| {
                     sort_threads(&mut list);
-                    let (running, waiting) = node_rollup(&list, &tree_snapshot);
+                    let (running, waiting) = node_rollup(&list, &tree);
                     let count = list.len();
                     let folded = match group {
                         Group::Folder(project) => {
@@ -2432,7 +2482,7 @@ impl Host {
                         continue;
                     }
                     sort_threads(&mut list);
-                    let (running, waiting) = node_rollup(&list, &tree_snapshot);
+                    let (running, waiting) = node_rollup(&list, &tree);
                     let folded = !filtering && section.collapsed;
                     catalog.push(CatalogEntry::Section {
                         id: section.id.clone(),
@@ -2490,6 +2540,21 @@ impl Host {
         } else if running_only && catalog.is_empty() {
             catalog.push(CatalogEntry::NoRunning);
         }
+        // Release immutable borrows of `self`/`entries` before updating `self.workers`.
+        drop(entries);
+        self.workers.update(cx, |index, cx| {
+            let changed = index.results != worker_results
+                || index.native_results != native_results
+                || index.parents != links;
+            index.results = worker_results;
+            index.native_results = native_results;
+            index.trees = tree;
+            index.parents = links;
+            index.origins = origins;
+            if changed {
+                cx.notify();
+            }
+        });
         let pane = self.panes[self.active].read(cx);
         self.discovery.selected_row = pane.store.as_ref().and_then(|store| {
             let id = store.selected()?;
@@ -3294,6 +3359,12 @@ mod parent_link_tests {
                 parent: host.then(|| "p".to_owned()),
                 worker: host,
                 route: None,
+                row_route: if host {
+                    None
+                } else {
+                    Some(Route::CODEX_SUBSCRIPTION)
+                },
+                status: if host { Some("Ended") } else { Some("Running") },
                 quality: (true, !host, false, false, false, false, 0),
                 origin: host.then(|| {
                     origin(
@@ -3317,6 +3388,8 @@ mod parent_link_tests {
             let mut row = candidate(host_first);
             row.merge(candidate(!host_first));
             assert!(matches!(row.loc, Location::Saved(0)));
+            assert_eq!(row.status, Some("Running"));
+            assert_eq!(row.row_route, Some(Route::CODEX_SUBSCRIPTION));
             assert_eq!(row.order.0, 2);
             assert_eq!(row.parent.as_deref(), Some("p"));
             assert_eq!(
