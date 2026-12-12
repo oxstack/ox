@@ -48,6 +48,11 @@ impl Host {
         cx.notify();
     }
 
+    /// Return to this host's Home from a project hub.
+    pub(crate) fn show_home(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.set_navigator_project(None, w, cx);
+    }
+
     fn set_navigator_filter(&mut self, query: &str, w: &mut Window, cx: &mut Context<Self>) {
         self.filter
             .update(cx, |field, cx| field.set_value(query, w, cx));
@@ -297,6 +302,23 @@ impl Host {
             _ => "Home".to_owned(),
         };
         let scoped = self.navigator.project.is_some();
+        let overview = self.fleet_tree.overview;
+        let workspace = self.workspace.as_ref().and_then(WeakEntity::upgrade);
+        let scope_choice = !scoped
+            && workspace
+                .as_ref()
+                .is_some_and(|ws| ws.read(cx).overview_available());
+        let host_name = workspace
+            .as_ref()
+            .and_then(|ws| {
+                ws.read(cx)
+                    .session_host_name(&self.link.remote().map(|h| h.id.clone()), cx)
+            })
+            .unwrap_or_else(|| {
+                self.link
+                    .remote()
+                    .map_or_else(|| "This computer".to_owned(), |h| h.name.clone())
+            });
         let needs_folder = matches!(&self.navigator.project, Some(Group::Project(_)))
             && self.navigator_folder().is_none()
             || self.navigator.missing_folder.is_some();
@@ -343,7 +365,7 @@ impl Host {
                     .child(
                         row()
                             .gap(px(SPACE_XS))
-                            .child(self.navigator_tools(p, cx))
+                            .when(!overview, |row| row.child(self.navigator_tools(p, cx)))
                             .child(
                                 crate::kit::button(
                                     p,
@@ -359,12 +381,42 @@ impl Host {
                                     } else if needs_folder {
                                         "Choose a folder for this project".to_owned()
                                     } else {
-                                        "New thread on this host".to_owned()
+                                        format!("New thread on {host_name}")
                                     },
                                 ),
                             ),
                     ),
             )
+            .when(scope_choice, |d| {
+                d.child(self.scope_control(p, overview, cx))
+            })
+            .when(overview, |d| {
+                d.child(small(p, format!("New threads start on {host_name}")).truncate())
+            })
+    }
+
+    /// This host's Home or the All hosts overview, for this device.
+    fn scope_control(&self, p: Palette, overview: bool, cx: &Context<Self>) -> Div {
+        let choice = |id: &'static str, label: &'static str, all_hosts: bool| {
+            crate::kit::choice_button(
+                p,
+                id,
+                label,
+                overview == all_hosts,
+                true,
+                cx.listener(move |s, _, _, cx| {
+                    if let Some(ws) = s.workspace.as_ref().and_then(WeakEntity::upgrade) {
+                        ws.update(cx, |ws, cx| ws.set_overview_scope(all_hosts, cx));
+                    }
+                }),
+            )
+            .flex_1()
+        };
+        row()
+            .w_full()
+            .gap(px(SPACE_XS))
+            .child(choice("sidebar-scope-host", "This host", false))
+            .child(choice("sidebar-scope-all", "All hosts", true))
     }
 
     pub(super) fn navigator_folder(&self) -> Option<PathBuf> {
@@ -510,7 +562,11 @@ impl Host {
                 ))
             })
             .when(
-                self.workspace.is_some() && self.navigator.project.is_none(),
+                // The overview already lists every host; a host tree beside it
+                // would list them twice.
+                self.workspace.is_some()
+                    && self.navigator.project.is_none()
+                    && !self.fleet_tree.overview,
                 |row| {
                     row.child(crate::kit::toolbar_button(
                         p,

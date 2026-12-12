@@ -2,6 +2,7 @@
 pub(crate) mod fleet;
 mod navigation;
 pub(crate) mod notifications;
+pub(crate) mod overview;
 pub(crate) mod projects;
 use crate::{appearance::Palette, kit, views::host::Host};
 use gpui::*;
@@ -106,6 +107,12 @@ pub struct Workspace {
     pub(crate) tree_cursor: Option<String>,
     pub(crate) tree_focus: FocusHandle,
     tree_scroll: UniformListScrollHandle,
+    /// The sidebar's All hosts overview: the leads whose workers are expanded,
+    /// its scroll position and its filter. They belong to the workspace, so the
+    /// overview stays put when a row opens a session on another host.
+    pub(crate) overview_open: std::collections::HashSet<fleet::Destination>,
+    pub(crate) overview_scroll: UniformListScrollHandle,
+    pub(crate) overview_filter: Entity<gpui_component::input::InputState>,
     navigation_revision: u64,
     fleet_page_cache: std::cell::RefCell<Option<fleet::PageCache>>,
     scoped_search: bool,
@@ -115,6 +122,7 @@ pub struct Workspace {
     _failure: Subscription,
     _updates: Subscription,
     _directory: Subscription,
+    _overview: Subscription,
 }
 impl Workspace {
     pub fn new(
@@ -171,6 +179,18 @@ impl Workspace {
                     }
                 }
                 cx.notify();
+            },
+        )
+        .detach();
+        let overview_filter = kit::field("", "Search all hosts", false, w, cx);
+        cx.subscribe_in(
+            &overview_filter,
+            w,
+            |s, _, event: &gpui_component::input::InputEvent, w, cx| {
+                if matches!(event, gpui_component::input::InputEvent::PressEnter { .. }) {
+                    s.open_first_overview_row(w, cx);
+                }
+                s.fleet_changed(cx);
             },
         )
         .detach();
@@ -240,6 +260,9 @@ impl Workspace {
             tree_cursor: None,
             tree_focus: cx.focus_handle(),
             tree_scroll: Default::default(),
+            overview_open: Default::default(),
+            overview_scroll: Default::default(),
+            overview_filter,
             navigation_revision: 0,
             fleet_page_cache: std::cell::RefCell::new(None),
             scoped_search: false,
@@ -254,6 +277,7 @@ impl Workspace {
             error: None,
             _failure: failure,
             _updates: cx.observe_global::<crate::updates::Updates>(|_, cx| cx.notify()),
+            _overview: cx.observe_global::<overview::Settings>(|s, cx| s.fleet_changed(cx)),
             _directory: cx.observe_global::<crate::preferences::HostDirectory>(|s, cx| {
                 let saved = &cx.global::<crate::preferences::HostDirectory>().0;
                 s.hosts.retain(|id, view| {

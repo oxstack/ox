@@ -1,0 +1,267 @@
+//! The device-local choices of the sidebar's All hosts overview.
+//!
+//! They live in their own file in the Desktop state directory, not in
+//! `preferences.json`: that file belongs to the host on this computer and
+//! paired clients read and write it. A write keeps every field this release
+//! does not know, so a newer release's choices survive an older one saving.
+use gpui::{App, AppContext as _, Global, Task};
+use ox_desk_core::overview::{IDLE_ROWS, IDLE_WINDOWS, Limits};
+use serde_json::{Map, Value};
+use std::{
+    collections::BTreeSet,
+    io,
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
+
+pub(crate) const FILE: &str = "all-hosts.json";
+/// The key of the host on this computer in the excluded set.
+const LOCAL: &str = "local";
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Settings {
+    /// The sidebar shows the All hosts overview instead of the active host's Home.
+    pub all_hosts: bool,
+    /// Hosts left out of the overview. A host paired later is included.
+    pub excluded: BTreeSet<String>,
+    pub limits: Limits,
+}
+impl Global for Settings {}
+
+/// The excluded-set key of a host, as the workspace's inventory names it.
+pub(crate) fn key(host: &Option<String>) -> &str {
+    host.as_deref().unwrap_or(LOCAL)
+}
+
+impl Settings {
+    pub(crate) fn includes(&self, host: &Option<String>) -> bool {
+        !self.excluded.contains(key(host))
+    }
+
+    fn from_document(value: &Value) -> Self {
+        let excluded = value["excluded_hosts"]
+            .as_array()
+            .map(|hosts| {
+                hosts
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self {
+            all_hosts: value["scope"].as_str() == Some("all"),
+            excluded,
+            limits: Limits::from_persisted(
+                value["idle_window_secs"].as_i64(),
+                value["idle_rows"].as_i64(),
+            ),
+        }
+    }
+
+    /// Write these choices into `document`, keeping every other field.
+    fn merge_into(&self, document: &mut Map<String, Value>) {
+        document.insert(
+            "scope".into(),
+            Value::from(if self.all_hosts { "all" } else { "host" }),
+        );
+        document.insert(
+            "excluded_hosts".into(),
+            Value::from(self.excluded.iter().cloned().collect::<Vec<_>>()),
+        );
+        document.insert(
+            "idle_window_secs".into(),
+            Value::from(self.limits.idle_window_secs),
+        );
+        document.insert(
+            "idle_rows".into(),
+            Value::from(self.limits.idle_per_host as u64),
+        );
+    }
+
+    /// One line for Settings: the idle window and rows per host.
+    pub(crate) fn summary(&self) -> String {
+        let window = self.limits.idle_window_label().unwrap_or("24 hours");
+        match self.limits.idle_per_host {
+            0 => "Needs you and live threads only".into(),
+            rows => format!("Up to {rows} recent threads per host from the last {window}"),
+        }
+    }
+}
+
+/// The choices saved at `path`. A missing or unreadable file means the
+/// defaults; it is left in place so a save can report what is wrong with it.
+pub(crate) fn load_at(path: &Path) -> Settings {
+    std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .map_or_else(Settings::default, |value| Settings::from_document(&value))
+}
+
+/// Save `settings` at `path`, keeping fields this release does not know.
+pub(crate) fn save_at(path: &Path, settings: &Settings) -> io::Result<()> {
+    ox_desk_core::state_file::try_update_preference_at(
+        path,
+        || Value::Object(Map::new()),
+        |mut document| {
+            let fields = document.as_object_mut().ok_or_else(|| {
+                io::Error::other(format!("{} is not a JSON object", path.display()))
+            })?;
+            settings.merge_into(fields);
+            Ok((document, ()))
+        },
+    )
+}
+
+fn path() -> Option<PathBuf> {
+    ox_desk_core::desktop_behavior::directory().map(|dir| dir.join(FILE))
+}
+
+pub(crate) fn init(cx: &mut App) {
+    cx.set_global(path().map_or_else(Settings::default, |path| load_at(&path)));
+}
+
+/// The order of saves, so a slow earlier write never replaces a later one.
+static WRITTEN: Mutex<u64> = Mutex::new(0);
+static ISSUED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Apply an edit at once and save it in the background. The task reports the
+/// save; the sidebar and Settings already show the new choice.
+pub(crate) fn change(cx: &mut App, edit: impl FnOnce(&mut Settings)) -> Task<io::Result<()>> {
+    let mut next = cx.default_global::<Settings>().clone();
+    edit(&mut next);
+    cx.set_global(next.clone());
+    let seq = ISSUED.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    cx.background_spawn(async move {
+        let path = path().ok_or_else(|| io::Error::other("Desktop state directory unavailable"))?;
+        let mut written = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+        if *written > seq {
+            return Ok(());
+        }
+        save_at(&path, &next)?;
+        *written = seq;
+        Ok(())
+    })
+}
+
+/// The choices offered in Settings for the idle window and rows per host.
+pub(crate) fn idle_windows() -> impl Iterator<Item = (i64, &'static str)> {
+    IDLE_WINDOWS.iter().copied()
+}
+pub(crate) fn idle_rows() -> impl Iterator<Item = (usize, String)> {
+    IDLE_ROWS.iter().map(|&rows| {
+        (
+            rows,
+            if rows == 0 {
+                "None".to_owned()
+            } else {
+                rows.to_string()
+            },
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_file_means_this_host_every_host_and_the_shared_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        let settings = load_at(&path);
+        assert_eq!(settings, Settings::default());
+        assert!(!settings.all_hosts);
+        assert!(settings.includes(&None) && settings.includes(&Some("new-host".into())));
+        assert_eq!(settings.limits, Limits::default());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn choices_round_trip_and_keep_fields_a_newer_release_wrote() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        std::fs::write(
+            &path,
+            r#"{"scope":"host","pinned_hosts":["studio"],"future":{"tint":"amber"}}"#,
+        )
+        .unwrap();
+        let saved = Settings {
+            all_hosts: true,
+            excluded: BTreeSet::from(["studio".to_owned(), LOCAL.to_owned()]),
+            limits: Limits {
+                idle_window_secs: 7 * 24 * 3600,
+                idle_per_host: 10,
+            },
+        };
+        save_at(&path, &saved).unwrap();
+        assert_eq!(load_at(&path), saved);
+        assert!(!saved.includes(&None));
+        assert!(!saved.includes(&Some("studio".into())));
+        assert!(saved.includes(&Some("laptop".into())));
+        let document: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(document["future"]["tint"], "amber");
+        assert_eq!(document["pinned_hosts"][0], "studio");
+        assert_eq!(document["scope"], "all");
+        // Back to This host and every host: the unknown fields are still there.
+        save_at(&path, &Settings::default()).unwrap();
+        let document: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(document["future"]["tint"], "amber");
+        assert_eq!(load_at(&path), Settings::default());
+    }
+
+    #[test]
+    fn unknown_or_malformed_values_fall_back_one_by_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        std::fs::write(
+            &path,
+            r#"{"scope":"everything","excluded_hosts":["a",7,null,"b"],"idle_window_secs":12,"idle_rows":5}"#,
+        )
+        .unwrap();
+        let settings = load_at(&path);
+        assert!(!settings.all_hosts);
+        assert_eq!(
+            settings.excluded,
+            BTreeSet::from(["a".to_owned(), "b".to_owned()])
+        );
+        assert_eq!(
+            settings.limits.idle_window_secs,
+            Limits::default().idle_window_secs
+        );
+        assert_eq!(settings.limits.idle_per_host, 5);
+        std::fs::write(&path, r#"{"excluded_hosts":"a"}"#).unwrap();
+        assert!(load_at(&path).excluded.is_empty());
+    }
+
+    #[test]
+    fn an_unreadable_file_is_reported_and_not_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        std::fs::write(&path, b"[1,2").unwrap();
+        assert_eq!(load_at(&path), Settings::default());
+        assert!(save_at(&path, &Settings::default()).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"[1,2");
+        std::fs::write(&path, b"[]").unwrap();
+        assert!(save_at(&path, &Settings::default()).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"[]");
+    }
+
+    #[test]
+    fn the_settings_summary_names_the_window_and_rows() {
+        let mut settings = Settings::default();
+        assert_eq!(
+            settings.summary(),
+            "Up to 3 recent threads per host from the last 24 hours"
+        );
+        settings.limits.idle_per_host = 0;
+        assert_eq!(settings.summary(), "Needs you and live threads only");
+        settings.limits = Limits::from_persisted(Some(3600), Some(10));
+        assert_eq!(
+            settings.summary(),
+            "Up to 10 recent threads per host from the last 1 hour"
+        );
+        let labels: Vec<_> = idle_rows().map(|(_, label)| label).collect();
+        assert_eq!(labels, ["None", "3", "5", "10"]);
+    }
+}

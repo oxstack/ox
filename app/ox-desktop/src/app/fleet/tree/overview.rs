@@ -1,0 +1,1161 @@
+//! The rows of the sidebar's All hosts overview.
+//!
+//! Every host's live and saved sessions come from the workspace's inventories,
+//! which already hold them for the host tree and quick open. Lineage is
+//! resolved across hosts as Fleet does, each top-level family is rolled up,
+//! and `ox_desk_core::overview::select` picks the bands, as it does on Mobile.
+use super::{Action, TreeRow};
+use crate::{
+    app::{
+        fleet::{Destination, Inventory, PaletteRow, Query, resolve_palette_parents},
+        overview::Settings,
+    },
+    appearance::Palette,
+    sidebar_state::{SidebarState, ThreadMetaKey},
+};
+use gpui::EntityId;
+use ox_desk_core::{
+    host_protocol::Scope,
+    overview::{self, State},
+};
+use std::collections::{HashMap, HashSet};
+
+/// The registration of rows that belong to no host: the NEEDS YOU heading.
+pub(crate) fn band() -> EntityId {
+    u64::MAX.into()
+}
+
+/// One host as the overview reads it.
+pub(in crate::app) struct Input<'a> {
+    pub id: Option<String>,
+    pub registration: EntityId,
+    /// The name the workbench shows, disambiguated between equal names.
+    pub name: String,
+    pub inventory: &'a Inventory,
+    pub sidebar: &'a SidebarState,
+}
+
+struct Member {
+    host: usize,
+    target: Destination,
+    title: String,
+    context: String,
+    waiting: bool,
+    running: bool,
+    updated_at: i64,
+    role: Option<&'static str>,
+    parent: Option<super::super::Parent>,
+    matched: bool,
+}
+
+struct Family {
+    host: usize,
+    /// Indices into the members, root first, with their depth below the root.
+    members: Vec<(usize, usize)>,
+    detached: bool,
+    matched: bool,
+}
+
+/// The sessions of one host, in a stable order that ignores activity: rows in
+/// NEEDS YOU and LIVE must not move while their sessions stream updates.
+fn members(index: usize, input: &Input<'_>, query: &Query<'_>) -> Vec<Member> {
+    let inv = input.inventory;
+    let online = inv.online();
+    let mut listed = inv.rows(false);
+    let known: HashSet<_> = listed
+        .iter()
+        .map(|(scope, id, _)| (scope.clone(), id.clone()))
+        .collect();
+    // A host can report a waiting session or a draft's approval before its listing.
+    listed.extend(
+        inv.rows(true)
+            .into_iter()
+            .filter(|(scope, id, _)| !known.contains(&(scope.clone(), id.clone()))),
+    );
+    let host_matches = query.accepts(inv, &input.id);
+    let words: Vec<_> = query.text.split_whitespace().collect();
+    let mut output = Vec::new();
+    for (scope, thread, mut title) in listed {
+        let project = inv.projects.get(&scope);
+        // An offline host's last answer can be stale: nothing is shown as
+        // waiting or running until it reconnects.
+        let waiting = online
+            && project.is_some_and(|p| match &thread {
+                Some(id) => p.waiting.contains(id),
+                None => p.draft_waiting,
+            });
+        let running = online
+            && thread.as_ref().is_some_and(|id| {
+                project
+                    .and_then(|p| p.titles.get(id))
+                    .is_some_and(|row| row.running)
+            });
+        if let Some(meta) = thread.as_ref().and_then(|id| {
+            input.sidebar.thread(&ThreadMetaKey::new(
+                scope.project.clone(),
+                scope.route.runtime,
+                id.clone(),
+            ))
+        }) {
+            if meta.hidden && !waiting {
+                continue;
+            }
+            if let Some(custom) = &meta.custom_title {
+                title.clone_from(custom);
+            }
+        }
+        let updated_at = thread
+            .as_deref()
+            .and_then(|id| inv.native_row(&scope, id))
+            .map_or(0, |row| row.updated_at);
+        let lineage = thread
+            .as_deref()
+            .map(|id| inv.lineage(&scope, id))
+            .unwrap_or_default();
+        let context = format!("{} · {}", project_name(&scope), scope.route.label());
+        let searched = format!(
+            "{title} {} {} {}",
+            input.name,
+            scope.project.display(),
+            scope.route.label()
+        )
+        .to_lowercase();
+        let matched = host_matches
+            && (!query.waiting || waiting)
+            && (!query.running || running)
+            && words.iter().all(|word| searched.contains(word));
+        output.push(Member {
+            host: index,
+            target: Destination {
+                host: input.id.clone(),
+                registration: input.registration,
+                scope: Some(scope),
+                thread,
+            },
+            title,
+            context,
+            waiting,
+            running,
+            updated_at,
+            role: lineage.role(),
+            parent: lineage.parent,
+            matched,
+        });
+    }
+    output
+}
+
+fn project_name(scope: &Scope) -> String {
+    super::project_name(&scope.project)
+}
+
+/// Resolve each member's lead across every included host and group the
+/// members into families under their top-level conversation.
+fn families(members: &[Member], inputs: &[Input<'_>]) -> Vec<Family> {
+    let mut rows: Vec<PaletteRow> = members
+        .iter()
+        .map(|m| PaletteRow {
+            title: m.title.clone(),
+            context: String::new(),
+            target: m.target.clone(),
+            online: true,
+            needs_you: m.waiting,
+            eligible: true,
+            parent: None,
+            role: m.role,
+            depth: 0,
+            detached: false,
+        })
+        .collect();
+    let pending: Vec<_> = members
+        .iter()
+        .enumerate()
+        .filter_map(|(i, m)| Some((i, m.parent.clone()?)))
+        .collect();
+    let mut aliases = HashMap::new();
+    for input in inputs {
+        if let Some(id) = input.inventory.info.as_ref().and_then(|i| i.id.as_ref()) {
+            aliases.insert(id.clone(), input.registration);
+        }
+        if let Some(id) = &input.id {
+            aliases.insert(id.clone(), input.registration);
+        }
+    }
+    resolve_palette_parents(&mut rows, pending, &aliases);
+    let forest: Vec<_> = rows
+        .iter()
+        .map(|row| (&row.target, row.parent.as_ref(), row.role.is_some(), true))
+        .collect();
+    let mut families: Vec<Family> = Vec::new();
+    for node in crate::session_forest::project(&forest) {
+        if node.index == node.root {
+            families.push(Family {
+                host: members[node.index].host,
+                members: Vec::new(),
+                detached: node.detached,
+                matched: false,
+            });
+        }
+        let family = families.last_mut().expect("a root precedes its branch");
+        family
+            .members
+            .push((node.index, node.depth - usize::from(node.detached)));
+        family.matched |= members[node.index].matched;
+    }
+    families
+}
+
+/// Rows for the sidebar's All hosts scope.
+pub(in crate::app) fn rows(
+    mut inputs: Vec<Input<'_>>,
+    active: &Option<String>,
+    settings: &Settings,
+    open: &HashSet<Destination>,
+    filter: &str,
+    now: i64,
+    p: Palette,
+) -> Vec<TreeRow> {
+    inputs.retain(|input| settings.includes(&input.id));
+    // The active host first, then a stable order.
+    inputs.sort_by_cached_key(|input| {
+        (
+            &input.id != active,
+            input.name.to_lowercase(),
+            input.id.clone(),
+        )
+    });
+    let query = Query::parse(filter);
+    let filtering = !filter.trim().is_empty();
+    let mut members: Vec<Member> = inputs
+        .iter()
+        .enumerate()
+        .flat_map(|(index, input)| members(index, input, &query))
+        .collect();
+    members.sort_by_cached_key(|m| {
+        let scope = m
+            .target
+            .scope
+            .as_ref()
+            .expect("overview members have a scope");
+        (
+            m.host,
+            scope.project.clone(),
+            scope.route.label(),
+            m.target.thread.clone(),
+        )
+    });
+    let families = families(&members, &inputs);
+    let mut sessions: Vec<Vec<overview::Session<usize>>> =
+        (0..inputs.len()).map(|_| Vec::new()).collect();
+    for (key, family) in families.iter().enumerate() {
+        if filtering && !family.matched {
+            continue;
+        }
+        let state = if family.members.iter().any(|(i, _)| members[*i].waiting) {
+            State::NeedsYou
+        } else if family.members.iter().any(|(i, _)| members[*i].running) {
+            State::Live
+        } else {
+            State::Idle
+        };
+        sessions[family.host].push(overview::Session {
+            key,
+            state,
+            updated_at: family
+                .members
+                .iter()
+                .map(|(i, _)| members[*i].updated_at)
+                .max()
+                .unwrap_or(0),
+            detached_worker: family.detached,
+        });
+    }
+    let selected = overview::select(
+        sessions
+            .into_iter()
+            .enumerate()
+            .map(|(host, sessions)| overview::Host {
+                host,
+                online: inputs[host].inventory.online(),
+                sessions,
+            })
+            .collect(),
+        now,
+        settings.limits,
+    );
+    let build = Build {
+        inputs: &inputs,
+        members: &members,
+        families: &families,
+        open,
+        filtering,
+        now,
+        p,
+    };
+    let mut output = Vec::new();
+    if !selected.needs_you.is_empty() {
+        output.push(build.band(
+            None,
+            band(),
+            format!("Needs you · {}", selected.needs_you.len()),
+        ));
+        for (host, family) in &selected.needs_you {
+            let badge = (inputs[*host].name.clone(), p.muted);
+            build.family(&mut output, *family, badge);
+        }
+    }
+    for group in &selected.hosts {
+        // A search lists only the hosts with matching threads.
+        if filtering && group.quiet() {
+            continue;
+        }
+        let input = &inputs[group.host];
+        output.push(build.band(
+            input.id.clone(),
+            input.registration,
+            format!(
+                "{} · {}",
+                input.name,
+                if group.online { "online" } else { "offline" }
+            ),
+        ));
+        if group.quiet() {
+            continue;
+        }
+        for family in &group.live {
+            build.family(&mut output, *family, ("LIVE".into(), p.success));
+        }
+        for family in &group.recent {
+            // The family's latest activity, as the selector ordered it.
+            let latest = families[*family]
+                .members
+                .iter()
+                .map(|(i, _)| members[*i].updated_at)
+                .max()
+                .unwrap_or(0);
+            let badge = if group.online {
+                (crate::views::host::age(now, latest), p.muted)
+            } else {
+                ("SAVED".into(), p.muted)
+            };
+            build.family(&mut output, *family, badge);
+        }
+        let mut notes = Vec::new();
+        if group.older > 0 {
+            notes.push(format!("{} older", group.older));
+        }
+        if group.other_workers > 0 {
+            notes.push(format!(
+                "{} {} without a visible lead",
+                group.other_workers,
+                if group.other_workers == 1 {
+                    "worker"
+                } else {
+                    "workers"
+                }
+            ));
+        }
+        output.push(TreeRow {
+            host: input.id.clone(),
+            registration: input.registration,
+            title: format!("All on {} ›", input.name),
+            detail: notes.join(" · "),
+            tooltip: format!("Open Home on {}", input.name),
+            action: Action::HostHome,
+            status: None,
+            policy: None,
+            muted: true,
+            enabled: true,
+            new_project: None,
+            depth: 0,
+            badge: None,
+        });
+    }
+    output
+}
+
+struct Build<'a> {
+    inputs: &'a [Input<'a>],
+    members: &'a [Member],
+    families: &'a [Family],
+    open: &'a HashSet<Destination>,
+    filtering: bool,
+    now: i64,
+    p: Palette,
+}
+
+impl Build<'_> {
+    fn band(&self, host: Option<String>, registration: EntityId, title: String) -> TreeRow {
+        TreeRow {
+            host,
+            registration,
+            tooltip: title.clone(),
+            title,
+            detail: String::new(),
+            action: Action::Band,
+            status: None,
+            policy: None,
+            muted: true,
+            enabled: false,
+            new_project: None,
+            depth: 0,
+            badge: None,
+        }
+    }
+
+    fn session(&self, index: usize, depth: usize, badge: (String, u32)) -> TreeRow {
+        let member = &self.members[index];
+        let input = &self.inputs[member.host];
+        let online = input.inventory.online();
+        let mut detail = member.context.clone();
+        if let Some(role) = member.role {
+            detail = format!("{role} · {detail}");
+        }
+        if !online && member.updated_at > 0 {
+            detail = format!(
+                "{detail} · {}",
+                crate::views::host::age(self.now, member.updated_at)
+            );
+        }
+        TreeRow {
+            host: input.id.clone(),
+            registration: input.registration,
+            tooltip: format!("{} · {} · {}", member.title, input.name, member.context),
+            title: member.title.clone(),
+            detail,
+            action: Action::Session(member.target.clone()),
+            status: None,
+            policy: None,
+            muted: !online,
+            enabled: online,
+            new_project: None,
+            depth,
+            badge: Some(badge),
+        }
+    }
+
+    fn member_badge(&self, index: usize) -> (String, u32) {
+        let member = &self.members[index];
+        if member.waiting {
+            ("NEEDS YOU".into(), self.p.warning)
+        } else if member.running {
+            ("LIVE".into(), self.p.success)
+        } else if !self.inputs[member.host].inventory.online() {
+            ("SAVED".into(), self.p.muted)
+        } else {
+            (
+                crate::views::host::age(self.now, member.updated_at),
+                self.p.muted,
+            )
+        }
+    }
+
+    /// A family's lead, then its workers: collapsed behind their count, except
+    /// a waiting worker, which stays directly openable. A filter reveals the
+    /// matching workers and the chain above them.
+    fn family(&self, output: &mut Vec<TreeRow>, family: usize, badge: (String, u32)) {
+        let family = &self.families[family];
+        let (root, _) = family.members[0];
+        let mut lead = self.session(root, 0, badge);
+        let waiting_worker = family.members[1..]
+            .iter()
+            .any(|(i, _)| self.members[*i].waiting);
+        if waiting_worker && !self.members[root].waiting {
+            lead.detail = format!("Worker needs you · {}", lead.detail);
+        }
+        if family.detached {
+            lead.detail = format!("No visible lead · {}", lead.detail);
+        }
+        output.push(lead);
+        let workers = &family.members[1..];
+        if workers.is_empty() {
+            return;
+        }
+        if self.filtering {
+            // A member is shown when it or a member below it matches.
+            let mut shown = vec![false; workers.len()];
+            for at in (0..workers.len()).rev() {
+                let (index, depth) = workers[at];
+                let below = workers[at + 1..]
+                    .iter()
+                    .zip(&shown[at + 1..])
+                    .take_while(|((_, d), _)| *d > depth)
+                    .any(|(_, shown)| *shown);
+                shown[at] = self.members[index].matched || below;
+            }
+            for ((index, depth), shown) in workers.iter().zip(shown) {
+                if shown {
+                    output.push(self.session(*index, *depth, self.member_badge(*index)));
+                }
+            }
+            return;
+        }
+        let lead_target = &self.members[root].target;
+        let open = self.open.contains(lead_target);
+        let collapsed: Vec<_> = workers
+            .iter()
+            .filter(|(i, _)| open || !self.members[*i].waiting)
+            .collect();
+        if !open {
+            for (index, _) in workers.iter().filter(|(i, _)| self.members[*i].waiting) {
+                output.push(self.session(*index, 1, self.member_badge(*index)));
+            }
+        }
+        if collapsed.is_empty() {
+            return;
+        }
+        let count = collapsed.len();
+        let input = &self.inputs[self.members[root].host];
+        output.push(TreeRow {
+            host: input.id.clone(),
+            registration: input.registration,
+            title: format!("{count} {}", if count == 1 { "worker" } else { "workers" }),
+            detail: String::new(),
+            tooltip: format!("Workers of {}", self.members[root].title),
+            action: Action::Workers(lead_target.clone(), open),
+            status: None,
+            policy: None,
+            muted: true,
+            enabled: true,
+            new_project: None,
+            depth: 1,
+            badge: None,
+        });
+        if open {
+            for (index, depth) in workers {
+                output.push(self.session(*index, *depth, self.member_badge(*index)));
+            }
+        }
+    }
+}
+
+impl crate::app::Workspace {
+    /// The All hosts scope is offered when the workspace knows more than one host.
+    pub(crate) fn overview_available(&self) -> bool {
+        self.inventory.len() > 1
+    }
+
+    /// The sidebar shows the All hosts overview.
+    pub(crate) fn overview_shown(&self, cx: &gpui::App) -> bool {
+        self.overview_available()
+            && cx
+                .try_global::<Settings>()
+                .is_some_and(|settings| settings.all_hosts)
+    }
+
+    pub(crate) fn set_overview_scope(&mut self, all_hosts: bool, cx: &mut gpui::Context<Self>) {
+        if cx
+            .try_global::<Settings>()
+            .is_some_and(|settings| settings.all_hosts == all_hosts)
+        {
+            return;
+        }
+        self.tree_cursor = None;
+        if all_hosts {
+            self.load_overview_history(cx);
+        }
+        crate::app::overview::change(cx, |settings| settings.all_hosts = all_hosts).detach();
+        self.fleet_changed(cx);
+    }
+
+    /// Read every host's saved sessions, so RECENT is not limited to the
+    /// sessions a host reports live. Each host limits how often it rescans.
+    pub(crate) fn load_overview_history(&mut self, cx: &mut gpui::Context<Self>) {
+        for host in self.inventory.values() {
+            host.update(cx, |inv, cx| inv.load_saved(cx));
+        }
+    }
+
+    /// The overview's rows. The Host that is drawing passes its own sidebar
+    /// state, as it cannot be read while it renders.
+    pub(crate) fn overview_rows(
+        &self,
+        current: Option<(&Option<String>, &SidebarState)>,
+        cx: &gpui::App,
+    ) -> Vec<TreeRow> {
+        let settings = cx.try_global::<Settings>().cloned().unwrap_or_default();
+        let filter = self.overview_filter.read(cx).value().to_string();
+        let inputs = self
+            .inventory
+            .iter()
+            .map(|(id, entry)| {
+                let inventory = entry.read(cx);
+                let sidebar = match current {
+                    Some((drawing, sidebar)) if drawing == id => sidebar,
+                    _ => match id {
+                        Some(id) => self.hosts.get(id),
+                        None => self.local.as_ref(),
+                    }
+                    .map_or(&inventory.saved_sidebar, |view| {
+                        view.read(cx).sidebar_state()
+                    }),
+                };
+                Input {
+                    id: id.clone(),
+                    registration: entry.entity_id(),
+                    name: self.host_name(id, cx),
+                    inventory,
+                    sidebar,
+                }
+            })
+            .collect();
+        rows(
+            inputs,
+            &self.active,
+            &settings,
+            &self.overview_open,
+            &filter,
+            chrono::Local::now().timestamp(),
+            Palette::get(cx),
+        )
+    }
+
+    /// Enter in the overview's filter opens its first session.
+    pub(crate) fn open_first_overview_row(
+        &mut self,
+        w: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        let target = self
+            .overview_rows(None, cx)
+            .into_iter()
+            .find_map(|row| match row.action {
+                Action::Session(target) if row.enabled => Some(target),
+                _ => None,
+            });
+        if let Some(target) = target {
+            self.open_destination(&target, w, cx);
+        }
+    }
+
+    /// Show a host's ordinary Home and leave the All hosts scope.
+    pub(crate) fn show_host_home(
+        &mut self,
+        host: &Option<String>,
+        registration: EntityId,
+        w: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        let Some(entry) = self
+            .inventory
+            .get(host)
+            .filter(|entry| entry.entity_id() == registration)
+            .cloned()
+        else {
+            return;
+        };
+        self.set_overview_scope(false, cx);
+        match entry.read(cx).link.remote().cloned() {
+            Some(saved) => self.select(saved, w, cx),
+            None if self.local.is_some() => {
+                self.set_active(None);
+                self.settings = None;
+                self.page = None;
+            }
+            None => return,
+        }
+        if let Some(view) = self.visible_host().cloned() {
+            view.update(cx, |view, cx| view.show_home(w, cx));
+        }
+        cx.notify();
+    }
+}
+
+impl crate::app::Workspace {
+    /// The hosts the overview can include, as Settings lists them: this
+    /// computer first, then by name.
+    pub(crate) fn overview_hosts(&self, cx: &gpui::App) -> Vec<(Option<String>, String)> {
+        let mut hosts: Vec<_> = self
+            .inventory
+            .keys()
+            .map(|id| (id.clone(), self.host_name(id, cx)))
+            .collect();
+        hosts.sort_by_cached_key(|(id, name)| (id.is_some(), name.to_lowercase(), id.clone()));
+        hosts
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::CatalogEvent;
+    use ox_desk_core::{host_protocol::SessionView, runtime::Runtime, store::Route};
+
+    const NOW: i64 = 1_800_000_000;
+    const HOUR: i64 = 3600;
+
+    fn scope() -> Scope {
+        Scope {
+            project: "/repo".into(),
+            route: Route::CODEX_SUBSCRIPTION,
+        }
+    }
+
+    fn view(id: &str, title: &str, status: &str, updated_at: i64) -> SessionView {
+        SessionView {
+            id: id.into(),
+            title: title.into(),
+            parent: None,
+            status: status.into(),
+            updated_at,
+            capabilities: vec!["open".into()],
+            detail: serde_json::json!({"row": {
+                "id": id, "cwd": "/repo", "modelProvider": "fixture", "updatedAt": updated_at
+            }}),
+        }
+    }
+
+    /// A worker whose lead is `lead` on the host `host`, or on its own host.
+    fn worker(id: &str, title: &str, status: &str, lead: &str, host: Option<&str>) -> SessionView {
+        let mut view = view(id, title, status, NOW - 60);
+        let mut origin = serde_json::to_value(crate::session_forest::worker_stamp(
+            Runtime::Codex,
+            Runtime::Codex,
+        ))
+        .unwrap();
+        origin["parent"]["session"] = lead.into();
+        origin["parent"]["scope"] = serde_json::to_value(scope()).unwrap();
+        if let Some(host) = host {
+            origin["linked"] = serde_json::json!({
+                "host": host, "device": "phone", "request_id": "job",
+                "parent": origin["parent"].clone(),
+                "verified_level": "read", "link_ceiling": "read"
+            });
+        }
+        view.parent = Some(lead.into());
+        view.detail["origin"] = origin;
+        view.detail["worker"] = true.into();
+        view
+    }
+
+    fn host(views: Vec<SessionView>, waiting: &[&str]) -> Inventory {
+        let mut inv = Inventory::default();
+        inv.receive(CatalogEvent::Reset);
+        inv.receive(CatalogEvent::Replace(scope(), views));
+        inv.receive(CatalogEvent::Waiting(
+            scope(),
+            waiting.iter().map(|id| (*id).to_owned()).collect(),
+        ));
+        inv
+    }
+
+    struct Fixture {
+        hosts: Vec<(Option<String>, Inventory)>,
+        sidebar: SidebarState,
+        settings: Settings,
+        open: HashSet<Destination>,
+        active: Option<String>,
+    }
+
+    impl Fixture {
+        fn new(hosts: Vec<(&str, Inventory)>) -> Self {
+            Self {
+                hosts: hosts
+                    .into_iter()
+                    .map(|(name, inv)| (Some(name.to_owned()), inv))
+                    .collect(),
+                sidebar: SidebarState::default(),
+                settings: Settings::default(),
+                open: HashSet::new(),
+                active: None,
+            }
+        }
+
+        fn rows(&self, filter: &str) -> Vec<TreeRow> {
+            let inputs = self
+                .hosts
+                .iter()
+                .enumerate()
+                .map(|(i, (id, inv))| Input {
+                    id: id.clone(),
+                    registration: (i as u64 + 1).into(),
+                    name: id.clone().unwrap_or_else(|| "This computer".into()),
+                    inventory: inv,
+                    sidebar: &self.sidebar,
+                })
+                .collect();
+            rows(
+                inputs,
+                &self.active,
+                &self.settings,
+                &self.open,
+                filter,
+                NOW,
+                Palette::house(false),
+            )
+        }
+
+        fn shape(&self, filter: &str) -> Vec<String> {
+            shape(&self.rows(filter))
+        }
+    }
+
+    fn shape(rows: &[TreeRow]) -> Vec<String> {
+        rows.iter()
+            .map(|row| {
+                let indent = "  ".repeat(row.depth);
+                match &row.action {
+                    Action::Band => format!("# {}", row.title),
+                    Action::Session(_) => format!(
+                        "{indent}{} [{}]",
+                        row.title,
+                        row.badge.as_ref().map_or("", |(badge, _)| badge.as_str())
+                    ),
+                    Action::Workers(_, open) => {
+                        format!("{indent}{} {}", if *open { "▾" } else { "▸" }, row.title)
+                    }
+                    Action::HostHome => format!("> {} ({})", row.title, row.detail),
+                    _ => format!("? {}", row.title),
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn identical_session_ids_on_two_hosts_stay_on_their_host() {
+        let fixture = Fixture::new(vec![
+            (
+                "alpha",
+                host(
+                    vec![
+                        view("same", "Alpha waits", "waiting", NOW),
+                        view("twin", "Alpha runs", "running", NOW),
+                    ],
+                    &["same"],
+                ),
+            ),
+            (
+                "beta",
+                host(
+                    vec![
+                        view("same", "Beta waits", "waiting", NOW),
+                        view("twin", "Beta idles", "idle", NOW - 2 * HOUR),
+                    ],
+                    &["same"],
+                ),
+            ),
+        ]);
+        let rows = fixture.rows("");
+        assert_eq!(
+            shape(&rows),
+            [
+                "# Needs you · 2",
+                "Alpha waits [alpha]",
+                "Beta waits [beta]",
+                "# alpha · online",
+                "Alpha runs [LIVE]",
+                "> All on alpha › ()",
+                "# beta · online",
+                "Beta idles [2h]",
+                "> All on beta › ()",
+            ]
+        );
+        let ids: HashSet<_> = rows.iter().map(TreeRow::id).collect();
+        assert_eq!(ids.len(), rows.len(), "every row has its own cursor id");
+        let Action::Session(first) = &rows[1].action else {
+            panic!("a session row")
+        };
+        let Action::Session(second) = &rows[2].action else {
+            panic!("a session row")
+        };
+        assert_eq!(first.scope, second.scope);
+        assert_eq!(first.thread, second.thread);
+        assert_eq!(first.host.as_deref(), Some("alpha"));
+        assert_eq!(second.host.as_deref(), Some("beta"));
+        assert_ne!(first.registration, second.registration);
+    }
+
+    #[test]
+    fn a_waiting_worker_on_another_host_promotes_its_lead() {
+        let fixture = Fixture::new(vec![
+            (
+                "alpha",
+                host(
+                    vec![view("lead", "Lead", "idle", NOW - 30 * 24 * HOUR)],
+                    &[],
+                ),
+            ),
+            (
+                "beta",
+                host(
+                    vec![
+                        worker("w1", "Review", "waiting", "lead", Some("alpha")),
+                        worker("w2", "Tests", "idle", "lead", Some("alpha")),
+                        view("own", "Own work", "idle", NOW - HOUR),
+                    ],
+                    &["w1"],
+                ),
+            ),
+        ]);
+        let rows = fixture.rows("");
+        assert_eq!(
+            shape(&rows),
+            [
+                "# Needs you · 1",
+                "Lead [alpha]",
+                "  Review [NEEDS YOU]",
+                "  ▸ 1 worker",
+                "# alpha · online",
+                "> All on alpha › ()",
+                "# beta · online",
+                "Own work [1h]",
+                "> All on beta › ()",
+            ]
+        );
+        assert!(rows[1].detail.starts_with("Worker needs you · "));
+        let Action::Session(worker) = &rows[2].action else {
+            panic!("the waiting worker opens directly")
+        };
+        assert_eq!(worker.host.as_deref(), Some("beta"));
+
+        // Expanding the lead shows every worker under it, in place.
+        let mut fixture = fixture;
+        let Action::Workers(lead, false) = &rows[3].action else {
+            panic!("a collapsed worker count")
+        };
+        fixture.open.insert(lead.clone());
+        assert_eq!(
+            fixture.shape("")[1..5],
+            [
+                "Lead [alpha]",
+                "  ▾ 2 workers",
+                "  Review [NEEDS YOU]",
+                "  Tests [1m]"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_worker_without_its_lead_is_listed_only_when_it_needs_you() {
+        let fixture = Fixture::new(vec![(
+            "alpha",
+            host(
+                vec![
+                    worker("w1", "Waiting worker", "waiting", "gone", None),
+                    worker("w2", "Running worker", "running", "gone", None),
+                    worker("w3", "Idle worker", "idle", "gone", None),
+                ],
+                &["w1"],
+            ),
+        )]);
+        let rows = fixture.rows("");
+        assert_eq!(
+            shape(&rows),
+            [
+                "# Needs you · 1",
+                "Waiting worker [alpha]",
+                "# alpha · online",
+                "> All on alpha › (2 workers without a visible lead)",
+            ]
+        );
+        assert!(rows[1].detail.starts_with("No visible lead · Worker · "));
+    }
+
+    #[test]
+    fn an_offline_host_stays_listed_with_its_saved_rows() {
+        let mut beta = host(
+            vec![
+                view("recent", "Saved work", "running", NOW - HOUR),
+                view("stale", "Waited before", "waiting", NOW - 2 * HOUR),
+            ],
+            &["stale"],
+        );
+        beta.receive(CatalogEvent::Disconnected(
+            std::io::ErrorKind::ConnectionReset,
+        ));
+        let gone = {
+            let mut inv = Inventory::default();
+            inv.receive(CatalogEvent::Disconnected(
+                std::io::ErrorKind::ConnectionReset,
+            ));
+            inv
+        };
+        let fixture = Fixture::new(vec![
+            ("alpha", host(vec![], &[])),
+            ("beta", beta),
+            ("gamma", gone),
+        ]);
+        let rows = fixture.rows("");
+        assert_eq!(
+            shape(&rows),
+            [
+                "# alpha · online",
+                "# beta · offline",
+                "Saved work [SAVED]",
+                "Waited before [SAVED]",
+                "> All on beta › ()",
+                "# gamma · offline",
+            ]
+        );
+        assert!(!rows[2].enabled && rows[2].muted);
+        assert!(rows[2].detail.ends_with("· 1h"));
+    }
+
+    #[test]
+    fn excluded_hosts_are_left_out_and_the_active_host_comes_first() {
+        let mut fixture = Fixture::new(vec![
+            (
+                "alpha",
+                host(vec![view("a", "On alpha", "running", NOW)], &[]),
+            ),
+            (
+                "beta",
+                host(vec![view("b", "On beta", "waiting", NOW)], &["b"]),
+            ),
+            (
+                "gamma",
+                host(vec![view("c", "On gamma", "running", NOW)], &[]),
+            ),
+        ]);
+        fixture.active = Some("gamma".into());
+        assert_eq!(
+            fixture.shape(""),
+            [
+                "# Needs you · 1",
+                "On beta [beta]",
+                "# gamma · online",
+                "On gamma [LIVE]",
+                "> All on gamma › ()",
+                "# alpha · online",
+                "On alpha [LIVE]",
+                "> All on alpha › ()",
+                "# beta · online",
+                "> All on beta › ()",
+            ]
+        );
+        fixture.settings.excluded.insert("beta".into());
+        assert_eq!(
+            fixture.shape(""),
+            [
+                "# gamma · online",
+                "On gamma [LIVE]",
+                "> All on gamma › ()",
+                "# alpha · online",
+                "On alpha [LIVE]",
+                "> All on alpha › ()",
+            ]
+        );
+    }
+
+    #[test]
+    fn rows_keep_their_place_when_sessions_update() {
+        let views = |times: [i64; 3]| {
+            vec![
+                view("c", "Third", "running", times[0]),
+                view("a", "First", "running", times[1]),
+                view("b", "Second", "waiting", times[2]),
+                view("d", "Fourth", "waiting", times[0]),
+            ]
+        };
+        let before = Fixture::new(vec![(
+            "alpha",
+            host(views([NOW - 30, NOW - 20, NOW - 10]), &["b", "d"]),
+        )]);
+        let after = Fixture::new(vec![(
+            "alpha",
+            host(views([NOW, NOW - 500, NOW - 5]), &["b", "d"]),
+        )]);
+        assert_eq!(
+            before.shape(""),
+            [
+                "# Needs you · 2",
+                "Second [alpha]",
+                "Fourth [alpha]",
+                "# alpha · online",
+                "First [LIVE]",
+                "Third [LIVE]",
+                "> All on alpha › ()",
+            ]
+        );
+        assert_eq!(after.shape(""), before.shape(""));
+
+        // Recent rows are newest first and capped per host; the rest are older.
+        let mut idle = Fixture::new(vec![(
+            "alpha",
+            host(
+                (0..5)
+                    .map(|i| {
+                        view(
+                            &format!("s{i}"),
+                            &format!("Idle {i}"),
+                            "idle",
+                            NOW - i * HOUR,
+                        )
+                    })
+                    .chain([view("old", "Old", "idle", NOW - 48 * HOUR)])
+                    .collect(),
+                &[],
+            ),
+        )]);
+        assert_eq!(
+            idle.shape(""),
+            [
+                "# alpha · online",
+                "Idle 0 [now]",
+                "Idle 1 [1h]",
+                "Idle 2 [2h]",
+                "> All on alpha › (3 older)",
+            ]
+        );
+        idle.settings.limits = ox_desk_core::overview::Limits::from_persisted(Some(3600), Some(0));
+        // Nothing to show collapses the host to its header.
+        assert_eq!(idle.shape(""), ["# alpha · online"]);
+    }
+
+    #[test]
+    fn the_filter_narrows_rows_and_reveals_matching_workers() {
+        let fixture = Fixture::new(vec![
+            (
+                "alpha",
+                host(
+                    vec![
+                        view("lead", "Ship release", "running", NOW),
+                        worker("w1", "Review diff", "idle", "lead", None),
+                        worker("w2", "Run tests", "idle", "lead", None),
+                        view("other", "Fix typo", "idle", NOW - HOUR),
+                    ],
+                    &[],
+                ),
+            ),
+            ("beta", host(vec![view("b", "Fix build", "idle", NOW)], &[])),
+        ]);
+        assert_eq!(
+            fixture.shape("review"),
+            [
+                "# alpha · online",
+                "Ship release [LIVE]",
+                "  Review diff [1m]",
+                "> All on alpha › ()",
+            ]
+        );
+        assert_eq!(
+            fixture.shape("fix"),
+            [
+                "# alpha · online",
+                "Fix typo [1h]",
+                "> All on alpha › ()",
+                "# beta · online",
+                "Fix build [now]",
+                "> All on beta › ()",
+            ]
+        );
+        assert_eq!(
+            fixture.shape("fix @beta"),
+            ["# beta · online", "Fix build [now]", "> All on beta › ()",]
+        );
+        assert_eq!(
+            fixture.shape("is:running"),
+            [
+                "# alpha · online",
+                "Ship release [LIVE]",
+                "> All on alpha › ()",
+            ]
+        );
+        assert!(fixture.shape("nothing like this").is_empty());
+        // Without a filter the workers are counted under their lead.
+        assert_eq!(
+            fixture.shape("")[1..3],
+            ["Ship release [LIVE]", "  ▸ 2 workers"]
+        );
+    }
+}
