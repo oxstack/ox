@@ -3604,8 +3604,10 @@ impl Engine {
     ///
     /// Only work this process would destroy keeps it alive: a turn that is
     /// running, a send the runtime accepted but has not started (`has_pending_turn`
-    /// covers that window and the ledger does not carry its prompt text), a
-    /// worker with a preparing forwarded job, and a live terminal.
+    /// covers that window and the ledger does not carry its prompt text), an
+    /// in-flight session open/fork (`live.opening`) or terminal handoff
+    /// (`live.terminal`), a worker with a preparing forwarded job, and a live
+    /// terminal.
     ///
     /// A parked session row and a held approval are state, not work: the ledger
     /// keeps them and the next send reopens them. Waiting for those never ended,
@@ -3616,8 +3618,31 @@ impl Engine {
         self.running_turns() == 0 && self.pending_sends() == 0 && self.terminals.active_count() == 0
     }
 
-    /// Sends a runtime accepted but has not started, per connected scope.
+    /// Accepted sends, in-flight session opens/forks (`live.opening`), and
+    /// terminal handoffs (`live.terminal`) awaiting their runtime reply, per
+    /// connected scope.
     fn pending_sends(&self) -> usize {
+        self.running
+            .values()
+            .filter(|live| {
+                !matches!(
+                    live.store.state(),
+                    Connection::Closed(_) | Connection::SignInRequired
+                )
+            })
+            .map(|live| {
+                usize::from(
+                    live.store.has_pending_turn()
+                        || live.opening.is_some()
+                        || live.terminal.is_some(),
+                )
+            })
+            .sum()
+    }
+
+    /// Sends a runtime accepted that have not yet become a running turn, per
+    /// connected scope.
+    fn pending_turns(&self) -> usize {
         self.running
             .values()
             .filter(|live| {
@@ -3644,7 +3669,7 @@ impl Engine {
     /// drain as soon as the turn finishes or starts, and an accepted send that
     /// has not become a turn needs the same room to become one.
     fn forced_grace(&self) -> Duration {
-        if self.running_turns() > 0 || self.pending_sends() > 0 {
+        if self.running_turns() > 0 || self.pending_turns() > 0 {
             crate::control::DEFAULT_BOUND
         } else {
             Duration::from_secs(30)
@@ -3659,18 +3684,7 @@ impl Engine {
             )
         };
         let turns = self.running_turns();
-        let pending_sends: usize = self
-            .running
-            .values()
-            .filter(|live| connected(live))
-            .map(|live| {
-                usize::from(
-                    live.store.has_pending_turn()
-                        || live.opening.is_some()
-                        || live.terminal.is_some(),
-                )
-            })
-            .sum();
+        let pending_sends = self.pending_sends();
         let approvals: usize = self.asking.len()
             + self.mode_requests.len()
             + self
@@ -6972,6 +6986,39 @@ mod tests {
             );
             // The bound is a ceiling: the drain ends as soon as the send starts.
             assert!(engine.forced_grace() >= crate::control::DEFAULT_BOUND);
+        }
+
+        /// In-flight session opens/forks and terminal handoffs hold a forced
+        /// replacement until their runtime reply arrives so `Server::Opened`
+        /// and `Server::Handoff` are not dropped before delivery.
+        #[test]
+        fn in_flight_forks_and_terminal_handoffs_hold_a_forced_update() {
+            let root = tempfile::tempdir().unwrap();
+            let (tx, _rx) = std::sync::mpsc::sync_channel(8);
+            let mut engine = Engine::open(config(root.path()), root.path(), tx).unwrap();
+            let (scope, _) = scopes(root.path());
+            let (mut live, _) = live(
+                &scope,
+                vec![view(&scope, "lead", "idle", "normal")],
+                &[],
+                vec![],
+            );
+            live.opening = Some((1, "fork-req".into()));
+            engine.running.insert(scope.clone(), live);
+            assert_eq!(engine.pending_sends(), 1);
+            assert!(!engine.settled_for_replacement());
+            assert_eq!(engine.forced_grace(), Duration::from_secs(30));
+
+            let live = engine.running.get_mut(&scope).unwrap();
+            live.opening = None;
+            live.terminal = Some((2, "handoff-req".into()));
+            assert_eq!(engine.pending_sends(), 1);
+            assert!(!engine.settled_for_replacement());
+            assert_eq!(engine.forced_grace(), Duration::from_secs(30));
+
+            engine.running.get_mut(&scope).unwrap().terminal = None;
+            assert_eq!(engine.pending_sends(), 0);
+            assert!(engine.settled_for_replacement());
         }
         fn view(scope: &Scope, id: &str, status: &str, access: &str) -> wire::SessionView {
             let row = ThreadRow {
