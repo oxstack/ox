@@ -1569,7 +1569,14 @@ pub fn write_frame(out: &mut impl std::io::Write, request: &Client) -> io::Resul
     out.flush()
 }
 pub fn read_frame(input: &mut impl std::io::BufRead) -> io::Result<Server> {
-    if input.fill_buf()?.first() == Some(&history_stream::MARKER) {
+    let first = loop {
+        match input.fill_buf() {
+            Ok(buf) => break buf.first().copied(),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    };
+    if first == Some(history_stream::MARKER) {
         return history_stream::read(input);
     }
     read_local_frame(&mut std::io::Read::take(input, MAX_FRAME))
@@ -1638,6 +1645,50 @@ fn only_the_local_replica_can_read_frames_over_the_remote_limit() {
         read_local_frame(&mut input).unwrap(),
         Server::Ack { id } if id == "next"
     ));
+}
+
+#[cfg(test)]
+#[test]
+fn read_frame_retries_interrupted_fill_buf() {
+    use std::io::{BufRead, Read};
+
+    struct InterruptingBuf {
+        interrupts_left: usize,
+        inner: std::io::Cursor<&'static [u8]>,
+    }
+
+    impl Read for InterruptingBuf {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.inner.read(buf)
+        }
+    }
+
+    impl BufRead for InterruptingBuf {
+        fn fill_buf(&mut self) -> io::Result<&[u8]> {
+            if self.interrupts_left > 0 {
+                self.interrupts_left -= 1;
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "Interrupted system call",
+                ));
+            }
+            self.inner.fill_buf()
+        }
+
+        fn consume(&mut self, amt: usize) {
+            self.inner.consume(amt);
+        }
+    }
+
+    let mut reader = InterruptingBuf {
+        interrupts_left: 2,
+        inner: std::io::Cursor::new(b"{\"type\":\"ack\",\"id\":\"after-eintr\"}\n"),
+    };
+    assert!(matches!(
+        read_frame(&mut reader).unwrap(),
+        Server::Ack { id } if id == "after-eintr"
+    ));
+    assert_eq!(reader.interrupts_left, 0);
 }
 
 #[cfg(test)]

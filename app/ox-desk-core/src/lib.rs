@@ -31,6 +31,7 @@ pub mod memory;
 pub mod perf;
 pub mod ports;
 pub mod projects;
+pub mod read_link;
 pub mod session_message;
 pub mod slash;
 pub mod store;

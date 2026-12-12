@@ -219,6 +219,9 @@ pub struct Host {
     before_settings: Option<FocusHandle>,
     workers: Entity<WorkerIndex>,
     panes: Vec<Entity<Workbench>>,
+    /// Most-recently-used order of live panes (`front` = newest) for hibernating
+    /// idle background panes beyond `MAX_LIVE_IDLE_PANES`.
+    pane_order: std::collections::VecDeque<usize>,
     /// Newly chosen OpenCode panes enter saved workspace state after the host is ready.
     pending_opencode: HashSet<EntityId>,
     active: usize,
@@ -253,6 +256,10 @@ pub struct Host {
     subscriptions: subscriptions::Subscriptions,
 }
 const MIN_THREAD_WIDTH: f32 = 600.;
+/// Maximum number of idle background panes kept connected per window. Active
+/// panes and panes with unsent drafts, running turns, pending approvals, or
+/// open terminals are pinned and never hibernated.
+const MAX_LIVE_IDLE_PANES: usize = 5;
 const DIVIDER_WIDTH: f32 = 5.;
 
 fn needs_drawer(viewport: Pixels, sidebar_width: u32) -> bool {
@@ -380,6 +387,7 @@ impl Host {
             before_settings: None,
             workers,
             panes: vec![pane],
+            pane_order: std::collections::VecDeque::from([0]),
             pending_opencode: HashSet::new(),
             active: 0,
             models,
@@ -1635,9 +1643,11 @@ impl Host {
         }
         self.panes[self.active].update(cx, |p, cx| p.set_front(false, cx));
         self.active = index;
+        super::workbench::touch_lru(&mut self.pane_order, index);
         self.choose_route = None;
         self.search(self.filter.read(cx).value().trim().to_owned(), cx);
         self.panes[index].update(cx, |p, cx| p.set_front_in(true, window, cx));
+        self.hibernate_idle_panes(cx);
         if !self
             .pending_opencode
             .contains(&self.panes[index].entity_id())
@@ -1645,6 +1655,35 @@ impl Host {
             self.save_active_route(cx);
         }
         cx.notify();
+    }
+
+    fn hibernate_idle_panes(&mut self, cx: &mut Context<Self>) {
+        let active = self.active;
+        let to_hibernate = super::workbench::pane_hibernations(
+            &mut self.pane_order,
+            active,
+            MAX_LIVE_IDLE_PANES,
+            |idx| {
+                let Some(pane) = self.panes.get(idx) else {
+                    return false;
+                };
+                let id = pane.entity_id();
+                if self.pending_opencode.contains(&id)
+                    || self
+                        .provider_onboarding
+                        .as_ref()
+                        .is_some_and(|(onboarding_id, _)| *onboarding_id == id)
+                {
+                    return true;
+                }
+                !pane.read(cx).can_hibernate(cx)
+            },
+        );
+        for idx in to_hibernate {
+            if let Some(pane) = self.panes.get(idx) {
+                pane.update(cx, |p, cx| p.hibernate(cx));
+            }
+        }
     }
 
     fn save_active_route(&mut self, cx: &mut Context<Self>) {

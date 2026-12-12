@@ -48,6 +48,21 @@ fn reconnect_retries_transport_errors_and_explains_the_manual_action() {
 }
 
 #[test]
+fn pane_hibernations_keep_active_pinned_and_most_recent_idle_panes() {
+    use std::collections::VecDeque;
+    let mut order = VecDeque::from([6, 5, 4, 3, 2, 1, 0]);
+    // Active is 6; pane 1 is pinned (e.g. unsent draft or running turn);
+    // max_idle = 2 keeps idle panes 5 and 4 and hibernates 3, 2, 0.
+    let hibernated = super::pane_hibernations(&mut order, 6, 2, |idx| idx == 1);
+    assert_eq!(hibernated, vec![3, 2, 0]);
+    assert_eq!(order, VecDeque::from([6, 5, 4, 1]));
+
+    // Re-touching a pane moves it to the front so it stays warm.
+    super::touch_lru(&mut order, 4);
+    assert_eq!(order, VecDeque::from([4, 6, 5, 1]));
+}
+
+#[test]
 fn header_state_reports_connecting_and_streaming_truthfully() {
     // No store yet is the fresh/unstarted state, not an ended session.
     assert_eq!(HeaderState::of(None, false), HeaderState::Idle);

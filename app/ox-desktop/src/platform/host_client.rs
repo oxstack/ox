@@ -7,6 +7,7 @@ use ox_desk_core::{
         ApprovalRef, Client, ProcessView, Scope, ScopeState, Server, SessionView, VERSION,
     },
     links::LinkEvent,
+    read_link::{self, ReadLink},
     runtime::Runtime,
     store::{Route, Store, ThreadRow, replica},
 };
@@ -30,6 +31,78 @@ pub(crate) enum HostLink {
     Remote(super::hosts::SavedHost),
 }
 type StreamHello = (BufReader<UnixStream>, UnixStream, Vec<String>, u32);
+
+/// Handshake metadata retained alongside a pooled remote `ReadLink`.
+#[derive(Clone)]
+struct RemoteHello {
+    caps: Vec<String>,
+    projects: Vec<PathBuf>,
+}
+
+/// Long-lived multiplexed read links for paired remote hosts, keyed by the
+/// host's local pairing id so one-shot remote reads reuse one authenticated
+/// WebSocket + `Hello` instead of opening a fresh tunnel every time.
+static REMOTE_READ_LINKS: read_link::Pool<RemoteHello> = read_link::Pool::new();
+
+fn remote_request_id(prefix: &str) -> io::Result<String> {
+    Ok(format!(
+        "{prefix}-{:016x}",
+        getrandom::u64().map_err(io::Error::other)?
+    ))
+}
+
+fn open_remote_read_link(host: &super::hosts::SavedHost) -> io::Result<ReadLink<RemoteHello>> {
+    let ((input, socket, caps, _), _, projects, _) =
+        handshake_stream_full(host.connect()?, Some(&host.id))?;
+    ReadLink::start(socket, input, RemoteHello { caps, projects })
+}
+
+fn remote_read<T>(
+    host: &super::hosts::SavedHost,
+    retry: bool,
+    run: impl Fn(&ReadLink<RemoteHello>) -> io::Result<T>,
+) -> io::Result<T> {
+    REMOTE_READ_LINKS.with(
+        host.pairing_id(),
+        retry,
+        || open_remote_read_link(host),
+        run,
+    )
+}
+
+/// Like [`remote_read`], ensuring `project` was listed in the link's `Hello`.
+/// A newly created project or worktree not in the pooled `Hello` runs on a
+/// fresh link and retires the older pooled link for future reads.
+fn remote_read_project<T>(
+    host: &super::hosts::SavedHost,
+    project: &Path,
+    run: impl Fn(&ReadLink<RemoteHello>) -> io::Result<T>,
+) -> io::Result<T> {
+    if let Some(result) = remote_read(host, true, |link| {
+        if link.hello.projects.iter().any(|known| known == project) {
+            run(link).map(Some)
+        } else {
+            Ok(None)
+        }
+    })? {
+        return Ok(result);
+    }
+    let once = open_remote_read_link(host)?;
+    let now_listed = once.hello.projects.iter().any(|known| known == project);
+    let result = run(&once);
+    once.close();
+    if now_listed {
+        REMOTE_READ_LINKS.retire_if(host.pairing_id(), |hello| {
+            !hello.projects.iter().any(|known| known == project)
+        });
+    }
+    result
+}
+
+fn scope_reachable_from_hello(projects: &[PathBuf], routes: &[Route], scope: &Scope) -> bool {
+    projects.iter().any(|known| known == &scope.project)
+        && (routes.iter().any(|known| known == &scope.route) || scope.route.is_api())
+}
 
 impl HostLink {
     pub fn remote(&self) -> Option<&super::hosts::SavedHost> {
@@ -122,6 +195,30 @@ impl HostLink {
         }
     }
     pub(crate) fn worker_hosts(&self, project: PathBuf) -> io::Result<Option<serde_json::Value>> {
+        if let Self::Remote(host) = self {
+            return remote_read_project(host, &project, |link| {
+                if !link.hello.caps.iter().any(|c| c == "worker_placement") {
+                    return Ok(None);
+                }
+                let id = remote_request_id("desktop-worker-hosts")?;
+                let frame = Client::WorkerHosts {
+                    id: id.clone(),
+                    project: project.clone(),
+                };
+                link.request_with_timeout(&frame, &id, Duration::from_secs(20), |frame| match frame
+                {
+                    Server::WorkerReply {
+                        result: Some(value),
+                        ..
+                    } => Some(Ok(Some(value))),
+                    Server::WorkerReply {
+                        error: Some(error), ..
+                    }
+                    | Server::Error { message: error, .. } => Some(Err(io::Error::other(error))),
+                    _ => None,
+                })
+            });
+        }
         let (mut input, mut socket, caps, _) = self.handshake()?;
         if !caps.iter().any(|c| c == "worker_placement") {
             return Ok(None);
@@ -180,6 +277,36 @@ impl HostLink {
         path: PathBuf,
         literal_path: Option<PathBuf>,
     ) -> io::Result<ox_desk_core::host_protocol::WorkspaceFile> {
+        if let Self::Remote(host) = self {
+            use ox_desk_core::host_protocol::{
+                WORKSPACE_FILE_LITERALS, WORKSPACE_FILE_PNG, WORKSPACE_FILES,
+            };
+            return remote_read_project(host, &project, |link| {
+                let supports = |name| link.hello.caps.iter().any(|cap| cap == name);
+                if !supports(WORKSPACE_FILES) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "This host does not support workspace file previews yet. Update OX on the host, or copy the path.",
+                    ));
+                }
+                let id = remote_request_id("desktop-file")?;
+                let frame = Client::ReadWorkspaceFile {
+                    id: id.clone(),
+                    project: project.clone(),
+                    path: path.clone(),
+                    literal_path: literal_path
+                        .clone()
+                        .filter(|_| supports(WORKSPACE_FILE_LITERALS)),
+                    include_png: supports(WORKSPACE_FILE_PNG),
+                };
+                link.request_with_timeout(&frame, &id, Duration::from_secs(10), |frame| match frame
+                {
+                    Server::WorkspaceFile { file, .. } => Some(Ok(file)),
+                    Server::Error { message, .. } => Some(Err(io::Error::other(message))),
+                    _ => None,
+                })
+            });
+        }
         let (mut input, mut socket, caps, _) = self.handshake()?;
         socket.set_read_timeout(Some(Duration::from_secs(10)))?;
         ox_desk_core::host_protocol::read_workspace_file(
@@ -711,19 +838,34 @@ fn read_frame_until(
     read_frame(&mut reader)
 }
 fn handshake_stream(
-    mut socket: UnixStream,
+    socket: UnixStream,
     remote_id: Option<&str>,
 ) -> io::Result<(StreamHello, Option<ox_desk_core::host_protocol::HostInfo>)> {
+    handshake_stream_full(socket, remote_id).map(|(stream, host, _, _)| (stream, host))
+}
+
+type FullHandshake = (
+    StreamHello,
+    Option<ox_desk_core::host_protocol::HostInfo>,
+    Vec<PathBuf>,
+    Vec<Route>,
+);
+
+fn handshake_stream_full(
+    mut socket: UnixStream,
+    remote_id: Option<&str>,
+) -> io::Result<FullHandshake> {
     socket.set_read_timeout(Some(Duration::from_secs(15)))?;
     socket.set_write_timeout(Some(Duration::from_secs(15)))?;
     write_frame(&mut socket, &Client::Hello { version: VERSION })?;
     let mut input = BufReader::new(socket.try_clone()?);
-    let (caps, host, version) = match read_frame(&mut input)? {
+    let (caps, host, version, projects, routes) = match read_frame(&mut input)? {
         Server::Hello {
             version,
             capabilities,
+            projects,
+            routes,
             host,
-            ..
         } if ox_desk_core::host_protocol::supported(version) => {
             if let Some(id) = remote_id
                 && host.as_ref().and_then(|h| h.id.as_deref()) != Some(id)
@@ -732,7 +874,7 @@ fn handshake_stream(
                     "Host identity changed. Pair this host again.",
                 ));
             }
-            (capabilities, host, version)
+            (capabilities, host, version, projects, routes)
         }
         Server::Hello { version, .. } => {
             return Err(io::Error::new(
@@ -752,7 +894,7 @@ fn handshake_stream(
     if remote_id.is_none() {
         declare_surface(&mut socket, &caps)?;
     }
-    Ok(((input, socket, caps, version), host))
+    Ok(((input, socket, caps, version), host, projects, routes))
 }
 /// Tell a host that negotiates it that a person on OX Desktop uses this connection. An
 /// older host rejects the frame, so it is sent only when the hello lists the capability.
@@ -786,20 +928,36 @@ impl HostLink {
         resume: Option<(Scope, ox_desk_core::host_protocol::Cursor)>,
         receive: impl Fn(LinkEvent) + Send + Sync + 'static,
     ) -> io::Result<Store> {
-        let project = match self {
-            Self::Local => project.canonicalize()?,
-            Self::Remote(host) if project.is_absolute() => host.choose(&project, &route)?,
+        let (input, mut socket, caps, version, scope) = match self {
+            Self::Local => {
+                let project = project.canonicalize()?;
+                let scope = Scope {
+                    project,
+                    route: route.clone(),
+                };
+                let (input, socket, caps, version) = self.handshake()?;
+                (input, socket, caps, version, scope)
+            }
+            Self::Remote(host) if project.is_absolute() => {
+                let ((input, socket, caps, version), _, projects, routes) =
+                    handshake_stream_full(host.connect()?, Some(&host.id))?;
+                let mut scope = Scope {
+                    project,
+                    route: route.clone(),
+                };
+                // Skip the extra signed `choose_project` HTTP round trip when
+                // this link's `Hello` already lists the scope as reachable.
+                if !scope_reachable_from_hello(&projects, &routes, &scope) {
+                    scope.project = host.choose(&scope.project, &scope.route)?;
+                }
+                (input, socket, caps, version, scope)
+            }
             Self::Remote(_) => {
                 return Err(io::Error::other(
                     "Select an absolute project path on the host.",
                 ));
             }
         };
-        let scope = Scope {
-            project: project.clone(),
-            route: route.clone(),
-        };
-        let (input, mut socket, caps, version) = self.handshake()?;
         if !ox_desk_core::host_protocol::supports_route(version, &scope.route) {
             return Err(io::Error::other(format!(
                 "Update this OX host to open {} sessions.",
@@ -870,6 +1028,29 @@ impl HostLink {
         &self,
         path: &std::path::Path,
     ) -> io::Result<ox_desk_core::host_protocol::ProjectDirectory> {
+        if let Self::Remote(host) = self {
+            return remote_read(host, true, |link| {
+                if !link.hello.caps.iter().any(|c| c == "project_directory") {
+                    return Err(io::Error::other("Update the host to use shared projects."));
+                }
+                let id = remote_request_id("desktop-projects")?;
+                let frame = Client::Discover {
+                    id: id.clone(),
+                    projects: Some(ox_desk_core::host_protocol::ProjectQuery::Checkout(
+                        path.into(),
+                    )),
+                };
+                link.request_with_timeout(&frame, &id, Duration::from_secs(30), |frame| match frame
+                {
+                    Server::DiscoveredEnd {
+                        directory: Some(dir),
+                        ..
+                    } => Some(Ok(dir)),
+                    Server::Error { message, .. } => Some(Err(io::Error::other(message))),
+                    _ => None,
+                })
+            });
+        }
         let (mut input, mut stream, caps, _) = self.handshake()?;
         if !caps.iter().any(|c| c == "project_directory") {
             return Err(io::Error::other("Update the host to use shared projects."));
@@ -933,6 +1114,29 @@ impl HostLink {
         &self,
         project: &std::path::Path,
     ) -> io::Result<Vec<ox_desk_core::host_protocol::WorktreeInfo>> {
+        if let Self::Remote(host) = self {
+            return remote_read_project(host, project, |link| {
+                if !link
+                    .hello
+                    .caps
+                    .iter()
+                    .any(|c| c == ox_desk_core::host_protocol::WORKTREES)
+                {
+                    return Ok(Vec::new());
+                }
+                let id = remote_request_id("desktop-worktrees")?;
+                let frame = Client::Worktrees {
+                    id: id.clone(),
+                    project: project.into(),
+                };
+                link.request_with_timeout(&frame, &id, Duration::from_secs(60), |frame| match frame
+                {
+                    Server::Worktrees { worktrees, .. } => Some(Ok(worktrees)),
+                    Server::Error { message, .. } => Some(Err(io::Error::other(message))),
+                    _ => None,
+                })
+            });
+        }
         let (mut input, mut stream, caps, _) = self.handshake()?;
         if !caps
             .iter()
@@ -987,6 +1191,31 @@ impl HostLink {
     }
     /// The host's defined projects now, or None when it does not define projects.
     pub(crate) fn defined_projects(&self) -> io::Result<Option<crate::defined::Defined>> {
+        if let Self::Remote(host) = self {
+            return remote_read(host, true, |link| {
+                if !link
+                    .hello
+                    .caps
+                    .iter()
+                    .any(|c| c == ox_desk_core::host_protocol::PROJECTS)
+                {
+                    return Ok(None);
+                }
+                let id = remote_request_id("desktop-defined")?;
+                let frame = Client::Discover {
+                    id: id.clone(),
+                    projects: Some(ox_desk_core::host_protocol::ProjectQuery::List),
+                };
+                link.request_with_timeout(&frame, &id, Duration::from_secs(30), |frame| match frame
+                {
+                    Server::DiscoveredEnd { directory, .. } => Some(Ok(Some(
+                        crate::defined::Defined::listed(directory, &link.hello.caps),
+                    ))),
+                    Server::Error { message, .. } => Some(Err(io::Error::other(message))),
+                    _ => None,
+                })
+            });
+        }
         let (mut input, mut stream, caps, _) = self.handshake()?;
         if !caps
             .iter()
@@ -1156,6 +1385,35 @@ impl HostLink {
         &self,
         available_only: bool,
     ) -> io::Result<CatalogResult<Row>> {
+        if let Self::Remote(host) = self {
+            return remote_read(host, true, |link| {
+                let id = remote_request_id("desktop-catalog")?;
+                let frame = Client::Discover {
+                    id: id.clone(),
+                    projects: None,
+                };
+                let mut rows = Vec::new();
+                link.request_with_timeout(&frame, &id, Duration::from_secs(60), |frame| match frame
+                {
+                    Server::Discovered {
+                        scope, rows: page, ..
+                    } => {
+                        rows.extend(
+                            page.into_iter()
+                                .filter_map(|view| DiscoveredSession::from_view(&scope, view))
+                                .filter(|session| !available_only || session.available)
+                                .map(Row::from),
+                        );
+                        None
+                    }
+                    Server::DiscoveredEnd { errors, .. } => {
+                        Some(Ok((std::mem::take(&mut rows), errors)))
+                    }
+                    Server::Error { message, .. } => Some(Err(io::Error::other(message))),
+                    _ => None,
+                })
+            });
+        }
         let (mut input, mut socket, _, _) = self.handshake()?;
         // Bound each streamed frame read so a wedged or half-open host tunnel
         // cannot permanently block the background thread or stick `scanning`.
@@ -1978,5 +2236,47 @@ mod process_monitor_tests {
         assert_eq!(socket.read_timeout().unwrap(), None);
         let _ = done_tx.send(());
         peer.join().unwrap();
+    }
+
+    #[test]
+    fn scope_reachable_from_hello_matches_listed_projects_routes_and_api() {
+        let projects = vec![PathBuf::from("/work/repo")];
+        let routes = vec![Route::CODEX_SUBSCRIPTION];
+        let claude_subscription = Route {
+            runtime: Runtime::Claude,
+            billing: ox_desk_core::runtime::Billing::Subscription,
+        };
+        assert!(scope_reachable_from_hello(
+            &projects,
+            &routes,
+            &Scope {
+                project: PathBuf::from("/work/repo"),
+                route: Route::CODEX_SUBSCRIPTION,
+            }
+        ));
+        assert!(scope_reachable_from_hello(
+            &projects,
+            &routes,
+            &Scope {
+                project: PathBuf::from("/work/repo"),
+                route: Route::codex_api("default".into()),
+            }
+        ));
+        assert!(!scope_reachable_from_hello(
+            &projects,
+            &routes,
+            &Scope {
+                project: PathBuf::from("/work/repo"),
+                route: claude_subscription,
+            }
+        ));
+        assert!(!scope_reachable_from_hello(
+            &projects,
+            &routes,
+            &Scope {
+                project: PathBuf::from("/work/unlisted"),
+                route: Route::CODEX_SUBSCRIPTION,
+            }
+        ));
     }
 }
