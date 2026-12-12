@@ -3666,6 +3666,93 @@ mod lookup_tests {
         );
         server_task.abort();
     }
+
+    #[tokio::test]
+    async fn choose_project_allows_deleted_worktree_when_host_hello_still_lists_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("host.sock");
+        let app = app(dir.path(), socket.clone());
+        let key = SigningKey::random(&mut OsRng);
+        let (phone_id, cookie) = {
+            let mut state = app.state.lock().unwrap();
+            pair(&mut state, &key, "Phone", crate::admin::DeviceClass::Phone)
+        };
+        let src = dir.path().join("src");
+        let worktree = src.join("oxe-wt-v0510");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(&src, &alias).unwrap();
+        let canonical_worktree = worktree.canonicalize().unwrap();
+        let symlink_worktree = alias.join("oxe-wt-v0510");
+        std::fs::remove_dir_all(&worktree).unwrap();
+
+        let route = ox_desk_core::runtime::Route::CODEX_SUBSCRIPTION;
+        let known_project = canonical_worktree.clone();
+        let hello_route = route.clone();
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let project = known_project.clone();
+                let route = hello_route.clone();
+                tokio::spawn(async move {
+                    let mut reader = tokio::io::BufReader::new(&mut stream);
+                    let mut buf = Vec::new();
+                    if crate::bridge::line(&mut reader, &mut buf).await.is_ok() {
+                        let _ = crate::bridge::write(
+                            &mut stream,
+                            &ox_desk_core::host_protocol::Server::Hello {
+                                version: ox_desk_core::host_protocol::VERSION,
+                                capabilities: vec![],
+                                routes: vec![route],
+                                projects: vec![project],
+                                host: None,
+                            },
+                        )
+                        .await;
+                    }
+                });
+            }
+        });
+
+        let request =
+            json!({"action":"choose_project","path":symlink_worktree,"route":route}).to_string();
+        let reply = call(
+            app.clone(),
+            &cookie,
+            signed(&app, &phone_id, &key, &request),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(reply["project"], json!(canonical_worktree));
+        assert!(
+            app.discovered
+                .lock()
+                .unwrap()
+                .contains(&ox_desk_core::host_protocol::Scope {
+                    project: canonical_worktree,
+                    route: route.clone(),
+                })
+        );
+
+        // Unknown deleted directories are still rejected with 400 Bad Request.
+        let unknown = dir.path().join("src").join("never-existed");
+        let bad_request =
+            json!({"action":"choose_project","path":unknown,"route":route}).to_string();
+        let err = call(
+            app.clone(),
+            &cookie,
+            signed(&app, &phone_id, &key, &bad_request),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, StatusCode::BAD_REQUEST);
+
+        server_task.abort();
+    }
 }
 
 #[cfg(test)]
