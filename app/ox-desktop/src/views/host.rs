@@ -4250,7 +4250,10 @@ impl Host {
             ws.update(cx, |ws, cx| ws.load_overview_history(cx));
         }
         if overview && let Some(ws) = &workspace {
-            ws.update(cx, |ws, cx| ws.run_overview_clock(cx));
+            ws.update(cx, |ws, cx| {
+                ws.load_new_overview_history(cx);
+                ws.run_overview_clock(cx);
+            });
         }
         if overview && let Some(ws) = &workspace {
             let ws = ws.read(cx);

@@ -205,6 +205,11 @@ fn families(members: &[Member], inputs: &[Input<'_>]) -> Vec<Family> {
     families
 }
 
+/// A host whose saved history the overview has not asked for yet.
+fn needs_history(inv: &Inventory) -> bool {
+    !inv.scan_requested
+}
+
 /// What a host group's heading says about its connection: "offline" only for
 /// a host known to be unreachable, as the host tree and Settings do.
 fn host_state(inv: &Inventory) -> &'static str {
@@ -248,6 +253,22 @@ fn enter_target(rows: &[TreeRow]) -> Option<Destination> {
         Action::Session(target) => Some(target.clone()),
         _ => None,
     }
+}
+
+/// Which workers to show, in tree order with depths below the lead: each one
+/// `wanted` accepts, and every worker on the chain from the lead down to it.
+fn with_ancestors(workers: &[(usize, usize)], wanted: impl Fn(usize) -> bool) -> Vec<bool> {
+    let mut shown = vec![false; workers.len()];
+    for at in (0..workers.len()).rev() {
+        let (index, depth) = workers[at];
+        let below = workers[at + 1..]
+            .iter()
+            .zip(&shown[at + 1..])
+            .take_while(|((_, d), _)| *d > depth)
+            .any(|(_, shown)| *shown);
+        shown[at] = wanted(index) || below;
+    }
+    shown
 }
 
 /// Rows for the sidebar's All hosts scope.
@@ -515,17 +536,7 @@ impl Build<'_> {
             return;
         }
         if self.filtering {
-            // A member is shown when it or a member below it matches.
-            let mut shown = vec![false; workers.len()];
-            for at in (0..workers.len()).rev() {
-                let (index, depth) = workers[at];
-                let below = workers[at + 1..]
-                    .iter()
-                    .zip(&shown[at + 1..])
-                    .take_while(|((_, d), _)| *d > depth)
-                    .any(|(_, shown)| *shown);
-                shown[at] = self.members[index].matched || below;
-            }
+            let shown = with_ancestors(workers, |index| self.members[index].matched);
             for ((index, depth), shown) in workers.iter().zip(shown) {
                 if shown {
                     output.push(self.session(*index, *depth, self.member_badge(*index)));
@@ -535,19 +546,22 @@ impl Build<'_> {
         }
         let lead_target = &self.members[root].target;
         let open = self.open.contains(lead_target);
-        let collapsed: Vec<_> = workers
-            .iter()
-            .filter(|(i, _)| open || !self.members[*i].waiting)
-            .collect();
-        if !open {
-            for (index, _) in workers.iter().filter(|(i, _)| self.members[*i].waiting) {
-                output.push(self.session(*index, 1, self.member_badge(*index)));
+        // Collapsed, a waiting worker stays openable under its own chain of
+        // leads, at their true depths; the rest are counted.
+        let shown = if open {
+            vec![false; workers.len()]
+        } else {
+            with_ancestors(workers, |index| self.members[index].waiting)
+        };
+        for ((index, depth), shown) in workers.iter().zip(&shown) {
+            if *shown {
+                output.push(self.session(*index, *depth, self.member_badge(*index)));
             }
         }
-        if collapsed.is_empty() {
+        let count = shown.iter().filter(|shown| !**shown).count();
+        if count == 0 {
             return;
         }
-        let count = collapsed.len();
         let input = &self.inputs[self.members[root].host];
         output.push(TreeRow {
             host: input.id.clone(),
@@ -646,6 +660,17 @@ impl crate::app::Workspace {
     pub(crate) fn load_overview_history(&mut self, cx: &mut gpui::Context<Self>) {
         for host in self.inventory.values() {
             host.update(cx, |inv, cx| inv.load_saved(cx));
+        }
+    }
+
+    /// While the overview is shown, ask once for the saved history of a host
+    /// paired since it opened. An offline host scans when it connects, and a
+    /// reconnecting host keeps its earlier request.
+    pub(crate) fn load_new_overview_history(&mut self, cx: &mut gpui::Context<Self>) {
+        for host in self.inventory.values() {
+            if needs_history(host.read(cx)) {
+                host.update(cx, |inv, cx| inv.load_saved(cx));
+            }
         }
     }
 
@@ -1034,6 +1059,74 @@ mod tests {
                 "  ▾ 2 workers",
                 "  Review [NEEDS YOU]",
                 "  Tests [1m]"
+            ]
+        );
+    }
+
+    #[test]
+    fn only_a_host_that_has_not_asked_for_its_history_asks() {
+        let mut fresh = Inventory::default();
+        assert!(needs_history(&fresh));
+        // An offline host records the request and scans when it connects.
+        fresh.scan_requested = true;
+        assert!(!needs_history(&fresh));
+        // A host paired while the overview is shown is a new inventory.
+        assert!(needs_history(&host(vec![], &[])));
+    }
+
+    #[test]
+    fn a_nested_waiting_worker_keeps_its_chain_of_leads() {
+        let fixture = Fixture::new(vec![(
+            "alpha",
+            host(
+                vec![
+                    view("a", "Lead A", "idle", NOW - HOUR),
+                    worker("b", "Worker B", "idle", "a", None),
+                    worker("c", "Worker C", "waiting", "b", None),
+                    worker("d", "Worker D", "idle", "a", None),
+                ],
+                &["c"],
+            ),
+        )]);
+        let rows = fixture.rows("");
+        assert_eq!(
+            shape(&rows),
+            [
+                "# Needs you · 1",
+                "Lead A [alpha]",
+                "  Worker B [1m]",
+                "    Worker C [NEEDS YOU]",
+                "  ▸ 1 worker",
+                "# alpha · online",
+                "> All on alpha › ()",
+            ]
+        );
+        // Enter opens C, the worker that needs you, not its leads.
+        assert_eq!(enter_target(&rows).unwrap().thread.as_deref(), Some("c"));
+        // Expanded, every worker is listed once at its own depth.
+        let mut fixture = fixture;
+        let Action::Workers(lead, false) = &rows[4].action else {
+            panic!("a collapsed worker count")
+        };
+        fixture.open.insert(lead.clone());
+        assert_eq!(
+            fixture.shape("")[1..6],
+            [
+                "Lead A [alpha]",
+                "  ▾ 3 workers",
+                "  Worker B [1m]",
+                "    Worker C [NEEDS YOU]",
+                "  Worker D [1m]",
+            ]
+        );
+        // A filter for C reveals the same chain.
+        assert_eq!(
+            fixture.shape("worker c")[..4],
+            [
+                "# Needs you · 1",
+                "Lead A [alpha]",
+                "  Worker B [1m]",
+                "    Worker C [NEEDS YOU]",
             ]
         );
     }
