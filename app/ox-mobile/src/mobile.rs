@@ -2997,12 +2997,17 @@ impl Mobile {
         let alert_pairing = binding.clone();
         self.adopt_host(pairing, origin, client, identity, window, cx);
         self.navigate(Screen::Projects, window, cx);
+        // `adopt_host` ran while still on the previous screen (e.g. Hosts), so
+        // pre-warm the standby session link now that Home is active.
+        self.warm_session_link_if_picking(cx);
         if let Some(target) = invitation {
             self.invitation_pending
                 .arm(target, self.origin.clone(), binding, self.pairing_epoch);
         }
-        self.open_saved_home(window, cx);
+        // Start directory refresh before session_history so it is not queued
+        // behind a multi-second history scan on the shared ReadLink.
         self.refresh_projects(window, cx);
+        self.open_saved_home(window, cx);
         #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
         self.tap.host_changed(&alert_pairing);
         #[cfg(target_os = "ios")]
@@ -3366,8 +3371,12 @@ impl Mobile {
             .update(cx, |input, cx| input.set_value("", window, cx));
     }
 
+    pub(super) fn is_projects_refreshing(&self) -> bool {
+        matches!(self.projects_refresh, ProjectsRefresh::Loading { .. })
+    }
+
     fn can_open_hosts(&self) -> bool {
-        !self.busy || matches!(self.projects_refresh, ProjectsRefresh::Loading { .. })
+        !self.busy
     }
 
     /// Show the saved host list. Reads this phone's storage only.
@@ -3375,10 +3384,9 @@ impl Mobile {
         if !self.can_open_hosts() {
             return;
         }
-        if matches!(self.projects_refresh, ProjectsRefresh::Loading { .. }) {
+        if self.is_projects_refreshing() {
             // Drop the old host's reply before the picker takes over the UI.
             self.projects_refresh = ProjectsRefresh::Interrupted;
-            self.busy = false;
         }
         if self.screen != Screen::Hosts {
             self.hosts_back = if self.screen == Screen::Pair {
@@ -3583,10 +3591,14 @@ impl Mobile {
     }
 
     fn refresh_projects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(client) = self.client.clone().filter(|_| !self.busy) else {
+        if self.busy || self.is_projects_refreshing() {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
             return;
         };
-        self.busy = true;
+        let epoch = self.pairing_epoch;
+        let binding = client.local_pairing_id().to_owned();
         self.error = None;
         let executor = cx.background_executor().clone();
         let task = cx.background_spawn(async move {
@@ -3595,8 +3607,15 @@ impl Mobile {
         let request = cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |app, window, cx| {
+                if app.pairing_epoch != epoch
+                    || app
+                        .client
+                        .as_ref()
+                        .is_none_or(|client| client.local_pairing_id() != binding)
+                {
+                    return;
+                }
                 app.projects_refresh = ProjectsRefresh::Idle;
-                app.busy = false;
                 match result {
                     Ok(mut directory) => {
                         // A listing older than an edit this phone already saw
@@ -3618,10 +3637,13 @@ impl Mobile {
                         app.directory_arrived(cx);
                     }
                     Err(error) => {
-                        if error.kind() == io::ErrorKind::PermissionDenied {
+                        let revoked = error.kind() == io::ErrorKind::PermissionDenied;
+                        if revoked {
                             app.forget_saved_home();
                         }
-                        app.failure(error, cx)
+                        if app.screen == Screen::Projects || revoked {
+                            app.failure(error, cx);
+                        }
                     }
                 }
                 let invitation = app.invitation_pending.after_directory(
@@ -8303,10 +8325,14 @@ impl Mobile {
                     .child(
                         button(
                             "refresh-projects",
-                            if self.busy { "Loading…" } else { "Refresh" },
+                            if self.is_projects_refreshing() {
+                                "Loading…"
+                            } else {
+                                "Refresh"
+                            },
                         )
                         .flex_1()
-                        .disabled(self.busy)
+                        .disabled(self.busy || self.is_projects_refreshing())
                         .on_click(
                             window.listener_for(entity, |app, _, window, cx| {
                                 app.refresh_projects(window, cx)

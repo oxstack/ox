@@ -1433,9 +1433,13 @@ impl Mobile {
             .child(
                 button(
                     "refresh-projects",
-                    if self.busy { "Loading…" } else { "Refresh" },
+                    if self.is_projects_refreshing() {
+                        "Loading…"
+                    } else {
+                        "Refresh"
+                    },
                 )
-                .disabled(self.busy)
+                .disabled(self.busy || self.is_projects_refreshing())
                 .on_click(window.listener_for(entity, |app, _, window, cx| {
                     app.refresh_projects(window, cx)
                 })),
@@ -3708,7 +3712,7 @@ impl Mobile {
         let ui = &self.projects_ui;
         let directory = if ui.directory_fresh {
             Reply::Arrived
-        } else if self.busy {
+        } else if self.is_projects_refreshing() || self.busy {
             Reply::Waiting
         } else {
             Reply::Failed
