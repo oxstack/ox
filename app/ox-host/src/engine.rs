@@ -2239,7 +2239,11 @@ impl Engine {
         let old_catalog = std::mem::replace(&mut client.catalog, false);
         let same_subscription = old.as_ref().is_none_or(|previous| previous == &scope);
         let prepared = client.prepared.take();
-        let fresh = if let Some(scope) = &scope {
+        // Keep deleted worktree scopes readable without opening a runtime in the missing cwd.
+        let fresh = if let Some(scope) = &scope
+            && (scope.project.is_dir()
+                || (!self.running.contains_key(scope) && !self.cold.contains_key(scope)))
+        {
             match self.ensure(scope, prepared) {
                 Ok(fresh) => fresh,
                 Err(e) => {
@@ -2400,14 +2404,14 @@ impl Engine {
         }) {
             return Ok(false);
         }
-        // A running or cold scope whose directory (such as a worker git worktree)
-        // was deleted on disk cannot spawn a fresh runtime in that cwd, but clients
-        // must still be able to subscribe to inspect its transcript, answer pending
-        // asks, or end the session.
-        if !scope.project.is_dir()
-            && (self.running.contains_key(scope) || self.cold.contains_key(scope))
-        {
-            return Ok(false);
+        if !scope.project.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "The project directory no longer exists: {}",
+                    scope.project.display()
+                ),
+            ));
         }
         // OpenCode keeps one controller per project partition, keyed by the
         // host ID both engines share, so a second engine never opens one: its
@@ -17460,6 +17464,10 @@ for line in sys.stdin:
             )
             .unwrap();
         assert!(matches!(next(), Server::Hello { .. }));
+
+        // Runtime creation fails explicitly for callers such as source move recovery.
+        let error = engine.ensure(&scope, None).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
 
         // Subscribing to the cold deleted-worktree scope succeeds without spawning a runtime.
         engine
