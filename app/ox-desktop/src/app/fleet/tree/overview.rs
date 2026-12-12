@@ -205,6 +205,27 @@ fn families(members: &[Member], inputs: &[Input<'_>]) -> Vec<Family> {
     families
 }
 
+/// While the overview stays open in the active window, each host's saved
+/// history is rescanned this often. A scan reads every saved session of
+/// every runtime on the host, so it runs far less often than the minute
+/// clock; nothing else in Desktop rescans on a timer.
+pub(crate) const REFRESH: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+/// Returning to the window rescans history at most this often per host: the
+/// throttle `Inventory::load_saved` already applies.
+pub(crate) const ON_RETURN: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Whether a host's saved history is due for a rescan: it is included and
+/// online, no scan is running, and the last one is at least `every` old.
+fn history_due(
+    included: bool,
+    online: bool,
+    scanning: bool,
+    since_scan: Option<std::time::Duration>,
+    every: std::time::Duration,
+) -> bool {
+    included && online && !scanning && since_scan.is_none_or(|since| since >= every)
+}
+
 /// A host whose saved history the overview has not asked for yet.
 fn needs_history(inv: &Inventory) -> bool {
     !inv.scan_requested
@@ -640,6 +661,9 @@ impl crate::app::Workspace {
                     .await;
                 let running = this.update(cx, |s, cx| {
                     if s.overview_shown(cx) {
+                        if s.window_active {
+                            s.refresh_overview_history(REFRESH, cx);
+                        }
                         s.fleet_changed(cx);
                         true
                     } else {
@@ -660,6 +684,30 @@ impl crate::app::Workspace {
     pub(crate) fn load_overview_history(&mut self, cx: &mut gpui::Context<Self>) {
         for host in self.inventory.values() {
             host.update(cx, |inv, cx| inv.load_saved(cx));
+        }
+    }
+
+    /// Rescan the saved history of each included, online host whose last
+    /// scan is at least `every` old. Catalog events carry only the sessions a
+    /// host owns, so a terminal session started or resumed meanwhile reaches
+    /// RECENT only through a scan.
+    pub(crate) fn refresh_overview_history(
+        &mut self,
+        every: std::time::Duration,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        let settings = cx.try_global::<Settings>().cloned().unwrap_or_default();
+        for (id, host) in &self.inventory {
+            let inv = host.read(cx);
+            if history_due(
+                settings.includes(id),
+                inv.online,
+                inv.scanning,
+                inv.scan_started.map(|at| at.elapsed()),
+                every,
+            ) {
+                host.update(cx, |inv, cx| inv.load_saved(cx));
+            }
         }
     }
 
@@ -1061,6 +1109,26 @@ mod tests {
                 "  Tests [1m]"
             ]
         );
+    }
+
+    #[test]
+    fn history_is_due_for_included_online_hosts_after_the_interval() {
+        use std::time::Duration;
+        let minute = Duration::from_secs(60);
+        assert!(history_due(true, true, false, None, REFRESH));
+        assert!(history_due(true, true, false, Some(REFRESH), REFRESH));
+        assert!(!history_due(
+            true,
+            true,
+            false,
+            Some(REFRESH - minute),
+            REFRESH
+        ));
+        assert!(history_due(true, true, false, Some(2 * minute), ON_RETURN));
+        // Excluded, offline and already scanning hosts are left alone.
+        assert!(!history_due(false, true, false, None, REFRESH));
+        assert!(!history_due(true, false, false, None, REFRESH));
+        assert!(!history_due(true, true, true, Some(10 * REFRESH), REFRESH));
     }
 
     #[test]

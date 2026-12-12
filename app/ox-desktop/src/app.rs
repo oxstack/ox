@@ -113,6 +113,8 @@ pub struct Workspace {
     pub(crate) overview_open: std::collections::HashSet<fleet::Destination>,
     /// A minute clock rebuilds the overview while it is shown.
     overview_clock: bool,
+    /// The window has focus, so the overview's history may refresh.
+    window_active: bool,
     pub(crate) overview_scroll: UniformListScrollHandle,
     pub(crate) overview_filter: Entity<gpui_component::input::InputState>,
     navigation_revision: u64,
@@ -141,8 +143,16 @@ impl Workspace {
         let owner = cx.weak_entity();
         cx.set_global(MainWorkspace(owner));
         notifications::listen(w, cx);
-        cx.observe_window_activation(w, |_, _, cx| cx.notify())
-            .detach();
+        cx.observe_window_activation(w, |s, w, cx| {
+            s.window_active = w.is_window_active();
+            // Returning to the window refreshes the overview's saved
+            // history, as the Sessions and Inbox pages do when shown.
+            if s.window_active && s.overview_shown(cx) {
+                s.refresh_overview_history(fleet::tree::overview::ON_RETURN, cx);
+            }
+            cx.notify()
+        })
+        .detach();
         let failure = cx.observe_global::<FailedView>(|s, cx| {
             s.local.take();
             s.hosts.clear();
@@ -268,6 +278,7 @@ impl Workspace {
             tree_scroll: Default::default(),
             overview_open: Default::default(),
             overview_clock: false,
+            window_active: w.is_window_active(),
             overview_scroll: Default::default(),
             overview_filter,
             navigation_revision: 0,
