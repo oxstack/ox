@@ -638,6 +638,49 @@ pub(crate) fn canonical_scope(scope: Scope) -> io::Result<Scope> {
     Ok(Scope { project, ..scope })
 }
 
+/// Resolve `scope` to its canonical path on disk, or when the leaf directory
+/// (such as a cleaned-up worker git worktree) no longer exists, canonicalize
+/// its deepest existing ancestor and reattach the missing tail components.
+/// Callers must only accept a missing-directory fallback for an already-known
+/// scope, never to open a new runtime in a nonexistent directory.
+pub(crate) fn canonical_scope_with_ancestor_fallback(scope: Scope) -> io::Result<Scope> {
+    match canonical_scope(scope.clone()) {
+        Ok(canonical) => Ok(canonical),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            if !scope.project.is_absolute() {
+                return Err(io::Error::other("Open an absolute project directory"));
+            }
+            let mut tail = Vec::new();
+            let mut cur = scope.project.as_path();
+            loop {
+                match cur.canonicalize() {
+                    Ok(mut base) => {
+                        for part in tail.into_iter().rev() {
+                            base.push(part);
+                        }
+                        return Ok(Scope {
+                            project: base,
+                            ..scope
+                        });
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        let Some(name) = cur.file_name() else {
+                            return Err(err);
+                        };
+                        let Some(parent) = cur.parent() else {
+                            return Err(err);
+                        };
+                        tail.push(name.to_os_string());
+                        cur = parent;
+                    }
+                    Err(_) => return Err(err),
+                }
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

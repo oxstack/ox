@@ -2,7 +2,7 @@ use crate::{
     durable::{Ledger, SavedScope},
     receipts::{Receipts, digest},
     replay::Replay,
-    runtime::{RuntimeConfig, canonical_scope},
+    runtime::{RuntimeConfig, canonical_scope, canonical_scope_with_ancestor_fallback},
     transport::{Peer, encode, encode_for},
     workers::{Caller, Registry},
 };
@@ -1226,7 +1226,7 @@ impl Engine {
                 scope,
                 thread,
             } => {
-                let scope = canonical_scope(scope)?;
+                let scope = self.existing_or_canonical_scope(scope)?;
                 let result=self.running.get(&scope)
                     .filter(|_| !scope.route.runtime.api_only())
                     .filter(|_|client.subscription.as_ref()==Some(&Some(scope.clone())) && !key.is_empty() && key.len()<=256)
@@ -1342,7 +1342,7 @@ impl Engine {
                 )
             }
             Client::ReadLiveActivity { scope, thread } => {
-                let scope = canonical_scope(scope)?;
+                let scope = self.existing_or_canonical_scope(scope)?;
                 let status = self
                     .running
                     .get(&scope)
@@ -1496,7 +1496,7 @@ impl Engine {
                     id: Some(key.clone()),
                     message,
                 };
-                let scope = match canonical_scope(scope) {
+                let scope = match self.existing_or_canonical_scope(scope) {
                     Ok(s) => s,
                     Err(e) => return self.reply(id, fail(e.to_string())),
                 };
@@ -1578,10 +1578,15 @@ impl Engine {
                     return self.reply(id, fail(e.to_string()));
                 }
                 let Some(generation) = self.running.get(&scope).map(|live| live.generation) else {
-                    return self.reply(
-                        id,
-                        fail("Open this project and billing route before sending actions".into()),
-                    );
+                    let message = if !scope.project.is_dir() {
+                        format!(
+                            "The project directory no longer exists: {}",
+                            scope.project.display()
+                        )
+                    } else {
+                        "Open this project and billing route before sending actions".into()
+                    };
+                    return self.reply(id, fail(message));
                 };
                 let hash = digest(&action, &approval)?;
                 if let Some(input) = self
@@ -2198,13 +2203,35 @@ impl Engine {
             },
         }])
     }
+    /// Resolve `scope` normally when its directory exists on disk, or match an
+    /// already-known running/cold scope when its directory (for example a
+    /// removed worker git worktree) was deleted while the scope stayed open.
+    fn existing_or_canonical_scope(&self, scope: Scope) -> io::Result<Scope> {
+        match canonical_scope(scope.clone()) {
+            Ok(canonical) => Ok(canonical),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                if self.running.contains_key(&scope) || self.cold.contains_key(&scope) {
+                    return Ok(scope);
+                }
+                if let Ok(fallback) = canonical_scope_with_ancestor_fallback(scope)
+                    && (self.running.contains_key(&fallback) || self.cold.contains_key(&fallback))
+                {
+                    return Ok(fallback);
+                }
+                Err(err)
+            }
+            Err(err) => Err(err),
+        }
+    }
     fn subscribe(
         &mut self,
         id: u64,
         scope: Option<Scope>,
         after: Option<Cursor>,
     ) -> io::Result<()> {
-        let scope = scope.map(canonical_scope).transpose()?;
+        let scope = scope
+            .map(|s| self.existing_or_canonical_scope(s))
+            .transpose()?;
         let Some(client) = self.clients.get_mut(&id) else {
             return Ok(());
         };
@@ -2371,6 +2398,15 @@ impl Engine {
                 Connection::Closed(_) | Connection::SignInRequired
             )
         }) {
+            return Ok(false);
+        }
+        // A running or cold scope whose directory (such as a worker git worktree)
+        // was deleted on disk cannot spawn a fresh runtime in that cwd, but clients
+        // must still be able to subscribe to inspect its transcript, answer pending
+        // asks, or end the session.
+        if !scope.project.is_dir()
+            && (self.running.contains_key(scope) || self.cold.contains_key(scope))
+        {
             return Ok(false);
         }
         // OpenCode keeps one controller per project partition, keyed by the
@@ -17156,5 +17192,354 @@ for line in sys.stdin:
             assert!(id.to_string().len() <= 14, "{id}");
             assert_eq!((id as f64) as u64, id, "{id}");
         }
+    }
+
+    #[test]
+    fn deleted_worktree_live_scope_still_opens_and_answers_asks() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let worktree = root.path().join("src").join("oxe-wt-v0510");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let symlink_root = root.path().join("alias");
+        std::os::unix::fs::symlink(root.path().join("src"), &symlink_root).unwrap();
+
+        let canonical_worktree = worktree.canonicalize().unwrap();
+        let scope = Scope {
+            project: canonical_worktree.clone(),
+            route: Route::CODEX_SUBSCRIPTION,
+        };
+        let symlink_scope = Scope {
+            project: symlink_root.join("oxe-wt-v0510"),
+            route: Route::CODEX_SUBSCRIPTION,
+        };
+
+        let config = RuntimeConfig {
+            ox: "/usr/bin/false".into(),
+            path: "/bin".into(),
+            desktop: root.path().join("desktop"),
+            home: None,
+            codex_home: None,
+            stock_clients: None,
+        };
+        let (tx, _rx) = std::sync::mpsc::sync_channel(16);
+        let mut engine = Engine::open(config, &state, tx).unwrap();
+        let link =
+            codex::Link::from_command(std::process::Command::new("/bin/cat"), |_| {}).unwrap();
+        let mut store = Store::open(
+            Profile {
+                project: scope.project.clone(),
+                route: scope.route.clone(),
+                provider: "openai".into(),
+            },
+            link,
+        )
+        .unwrap();
+        store.use_preferences_in(engine.config.desktop.clone());
+        let mut live_state = store.host_snapshot(&scope);
+        live_state.transcripts.insert(
+            "worker-thread".into(),
+            wire::Timeline {
+                items: vec![wire::TimelineItem {
+                    turn: "t".into(),
+                    id: "m1".into(),
+                    role: "assistant".into(),
+                    text: "Waiting for approval".into(),
+                    revision: 1,
+                    detail: json!({}),
+                }],
+                detail: json!({"ready": true, "older": false}),
+                ..Default::default()
+            },
+        );
+        engine.running.insert(
+            scope.clone(),
+            Live {
+                state: live_state,
+                store,
+                launching: None,
+                fork_origin: None,
+                confirming: None,
+                opening: None,
+                awaiting_input: Default::default(),
+                terminal: None,
+                schema_started: true,
+                recovered: vec![],
+                inbox: Inbox::new(|| {}),
+                generation: 1,
+                tokens: HashMap::new(),
+                tracker: Tracker::new(),
+                held_handoff: None,
+            },
+        );
+        let ask = LinkEvent::Frame(
+            Frame::decode(
+                br#"{"id":7,"method":"item/commandExecution/requestApproval","params":{"threadId":"worker-thread","turnId":"t","itemId":"i","command":"cargo test"}}"#,
+                |_| None,
+            )
+            .unwrap(),
+        );
+        engine.process(&scope, vec![ask], false).unwrap();
+        let token = engine.running[&scope].state.asks[0].token.clone();
+
+        // Remove the worker's temporary git worktree while the live scope still has a NEEDS YOU ask.
+        std::fs::remove_dir_all(&worktree).unwrap();
+        assert!(!canonical_worktree.exists());
+
+        let (peer, frames) = crate::transport::test_peer();
+        engine.clients.insert(
+            1,
+            ClientState {
+                update_lease: None,
+                peer,
+                version: None,
+                prepared: None,
+                subscription: None,
+                catalog: false,
+                watch_resources: false,
+                terminal: false,
+                surface: None,
+            },
+        );
+        let next = || serde_json::from_slice::<Server>(&frames.try_recv().unwrap()).unwrap();
+        engine
+            .request(
+                1,
+                Client::Hello {
+                    version: wire::VERSION,
+                },
+            )
+            .unwrap();
+        let Server::Hello { projects, .. } = next() else {
+            panic!("expected hello");
+        };
+        assert!(projects.contains(&canonical_worktree));
+
+        // Subscribing via either canonical path or symlinked ancestor succeeds and delivers the ask.
+        engine
+            .request(
+                1,
+                Client::Subscribe {
+                    scope: Some(symlink_scope.clone()),
+                    after: None,
+                    terminal: false,
+                },
+            )
+            .unwrap();
+        let Server::Snapshot { scopes, .. } = next() else {
+            panic!("expected snapshot");
+        };
+        assert_eq!(scopes.len(), 1);
+        assert_eq!(scopes[0].scope, scope);
+        assert_eq!(scopes[0].asks.len(), 1);
+
+        // ReadLiveActivity, ReadItems, and answering the NEEDS YOU approval all succeed.
+        engine
+            .request(
+                1,
+                Client::ReadLiveActivity {
+                    scope: symlink_scope.clone(),
+                    thread: "worker-thread".into(),
+                },
+            )
+            .unwrap();
+        assert!(matches!(next(), Server::LiveActivity { .. }));
+
+        engine
+            .request(
+                1,
+                Client::Act {
+                    id: "read-1".into(),
+                    scope: symlink_scope.clone(),
+                    action: Action::ReadItems("worker-thread".into(), None),
+                    approval: None,
+                },
+            )
+            .unwrap();
+        assert!(matches!(next(), Server::Delta { .. }));
+        assert!(matches!(next(), Server::Ack { id } if id == "read-1"));
+
+        engine
+            .request(
+                1,
+                Client::Act {
+                    id: "approve-1".into(),
+                    scope: symlink_scope,
+                    action: Action::AnswerAsk(RequestId::Number(7), 0),
+                    approval: Some(token),
+                },
+            )
+            .unwrap();
+        let reply: Vec<Server> = frames
+            .try_iter()
+            .map(|p| serde_json::from_slice(&p).unwrap())
+            .filter(|f| !matches!(f, Server::Delta { .. }))
+            .collect();
+        assert!(
+            matches!(reply.as_slice(), [Server::Ack { id }] if id == "approve-1"),
+            "{reply:?}"
+        );
+        assert!(engine.running[&scope].state.asks.is_empty());
+    }
+
+    #[test]
+    fn deleted_worktree_cold_scope_opens_for_reading_and_ending_while_unknown_fails() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let worktree = root.path().join("deleted-wt");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let canonical_worktree = worktree.canonicalize().unwrap();
+        let scope = Scope {
+            project: canonical_worktree.clone(),
+            route: Route::CODEX_SUBSCRIPTION,
+        };
+
+        let config = RuntimeConfig {
+            ox: "/usr/bin/false".into(),
+            path: "/bin".into(),
+            desktop: root.path().join("desktop"),
+            home: None,
+            codex_home: None,
+            stock_clients: None,
+        };
+        let (tx, _rx) = std::sync::mpsc::sync_channel(16);
+        let mut engine = Engine::open(config, &state, tx).unwrap();
+        engine.cold.insert(
+            scope.clone(),
+            ScopeState {
+                scope: scope.clone(),
+                connection: "ready".into(),
+                capabilities: vec![],
+                sessions: vec![],
+                asks: vec![],
+                transcripts: [(
+                    "cold-thread".to_owned(),
+                    wire::Timeline {
+                        items: vec![wire::TimelineItem {
+                            turn: "t".into(),
+                            id: "m1".into(),
+                            role: "assistant".into(),
+                            text: "Finished before worktree removal".into(),
+                            revision: 1,
+                            detail: json!({}),
+                        }],
+                        detail: json!({"ready": true, "older": false}),
+                        ..Default::default()
+                    },
+                )]
+                .into(),
+                detail: json!({}),
+                synced: Default::default(),
+            },
+        );
+        std::fs::remove_dir_all(&worktree).unwrap();
+
+        let (peer, frames) = crate::transport::test_peer();
+        engine.clients.insert(
+            1,
+            ClientState {
+                update_lease: None,
+                peer,
+                version: None,
+                prepared: None,
+                subscription: None,
+                catalog: false,
+                watch_resources: false,
+                terminal: false,
+                surface: None,
+            },
+        );
+        let next = || serde_json::from_slice::<Server>(&frames.try_recv().unwrap()).unwrap();
+        engine
+            .request(
+                1,
+                Client::Hello {
+                    version: wire::VERSION,
+                },
+            )
+            .unwrap();
+        assert!(matches!(next(), Server::Hello { .. }));
+
+        // Subscribing to the cold deleted-worktree scope succeeds without spawning a runtime.
+        engine
+            .request(
+                1,
+                Client::Subscribe {
+                    scope: Some(scope.clone()),
+                    after: None,
+                    terminal: false,
+                },
+            )
+            .unwrap();
+        let Server::Snapshot { scopes, .. } = next() else {
+            panic!("expected snapshot");
+        };
+        assert_eq!(scopes.len(), 1);
+        assert!(!engine.running.contains_key(&scope));
+
+        // Reading transcript items works.
+        engine
+            .request(
+                1,
+                Client::Act {
+                    id: "read-cold".into(),
+                    scope: scope.clone(),
+                    action: Action::ReadItems("cold-thread".into(), None),
+                    approval: None,
+                },
+            )
+            .unwrap();
+        assert!(matches!(next(), Server::Delta { .. }));
+        assert!(matches!(next(), Server::Ack { id } if id == "read-cold"));
+
+        // Sending a new prompt returns a clear missing-directory error rather than os error 2.
+        engine
+            .request(
+                1,
+                Client::Act {
+                    id: "send-cold".into(),
+                    scope: scope.clone(),
+                    action: Action::SendText(Some("cold-thread".into()), "hello".into()),
+                    approval: None,
+                },
+            )
+            .unwrap();
+        let Server::Error { id, message } = next() else {
+            panic!("expected error");
+        };
+        assert_eq!(id.as_deref(), Some("send-cold"));
+        assert!(message.contains("no longer exists"), "{message}");
+
+        // Ending the cold session still succeeds.
+        engine
+            .request(
+                1,
+                Client::Act {
+                    id: "end-cold".into(),
+                    scope: scope.clone(),
+                    action: Action::EndSession("cold-thread".into()),
+                    approval: None,
+                },
+            )
+            .unwrap();
+        assert!(matches!(next(), Server::Ack { id } if id == "end-cold"));
+
+        // Unknown nonexistent directories are still rejected with NotFound.
+        let unknown = Scope {
+            project: root.path().canonicalize().unwrap().join("never-existed"),
+            route: Route::CODEX_SUBSCRIPTION,
+        };
+        let err = engine
+            .request(
+                1,
+                Client::Subscribe {
+                    scope: Some(unknown),
+                    after: None,
+                    terminal: false,
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
     }
 }

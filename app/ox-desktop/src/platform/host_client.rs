@@ -910,6 +910,34 @@ fn declare_surface(out: &mut impl Write, caps: &[String]) -> io::Result<()> {
     Ok(())
 }
 
+fn canonical_with_ancestor_fallback(path: &std::path::Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    if let Ok(canonical) = path.canonicalize() {
+        return Some(canonical);
+    }
+    let mut tail = Vec::new();
+    let mut cur = path;
+    loop {
+        match cur.canonicalize() {
+            Ok(mut base) => {
+                for part in tail.into_iter().rev() {
+                    base.push(part);
+                }
+                return Some(base);
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let name = cur.file_name()?;
+                let parent = cur.parent()?;
+                tail.push(name.to_os_string());
+                cur = parent;
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn open_store(
     project: PathBuf,
@@ -930,7 +958,16 @@ impl HostLink {
     ) -> io::Result<Store> {
         let (input, mut socket, caps, version, scope) = match self {
             Self::Local => {
-                let project = project.canonicalize()?;
+                // Keep opening an already-known scope whose directory (such as a cleaned-up
+                // worker git worktree) was removed on disk; the session host still rejects
+                // unknown nonexistent directories on Subscribe.
+                let project = match project.canonicalize() {
+                    Ok(canonical) => canonical,
+                    Err(err) if err.kind() == io::ErrorKind::NotFound && project.is_absolute() => {
+                        canonical_with_ancestor_fallback(&project).unwrap_or(project)
+                    }
+                    Err(err) => return Err(err),
+                };
                 let scope = Scope {
                     project,
                     route: route.clone(),
