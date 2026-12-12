@@ -327,6 +327,17 @@ pub enum Client {
         folder: PathBuf,
         identity: String,
     },
+    /// A worker completion event emitted on a second engine while an update
+    /// finishes, forwarded to the engine that keeps the routine schedule so
+    /// subscribed routines fire once with a stable event identity. Not part of
+    /// the client protocol. Answered by `WorkerReply`.
+    #[cfg_attr(feature = "schema", schemars(skip))]
+    EngineWorkerEvent {
+        id: String,
+        event: crate::routines::RoutineEvent,
+        scope: Scope,
+        session: String,
+    },
 }
 impl Client {
     pub fn supported_by(&self, version: u32) -> bool {

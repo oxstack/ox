@@ -49,6 +49,16 @@ pub(crate) struct Notice {
     pub announced: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub published_to_routines: bool,
+    /// Stable routine event identity assigned before forwarding from a
+    /// secondary engine so retries and takeover deduplicate identically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_id: Option<String>,
+}
+
+impl Notice {
+    pub(crate) fn routine_event_id(&self) -> String {
+        self.event_id.clone().unwrap_or_else(|| self.id.to_string())
+    }
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -251,6 +261,7 @@ impl Notices {
             submitted: false,
             announced: false,
             published_to_routines: false,
+            event_id: None,
         });
     }
 }
@@ -283,6 +294,7 @@ mod tests {
             submitted: false,
             announced: true,
             published_to_routines: false,
+            event_id: None,
         }
     }
 

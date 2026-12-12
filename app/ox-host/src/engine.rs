@@ -32,6 +32,7 @@ use std::{
 
 pub(crate) enum Message {
     RoutineAgentReply(Replier, Result<Value, String>),
+    WorkerEventForwarded(u64, Result<bool, String>),
     HostShellReply(
         Replier,
         Result<Value, String>,
@@ -477,6 +478,8 @@ pub(crate) struct Engine {
     /// The public socket of the engine that keeps the routine schedule, when this
     /// engine serves conversations beside it during an update.
     routine_owner: Option<PathBuf>,
+    /// Worker completion notices currently being forwarded to `routine_owner`.
+    forwarding_worker_events: HashSet<u64>,
     idle: Duration,
     next_reap: Instant,
     /// When a move that waits on this host is looked at again.
@@ -653,6 +656,7 @@ impl Engine {
             routine_owner: (dir != host_dir)
                 .then(|| std::env::var_os("OX_SESSION_PRIMARY_SOCKET").map(PathBuf::from))
                 .flatten(),
+            forwarding_worker_events: HashSet::new(),
             idle,
             next_reap: Instant::now() + REAP_EVERY,
             next_move_check: Instant::now(),
@@ -871,6 +875,9 @@ impl Engine {
                     self.record_worker_result(id, *result);
                 }
                 Some(Message::RoutineAgentReply(reply, result)) => self.answer(reply, result)?,
+                Some(Message::WorkerEventForwarded(notice_id, result)) => {
+                    self.worker_event_forwarded(notice_id, result)?
+                }
                 Some(Message::HostShellReply(reply, result, opened)) => {
                     self.host_shell_replied(reply, result, opened)?
                 }
@@ -2083,6 +2090,12 @@ impl Engine {
                 folder,
                 identity,
             } => self.engine_routine(id, key, request, level, project, folder, identity),
+            Client::EngineWorkerEvent {
+                id: key,
+                event,
+                scope,
+                session,
+            } => self.engine_worker_event(id, key, event, scope, session),
             Client::EditProject {
                 id: key,
                 edit,
@@ -7288,6 +7301,133 @@ mod tests {
             let saved = definitions.values().next().unwrap();
             assert_eq!(saved.title, "Saved");
             assert_eq!(saved.updated_by, "agent:second-engine");
+        }
+        #[test]
+        fn a_secondary_worker_event_reaches_the_primary_routine_owner_once() {
+            let root = tempfile::tempdir().unwrap();
+            let folder = root.path().canonicalize().unwrap().join("work");
+            std::fs::create_dir(&folder).unwrap();
+            let (tx, _rx) = std::sync::mpsc::sync_channel(8);
+            let mut primary = Engine::open(config(root.path()), root.path(), tx).unwrap();
+            let (peer, out) = crate::transport::test_peer();
+            primary.clients.insert(
+                1,
+                ClientState {
+                    update_lease: None,
+                    peer,
+                    version: Some(wire::VERSION),
+                    prepared: None,
+                    subscription: None,
+                    catalog: false,
+                    watch_resources: false,
+                    terminal: false,
+                    surface: None,
+                },
+            );
+            let definition =
+                serde_json::from_value::<ox_desk_core::routines::RoutineDefinition>(json!({
+                    "title": "On worker done",
+                    "instructions": "Summarize worker completion",
+                    "folder": folder,
+                    "event": {
+                        "source": "ox.worker",
+                        "name": "finished",
+                    },
+                    "primary": {
+                        "route": ox_desk_core::runtime::Route::CODEX_SUBSCRIPTION,
+                        "access": ox_desk_core::runtime::Access::ReadOnly,
+                    },
+                }))
+                .unwrap();
+            let saved = primary.routine_request(
+                ox_desk_core::routines::RoutineRequest::Save {
+                    definition: Box::new(definition),
+                },
+                "local-operator",
+            );
+            assert!(saved.error.is_none(), "{:?}", saved.error);
+
+            let scope = Scope {
+                route: ox_desk_core::runtime::Route::CODEX_SUBSCRIPTION,
+                project: folder.clone(),
+            };
+            let event = ox_desk_core::routines::RoutineEvent {
+                source: "ox.worker".into(),
+                name: "finished".into(),
+                id: "stable-secondary-event-1".into(),
+                project: None,
+                payload: json!({
+                    "job_id": 42,
+                    "parent": "parent-thread",
+                    "status": "completed",
+                    "summary": "All green",
+                }),
+            };
+            for req_id in ["ev-1", "ev-2"] {
+                primary
+                    .request(
+                        1,
+                        Client::EngineWorkerEvent {
+                            id: req_id.into(),
+                            event: event.clone(),
+                            scope: scope.clone(),
+                            session: "parent-thread".into(),
+                        },
+                    )
+                    .unwrap();
+                let reply = serde_json::from_slice::<Server>(&out.try_recv().unwrap()).unwrap();
+                assert!(
+                    matches!(&reply, Server::WorkerReply { id, result: Some(v), error: None } if id == req_id && v["consumed"] == false),
+                    "{reply:?}"
+                );
+            }
+            assert_eq!(
+                primary.ledger.data.routines.runs.len(),
+                1,
+                "duplicate forwarded worker events must deduplicate by stable event id"
+            );
+
+            // Secondary holds publication until owner accepts, then marks published_to_routines.
+            let secondary_dir = root.path().join("secondary");
+            std::fs::create_dir(&secondary_dir).unwrap();
+            let (stx, _srx) = std::sync::mpsc::sync_channel(8);
+            let mut secondary =
+                Engine::open_generation(config(root.path()), &secondary_dir, root.path(), stx)
+                    .unwrap();
+            secondary.routine_owner = Some(root.path().join("missing-owner.sock"));
+            let notice = crate::worker_notices::Notice {
+                id: 1,
+                scope: scope.clone(),
+                session: "parent-thread".into(),
+                job: 42,
+                status: "completed".into(),
+                text: "All green".into(),
+                peer: false,
+                submitted: false,
+                announced: false,
+                published_to_routines: false,
+                event_id: None,
+            };
+            secondary
+                .ledger
+                .change(|data| data.worker_notices.pending.push(notice.clone()))
+                .unwrap();
+            assert!(secondary.route_worker_event(&notice).unwrap());
+            let stored = &secondary.ledger.data.worker_notices.pending[0];
+            assert!(
+                !stored.published_to_routines,
+                "secondary must not mark published_to_routines before owner accepts"
+            );
+            assert!(
+                stored.event_id.is_some(),
+                "secondary must persist a stable event_id before forwarding"
+            );
+            secondary
+                .worker_event_forwarded(1, Err("unavailable".into()))
+                .unwrap();
+            assert!(!secondary.ledger.data.worker_notices.pending[0].published_to_routines);
+            secondary.worker_event_forwarded(1, Ok(false)).unwrap();
+            assert!(secondary.ledger.data.worker_notices.pending[0].published_to_routines);
         }
         #[test]
         fn an_explicit_stop_during_forced_retirement_keeps_the_host_stopped() {
