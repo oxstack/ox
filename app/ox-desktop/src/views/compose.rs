@@ -347,7 +347,10 @@ impl Workbench {
         } else {
             format!("Permissions: {value}")
         };
+        // Animate the YOLO flame only while a turn is actively running; when idle,
+        // the static flame below avoids 8 Hz full-window GPU repaints.
         if effective.is_some_and(Access::bypasses_permissions)
+            && running
             && p.motion
             && self.front
             && window.is_visible()

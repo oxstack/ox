@@ -1,11 +1,12 @@
 use crate::preferences::behavior::{Active, Behavior, ThemeSource};
 use gpui::{App, Global, Pixels, px, rgb};
-use gpui_component::{Theme, ThemeMode};
+use gpui_component::{Theme, ThemeMode, input::CursorBlink};
 use serde::{Deserialize, Serialize};
 use std::{
     env,
     io::{self, Read},
     path::Path,
+    time::Duration,
 };
 use toml_edit::DocumentMut;
 
@@ -406,6 +407,14 @@ impl Palette {
             .max_by(|a, b| contrast(*a, self.error).total_cmp(&contrast(*b, self.error)))
             .unwrap_or(self.on_accent);
         Theme::update(cx, |theme| {
+            // Stop blinking after 10 s of inactivity (or immediately under reduced motion)
+            // so idle and unfocused windows do not submit 2 Hz full-window GPU frames.
+            theme.cursor_blink = if self.motion {
+                CursorBlink::blinking(Duration::from_millis(500))
+                    .with_idle_timeout(Duration::from_secs(10))
+            } else {
+                CursorBlink::steady()
+            };
             theme.font_size = px(font_size as f32);
             theme.mono_font_size = px(font_size.saturating_sub(3) as f32);
             theme.radius = px(crate::kit::CONTROL_RADIUS);

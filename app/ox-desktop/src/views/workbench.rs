@@ -29,8 +29,11 @@ mod usage;
 mod worker;
 
 const STABLE_CONNECTION: Duration = Duration::from_secs(10);
-pub(super) const MAX_CACHED_TRANSCRIPT_VIEWS: usize = 12;
-pub(super) const MAX_IDLE_EDITORS: usize = 16;
+pub(super) const MAX_CACHED_TRANSCRIPT_VIEWS: usize = 4;
+pub(super) const MAX_IDLE_EDITORS: usize = 6;
+const MAX_BACKGROUND_TRANSCRIPT_VIEWS: usize = 1;
+const MAX_BACKGROUND_IDLE_EDITORS: usize = 1;
+const UNFOCUSED_STREAM_COALESCE: Duration = Duration::from_millis(250);
 
 /// Record `key` as most-recently-used in `order` (front = newest, back = oldest).
 pub(super) fn touch_lru<K: PartialEq>(order: &mut VecDeque<K>, key: K) {
@@ -573,6 +576,11 @@ impl Workbench {
         let front = active.is_some();
         let first_frame = active.flatten();
         cx.observe_window_activation(window, |s, window, cx| {
+            if window.is_window_active()
+                && let Some(waiter) = s.waiting_frame.take()
+            {
+                let _ = waiter.try_send(());
+            }
             if s.front {
                 cx.notify();
             }
@@ -852,6 +860,11 @@ impl Workbench {
                         return None;
                     }
                     s.waiting_frame = Some(tick.clone());
+                    if !window.is_window_active() {
+                        // Coalesce streaming redraws to 4 Hz while unfocused so a background
+                        // window does not submit 30 Hz full-window Vulkan frames.
+                        return Some(false);
+                    }
                     if !frame_pending.replace(true) {
                         let send = tick.clone();
                         let pending = frame_pending.clone();
@@ -880,15 +893,18 @@ impl Workbench {
                             let _ = send.try_send(());
                         });
                     }
-                    Some(())
+                    Some(true)
                 });
                 match next {
-                    Ok(Some(())) => {
+                    Ok(Some(active)) => {
                         // Some Wayland compositors pause frame callbacks for a covered
                         // surface without a visibility event. Keep protocol work moving.
-                        let timeout = cx
-                            .background_executor()
-                            .timer(std::time::Duration::from_millis(80));
+                        let wait = if active {
+                            std::time::Duration::from_millis(80)
+                        } else {
+                            UNFOCUSED_STREAM_COALESCE
+                        };
+                        let timeout = cx.background_executor().timer(wait);
                         futures_lite::future::or(
                             async {
                                 let _ = frames.recv_async().await;
@@ -938,7 +954,16 @@ impl Workbench {
             }
             let was_closed = matches!(store.state(), Connection::Closed(_));
             let now = Instant::now();
+            let had_events = !batch.is_empty();
             let changed = store.drain(batch, now);
+            if had_events
+                && self.front
+                && window.is_visible()
+                && window.is_window_active()
+                && store.active_turns() > 0
+            {
+                crate::sky::note_activity(cx);
+            }
             if store.state() == &Connection::Ready && !self.connecting {
                 self.retries.ready(now);
             }
@@ -1381,10 +1406,11 @@ impl Workbench {
                 return;
             }
         }
-        if matches!(
+        let switched_thread = matches!(
             action,
             DeskAction::NewDraft | DeskAction::OpenCatalogRow(_) | DeskAction::SelectThread(_)
-        ) {
+        );
+        if switched_thread {
             cx.emit(CatalogChanged);
             self.pending_selection = None;
             self.pending_row_action = None;
@@ -1395,6 +1421,7 @@ impl Workbench {
             self.launch_picker = None;
             self.file_preview = None;
         }
+        crate::sky::note_activity(cx);
         if matches!(action, DeskAction::Stop(_))
             && let Some(stats) = &mut self.stats
         {
@@ -1412,6 +1439,17 @@ impl Workbench {
                 }
                 Err(err) => Some(err.to_string()),
             };
+            if switched_thread {
+                let keep: Vec<String> = self
+                    .transcript_view_order
+                    .iter()
+                    .take(MAX_CACHED_TRANSCRIPT_VIEWS)
+                    .cloned()
+                    .collect();
+                if store.trim_replica_transcripts(&keep) > 0 {
+                    ox_host_service::trim_allocator();
+                }
+            }
             self.schedule_draft_save(cx);
             let _ = self.wake.try_send(());
             cx.notify();
@@ -1570,6 +1608,61 @@ impl Workbench {
         current_activity(store, show_reasoning)
             .or(self.finale.as_ref().map(|(_, scene)| (*scene, 0, None)))
     }
+    /// Release cached transcript views, empty editors, file metadata, and
+    /// inactive replica transcripts when a pane leaves the foreground so
+    /// background panes stay lean without disconnecting live sessions.
+    fn trim_background_caches(&mut self, cx: &App) {
+        let active_thread = self
+            .store
+            .as_ref()
+            .and_then(|store| store.selected().map(str::to_owned));
+        let archived = self
+            .store
+            .as_ref()
+            .map(|store| store.archived_threads().clone())
+            .unwrap_or_default();
+        let active_id = active_thread.as_deref().unwrap_or("");
+        let mut trimmed = false;
+        for evicted in transcript_evictions(
+            &mut self.transcript_view_order,
+            active_id,
+            &archived,
+            MAX_BACKGROUND_TRANSCRIPT_VIEWS.saturating_sub(usize::from(!active_id.is_empty())),
+        ) {
+            if let Some(mut old) = self.transcript_views.remove(&evicted) {
+                old.invalidate_messages();
+                trimmed = true;
+            }
+        }
+        let evicted_editors = editor_evictions(
+            &mut self.editor_order,
+            &active_thread,
+            MAX_BACKGROUND_IDLE_EDITORS,
+            |key| {
+                self.editors
+                    .get(key)
+                    .is_some_and(|editor| !editor.read(cx).value().is_empty())
+            },
+        );
+        for key in evicted_editors {
+            if self.editors.remove(&key).is_some() {
+                trimmed = true;
+            }
+        }
+        if !self.file_size_cache.is_empty() {
+            self.file_size_cache.clear();
+            trimmed = true;
+        }
+        if let Some(store) = &mut self.store
+            && store.trim_replica_transcripts(&[]) > 0
+        {
+            trimmed = true;
+        }
+        if trimmed {
+            ox_host_service::trim_allocator();
+        }
+    }
+
     pub(super) fn set_front(&mut self, front: bool, cx: &mut Context<Self>) {
         if !front {
             self.visible_inline_terminal = None;
@@ -1588,6 +1681,7 @@ impl Workbench {
         } else {
             self.runner = None;
             self.fire = None;
+            self.trim_background_caches(cx);
         }
     }
 
@@ -1653,6 +1747,7 @@ impl Workbench {
         self.finale = None;
         self.finale_watch = None;
         self.runner_play = None;
+        ox_host_service::trim_allocator();
         cx.notify();
     }
 
@@ -1688,6 +1783,7 @@ impl Workbench {
         } else {
             self.runner = None;
             self.fire = None;
+            self.trim_background_caches(cx);
         }
     }
 }

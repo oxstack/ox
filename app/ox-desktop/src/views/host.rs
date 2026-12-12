@@ -259,7 +259,7 @@ const MIN_THREAD_WIDTH: f32 = 600.;
 /// Maximum number of idle background panes kept connected per window. Active
 /// panes and panes with unsent drafts, running turns, pending approvals, or
 /// open terminals are pinned and never hibernated.
-const MAX_LIVE_IDLE_PANES: usize = 5;
+const MAX_LIVE_IDLE_PANES: usize = 3;
 const DIVIDER_WIDTH: f32 = 5.;
 
 fn needs_drawer(viewport: Pixels, sidebar_width: u32) -> bool {
@@ -332,6 +332,8 @@ impl Host {
                     s.discovery.defined_refreshed = Some(Instant::now());
                     s.refresh_defined(cx);
                 }
+            } else {
+                s.running.update(cx, |r, cx| r.set_shown(false, cx));
             }
             cx.notify();
         })
@@ -1679,10 +1681,14 @@ impl Host {
                 !pane.read(cx).can_hibernate(cx)
             },
         );
+        let hibernated = !to_hibernate.is_empty();
         for idx in to_hibernate {
             if let Some(pane) = self.panes.get(idx) {
                 pane.update(cx, |p, cx| p.hibernate(cx));
             }
+        }
+        if hibernated {
+            ox_host_service::trim_allocator();
         }
     }
 
@@ -4296,8 +4302,12 @@ impl Host {
                 cx.notify();
             });
         }
-        self.running
-            .update(cx, |r, cx| r.set_shown(shown && window.is_visible(), cx));
+        self.running.update(cx, |r, cx| {
+            r.set_shown(
+                shown && window.is_visible() && window.is_window_active(),
+                cx,
+            )
+        });
         let pane_width = window.viewport_size().width
             - if inline {
                 px(self.sidebar_width as f32 + DIVIDER_WIDTH)
