@@ -405,12 +405,7 @@ fn final_answer(ok: bool, bytes: &[u8]) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
-
-    fn write_script(path: &Path, body: &str) {
-        std::fs::write(path, body).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    use crate::browser::executable;
 
     #[tokio::test]
     async fn models_caches_on_disk_and_in_memory_and_refreshes_on_demand() {
@@ -419,7 +414,7 @@ mod tests {
         std::fs::create_dir_all(&home).unwrap();
         let counter = dir.path().join("count");
         let agy = dir.path().join("agy");
-        write_script(
+        executable::write(
             &agy,
             &format!(
                 "#!/bin/sh\necho x >> '{}'\necho 'gemini-3-pro Gemini 3 Pro'\necho 'gemini-3-flash Gemini 3 Flash'\n",
@@ -462,7 +457,7 @@ mod tests {
         );
 
         // Replacing the binary (different length) invalidates the cache.
-        write_script(
+        executable::write(
             &agy,
             &format!(
                 "#!/bin/sh\n# updated binary\necho x >> '{}'\necho 'gemini-4-pro Gemini 4 Pro'\n",
