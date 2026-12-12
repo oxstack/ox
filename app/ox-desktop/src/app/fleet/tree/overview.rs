@@ -699,7 +699,29 @@ impl crate::app::Workspace {
         cx: &mut gpui::Context<Self>,
     ) {
         if let Some(target) = enter_target(&self.overview_rows(None, cx)) {
-            self.open_destination(&target, w, cx);
+            self.open_overview_row(&target, w, cx);
+        }
+    }
+
+    /// Open a session listed in the overview. The host it is on may have been
+    /// left in a project hub, which would replace the overview in the
+    /// sidebar; it returns to Home, so the overview, with its filter, scroll
+    /// and expanded leads, stays in view. A host shown for the first time
+    /// starts at Home.
+    pub(crate) fn open_overview_row(
+        &mut self,
+        target: &Destination,
+        w: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        if !self.reachable(target, cx) {
+            return;
+        }
+        self.open_destination(target, w, cx);
+        if self.active == target.host
+            && let Some(view) = self.visible_host().cloned()
+        {
+            view.update(cx, |view, cx| view.leave_project_for_overview(w, cx));
         }
     }
 

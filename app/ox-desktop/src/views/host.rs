@@ -4269,6 +4269,7 @@ impl Host {
                     None,
                 );
                 keyboard.filter = Some(ws.overview_filter.read(cx).focus_handle(cx));
+                keyboard.overview = true;
                 if let Some(owner) = self.workspace.clone() {
                     keyboard.recover(ws.tree_cursor.as_deref(), owner, None, window);
                 }

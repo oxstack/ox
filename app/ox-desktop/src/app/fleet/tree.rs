@@ -655,6 +655,7 @@ impl TreeRow {
         };
         let id = self.id();
         let action = self.action.clone();
+        let from_overview = nav.overview;
         let mut line = kit::row().w_full().min_w_0().gap_1().pl(px(indent));
         if matches!(self.action, Action::Band) {
             // The same keyline as the navigator's section headings.
@@ -805,6 +806,10 @@ impl TreeRow {
                         Action::Project(group, open) => {
                             s.tree.projects.insert((reg, group.clone()), !*open);
                         }
+                        Action::Session(target) if from_overview => {
+                            s.open_overview_row(target, w, cx);
+                            return;
+                        }
                         Action::Session(target) => {
                             s.open_destination(target, w, cx);
                             return;
@@ -939,6 +944,8 @@ pub(crate) struct Keyboard {
     native_focus: Option<FocusHandle>,
     /// The search field `/` focuses from a row, when the rows have one.
     pub(crate) filter: Option<FocusHandle>,
+    /// The rows are the All hosts overview's.
+    pub(crate) overview: bool,
 }
 impl Keyboard {
     pub(crate) fn new(
@@ -953,6 +960,7 @@ impl Keyboard {
             focus,
             native_focus,
             filter: None,
+            overview: false,
         }
     }
     fn next(&self, index: usize, key: &str) -> Option<usize> {

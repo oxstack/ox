@@ -27,6 +27,16 @@ impl Host {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.change_navigator_project(project, true, w, cx);
+    }
+
+    fn change_navigator_project(
+        &mut self,
+        project: Option<Group>,
+        focus_list: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.navigator.project == project {
             return;
         }
@@ -44,13 +54,22 @@ impl Host {
             self.set_navigator_filter(&query, w, cx);
         }
         self.fleet_tree = Default::default();
-        self.list_focus.focus(w, cx);
+        if focus_list {
+            self.list_focus.focus(w, cx);
+        }
         cx.notify();
     }
 
     /// Return to this host's Home from a project hub.
     pub(crate) fn show_home(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.set_navigator_project(None, w, cx);
+    }
+
+    /// Return to Home without moving focus, for a session opened from the
+    /// All hosts overview: the sidebar keeps showing the overview, and the
+    /// opened conversation keeps the focus it takes.
+    pub(crate) fn leave_project_for_overview(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.change_navigator_project(None, false, w, cx);
     }
 
     fn set_navigator_filter(&mut self, query: &str, w: &mut Window, cx: &mut Context<Self>) {
