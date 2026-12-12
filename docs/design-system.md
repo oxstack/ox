@@ -139,7 +139,7 @@ Before opening a UI PR on Desktop or Mobile, verify every item:
 
 ## 7. Shared workbench and project navigation
 
-Home presents **projects first, then activity across the selected host**, including threads in every project and unassigned folders. Preserve urgent items, pinned projects, full history and search. Desktop renders this navigator beside the active conversation. Mobile uses its existing Home tab. Fleet-wide browsing explicitly identifies its wider scope.
+Home presents **projects first, then activity across the selected host**, including threads in every project and unassigned folders. Preserve urgent items, pinned projects, full history and search. Desktop renders this navigator beside the active conversation. Mobile uses its existing Home tab. Fleet-wide browsing explicitly identifies its wider scope, as the [All hosts overview](#all-hosts-overview) does.
 
 A project row opens a hub with its repository identity, host, mapped folders, sessions and **New thread**. Use the selected host’s primary project folder for the ordinary start. A folder-specific start preserves that checkout. Home’s New thread uses scratch when supported. Resolve the command destination from stable host and project identities. The heading and draft show the actual host and cwd. Returning Home restores its unfiltered scope and previous scroll anchor.
 
@@ -148,6 +148,18 @@ Use one native proportional family for headings, labels, timestamps and conversa
 A conversation opens at its newest message. Earlier history loads by itself when the reader scrolls within about a screen of the top, one page per request, without moving the message being read. Load more without scrolling only to fill a screen that the first page leaves short. Show nothing at the top, apart from a small floating pill while a page loads or a compact retry if it failed. Desktop and Mobile share this behavior. [Paging rules](../app/ox-desk-core/src/transcript/older.rs)
 
 The marquee, host selection and small activity sprites carry the cabinet finish through shared semantic tokens. Games remain Easter eggs. Honor house Dark/Light, live Omarchy System colors and native phone appearance/motion. Keep platform code in charge of clipboard, IME, accessibility and real window/phone navigation. [Paired workbench plan and mockups](design/desktop/arcade-redesign.md)
+
+### All hosts overview
+
+Home on Mobile and the Desktop sidebar offer a two-option scope control: the selected host, which shows Home exactly as described above, and **All hosts**. All hosts shows a strict overview across the paired hosts, in three bands:
+
+1. **NEEDS YOU:** every thread waiting on an approval or a question, from any host, in one band at the top. These rows appear in no host group.
+2. Per host, **LIVE:** threads running now.
+3. Per host, **RECENT:** idle threads updated within the idle window, newest first, up to the idle rows per host. Defaults are 24 hours and 3 rows.
+
+Older threads stay out. Each host group ends with a link to that host's full activity. A host with nothing to show collapses to its header. An offline host stays listed, and its saved rows are labelled as saved. Rows keep their place while sessions update and move only when their state changes. The overview hides projects and the wider action grid and keeps a single New thread control that names its host.
+
+The scope choice and its three options (which hosts are included, the idle window and the idle rows per host) are device-local settings in the `WORKSPACE` group. By default every paired host is included. The [hierarchy rules](#leads-and-workers-in-session-lists) apply unchanged; a worker whose lead is unavailable is listed only when it needs approval and is otherwise counted on its host. Every platform selects the rows with `ox_desk_core::overview`. [Selection rules](../app/ox-desk-core/src/overview.rs)
 
 ### Leads and workers in session lists
 
