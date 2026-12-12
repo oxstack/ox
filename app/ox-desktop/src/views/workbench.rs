@@ -1641,7 +1641,7 @@ impl Workbench {
             |key| {
                 self.editors
                     .get(key)
-                    .is_some_and(|e| e.read(cx).value().is_empty())
+                    .is_some_and(|editor| !editor.read(cx).value().is_empty())
             },
         );
         for key in evicted_editors {
