@@ -72,6 +72,7 @@ impl LinkEvent {
             Self::Frame(frame) => match frame {
                 Frame::Activity(activity) => Some(activity.thread.clone()),
                 Frame::Ask(ask) => ask.thread.clone(),
+                Frame::Notice(notice) => notice.thread_id().map(str::to_owned),
                 Frame::Unknown { params, .. } => params
                     .get("threadId")
                     .and_then(serde_json::Value::as_str)

@@ -1565,9 +1565,6 @@ impl Engine {
                         fail("Subscribe to the target scope before sending actions".into()),
                     );
                 }
-                if let Some(thread) = action_thread(&action).map(str::to_owned) {
-                    self.ensure_unswapped(&scope, &thread);
-                }
                 let action = match action {
                     Action::ReadItems(thread, before) if approval.is_none() => {
                         if let Some(changes) = self.read_items(&scope, &thread, before) {
@@ -2766,6 +2763,9 @@ impl Engine {
         approval: Option<String>,
     ) -> io::Result<()> {
         self.refresh_mode_policy()?;
+        if let Some(thread) = action_thread(&action) {
+            self.ensure_unswapped(scope, thread);
+        }
         let (action, submitted) = self.continue_unstarted(scope, action);
         // A person's explicit model for a new conversation, from the picker or a
         // `/model` command, becomes that harness's start model once it applied;
@@ -17748,7 +17748,9 @@ for line in sys.stdin:
     }
 
     #[test]
-    fn idle_transcript_swaps_to_disk_and_restores_losslessly_on_read_items() {
+    fn idle_transcript_restores_on_read_items_actions_and_codex_notices() {
+        use ox_desk_core::codex::frame::Frame;
+
         let root = tempfile::tempdir().unwrap();
         let state = root.path().join("state");
         std::fs::create_dir_all(&state).unwrap();
@@ -17907,5 +17909,51 @@ for line in sys.stdin:
                     && timeline.detail["reviews"]["turns"]["t1"]["plan_text"] == "saved plan"
         ));
         assert!(matches!(next(), Server::Ack { id } if id == "read-swapped"));
+
+        let plan = |turn: &str, step: &str| {
+            let notice = json!({
+                "method": "turn/plan/updated",
+                "params": {
+                    "threadId": "idle-thread", "turnId": turn,
+                    "plan": [{"step": step, "status": "completed"}]
+                }
+            });
+            LinkEvent::Frame(
+                Frame::decode(&serde_json::to_vec(&notice).unwrap(), |_| None).unwrap(),
+            )
+        };
+        let store = &mut engine.running.get_mut(&scope).unwrap().store;
+        store.hold_native_read_for_test("idle-thread");
+        store.apply(plan("t1", "before swap"));
+
+        let age = || Instant::now() + SWAP_IDLE_AGE + Duration::from_secs(1);
+        assert_eq!(engine.swap_idle_transcripts(age()), 1);
+        engine
+            .process_scope(&scope, vec![plan("t2", "after swap")], false)
+            .unwrap();
+        assert!(!engine.swap.contains(&scope, "idle-thread"));
+        let reviews = |engine: &Engine| {
+            let transcript = engine.running[&scope]
+                .store
+                .transcript("idle-thread")
+                .unwrap();
+            serde_json::to_value(&transcript.reviews).unwrap()
+        };
+        let updated = reviews(&engine);
+        assert_eq!(updated["turns"]["t1"]["steps"][0]["text"], "before swap");
+        assert_eq!(updated["turns"]["t2"]["steps"][0]["text"], "after swap");
+
+        assert_eq!(engine.swap_idle_transcripts(age()), 1);
+        engine
+            .act(
+                routines::ROUTINE_CLIENT,
+                "host-action",
+                &scope,
+                Action::DismissError("idle-thread".into()),
+                None,
+            )
+            .unwrap();
+        assert!(!engine.swap.contains(&scope, "idle-thread"));
+        assert_eq!(reviews(&engine), updated);
     }
 }
