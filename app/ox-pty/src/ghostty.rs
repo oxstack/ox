@@ -219,8 +219,9 @@ impl Engine {
                 ghostty_terminal_set(
                     engine.terminal,
                     OPT_SCROLLBACK_MAX_BYTES,
-                    // Match Ghostty's default scrollback allocation.
-                    from_ref(&50_000_000_usize).cast(),
+                    // 10 MiB holds ~100k+ lines of scrollback while keeping
+                    // multi-terminal desktop memory bounded.
+                    from_ref(&10_000_000_usize).cast(),
                 ),
             )?;
             checked(

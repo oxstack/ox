@@ -43,6 +43,22 @@ pub fn configure_allocator() {
     }
 }
 
+/// Ask glibc on Linux to return unused heap pages to the OS after large caches,
+/// transcripts, or idle panes are released. No-op on other platforms.
+pub fn trim_allocator() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: libc::size_t) -> libc::c_int;
+        }
+        // SAFETY: `malloc_trim(0)` is thread-safe in glibc and only releases
+        // free heap pages back to the kernel.
+        unsafe {
+            let _ = malloc_trim(0);
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Paths {
     pub socket: PathBuf,

@@ -540,6 +540,62 @@ impl Store {
             self.changed.mark(Changed::NOTICE);
         }
     }
+    /// Release cached transcript items and reviews for unselected, idle replica
+    /// threads not listed in `keep_recent`, preserving lightweight thread state
+    /// (`host_detail`, unread/error/model badges) so reselecting a thread
+    /// transparently reloads its tail from the host via `Action::ReadItems`.
+    pub fn trim_replica_transcripts(&mut self, keep_recent: &[String]) -> usize {
+        let Some(remote) = self.remote() else {
+            return 0;
+        };
+        let mut protected: HashSet<&str> = HashSet::new();
+        if let Some(selected) = self.selected.as_deref() {
+            protected.insert(selected);
+        }
+        for id in keep_recent {
+            protected.insert(id.as_str());
+        }
+        for ask in &self.asks {
+            if let Some(thread) = ask.thread.as_deref() {
+                protected.insert(thread);
+            }
+        }
+        for unconfirmed in &remote.unconfirmed {
+            if let Some(thread) = unconfirmed.owner.as_deref() {
+                protected.insert(thread);
+            }
+        }
+        for pending in remote.pending.values() {
+            if let Some(thread) = pending.owner.as_deref() {
+                protected.insert(thread);
+            }
+        }
+        for thread in remote.paging.values() {
+            protected.insert(thread.as_str());
+        }
+        let evict: Vec<String> = self
+            .transcripts
+            .iter()
+            .filter(|(id, t)| {
+                t.host_based
+                    && !t.host_paging
+                    && t.active_turn().is_none()
+                    && !protected.contains(id.as_str())
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &evict {
+            if let Some(t) = self.transcripts.get_mut(id) {
+                let detail = std::mem::take(&mut t.host_detail);
+                *t = Transcript::default();
+                apply_meta(t, detail);
+                t.ready = false;
+                t.verified = false;
+                t.host_based = false;
+            }
+        }
+        evict.len()
+    }
     /// Put a page of older items in front of a thread's. A user message on it was
     /// sent before any send this client still waits on, so it is not that send
     /// arriving: each waiting send counts it among the copies it saw at send time.
@@ -3589,5 +3645,86 @@ mod linked_shell_grant_tests {
             1,
             "unchanged palette_rows in merged detail must be restored when palette_query updates"
         );
+    }
+
+    #[test]
+    fn trim_replica_transcripts_evicts_idle_threads_and_reloads_on_reselect() {
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Action>::new()));
+        let sent_sink = sent.clone();
+        let profile = Profile {
+            project: "/p".into(),
+            route: Runtime::Codex.route(None),
+            provider: "openai".into(),
+        };
+        let mut store = Store::remote_client(profile, move |action, _| {
+            sent_sink.lock().unwrap().push(action);
+            Ok("req".into())
+        });
+        let scope = Scope {
+            project: "/p".into(),
+            route: Runtime::Codex.route(None),
+        };
+        let mk_timeline =
+            |id: &str, active: Option<&str>, unread: bool| crate::host_protocol::Timeline {
+                items: vec![TimelineItem {
+                    turn: "t1".into(),
+                    id: format!("i-{id}"),
+                    role: "assistant".into(),
+                    text: format!("body for {id}"),
+                    revision: 1,
+                    detail: json!({}),
+                }],
+                hidden: 0,
+                detail: json!({
+                    "ready": true,
+                    "active": active,
+                    "unread": unread,
+                }),
+                ..Default::default()
+            };
+        store.drain(
+            vec![LinkEvent::Host(Box::new(Server::Snapshot {
+                cursor: Cursor {
+                    epoch: "e".into(),
+                    seq: 1,
+                },
+                scopes: vec![ScopeState {
+                    scope: scope.clone(),
+                    connection: "ready".into(),
+                    capabilities: vec![],
+                    sessions: vec![],
+                    asks: vec![],
+                    transcripts: [
+                        ("active".into(), mk_timeline("active", Some("t1"), false)),
+                        ("recent".into(), mk_timeline("recent", None, false)),
+                        ("old".into(), mk_timeline("old", None, true)),
+                        ("selected".into(), mk_timeline("selected", None, false)),
+                    ]
+                    .into(),
+                    detail: json!({}),
+                    synced: Default::default(),
+                }],
+            }))],
+            Instant::now(),
+        );
+        store.selected = Some("selected".into());
+
+        let evicted = store.trim_replica_transcripts(&["recent".into()]);
+        assert_eq!(evicted, 1);
+        assert!(store.transcripts["selected"].host_based);
+        assert!(store.transcripts["recent"].host_based);
+        assert!(store.transcripts["active"].host_based);
+        assert!(!store.transcripts["old"].host_based);
+        assert_eq!(store.transcripts["old"].len(), 0);
+        // Lightweight row metadata (unread badge) stays intact after eviction.
+        assert!(store.transcripts["old"].unread);
+
+        // Reselecting the evicted thread transparently asks the host for its items.
+        sent.lock().unwrap().clear();
+        store.select_replica("old");
+        assert!(matches!(
+            sent.lock().unwrap().as_slice(),
+            [Action::ReadItems(id, None)] if id == "old"
+        ));
     }
 }

@@ -8,7 +8,11 @@
 
 use crate::appearance::{Palette, mix};
 use gpui::{prelude::*, *};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// Pause decorative sky particle animation after this long without window/turn
+/// activity so an idle laptop stops submitting periodic full-window GPU frames.
+const IDLE_PAUSE: Duration = Duration::from_secs(20);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
@@ -65,6 +69,16 @@ impl Condition {
     /// Conditions with moving pixels. Clear skies are static.
     fn animated(self) -> bool {
         self != Self::Clear
+    }
+
+    /// Frame interval for weather animation. Gentle cloud/fog drift runs at 1.5 s
+    /// (~4x fewer full-window GPU frames); precipitation runs at 500 ms while active.
+    fn frame_interval_ms(self) -> u64 {
+        match self {
+            Self::Clear => 60_000,
+            Self::PartlyCloudy | Self::Cloudy | Self::Fog => 1_500,
+            Self::Rain | Self::Snow | Self::Sleet | Self::Thunder => 500,
+        }
     }
 }
 
@@ -268,12 +282,18 @@ struct Live {
 #[derive(Clone, Copy, Default)]
 struct Frame(u32);
 
+struct LastActivity(Instant);
+#[derive(Clone, Copy, Default)]
+struct IdlePaused(bool);
+
 struct Current(Sky);
 #[derive(Clone)]
 struct Wake(flume::Sender<()>);
 impl Global for Current {}
 impl Global for Live {}
 impl Global for Frame {}
+impl Global for LastActivity {}
+impl Global for IdlePaused {}
 impl Global for Wake {}
 
 /// The sky the header should draw now. Time-only defaults before the provider has run.
@@ -338,13 +358,16 @@ fn should_publish(previous: Option<Sky>, next: Sky) -> bool {
     previous != Some(next)
 }
 
-/// Recompute the sky; true when something on screen is still moving.
+/// Recompute the sky and return the next wait duration in milliseconds.
 ///
-/// Updates `Current` directly so only `SkyView` observers redraw on 400 ms weather
+/// Updates `Current` directly so only `SkyView` observers redraw on weather
 /// ticks, without calling `cx.refresh_windows()` on unrelated views.
-fn tick(cx: &mut App) -> bool {
+fn tick(cx: &mut App) -> u64 {
     let visible = any_visible(cx);
     let active = visible && any_active(cx);
+    let recently_active = cx
+        .try_global::<LastActivity>()
+        .is_none_or(|a| a.0.elapsed() < IDLE_PAUSE);
     let live = cx.try_global::<Live>().copied().unwrap_or_default();
     let weather = if cx
         .global::<crate::preferences::behavior::Active>()
@@ -358,14 +381,24 @@ fn tick(cx: &mut App) -> bool {
     let motion = Palette::get(cx).motion;
     let sky = Sky::at(unix_now(), live.place, local_minutes(), weather);
     let frame = cx.try_global::<Frame>().map_or(0, |f| f.0);
-    let Some((sky, frame, animating)) = step_sky(visible, active, motion, sky, frame) else {
-        return false;
+    let Some((sky, frame, animating)) =
+        step_sky(visible, active && recently_active, motion, sky, frame)
+    else {
+        cx.set_global(IdlePaused(false));
+        return 60_000;
     };
+    cx.set_global(IdlePaused(
+        active && !recently_active && motion && sky.condition.animated(),
+    ));
     cx.set_global(Frame(frame));
     if should_publish(cx.try_global::<Current>().map(|c| c.0), sky) {
         cx.set_global(Current(sky));
     }
-    animating
+    if animating {
+        sky.condition.frame_interval_ms()
+    } else {
+        60_000
+    }
 }
 
 /// Isolated view for the header horizon strip.
@@ -402,22 +435,34 @@ pub fn horizon_layer(view: &Entity<SkyView>) -> impl IntoElement {
 
 /// Wake the sky clock immediately so refocusing a window resumes weather animation
 /// without waiting for the remainder of the 60 s unfocused sleep.
-pub fn wake(cx: &App) {
+pub fn wake(cx: &mut App) {
+    cx.set_global(LastActivity(Instant::now()));
+    cx.set_global(IdlePaused(false));
     if let Some(wake) = cx.try_global::<Wake>() {
         let _ = wake.0.try_send(());
     }
 }
 
-/// Start the clock and weather refreshers. The clock part wakes once a minute (every 400 ms
-/// only while weather particles are moving in an active, focused window); when unfocused it
-/// drops to the 60 s minute tick, and it does nothing while hidden.
+/// Record recent UI or turn activity so weather animation stays alive while
+/// working, and wakes immediately if it had paused due to idle.
+pub fn note_activity(cx: &mut App) {
+    cx.set_global(LastActivity(Instant::now()));
+    if cx.try_global::<IdlePaused>().is_some_and(|p| p.0) {
+        wake(cx);
+    }
+}
+
+/// Start the clock and weather refreshers. The clock part wakes once a minute (faster
+/// only while weather particles are moving in an active, recently used window); when
+/// unfocused or idle it drops to the 60 s minute tick, and it does nothing while hidden.
 pub fn start(cx: &mut App) {
     let (tx, rx) = flume::bounded(1);
+    cx.set_global(LastActivity(Instant::now()));
+    cx.set_global(IdlePaused(false));
     cx.set_global(Wake(tx));
     cx.spawn(async move |cx| {
         loop {
-            let animating = cx.update(tick);
-            let wait = if animating { 400 } else { 60_000 };
+            let wait = cx.update(tick);
             let timer = cx.background_executor().timer(Duration::from_millis(wait));
             futures_lite::future::or(
                 async {
@@ -911,5 +956,14 @@ mod tests {
         let (unfocused, _, animating) = step_sky(true, false, true, rain, frame).unwrap();
         assert!(!animating);
         assert!(!should_publish(Some(second), unfocused));
+    }
+
+    #[test]
+    fn condition_cadence_slows_clouds_relative_to_precipitation() {
+        assert_eq!(Condition::Clear.frame_interval_ms(), 60_000);
+        assert!(Condition::Cloudy.frame_interval_ms() >= 1_500);
+        assert!(Condition::PartlyCloudy.frame_interval_ms() >= 1_500);
+        assert!(Condition::Fog.frame_interval_ms() >= 1_500);
+        assert!(Condition::Rain.frame_interval_ms() < Condition::Cloudy.frame_interval_ms());
     }
 }
