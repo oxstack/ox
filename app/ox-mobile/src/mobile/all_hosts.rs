@@ -241,8 +241,9 @@ impl Mobile {
     }
 
     /// The current host is being replaced. Its list, as the catalog last
-    /// saw it, becomes its part of the overview, so it neither empties nor
-    /// falls back to an older saved copy. Call before the catalog stops.
+    /// saw it, and the history Home read for it become its part of the
+    /// overview, so it neither empties nor falls back to an older saved
+    /// copy. Call before the catalog and Home forget them.
     pub(super) fn keep_departing_host(&mut self) {
         if self.overview.fixture {
             return;
@@ -250,14 +251,16 @@ impl Mobile {
         let Some(pairing) = self.pairing.clone() else {
             return;
         };
-        let Some(live) = self.catalog.take_live() else {
+        let live = self.catalog.take_live();
+        let history = self.projects_ui.history().to_vec();
+        if live.is_none() && history.is_empty() {
             return;
-        };
+        }
         let projects = self.defined().to_vec();
         let feed = self.overview.feeds.entry(pairing).or_default();
         feed.task = None;
         feed.connection = None;
-        feed.sessions.seed_live(live, now_ms());
+        feed.sessions.seed_departing(live, history, now_ms());
         if !projects.is_empty() {
             feed.projects = projects;
         }

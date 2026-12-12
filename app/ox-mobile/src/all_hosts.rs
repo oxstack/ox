@@ -289,11 +289,24 @@ impl HostSessions {
         }
     }
 
-    /// The list a host had while it was the current one, kept as it was
-    /// when the phone switched away from it.
-    pub(crate) fn seed_live(&mut self, live: LiveSessions, now_ms: i64) {
-        self.live = Some(live);
-        self.pause(now_ms);
+    /// What a host showed while it was the current one, kept as it was
+    /// when the phone switched away from it: its live list, when it had
+    /// one, and the history Home had read for it. History newer than any
+    /// saved copy replaces it; a row the live list lists or has archived is
+    /// kept once or left out, as on Home.
+    pub(crate) fn seed_departing(
+        &mut self,
+        live: Option<LiveSessions>,
+        history: Vec<(Scope, SessionView)>,
+        now_ms: i64,
+    ) {
+        if !history.is_empty() {
+            self.saved = Some((now_ms, history));
+        }
+        if let Some(live) = live {
+            self.live = Some(live);
+            self.pause(now_ms);
+        }
     }
 
     /// Apply one event from the running watch. A reset (the start of a
@@ -1373,7 +1386,7 @@ mod tests {
             vec![view("ask", "idle", NOW).1],
         ));
         let mut sessions = HostSessions::default();
-        sessions.seed_live(live, NOW_MS);
+        sessions.seed_departing(Some(live), Vec::new(), NOW_MS);
         // The launch copy read afterwards is older and does not replace it.
         sessions.seed_saved(
             NOW_MS - 86_400_000,
@@ -1449,6 +1462,57 @@ mod tests {
         sessions.lose(NOW_MS);
         let (rows, saved_at) = sessions.rows(Connection::Offline);
         assert_eq!(states(&rows), [("kept".to_owned(), Status::Idle)]);
+        assert_eq!(saved_at, Some(NOW_MS));
+    }
+
+    #[test]
+    fn the_host_just_left_keeps_its_history_beside_its_live_list() {
+        let mut live = LiveSessions::default();
+        live.apply(LiveCatalogEvent::Archived(
+            scope("/work/ox"),
+            ["archived".to_owned()].into(),
+        ));
+        live.apply(LiveCatalogEvent::Waiting(
+            scope("/work/ox"),
+            ["both".to_owned()].into(),
+        ));
+        live.apply(LiveCatalogEvent::Replace(
+            scope("/work/ox"),
+            vec![view("both", "idle", NOW).1],
+        ));
+        let history = vec![
+            view("history", "idle", NOW - 600),
+            view("both", "idle", NOW - 900),
+            view("archived", "idle", NOW - 300),
+        ];
+        let mut sessions = HostSessions::default();
+        sessions.seed_departing(Some(live), history, NOW_MS);
+        // An older launch copy read afterwards changes nothing.
+        sessions.seed_saved(NOW_MS - 86_400_000, vec![view("old", "idle", NOW)]);
+        let expected = [
+            ("both".to_owned(), Status::NeedsApproval),
+            ("history".to_owned(), Status::Idle),
+        ];
+        let (rows, _) = sessions.rows(Connection::Connecting);
+        assert_eq!(states(&rows), expected);
+        // Once its list is lost, the saved copy keeps the history row and
+        // the live row once each, and the archived row stays out.
+        sessions.lose(NOW_MS + 1);
+        let (rows, saved_at) = sessions.rows(Connection::Offline);
+        assert_eq!(
+            states(&rows),
+            [
+                ("both".to_owned(), Status::Idle),
+                ("history".to_owned(), Status::Idle),
+            ]
+        );
+        assert_eq!(saved_at, Some(NOW_MS + 1));
+
+        // A host whose list was not ready keeps the history it had.
+        let mut sessions = HostSessions::default();
+        sessions.seed_departing(None, vec![view("history", "idle", NOW - 600)], NOW_MS);
+        let (rows, saved_at) = sessions.rows(Connection::Connecting);
+        assert_eq!(states(&rows), [("history".to_owned(), Status::Idle)]);
         assert_eq!(saved_at, Some(NOW_MS));
     }
 
