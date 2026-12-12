@@ -723,11 +723,14 @@ impl Preferences {
             .and_then(WeakEntity::upgrade)
             .map(|ws| ws.read(cx).overview_hosts(cx))
             .unwrap_or_default();
+        // Each choice edits only its own field, applied to the choices as
+        // they are when it is pressed, not as they were drawn.
+        type Edit = std::rc::Rc<dyn Fn(&mut Settings)>;
         let choices = |label: &'static str,
-                       options: Vec<(SharedString, bool, Settings)>,
+                       options: Vec<(SharedString, bool, Edit)>,
                        cx: &mut Context<Self>| {
             let mut controls = div().flex().gap_1().flex_wrap();
-            for (caption, selected, next) in options {
+            for (caption, selected, edit) in options {
                 controls = controls.child(super::rail::segmented_button(
                     p,
                     SharedString::from(format!("overview:{label}:{caption}")),
@@ -735,8 +738,8 @@ impl Preferences {
                     selected,
                     true,
                     cx.listener(move |s, _, _, cx| {
-                        let next = next.clone();
-                        s.save_overview(move |settings| *settings = next, cx)
+                        let edit = edit.clone();
+                        s.save_overview(move |settings| edit(settings), cx)
                     }),
                 ));
             }
@@ -747,14 +750,10 @@ impl Preferences {
             [("This host", false), ("All hosts", true)]
                 .into_iter()
                 .map(|(caption, all_hosts)| {
-                    (
-                        caption.into(),
-                        current.all_hosts == all_hosts,
-                        Settings {
-                            all_hosts,
-                            ..current.clone()
-                        },
-                    )
+                    let edit: Edit = std::rc::Rc::new(move |settings: &mut Settings| {
+                        settings.all_hosts = all_hosts
+                    });
+                    (caption.into(), current.all_hosts == all_hosts, edit)
                 })
                 .collect(),
             cx,
@@ -763,12 +762,13 @@ impl Preferences {
             "Recent threads from the last",
             overview::idle_windows()
                 .map(|(secs, caption)| {
-                    let mut next = current.clone();
-                    next.limits.idle_window_secs = secs;
+                    let edit: Edit = std::rc::Rc::new(move |settings: &mut Settings| {
+                        settings.limits.idle_window_secs = secs
+                    });
                     (
                         caption.into(),
                         current.limits.idle_window_secs == secs,
-                        next,
+                        edit,
                     )
                 })
                 .collect(),
@@ -778,9 +778,10 @@ impl Preferences {
             "Recent threads per host",
             overview::idle_rows()
                 .map(|(rows, caption)| {
-                    let mut next = current.clone();
-                    next.limits.idle_per_host = rows;
-                    (caption.into(), current.limits.idle_per_host == rows, next)
+                    let edit: Edit = std::rc::Rc::new(move |settings: &mut Settings| {
+                        settings.limits.idle_per_host = rows
+                    });
+                    (caption.into(), current.limits.idle_per_host == rows, edit)
                 })
                 .collect(),
             cx,

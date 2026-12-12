@@ -205,10 +205,54 @@ fn families(members: &[Member], inputs: &[Input<'_>]) -> Vec<Family> {
     families
 }
 
+/// What a host group's heading says about its connection: "offline" only for
+/// a host known to be unreachable, as the host tree and Settings do.
+fn host_state(inv: &Inventory) -> &'static str {
+    if inv.online() {
+        "online"
+    } else if inv.error.is_none() {
+        "connecting"
+    } else {
+        "offline"
+    }
+}
+
+/// A lead listed because one of its workers waits.
+const WORKER_WAITS: &str = "Worker needs you · ";
+const NEEDS_YOU: &str = "NEEDS YOU";
+
+/// The session Enter in the filter opens: the first listed one, except that a
+/// lead listed for a waiting worker opens that worker, the row that needs you.
+fn enter_target(rows: &[TreeRow]) -> Option<Destination> {
+    let (at, first) = rows
+        .iter()
+        .enumerate()
+        .find(|(_, row)| row.enabled && matches!(row.action, Action::Session(_)))?;
+    let chosen = if first.detail.starts_with(WORKER_WAITS) {
+        rows[at + 1..]
+            .iter()
+            .take_while(|row| row.depth > 0)
+            .find(|row| {
+                row.enabled
+                    && matches!(row.action, Action::Session(_))
+                    && row
+                        .badge
+                        .as_ref()
+                        .is_some_and(|(badge, _)| badge == NEEDS_YOU)
+            })
+            .unwrap_or(first)
+    } else {
+        first
+    };
+    match &chosen.action {
+        Action::Session(target) => Some(target.clone()),
+        _ => None,
+    }
+}
+
 /// Rows for the sidebar's All hosts scope.
 pub(in crate::app) fn rows(
     mut inputs: Vec<Input<'_>>,
-    active: &Option<String>,
     settings: &Settings,
     open: &HashSet<Destination>,
     filter: &str,
@@ -216,15 +260,18 @@ pub(in crate::app) fn rows(
     p: Palette,
 ) -> Vec<TreeRow> {
     inputs.retain(|input| settings.includes(&input.id));
-    // The active host first, then a stable order.
+    // This computer first, then by name. The order ignores which host is
+    // active, so opening a row on another host does not move any group.
     inputs.sort_by_cached_key(|input| {
         (
-            &input.id != active,
+            input.id.is_some(),
             input.name.to_lowercase(),
             input.id.clone(),
         )
     });
-    let query = Query::parse(filter);
+    // Every other filter of host and session lists matches in lower case.
+    let filter = filter.to_lowercase();
+    let query = Query::parse(&filter);
     let filtering = !filter.trim().is_empty();
     let mut members: Vec<Member> = inputs
         .iter()
@@ -313,11 +360,7 @@ pub(in crate::app) fn rows(
         output.push(build.band(
             input.id.clone(),
             input.registration,
-            format!(
-                "{} · {}",
-                input.name,
-                if group.online { "online" } else { "offline" }
-            ),
+            format!("{} · {}", input.name, host_state(input.inventory)),
         ));
         if group.quiet() {
             continue;
@@ -437,7 +480,7 @@ impl Build<'_> {
     fn member_badge(&self, index: usize) -> (String, u32) {
         let member = &self.members[index];
         if member.waiting {
-            ("NEEDS YOU".into(), self.p.warning)
+            (NEEDS_YOU.into(), self.p.warning)
         } else if member.running {
             ("LIVE".into(), self.p.success)
         } else if !self.inputs[member.host].inventory.online() {
@@ -461,7 +504,7 @@ impl Build<'_> {
             .iter()
             .any(|(i, _)| self.members[*i].waiting);
         if waiting_worker && !self.members[root].waiting {
-            lead.detail = format!("Worker needs you · {}", lead.detail);
+            lead.detail = format!("{WORKER_WAITS}{}", lead.detail);
         }
         if family.detached {
             lead.detail = format!("No visible lead · {}", lead.detail);
@@ -554,8 +597,48 @@ impl crate::app::Workspace {
         if all_hosts {
             self.load_overview_history(cx);
         }
-        crate::app::overview::change(cx, |settings| settings.all_hosts = all_hosts).detach();
+        let save = crate::app::overview::change(cx, move |settings| settings.all_hosts = all_hosts);
+        cx.spawn(async move |this, cx| {
+            if let Err(e) = save.await {
+                let _ = this.update(cx, |s, cx| {
+                    s.error = Some(format!("Could not save the sidebar scope: {e}"));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
         self.fleet_changed(cx);
+    }
+
+    /// While the overview is shown, rebuild its rows every minute, so ages and
+    /// the idle window follow the clock on a quiet fleet. The clock stops at
+    /// the first minute the overview is no longer shown.
+    pub(crate) fn run_overview_clock(&mut self, cx: &mut gpui::Context<Self>) {
+        if self.overview_clock {
+            return;
+        }
+        self.overview_clock = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                let into = 60 - chrono::Local::now().timestamp().rem_euclid(60);
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(into as u64))
+                    .await;
+                let running = this.update(cx, |s, cx| {
+                    if s.overview_shown(cx) {
+                        s.fleet_changed(cx);
+                        true
+                    } else {
+                        s.overview_clock = false;
+                        false
+                    }
+                });
+                if !matches!(running, Ok(true)) {
+                    return;
+                }
+            }
+        })
+        .detach();
     }
 
     /// Read every host's saved sessions, so RECENT is not limited to the
@@ -601,7 +684,6 @@ impl crate::app::Workspace {
             .collect();
         rows(
             inputs,
-            &self.active,
             &settings,
             &self.overview_open,
             &filter,
@@ -616,14 +698,7 @@ impl crate::app::Workspace {
         w: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) {
-        let target = self
-            .overview_rows(None, cx)
-            .into_iter()
-            .find_map(|row| match row.action {
-                Action::Session(target) if row.enabled => Some(target),
-                _ => None,
-            });
-        if let Some(target) = target {
+        if let Some(target) = enter_target(&self.overview_rows(None, cx)) {
             self.open_destination(&target, w, cx);
         }
     }
@@ -644,7 +719,6 @@ impl crate::app::Workspace {
         else {
             return;
         };
-        self.set_overview_scope(false, cx);
         match entry.read(cx).link.remote().cloned() {
             Some(saved) => self.select(saved, w, cx),
             None if self.local.is_some() => {
@@ -654,6 +728,13 @@ impl crate::app::Workspace {
             }
             None => return,
         }
+        // A host this window has not shown yet may first ask for a folder.
+        // Until it is active, the overview stays as it was.
+        if &self.active != host {
+            cx.notify();
+            return;
+        }
+        self.set_overview_scope(false, cx);
         if let Some(view) = self.visible_host().cloned() {
             view.update(cx, |view, cx| view.show_home(w, cx));
         }
@@ -744,7 +825,6 @@ mod tests {
         sidebar: SidebarState,
         settings: Settings,
         open: HashSet<Destination>,
-        active: Option<String>,
     }
 
     impl Fixture {
@@ -757,7 +837,6 @@ mod tests {
                 sidebar: SidebarState::default(),
                 settings: Settings::default(),
                 open: HashSet::new(),
-                active: None,
             }
         }
 
@@ -776,7 +855,6 @@ mod tests {
                 .collect();
             rows(
                 inputs,
-                &self.active,
                 &self.settings,
                 &self.open,
                 filter,
@@ -907,6 +985,19 @@ mod tests {
             panic!("the waiting worker opens directly")
         };
         assert_eq!(worker.host.as_deref(), Some("beta"));
+        // Enter in the filter opens the worker that needs you, not its lead.
+        let target = enter_target(&rows).expect("a session to open");
+        assert_eq!(target.thread.as_deref(), Some("w1"));
+        assert_eq!(target.host.as_deref(), Some("beta"));
+        // Without a waiting worker, Enter opens the first row.
+        let plain = Fixture::new(vec![(
+            "alpha",
+            host(vec![view("own", "Own work", "running", NOW)], &[]),
+        )]);
+        assert_eq!(
+            enter_target(&plain.rows("")).unwrap().thread.as_deref(),
+            Some("own")
+        );
 
         // Expanding the lead shows every worker under it, in place.
         let mut fixture = fixture;
@@ -970,10 +1061,12 @@ mod tests {
             ));
             inv
         };
+        // A host whose catalog has not answered yet is connecting, not offline.
         let fixture = Fixture::new(vec![
             ("alpha", host(vec![], &[])),
             ("beta", beta),
             ("gamma", gone),
+            ("delta", Inventory::default()),
         ]);
         let rows = fixture.rows("");
         assert_eq!(
@@ -984,6 +1077,7 @@ mod tests {
                 "Saved work [SAVED]",
                 "Waited before [SAVED]",
                 "> All on beta › ()",
+                "# delta · connecting",
                 "# gamma · offline",
             ]
         );
@@ -992,47 +1086,56 @@ mod tests {
     }
 
     #[test]
-    fn excluded_hosts_are_left_out_and_the_active_host_comes_first() {
+    fn excluded_hosts_are_left_out_and_hosts_keep_a_stable_order() {
         let mut fixture = Fixture::new(vec![
             (
-                "alpha",
-                host(vec![view("a", "On alpha", "running", NOW)], &[]),
+                "gamma",
+                host(vec![view("c", "On gamma", "running", NOW)], &[]),
             ),
             (
                 "beta",
                 host(vec![view("b", "On beta", "waiting", NOW)], &["b"]),
             ),
             (
-                "gamma",
-                host(vec![view("c", "On gamma", "running", NOW)], &[]),
+                "alpha",
+                host(vec![view("a", "On alpha", "running", NOW)], &[]),
             ),
         ]);
-        fixture.active = Some("gamma".into());
+        // This computer comes first even though its name sorts last; the
+        // rest follow by name. Which host is active plays no part.
+        fixture.hosts.push((
+            None,
+            host(vec![view("l", "On this computer", "running", NOW)], &[]),
+        ));
         assert_eq!(
             fixture.shape(""),
             [
                 "# Needs you · 1",
                 "On beta [beta]",
-                "# gamma · online",
-                "On gamma [LIVE]",
-                "> All on gamma › ()",
+                "# This computer · online",
+                "On this computer [LIVE]",
+                "> All on This computer › ()",
                 "# alpha · online",
                 "On alpha [LIVE]",
                 "> All on alpha › ()",
                 "# beta · online",
                 "> All on beta › ()",
-            ]
-        );
-        fixture.settings.excluded.insert("beta".into());
-        assert_eq!(
-            fixture.shape(""),
-            [
                 "# gamma · online",
                 "On gamma [LIVE]",
                 "> All on gamma › ()",
+            ]
+        );
+        fixture.settings.excluded.insert("beta".into());
+        fixture.settings.excluded.insert("local".into());
+        assert_eq!(
+            fixture.shape(""),
+            [
                 "# alpha · online",
                 "On alpha [LIVE]",
                 "> All on alpha › ()",
+                "# gamma · online",
+                "On gamma [LIVE]",
+                "> All on gamma › ()",
             ]
         );
     }
@@ -1143,6 +1246,9 @@ mod tests {
             fixture.shape("fix @beta"),
             ["# beta · online", "Fix build [now]", "> All on beta › ()",]
         );
+        // Capitals match as the other session filters do.
+        assert_eq!(fixture.shape("Fix @Beta"), fixture.shape("fix @beta"));
+        assert_eq!(fixture.shape("Review"), fixture.shape("review"));
         assert_eq!(
             fixture.shape("is:running"),
             [

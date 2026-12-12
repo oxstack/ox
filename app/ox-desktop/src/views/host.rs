@@ -982,6 +982,21 @@ impl Host {
         }
     }
 
+    /// The search field the sidebar shows: the All hosts overview's own field
+    /// in that scope, else this host's.
+    pub(crate) fn visible_filter(&self, cx: &App) -> Entity<gpui_component::input::InputState> {
+        self.navigator
+            .project
+            .is_none()
+            .then(|| self.workspace.as_ref().and_then(WeakEntity::upgrade))
+            .flatten()
+            .filter(|ws| ws.read(cx).overview_shown(cx))
+            .map_or_else(
+                || self.filter.clone(),
+                |ws| ws.read(cx).overview_filter.clone(),
+            )
+    }
+
     fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.compact(window) {
             if self.drawer_open {
@@ -989,7 +1004,7 @@ impl Host {
             } else {
                 self.before_drawer = window.focused(cx);
                 self.drawer_open = true;
-                let filter = self.filter.read(cx).focus_handle(cx);
+                let filter = self.visible_filter(cx).read(cx).focus_handle(cx);
                 window.on_next_frame(move |w, cx| w.focus(&filter, cx));
             }
         } else {
@@ -1324,7 +1339,10 @@ impl Host {
             window,
             |s, _, _: &super::workbench::FocusSearch, window, cx| {
                 s.reveal_sidebar(window, cx);
-                s.filter.read(cx).focus_handle(cx).focus(window, cx);
+                s.visible_filter(cx)
+                    .read(cx)
+                    .focus_handle(cx)
+                    .focus(window, cx);
             },
         )
         .detach();
@@ -2442,7 +2460,7 @@ impl Host {
                     return;
                 }
                 "/" => {
-                    let focus = self.filter.read(cx).focus_handle(cx);
+                    let focus = self.visible_filter(cx).read(cx).focus_handle(cx);
                     window.focus(&focus, cx);
                     cx.stop_propagation();
                     return;
@@ -4232,6 +4250,9 @@ impl Host {
             ws.update(cx, |ws, cx| ws.load_overview_history(cx));
         }
         if overview && let Some(ws) = &workspace {
+            ws.update(cx, |ws, cx| ws.run_overview_clock(cx));
+        }
+        if overview && let Some(ws) = &workspace {
             let ws = ws.read(cx);
             let filter = ws.overview_filter.read(cx).value();
             if !self.fleet_tree.overview
@@ -4241,12 +4262,13 @@ impl Host {
             {
                 let active = self.link.remote().map(|h| h.id.clone());
                 let rows = ws.overview_rows(Some((&active, &self.sidebar)), cx);
-                let keyboard = crate::app::fleet::tree::Keyboard::new(
+                let mut keyboard = crate::app::fleet::tree::Keyboard::new(
                     &rows,
                     ws.overview_scroll.clone(),
                     ws.tree_focus.clone(),
                     None,
                 );
+                keyboard.filter = Some(ws.overview_filter.read(cx).focus_handle(cx));
                 if let Some(owner) = self.workspace.clone() {
                     keyboard.recover(ws.tree_cursor.as_deref(), owner, None, window);
                 }

@@ -872,6 +872,11 @@ impl TreeRow {
                         .scroll_to_item(keys.ids.len(), ScrollStrategy::Nearest);
                     focus.focus(w, cx);
                 }
+                if event.keystroke.key == "/"
+                    && let Some(filter) = &keys.filter
+                {
+                    filter.focus(w, cx);
+                }
                 if matches!(
                     event.keystroke.key.as_str(),
                     "up" | "down" | "j" | "k" | "end" | "p" | "u" | "c" | "r" | "f2" | "/"
@@ -932,6 +937,8 @@ pub(crate) struct Keyboard {
     scroll: UniformListScrollHandle,
     focus: FocusHandle,
     native_focus: Option<FocusHandle>,
+    /// The search field `/` focuses from a row, when the rows have one.
+    pub(crate) filter: Option<FocusHandle>,
 }
 impl Keyboard {
     pub(crate) fn new(
@@ -945,6 +952,7 @@ impl Keyboard {
             scroll,
             focus,
             native_focus,
+            filter: None,
         }
     }
     fn next(&self, index: usize, key: &str) -> Option<usize> {

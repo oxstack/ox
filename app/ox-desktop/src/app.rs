@@ -111,6 +111,8 @@ pub struct Workspace {
     /// its scroll position and its filter. They belong to the workspace, so the
     /// overview stays put when a row opens a session on another host.
     pub(crate) overview_open: std::collections::HashSet<fleet::Destination>,
+    /// A minute clock rebuilds the overview while it is shown.
+    overview_clock: bool,
     pub(crate) overview_scroll: UniformListScrollHandle,
     pub(crate) overview_filter: Entity<gpui_component::input::InputState>,
     navigation_revision: u64,
@@ -187,10 +189,14 @@ impl Workspace {
             &overview_filter,
             w,
             |s, _, event: &gpui_component::input::InputEvent, w, cx| {
-                if matches!(event, gpui_component::input::InputEvent::PressEnter { .. }) {
-                    s.open_first_overview_row(w, cx);
+                // Focus and blur leave the rows as they are.
+                match event {
+                    gpui_component::input::InputEvent::PressEnter { .. } => {
+                        s.open_first_overview_row(w, cx)
+                    }
+                    gpui_component::input::InputEvent::Change => s.fleet_changed(cx),
+                    _ => {}
                 }
-                s.fleet_changed(cx);
             },
         )
         .detach();
@@ -261,6 +267,7 @@ impl Workspace {
             tree_focus: cx.focus_handle(),
             tree_scroll: Default::default(),
             overview_open: Default::default(),
+            overview_clock: false,
             overview_scroll: Default::default(),
             overview_filter,
             navigation_revision: 0,
