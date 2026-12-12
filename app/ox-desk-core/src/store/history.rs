@@ -17,6 +17,28 @@ impl Store {
         self.transcripts.get(id)
     }
 
+    /// Move an idle thread's heavy transcript entries and diff reviews out of
+    /// memory for disk swapping while leaving all lightweight metadata intact.
+    pub fn take_swappable_transcript(
+        &mut self,
+        id: &str,
+    ) -> Option<crate::transcript::SwappedTranscript> {
+        self.transcripts
+            .get_mut(id)
+            .and_then(Transcript::take_swappable)
+    }
+
+    /// Restore a previously swapped thread's transcript entries and diff reviews.
+    pub fn restore_swapped_transcript(
+        &mut self,
+        id: &str,
+        swapped: crate::transcript::SwappedTranscript,
+    ) {
+        if let Some(t) = self.transcripts.get_mut(id) {
+            t.restore_swapped(swapped);
+        }
+    }
+
     /// Loaded threads with a turn in progress, whether or not the catalog
     /// page lists them (workers, search results, later pages).
     pub fn active_turns(&self) -> usize {

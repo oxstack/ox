@@ -17,13 +17,13 @@ pub enum DeltaTarget {
     Summary(usize),
 }
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ItemKey {
     pub turn: String,
     pub item: String,
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub enum Row {
     Message(ItemKey),
     Tools(VecDeque<ItemKey>),
@@ -37,7 +37,7 @@ impl Row {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Entry {
     pub item: Item,
     pub revision: u64,
@@ -47,6 +47,15 @@ pub struct Entry {
     /// append (reply text, command output, plan text, file output, or the last
     /// reasoning summary part). A copy made at or after it lacks only the end.
     appending_since: u64,
+}
+
+/// Lossless serialized form of a transcript's heavy in-memory payload (entries,
+/// row order, and per-turn diff reviews) for disk-backed idle swapping.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct SwappedTranscript {
+    order: VecDeque<Row>,
+    entries: Vec<(ItemKey, Entry)>,
+    reviews: review::Reviews,
 }
 
 /// Whether `e` is a user message with exactly this text and these attachments.
@@ -167,6 +176,30 @@ impl ItemLog {
 }
 
 impl Transcript {
+    /// Move this transcript's heavy entries, row order, and diff reviews out of
+    /// memory while keeping all lightweight session metadata intact.
+    pub fn take_swappable(&mut self) -> Option<SwappedTranscript> {
+        if self.entries.is_empty() && self.reviews.is_empty() {
+            return None;
+        }
+        let order = std::mem::take(&mut self.order);
+        let entries = self.entries.drain().collect();
+        self.entries.shrink_to_fit();
+        let reviews = std::mem::take(&mut self.reviews);
+        Some(SwappedTranscript {
+            order,
+            entries,
+            reviews,
+        })
+    }
+
+    /// Restore a previously swapped transcript payload bit-for-bit.
+    pub fn restore_swapped(&mut self, swapped: SwappedTranscript) {
+        self.order = swapped.order;
+        self.entries = swapped.entries.into_iter().collect();
+        self.reviews = swapped.reviews;
+    }
+
     /// Copy the completed conversation history for a forked session, leaving
     /// turn-execution state (`active_turn`, `error`, `loading`) clean and marking
     /// the item log reshaped so subscribers receive the inherited timeline.

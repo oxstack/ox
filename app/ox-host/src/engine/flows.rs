@@ -765,6 +765,7 @@ impl Engine {
         if let Some(reason) = self.handoff_blocker(&src, &start.source) {
             fail!(reason);
         }
+        self.ensure_unswapped(&src, &start.source);
         let live = &self.running[&src];
         let Some(timeline) = live.state.transcripts.get(&start.source) else {
             fail!("The session's history is not loaded. Open it and try again.".into());
@@ -1255,6 +1256,7 @@ impl Engine {
 
     fn advance_read(&mut self, mut r: Reading, now: Instant) -> Step {
         let late = r.deadline <= now;
+        self.ensure_unswapped(&r.scope, &r.session);
         let Some(live) = self.running.get_mut(&r.scope) else {
             return Step::Answer(r.reply, Err("The source route closed.".into()));
         };

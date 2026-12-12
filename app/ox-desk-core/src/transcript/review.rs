@@ -26,6 +26,12 @@ fn fresh_stamp() -> u64 {
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+impl Reviews {
+    pub fn is_empty(&self) -> bool {
+        self.turns.is_empty()
+    }
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Step {
     pub text: String,

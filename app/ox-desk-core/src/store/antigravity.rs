@@ -76,6 +76,20 @@ enum EventKind {
 }
 
 impl Event {
+    pub fn thread_hint(&self) -> Option<String> {
+        match &self.0 {
+            EventKind::Tail { owner, .. } | EventKind::Older { owner, .. } => Some(owner.clone()),
+            EventKind::Pipe {
+                event: pipe::Event::Update(params) | pipe::Event::Permission { params, .. },
+                ..
+            } => params
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .map(|id| format!("{PREFIX}{id}")),
+            EventKind::Pipe { .. } => None,
+        }
+    }
+
     pub(crate) fn unblocks(&self) -> bool {
         !matches!(
             self.0,

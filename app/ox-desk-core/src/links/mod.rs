@@ -56,6 +56,56 @@ pub enum LinkEvent {
     },
 }
 
+impl LinkEvent {
+    /// Best-effort thread ID referenced by a runtime event, used to restore a
+    /// swapped idle transcript before the event mutates it.
+    pub fn thread_hint(&self) -> Option<String> {
+        match self {
+            Self::Title { key, .. } => Some(key.id.clone()),
+            Self::Claude(update) => Some(update.owner().to_owned()),
+            Self::Antigravity(event) => event.thread_hint(),
+            Self::OpenCode(event) => match event {
+                crate::store::opencode::Event::Snapshot { session, .. } => Some(session.id.clone()),
+                crate::store::opencode::Event::StreamText { thread, .. } => Some(thread.clone()),
+                _ => None,
+            },
+            Self::Frame(frame) => match frame {
+                Frame::Activity(activity) => Some(activity.thread.clone()),
+                Frame::Ask(ask) => ask.thread.clone(),
+                Frame::Unknown { params, .. } => params
+                    .get("threadId")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned),
+                _ => None,
+            },
+            Self::Host(_) | Self::SignInRequired | Self::Closed { .. } => None,
+        }
+    }
+}
+
+/// Non-blocking check for whether direct child `pid` has exited without reaping
+/// it (`WNOWAIT`), preserving its PID/PGID until process-group shutdown runs.
+#[cfg(unix)]
+pub(crate) fn child_exited_unreaped(pid: u32) -> bool {
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+        )
+    };
+    if rc != 0 {
+        return false;
+    }
+    #[cfg(target_vendor = "apple")]
+    let exited_pid = info.si_pid;
+    #[cfg(not(target_vendor = "apple"))]
+    let exited_pid = unsafe { info.si_pid() };
+    exited_pid == pid as libc::pid_t
+}
+
 /// Why a link closed, for the UI. A process that just ended its output says
 /// nothing on its own, so use what it printed on stderr instead, with the
 /// launcher's `ox:` prefix removed. A Codex below the floor then surfaces as

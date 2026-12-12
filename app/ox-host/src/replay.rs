@@ -1,6 +1,9 @@
 use crate::transport::Packet;
 use ox_desk_core::host_protocol::{Cursor, Scope, supports_route};
-use std::collections::VecDeque;
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
 
 /// Measured on a working host (2026-12-10): all scopes together published 577 KiB and
 /// 54 frames a minute, so this lasts about 14 minutes. A longer ring would rarely
@@ -9,13 +12,18 @@ use std::collections::VecDeque;
 /// snapshots carry only the transcript tail) within minutes.
 const RING_BYTES: usize = 8 * 1024 * 1024;
 const RING_FRAMES: usize = 4096;
+/// While idle, release old replay frames above `IDLE_SOFT_BYTES` after 5 minutes,
+/// and all frames older than 10 minutes, so 8 MiB is not pinned forever in RAM.
+const IDLE_SOFT_BYTES: usize = 512 * 1024;
+const IDLE_SOFT_AGE: Duration = Duration::from_secs(5 * 60);
+const IDLE_HARD_AGE: Duration = Duration::from_secs(10 * 60);
 
 pub(crate) struct Replay {
     pub(crate) cursor: Cursor,
     floor: u64,
     bytes: usize,
-    /// Sequence, scope and frame.
-    frames: VecDeque<(u64, Scope, Packet)>,
+    /// Sequence, timestamp, scope and frame.
+    frames: VecDeque<(u64, Instant, Scope, Packet)>,
 }
 impl Replay {
     pub(crate) fn new(seq: u64, epoch: String) -> Self {
@@ -27,13 +35,37 @@ impl Replay {
         }
     }
     pub(crate) fn append(&mut self, scope: Scope, packet: Packet) {
+        self.append_at(scope, packet, Instant::now());
+    }
+    pub(crate) fn append_at(&mut self, scope: Scope, packet: Packet, at: Instant) {
         self.bytes += packet.len();
-        self.frames.push_back((self.cursor.seq, scope, packet));
+        self.frames.push_back((self.cursor.seq, at, scope, packet));
         while self.bytes > RING_BYTES || self.frames.len() > RING_FRAMES {
-            let (seq, _, data) = self.frames.pop_front().expect("nonempty replay");
+            let (seq, _, _, data) = self.frames.pop_front().expect("nonempty replay");
             self.floor = seq;
             self.bytes -= data.len();
         }
+    }
+    /// Drop stale frames during idle maintenance so the ring does not hold
+    /// megabytes of old serialized deltas permanently in memory.
+    pub(crate) fn prune_idle(&mut self, now: Instant) -> usize {
+        let mut dropped = 0usize;
+        while let Some((_, at, _, _)) = self.frames.front() {
+            let age = now.saturating_duration_since(*at);
+            let expired =
+                age >= IDLE_HARD_AGE || (self.bytes > IDLE_SOFT_BYTES && age >= IDLE_SOFT_AGE);
+            if !expired {
+                break;
+            }
+            let (seq, _, _, data) = self.frames.pop_front().expect("nonempty replay");
+            self.floor = seq;
+            self.bytes -= data.len();
+            dropped += 1;
+        }
+        if self.frames.is_empty() && self.frames.capacity() > 64 {
+            self.frames.shrink_to_fit();
+        }
+        dropped
     }
     pub(crate) fn after<'a>(
         &'a self,
@@ -48,7 +80,7 @@ impl Replay {
             return None;
         }
         let seq = cursor.seq;
-        let wanted = move |(i, s, _): &&(u64, Scope, Packet)| {
+        let wanted = move |(i, _, s, _): &&(u64, Instant, Scope, Packet)| {
             *i > seq
                 && match scope {
                     Some(wanted) => wanted == s,
@@ -60,7 +92,7 @@ impl Replay {
             self.frames
                 .iter()
                 .filter(wanted)
-                .map(|frame| frame.2.clone()),
+                .map(|frame| frame.3.clone()),
         )
     }
 }
@@ -151,5 +183,39 @@ mod tests {
         };
         assert_eq!(markers(1), [2]);
         assert_eq!(markers(2), [1, 2]);
+    }
+
+    #[test]
+    fn prune_idle_expires_old_frames_and_advances_floor() {
+        let a = scope("/a");
+        let mut replay = Replay::new(0, "boot".into());
+        let start = replay.cursor.clone();
+        let t0 = Instant::now();
+        replay.cursor.seq += 1;
+        replay.append_at(a.clone(), vec![1; 600 * 1024].into(), t0);
+        replay.cursor.seq += 1;
+        replay.append_at(a.clone(), vec![2; 16].into(), t0 + Duration::from_secs(240));
+
+        // At +5m: first frame is 5m old and ring > 512 KiB -> pruned; second frame is 1m old -> kept.
+        assert_eq!(replay.prune_idle(t0 + Duration::from_secs(300)), 1);
+        assert!(replay.after(Some(&a), &start, 1).is_none());
+        assert_eq!(
+            replay
+                .after(
+                    Some(&a),
+                    &Cursor {
+                        epoch: "boot".into(),
+                        seq: 1
+                    },
+                    1
+                )
+                .unwrap()
+                .count(),
+            1
+        );
+
+        // At +15m: second frame is > 10m old -> pruned completely.
+        assert_eq!(replay.prune_idle(t0 + Duration::from_secs(900)), 1);
+        assert_eq!(replay.bytes, 0);
     }
 }

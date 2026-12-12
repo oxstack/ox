@@ -412,6 +412,60 @@ pub(crate) fn reapable(idle: Duration, timeout: Duration, busy: bool) -> bool {
 const OVERDUE_MAILBOX_BURST: u32 = 32;
 const REAP_EVERY: Duration = Duration::from_secs(60);
 
+/// Idle transcripts are swapped to disk after this long without thread activity
+/// so `ox-host` does not keep old histories and diffs resident in RAM.
+const SWAP_IDLE_AGE: Duration = Duration::from_secs(3 * 60);
+
+/// Ask glibc on Linux to return unused heap pages to the OS after reaping,
+/// swapping transcripts, or pruning caches.
+fn trim_allocator() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: libc::size_t) -> libc::c_int;
+        }
+        // SAFETY: `malloc_trim(0)` is thread-safe in glibc and releases free
+        // heap pages back to the kernel.
+        unsafe {
+            let _ = malloc_trim(0);
+        }
+    }
+}
+
+fn action_thread(action: &Action) -> Option<&str> {
+    match action {
+        Action::SelectThread(id)
+        | Action::GenerateTitle(id)
+        | Action::RenameThread(id, _)
+        | Action::ArchiveThread(id)
+        | Action::ForkThread(id)
+        | Action::LoadOlder(id)
+        | Action::ReadItems(id, _)
+        | Action::YoloGrant(id, _)
+        | Action::LinkedShellGrant(id, _)
+        | Action::InjectHandoff(id, _)
+        | Action::DismissError(id)
+        | Action::Stop(id)
+        | Action::SetAccess(id, _)
+        | Action::ResumeHere(id) => Some(id.as_str()),
+        Action::OpenCatalogRow(row) | Action::ConfirmAliasAndResume(row) => Some(row.id.as_str()),
+        Action::StartHandoff(start) => Some(start.source.as_str()),
+        Action::MoveSession(start) => Some(start.thread.as_str()),
+        Action::DraftEdit(id, _)
+        | Action::Mention(id, _)
+        | Action::ExecuteCommand(id)
+        | Action::NativeCommand(id, _)
+        | Action::PaletteCommand(id, _)
+        | Action::TerminalText(id, _)
+        | Action::SendImages(id, _, _)
+        | Action::SendText(id, _)
+        | Action::Submit(id)
+        | Action::ModelOptions(id, _)
+        | Action::Terminal(id) => id.as_deref(),
+        _ => None,
+    }
+}
+
 pub(crate) struct Engine {
     pub(crate) replacement: Option<PathBuf>,
     /// The gate an idle update reserves against web terminals. See [`terminal_gate`].
@@ -429,6 +483,7 @@ pub(crate) struct Engine {
     move_send: move_send::Outgoing,
     target_moves: target_moves::TargetMoves,
     replay: Replay,
+    swap: crate::swap::TranscriptSwap,
     tx: SyncSender<Message>,
     clients: BTreeMap<u64, ClientState>,
     running: HashMap<Scope, Live>,
@@ -601,6 +656,7 @@ impl Engine {
             move_send: move_send::Outgoing::default(),
             target_moves: target_moves::TargetMoves::default(),
             replay: Replay::new(seq, nonce()?),
+            swap: crate::swap::TranscriptSwap::open(dir),
             tx,
             clients: Default::default(),
             running: Default::default(),
@@ -1509,6 +1565,9 @@ impl Engine {
                         fail("Subscribe to the target scope before sending actions".into()),
                     );
                 }
+                if let Some(thread) = action_thread(&action).map(str::to_owned) {
+                    self.ensure_unswapped(&scope, &thread);
+                }
                 let action = match action {
                     Action::ReadItems(thread, before) if approval.is_none() => {
                         if let Some(changes) = self.read_items(&scope, &thread, before) {
@@ -2176,14 +2235,130 @@ impl Engine {
             }
         }
     }
+    /// Restore a previously disk-swapped thread transcript back into both
+    /// `live.state.transcripts` and `live.store.transcripts` on demand.
+    pub(super) fn ensure_unswapped(&mut self, scope: &Scope, thread: &str) {
+        if !self.swap.contains(scope, thread) {
+            return;
+        }
+        let Ok(Some(swapped)) = self.swap.swap_in(scope, thread) else {
+            return;
+        };
+        let Some(live) = self.running.get_mut(scope) else {
+            return;
+        };
+        if let Some(timeline) = live.state.transcripts.get_mut(thread) {
+            timeline.items = swapped.items;
+            if let Some(reviews) = swapped.reviews
+                && let Value::Object(detail) = &mut timeline.detail
+            {
+                detail.insert("reviews".into(), reviews);
+            }
+        }
+        if let Some(store_payload) = swapped.store {
+            live.store.restore_swapped_transcript(thread, store_payload);
+        }
+        live.tracker.touch(thread);
+    }
+
+    /// Move idle, non-busy thread transcripts in live scopes out to private
+    /// files under `<state_dir>/swap/` to release in-memory items and diffs.
+    fn swap_idle_transcripts(&mut self, now: Instant) -> usize {
+        let mut candidates: Vec<(Scope, String)> = Vec::new();
+        for (scope, live) in &self.running {
+            for (thread, timeline) in &live.state.transcripts {
+                if self.swap.contains(scope, thread) {
+                    continue;
+                }
+                let has_reviews = timeline
+                    .detail
+                    .get("reviews")
+                    .is_some_and(|v| !v.is_null() && v.as_object().is_none_or(|m| !m.is_empty()));
+                let has_store_data = live
+                    .store
+                    .transcript(thread)
+                    .is_some_and(|t| !t.is_empty() || !t.reviews.is_empty());
+                if timeline.items.is_empty() && !has_reviews && !has_store_data {
+                    continue;
+                }
+                if self.thread_busy(scope, thread) {
+                    continue;
+                }
+                // Keep a worker's transcript resident until its final answer is captured.
+                if let Some(entry) = self.workers.get(scope, thread)
+                    && entry.origin.relation == ox_desk_core::origin::Relation::Worker
+                    && !entry.marks.cancelled
+                    && entry.marks.last.is_none()
+                {
+                    continue;
+                }
+                let last = live
+                    .tracker
+                    .threads
+                    .get(thread)
+                    .map(|seen| seen.last)
+                    .unwrap_or(live.tracker.scope.last);
+                if now.saturating_duration_since(last) < SWAP_IDLE_AGE {
+                    continue;
+                }
+                candidates.push((scope.clone(), thread.clone()));
+            }
+        }
+        let mut swapped = 0usize;
+        for (scope, thread) in candidates {
+            let Some(live) = self.running.get_mut(&scope) else {
+                continue;
+            };
+            let Some(timeline) = live.state.transcripts.get_mut(&thread) else {
+                continue;
+            };
+            let tail_bytes = crate::swap::TranscriptSwap::timeline_tail_bytes(&thread, timeline);
+            let items = std::mem::take(&mut timeline.items);
+            let reviews = match &mut timeline.detail {
+                Value::Object(map) => map.get_mut("reviews").map(Value::take),
+                _ => None,
+            };
+            let store_payload = live.store.take_swappable_transcript(&thread);
+            match self.swap.swap_out(
+                &scope,
+                &thread,
+                tail_bytes,
+                crate::swap::SwappedThread {
+                    store: store_payload,
+                    items,
+                    reviews,
+                },
+            ) {
+                Ok(()) => {
+                    swapped += 1;
+                }
+                Err(restored) => {
+                    let (_, restored) = *restored;
+                    timeline.items = restored.items;
+                    if let Some(reviews) = restored.reviews
+                        && let Value::Object(map) = &mut timeline.detail
+                    {
+                        map.insert("reviews".into(), reviews);
+                    }
+                    if let Some(store_payload) = restored.store {
+                        live.store
+                            .restore_swapped_transcript(&thread, store_payload);
+                    }
+                }
+            }
+        }
+        swapped
+    }
+
     /// What one client asked for of a thread the host holds: its tail, or the page
     /// before the client's first item. The tail again when that item is gone.
     fn read_items(
-        &self,
+        &mut self,
         scope: &Scope,
         thread: &str,
         before: Option<(String, String)>,
     ) -> Option<Vec<Change>> {
+        self.ensure_unswapped(scope, thread);
         let state = self
             .running
             .get(scope)
@@ -2346,6 +2521,7 @@ impl Engine {
             .map(|bytes| bytes.len())
             .max()
             .unwrap_or(0)
+            .max(self.swap.max_tail_bytes(scope))
     }
     /// The snapshot a subscriber of `scope` (every scope when `None`) is sent, as
     /// `version` reads it.
@@ -2557,6 +2733,7 @@ impl Engine {
         let _ = store.drain(vec![], Instant::now());
         self.withdraw_activations(|r| &r.scope == scope, "The session host closed this route.")?;
         self.withdraw_shell_asks(|a| &a.scope == scope, "The session host closed this route.")?;
+        self.swap.remove_scope(scope);
         self.running.insert(
             scope.clone(),
             Live {
@@ -3113,6 +3290,16 @@ impl Engine {
         events: Vec<LinkEvent>,
         from_action: bool,
     ) -> io::Result<()> {
+        if self.swap.has_scope(scope) {
+            let wake: Vec<String> = events
+                .iter()
+                .filter_map(LinkEvent::thread_hint)
+                .filter(|thread| self.swap.contains(scope, thread))
+                .collect();
+            for thread in wake {
+                self.ensure_unswapped(scope, &thread);
+            }
+        }
         let live = self.running.get_mut(scope).expect("live scope");
         // A stock request ID may be cancelled and reused in one input batch.
         // Retire the old incarnation before considering the batch's resulting asks.
@@ -5123,6 +5310,7 @@ impl Engine {
         let live = self.running.get_mut(scope).expect("checked above");
         live.store.end_session(thread)?;
         live.tracker.threads.remove(thread);
+        self.swap.remove(scope, thread);
         self.drop_grant(scope, thread)?;
         if busy && let Some(entry) = self.workers.get_mut(scope, thread) {
             entry.marks.cancelled = true;
@@ -5236,6 +5424,7 @@ impl Engine {
         self.withdraw_activations(|r| &r.scope == scope, "The session host closed this route.")?;
         self.withdraw_shell_asks(|a| &a.scope == scope, "The session host closed this route.")?;
         let live = self.running.remove(scope).expect("checked above");
+        self.swap.remove_scope(scope);
         let mut recovered = SavedScope::from_state(&live.state).recover();
         self.ledger.data.worker_notices.apply_to(&mut recovered);
         forwarding::restore_roster(&self.ledger.data, &mut recovered);
@@ -5300,6 +5489,7 @@ impl Engine {
                 }
             }
         }
+        let had_reap = !due.is_empty() || !empty.is_empty();
         for (scope, thread) in due {
             if self.end_thread(&scope, &thread, false).is_ok() && self.running.contains_key(&scope)
             {
@@ -5309,6 +5499,12 @@ impl Engine {
         }
         for scope in empty {
             self.reap_empty(&scope)?;
+        }
+        let swapped = self.swap_idle_transcripts(now);
+        let pruned_files = crate::workspace_files::prune_expired();
+        let pruned_replay = self.replay.prune_idle(now);
+        if had_reap || swapped > 0 || pruned_files > 0 || pruned_replay > 0 {
+            trim_allocator();
         }
         self.expire_workers()
     }
@@ -17549,5 +17745,167 @@ for line in sys.stdin:
             )
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn idle_transcript_swaps_to_disk_and_restores_losslessly_on_read_items() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let project = root.path().join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+        let canonical = project.canonicalize().unwrap();
+        let scope = Scope {
+            project: canonical,
+            route: Route::CODEX_SUBSCRIPTION,
+        };
+        let config = RuntimeConfig {
+            ox: "/usr/bin/false".into(),
+            path: "/bin".into(),
+            desktop: root.path().join("desktop"),
+            home: None,
+            codex_home: None,
+            stock_clients: None,
+        };
+        let (tx, _rx) = std::sync::mpsc::sync_channel(16);
+        let mut engine = Engine::open(config, &state, tx).unwrap();
+        let link =
+            codex::Link::from_command(std::process::Command::new("/bin/cat"), |_| {}).unwrap();
+        let mut store = Store::open(
+            Profile {
+                project: scope.project.clone(),
+                route: scope.route.clone(),
+                provider: "openai".into(),
+            },
+            link,
+        )
+        .unwrap();
+        store.use_preferences_in(engine.config.desktop.clone());
+        let mut live_state = store.host_snapshot(&scope);
+        live_state.transcripts.insert(
+            "idle-thread".into(),
+            wire::Timeline {
+                items: vec![wire::TimelineItem {
+                    turn: "t1".into(),
+                    id: "m1".into(),
+                    role: "assistant".into(),
+                    text: "Large idle transcript payload".into(),
+                    revision: 2,
+                    detail: json!({"update": false}),
+                }],
+                detail: json!({
+                    "ready": true,
+                    "older": false,
+                    "reviews": {"turns": {"t1": {"plan_text": "saved plan"}}}
+                }),
+                ..Default::default()
+            },
+        );
+        let mut tracker = Tracker::new();
+        tracker.touch("idle-thread");
+        engine.running.insert(
+            scope.clone(),
+            Live {
+                state: live_state,
+                store,
+                launching: None,
+                fork_origin: None,
+                confirming: None,
+                opening: None,
+                awaiting_input: Default::default(),
+                terminal: None,
+                schema_started: true,
+                recovered: vec![],
+                inbox: Inbox::new(|| {}),
+                generation: 1,
+                tokens: HashMap::new(),
+                tracker,
+                held_handoff: None,
+            },
+        );
+
+        // Before SWAP_IDLE_AGE passes, nothing swaps.
+        assert_eq!(engine.swap_idle_transcripts(Instant::now()), 0);
+        assert!(!engine.swap.contains(&scope, "idle-thread"));
+
+        // Once idle past SWAP_IDLE_AGE, the heavy items and reviews swap to disk.
+        let future = Instant::now() + SWAP_IDLE_AGE + Duration::from_secs(1);
+        assert_eq!(engine.swap_idle_transcripts(future), 1);
+        assert!(engine.swap.contains(&scope, "idle-thread"));
+        assert!(
+            engine.running[&scope].state.transcripts["idle-thread"]
+                .items
+                .is_empty()
+        );
+        assert!(
+            engine.running[&scope].state.transcripts["idle-thread"].detail["reviews"].is_null()
+        );
+        // Replay-vs-snapshot sizing still accounts for the swapped thread's tail.
+        assert!(engine.largest_tail(&scope) > 0);
+
+        // Subscribing (Snapshot) does NOT wake the swapped thread.
+        let (peer, frames) = crate::transport::test_peer();
+        engine.clients.insert(
+            1,
+            ClientState {
+                update_lease: None,
+                peer,
+                version: None,
+                prepared: None,
+                subscription: None,
+                catalog: false,
+                watch_resources: false,
+                terminal: false,
+                surface: None,
+            },
+        );
+        let next = || serde_json::from_slice::<Server>(&frames.try_recv().unwrap()).unwrap();
+        engine
+            .request(
+                1,
+                Client::Hello {
+                    version: wire::VERSION,
+                },
+            )
+            .unwrap();
+        assert!(matches!(next(), Server::Hello { .. }));
+        engine
+            .request(
+                1,
+                Client::Subscribe {
+                    scope: Some(scope.clone()),
+                    after: None,
+                    terminal: false,
+                },
+            )
+            .unwrap();
+        assert!(matches!(next(), Server::Snapshot { .. }));
+        assert!(engine.swap.contains(&scope, "idle-thread"));
+
+        // ReadItems transparently swaps the thread back in with full items & reviews.
+        engine
+            .request(
+                1,
+                Client::Act {
+                    id: "read-swapped".into(),
+                    scope: scope.clone(),
+                    action: Action::ReadItems("idle-thread".into(), None),
+                    approval: None,
+                },
+            )
+            .unwrap();
+        assert!(!engine.swap.contains(&scope, "idle-thread"));
+        let Server::Delta { changes, .. } = next() else {
+            panic!("expected delta");
+        };
+        assert!(matches!(
+            changes.as_slice(),
+            [Change::Transcript { thread, timeline }]
+                if thread == "idle-thread"
+                    && timeline.items.len() == 1
+                    && timeline.items[0].text == "Large idle transcript payload"
+                    && timeline.detail["reviews"]["turns"]["t1"]["plan_text"] == "saved plan"
+        ));
+        assert!(matches!(next(), Server::Ack { id } if id == "read-swapped"));
     }
 }

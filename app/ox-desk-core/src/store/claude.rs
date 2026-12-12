@@ -126,6 +126,11 @@ pub struct Update {
     generation: u64,
     data: Data,
 }
+impl Update {
+    pub fn owner(&self) -> &str {
+        &self.owner
+    }
+}
 impl fmt::Debug for Update {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ClaudeUpdate")
