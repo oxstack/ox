@@ -632,6 +632,11 @@ impl Preferences {
                 p,
                 cx,
             ))
+            .child(super::layout::search_target(
+                p,
+                self.anchor_for(super::rail::SearchField::AllHosts),
+                self.overview_section(p, cx),
+            ))
             .child(self.host_behavior_section(p, b, idle_override, cx))
             .child(super::layout::section(p, "Weather on this desktop"))
             .child(self.preference_choices(
@@ -705,6 +710,157 @@ impl Preferences {
                         }
                     }),
             )
+    }
+
+    /// The sidebar's All hosts overview on this device.
+    fn overview_section(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+        use crate::app::overview::{self, Settings};
+        use gpui_component::switch::Switch;
+        let current = cx.default_global::<Settings>().clone();
+        let hosts = self
+            .workspace
+            .as_ref()
+            .and_then(WeakEntity::upgrade)
+            .map(|ws| ws.read(cx).overview_hosts(cx))
+            .unwrap_or_default();
+        // Each choice edits only its own field, applied to the choices as
+        // they are when it is pressed, not as they were drawn.
+        type Edit = std::rc::Rc<dyn Fn(&mut Settings)>;
+        let choices = |label: &'static str,
+                       options: Vec<(SharedString, bool, Edit)>,
+                       cx: &mut Context<Self>| {
+            let mut controls = div().flex().gap_1().flex_wrap();
+            for (caption, selected, edit) in options {
+                controls = controls.child(super::rail::segmented_button(
+                    p,
+                    SharedString::from(format!("overview:{label}:{caption}")),
+                    caption,
+                    selected,
+                    true,
+                    cx.listener(move |s, _, _, cx| {
+                        let edit = edit.clone();
+                        s.save_overview(move |settings| edit(settings), cx)
+                    }),
+                ));
+            }
+            super::layout::field(p, label, controls)
+        };
+        let scope = choices(
+            "Sidebar",
+            [("This host", false), ("All hosts", true)]
+                .into_iter()
+                .map(|(caption, all_hosts)| {
+                    let edit: Edit = std::rc::Rc::new(move |settings: &mut Settings| {
+                        settings.all_hosts = all_hosts
+                    });
+                    (caption.into(), current.all_hosts == all_hosts, edit)
+                })
+                .collect(),
+            cx,
+        );
+        let window = choices(
+            "Recent threads from the last",
+            overview::idle_windows()
+                .map(|(secs, caption)| {
+                    let edit: Edit = std::rc::Rc::new(move |settings: &mut Settings| {
+                        settings.limits.idle_window_secs = secs
+                    });
+                    (
+                        caption.into(),
+                        current.limits.idle_window_secs == secs,
+                        edit,
+                    )
+                })
+                .collect(),
+            cx,
+        );
+        let rows = choices(
+            "Recent threads per host",
+            overview::idle_rows()
+                .map(|(rows, caption)| {
+                    let edit: Edit = std::rc::Rc::new(move |settings: &mut Settings| {
+                        settings.limits.idle_per_host = rows
+                    });
+                    (caption.into(), current.limits.idle_per_host == rows, edit)
+                })
+                .collect(),
+            cx,
+        );
+        let mut included = div().flex().flex_col().gap_2();
+        for (host, name) in hosts {
+            let key = overview::key(&host).to_owned();
+            included = included.child(
+                Switch::new(SharedString::from(format!("overview-host:{key}")))
+                    .label(name)
+                    .checked(current.includes(&host))
+                    .color(rgb(p.accent))
+                    .on_change(cx.listener(move |s, checked: &bool, _, cx| {
+                        let (key, checked) = (key.clone(), *checked);
+                        s.save_overview(
+                            move |settings| {
+                                if checked {
+                                    settings.excluded.remove(&key);
+                                } else {
+                                    settings.excluded.insert(key);
+                                }
+                            },
+                            cx,
+                        )
+                    })),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(super::layout::section(p, "All hosts overview"))
+            .child(
+                div()
+                    .text_size(p.text(Step::Meta))
+                    .text_color(rgb(p.muted))
+                    .child(format!(
+                        "On this device, the sidebar can list what needs you, what is live and recent threads from every paired host. {}.",
+                        current.summary()
+                    )),
+            )
+            .child(scope)
+            .child(super::layout::field(p, "Hosts included", included))
+            .child(window)
+            .child(rows)
+    }
+
+    fn save_overview(
+        &mut self,
+        edit: impl FnOnce(&mut crate::app::overview::Settings) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.overview_save_seq = self.overview_save_seq.wrapping_add(1);
+        let seq = self.overview_save_seq;
+        self.saved = false;
+        cx.notify();
+        let write = crate::app::overview::change(cx, edit);
+        cx.spawn(async move |this, cx| {
+            let result = write.await;
+            let _ = this.update(cx, |s, cx| {
+                if s.overview_save_seq != seq {
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        s.message.clear();
+                        s.error = false;
+                        s.saved = true;
+                    }
+                    Err(e) => s.report_local_error(
+                        format!("Could not save the All hosts overview: {e}"),
+                        "Desktop → Settings → Appearance & input → All hosts overview",
+                        cx,
+                    ),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn host_behavior_section(

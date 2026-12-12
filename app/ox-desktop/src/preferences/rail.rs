@@ -150,7 +150,7 @@ pub(super) const RAIL_GROUPS: &[(&str, &[RailEntry])] = &[
             rail(
                 Page::Behavior,
                 "Appearance & input",
-                "appearance theme text size input weather idle timeout updates titles motion animation font ceiling enter terminal option alt multiline paste",
+                "appearance theme text size input weather idle timeout updates titles motion animation font ceiling enter terminal option alt multiline paste all hosts overview sidebar scope recent window rows",
             ),
             rail(Page::Notifications, "Notifications", "notifications alerts"),
             rail(Page::NewThreads, "New threads", "new threads default route"),
@@ -188,14 +188,16 @@ pub(super) enum SearchField {
     PairPhone,
     Startup,
     DefaultRoute,
+    AllHosts,
 }
 
 impl SearchField {
-    pub(super) const ALL: [Self; 4] = [
+    pub(super) const ALL: [Self; 5] = [
         Self::Font,
         Self::PairPhone,
         Self::Startup,
         Self::DefaultRoute,
+        Self::AllHosts,
     ];
 
     pub(super) fn label(self) -> &'static str {
@@ -204,6 +206,7 @@ impl SearchField {
             Self::PairPhone => "Pair a device",
             Self::Startup => "Start at login",
             Self::DefaultRoute => "Default model",
+            Self::AllHosts => "All hosts overview",
         }
     }
 
@@ -213,6 +216,7 @@ impl SearchField {
             Self::PairPhone => Page::Remote,
             Self::Startup => Page::Hosts,
             Self::DefaultRoute => Page::NewThreads,
+            Self::AllHosts => Page::Behavior,
         }
     }
 
@@ -222,6 +226,7 @@ impl SearchField {
             Self::PairPhone => "pair phone device scan qr code",
             Self::Startup => "start at login background host launch boot automatically",
             Self::DefaultRoute => "default model route new thread",
+            Self::AllHosts => "all hosts overview sidebar scope recent idle window rows",
         };
         !filter.trim().is_empty()
             && filter
@@ -364,6 +369,8 @@ mod tests {
             ("pair phone", SearchField::PairPhone, Page::Remote),
             ("start at login", SearchField::Startup, Page::Hosts),
             ("default model", SearchField::DefaultRoute, Page::NewThreads),
+            ("all hosts", SearchField::AllHosts, Page::Behavior),
+            ("recent rows", SearchField::AllHosts, Page::Behavior),
         ] {
             assert_eq!(
                 SearchField::ALL

@@ -161,6 +161,9 @@ pub struct Preferences {
     confirm_worktree_seq: u64,
     notifications_persisted: Option<crate::app::notifications::Settings>,
     notifications_save_seq: u64,
+    /// The workspace whose hosts the All hosts overview lists.
+    workspace: Option<WeakEntity<crate::app::Workspace>>,
+    overview_save_seq: u64,
 }
 
 impl Preferences {
@@ -193,6 +196,7 @@ impl Preferences {
         focus.focus(window, cx);
         let window_id = window.window_handle().window_id();
         let weak = cx.weak_entity();
+        let owner = workspace.clone();
         let key_interceptor = cx.intercept_keystrokes(move |event, window, cx| {
             if window.window_handle().window_id() != window_id
                 || window.default_prevented()
@@ -271,6 +275,8 @@ impl Preferences {
             confirm_worktree_seq: 0,
             notifications_persisted: None,
             notifications_save_seq: 0,
+            workspace: owner,
+            overview_save_seq: 0,
         };
         let load_confirm =
             cx.background_spawn(async { crate::workspace_state::confirm_worktree_removal() });

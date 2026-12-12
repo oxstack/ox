@@ -8,6 +8,8 @@ use crate::{
     sidebar_state::{SidebarState, ThreadMetaKey},
 };
 use gpui::{prelude::FluentBuilder, *};
+
+pub(crate) mod overview;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     io,
@@ -36,6 +38,12 @@ enum Action {
     Session(Destination),
     Message,
     Detached,
+    /// A heading of the All hosts overview: a band or a host.
+    Band,
+    /// The collapsed workers of a lead in the All hosts overview.
+    Workers(Destination, bool),
+    /// A host's ordinary Home, from the end of its overview group.
+    HostHome,
 }
 pub(crate) struct TreeRow {
     host: Option<String>,
@@ -50,6 +58,8 @@ pub(crate) struct TreeRow {
     enabled: bool,
     new_project: Option<crate::app::projects::TreeStart>,
     depth: usize,
+    /// A short trailing state or time, in its colour.
+    badge: Option<(String, u32)>,
 }
 
 fn project_name(path: &Path) -> String {
@@ -167,6 +177,7 @@ impl Workspace {
                 enabled: true,
                 new_project: None,
                 depth: 0,
+                badge: None,
             });
             if !open {
                 continue;
@@ -429,6 +440,7 @@ fn peer_projects(entry: &Entity<Inventory>, options: ProjectRows<'_>, cx: &App) 
             enabled: inv.online,
             new_project: None,
             depth: node.depth.saturating_sub(usize::from(detached)),
+            badge: None,
         }
     };
     let mut names = HashMap::new();
@@ -539,6 +551,7 @@ fn peer_projects(entry: &Entity<Inventory>, options: ProjectRows<'_>, cx: &App) 
             enabled: true,
             new_project,
             depth: 0,
+            badge: None,
         });
         if open {
             output.extend(sessions.into_iter().map(|node| session_row(node, false)));
@@ -558,6 +571,7 @@ fn peer_projects(entry: &Entity<Inventory>, options: ProjectRows<'_>, cx: &App) 
             enabled: false,
             new_project: None,
             depth: 0,
+            badge: None,
         });
         output.extend(detached.into_iter().map(|node| session_row(node, true)));
     }
@@ -575,6 +589,7 @@ fn peer_projects(entry: &Entity<Inventory>, options: ProjectRows<'_>, cx: &App) 
             enabled: false,
             new_project: None,
             depth: 0,
+            badge: None,
         });
     }
     output
@@ -597,6 +612,15 @@ impl TreeRow {
             Action::Session(t) => format!("tree-thread-{reg:?}-{:?}-{:?}", t.scope, t.thread),
             Action::Message => format!("tree-empty-{reg:?}"),
             Action::Detached => format!("tree-detached-{reg:?}"),
+            Action::Band if self.registration == overview::band() => "overview-needs-you".into(),
+            Action::Band => format!("overview-host-{reg:?}"),
+            Action::Workers(lead, _) => {
+                format!(
+                    "overview-workers-{reg:?}-{:?}-{:?}",
+                    lead.scope, lead.thread
+                )
+            }
+            Action::HostHome => format!("overview-home-{reg:?}"),
         }
     }
     pub(crate) fn render(
@@ -614,12 +638,51 @@ impl TreeRow {
         let (indent, arrow) = match &self.action {
             Action::Host(open) => (0., Some(*open)),
             Action::Project(_, open) => (8., Some(*open)),
+            Action::Band => (0., None),
+            // Overview rows share the reading edge of the Home rows.
+            Action::Workers(_, open) => (4. + 12. * self.depth.min(8) as f32, Some(*open)),
+            Action::HostHome => (4., None),
+            Action::Session(_) if self.badge.is_some() => {
+                (4. + 12. * self.depth.min(8) as f32, None)
+            }
             _ => (19. + 10. * self.depth.min(8) as f32, None),
+        };
+        // Overview sessions read at the size of the Home rows.
+        let title_size = if self.badge.is_some() {
+            Step::Ui
+        } else {
+            Step::Meta
         };
         let id = self.id();
         let action = self.action.clone();
+        let from_overview = nav.overview;
         let mut line = kit::row().w_full().min_w_0().gap_1().pl(px(indent));
-        if let Some(open) = arrow {
+        if matches!(self.action, Action::Band) {
+            // The same keyline as the navigator's section headings.
+            line = line
+                .gap(px(kit::SPACE_S))
+                .child(div().flex_shrink_0().w(px(10.)).h(px(2.)).bg(rgb(p.accent)))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .max_w(width * 0.7)
+                        .truncate()
+                        .text_size(p.text(Step::Meta))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(p.muted))
+                        .child(self.title.to_uppercase()),
+                )
+                .child(div().min_w_0().flex_1().h(px(1.)).bg(rgb(p.line)))
+                .when_some(self.badge.clone(), |line, (badge, color)| {
+                    line.child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(p.text(Step::Label))
+                            .text_color(rgb(color))
+                            .child(badge),
+                    )
+                });
+        } else if let Some(open) = arrow {
             line = line.child(div().text_size(p.text(Step::Label)).child(if open {
                 "▾"
             } else {
@@ -635,27 +698,40 @@ impl TreeRow {
                     .bg(rgb(color)),
             );
         }
-        line = line.child(
-            kit::col()
-                .min_w_0()
-                .flex_1()
-                .child(
-                    div()
-                        .truncate()
-                        .text_size(p.text(Step::Meta))
-                        .text_color(rgb(if self.muted { p.muted } else { p.fg }))
-                        .child(self.title.clone()),
-                )
-                .when(!self.detail.is_empty(), |col| {
-                    col.child(
+        if !matches!(self.action, Action::Band) {
+            line = line.child(
+                kit::col()
+                    .min_w_0()
+                    .flex_1()
+                    .child(
                         div()
                             .truncate()
-                            .text_size(p.text(Step::Label))
-                            .text_color(rgb(p.muted))
-                            .child(self.detail.clone()),
+                            .text_size(p.text(title_size))
+                            .line_height(p.text(title_size))
+                            .text_color(rgb(if self.muted { p.muted } else { p.fg }))
+                            .child(self.title.clone()),
                     )
-                }),
-        );
+                    .when(!self.detail.is_empty(), |col| {
+                        col.child(
+                            div()
+                                .truncate()
+                                .text_size(p.text(Step::Label))
+                                .text_color(rgb(p.muted))
+                                .child(self.detail.clone()),
+                        )
+                    }),
+            );
+            if let Some((badge, color)) = self.badge.clone() {
+                line = line.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(p.text(Step::Label))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(color))
+                        .child(badge),
+                );
+            }
+        }
         if let Some(policy) = self.policy {
             line = line.child(
                 div()
@@ -675,6 +751,11 @@ impl TreeRow {
                 if *open { "expanded" } else { "collapsed" },
                 self.tooltip
             ),
+            Action::Workers(_, open) => format!(
+                "{} · {}",
+                self.title,
+                if *open { "expanded" } else { "collapsed" }
+            ),
             Action::Session(_) if !self.enabled => format!("{} · Offline", self.tooltip),
             _ => self.tooltip.clone(),
         };
@@ -690,6 +771,23 @@ impl TreeRow {
             self.enabled,
             move |_, w, cx| {
                 let _ = ws.update(cx, |s, cx| {
+                    match &action {
+                        Action::Band => return,
+                        Action::Workers(lead, open) => {
+                            if *open {
+                                s.overview_open.remove(lead);
+                            } else {
+                                s.overview_open.insert(lead.clone());
+                            }
+                            s.fleet_changed(cx);
+                            return;
+                        }
+                        Action::HostHome => {
+                            s.show_host_home(&host, reg, w, cx);
+                            return;
+                        }
+                        _ => {}
+                    }
                     let Some(entry) = s
                         .inventory
                         .get(&host)
@@ -708,11 +806,19 @@ impl TreeRow {
                         Action::Project(group, open) => {
                             s.tree.projects.insert((reg, group.clone()), !*open);
                         }
+                        Action::Session(target) if from_overview => {
+                            s.open_overview_row(target, w, cx);
+                            return;
+                        }
                         Action::Session(target) => {
                             s.open_destination(target, w, cx);
                             return;
                         }
-                        Action::Message | Action::Detached => return,
+                        Action::Message
+                        | Action::Detached
+                        | Action::Band
+                        | Action::Workers(..)
+                        | Action::HostHome => return,
                     }
                     s.fleet_changed(cx);
                 });
@@ -771,6 +877,11 @@ impl TreeRow {
                         .scroll_to_item(keys.ids.len(), ScrollStrategy::Nearest);
                     focus.focus(w, cx);
                 }
+                if event.keystroke.key == "/"
+                    && let Some(filter) = &keys.filter
+                {
+                    filter.focus(w, cx);
+                }
                 if matches!(
                     event.keystroke.key.as_str(),
                     "up" | "down" | "j" | "k" | "end" | "p" | "u" | "c" | "r" | "f2" | "/"
@@ -807,6 +918,7 @@ mod tests {
             enabled: true,
             new_project: None,
             depth: 0,
+            badge: None,
         };
         let ids: Vec<_> = [
             Group::Folder("/w/ox".into()),
@@ -830,6 +942,10 @@ pub(crate) struct Keyboard {
     scroll: UniformListScrollHandle,
     focus: FocusHandle,
     native_focus: Option<FocusHandle>,
+    /// The search field `/` focuses from a row, when the rows have one.
+    pub(crate) filter: Option<FocusHandle>,
+    /// The rows are the All hosts overview's.
+    pub(crate) overview: bool,
 }
 impl Keyboard {
     pub(crate) fn new(
@@ -843,6 +959,8 @@ impl Keyboard {
             scroll,
             focus,
             native_focus,
+            filter: None,
+            overview: false,
         }
     }
     fn next(&self, index: usize, key: &str) -> Option<usize> {
@@ -916,6 +1034,8 @@ pub(crate) struct Tree {
     pub filter: String,
     pub rows: Vec<TreeRow>,
     pub native: bool,
+    /// The rows are the All hosts overview.
+    pub overview: bool,
 }
 impl Default for Tree {
     fn default() -> Self {
@@ -926,6 +1046,7 @@ impl Default for Tree {
             filter: String::new(),
             rows: Vec::new(),
             native: true,
+            overview: false,
         }
     }
 }

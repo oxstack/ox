@@ -147,7 +147,7 @@ fn day_label(day: Option<chrono::NaiveDate>, today: chrono::NaiveDate) -> String
     }
 }
 
-fn age(now: i64, timestamp: i64) -> String {
+pub(crate) fn age(now: i64, timestamp: i64) -> String {
     if timestamp <= 0 {
         return String::new();
     }
@@ -984,6 +984,21 @@ impl Host {
         }
     }
 
+    /// The search field the sidebar shows: the All hosts overview's own field
+    /// in that scope, else this host's.
+    pub(crate) fn visible_filter(&self, cx: &App) -> Entity<gpui_component::input::InputState> {
+        self.navigator
+            .project
+            .is_none()
+            .then(|| self.workspace.as_ref().and_then(WeakEntity::upgrade))
+            .flatten()
+            .filter(|ws| ws.read(cx).overview_shown(cx))
+            .map_or_else(
+                || self.filter.clone(),
+                |ws| ws.read(cx).overview_filter.clone(),
+            )
+    }
+
     fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.compact(window) {
             if self.drawer_open {
@@ -991,7 +1006,7 @@ impl Host {
             } else {
                 self.before_drawer = window.focused(cx);
                 self.drawer_open = true;
-                let filter = self.filter.read(cx).focus_handle(cx);
+                let filter = self.visible_filter(cx).read(cx).focus_handle(cx);
                 window.on_next_frame(move |w, cx| w.focus(&filter, cx));
             }
         } else {
@@ -1326,7 +1341,10 @@ impl Host {
             window,
             |s, _, _: &super::workbench::FocusSearch, window, cx| {
                 s.reveal_sidebar(window, cx);
-                s.filter.read(cx).focus_handle(cx).focus(window, cx);
+                s.visible_filter(cx)
+                    .read(cx)
+                    .focus_handle(cx)
+                    .focus(window, cx);
             },
         )
         .detach();
@@ -2448,7 +2466,7 @@ impl Host {
                     return;
                 }
                 "/" => {
-                    let focus = self.filter.read(cx).focus_handle(cx);
+                    let focus = self.visible_filter(cx).read(cx).focus_handle(cx);
                     window.focus(&focus, cx);
                     cx.stop_propagation();
                     return;
@@ -4226,13 +4244,62 @@ impl Host {
             eprintln!("desk-stats {}", self.snapshot(window, cx));
         }
         self.index_catalog(cx);
-        if self.navigator.fleet
+        let workspace = self.workspace.as_ref().and_then(WeakEntity::upgrade);
+        let overview = self.navigator.project.is_none()
+            && workspace
+                .as_ref()
+                .is_some_and(|ws| ws.read(cx).overview_shown(cx));
+        if overview
+            && !self.fleet_tree.overview
+            && let Some(ws) = &workspace
+        {
+            ws.update(cx, |ws, cx| ws.load_overview_history(cx));
+        }
+        if overview && let Some(ws) = &workspace {
+            ws.update(cx, |ws, cx| {
+                ws.load_new_overview_history(cx);
+                ws.run_overview_clock(cx);
+            });
+        }
+        if overview && let Some(ws) = &workspace {
+            let ws = ws.read(cx);
+            let filter = ws.overview_filter.read(cx).value();
+            if !self.fleet_tree.overview
+                || self.fleet_tree.palette != Some(p)
+                || self.fleet_tree.revision != ws.navigation_revision()
+                || self.fleet_tree.filter != filter.as_str()
+            {
+                let active = self.link.remote().map(|h| h.id.clone());
+                let rows = ws.overview_rows(Some((&active, &self.sidebar)), cx);
+                let mut keyboard = crate::app::fleet::tree::Keyboard::new(
+                    &rows,
+                    ws.overview_scroll.clone(),
+                    ws.tree_focus.clone(),
+                    None,
+                );
+                keyboard.filter = Some(ws.overview_filter.read(cx).focus_handle(cx));
+                keyboard.overview = true;
+                if let Some(owner) = self.workspace.clone() {
+                    keyboard.recover(ws.tree_cursor.as_deref(), owner, None, window);
+                }
+                self.fleet_tree = crate::app::fleet::tree::Tree {
+                    keyboard: Some(keyboard),
+                    palette: Some(p),
+                    revision: ws.navigation_revision(),
+                    filter: filter.to_string(),
+                    rows,
+                    native: false,
+                    overview: true,
+                };
+            }
+        } else if self.navigator.fleet
             && self.navigator.project.is_none()
-            && let Some(ws) = self.workspace.as_ref().and_then(WeakEntity::upgrade)
+            && let Some(ws) = &workspace
         {
             let ws = ws.read(cx);
             let filter = self.filter.read(cx).value();
-            if self.fleet_tree.palette != Some(p)
+            if self.fleet_tree.overview
+                || self.fleet_tree.palette != Some(p)
                 || self.fleet_tree.revision != ws.navigation_revision()
                 || self.fleet_tree.filter != filter.as_str()
             {
@@ -4276,12 +4343,21 @@ impl Host {
                     filter: filter.to_string(),
                     rows,
                     native,
+                    overview: false,
                 };
             }
         }
-        if self.navigator.project.is_some() || !self.navigator.fleet {
+        if self.navigator.project.is_some() || !(self.navigator.fleet || overview) {
             self.fleet_tree = Default::default();
         }
+        let overview_filter = workspace
+            .as_ref()
+            .filter(|_| overview)
+            .map(|ws| ws.read(cx).overview_filter.clone());
+        let overview_scroll = workspace
+            .as_ref()
+            .filter(|_| overview)
+            .map(|ws| ws.read(cx).overview_scroll.clone());
         let compact = self.compact(window);
         if !compact {
             self.close_drawer(window, cx);
@@ -4371,7 +4447,9 @@ impl Host {
                 .store
                 .as_ref()
                 .is_some_and(|store| matches!(store.state(), Connection::Closed(_)));
-        let filtering = {
+        let filtering = if let Some(filter) = &overview_filter {
+            !filter.read(cx).value().trim().is_empty()
+        } else {
             let value = self.filter.read(cx).value().to_lowercase();
             let (status, text) = discovery::split_status_filter(&value);
             status.is_some() || !text.trim().is_empty()
@@ -4563,7 +4641,10 @@ impl Host {
                 div().pt(px(SPACE_S)).px(gutter).child(
                     crate::platform::layout_probe::mark_element(
                         div().child(
-                            gpui_component::input::Input::new(&self.filter).prefix(
+                            gpui_component::input::Input::new(
+                                overview_filter.as_ref().unwrap_or(&self.filter),
+                            )
+                            .prefix(
                                 gpui_component::Icon::new(gpui_component::IconName::Search)
                                     .size(px(14.))
                                     .text_color(rgb(p.quiet())),
@@ -4575,19 +4656,20 @@ impl Host {
                     ),
                 ),
             )
-            .children(self.defined_notice(p, gutter, cx))
-            .child(
-                row()
-                    .px(gutter)
-                    .pt(px(SPACE_XS))
-                    .flex_wrap()
-                    .justify_between()
-                    .when(self.navigator.project.is_none(), |row| {
-                        row.child(self.grouping_control(p, cx))
-                    })
-                    .child(self.filter_control(p, cx)),
-            )
-            .when(offline, |sidebar| {
+            .when(!overview, |sidebar| {
+                sidebar.children(self.defined_notice(p, gutter, cx)).child(
+                    row()
+                        .px(gutter)
+                        .pt(px(SPACE_XS))
+                        .flex_wrap()
+                        .justify_between()
+                        .when(self.navigator.project.is_none(), |row| {
+                            row.child(self.grouping_control(p, cx))
+                        })
+                        .child(self.filter_control(p, cx)),
+                )
+            })
+            .when(offline && !overview, |sidebar| {
                 sidebar.child(div().px(gutter).child(small(
                     p,
                     if count > 0 {
@@ -4713,8 +4795,16 @@ impl Host {
                                     "Reset filters",
                                     false,
                                     true,
-                                    cx.listener(|s, _, window, cx| {
-                                        let filter = s.filter.clone();
+                                    cx.listener(move |s, _, window, cx| {
+                                        let filter = if overview {
+                                            s.workspace
+                                                .as_ref()
+                                                .and_then(WeakEntity::upgrade)
+                                                .map(|ws| ws.read(cx).overview_filter.clone())
+                                        } else {
+                                            None
+                                        }
+                                        .unwrap_or_else(|| s.filter.clone());
                                         filter.update(cx, |field, cx| {
                                             field.set_value("", window, cx)
                                         });
@@ -4725,7 +4815,9 @@ impl Host {
                     .when(count == 0 && !filtering, |d| {
                         d.child(div().px(gutter).py(px(SPACE_M)).child(small(
                             p,
-                            if self.discovery.pending > 0 {
+                            if overview {
+                                "No hosts are included in All hosts. Choose them in Settings → Appearance & input."
+                            } else if self.discovery.pending > 0 {
                                 "Loading sessions…"
                             } else if self.navigator.project.is_some() {
                                 "No sessions in this project yet."
@@ -4737,7 +4829,9 @@ impl Host {
                     .when(count > 0, |d| {
                         d.child(
                             uniform_list(
-                                if self.navigator.project.is_some() {
+                                if overview {
+                                    "overview-threads"
+                                } else if self.navigator.project.is_some() {
                                     "hub-threads"
                                 } else {
                                     "project-threads"
@@ -4750,7 +4844,7 @@ impl Host {
                                     .unwrap_or_default()
                                 }),
                             )
-                            .track_scroll(&self.list_scroll)
+                            .track_scroll(overview_scroll.as_ref().unwrap_or(&self.list_scroll))
                             .flex_1()
                             .min_h_0(),
                         )
