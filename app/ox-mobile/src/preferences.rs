@@ -922,7 +922,7 @@ mod tests {
         super::save_enter_key(EnterKey::Send).unwrap();
         assert_eq!(super::load_enter_key(), EnterKey::NewLine);
         let mut all_hosts = crate::all_hosts::Preferences::default();
-        all_hosts.scope = crate::all_hosts::ScopeChoice::All;
+        all_hosts.set_scope(crate::all_hosts::ScopeChoice::All);
         super::save_all_hosts(&all_hosts).unwrap();
         assert_eq!(
             super::load_all_hosts(),

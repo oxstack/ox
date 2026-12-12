@@ -447,6 +447,21 @@ impl Catalog {
         matches!(self.state, State::UpdateHost)
     }
 
+    /// Projects whose draft waits for an approval, while the list is ready.
+    pub(crate) fn draft_waiting_count(&self) -> usize {
+        if self.is_ready() {
+            self.live.draft_waiting.len()
+        } else {
+            0
+        }
+    }
+
+    /// The ready list, taken just before `stop` forgets it, so the All hosts
+    /// overview can keep showing the host the phone is switching away from.
+    pub(crate) fn take_live(&mut self) -> Option<LiveSessions> {
+        self.is_ready().then(|| std::mem::take(&mut self.live))
+    }
+
     /// Start a fresh watch, replacing any earlier one. The token makes every
     /// completion from the earlier watch stale.
     pub(crate) fn start(

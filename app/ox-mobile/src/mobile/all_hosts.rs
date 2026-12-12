@@ -18,7 +18,6 @@ use crate::{
     catalog,
     defined_projects::{self as defined, Recent},
     launch_cache::LaunchCache,
-    live_sessions::LiveSessions,
     preferences,
     session_tree::FoldState,
     settings_ui,
@@ -30,7 +29,7 @@ use gpui::{
 };
 use gpui_component::{ActiveTheme as _, Disableable as _, button::ButtonVariants as _};
 use ox_desk_core::{
-    host_protocol::{Project, Scope, SessionView},
+    host_protocol::{Project, Scope},
     live_catalog::ActivityCounts,
     overview::{IDLE_ROWS, IDLE_WINDOWS},
 };
@@ -55,6 +54,10 @@ pub(super) struct Overview {
     built: Option<Built>,
     list: ScrollRows<RowKey>,
     hosts_read: Option<Task<()>>,
+    /// Whether the paired host list has been read since launch. Until it
+    /// has, a saved All hosts scope shows the overview rather than one
+    /// host's Home that would be replaced a moment later.
+    hosts_known: bool,
     /// The simulator fixture: nothing is read or watched.
     fixture: bool,
 }
@@ -71,6 +74,7 @@ impl Default for Overview {
             built: None,
             list: ScrollRows::new(None),
             hosts_read: None,
+            hosts_known: false,
             fixture: false,
         }
     }
@@ -100,11 +104,8 @@ struct BuildKey {
 struct Feed {
     generation: u64,
     connection: Option<Connection>,
-    /// The host's list, once its snapshot arrived on the running watch.
-    live: Option<LiveSessions>,
-    /// What was saved for it, and when (epoch ms): Home's copy from the last
-    /// visit, or what this overview last saw live.
-    saved: Option<(i64, Vec<(Scope, SessionView)>)>,
+    /// Its list: live, the last one seen live, or a saved copy.
+    sessions: pure::HostSessions,
     /// The saved copy's project names, for the rows' subtitles.
     projects: Vec<Project>,
     saved_read: bool,
@@ -114,25 +115,11 @@ struct Feed {
 }
 
 impl Feed {
-    /// Stop following the host. What it showed live stays as a saved copy,
-    /// without its running or waiting state.
+    /// Stop following the host. What it showed live stays, with its state,
+    /// until the next snapshot replaces it.
     fn pause(&mut self, now_ms: i64) {
         self.task = None;
-        if let Some(live) = self.live.take() {
-            let mut rows = live.rows();
-            let mut seen: std::collections::HashSet<(Scope, String)> = rows
-                .iter()
-                .map(|(scope, row)| (scope.clone(), row.id.clone()))
-                .collect();
-            if let Some((_, older)) = self.saved.take() {
-                rows.extend(
-                    older
-                        .into_iter()
-                        .filter(|(scope, row)| seen.insert((scope.clone(), row.id.clone()))),
-                );
-            }
-            self.saved = Some((now_ms, rows));
-        }
+        self.sessions.pause(now_ms);
         self.connection = None;
     }
 }
@@ -155,12 +142,25 @@ impl Mobile {
 
     /// Whether Home offers the scope control: two or more paired hosts.
     pub(super) fn all_hosts_offered(&self) -> bool {
-        pure::offered(self.openable_hosts())
+        pure::scope_offered(self.overview.prefs.scope(), self.known_hosts())
+    }
+
+    /// How many paired hosts can be opened, once the list has been read.
+    fn known_hosts(&self) -> Option<usize> {
+        self.overview.hosts_known.then(|| self.openable_hosts())
+    }
+
+    /// The paired host list was read, here or by the Hosts tab.
+    pub(super) fn overview_hosts_read(&mut self) {
+        if !self.overview.hosts_known {
+            self.overview.hosts_known = true;
+            self.overview.revision += 1;
+        }
     }
 
     /// Whether Home shows the All hosts overview instead of the host's Home.
     pub(super) fn all_hosts_selected(&self) -> bool {
-        self.overview.prefs.scope == ScopeChoice::All && self.all_hosts_offered()
+        pure::shows_overview(self.overview.prefs.scope(), self.known_hosts())
     }
 
     fn save_all_hosts_preferences(&mut self) {
@@ -178,10 +178,10 @@ impl Mobile {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.overview.prefs.scope == scope {
+        if self.overview.prefs.scope() == scope {
             return;
         }
-        self.overview.prefs.scope = scope;
+        self.overview.prefs.set_scope(scope);
         self.save_all_hosts_preferences();
         self.overview.revision += 1;
         self.overview.list.scroll_to_start();
@@ -198,18 +198,22 @@ impl Mobile {
         }
         let task = cx.background_spawn(async move { remote::hosts() });
         self.overview.hosts_read = Some(cx.spawn_in(window, async move |this, cx| {
-            let Ok(hosts) = task.await else {
-                return;
-            };
+            let result = task.await;
             let _ = this.update_in(cx, |app, window, cx| {
-                if app.hosts == hosts {
-                    return;
+                let known = app.overview.hosts_known;
+                app.overview_hosts_read();
+                match result {
+                    Ok(hosts) if app.hosts != hosts => {
+                        app.hosts = hosts;
+                        if app.screen == Screen::Hosts {
+                            app.watch_fleet(window, cx);
+                        }
+                        app.overview.revision += 1;
+                    }
+                    // Nothing changed, unless this was the first read.
+                    _ if known => return,
+                    _ => {}
                 }
-                app.hosts = hosts;
-                if app.screen == Screen::Hosts {
-                    app.watch_fleet(window, cx);
-                }
-                app.overview.revision += 1;
                 app.sync_overview(window, cx);
                 cx.notify();
             });
@@ -225,7 +229,7 @@ impl Mobile {
         let now = now_ms();
         let mut paused = false;
         for feed in self.overview.feeds.values_mut() {
-            if feed.task.is_some() || feed.live.is_some() {
+            if feed.task.is_some() {
                 feed.pause(now);
                 paused = true;
             }
@@ -234,6 +238,30 @@ impl Mobile {
             self.overview.generation += 1;
             self.overview.revision += 1;
         }
+    }
+
+    /// The current host is being replaced. Its list, as the catalog last
+    /// saw it, becomes its part of the overview, so it neither empties nor
+    /// falls back to an older saved copy. Call before the catalog stops.
+    pub(super) fn keep_departing_host(&mut self) {
+        if self.overview.fixture {
+            return;
+        }
+        let Some(pairing) = self.pairing.clone() else {
+            return;
+        };
+        let Some(live) = self.catalog.take_live() else {
+            return;
+        };
+        let projects = self.defined().to_vec();
+        let feed = self.overview.feeds.entry(pairing).or_default();
+        feed.task = None;
+        feed.connection = None;
+        feed.sessions.seed_live(live, now_ms());
+        if !projects.is_empty() {
+            feed.projects = projects;
+        }
+        self.overview.revision += 1;
     }
 
     /// Start or stop the other hosts' watches to match what is on screen.
@@ -282,7 +310,7 @@ impl Mobile {
         let now = now_ms();
         let mut paused = false;
         for (pairing, feed) in &mut self.overview.feeds {
-            if !wanted.contains(pairing) && (feed.task.is_some() || feed.live.is_some()) {
+            if !wanted.contains(pairing) && feed.task.is_some() {
                 feed.pause(now);
                 paused = true;
             }
@@ -339,7 +367,6 @@ impl Mobile {
         let feed = self.overview.feeds.entry(pairing.clone()).or_default();
         feed.generation = generation;
         feed.connection = Some(Connection::Connecting);
-        feed.live = None;
         let read_saved = !std::mem::replace(&mut feed.saved_read, true);
         let executor = cx.background_executor().clone();
         // Every completion checks that this is still the feed's watch and
@@ -370,10 +397,10 @@ impl Mobile {
                     if let Some(saved) = saved
                         && let Some(feed) = app.overview.feeds.get_mut(&pairing)
                     {
-                        feed.projects = saved.directory.defined.unwrap_or_default();
-                        if feed.saved.is_none() {
-                            feed.saved = Some((saved.saved_at, saved.activity));
+                        if feed.projects.is_empty() {
+                            feed.projects = saved.directory.defined.unwrap_or_default();
                         }
+                        feed.sessions.seed_saved(saved.saved_at, saved.activity);
                         app.overview.revision += 1;
                         cx.notify();
                     }
@@ -389,9 +416,12 @@ impl Mobile {
                         match remote::watch_catalog(client.clone()) {
                             Ok(watch) => Ok(Started::Watch(watch)),
                             Err(error) if error.kind() == io::ErrorKind::Unsupported => {
-                                // An older host still reports its counts.
-                                let counts =
-                                    remote::fleet_summary(&client).ok().map(|s| s.activity);
+                                // An older host still reports its counts. A read
+                                // link closed under it is opened once more.
+                                let counts = remote::fleet_summary(&client)
+                                    .or_else(|_| remote::fleet_summary(&client))
+                                    .ok()
+                                    .map(|s| s.activity);
                                 Ok(Started::Outdated(error.to_string(), counts))
                             }
                             Err(error) => Err(error),
@@ -404,6 +434,9 @@ impl Mobile {
                         while let Ok(first) = incoming.recv_async().await {
                             let mut batch = vec![first];
                             batch.extend(incoming.try_iter().take(255));
+                            // A snapshot is shown once every event that had
+                            // arrived is applied, never half read.
+                            let drained = incoming.is_empty();
                             let Ok(more) = view.update(cx, |app, cx| {
                                 if !current(app, &pairing) {
                                     return false;
@@ -415,12 +448,13 @@ impl Mobile {
                                 for event in batch {
                                     match event {
                                         remote::CatalogEvent::Live(event) => {
-                                            if feed.live.get_or_insert_default().apply(*event) {
-                                                app.overview.folds.remove(&pairing);
-                                            }
+                                            feed.sessions.apply(*event)
                                         }
                                         remote::CatalogEvent::Disconnected(_) => open = false,
                                     }
+                                }
+                                if drained {
+                                    feed.sessions.settle();
                                 }
                                 if open {
                                     feed.connection = Some(Connection::Online);
@@ -437,16 +471,14 @@ impl Mobile {
                                 break;
                             }
                         }
-                        // The list stopped: keep what it showed as saved and
-                        // follow it again shortly.
+                        // The list stopped: keep what it showed as saved,
+                        // without state, and follow it again shortly.
                         drop(watch);
                         let Ok(()) = view.update(cx, |app, cx| {
                             if current(app, &pairing)
                                 && let Some(feed) = app.overview.feeds.get_mut(&pairing)
                             {
-                                let task = feed.task.take();
-                                feed.pause(now_ms());
-                                feed.task = task;
+                                feed.sessions.lose(now_ms());
                                 feed.connection = Some(Connection::Offline);
                                 app.overview.revision += 1;
                                 cx.notify();
@@ -516,7 +548,18 @@ impl Mobile {
             })
     }
 
-    /// Each included host's sessions, the current host first.
+    /// The name a host's group is ordered by: its saved name or address,
+    /// which do not change when it becomes the current host.
+    fn host_order_name(&self, pairing: &str) -> String {
+        let host = self.hosts.iter().find(|host| host.pairing == pairing);
+        host.and_then(|host| host.name.clone())
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| {
+                ox_host_web::short_address(host.map_or(self.origin.as_str(), |h| &h.origin))
+            })
+    }
+
+    /// Each included host's sessions, in the overview's fixed host order.
     fn overview_inputs(&self) -> Vec<HostInput> {
         let mut inputs = Vec::new();
         let current = self.pairing.clone();
@@ -535,6 +578,8 @@ impl Mobile {
             };
             inputs.push(HostInput {
                 name: self.host_name(&pairing),
+                order_name: self.host_order_name(&pairing),
+                drafts: self.catalog.draft_waiting_count(),
                 pairing,
                 connection,
                 latency_ms: latency(&self.origin),
@@ -554,16 +599,13 @@ impl Mobile {
             let connection = feed
                 .and_then(|feed| feed.connection)
                 .unwrap_or(Connection::Connecting);
-            let saved = feed.and_then(|feed| feed.saved.as_ref());
-            let saved_rows = saved.map_or_else(Vec::new, |(_, rows)| pure::saved_rows(rows));
-            let live = feed.and_then(|feed| feed.live.as_ref());
-            let (rows, saved_at) = match live {
-                Some(live) => (pure::merged_rows(live.recent(), saved_rows), None),
-                None => (saved_rows, saved.map(|(at, _)| *at)),
-            };
+            let (rows, saved_at) =
+                feed.map_or((Vec::new(), None), |feed| feed.sessions.rows(connection));
             inputs.push(HostInput {
                 pairing: host.pairing.clone(),
                 name: self.host_name(&host.pairing),
+                order_name: self.host_order_name(&host.pairing),
+                drafts: feed.map_or(0, |feed| feed.sessions.drafts(connection)),
                 connection,
                 latency_ms: latency(&host.origin),
                 rows,
@@ -572,6 +614,7 @@ impl Mobile {
                 note: feed.and_then(|feed| feed.note.clone()),
             });
         }
+        pure::order_hosts(&mut inputs);
         inputs
     }
 
@@ -609,7 +652,7 @@ impl Mobile {
             &mut self.overview.order,
             &self.overview.folds,
             now,
-            self.overview.prefs.limits,
+            self.overview.prefs.limits(),
         );
         let keys = rows.iter().map(|row| row.key(&hosts)).collect();
         self.overview.list.replace(keys);
@@ -673,6 +716,9 @@ impl Mobile {
         let item = match row {
             Row::NeedsYou(count) => {
                 arcade::section_rule(palette, format!("NEEDS YOU · {count}"), cx).into_any_element()
+            }
+            Row::Drafts { host, count } => {
+                self.overview_drafts(&hosts[*host], *count, entity, window, cx)
             }
             Row::Empty => note(
                 "No paired host is included. Choose hosts in Settings under All hosts overview.",
@@ -926,8 +972,101 @@ impl Mobile {
         if self.busy {
             return;
         }
-        self.set_home_scope(ScopeChoice::Host, window, cx);
-        self.open_paired_host(pairing, fleet::Destination::Home, window, cx);
+        // The scope changes only once that host is current: a failed switch
+        // leaves the overview as it was.
+        self.open_paired_host(pairing, fleet::Destination::HostHome, window, cx);
+    }
+
+    /// Approvals waiting on new threads, on one host: Activity's Needs
+    /// approval list there, as Home's "N conversations need you" opens it.
+    fn overview_drafts(
+        &self,
+        host: &HostInput,
+        count: usize,
+        entity: &Entity<Self>,
+        window: &Window,
+        cx: &App,
+    ) -> gpui::AnyElement {
+        let palette = Palette::get(cx);
+        let label = pure::drafts_label(count);
+        let pairing = host.pairing.clone();
+        let disabled = self.busy || self.catalog.pending().is_some();
+        arcade::card(palette)
+            .border_color(rgb(catalog::status_border(
+                palette,
+                catalog::ProjectStatus::NeedsApproval,
+            )))
+            .child(
+                div()
+                    .id(gpui::ElementId::from(gpui::SharedString::from(format!(
+                        "all-hosts-drafts:{pairing}"
+                    ))))
+                    .flex()
+                    .flex_col()
+                    .min_h(px(arcade::TOUCH_TARGET))
+                    .justify_center()
+                    .gap(px(4.))
+                    .rounded(px(arcade::CONTROL_RADIUS))
+                    .active(move |style| style.bg(rgb(arcade::pressed_card_bg(palette))))
+                    .aria_label(format!(
+                        "{label} on {}. Open the conversations that need approval.",
+                        host.name
+                    ))
+                    .on_click(window.listener_for(entity, move |app, _, window, cx| {
+                        if !disabled {
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                            app.open_overview_drafts(pairing.clone(), window, cx);
+                        }
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(8.))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .child(label.clone()),
+                            )
+                            .when_some(
+                                catalog::status_badge(catalog::ProjectStatus::NeedsApproval),
+                                |row, (tone, text)| {
+                                    row.child(arcade::status_pill(palette, tone, text, cx))
+                                },
+                            ),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_xs()
+                            .truncate()
+                            .text_color(rgb(palette.muted))
+                            .child(host.name.clone()),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn open_overview_drafts(
+        &mut self,
+        pairing: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy || self.catalog.pending().is_some() {
+            return;
+        }
+        if self.pairing.as_deref() == Some(pairing.as_str()) && self.client.is_some() {
+            self.open_needs_approval(window, cx);
+        } else {
+            self.open_paired_host(pairing, fleet::Destination::NeedsYou, window, cx);
+        }
     }
 
     /// The overview's destination once the thread's host is current.
@@ -976,7 +1115,7 @@ impl Mobile {
             .iter()
             .filter(|host| self.overview.prefs.includes(&host.pairing))
             .count();
-        settings_ui::all_hosts_summary(included, paired.len(), self.overview.prefs.limits)
+        settings_ui::all_hosts_summary(included, paired.len(), self.overview.prefs.limits())
     }
 
     fn change_all_hosts(
@@ -985,9 +1124,9 @@ impl Mobile {
         cx: &mut Context<Self>,
         change: impl FnOnce(&mut Preferences),
     ) {
-        let before = self.overview.prefs.excluded.clone();
+        let before = self.overview.prefs.excluded().clone();
         change(&mut self.overview.prefs);
-        for pairing in self.overview.prefs.excluded.difference(&before) {
+        for pairing in self.overview.prefs.excluded().difference(&before) {
             // A host left out starts afresh if it is included again.
             self.overview.order.forget_host(pairing);
             self.overview.folds.remove(pairing);
@@ -1066,7 +1205,7 @@ impl Mobile {
             .enumerate()
             .map(|(index, (secs, label))| {
                 let secs = *secs;
-                let selected = prefs.limits.idle_window_secs == secs;
+                let selected = prefs.limits().idle_window_secs == secs;
                 choice(
                     ("all-hosts-window", index).into(),
                     (*label).to_owned(),
@@ -1076,7 +1215,7 @@ impl Mobile {
                 )
                 .on_click(cx.listener(move |app, _, window, cx| {
                     arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                    app.change_all_hosts(window, cx, |prefs| prefs.limits.idle_window_secs = secs);
+                    app.change_all_hosts(window, cx, |prefs| prefs.set_idle_window(secs));
                 }))
             })
             .collect();
@@ -1085,7 +1224,7 @@ impl Mobile {
             .enumerate()
             .map(|(index, rows)| {
                 let rows = *rows;
-                let selected = prefs.limits.idle_per_host == rows;
+                let selected = prefs.limits().idle_per_host == rows;
                 choice(
                     ("all-hosts-rows", index).into(),
                     settings_ui::idle_rows_label(rows),
@@ -1095,7 +1234,7 @@ impl Mobile {
                 )
                 .on_click(cx.listener(move |app, _, window, cx| {
                     arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                    app.change_all_hosts(window, cx, |prefs| prefs.limits.idle_per_host = rows);
+                    app.change_all_hosts(window, cx, |prefs| prefs.set_idle_rows(rows));
                 }))
             })
             .collect();
@@ -1127,7 +1266,7 @@ impl Mobile {
     #[cfg(any(all(target_os = "ios", target_abi = "sim"), debug_assertions))]
     #[cfg_attr(not(all(target_os = "ios", target_abi = "sim")), allow(dead_code))]
     pub(super) fn show_all_hosts_fixture(&mut self, cx: &mut Context<Self>) {
-        use ox_desk_core::live_catalog::LiveCatalogEvent;
+        use ox_desk_core::{host_protocol::SessionView, live_catalog::LiveCatalogEvent};
         let now = now_ms();
         let secs = now / 1000;
         let host = |pairing: &str, name: &str| remote::PairedHost {
@@ -1144,8 +1283,9 @@ impl Mobile {
             host("fixture-quiet", "Quiet"),
         ];
         self.overview.fixture = true;
+        self.overview.hosts_known = true;
         self.overview.prefs = Preferences::default();
-        self.overview.prefs.scope = ScopeChoice::All;
+        self.overview.prefs.set_scope(ScopeChoice::All);
         let scope = |project: &str| Scope {
             project: project.into(),
             route: ox_desk_core::runtime::Route::CODEX_SUBSCRIPTION,
@@ -1192,7 +1332,8 @@ impl Mobile {
             ),
             cx,
         );
-        let mut n0rpan = LiveSessions::default();
+        let mut n0rpan = pure::HostSessions::default();
+        n0rpan.apply(LiveCatalogEvent::Reset);
         n0rpan.apply(LiveCatalogEvent::Replace(
             scope("/srv/gateway"),
             vec![
@@ -1214,36 +1355,31 @@ impl Mobile {
             scope("/srv/gateway"),
             std::collections::HashSet::from(["n0rpan-ask".to_owned()]),
         ));
-        let feed = |connection, live, saved| Feed {
+        n0rpan.settle();
+        let mut yoga = pure::HostSessions::default();
+        yoga.seed_saved(
+            now - 3 * 3_600_000,
+            vec![(
+                scope("/home/yoga/notes"),
+                view("yoga-1", "Draft the release notes", "idle", secs - 4 * 3600),
+            )],
+        );
+        let mut quiet = pure::HostSessions::default();
+        quiet.apply(LiveCatalogEvent::Reset);
+        quiet.settle();
+        let feed = |connection, sessions| Feed {
             connection: Some(connection),
-            live,
-            saved,
+            sessions,
             saved_read: true,
             ..Feed::default()
         };
         self.overview.feeds = HashMap::from([
             (
                 "fixture-n0rpan".to_owned(),
-                feed(Connection::Online, Some(n0rpan), None),
+                feed(Connection::Online, n0rpan),
             ),
-            (
-                "fixture-yoga".to_owned(),
-                feed(
-                    Connection::Offline,
-                    None,
-                    Some((
-                        now - 3 * 3_600_000,
-                        vec![(
-                            scope("/home/yoga/notes"),
-                            view("yoga-1", "Draft the release notes", "idle", secs - 4 * 3600),
-                        )],
-                    )),
-                ),
-            ),
-            (
-                "fixture-quiet".to_owned(),
-                feed(Connection::Online, Some(LiveSessions::default()), None),
-            ),
+            ("fixture-yoga".to_owned(), feed(Connection::Offline, yoga)),
+            ("fixture-quiet".to_owned(), feed(Connection::Online, quiet)),
         ]);
         self.overview.revision += 1;
         cx.notify();

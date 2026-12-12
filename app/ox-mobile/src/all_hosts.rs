@@ -15,7 +15,7 @@ use crate::{
 };
 use ox_desk_core::{
     host_protocol::{Scope, SessionView},
-    live_catalog::ActivityCounts,
+    live_catalog::{ActivityCounts, LiveCatalogEvent},
     overview::{self, Limits, State},
 };
 use serde_json::{Map, Value};
@@ -32,15 +32,33 @@ pub(crate) enum ScopeChoice {
 }
 
 /// The All hosts scope and its options, stored on this phone only.
-#[derive(Clone, Debug, Default, PartialEq)]
+///
+/// A newer release can store a value this one does not offer (another idle
+/// window, another scope). It is read as the nearest thing this release
+/// knows, and written back unchanged unless the person changes that field
+/// here, so a mixed install does not lose it.
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Preferences {
-    pub scope: ScopeChoice,
-    pub limits: Limits,
+    scope: ScopeChoice,
+    limits: Limits,
     /// Pairings left out of the overview. Storing the exclusions means a
     /// newly paired host is included.
-    pub excluded: BTreeSet<String>,
+    excluded: BTreeSet<String>,
     /// Fields this version does not know, kept when it saves.
     extra: Map<String, Value>,
+    /// The known fields exactly as they were stored.
+    raw: Map<String, Value>,
+    /// Which known fields were changed on this phone since they were read.
+    edited: BTreeSet<&'static str>,
+}
+
+impl PartialEq for Preferences {
+    fn eq(&self, other: &Self) -> bool {
+        self.scope == other.scope
+            && self.limits == other.limits
+            && self.excluded == other.excluded
+            && self.extra == other.extra
+    }
 }
 
 const SCOPE: &str = "scope";
@@ -55,17 +73,23 @@ impl Preferences {
         let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(text) else {
             return Self::default();
         };
-        let scope = match map.remove(SCOPE) {
+        let mut raw = Map::new();
+        for key in [SCOPE, IDLE_WINDOW, IDLE_ROWS, EXCLUDED] {
+            if let Some(value) = map.remove(key) {
+                raw.insert(key.into(), value);
+            }
+        }
+        let scope = match raw.get(SCOPE) {
             Some(Value::String(scope)) if scope == "all" => ScopeChoice::All,
             _ => ScopeChoice::Host,
         };
-        let window = map.remove(IDLE_WINDOW).and_then(|value| value.as_i64());
-        let rows = map.remove(IDLE_ROWS).and_then(|value| value.as_i64());
-        let excluded = match map.remove(EXCLUDED) {
+        let window = raw.get(IDLE_WINDOW).and_then(Value::as_i64);
+        let rows = raw.get(IDLE_ROWS).and_then(Value::as_i64);
+        let excluded = match raw.get(EXCLUDED) {
             Some(Value::Array(items)) => items
-                .into_iter()
+                .iter()
                 .filter_map(|item| match item {
-                    Value::String(pairing) if !pairing.is_empty() => Some(pairing),
+                    Value::String(pairing) if !pairing.is_empty() => Some(pairing.clone()),
                     _ => None,
                 })
                 .collect(),
@@ -76,13 +100,21 @@ impl Preferences {
             limits: Limits::from_persisted(window, rows),
             excluded,
             extra: map,
+            raw,
+            edited: BTreeSet::new(),
         }
     }
 
     pub(crate) fn encode(&self) -> String {
         let mut map = self.extra.clone();
-        map.insert(
-            SCOPE.into(),
+        let mut put = |key: &'static str, value: Value| {
+            let stored = (!self.edited.contains(key))
+                .then(|| self.raw.get(key).cloned())
+                .flatten();
+            map.insert(key.into(), stored.unwrap_or(value));
+        };
+        put(
+            SCOPE,
             Value::String(
                 match self.scope {
                     ScopeChoice::Host => "host",
@@ -91,13 +123,40 @@ impl Preferences {
                 .into(),
             ),
         );
-        map.insert(IDLE_WINDOW.into(), self.limits.idle_window_secs.into());
-        map.insert(IDLE_ROWS.into(), (self.limits.idle_per_host as u64).into());
-        map.insert(
-            EXCLUDED.into(),
+        put(IDLE_WINDOW, self.limits.idle_window_secs.into());
+        put(IDLE_ROWS, (self.limits.idle_per_host as u64).into());
+        put(
+            EXCLUDED,
             Value::Array(self.excluded.iter().cloned().map(Value::String).collect()),
         );
         Value::Object(map).to_string()
+    }
+
+    pub(crate) fn scope(&self) -> ScopeChoice {
+        self.scope
+    }
+
+    pub(crate) fn limits(&self) -> Limits {
+        self.limits
+    }
+
+    pub(crate) fn set_scope(&mut self, scope: ScopeChoice) {
+        self.scope = scope;
+        self.edited.insert(SCOPE);
+    }
+
+    pub(crate) fn set_idle_window(&mut self, secs: i64) {
+        self.limits.idle_window_secs = secs;
+        self.edited.insert(IDLE_WINDOW);
+    }
+
+    pub(crate) fn set_idle_rows(&mut self, rows: usize) {
+        self.limits.idle_per_host = rows;
+        self.edited.insert(IDLE_ROWS);
+    }
+
+    pub(crate) fn excluded(&self) -> &BTreeSet<String> {
+        &self.excluded
     }
 
     pub(crate) fn includes(&self, pairing: &str) -> bool {
@@ -110,6 +169,7 @@ impl Preferences {
         } else {
             self.excluded.insert(pairing.to_owned());
         }
+        self.edited.insert(EXCLUDED);
     }
 }
 
@@ -117,6 +177,23 @@ impl Preferences {
 /// hosts that can be opened.
 pub(crate) fn offered(openable_hosts: usize) -> bool {
     openable_hosts >= 2
+}
+
+/// Whether Home shows the scope control, given the paired hosts once they
+/// have been read (`None` before). With All hosts saved, the control and
+/// the overview stay up until the list is read, rather than drawing one
+/// host's Home first and replacing it a moment later. With the host scope
+/// saved, nothing waits.
+pub(crate) fn scope_offered(scope: ScopeChoice, openable_hosts: Option<usize>) -> bool {
+    match openable_hosts {
+        Some(count) => offered(count),
+        None => scope == ScopeChoice::All,
+    }
+}
+
+/// Whether Home shows the overview instead of the selected host's Home.
+pub(crate) fn shows_overview(scope: ScopeChoice, openable_hosts: Option<usize>) -> bool {
+    scope == ScopeChoice::All && scope_offered(scope, openable_hosts)
 }
 
 /// How a host's group can describe its connection.
@@ -137,6 +214,9 @@ pub(crate) enum Connection {
 pub(crate) struct HostInput {
     pub pairing: String,
     pub name: String,
+    /// The name the groups are ordered by. It must not depend on which host
+    /// is current, so it is the paired host's saved name or address.
+    pub order_name: String,
     pub connection: Connection,
     pub latency_ms: Option<u128>,
     /// The host's sessions: live, merged with saved history, or saved only.
@@ -147,12 +227,29 @@ pub(crate) struct HostInput {
     pub counts: Option<ActivityCounts>,
     /// Why the host lists nothing live, in its own words.
     pub note: Option<String>,
+    /// Projects with an approval waiting on a thread that does not exist
+    /// yet. They have no row of their own.
+    pub drafts: usize,
+}
+
+/// Put the hosts in the overview's fixed order: by name, then pairing.
+/// Which host is current does not move any group or band row.
+pub(crate) fn order_hosts(hosts: &mut [HostInput]) {
+    hosts.sort_by(|a, b| {
+        a.order_name
+            .to_lowercase()
+            .cmp(&b.order_name.to_lowercase())
+            .then_with(|| a.order_name.cmp(&b.order_name))
+            .then_with(|| a.pairing.cmp(&b.pairing))
+    });
 }
 
 /// Saved rows carry no running or waiting state: that is only true live.
-pub(crate) fn saved_rows(rows: &[(Scope, SessionView)]) -> Vec<Recent> {
+pub(crate) fn saved_rows<'a>(
+    rows: impl IntoIterator<Item = &'a (Scope, SessionView)>,
+) -> Vec<Recent> {
     let none = LiveSessions::default();
-    defined::recent_activity(rows.iter().map(|(scope, row)| {
+    defined::recent_activity(rows.into_iter().map(|(scope, row)| {
         let mut recent = none.recent_session(scope, row, false);
         recent.status = Status::Idle;
         recent
@@ -163,6 +260,122 @@ pub(crate) fn saved_rows(rows: &[(Scope, SessionView)]) -> Vec<Recent> {
 /// saved copy; saved rows the live list no longer carries stay as history.
 pub(crate) fn merged_rows(live: Vec<Recent>, saved: Vec<Recent>) -> Vec<Recent> {
     defined::recent_activity(live.into_iter().chain(saved))
+}
+
+/// One other host's sessions as the overview keeps them between visits.
+///
+/// While the host is followed, its list is live. When the overview stops
+/// following it (another screen, the background, a host switch), the last
+/// list stays with its running and waiting state until the next snapshot
+/// replaces it, so returning to the overview does not move rows out of
+/// NEEDS YOU and back. Only a host known to be unreachable, or one never
+/// seen live, shows the saved copy, without state.
+#[derive(Default)]
+pub(crate) struct HostSessions {
+    live: Option<LiveSessions>,
+    /// A snapshot being received. It replaces `live` once it is complete,
+    /// so a list is never drawn half read.
+    incoming: Option<LiveSessions>,
+    /// The saved copy and when it was saved (epoch ms): Home's launch copy,
+    /// or what the overview last saw live.
+    saved: Option<(i64, Vec<(Scope, SessionView)>)>,
+}
+
+impl HostSessions {
+    /// Home's launch copy, unless something newer is already known.
+    pub(crate) fn seed_saved(&mut self, saved_at: i64, rows: Vec<(Scope, SessionView)>) {
+        if self.saved.is_none() {
+            self.saved = Some((saved_at, rows));
+        }
+    }
+
+    /// The list a host had while it was the current one, kept as it was
+    /// when the phone switched away from it.
+    pub(crate) fn seed_live(&mut self, live: LiveSessions, now_ms: i64) {
+        self.live = Some(live);
+        self.pause(now_ms);
+    }
+
+    /// Apply one event from the running watch. A reset starts a new list
+    /// that `settle` shows once the events read so far are applied.
+    pub(crate) fn apply(&mut self, event: LiveCatalogEvent) {
+        if matches!(event, LiveCatalogEvent::Reset) {
+            self.incoming = Some(LiveSessions::default());
+            return;
+        }
+        match &mut self.incoming {
+            Some(incoming) => incoming.apply(event),
+            None => self.live.get_or_insert_default().apply(event),
+        };
+    }
+
+    /// Every event that had arrived is applied: show the new list.
+    pub(crate) fn settle(&mut self) {
+        if let Some(fresh) = self.incoming.take() {
+            self.live = Some(fresh);
+        }
+    }
+
+    /// The watch stopped. The list stays, with its state, and becomes the
+    /// saved copy as well.
+    pub(crate) fn pause(&mut self, now_ms: i64) {
+        self.incoming = None;
+        let Some(live) = &self.live else {
+            return;
+        };
+        let mut rows = live.rows();
+        let mut seen: std::collections::HashSet<(Scope, String)> = rows
+            .iter()
+            .map(|(scope, row)| (scope.clone(), row.id.clone()))
+            .collect();
+        if let Some((_, older)) = self.saved.take() {
+            rows.extend(
+                older
+                    .into_iter()
+                    .filter(|(scope, row)| seen.insert((scope.clone(), row.id.clone()))),
+            );
+        }
+        self.saved = Some((now_ms, rows));
+    }
+
+    /// The host went away: what it showed is only a saved copy now.
+    pub(crate) fn lose(&mut self, now_ms: i64) {
+        self.pause(now_ms);
+        self.live = None;
+    }
+
+    fn shows_live(&self, connection: Connection) -> bool {
+        self.live.is_some() && matches!(connection, Connection::Online | Connection::Connecting)
+    }
+
+    /// The rows to list and, when they are a saved copy, when it was saved.
+    /// A saved row the live list has archived is left out.
+    pub(crate) fn rows(&self, connection: Connection) -> (Vec<Recent>, Option<i64>) {
+        let archived = |scope: &Scope, id: &str| {
+            self.live
+                .as_ref()
+                .is_some_and(|live| live.archived_id(scope, id))
+        };
+        let saved = saved_rows(
+            self.saved
+                .iter()
+                .flat_map(|(_, rows)| rows)
+                .filter(|(scope, row)| !archived(scope, &row.id)),
+        );
+        match &self.live {
+            Some(live) if self.shows_live(connection) => (merged_rows(live.recent(), saved), None),
+            _ => (saved, self.saved.as_ref().map(|(at, _)| *at)),
+        }
+    }
+
+    /// Projects whose draft waits for an approval, while the list is shown
+    /// with its state.
+    pub(crate) fn drafts(&self, connection: Connection) -> usize {
+        match &self.live {
+            Some(live) if self.shows_live(connection) => live.draft_waiting.len(),
+            _ => 0,
+        }
+    }
 }
 
 /// The order needs-you and live rows keep: when the phone first saw each
@@ -195,6 +408,7 @@ impl Order {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum RowKey {
     NeedsYou,
+    Drafts(String),
     Empty,
     Host(String),
     Note(String),
@@ -220,6 +434,11 @@ pub(crate) struct ThreadRow {
 pub(crate) enum Row {
     /// `NEEDS YOU · n`.
     NeedsYou(usize),
+    /// Approvals waiting on threads not started yet, on one host.
+    Drafts {
+        host: usize,
+        count: usize,
+    },
     /// No host is included.
     Empty,
     /// A host's header: its name and connection.
@@ -246,6 +465,7 @@ impl Row {
         let pairing = |host: &usize| hosts[*host].pairing.clone();
         match self {
             Self::NeedsYou(_) => RowKey::NeedsYou,
+            Self::Drafts { host, .. } => RowKey::Drafts(pairing(host)),
             Self::Empty => RowKey::Empty,
             Self::Host { host, .. } => RowKey::Host(pairing(host)),
             Self::Note { host, .. } => RowKey::Note(pairing(host)),
@@ -378,6 +598,14 @@ pub(crate) fn short_ago(seconds: i64) -> String {
     }
 }
 
+/// The NEEDS YOU row for approvals on threads that are not started yet.
+pub(crate) fn drafts_label(count: usize) -> String {
+    match count {
+        1 => "Approval waiting on a new thread".into(),
+        count => format!("{count} approvals waiting on new threads"),
+    }
+}
+
 /// What `All on <host>` says the overview left out.
 pub(crate) fn left_out(older: usize, other_workers: usize) -> Option<String> {
     let mut parts = Vec::new();
@@ -439,10 +667,21 @@ pub(crate) fn build(
             })
     };
     let mut rows = Vec::new();
-    if !selected.needs_you.is_empty() {
-        rows.push(Row::NeedsYou(selected.needs_you.len()));
-        for (host, key) in &selected.needs_you {
-            rows.extend(take(*host, *key, true));
+    let drafts: usize = hosts.iter().map(|host| host.drafts).sum();
+    if !selected.needs_you.is_empty() || drafts > 0 {
+        rows.push(Row::NeedsYou(selected.needs_you.len() + drafts));
+        // Host by host, as the selector orders the band: a host's waiting
+        // drafts first, then its threads.
+        for (index, host) in hosts.iter().enumerate() {
+            if host.drafts > 0 {
+                rows.push(Row::Drafts {
+                    host: index,
+                    count: host.drafts,
+                });
+            }
+            for (_, key) in selected.needs_you.iter().filter(|(h, _)| *h == index) {
+                rows.extend(take(index, *key, true));
+            }
         }
     }
     for group in &selected.hosts {
@@ -520,12 +759,14 @@ mod tests {
         HostInput {
             pairing: pairing.into(),
             name: pairing.into(),
+            order_name: pairing.into(),
             connection: Connection::Online,
             latency_ms: None,
             rows,
             saved_at: None,
             counts: None,
             note: None,
+            drafts: 0,
         }
     }
 
@@ -539,6 +780,7 @@ mod tests {
         rows.iter()
             .map(|row| match row {
                 Row::NeedsYou(n) => format!("! {n}"),
+                Row::Drafts { host, count } => format!("? {} {count}", hosts[*host].pairing),
                 Row::Empty => "empty".into(),
                 Row::Host { host, status } => format!("# {} {status}", hosts[*host].pairing),
                 Row::Note { host, text } => format!("- {} {text}", hosts[*host].pairing),
@@ -923,25 +1165,26 @@ mod tests {
     fn preferences_round_trip_and_keep_unknown_fields() {
         let mut prefs = Preferences::parse("");
         assert_eq!(prefs, Preferences::default());
-        assert_eq!(prefs.scope, ScopeChoice::Host);
+        assert_eq!(prefs.scope(), ScopeChoice::Host);
         assert!(prefs.includes("any"));
-        prefs.scope = ScopeChoice::All;
+        prefs.set_scope(ScopeChoice::All);
         prefs.set_included("yoga", false);
-        prefs.limits = Limits::from_persisted(Some(7 * 86_400), Some(10));
+        prefs.set_idle_window(7 * 86_400);
+        prefs.set_idle_rows(10);
         let again = Preferences::parse(&prefs.encode());
         assert_eq!(again, prefs);
         assert!(!again.includes("yoga"));
         assert!(again.includes("newly-paired"));
         let mut back = again.clone();
         back.set_included("yoga", true);
-        assert!(back.excluded.is_empty());
+        assert!(back.excluded().is_empty());
 
         let newer = r#"{"scope":"all","idle_window_secs":3600,"idle_rows":0,"excluded":["a",7,""],"pinned_hosts":["b"]}"#;
         let read = Preferences::parse(newer);
-        assert_eq!(read.scope, ScopeChoice::All);
-        assert_eq!(read.limits.idle_window_secs, 3600);
-        assert_eq!(read.limits.idle_per_host, 0);
-        assert_eq!(read.excluded, BTreeSet::from(["a".to_owned()]));
+        assert_eq!(read.scope(), ScopeChoice::All);
+        assert_eq!(read.limits().idle_window_secs, 3600);
+        assert_eq!(read.limits().idle_per_host, 0);
+        assert_eq!(read.excluded(), &BTreeSet::from(["a".to_owned()]));
         let written: Value = serde_json::from_str(&read.encode()).unwrap();
         assert_eq!(written["pinned_hosts"], serde_json::json!(["b"]));
     }
@@ -953,9 +1196,247 @@ mod tests {
         }
         let read =
             Preferences::parse(r#"{"scope":"everything","idle_window_secs":5,"idle_rows":4}"#);
-        assert_eq!(read.scope, ScopeChoice::Host);
-        assert_eq!(read.limits, Limits::default());
+        assert_eq!(read.scope(), ScopeChoice::Host);
+        assert_eq!(read.limits(), Limits::default());
         assert!(!offered(1));
         assert!(offered(2));
+    }
+
+    #[test]
+    fn a_newer_releases_values_survive_an_edit_of_another_field() {
+        let newer =
+            r#"{"scope":"pinned","idle_window_secs":1800,"idle_rows":7,"excluded":["a",7]}"#;
+        let mut read = Preferences::parse(newer);
+        // Read as the nearest value this release offers.
+        assert_eq!(read.scope(), ScopeChoice::Host);
+        assert_eq!(read.limits(), Limits::default());
+        read.set_included("b", false);
+        let written: Value = serde_json::from_str(&read.encode()).unwrap();
+        assert_eq!(written["scope"], "pinned");
+        assert_eq!(written["idle_window_secs"], 1800);
+        assert_eq!(written["idle_rows"], 7);
+        assert_eq!(written["excluded"], serde_json::json!(["a", "b"]));
+        // A field changed here is written as chosen.
+        read.set_idle_window(3600);
+        read.set_scope(ScopeChoice::All);
+        let written: Value = serde_json::from_str(&read.encode()).unwrap();
+        assert_eq!(written["scope"], "all");
+        assert_eq!(written["idle_window_secs"], 3600);
+        assert_eq!(written["idle_rows"], 7);
+        // And read back as such by this release.
+        let again = Preferences::parse(&read.encode());
+        assert_eq!(again.scope(), ScopeChoice::All);
+        assert_eq!(again.limits().idle_window_secs, 3600);
+    }
+
+    #[test]
+    fn a_saved_all_hosts_scope_waits_for_the_host_list() {
+        // Not read yet: All hosts keeps its overview, the host scope its Home.
+        assert!(shows_overview(ScopeChoice::All, None));
+        assert!(scope_offered(ScopeChoice::All, None));
+        assert!(!shows_overview(ScopeChoice::Host, None));
+        assert!(!scope_offered(ScopeChoice::Host, None));
+        // Read: two hosts offer it, one does not, whatever was saved.
+        assert!(shows_overview(ScopeChoice::All, Some(2)));
+        assert!(!shows_overview(ScopeChoice::All, Some(1)));
+        assert!(scope_offered(ScopeChoice::Host, Some(3)));
+        assert!(!shows_overview(ScopeChoice::Host, Some(3)));
+    }
+
+    #[test]
+    fn host_groups_keep_their_order_whichever_host_is_current() {
+        let named = |pairing: &str, name: &str, id: &str| HostInput {
+            order_name: name.into(),
+            ..host(pairing, vec![recent(id, Status::NeedsApproval, NOW)])
+        };
+        // The caller lists the current host first; B is current here.
+        let mut b_current = vec![
+            named("p-b", "beta", "x"),
+            named("p-a", "Alpha", "y"),
+            named("p-c", "alpha", "z"),
+        ];
+        let mut a_current = vec![
+            named("p-a", "Alpha", "y"),
+            named("p-b", "beta", "x"),
+            named("p-c", "alpha", "z"),
+        ];
+        order_hosts(&mut b_current);
+        order_hosts(&mut a_current);
+        assert_eq!(b_current, a_current);
+        let pairings: Vec<_> = a_current.iter().map(|h| h.pairing.as_str()).collect();
+        assert_eq!(pairings, ["p-a", "p-c", "p-b"]);
+        let mut order = Order::default();
+        let first = shape(&b_current, &pick(&b_current, &mut order));
+        let second = shape(&a_current, &pick(&a_current, &mut order));
+        assert_eq!(first, second);
+        assert_eq!(
+            first[..4],
+            ["! 3", "p-a/y@0 band", "p-c/z@0 band", "p-b/x@0 band"]
+        );
+    }
+
+    fn view(id: &str, status: &str, updated_at: i64) -> (Scope, SessionView) {
+        (
+            scope("/work/ox"),
+            SessionView {
+                id: id.into(),
+                title: format!("Thread {id}"),
+                parent: None,
+                status: status.into(),
+                updated_at,
+                capabilities: Vec::new(),
+                detail: Value::Null,
+            },
+        )
+    }
+
+    fn snapshot(sessions: &mut HostSessions, rows: Vec<(Scope, SessionView)>, waiting: &[&str]) {
+        sessions.apply(LiveCatalogEvent::Reset);
+        sessions.apply(LiveCatalogEvent::Waiting(
+            scope("/work/ox"),
+            waiting.iter().map(|id| (*id).to_owned()).collect(),
+        ));
+        sessions.apply(LiveCatalogEvent::Replace(
+            scope("/work/ox"),
+            rows.into_iter().map(|(_, row)| row).collect(),
+        ));
+    }
+
+    fn states(rows: &[Recent]) -> Vec<(String, Status)> {
+        let mut out: Vec<_> = rows.iter().map(|r| (r.id.clone(), r.status)).collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    #[test]
+    fn a_paused_host_keeps_its_state_until_the_next_snapshot() {
+        let mut sessions = HostSessions::default();
+        sessions.seed_saved(NOW_MS - 3_600_000, vec![view("old", "idle", NOW - 3600)]);
+        // Never live: the saved copy, without state, labelled saved.
+        let (rows, saved_at) = sessions.rows(Connection::Connecting);
+        assert_eq!(states(&rows), [("old".into(), Status::Idle)]);
+        assert_eq!(saved_at, Some(NOW_MS - 3_600_000));
+
+        snapshot(
+            &mut sessions,
+            vec![view("ask", "idle", NOW), view("run", "running", NOW)],
+            &["ask"],
+        );
+        // A snapshot is not drawn until every event read so far is applied.
+        assert_eq!(states(&sessions.rows(Connection::Online).0).len(), 1);
+        sessions.settle();
+        let live = vec![
+            ("ask".to_owned(), Status::NeedsApproval),
+            ("old".to_owned(), Status::Idle),
+            ("run".to_owned(), Status::Live),
+        ];
+        assert_eq!(states(&sessions.rows(Connection::Online).0), live);
+
+        // The overview leaves the screen and comes back: same states while
+        // the new watch connects, and while its snapshot is being read.
+        sessions.pause(NOW_MS);
+        let (rows, saved_at) = sessions.rows(Connection::Connecting);
+        assert_eq!(states(&rows), live);
+        assert_eq!(saved_at, None);
+        snapshot(&mut sessions, vec![view("ask", "idle", NOW)], &[]);
+        assert_eq!(states(&sessions.rows(Connection::Online).0), live);
+        sessions.settle();
+        assert_eq!(
+            states(&sessions.rows(Connection::Online).0),
+            [
+                ("ask".to_owned(), Status::Idle),
+                ("old".to_owned(), Status::Idle),
+                ("run".to_owned(), Status::Idle),
+            ]
+        );
+
+        // Known unreachable: the saved copy only, without state.
+        let (rows, saved_at) = sessions.rows(Connection::Offline);
+        assert!(rows.iter().all(|row| row.status == Status::Idle));
+        assert_eq!(saved_at, Some(NOW_MS));
+        sessions.lose(NOW_MS + 1);
+        let (rows, saved_at) = sessions.rows(Connection::Connecting);
+        assert!(rows.iter().all(|row| row.status == Status::Idle));
+        assert_eq!(saved_at, Some(NOW_MS + 1));
+    }
+
+    #[test]
+    fn the_host_just_left_keeps_its_list() {
+        let mut live = LiveSessions::default();
+        live.apply(LiveCatalogEvent::Waiting(
+            scope("/work/ox"),
+            ["ask".to_owned()].into(),
+        ));
+        live.apply(LiveCatalogEvent::Replace(
+            scope("/work/ox"),
+            vec![view("ask", "idle", NOW).1],
+        ));
+        let mut sessions = HostSessions::default();
+        sessions.seed_live(live, NOW_MS);
+        // The launch copy read afterwards is older and does not replace it.
+        sessions.seed_saved(
+            NOW_MS - 86_400_000,
+            vec![view("stale", "idle", NOW - 86_400)],
+        );
+        let (rows, _) = sessions.rows(Connection::Connecting);
+        assert_eq!(states(&rows), [("ask".to_owned(), Status::NeedsApproval)]);
+        let (rows, saved_at) = sessions.rows(Connection::Offline);
+        assert_eq!(states(&rows), [("ask".to_owned(), Status::Idle)]);
+        assert_eq!(saved_at, Some(NOW_MS));
+    }
+
+    #[test]
+    fn a_saved_row_the_host_archived_is_left_out() {
+        let mut sessions = HostSessions::default();
+        sessions.seed_saved(
+            NOW_MS,
+            vec![view("gone", "idle", NOW), view("kept", "idle", NOW)],
+        );
+        sessions.apply(LiveCatalogEvent::Reset);
+        sessions.apply(LiveCatalogEvent::Archived(
+            scope("/work/ox"),
+            ["gone".to_owned()].into(),
+        ));
+        sessions.apply(LiveCatalogEvent::Replace(scope("/work/ox"), Vec::new()));
+        sessions.settle();
+        let (rows, _) = sessions.rows(Connection::Online);
+        assert_eq!(states(&rows), [("kept".to_owned(), Status::Idle)]);
+    }
+
+    #[test]
+    fn draft_approvals_are_counted_and_listed_in_the_band() {
+        let mut sessions = HostSessions::default();
+        sessions.apply(LiveCatalogEvent::Reset);
+        sessions.apply(LiveCatalogEvent::DraftWaiting(scope("/work/ox"), true));
+        sessions.apply(LiveCatalogEvent::DraftWaiting(scope("/srv"), true));
+        sessions.settle();
+        assert_eq!(sessions.drafts(Connection::Online), 2);
+        assert_eq!(sessions.drafts(Connection::Offline), 0);
+        let hosts = vec![
+            HostInput {
+                drafts: 1,
+                ..host("a", vec![recent("ask", Status::NeedsApproval, NOW)])
+            },
+            HostInput {
+                drafts: sessions.drafts(Connection::Online),
+                ..host("b", Vec::new())
+            },
+        ];
+        let rows = pick(&hosts, &mut Order::default());
+        assert_eq!(
+            shape(&hosts, &rows),
+            vec![
+                "! 4",
+                "? a 1",
+                "a/ask@0 band",
+                "? b 2",
+                "# a online",
+                "> a 0 0",
+                "# b online",
+            ]
+        );
+        assert_eq!(rows[3].key(&hosts), RowKey::Drafts("b".into()));
+        assert_eq!(drafts_label(1), "Approval waiting on a new thread");
+        assert_eq!(drafts_label(2), "2 approvals waiting on new threads");
     }
 }

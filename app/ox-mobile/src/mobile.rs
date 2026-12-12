@@ -2779,13 +2779,14 @@ impl Mobile {
         } else if from == Screen::Projects && screen != Screen::Projects {
             self.fleet.pause_home();
         }
-        // The All hosts overview follows the other hosts only while it shows.
-        self.sync_overview(window, cx);
         if (screen == Screen::Hosts) != (from == Screen::Hosts) {
             // Entering starts the fleet's polls; leaving stops them and closes
             // the other hosts' read links.
             self.watch_fleet(window, cx);
         }
+        // The All hosts overview follows the other hosts only while it shows.
+        // After the fleet closed its links, so none of these reads is cut.
+        self.sync_overview(window, cx);
         if from == Screen::Routines && screen != Screen::Routines {
             self.leave_routines();
         } else if from == Screen::Conversation && screen == Screen::Routines {
@@ -3285,6 +3286,7 @@ impl Mobile {
         self.draft_save = None;
         self.draft_storage = None;
         self.markdown_cache.borrow_mut().clear();
+        self.keep_departing_host();
         self.catalog.stop();
         self.catalog.clear_search(window, cx);
         self.stop_live_activity();
@@ -3439,9 +3441,10 @@ impl Mobile {
                 match result {
                     Ok(hosts) if app.hosts != hosts => {
                         app.hosts = hosts;
+                        app.overview_hosts_read();
                         app.watch_fleet(window, cx);
                     }
-                    Ok(_) => {}
+                    Ok(_) => app.overview_hosts_read(),
                     Err(error) => app.failure(error, cx),
                 }
                 cx.notify();
