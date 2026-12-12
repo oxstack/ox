@@ -1009,7 +1009,6 @@ impl Store {
                         }
                     }
                 }
-                push_items(&mut item_changes, id, revised, items, previous);
             } else {
                 let mut count = prior_items;
                 let mut reset = false;
@@ -1064,24 +1063,25 @@ impl Store {
                     });
                     continue;
                 }
-                push_items(&mut item_changes, id, revised, items, previous);
             }
             let mut synced_plan_turns: std::collections::HashSet<&str> =
                 std::collections::HashSet::new();
-            for change in &item_changes {
-                if let Change::Append {
-                    turn,
-                    target: AppendTarget::Plan,
-                    text,
-                    ..
-                } = change
-                    && t.reviews.sync_appended_plan_text(
+            if items.len() <= TAIL_ITEMS {
+                for change in &item_changes {
+                    if let Change::Append {
                         turn,
+                        target: AppendTarget::Plan,
                         text,
-                        &mut previous.detail["reviews"],
-                    )
-                {
-                    synced_plan_turns.insert(turn.as_str());
+                        ..
+                    } = change
+                        && t.reviews.sync_appended_plan_text(
+                            turn,
+                            text,
+                            &mut previous.detail["reviews"],
+                        )
+                    {
+                        synced_plan_turns.insert(turn.as_str());
+                    }
                 }
             }
             let (detail, wire_detail) =
@@ -1092,6 +1092,7 @@ impl Store {
                 out.extend(self.finish_note(id, t));
             }
             previous.detail = detail;
+            push_items(&mut item_changes, id, revised, items, previous);
             if let Some(wire_detail) = wire_detail {
                 out.push(Change::TimelineState {
                     thread: id.clone(),
@@ -3752,5 +3753,94 @@ mod session_change_tests {
         );
         let t = replica.transcript("lead").unwrap();
         assert!(t.is_ready() && !t.is_loading() && !t.is_empty());
+    }
+
+    #[test]
+    fn bulk_history_read_populates_fresh_timeline_detail_in_transcript() {
+        let (mut store, scope) = lead_store();
+        let t = store.transcripts.get_mut("lead").unwrap();
+        t.ready = false;
+        t.loading = true;
+        let mut state = store.host_snapshot(&scope);
+        assert_eq!(state.transcripts["lead"].detail["loading"], true);
+        assert_eq!(state.transcripts["lead"].detail["ready"], false);
+
+        let mut replica = Store::remote_client(
+            crate::store::Profile {
+                project: "/test".into(),
+                route: crate::runtime::Route::CODEX_SUBSCRIPTION,
+                provider: "openai".into(),
+            },
+            |_, _| Ok("sent".into()),
+        );
+        replica
+            .apply_host(Server::Snapshot {
+                cursor: Cursor {
+                    epoch: "e".into(),
+                    seq: 0,
+                },
+                scopes: vec![state.clone()],
+            })
+            .unwrap();
+        assert!(replica.transcript("lead").unwrap().is_loading());
+
+        let loaded = store.transcripts.get_mut("lead").unwrap();
+        let bulk_turns = TAIL_ITEMS + 20;
+        for i in 0..bulk_turns {
+            loaded.observe_item(
+                format!("turn-{i}"),
+                format!("msg-{i}"),
+                Item::AgentMessage {
+                    text: format!("message {i}"),
+                    is_update: false,
+                },
+                true,
+                None,
+            );
+        }
+        loaded.observe_item(
+            "turn-0".into(),
+            "plan-0".into(),
+            Item::Plan {
+                text: "Ship the fix".into(),
+            },
+            true,
+            None,
+        );
+        loaded.loading = false;
+        loaded.ready = true;
+
+        let delta = project_lead(&mut store, &mut state);
+        let bulk = delta
+            .iter()
+            .find_map(|change| match change {
+                Change::Transcript { thread, timeline } if thread == "lead" => Some(timeline),
+                _ => None,
+            })
+            .expect("bulk history read must emit Change::Transcript");
+        assert_eq!(bulk.detail["loading"], false);
+        assert_eq!(bulk.detail["ready"], true);
+        assert_eq!(
+            bulk.detail["reviews"]["turns"]["turn-0"]["plan_text"],
+            "Ship the fix"
+        );
+        assert_eq!(bulk.items.len(), bulk_turns + 1);
+
+        apply_remote(&mut replica, delta);
+        let t = replica.transcript("lead").unwrap();
+        assert!(
+            t.is_ready(),
+            "replica must be ready after bulk history read"
+        );
+        assert!(
+            !t.is_loading(),
+            "replica must not regress back to loading after Change::Transcript"
+        );
+        assert_eq!(
+            json!(&t.reviews)["turns"]["turn-0"]["plan_text"],
+            "Ship the fix"
+        );
+        assert_eq!(t.len(), TAIL_ITEMS);
+        assert!(t.has_older());
     }
 }
