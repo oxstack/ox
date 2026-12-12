@@ -10,7 +10,7 @@ use ox_desk_core::{
         Scope, ScopeState, Server, SessionView, VERSION, WorkspaceFile, read_frame, write_frame,
     },
     links::LinkEvent,
-    live_catalog::{LiveCatalogEvent, decode_delta, decode_snapshot},
+    live_catalog::{LiveCatalogEvent, decode_delta},
     runtime::Route,
     store::{Store, replica::ReplicaTransport},
 };
@@ -1657,7 +1657,26 @@ fn subscribe_link_after_classified(
 
 pub(crate) enum CatalogEvent {
     Live(Box<LiveCatalogEvent>),
+    /// Every event of the snapshot frame before it was sent. Activity's
+    /// catalog ignores it; the All hosts overview shows a resumed host's
+    /// new list only at this boundary.
+    SnapshotComplete,
     Disconnected(String),
+}
+
+fn send_snapshot(
+    sender: &flume::Sender<CatalogEvent>,
+    scopes: Vec<ox_desk_core::host_protocol::ScopeState>,
+) -> io::Result<()> {
+    crate::live_sessions::decode_whole_snapshot(
+        scopes,
+        |event| send_catalog(sender, event),
+        || {
+            sender
+                .send(CatalogEvent::SnapshotComplete)
+                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "closed"))
+        },
+    )
 }
 
 /// A closed UI channel is how the screen asks the reader thread to stop.
@@ -1707,14 +1726,12 @@ pub(crate) fn watch_catalog(client: PairedClient) -> io::Result<CatalogWatch> {
         .spawn(move || {
             // The UI consumes this channel as soon as `watch_catalog` returns,
             // so the snapshot can be decoded here without blocking the caller.
-            if decode_snapshot(scopes, |event| send_catalog(&sender, event)).is_err() {
+            if send_snapshot(&sender, scopes).is_err() {
                 return;
             }
             loop {
                 let result = match read_frame(&mut input) {
-                    Ok(Server::Snapshot { scopes, .. }) => {
-                        decode_snapshot(scopes, |event| send_catalog(&sender, event))
-                    }
+                    Ok(Server::Snapshot { scopes, .. }) => send_snapshot(&sender, scopes),
                     Ok(Server::Delta {
                         scope,
                         changes,

@@ -296,8 +296,9 @@ impl HostSessions {
         self.pause(now_ms);
     }
 
-    /// Apply one event from the running watch. A reset starts a new list
-    /// that `settle` shows once the events read so far are applied.
+    /// Apply one event from the running watch. A reset (the start of a
+    /// snapshot frame, first or later) builds a new list aside, and
+    /// `settle` shows it when the watch says that snapshot is complete.
     pub(crate) fn apply(&mut self, event: LiveCatalogEvent) {
         if matches!(event, LiveCatalogEvent::Reset) {
             self.incoming = Some(LiveSessions::default());
@@ -309,7 +310,7 @@ impl HostSessions {
         };
     }
 
-    /// Every event that had arrived is applied: show the new list.
+    /// The snapshot being received is complete: show it.
     pub(crate) fn settle(&mut self) {
         if let Some(fresh) = self.incoming.take() {
             self.live = Some(fresh);
@@ -328,12 +329,12 @@ impl HostSessions {
             .iter()
             .map(|(scope, row)| (scope.clone(), row.id.clone()))
             .collect();
+        // An older saved row the host has archived since stays out, so a
+        // later disconnect, which forgets the archive, cannot bring it back.
         if let Some((_, older)) = self.saved.take() {
-            rows.extend(
-                older
-                    .into_iter()
-                    .filter(|(scope, row)| seen.insert((scope.clone(), row.id.clone()))),
-            );
+            rows.extend(older.into_iter().filter(|(scope, row)| {
+                !live.archived_id(scope, &row.id) && seen.insert((scope.clone(), row.id.clone()))
+            }));
         }
         self.saved = Some((now_ms, rows));
     }
@@ -1382,6 +1383,72 @@ mod tests {
         assert_eq!(states(&rows), [("ask".to_owned(), Status::NeedsApproval)]);
         let (rows, saved_at) = sessions.rows(Connection::Offline);
         assert_eq!(states(&rows), [("ask".to_owned(), Status::Idle)]);
+        assert_eq!(saved_at, Some(NOW_MS));
+    }
+
+    #[test]
+    fn a_partial_snapshot_never_replaces_the_list_shown() {
+        let mut sessions = HostSessions::default();
+        snapshot(
+            &mut sessions,
+            vec![view("ask", "idle", NOW), view("run", "running", NOW)],
+            &["ask"],
+        );
+        sessions.settle();
+        let shown = vec![
+            ("ask".to_owned(), Status::NeedsApproval),
+            ("run".to_owned(), Status::Live),
+        ];
+        sessions.pause(NOW_MS);
+        // The resumed watch sends its snapshot; the frame has only reached
+        // the reset and one scope's waiting set when the channel runs dry.
+        sessions.apply(LiveCatalogEvent::Reset);
+        sessions.apply(LiveCatalogEvent::Waiting(
+            scope("/work/ox"),
+            Default::default(),
+        ));
+        assert_eq!(states(&sessions.rows(Connection::Online).0), shown);
+        // Leaving now keeps the whole list, not the partial one.
+        sessions.pause(NOW_MS + 1);
+        assert_eq!(states(&sessions.rows(Connection::Connecting).0), shown);
+        // A later full snapshot mid-stream is built aside the same way.
+        snapshot(&mut sessions, vec![view("run", "running", NOW)], &[]);
+        sessions.apply(LiveCatalogEvent::Reset);
+        assert_eq!(states(&sessions.rows(Connection::Online).0), shown);
+        sessions.apply(LiveCatalogEvent::Replace(
+            scope("/work/ox"),
+            vec![view("new", "running", NOW).1],
+        ));
+        sessions.settle();
+        let (rows, _) = sessions.rows(Connection::Online);
+        assert!(
+            rows.iter()
+                .any(|r| r.id == "new" && r.status == Status::Live)
+        );
+        assert!(!rows.iter().any(|r| r.status == Status::NeedsApproval));
+    }
+
+    #[test]
+    fn an_archived_saved_row_stays_out_after_a_disconnect() {
+        let mut sessions = HostSessions::default();
+        sessions.seed_saved(
+            NOW_MS - 60_000,
+            vec![view("gone", "idle", NOW), view("kept", "idle", NOW)],
+        );
+        sessions.apply(LiveCatalogEvent::Reset);
+        sessions.apply(LiveCatalogEvent::Archived(
+            scope("/work/ox"),
+            ["gone".to_owned()].into(),
+        ));
+        sessions.apply(LiveCatalogEvent::Replace(
+            scope("/work/ox"),
+            vec![view("kept", "idle", NOW).1],
+        ));
+        sessions.settle();
+        // The watch drops: the archive is forgotten with the live list.
+        sessions.lose(NOW_MS);
+        let (rows, saved_at) = sessions.rows(Connection::Offline);
+        assert_eq!(states(&rows), [("kept".to_owned(), Status::Idle)]);
         assert_eq!(saved_at, Some(NOW_MS));
     }
 

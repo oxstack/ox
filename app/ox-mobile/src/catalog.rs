@@ -617,6 +617,8 @@ impl Catalog {
                     self.state = State::Disconnected(message);
                 }
                 CatalogEvent::Live(event) => self.apply(*event),
+                // Activity applies a snapshot as it arrives, as before.
+                CatalogEvent::SnapshotComplete => {}
             }
         }
         self.approval_count = self.count_approvals();

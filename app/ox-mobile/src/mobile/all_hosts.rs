@@ -434,9 +434,6 @@ impl Mobile {
                         while let Ok(first) = incoming.recv_async().await {
                             let mut batch = vec![first];
                             batch.extend(incoming.try_iter().take(255));
-                            // A snapshot is shown once every event that had
-                            // arrived is applied, never half read.
-                            let drained = incoming.is_empty();
                             let Ok(more) = view.update(cx, |app, cx| {
                                 if !current(app, &pairing) {
                                     return false;
@@ -450,11 +447,13 @@ impl Mobile {
                                         remote::CatalogEvent::Live(event) => {
                                             feed.sessions.apply(*event)
                                         }
+                                        // A snapshot is shown whole, never
+                                        // half read.
+                                        remote::CatalogEvent::SnapshotComplete => {
+                                            feed.sessions.settle()
+                                        }
                                         remote::CatalogEvent::Disconnected(_) => open = false,
                                     }
-                                }
-                                if drained {
-                                    feed.sessions.settle();
                                 }
                                 if open {
                                     feed.connection = Some(Connection::Online);

@@ -8,10 +8,24 @@ use crate::{
     session_tree,
 };
 use ox_desk_core::{
-    host_protocol::{Scope, SessionView},
-    live_catalog::LiveCatalogEvent,
+    host_protocol::{Scope, ScopeState, SessionView},
+    live_catalog::{LiveCatalogEvent, decode_snapshot},
 };
 use std::collections::{HashMap, HashSet};
+
+/// Decode one snapshot frame and then say it is complete. The events are
+/// the shared decoder's, unchanged and in its order; `complete` runs only
+/// after every one of them was emitted, so a consumer can build a snapshot
+/// aside and show it at that boundary instead of guessing from a quiet
+/// channel.
+pub(crate) fn decode_whole_snapshot<E>(
+    scopes: Vec<ScopeState>,
+    emit: impl FnMut(LiveCatalogEvent) -> Result<(), E>,
+    complete: impl FnOnce() -> Result<(), E>,
+) -> Result<(), E> {
+    decode_snapshot(scopes, emit)?;
+    complete()
+}
 
 #[derive(Default)]
 pub(crate) struct LiveSessions {
@@ -226,6 +240,56 @@ mod tests {
         assert!(live.draft_waiting.is_empty());
         assert!(live.apply(LiveCatalogEvent::Reset));
         assert!(live.recent().is_empty());
+    }
+
+    #[test]
+    fn a_snapshot_is_complete_only_after_its_last_event() {
+        let state = |project: &str| ScopeState {
+            scope: scope(project),
+            connection: String::new(),
+            capabilities: Vec::new(),
+            sessions: vec![row("a", "idle")],
+            asks: Vec::new(),
+            transcripts: Default::default(),
+            detail: serde_json::Value::Null,
+            synced: Default::default(),
+        };
+        let seen = std::cell::RefCell::new(Vec::new());
+        decode_whole_snapshot(
+            vec![state("/a"), state("/b")],
+            |event| {
+                seen.borrow_mut()
+                    .push(format!("{event:?}").split('(').next().unwrap().to_owned());
+                Ok::<_, ()>(())
+            },
+            || {
+                seen.borrow_mut().push("Complete".into());
+                Ok(())
+            },
+        )
+        .unwrap();
+        let seen = seen.into_inner();
+        assert_eq!(seen.first().map(String::as_str), Some("Reset"));
+        assert_eq!(seen.last().map(String::as_str), Some("Complete"));
+        assert_eq!(seen.iter().filter(|e| *e == "Complete").count(), 1);
+        assert_eq!(seen.iter().filter(|e| *e == "Replace").count(), 2);
+
+        // A consumer that stopped part way never hears the snapshot is whole.
+        let mut sent = 0;
+        let mut completed = false;
+        let result = decode_whole_snapshot(
+            vec![state("/a"), state("/b")],
+            |_| {
+                sent += 1;
+                if sent == 3 { Err(()) } else { Ok(()) }
+            },
+            || {
+                completed = true;
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert!(!completed);
     }
 
     #[test]
