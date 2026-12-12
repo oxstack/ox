@@ -242,7 +242,17 @@ impl Link {
         });
 
         thread::spawn(move || {
-            let ended = closing.recv().unwrap_or(Closing::Dropped);
+            let ended = loop {
+                match closing.recv_timeout(Duration::from_secs(2)) {
+                    Ok(ended) => break ended,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break Closing::Dropped,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if super::child_exited_unreaped(child.id()) {
+                            break Closing::OutputClosed;
+                        }
+                    }
+                }
+            };
             let group = -(child.id() as i32);
             let grace = Duration::from_millis(250);
             if matches!(ended, Closing::Dropped) {

@@ -142,9 +142,19 @@ impl Link {
             let _ = stderr_done_tx.send(());
         });
         thread::spawn(move || {
-            let reason = closing
-                .recv()
-                .unwrap_or_else(|_| "Connection closed".into());
+            let reason = loop {
+                match closing.recv_timeout(Duration::from_secs(2)) {
+                    Ok(reason) => break reason,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        break "Connection closed".into();
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if super::child_exited_unreaped(child.id()) {
+                            break "Codex exited".into();
+                        }
+                    }
+                }
+            };
             let group = -(child.id() as i32);
             // The direct child stays unreaped until the group signals are sent. Its PID
             // cannot be recycled as a new process group during the grace period.
@@ -314,5 +324,28 @@ subprocess.Popen(
         );
         // Release the detached grandchild now that Closed was observed.
         drop(release);
+    }
+
+    #[test]
+    fn child_exited_unreaped_detects_exit_even_while_grandchild_holds_stdout() {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "sleep 30 & exit 0"])
+            .stdout(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !crate::links::child_exited_unreaped(pid) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for exited child"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        // WNOWAIT kept the direct child unreaped, so group kill + child.wait() still succeed.
+        unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+        let status = child.wait().unwrap();
+        assert!(status.success());
     }
 }

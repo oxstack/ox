@@ -121,6 +121,26 @@ fn take<T: DeserializeOwned>(p: &mut Value, key: &str) -> io::Result<T> {
         .map_err(io::Error::from)
 }
 impl Notification {
+    pub(crate) fn thread_id(&self) -> Option<&str> {
+        match self {
+            Self::Started(row) => Some(&row.id),
+            Self::Closed(thread)
+            | Self::Archived(thread)
+            | Self::Renamed { thread, .. }
+            | Self::Status { thread, .. }
+            | Self::Settings { thread, .. }
+            | Self::Goal { thread, .. }
+            | Self::Diff { thread, .. }
+            | Self::Plan { thread, .. }
+            | Self::FilePatch { thread, .. }
+            | Self::Tokens { thread, .. }
+            | Self::Error { thread, .. } => Some(thread),
+            Self::Resolved(_) | Self::RateLimits(_) | Self::Account { .. } | Self::Login { .. } => {
+                None
+            }
+        }
+    }
+
     pub(super) fn decode(method: Notice, mut p: Value) -> io::Result<Self> {
         Ok(match method {
             Notice::ThreadStarted => Self::Started(Box::new(super::history::catalog_row(take(

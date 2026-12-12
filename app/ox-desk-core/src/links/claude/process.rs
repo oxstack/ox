@@ -122,15 +122,29 @@ impl Process {
             let _ = stderr_done_tx.send(());
         });
         thread::spawn(move || {
-            let reason = match ends.recv_timeout(Duration::from_secs(30)) {
-                Ok(reason) => reason,
-                Err(mpsc::RecvTimeoutError::Timeout) if ready.load(Ordering::Acquire) => {
-                    ends.recv().unwrap_or_else(|_| "Connection closed".into())
+            let init_deadline = std::time::Instant::now() + Duration::from_secs(30);
+            let reason = loop {
+                let wait = if ready.load(Ordering::Acquire) {
+                    Duration::from_secs(2)
+                } else {
+                    let remaining =
+                        init_deadline.saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() {
+                        break "Claude Code timed out initializing the session".into();
+                    }
+                    remaining.min(Duration::from_secs(2))
+                };
+                match ends.recv_timeout(wait) {
+                    Ok(reason) => break reason,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        break "Connection closed".into();
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if crate::links::child_exited_unreaped(child.id()) {
+                            break "Claude Code exited".into();
+                        }
+                    }
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    "Claude Code timed out initializing the session".into()
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => "Connection closed".into(),
             };
             let was_ready = ready.swap(false, Ordering::AcqRel);
             let group = -(child.id() as i32);

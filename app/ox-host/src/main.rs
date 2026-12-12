@@ -27,6 +27,7 @@ mod rolling;
 mod routines;
 mod runtime;
 mod scratch;
+mod swap;
 mod transport;
 mod update_startup;
 mod updates;

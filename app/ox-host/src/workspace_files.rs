@@ -409,7 +409,7 @@ pub(crate) fn fuzzy_search_paths(project: &Path, query: &str) -> Result<Vec<Path
 
 /// Bounded, safe host-side workspace file fuzzy search confined to `project`.
 const FILE_INDEX_CACHE_TTL: Duration = Duration::from_secs(5);
-const MAX_CACHED_PROJECTS: usize = 16;
+const MAX_CACHED_PROJECTS: usize = 6;
 
 struct IndexedFile {
     path: PathBuf,
@@ -430,6 +430,21 @@ struct CachedFileIndex {
 fn file_index_cache() -> &'static Mutex<Vec<CachedFileIndex>> {
     static CACHE: OnceLock<Mutex<Vec<CachedFileIndex>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Drop expired workspace file indexes during idle host maintenance so large
+/// repo listings do not remain pinned in RAM after their 5 s TTL passes.
+pub(crate) fn prune_expired() -> usize {
+    let Ok(mut cache) = file_index_cache().lock() else {
+        return 0;
+    };
+    let now = Instant::now();
+    let before = cache.len();
+    cache.retain(|entry| now.saturating_duration_since(entry.built_at) < FILE_INDEX_CACHE_TTL);
+    if cache.is_empty() && cache.capacity() > 4 {
+        cache.shrink_to_fit();
+    }
+    before.saturating_sub(cache.len())
 }
 
 fn dir_stamp(canonical_project: &Path) -> (Option<SystemTime>, Option<SystemTime>) {
