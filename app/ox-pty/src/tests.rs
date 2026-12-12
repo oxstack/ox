@@ -184,9 +184,11 @@ fn copied_preview_and_direct_argv_preserve_literal_bytes() {
 #[test]
 fn interrupt_goes_through_terminal_line_discipline() {
     let temp = tempfile::tempdir().unwrap();
+    // A signal arriving just before the shell blocks in read leaves the trap
+    // pending until input arrives. Keep evaluating shell commands so the trap runs.
     let (tty, s, u) = command(
         temp.path(),
-        "trap 'exit 23' INT; printf 'waiting'; read -r response",
+        "trap 'exit 23' INT; printf 'waiting'; while :; do :; done",
         &[],
     );
     wait(&s, &u, |s| output(s).contains("waiting"));
