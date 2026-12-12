@@ -45,6 +45,33 @@ fn folder(path: Option<PathBuf>) -> Result<PathBuf, ErrCode> {
         .filter(|p| p.is_dir())
         .ok_or(StatusCode::BAD_REQUEST)
 }
+fn canonical_with_ancestor_fallback(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    if let Ok(canonical) = path.canonicalize() {
+        return Some(canonical);
+    }
+    let mut tail = Vec::new();
+    let mut cur = path;
+    loop {
+        match cur.canonicalize() {
+            Ok(mut base) => {
+                for part in tail.into_iter().rev() {
+                    base.push(part);
+                }
+                return Some(base);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let name = cur.file_name()?;
+                let parent = cur.parent()?;
+                tail.push(name.to_os_string());
+                cur = parent;
+            }
+            Err(_) => return None,
+        }
+    }
+}
 fn valid_branch_name(branch: &str) -> bool {
     let branch = branch.trim();
     !branch.is_empty()
@@ -197,7 +224,22 @@ pub(super) async fn apply(
             Ok(Json(created))
         }
         ProjectAction::ChooseProject { path, route } => {
-            let dir = tokio::task::spawn_blocking(move || folder(Some(path)))
+            if !path.is_absolute() {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            let (dir, missing_fallback) =
+                tokio::task::spawn_blocking(move || match folder(Some(path.clone())) {
+                    Ok(dir) => Ok((Some(dir), None)),
+                    Err(_)
+                        if path
+                            .symlink_metadata()
+                            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+                    {
+                        let candidate = canonical_with_ancestor_fallback(&path);
+                        Ok((None, Some((path, candidate))))
+                    }
+                    Err(code) => Err(code),
+                })
                 .await
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
             if !active.lock().unwrap().alive(&id) {
@@ -206,7 +248,7 @@ pub(super) async fn apply(
             // Desktop can open a project before sign-in and configure its first route there.
             // The session host checks the selected route when starting a runtime.
             let class = active.lock().unwrap().device_class(&id).ok_or(DENY)?;
-            if class == crate::admin::DeviceClass::Phone {
+            let dir = if dir.is_none() || class == crate::admin::DeviceClass::Phone {
                 let hello = tokio::time::timeout(Duration::from_secs(5), async {
                     let mut conn = bridge::connect(&app.host).await?;
                     bridge::write(&mut conn, &Client::Hello { version: VERSION }).await?;
@@ -216,13 +258,35 @@ pub(super) async fn apply(
                 .await
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-                if !matches!(
-                    hello,
-                    Server::Hello { routes, .. } if routes.contains(&route) || route.is_api()
-                ) {
+                let Server::Hello {
+                    projects, routes, ..
+                } = hello
+                else {
+                    return Err(DENY);
+                };
+                if class == crate::admin::DeviceClass::Phone
+                    && !(routes.contains(&route) || route.is_api())
+                {
                     return Err(DENY);
                 }
-            }
+                match dir {
+                    Some(dir) => dir,
+                    None => {
+                        let Some((requested, candidate)) = missing_fallback else {
+                            return Err(StatusCode::BAD_REQUEST);
+                        };
+                        if projects.contains(&requested) {
+                            requested
+                        } else if let Some(candidate) = candidate.filter(|c| projects.contains(c)) {
+                            candidate
+                        } else {
+                            return Err(StatusCode::BAD_REQUEST);
+                        }
+                    }
+                }
+            } else {
+                dir.ok_or(StatusCode::BAD_REQUEST)?
+            };
             if !active.lock().unwrap().alive(&id) {
                 return Err(DENY);
             }

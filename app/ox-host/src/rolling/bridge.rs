@@ -704,7 +704,8 @@ fn owner(pool: &Pool, new: Slot, request: &mut Client) -> io::Result<Option<Slot
     if !pool.tracking() {
         return Ok(None);
     }
-    let canonical = |scope: &Scope| crate::runtime::canonical_scope(scope.clone());
+    let canonical =
+        |scope: &Scope| crate::runtime::canonical_scope_with_ancestor_fallback(scope.clone());
     Ok(Some(match request {
         Client::Act {
             scope,
@@ -866,7 +867,7 @@ fn refused(pool: &Pool, request: &Client) -> io::Result<Option<Box<Server>>> {
             let Some(parent) = opencode_from(action) else {
                 return Ok(None);
             };
-            let scope = crate::runtime::canonical_scope(scope.clone())?;
+            let scope = crate::runtime::canonical_scope_with_ancestor_fallback(scope.clone())?;
             if pool.owners.owner(&scope, "native", parent)? != Some(Slot::Secondary) {
                 return Ok(None);
             }
