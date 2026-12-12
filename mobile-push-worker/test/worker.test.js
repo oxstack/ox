@@ -859,3 +859,71 @@ test('an alert that expires while the provider token is fetched is not sent', as
   assert.deepEqual(await response.json(), { status: 'expired' });
   assert.equal(provider.calls.length, 0);
 });
+
+test('overlapping cold-start requests perform KV I/O within their own request context', async () => {
+  const provider = apns();
+  const baseEnv = env();
+  const kvGets = [];
+  const kvPuts = [];
+  const makeRequestEnv = (requestId) => ({
+    ...baseEnv,
+    TOKENS: {
+      async get(key, format) {
+        kvGets.push(requestId);
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        return baseEnv.TOKENS.get(key, format);
+      },
+      async put(key, value, options) {
+        kvPuts.push(requestId);
+        return baseEnv.TOKENS.put(key, value, options);
+      },
+      async delete(key) {
+        return baseEnv.TOKENS.delete(key);
+      },
+    },
+  });
+
+  const results = await Promise.all(
+    Array.from({ length: 4 }, (_, index) => run(post(alert()), makeRequestEnv(index), provider)),
+  );
+  assert.ok(results.every((r) => r.status === 200 && r.body.status === 'delivered'));
+  // Every cold request ran its own KV get instead of awaiting another request's promise.
+  assert.equal(kvGets.length, 4);
+  // Only the winning signer persisted to KV, and APNs saw one shared JWT.
+  assert.equal(kvPuts.length, 1);
+  const tokens = new Set(provider.calls.map((call) => call.init.headers.authorization));
+  assert.equal(tokens.size, 1);
+});
+
+test('InvalidProviderToken drops the cached token and 2xx cancels the APNs response body', async () => {
+  const environment = env();
+  let cancelled = false;
+  const okBody = new ReadableStream({
+    start(controller) {
+      controller.enqueue(new Uint8Array([123, 125]));
+    },
+    cancel() {
+      cancelled = true;
+    },
+  });
+  let clock = NOW;
+  const first = await handle(post(alert()), environment, {
+    fetch: async () => new Response(okBody, { status: 200 }),
+    now: () => clock,
+  });
+  assert.equal(first.status, 200);
+  assert.equal(cancelled, true);
+
+  const rejected = await run(post(alert()), environment, apns(403, '{"reason":"InvalidProviderToken"}'));
+  assert.equal(rejected.status, 503);
+  assert.equal(rejected.body.reason, 'InvalidProviderToken');
+
+  clock += 5_000;
+  const provider = apns();
+  const next = await handle(post(alert()), environment, {
+    fetch: provider.fetch,
+    now: () => clock,
+  });
+  assert.equal(next.status, 200);
+  assert.equal(provider.calls.length, 1);
+});
