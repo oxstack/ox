@@ -1,5 +1,8 @@
 //! Explicit, local browser verification for humans and tools in a worktree.
 
+#[cfg(test)]
+pub(crate) use component::executable;
+
 use crate::provider::RelayError;
 use reqwest::Url;
 use ring::digest;

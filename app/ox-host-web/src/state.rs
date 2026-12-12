@@ -203,10 +203,9 @@ pub(crate) fn read_registry<T: serde::de::DeserializeOwned + Default>(
         )),
     }
 }
-pub(crate) fn write_registry(dir: &Path, name: &str, data: &impl Serialize) -> io::Result<()> {
-    let bytes = serde_json::to_vec(data)?;
+pub(crate) fn write_registry_bytes(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
-    file.write_all(&bytes)?;
+    file.write_all(bytes)?;
     file.flush()?;
     file.as_file().sync_all()?;
     file.persist(dir.join(name)).map_err(|e| e.error)?;
@@ -216,6 +215,46 @@ pub(crate) fn write_registry(dir: &Path, name: &str, data: &impl Serialize) -> i
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+pub(crate) fn write_registry(dir: &Path, name: &str, data: &impl Serialize) -> io::Result<()> {
+    let bytes = serde_json::to_vec(data)?;
+    write_registry_bytes(dir, name, &bytes)
+}
+
+/// Serialized registry file writes ready to be persisted on a blocking thread
+/// without holding `State`'s mutex.
+pub(crate) struct DiskWritePlan {
+    dir: PathBuf,
+    files: Vec<(&'static str, Vec<u8>)>,
+}
+
+impl DiskWritePlan {
+    pub(crate) fn write_to_disk(self) -> io::Result<()> {
+        for (name, bytes) in self.files {
+            write_registry_bytes(&self.dir, name, &bytes)?;
+        }
+        Ok(())
+    }
+}
+
+/// A prepared `Disk` mutation computed in memory under `State`'s mutex.
+/// Callers take [`Self::take_plan`], run [`DiskWritePlan::write_to_disk`] on a
+/// blocking thread with `State`'s mutex released, and then commit with
+/// [`State::commit_update`].
+pub(crate) struct StagedDiskWrite {
+    plan: DiskWritePlan,
+    next_disk: Disk,
+    flushed_use: HashMap<String, (i64, ClientIdentity)>,
+    base_last_seen: HashMap<String, i64>,
+}
+
+impl StagedDiskWrite {
+    pub(crate) fn take_plan(&mut self) -> DiskWritePlan {
+        DiskWritePlan {
+            dir: self.plan.dir.clone(),
+            files: std::mem::take(&mut self.plan.files),
+        }
+    }
 }
 #[derive(Clone)]
 struct Invite {
@@ -283,6 +322,9 @@ pub(crate) struct State {
     /// off the single-threaded Tokio reactor when `use_flush` is configured.
     pending_use: HashMap<String, ClientIdentity>,
     use_flush: Option<tokio::sync::mpsc::Sender<()>>,
+    /// Serializes async prepare -> blocking fsync -> commit registry writes so
+    /// concurrent writers never reorder on disk while `State`'s mutex stays free.
+    persist_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 
 #[derive(Clone)]
@@ -371,6 +413,7 @@ impl State {
             changed: watch::channel(0).0,
             pending_use: HashMap::new(),
             use_flush: None,
+            persist_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
         };
         // A device paired through Tailscale cannot reach this host any more.
         // Drop it, and remember it so the operator learns to pair it again.
@@ -411,41 +454,108 @@ impl State {
         }
         Ok(state)
     }
+    /// Async lock that serializes disk-persisting `State` mutations so their
+    /// `spawn_blocking` writes never race on disk while `State`'s mutex is unlocked.
+    pub(crate) fn persist_lock(&self) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+        std::sync::Arc::clone(&self.persist_lock)
+    }
     /// Enable non-blocking `record_use` updates: `last_used` and `ClientIdentity`
     /// changes update in-memory state immediately and signal `flush` so a
-    /// background blocking task persists them via [`Self::flush_pending_use`].
+    /// background blocking task persists them via [`Self::prepare_pending_use_flush`].
     pub(crate) fn enable_deferred_use_flush(&mut self, flush: tokio::sync::mpsc::Sender<()>) {
         self.use_flush = Some(flush);
     }
-    /// Persist any deferred `last_used` / `ClientIdentity` updates to disk.
-    pub(crate) fn flush_pending_use(&mut self) -> io::Result<()> {
+    /// Prepare a non-blocking flush of any deferred `last_used` / `ClientIdentity`
+    /// updates so the `fsync` can run on a blocking thread without holding `State`.
+    pub(crate) fn prepare_pending_use_flush(&self) -> io::Result<Option<StagedDiskWrite>> {
         if self.pending_use.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
-        self.update(|_| {})
+        self.prepare_update(|_| {}).map(Some)
     }
-    fn update(&mut self, change: impl FnOnce(&mut Disk)) -> io::Result<()> {
+    /// Persist any deferred `last_used` / `ClientIdentity` updates to disk synchronously.
+    #[cfg(test)]
+    pub(crate) fn flush_pending_use(&mut self) -> io::Result<()> {
+        if let Some(mut staged) = self.prepare_pending_use_flush()? {
+            staged.take_plan().write_to_disk()?;
+            self.commit_update(staged);
+        }
+        Ok(())
+    }
+    fn prepare_update(&self, change: impl FnOnce(&mut Disk)) -> io::Result<StagedDiskWrite> {
         let mut disk = self.disk.clone();
+        let base_last_seen: HashMap<String, i64> = self
+            .disk
+            .devices
+            .iter()
+            .map(|(id, reg)| (id.clone(), reg.last_seen))
+            .collect();
+        let mut flushed_use = HashMap::with_capacity(self.pending_use.len());
         for (id, reported) in &self.pending_use {
             if let Some(reg) = disk.devices.get_mut(id) {
-                reg.device.last_used = reg.last_used();
+                let last_used = reg.last_used();
+                reg.device.last_used = last_used;
                 reg.device.client.refresh(reported.clone());
+                flushed_use.insert(id.clone(), (last_used, reported.clone()));
             }
         }
         change(&mut disk);
         let (operators, workers) = disk.clone().split();
         let (old_operators, old_workers) = self.disk.clone().split();
+        let mut files = Vec::new();
         // Write the worker grants first, so a change that drops both groups
         // never leaves a worker grant behind the operator registry.
         if workers != old_workers && !(workers.devices.is_empty() && old_workers.devices.is_empty())
         {
-            write_registry(&self.dir, "incoming-worker-hosts.json", &workers)?;
+            files.push(("incoming-worker-hosts.json", serde_json::to_vec(&workers)?));
         }
         if operators != old_operators {
-            write_registry(&self.dir, "remote.json", &operators)?;
+            files.push(("remote.json", serde_json::to_vec(&operators)?));
         }
-        self.disk = disk;
-        self.pending_use.clear();
+        Ok(StagedDiskWrite {
+            plan: DiskWritePlan {
+                dir: self.dir.clone(),
+                files,
+            },
+            next_disk: disk,
+            flushed_use,
+            base_last_seen,
+        })
+    }
+    pub(crate) fn commit_update(&mut self, mut staged: StagedDiskWrite) {
+        // Preserve any concurrent `record_use` timestamps that actually
+        // advanced after `prepare_update` while `State`'s mutex was released.
+        for (id, next_reg) in &mut staged.next_disk.devices {
+            if let Some(live_reg) = self.disk.devices.get(id)
+                && staged
+                    .base_last_seen
+                    .get(id)
+                    .is_some_and(|&base| live_reg.last_seen > base)
+            {
+                next_reg.last_seen = next_reg.last_seen.max(live_reg.last_seen);
+            }
+        }
+        self.disk = staged.next_disk;
+        self.pending_use.retain(|id, current| {
+            let Some(reg) = self.disk.devices.get(id) else {
+                return false;
+            };
+            !matches!(
+                staged.flushed_use.get(id),
+                Some((flushed_last_used, flushed_client))
+                    if current == flushed_client && reg.last_seen <= *flushed_last_used
+            )
+        });
+        if !self.pending_use.is_empty()
+            && let Some(flush) = &self.use_flush
+        {
+            let _ = flush.try_send(());
+        }
+    }
+    fn update(&mut self, change: impl FnOnce(&mut Disk)) -> io::Result<()> {
+        let mut staged = self.prepare_update(change)?;
+        staged.take_plan().write_to_disk()?;
+        self.commit_update(staged);
         Ok(())
     }
     /// The host's own secret key, created on first use. It is the host's
@@ -477,17 +587,22 @@ impl State {
     pub fn iroh_enabled(&self) -> bool {
         self.disk.iroh
     }
-    /// Record that the iroh listener started on `origin`, or that the user
-    /// turned the host key off. The choice is saved; a listener that fails to
-    /// start leaves it saved for the next start.
-    pub fn set_iroh(&mut self, origin: Option<String>) -> io::Result<()> {
+    pub(crate) fn prepare_set_iroh(
+        &self,
+        origin: &Option<String>,
+    ) -> io::Result<Option<StagedDiskWrite>> {
         let enabled = origin.is_some();
         if enabled != self.disk.iroh || (enabled && !self.disk.iroh_known) {
-            self.update(|d| {
+            self.prepare_update(|d| {
                 d.iroh = enabled;
                 d.iroh_known |= enabled;
-            })?;
+            })
+            .map(Some)
+        } else {
+            Ok(None)
         }
+    }
+    pub(crate) fn commit_set_iroh(&mut self, origin: Option<String>) {
         if origin != self.iroh {
             self.iroh = origin;
             if self.iroh.is_none() {
@@ -499,6 +614,17 @@ impl State {
             }
             self.signal();
         }
+    }
+    /// Record that the iroh listener started on `origin`, or that the user
+    /// turned the host key off. The choice is saved; a listener that fails to
+    /// start leaves it saved for the next start.
+    #[cfg(test)]
+    pub fn set_iroh(&mut self, origin: Option<String>) -> io::Result<()> {
+        if let Some(mut staged) = self.prepare_set_iroh(&origin)? {
+            staged.take_plan().write_to_disk()?;
+            self.commit_update(staged);
+        }
+        self.commit_set_iroh(origin);
         Ok(())
     }
     /// The address invitations and windows are redeemed on.
@@ -507,7 +633,7 @@ impl State {
             .as_ref()
             .ok_or_else(|| io::Error::other("Turn on remote access first"))
     }
-    fn signal(&self) {
+    pub(crate) fn signal(&self) {
         self.changed.send_modify(|n| *n = n.wrapping_add(1))
     }
     pub fn key_destinations_path(&self) -> std::path::PathBuf {
@@ -568,12 +694,23 @@ impl State {
     pub fn confirm_terminal_start(&self) -> bool {
         self.disk.confirm_terminal_start
     }
-    pub fn set_confirm_terminal_start(&mut self, enabled: bool) -> io::Result<()> {
+    pub(crate) fn prepare_set_confirm_terminal_start(
+        &self,
+        enabled: bool,
+    ) -> io::Result<Option<StagedDiskWrite>> {
         if self.disk.confirm_terminal_start == enabled {
-            return Ok(());
+            return Ok(None);
         }
-        self.update(|d| d.confirm_terminal_start = enabled)?;
-        self.signal();
+        self.prepare_update(|d| d.confirm_terminal_start = enabled)
+            .map(Some)
+    }
+    #[cfg(test)]
+    pub fn set_confirm_terminal_start(&mut self, enabled: bool) -> io::Result<()> {
+        if let Some(mut staged) = self.prepare_set_confirm_terminal_start(enabled)? {
+            staged.take_plan().write_to_disk()?;
+            self.commit_update(staged);
+            self.signal();
+        }
         Ok(())
     }
     pub fn inactive_expiry_days(&self) -> Option<u32> {
@@ -581,7 +718,10 @@ impl State {
             .inactive_expiry_secs
             .map(|secs| (secs / (24 * 3600)).clamp(1, 3650) as u32)
     }
-    pub fn set_inactive_expiry_days(&mut self, days: Option<u32>) -> io::Result<()> {
+    pub(crate) fn prepare_set_inactive_expiry_days(
+        &self,
+        days: Option<u32>,
+    ) -> io::Result<Option<StagedDiskWrite>> {
         let secs = match days {
             None => None,
             Some(d) if (1..=3650).contains(&d) => Some(i64::from(d) * 24 * 3600),
@@ -593,13 +733,21 @@ impl State {
             }
         };
         if self.disk.inactive_expiry_secs == secs {
-            return Ok(());
+            return Ok(None);
         }
-        self.update(|d| {
+        self.prepare_update(|d| {
             d.inactive_expiry_secs = secs;
             d.devices.retain(|_, r| r.current(secs));
-        })?;
-        self.signal();
+        })
+        .map(Some)
+    }
+    #[cfg(test)]
+    pub fn set_inactive_expiry_days(&mut self, days: Option<u32>) -> io::Result<()> {
+        if let Some(mut staged) = self.prepare_set_inactive_expiry_days(days)? {
+            staged.take_plan().write_to_disk()?;
+            self.commit_update(staged);
+            self.signal();
+        }
         Ok(())
     }
     pub fn reply(&self, pairing: Option<Pairing>) -> Reply {
@@ -1125,15 +1273,15 @@ impl State {
         }
         self.disk.devices.get(id)?.device.worker.as_ref()
     }
-    pub fn edit_worker(
-        &mut self,
+    pub(crate) fn prepare_edit_worker(
+        &self,
         id: &str,
         before: &crate::admin::WorkerGrant,
         may_launch: bool,
         ceiling: ox_desk_core::modes::Level,
         may_sync_memory: Option<bool>,
         may_accept_moves: Option<bool>,
-    ) -> io::Result<()> {
+    ) -> io::Result<StagedDiskWrite> {
         let mut grant = self
             .worker_grant(id)
             .ok_or_else(|| io::Error::other("Unknown worker link"))?
@@ -1152,16 +1300,37 @@ impl State {
         if let Some(allowed) = may_accept_moves {
             grant.may_accept_moves = allowed;
         }
-        self.update(|disk| configure_workers(disk.devices.get_mut(id).unwrap(), grant))?;
-        self.signal();
-        Ok(())
+        self.prepare_update(|disk| configure_workers(disk.devices.get_mut(id).unwrap(), grant))
     }
-    pub(crate) fn routine_access(
+    #[cfg(test)]
+    pub fn edit_worker(
         &mut self,
         id: &str,
         before: &crate::admin::WorkerGrant,
-        enabled: bool,
+        may_launch: bool,
+        ceiling: ox_desk_core::modes::Level,
+        may_sync_memory: Option<bool>,
+        may_accept_moves: Option<bool>,
     ) -> io::Result<()> {
+        let mut staged = self.prepare_edit_worker(
+            id,
+            before,
+            may_launch,
+            ceiling,
+            may_sync_memory,
+            may_accept_moves,
+        )?;
+        staged.take_plan().write_to_disk()?;
+        self.commit_update(staged);
+        self.signal();
+        Ok(())
+    }
+    pub(crate) fn prepare_routine_access(
+        &self,
+        id: &str,
+        before: &crate::admin::WorkerGrant,
+        enabled: bool,
+    ) -> io::Result<StagedDiskWrite> {
         let mut grant = self
             .worker_grant(id)
             .ok_or_else(|| io::Error::other("Unknown worker link"))?
@@ -1173,18 +1342,27 @@ impl State {
             ));
         }
         grant.may_manage_routines = enabled;
-        self.update(|disk| configure_workers(disk.devices.get_mut(id).unwrap(), grant))?;
-        self.signal();
-        Ok(())
+        self.prepare_update(|disk| configure_workers(disk.devices.get_mut(id).unwrap(), grant))
     }
-    /// Turn the link's command grant on or off. Turning it off, like
-    /// revoking the link, ends the shells it has open (see `host_shell`).
-    pub(crate) fn command_access(
+    #[cfg(test)]
+    pub(crate) fn routine_access(
         &mut self,
         id: &str,
         before: &crate::admin::WorkerGrant,
         enabled: bool,
     ) -> io::Result<()> {
+        let mut staged = self.prepare_routine_access(id, before, enabled)?;
+        staged.take_plan().write_to_disk()?;
+        self.commit_update(staged);
+        self.signal();
+        Ok(())
+    }
+    pub(crate) fn prepare_command_access(
+        &self,
+        id: &str,
+        before: &crate::admin::WorkerGrant,
+        enabled: bool,
+    ) -> io::Result<StagedDiskWrite> {
         let mut grant = self
             .worker_grant(id)
             .ok_or_else(|| io::Error::other("Unknown worker link"))?
@@ -1196,7 +1374,20 @@ impl State {
             ));
         }
         grant.may_run_commands = enabled;
-        self.update(|disk| disk.devices.get_mut(id).unwrap().device.worker = Some(grant))?;
+        self.prepare_update(|disk| disk.devices.get_mut(id).unwrap().device.worker = Some(grant))
+    }
+    /// Turn the link's command grant on or off. Turning it off, like
+    /// revoking the link, ends the shells it has open (see `host_shell`).
+    #[cfg(test)]
+    pub(crate) fn command_access(
+        &mut self,
+        id: &str,
+        before: &crate::admin::WorkerGrant,
+        enabled: bool,
+    ) -> io::Result<()> {
+        let mut staged = self.prepare_command_access(id, before, enabled)?;
+        staged.take_plan().write_to_disk()?;
+        self.commit_update(staged);
         self.signal();
         Ok(())
     }
@@ -1215,16 +1406,24 @@ impl State {
                 .and_then(|r| r.endpoint.as_deref())
                 != Some(endpoint)
     }
+    pub(crate) fn prepare_note_endpoint(
+        &self,
+        id: &str,
+        endpoint: &str,
+    ) -> io::Result<Option<StagedDiskWrite>> {
+        if !self.needs_endpoint(id, endpoint) {
+            return Ok(None);
+        }
+        self.prepare_update(|d| d.devices.get_mut(id).unwrap().endpoint = Some(endpoint.to_owned()))
+            .map(Some)
+    }
     /// Record the endpoint key a current device connected with. A new or
     /// changed key wakes the relay vouching.
     pub fn note_endpoint(&mut self, id: &str, endpoint: &str) {
-        if !self.needs_endpoint(id, endpoint) {
-            return;
-        }
-        if self
-            .update(|d| d.devices.get_mut(id).unwrap().endpoint = Some(endpoint.to_owned()))
-            .is_ok()
+        if let Ok(Some(mut staged)) = self.prepare_note_endpoint(id, endpoint)
+            && staged.take_plan().write_to_disk().is_ok()
         {
+            self.commit_update(staged);
             self.signal();
         }
     }
@@ -1278,7 +1477,11 @@ impl State {
         let r = self.disk.devices.get(id)?;
         (self.alive(id) && r.device.terminal).then_some(r.terminal_generation)
     }
-    pub fn terminal_grant(&mut self, id: &str, enabled: bool) -> io::Result<()> {
+    pub(crate) fn prepare_terminal_grant(
+        &self,
+        id: &str,
+        enabled: bool,
+    ) -> io::Result<Option<StagedDiskWrite>> {
         let r = self
             .disk
             .devices
@@ -1290,23 +1493,38 @@ impl State {
             ));
         }
         if r.device.terminal == enabled {
-            return Ok(());
+            return Ok(None);
         }
         let generation = r
             .terminal_generation
             .checked_add(1)
             .ok_or_else(|| io::Error::other("Device generation exhausted"))?;
-        self.update(|disk| {
+        self.prepare_update(|disk| {
             let r = disk.devices.get_mut(id).expect("registered device");
             r.device.terminal = enabled;
             r.terminal_generation = generation;
-        })?;
+        })
+        .map(Some)
+    }
+    pub(crate) fn commit_terminal_grant(&mut self, id: &str) {
         self.challenges
             .retain(|_, c| c.id != id || c.purpose != Purpose::Terminal);
         self.signal();
+    }
+    #[cfg(test)]
+    pub fn terminal_grant(&mut self, id: &str, enabled: bool) -> io::Result<()> {
+        if let Some(mut staged) = self.prepare_terminal_grant(id, enabled)? {
+            staged.take_plan().write_to_disk()?;
+            self.commit_update(staged);
+            self.commit_terminal_grant(id);
+        }
         Ok(())
     }
-    pub fn rename_device(&mut self, id: &str, label: &str) -> io::Result<()> {
+    pub(crate) fn prepare_rename_device(
+        &self,
+        id: &str,
+        label: &str,
+    ) -> io::Result<Option<StagedDiskWrite>> {
         if !valid_label(label) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1323,20 +1541,34 @@ impl State {
             .device;
         let label = label.trim();
         if device.label == label {
-            return Ok(());
+            return Ok(None);
         }
-        self.update(|d| d.devices.get_mut(id).unwrap().device.label = label.to_owned())
+        self.prepare_update(|d| d.devices.get_mut(id).unwrap().device.label = label.to_owned())
+            .map(Some)
     }
-    pub fn dismiss_legacy_pairing(&mut self, id: &str) -> io::Result<()> {
+    #[cfg(test)]
+    pub fn rename_device(&mut self, id: &str, label: &str) -> io::Result<()> {
+        if let Some(mut staged) = self.prepare_rename_device(id, label)? {
+            staged.take_plan().write_to_disk()?;
+            self.commit_update(staged);
+        }
+        Ok(())
+    }
+    pub(crate) fn prepare_dismiss_legacy_pairing(
+        &self,
+        id: &str,
+    ) -> io::Result<Option<StagedDiskWrite>> {
         if self
             .disk
             .legacy_tailscale
             .iter()
             .any(|entry| entry.id == id)
         {
-            self.update(|d| d.legacy_tailscale.retain(|entry| entry.id != id))?;
+            self.prepare_update(|d| d.legacy_tailscale.retain(|entry| entry.id != id))
+                .map(Some)
+        } else {
+            Ok(None)
         }
-        Ok(())
     }
     pub fn push_alerts_enabled(&self, id: &str) -> bool {
         let expiry = self.disk.inactive_expiry_secs;
@@ -1346,14 +1578,22 @@ impl State {
                 && r.push_preferences.alerts_enabled()
         })
     }
-    pub fn revoke(&mut self, id: &str) -> io::Result<()> {
-        self.update(|d| {
+    pub(crate) fn prepare_revoke(&self, id: &str) -> io::Result<StagedDiskWrite> {
+        self.prepare_update(|d| {
             d.devices.remove(id);
-        })?;
+        })
+    }
+    pub(crate) fn commit_revoke(&mut self, id: &str) {
         self.challenges.retain(|_, c| c.id != id);
         self.invites
             .retain(|_, invite| invite.issuer.as_deref() != Some(id));
         self.signal();
+    }
+    pub fn revoke(&mut self, id: &str) -> io::Result<()> {
+        let mut staged = self.prepare_revoke(id)?;
+        staged.take_plan().write_to_disk()?;
+        self.commit_update(staged);
+        self.commit_revoke(id);
         Ok(())
     }
     /// Tests: the host forgets every challenge it issued, as it does after a minute.
@@ -1453,11 +1693,11 @@ impl State {
         self.record_use(id, c.client);
         true
     }
-    pub(crate) fn push_preferences(
-        &mut self,
+    pub(crate) fn prepare_push_preferences(
+        &self,
         id: &str,
         change: Option<PreferenceEdit>,
-    ) -> io::Result<PreferenceState> {
+    ) -> io::Result<(Option<StagedDiskWrite>, PreferenceState)> {
         if !self.alive(id) {
             return Err(io::Error::other("Device expired"));
         }
@@ -1471,19 +1711,59 @@ impl State {
         }
         let registration = &self.disk.devices[id];
         let mut preferences = registration.push_preferences;
-        if let Some(change) = change {
+        let staged = if let Some(change) = change {
             preferences.set(change);
             if preferences != registration.push_preferences {
-                self.update(|disk| {
+                Some(self.prepare_update(|disk| {
                     disk.devices.get_mut(id).unwrap().push_preferences = preferences;
-                })?;
-                self.signal();
+                })?)
+            } else {
+                None
             }
+        } else {
+            None
+        };
+        Ok((
+            staged,
+            PreferenceState {
+                preferences,
+                subscribed: false,
+            },
+        ))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_preferences(
+        &mut self,
+        id: &str,
+        change: Option<PreferenceEdit>,
+    ) -> io::Result<PreferenceState> {
+        let (staged, state) = self.prepare_push_preferences(id, change)?;
+        if let Some(mut staged) = staged {
+            staged.take_plan().write_to_disk()?;
+            self.commit_update(staged);
+            self.signal();
         }
-        Ok(PreferenceState {
-            preferences,
-            subscribed: false,
-        })
+        Ok(state)
+    }
+
+    pub(crate) fn prepare_approval_actions(
+        &self,
+        id: &str,
+        enabled: Option<bool>,
+    ) -> io::Result<(Option<StagedDiskWrite>, Option<bool>)> {
+        if !self.alive(id) || self.device_class(id) != Some(DeviceClass::Phone) {
+            return Ok((None, None));
+        }
+        let current = self.disk.devices[id].approval_actions;
+        let staged = if let Some(enabled) = enabled.filter(|enabled| *enabled != current) {
+            Some(self.prepare_update(|disk| {
+                disk.devices.get_mut(id).unwrap().approval_actions = enabled;
+            })?)
+        } else {
+            None
+        };
+        Ok((staged, Some(enabled.unwrap_or(current))))
     }
 
     /// Read or change a phone's explicit opt-in for notification decisions.
@@ -1493,16 +1773,12 @@ impl State {
         id: &str,
         enabled: Option<bool>,
     ) -> io::Result<Option<bool>> {
-        if !self.alive(id) || self.device_class(id) != Some(DeviceClass::Phone) {
-            return Ok(None);
+        let (staged, result) = self.prepare_approval_actions(id, enabled)?;
+        if let Some(mut staged) = staged {
+            staged.take_plan().write_to_disk()?;
+            self.commit_update(staged);
         }
-        let current = self.disk.devices[id].approval_actions;
-        if let Some(enabled) = enabled.filter(|enabled| *enabled != current) {
-            self.update(|disk| {
-                disk.devices.get_mut(id).unwrap().approval_actions = enabled;
-            })?;
-        }
-        Ok(Some(enabled.unwrap_or(current)))
+        Ok(result)
     }
 
     pub(crate) fn allows_push(&self, id: &str, event: Event) -> bool {
@@ -3268,6 +3544,50 @@ mod tests {
         assert_eq!(
             persisted.client,
             ClientIdentity::new(Some("iOS"), Some("1.0.1"))
+        );
+
+        // Two-phase prepare -> write_to_disk -> commit preserves concurrent
+        // `record_use` updates that arrive while `State` is unlocked during fsync.
+        at(start + 240);
+        let nonce2 = s
+            .challenge(
+                &id,
+                Purpose::Connect,
+                Some(ClientIdentity::new(Some("iOS"), Some("1.0.2"))),
+            )
+            .unwrap();
+        assert!(s.prove(&id, Purpose::Connect, &nonce2, &sign(&key, &nonce2)));
+        assert!(rx.try_recv().is_ok());
+        let mut staged = s.prepare_pending_use_flush().unwrap().unwrap();
+        let plan = staged.take_plan();
+
+        // Simulate a concurrent request arriving while `plan.write_to_disk()` runs.
+        at(start + 300);
+        let nonce3 = s
+            .challenge(
+                &id,
+                Purpose::Connect,
+                Some(ClientIdentity::new(Some("iOS"), Some("1.0.3"))),
+            )
+            .unwrap();
+        assert!(s.prove(&id, Purpose::Connect, &nonce3, &sign(&key, &nonce3)));
+        let _ = rx.try_recv();
+
+        plan.write_to_disk().unwrap();
+        s.commit_update(staged);
+        // Newer in-memory timestamp and pending update are preserved and re-queued.
+        assert_eq!(s.reply(None).devices[0].last_used, start + 300);
+        assert_eq!(
+            s.reply(None).devices[0].client,
+            ClientIdentity::new(Some("iOS"), Some("1.0.3"))
+        );
+        assert!(rx.try_recv().is_ok());
+        s.flush_pending_use().unwrap();
+        let final_persisted = &open(dir.path()).reply(None).devices[0];
+        assert_eq!(final_persisted.last_used, start + 300);
+        assert_eq!(
+            final_persisted.client,
+            ClientIdentity::new(Some("iOS"), Some("1.0.3"))
         );
     }
 }

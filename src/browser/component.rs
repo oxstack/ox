@@ -20,7 +20,7 @@ use std::time::Duration;
 
 #[cfg(test)]
 #[path = "../../tests/common/executable.rs"]
-mod executable;
+pub(crate) mod executable;
 
 const RELEASES_URL: &str = "https://api.github.com/repos/vercel-labs/agent-browser/releases";
 const DOWNLOAD_URL: &str = "https://github.com/vercel-labs/agent-browser/releases/download";

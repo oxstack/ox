@@ -86,11 +86,13 @@ impl Changed {
     }
     /// Whether a broad catalog/session refresh is needed (all `SessionView`s
     /// may have changed, not just individual rows in `dirty_catalog_rows`).
+    /// `Changed::ASK` only affects the specific threads whose asks changed, so
+    /// projection updates those rows individually in O(1).
     pub fn affects_all_sessions(&self) -> bool {
-        self.bits & (Self::THREADS | Self::ASK | Self::CONNECTION) != 0
+        self.bits & (Self::THREADS | Self::CONNECTION) != 0
     }
     pub fn affects_catalog(&self) -> bool {
-        self.affects_all_sessions() || !self.catalog_rows.is_empty()
+        self.affects_all_sessions() || self.bits & Self::ASK != 0 || !self.catalog_rows.is_empty()
     }
     pub fn affects_view(&self, selected: Option<&str>) -> bool {
         self.bits != 0
