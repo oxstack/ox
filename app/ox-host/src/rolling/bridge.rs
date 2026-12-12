@@ -278,10 +278,20 @@ impl Connection {
                 Event::Closed(Peer::Public) => break,
                 Event::Closed(Peer::Local) if matches!(self.mode, Mode::Remote) => (),
                 Event::Closed(Peer::Local) => break,
-                Event::Closed(Peer::Remote(n)) if n == self.epoch => match self.mode {
+                Event::Closed(Peer::Remote(n)) if n == self.epoch => match &self.mode {
                     Mode::Remote => break,
-                    Mode::Merged(_) => {
+                    Mode::Merged(backend) => {
+                        let backend = backend.clone();
                         self.streams.remote = None;
+                        let (frames, resubscribe_local) =
+                            self.views.drop_remote(&self.pool, &backend)?;
+                        for frame in frames {
+                            write_frame(&mut self.streams.public, &frame)?;
+                        }
+                        if resubscribe_local && let Some(sub) = &self.subscription {
+                            self.views.subscribe(false);
+                            write_frame(&mut self.streams.local, &sub.frame())?;
+                        }
                         self.schedule_retry();
                     }
                     _ => (),

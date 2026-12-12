@@ -68,13 +68,19 @@ pub(super) struct Kept {
     heads: HashMap<Scope, Head>,
 }
 
+struct PendingReply<T> {
+    original: String,
+    first: Option<(bool, T)>,
+    wait_both: bool,
+}
+
 pub(super) struct Views {
     rows: [HashMap<Scope, Rows>; 2],
     snapshots: [Option<Vec<ScopeState>>; 2],
     pending: Option<Vec<(bool, Server)>>,
     pending_bytes: usize,
-    processes: HashMap<String, (String, Option<Vec<ProcessView>>)>,
-    fleet: HashMap<String, (String, Option<(bool, FleetSummary)>)>,
+    processes: HashMap<String, PendingReply<Vec<ProcessView>>>,
+    fleet: HashMap<String, PendingReply<FleetSummary>>,
     seq: u64,
     epoch: String,
     /// The last engine cursor each side's emitted frames followed.
@@ -159,14 +165,109 @@ impl Views {
     pub fn request_processes(&mut self, id: &mut String) {
         let key = uuid::Uuid::new_v4().to_string();
         let original = std::mem::replace(id, key.clone());
-        self.processes.insert(key, (original, None));
+        self.processes.insert(
+            key,
+            PendingReply {
+                original,
+                first: None,
+                wait_both: true,
+            },
+        );
     }
 
     /// One fleet card for the host: both engines' activity, the primary's resources.
     pub fn request_fleet(&mut self, id: &mut String) {
         let key = uuid::Uuid::new_v4().to_string();
         let original = std::mem::replace(id, key.clone());
-        self.fleet.insert(key, (original, None));
+        self.fleet.insert(
+            key,
+            PendingReply {
+                original,
+                first: None,
+                wait_both: true,
+            },
+        );
+    }
+
+    /// Release any snapshot or merged request waiting on the second engine after its
+    /// connection closes, so primary-owned views and RPCs stay responsive while the
+    /// bridge reconnects in the background. Returns frames to forward to the client
+    /// and whether the primary must be asked for a fresh snapshot (interrupted resume).
+    pub fn drop_remote(
+        &mut self,
+        pool: &Pool,
+        backend: &Backend,
+    ) -> io::Result<(Vec<Server>, bool)> {
+        let mut out = Vec::new();
+        let mut resubscribe_local = false;
+        if self.resuming.is_some() {
+            self.resuming = None;
+            self.resubscribe = None;
+            resubscribe_local = true;
+        } else if self.pending.is_some() && self.snapshots[1].is_none() {
+            self.snapshots[1] = Some(Vec::new());
+            if self.snapshots[0].is_some() {
+                let snapshot = self.join_snapshots(pool, backend)?;
+                out.extend(self.flush_pending(pool, backend, snapshot)?);
+            }
+        }
+        let process_keys: Vec<String> = self.processes.keys().cloned().collect();
+        for key in process_keys {
+            let release = matches!(
+                self.processes.get(&key),
+                Some(PendingReply {
+                    first: Some((false, _)),
+                    wait_both: true,
+                    ..
+                })
+            );
+            if release {
+                if let Some(PendingReply {
+                    original,
+                    first: Some((_, processes)),
+                    ..
+                }) = self.processes.remove(&key)
+                {
+                    out.push(Server::Processes {
+                        id: original,
+                        processes,
+                    });
+                }
+            } else if let Some(entry) = self.processes.get_mut(&key)
+                && entry.first.is_none()
+            {
+                entry.wait_both = false;
+            }
+        }
+        let fleet_keys: Vec<String> = self.fleet.keys().cloned().collect();
+        for key in fleet_keys {
+            let release = matches!(
+                self.fleet.get(&key),
+                Some(PendingReply {
+                    first: Some((false, _)),
+                    wait_both: true,
+                    ..
+                })
+            );
+            if release {
+                if let Some(PendingReply {
+                    original,
+                    first: Some((_, summary)),
+                    ..
+                }) = self.fleet.remove(&key)
+                {
+                    out.push(Server::FleetSummary {
+                        id: original,
+                        summary,
+                    });
+                }
+            } else if let Some(entry) = self.fleet.get_mut(&key)
+                && entry.first.is_none()
+            {
+                entry.wait_both = false;
+            }
+        }
+        Ok((out, resubscribe_local))
     }
 
     /// A full subscription. Without the second engine, its last rows stay listed
@@ -317,18 +418,80 @@ impl Views {
         let Some(public) = self.project(pool, backend, remote, frame)? else {
             return Ok(vec![]);
         };
-        if matches!(&public, Server::Snapshot { .. })
-            && let Some(pending) = self.pending.take()
-        {
-            let mut frames = vec![public];
-            for (remote, frame) in pending {
-                if let Some(delta) = self.project(pool, backend, remote, frame)? {
-                    frames.push(delta);
-                }
-            }
-            return Ok(frames);
+        if matches!(&public, Server::Snapshot { .. }) {
+            return self.flush_pending(pool, backend, public);
         }
         Ok(vec![public])
+    }
+
+    fn flush_pending(
+        &mut self,
+        pool: &Pool,
+        backend: &Backend,
+        public: Server,
+    ) -> io::Result<Vec<Server>> {
+        let Some(pending) = self.pending.take() else {
+            return Ok(vec![public]);
+        };
+        self.pending_bytes = 0;
+        let mut frames = vec![public];
+        for (remote, frame) in pending {
+            if let Some(delta) = self.project(pool, backend, remote, frame)? {
+                frames.push(delta);
+            }
+        }
+        Ok(frames)
+    }
+
+    fn join_snapshots(&mut self, pool: &Pool, backend: &Backend) -> io::Result<Server> {
+        self.sources.clear();
+        self.details.clear();
+        let mut joined = self.snapshots[0].take().unwrap();
+        for s in &joined {
+            self.details.insert(s.scope.clone(), 0);
+            for thread in s.transcripts.keys() {
+                self.sources.insert((s.scope.clone(), thread.clone()), 0);
+            }
+        }
+        for new in self.snapshots[1].take().unwrap() {
+            if let Some(old) = joined.iter_mut().find(|s| s.scope == new.scope) {
+                for (thread, timeline) in new.transcripts {
+                    if !old.transcripts.contains_key(&thread)
+                        || pool.owners.owner(&new.scope, "native", &thread)?
+                            == Some(Slot::Secondary)
+                    {
+                        self.sources.insert((new.scope.clone(), thread.clone()), 1);
+                        old.transcripts.insert(thread, timeline);
+                    }
+                }
+                if backend.admission == Slot::Secondary {
+                    self.details.insert(new.scope.clone(), 1);
+                    old.detail = new.detail;
+                    old.capabilities = new.capabilities;
+                    old.connection = new.connection;
+                }
+            } else {
+                for thread in new.transcripts.keys() {
+                    self.sources.insert((new.scope.clone(), thread.clone()), 1);
+                }
+                self.details.insert(new.scope.clone(), 1);
+                joined.push(new);
+            }
+        }
+        for s in &mut joined {
+            s.sessions = self.sessions(&s.scope);
+            s.asks = self.asks(&s.scope);
+            let head = self.heads.entry(s.scope.clone()).or_default();
+            head.connection = s.connection.clone();
+            head.capabilities = s.capabilities.clone();
+            if head.archived.iter().any(|a| !a.is_empty()) {
+                s.detail["archived"] = head.archived();
+            }
+        }
+        Ok(Server::Snapshot {
+            cursor: self.cursor(),
+            scopes: joined,
+        })
     }
 
     fn project(
@@ -383,54 +546,7 @@ impl Views {
                 if self.snapshots.iter().any(Option::is_none) {
                     return Ok(None);
                 }
-                self.sources.clear();
-                self.details.clear();
-                let mut joined = self.snapshots[0].take().unwrap();
-                for s in &joined {
-                    self.details.insert(s.scope.clone(), 0);
-                    for thread in s.transcripts.keys() {
-                        self.sources.insert((s.scope.clone(), thread.clone()), 0);
-                    }
-                }
-                for new in self.snapshots[1].take().unwrap() {
-                    if let Some(old) = joined.iter_mut().find(|s| s.scope == new.scope) {
-                        for (thread, timeline) in new.transcripts {
-                            if !old.transcripts.contains_key(&thread)
-                                || pool.owners.owner(&new.scope, "native", &thread)?
-                                    == Some(Slot::Secondary)
-                            {
-                                self.sources.insert((new.scope.clone(), thread.clone()), 1);
-                                old.transcripts.insert(thread, timeline);
-                            }
-                        }
-                        if backend.admission == Slot::Secondary {
-                            self.details.insert(new.scope.clone(), 1);
-                            old.detail = new.detail;
-                            old.capabilities = new.capabilities;
-                            old.connection = new.connection;
-                        }
-                    } else {
-                        for thread in new.transcripts.keys() {
-                            self.sources.insert((new.scope.clone(), thread.clone()), 1);
-                        }
-                        self.details.insert(new.scope.clone(), 1);
-                        joined.push(new);
-                    }
-                }
-                for s in &mut joined {
-                    s.sessions = self.sessions(&s.scope);
-                    s.asks = self.asks(&s.scope);
-                    let head = self.heads.entry(s.scope.clone()).or_default();
-                    head.connection = s.connection.clone();
-                    head.capabilities = s.capabilities.clone();
-                    if head.archived.iter().any(|a| !a.is_empty()) {
-                        s.detail["archived"] = head.archived();
-                    }
-                }
-                return Ok(Some(Snapshot {
-                    cursor: self.cursor(),
-                    scopes: joined,
-                }));
+                return Ok(Some(self.join_snapshots(pool, backend)?));
             }
             Delta {
                 scope,
@@ -563,33 +679,51 @@ impl Views {
                 *cursor = self.cursor();
             }
             Processes { id, processes } => {
-                if let Some((original, first)) = self.processes.remove(id) {
-                    let Some(mut other) = first else {
-                        self.processes
-                            .insert(id.clone(), (original, Some(std::mem::take(processes))));
-                        return Ok(None);
-                    };
-                    other.append(processes);
-                    other.sort_by_key(|p| std::cmp::Reverse(p.started_at));
-                    *processes = other;
-                    *id = original;
+                if let Some(entry) = self.processes.remove(id) {
+                    if !entry.wait_both {
+                        *id = entry.original;
+                    } else {
+                        let Some((_, mut other)) = entry.first else {
+                            self.processes.insert(
+                                id.clone(),
+                                PendingReply {
+                                    original: entry.original,
+                                    first: Some((remote, std::mem::take(processes))),
+                                    wait_both: true,
+                                },
+                            );
+                            return Ok(None);
+                        };
+                        other.append(processes);
+                        other.sort_by_key(|p| std::cmp::Reverse(p.started_at));
+                        *processes = other;
+                        *id = entry.original;
+                    }
                 }
             }
             FleetSummary { id, summary } => {
-                if let Some((original, first)) = self.fleet.remove(id) {
-                    let Some((first_remote, mut other)) = first else {
-                        self.fleet.insert(
-                            id.clone(),
-                            (original, Some((remote, std::mem::take(summary)))),
-                        );
-                        return Ok(None);
-                    };
-                    if first_remote {
-                        std::mem::swap(summary, &mut other);
+                if let Some(entry) = self.fleet.remove(id) {
+                    if !entry.wait_both {
+                        *id = entry.original;
+                    } else {
+                        let Some((first_remote, mut other)) = entry.first else {
+                            self.fleet.insert(
+                                id.clone(),
+                                PendingReply {
+                                    original: entry.original,
+                                    first: Some((remote, std::mem::take(summary))),
+                                    wait_both: true,
+                                },
+                            );
+                            return Ok(None);
+                        };
+                        if first_remote {
+                            std::mem::swap(summary, &mut other);
+                        }
+                        summary.activity.approvals += other.activity.approvals;
+                        summary.activity.running += other.activity.running;
+                        *id = entry.original;
                     }
-                    summary.activity.approvals += other.activity.approvals;
-                    summary.activity.running += other.activity.running;
-                    *id = original;
                 }
             }
             Hello { .. } if remote => return Ok(None),

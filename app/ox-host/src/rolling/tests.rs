@@ -1268,3 +1268,155 @@ fn handoff_history_reads_are_relayed_for_both_engines() {
         .find(|frame| frame["type"] == "watch_handoff_reads");
     assert!(again.is_some());
 }
+
+/// If the second engine disconnects after a merged Subscribe before sending its
+/// Snapshot, the bridge falls back to the primary's snapshot and flushes any
+/// buffered primary deltas immediately instead of stalling Desktop/Mobile.
+#[test]
+fn disconnecting_secondary_releases_pending_primary_snapshot_and_deltas() {
+    let root = tempfile::tempdir().unwrap();
+    let socket = root.path().join("new.sock");
+    let remote = engine(UnixListener::bind(&socket).unwrap(), hello());
+    let pool = pool(root.path(), Some(backend(&socket, Slot::Secondary)));
+    let mut c = merged(pool);
+    let scope = scope(root.path());
+
+    // Case 1: primary sends Snapshot + Delta while waiting on secondary, then secondary closes.
+    send(
+        &mut c.public,
+        &serde_json::to_value(Client::Subscribe {
+            scope: Some(scope.clone()),
+            terminal: false,
+            after: None,
+        })
+        .unwrap(),
+    );
+    assert_eq!(line(&mut c.local)["type"], "subscribe");
+    let (sub, writer) = remote.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(sub["type"], "subscribe");
+
+    let primary_snap = serde_json::to_value(Server::Snapshot {
+        cursor: wire::Cursor {
+            seq: 1,
+            epoch: "primary".into(),
+        },
+        scopes: vec![ScopeState {
+            scope: scope.clone(),
+            connection: "ready".into(),
+            capabilities: vec![],
+            sessions: vec![wire::SessionView {
+                id: "primary-thread".into(),
+                title: "Primary".into(),
+                status: "idle".into(),
+                updated_at: 1,
+                parent: None,
+                capabilities: vec![],
+                detail: json!({"owned": true}),
+            }],
+            asks: vec![],
+            transcripts: Default::default(),
+            detail: json!({}),
+            synced: Default::default(),
+        }],
+    })
+    .unwrap();
+    send(&mut c.local_writer, &primary_snap);
+    let primary_delta = serde_json::to_value(Server::Delta {
+        cursor: wire::Cursor {
+            seq: 2,
+            epoch: "primary".into(),
+        },
+        scope: scope.clone(),
+        changes: vec![wire::Change::Session {
+            session: wire::SessionView {
+                id: "primary-thread".into(),
+                title: "Primary updated".into(),
+                status: "running".into(),
+                updated_at: 2,
+                parent: None,
+                capabilities: vec![],
+                detail: json!({"owned": true}),
+            },
+        }],
+    })
+    .unwrap();
+    send(&mut c.local_writer, &primary_delta);
+
+    // Secondary dies before sending its Snapshot.
+    writer.shutdown(std::net::Shutdown::Both).unwrap();
+    drop(writer);
+
+    let got_snap = line(&mut c.reader);
+    assert_eq!(got_snap["type"], "snapshot", "{got_snap}");
+    assert_eq!(got_snap["scopes"][0]["sessions"][0]["id"], "primary-thread");
+    let got_delta = line(&mut c.reader);
+    assert_eq!(got_delta["type"], "delta", "{got_delta}");
+    assert_eq!(
+        got_delta["changes"][0]["session"]["title"],
+        "Primary updated"
+    );
+}
+
+/// In-flight merged ListProcesses and FleetSummary requests must release the
+/// primary's reply immediately if the second engine disconnects before answering.
+#[test]
+fn disconnecting_secondary_releases_in_flight_processes_and_fleet_replies() {
+    let root = tempfile::tempdir().unwrap();
+    let socket = root.path().join("new.sock");
+    let remote = engine(UnixListener::bind(&socket).unwrap(), hello());
+    let pool = pool(root.path(), Some(backend(&socket, Slot::Secondary)));
+    let mut c = merged(pool);
+
+    send(
+        &mut c.public,
+        &serde_json::to_value(Client::ListProcesses {
+            id: "proc-req".into(),
+        })
+        .unwrap(),
+    );
+    let local_proc = line(&mut c.local);
+    let local_proc_id = local_proc["id"].as_str().unwrap().to_owned();
+    let (remote_proc, writer) = remote.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(remote_proc["type"], "list_processes");
+
+    send(
+        &mut c.public,
+        &serde_json::to_value(Client::FleetSummary {
+            id: "fleet-req".into(),
+        })
+        .unwrap(),
+    );
+    let local_fleet = line(&mut c.local);
+    let local_fleet_id = local_fleet["id"].as_str().unwrap().to_owned();
+    let (remote_fleet, _) = remote.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(remote_fleet["type"], "fleet_summary");
+
+    // Primary answers ListProcesses before secondary disconnects; FleetSummary arrives after.
+    send(
+        &mut c.local_writer,
+        &serde_json::to_value(Server::Processes {
+            id: local_proc_id,
+            processes: vec![],
+        })
+        .unwrap(),
+    );
+
+    writer.shutdown(std::net::Shutdown::Both).unwrap();
+    drop(writer);
+
+    let got_proc = line(&mut c.reader);
+    assert_eq!(got_proc["type"], "processes", "{got_proc}");
+    assert_eq!(got_proc["id"], "proc-req");
+
+    send(
+        &mut c.local_writer,
+        &serde_json::to_value(Server::FleetSummary {
+            id: local_fleet_id,
+            summary: FleetSummary::default(),
+        })
+        .unwrap(),
+    );
+    let got_fleet = line(&mut c.reader);
+    assert_eq!(got_fleet["type"], "fleet_summary", "{got_fleet}");
+    assert_eq!(got_fleet["id"], "fleet-req");
+}
