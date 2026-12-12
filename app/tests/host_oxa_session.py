@@ -677,20 +677,22 @@ reasoning_mandatory = true
     finally:
         child.close()
 
-    # Leave room for the manual cut to keep the long result in its recent tail.
+    # Leave room for the manual cut to keep the long result in its recent tail
+    # while exceeding both keepRecentTokens (~3 bytes/token fallback) and the
+    # tail-elision threshold (max(1000, keepRecentTokens / 2) = 1750 tokens).
     config.write_text(config.read_text() + "\ncontext_window = 65536\n")
     (state / "settings.json").write_text(json.dumps({
         "compaction": {"keepRecentTokens": 3500},
         "oxa": {"toolOutputCap": 16384},
     }))
     log = project / "long-log.txt"
-    log.write_text("".join(f"Historical build event {index:03d} recorded for this session.\n" for index in range(46)))
+    log.write_text("".join(f"Historical build event {index:03d} recorded for this session.\n" for index in range(140)))
     launch.update(sessionId="fixture-compact-log", resume=False, access="workspace")
     child = start()
     try:
         shell = child.ready["bash"]
         turn(child, "earlier task", "before_long_log")
-        turn(child, "historical context " * 100 + "end", "pad_history")
+        turn(child, "historical context " * 300 + "end", "pad_history")
         if shell:
             turn(child, "capture shell log", "capture_log", ("bash",))
         else:
