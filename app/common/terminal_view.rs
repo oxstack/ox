@@ -142,12 +142,18 @@ struct Link {
     url: SharedString,
 }
 
+const MAX_GLYPH_CACHE: usize = 4096;
+type GlyphShapeKey = (SharedString, bool, bool, u32);
+type GlyphShapeCache = HashMap<GlyphShapeKey, Rc<ShapedLine>>;
+
 struct Row {
-    source: GridRow,
+    wrapped: bool,
+    col_count: usize,
     hash: u64,
     cursor: Option<u16>,
     text: String,
     cells: Vec<Cell>,
+    run_shapes: RefCell<HashMap<(usize, usize), Rc<ShapedLine>>>,
 }
 
 fn row_hash(row: &GridRow) -> u64 {
@@ -156,9 +162,18 @@ fn row_hash(row: &GridRow) -> u64 {
     hash.finish()
 }
 
+fn ascii_single_byte(cell: &Cell, text: &str) -> Option<u8> {
+    if cell.columns.len() != 1 || cell.bytes.len() != 1 {
+        return None;
+    }
+    let byte = text.as_bytes()[cell.bytes.start];
+    (0x20..=0x7e).contains(&byte).then_some(byte)
+}
+
 impl Row {
     fn new(
         source: &GridRow,
+        hash: u64,
         cursor: Option<u16>,
         [foreground, background, accent]: [u32; 3],
     ) -> Self {
@@ -212,11 +227,13 @@ impl Row {
             });
         }
         Self {
-            source: source.clone(),
-            hash: row_hash(source),
+            wrapped: source.wrapped,
+            col_count: source.cells.len(),
+            hash,
             cursor,
             text,
             cells,
+            run_shapes: RefCell::new(HashMap::new()),
         }
     }
     #[cfg(any(target_os = "ios", target_os = "android"))]
@@ -276,6 +293,7 @@ struct AnnotationsCache {
 pub(crate) struct Display {
     rows: Vec<Rc<Row>>,
     layout: Option<(Font, Pixels, Size<Pixels>, [u32; 3])>,
+    glyph_cache: Rc<RefCell<GlyphShapeCache>>,
     annotations_cache: Option<AnnotationsCache>,
     gesture: Rc<RefCell<Gesture>>,
     zoom: i8,
@@ -506,7 +524,7 @@ impl Display {
                 .iter()
                 .zip(&grid.rows)
                 .enumerate()
-                .all(|(y, (old, new))| selection.columns(y).is_none() || old.source == *new)
+                .all(|(y, (old, new))| selection.columns(y).is_none() || old.hash == row_hash(new))
     }
 
     fn prepare(
@@ -529,20 +547,29 @@ impl Display {
         let layout = (font.clone(), font_size, cell_size, colors);
         if self.layout.as_ref() != Some(&layout) {
             self.rows.clear();
+            self.glyph_cache.borrow_mut().clear();
             self.layout = Some(layout);
         }
-        self.rows.truncate(grid.rows.len());
+        // Match unchanged rows by `(hash, cursor)` across scroll shifts so a
+        // 1-line scroll reuses N-1 existing `Rc<Row>`s and their shaped runs.
+        let mut reusable: HashMap<(u64, Option<u16>), Rc<Row>> =
+            HashMap::with_capacity(self.rows.len());
+        for row in self.rows.drain(..) {
+            reusable.entry((row.hash, row.cursor)).or_insert(row);
+        }
+        self.rows.reserve(grid.rows.len());
         for (y, source) in grid.rows.iter().enumerate() {
             let cursor = grid
                 .cursor
                 .filter(|_| grid.presentation.cursor_shape == CursorShape::Block && cursor_visible)
                 .filter(|(row, _)| usize::from(*row) == y)
                 .map(|(_, col)| col);
-            match self.rows.get_mut(y) {
-                Some(row) if row.hash == row_hash(source) && row.cursor == cursor => {}
-                Some(row) => *row = Rc::new(Row::new(source, cursor, colors)),
-                None => self.rows.push(Rc::new(Row::new(source, cursor, colors))),
-            }
+            let hash = row_hash(source);
+            let row = reusable
+                .get(&(hash, cursor))
+                .cloned()
+                .unwrap_or_else(|| Rc::new(Row::new(source, hash, cursor, colors)));
+            self.rows.push(row);
         }
     }
 
@@ -619,6 +646,7 @@ impl Display {
         let entity = cx.entity();
         render_grid(
             self.rows.clone(),
+            Rc::clone(&self.glyph_cache),
             Rc::clone(&cached.links),
             Rc::clone(&cached.matches),
             colors,
@@ -647,7 +675,7 @@ fn annotations(rows: &[Rc<Row>], query: &str) -> (Vec<Vec<Link>>, RowMatches) {
         .map(|row| {
             let offset = text.len();
             text.push_str(&row.text);
-            if !row.source.wrapped {
+            if !row.wrapped {
                 text.push('\n');
             }
             offset
@@ -865,6 +893,7 @@ fn decorations(cell: &Cell, rect: Bounds<Pixels>, window: &mut gpui::Window) {
 #[allow(clippy::too_many_arguments)]
 fn render_grid(
     rows: Vec<Rc<Row>>,
+    glyph_cache: Rc<RefCell<GlyphShapeCache>>,
     links: Rc<Vec<Vec<Link>>>,
     matches: Rc<RowMatches>,
     [_, background, accent]: [u32; 3],
@@ -943,7 +972,7 @@ fn render_grid(
                 );
                 window.paint_quad(fill(bounds, rgb(background)));
                 let selection = gesture.borrow().selection;
-                let mut shaped = HashMap::new();
+                let mut shaped = glyph_cache.borrow_mut();
                 for (y, row) in rows.iter().enumerate() {
                     let row_bounds = cell_bounds(cell_size, y, &(0..cols)) + bounds.origin;
                     if !row_bounds.intersects(&mask) {
@@ -991,69 +1020,213 @@ fn render_grid(
                         }
                     }
 
-                    for cell in &row.cells {
-                        if cell.invisible || cell.blink && !flash {
-                            continue;
+                    let shape_font = |bold: bool, italic: bool| {
+                        let mut styled = font.clone();
+                        if bold {
+                            styled.weight = FontWeight::BOLD;
                         }
-                        let glyph = &row.text[cell.bytes.clone()];
-                        let rect = cell_bounds(cell_size, y, &cell.columns) + bounds.origin;
-                        if !rect.intersects(&mask) {
-                            continue;
+                        if italic {
+                            styled.style = FontStyle::Italic;
                         }
-                        decorations(cell, rect, window);
-                        if glyph.is_empty() || glyph == " " {
-                            continue;
-                        }
-                        if !cell.bold
-                            && !cell.italic
-                            && let Some(strokes) = box_strokes(glyph)
-                        {
-                            paint_box(rect, strokes, cell.foreground, window);
-                            continue;
-                        }
-                        // Shape a complete grapheme with fallback, then anchor it to its grid cell.
-                        let mut shape = cell.shape.borrow_mut();
-                        let line = shape.get_or_insert_with(|| {
-                            shaped
-                                .entry((glyph, cell.bold, cell.italic, cell.foreground))
-                                .or_insert_with(|| {
-                                    let mut font = font.clone();
-                                    if cell.bold {
-                                        font.weight = FontWeight::BOLD;
+                        styled
+                    };
+                    window.with_content_mask(
+                        Some(gpui::ContentMask { bounds: row_bounds }),
+                        |window| {
+                            let mut i = 0;
+                            while i < row.cells.len() {
+                                let cell = &row.cells[i];
+                                if cell.invisible || cell.blink && !flash {
+                                    i += 1;
+                                    continue;
+                                }
+                                if let Some(first_byte) = ascii_single_byte(cell, &row.text)
+                                    && first_byte != b' '
+                                {
+                                    // Batch contiguous same-style printable ASCII cells
+                                    // into one shaped run under the row-level mask,
+                                    // anchored to the exact grid advance via `force_width`.
+                                    let mut end = i + 1;
+                                    let mut last_col_end = cell.columns.end;
+                                    while end < row.cells.len() {
+                                        let next = &row.cells[end];
+                                        if next.invisible
+                                            || (next.blink && !flash)
+                                            || next.columns.start != last_col_end
+                                            || next.bold != cell.bold
+                                            || next.italic != cell.italic
+                                            || next.foreground != cell.foreground
+                                            || ascii_single_byte(next, &row.text).is_none()
+                                        {
+                                            break;
+                                        }
+                                        last_col_end = next.columns.end;
+                                        end += 1;
                                     }
-                                    if cell.italic {
-                                        font.style = FontStyle::Italic;
+                                    while end > i + 1
+                                        && ascii_single_byte(&row.cells[end - 1], &row.text)
+                                            == Some(b' ')
+                                    {
+                                        end -= 1;
                                     }
-                                    Rc::new(window.text_system().shape_line(
-                                        glyph.into(),
+                                    let run_cols =
+                                        row.cells[i].columns.start..row.cells[end - 1].columns.end;
+                                    let run_rect =
+                                        cell_bounds(cell_size, y, &run_cols) + bounds.origin;
+                                    if run_rect.intersects(&mask) {
+                                        for c in &row.cells[i..end] {
+                                            let rect = cell_bounds(cell_size, y, &c.columns)
+                                                + bounds.origin;
+                                            if rect.intersects(&mask) {
+                                                decorations(c, rect, window);
+                                            }
+                                        }
+                                        let line = if end == i + 1 {
+                                            let glyph = &row.text[cell.bytes.clone()];
+                                            let mut shape = cell.shape.borrow_mut();
+                                            shape
+                                                .get_or_insert_with(|| {
+                                                    let key = (
+                                                        SharedString::from(glyph.to_owned()),
+                                                        cell.bold,
+                                                        cell.italic,
+                                                        cell.foreground,
+                                                    );
+                                                    if let Some(cached) = shaped.get(&key) {
+                                                        return Rc::clone(cached);
+                                                    }
+                                                    let line =
+                                                        Rc::new(window.text_system().shape_line(
+                                                            key.0.clone(),
+                                                            font_size,
+                                                            &[TextRun {
+                                                                len: glyph.len(),
+                                                                font: shape_font(
+                                                                    cell.bold,
+                                                                    cell.italic,
+                                                                ),
+                                                                color: rgb(cell.foreground).into(),
+                                                                background_color: None,
+                                                                underline: None,
+                                                                strikethrough: None,
+                                                            }],
+                                                            Some(cell_size.width),
+                                                        ));
+                                                    if shaped.len() >= MAX_GLYPH_CACHE {
+                                                        shaped.clear();
+                                                    }
+                                                    shaped.insert(key, Rc::clone(&line));
+                                                    line
+                                                })
+                                                .clone()
+                                        } else {
+                                            let mut run_shapes = row.run_shapes.borrow_mut();
+                                            run_shapes
+                                                .entry((i, end))
+                                                .or_insert_with(|| {
+                                                    let run_text =
+                                                        &row.text[row.cells[i].bytes.start
+                                                            ..row.cells[end - 1].bytes.end];
+                                                    Rc::new(window.text_system().shape_line(
+                                                        SharedString::from(run_text.to_owned()),
+                                                        font_size,
+                                                        &[TextRun {
+                                                            len: run_text.len(),
+                                                            font: shape_font(
+                                                                cell.bold,
+                                                                cell.italic,
+                                                            ),
+                                                            color: rgb(cell.foreground).into(),
+                                                            background_color: None,
+                                                            underline: None,
+                                                            strikethrough: None,
+                                                        }],
+                                                        Some(cell_size.width),
+                                                    ))
+                                                })
+                                                .clone()
+                                        };
+                                        let _ = line.paint(
+                                            run_rect.origin,
+                                            cell_size.height,
+                                            TextAlign::Left,
+                                            None,
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                    i = end;
+                                    continue;
+                                }
+
+                                let glyph = &row.text[cell.bytes.clone()];
+                                let rect = cell_bounds(cell_size, y, &cell.columns) + bounds.origin;
+                                if !rect.intersects(&mask) {
+                                    i += 1;
+                                    continue;
+                                }
+                                decorations(cell, rect, window);
+                                if glyph.is_empty() || glyph == " " {
+                                    i += 1;
+                                    continue;
+                                }
+                                if !cell.bold
+                                    && !cell.italic
+                                    && let Some(strokes) = box_strokes(glyph)
+                                {
+                                    paint_box(rect, strokes, cell.foreground, window);
+                                    i += 1;
+                                    continue;
+                                }
+                                // Shape a complete non-ASCII/wide grapheme with fallback,
+                                // then anchor and clip it to its grid cell.
+                                let mut shape = cell.shape.borrow_mut();
+                                let line = shape.get_or_insert_with(|| {
+                                    let key = (
+                                        SharedString::from(glyph.to_owned()),
+                                        cell.bold,
+                                        cell.italic,
+                                        cell.foreground,
+                                    );
+                                    if let Some(cached) = shaped.get(&key) {
+                                        return Rc::clone(cached);
+                                    }
+                                    let line = Rc::new(window.text_system().shape_line(
+                                        key.0.clone(),
                                         font_size,
                                         &[TextRun {
                                             len: glyph.len(),
-                                            font,
+                                            font: shape_font(cell.bold, cell.italic),
                                             color: rgb(cell.foreground).into(),
                                             background_color: None,
                                             underline: None,
                                             strikethrough: None,
                                         }],
                                         None,
-                                    ))
-                                })
-                                .clone()
-                        });
-                        window.with_content_mask(
-                            Some(gpui::ContentMask { bounds: rect }),
-                            |window| {
-                                let _ = line.paint(
-                                    rect.origin,
-                                    cell_size.height,
-                                    TextAlign::Left,
-                                    None,
-                                    window,
-                                    cx,
+                                    ));
+                                    if shaped.len() >= MAX_GLYPH_CACHE {
+                                        shaped.clear();
+                                    }
+                                    shaped.insert(key, Rc::clone(&line));
+                                    line
+                                });
+                                window.with_content_mask(
+                                    Some(gpui::ContentMask { bounds: rect }),
+                                    |window| {
+                                        let _ = line.paint(
+                                            rect.origin,
+                                            cell_size.height,
+                                            TextAlign::Left,
+                                            None,
+                                            window,
+                                            cx,
+                                        );
+                                    },
                                 );
-                            },
-                        );
-                    }
+                                i += 1;
+                            }
+                        },
+                    );
 
                     if let Some((row, col, shape, color)) =
                         cursor.filter(|(row, _, _, _)| usize::from(*row) == y)
@@ -1148,7 +1321,7 @@ fn register_selection(
     window: &mut gpui::Window,
 ) {
     let row_count = rows.len();
-    let col_count = rows.first().map_or(0, |row| row.source.cells.len());
+    let col_count = rows.first().map_or(0, |row| row.col_count);
     if row_count == 0 || col_count == 0 {
         return;
     }
@@ -1470,6 +1643,32 @@ mod tests {
         assert_eq!(display.selected_text(&grid), None);
         display.prepare(&grid, COLORS, &font, px(14.), size(px(9.), px(19.)), true);
         assert_eq!(display.gesture.borrow().selection, None);
+    }
+
+    #[test]
+    fn terminal_row_cache_reuses_shifted_rows_across_scroll() {
+        let mut grid: Grid = serde_json::from_str(
+            r#"{"size":[4,2],"rows":[
+                {"cells":[{"t":"A"},{}]},
+                {"cells":[{"t":"B"},{}]},
+                {"cells":[{"t":"C"},{}]},
+                {"cells":[{"t":"D"},{}]}
+            ]}"#,
+        )
+        .unwrap();
+        let mut display = prepare(&grid);
+        let previous = display.rows.clone();
+        // Simulate scrolling up by 1 line: rows B, C, D shift to indices 0, 1, 2 and E enters at 3.
+        grid.rows.remove(0);
+        grid.rows
+            .push(serde_json::from_str(r#"{"cells":[{"t":"E"},{}]}"#).unwrap());
+        let font = gpui::font("monospace");
+        let metrics = size(px(8.25), px(18.));
+        display.prepare(&grid, COLORS, &font, px(13.), metrics, true);
+        assert!(Rc::ptr_eq(&display.rows[0], &previous[1]));
+        assert!(Rc::ptr_eq(&display.rows[1], &previous[2]));
+        assert!(Rc::ptr_eq(&display.rows[2], &previous[3]));
+        assert!(!Rc::ptr_eq(&display.rows[3], &previous[0]));
     }
 
     #[test]
