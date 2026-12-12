@@ -1,4 +1,4 @@
-//! Simulator fixtures for the real Home and Activity lists, with screenshots
+//! Simulator fixtures for the real Home, All hosts and Activity lists, with screenshots
 //! captured by check-ios-launch.sh once both short and long rows are on screen.
 use super::{Mobile, Screen};
 use gpui::{Context, Div, px};
@@ -20,10 +20,14 @@ pub(super) fn start(app: &mut Mobile, cx: &mut Context<Mobile>) -> bool {
     };
     // `saved-home` is Home painted from the copy saved at the last visit,
     // while the host has not answered yet.
-    let populated = matches!(fixture.as_str(), "home" | "saved-home");
+    // `all-hosts` is Home's All hosts scope across four paired hosts: one
+    // waiting, one saved while offline and one with nothing to show.
+    let populated = matches!(fixture.as_str(), "home" | "saved-home" | "all-hosts");
     let last = match fixture.as_str() {
         // Home includes a section heading before each group.
         "home" | "saved-home" => 5,
+        // The band, a host header and that host's three threads.
+        "all-hosts" => 6,
         "empty-home" => 3,
         "activity" => 2,
         _ => panic!("unknown alignment fixture {fixture}"),
@@ -73,6 +77,9 @@ pub(super) fn start(app: &mut Mobile, cx: &mut Context<Mobile>) -> bool {
     );
     if fixture == "saved-home" {
         app.show_fixture_saved_home(cx);
+    }
+    if fixture == "all-hosts" {
+        app.show_all_hosts_fixture(cx);
     }
     LAST_FIXTURE_ROW.set(Some(last));
     true

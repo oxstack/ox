@@ -31,6 +31,8 @@ pub(super) enum Destination {
     Terminal,
     Approvals,
     Routines(Option<(String, String)>),
+    /// One conversation, from Home's All hosts overview.
+    Session(ox_desk_core::host_protocol::Scope, String),
 }
 
 const POLL: Duration = Duration::from_secs(30);
@@ -245,6 +247,7 @@ impl Mobile {
                 }
             }
             Destination::Routines(run) => self.open_routine_run(run, true, window, cx),
+            Destination::Session(scope, id) => self.open_overview_session(scope, id, window, cx),
         }
     }
 

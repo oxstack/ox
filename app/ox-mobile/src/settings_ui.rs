@@ -129,6 +129,35 @@ pub(crate) fn updates_summary(installed: Option<&str>, busy: bool, scheduled: bo
     }
 }
 
+/// The All hosts overview row: how many paired hosts it includes, the idle
+/// window and the idle rows per host.
+pub(crate) fn all_hosts_summary(
+    included: usize,
+    paired: usize,
+    limits: ox_desk_core::overview::Limits,
+) -> String {
+    let hosts = if included == paired {
+        format!("{paired} {}", if paired == 1 { "host" } else { "hosts" })
+    } else {
+        format!("{included} of {paired} hosts")
+    };
+    let window = limits.idle_window_label().unwrap_or("custom window");
+    let rows = match limits.idle_per_host {
+        0 => "no idle rows".to_owned(),
+        n => format!("{n} per host"),
+    };
+    format!("{hosts} · {window} · {rows}")
+}
+
+/// The idle rows choice as Settings lists it.
+pub(crate) fn idle_rows_label(rows: usize) -> String {
+    match rows {
+        0 => "None".to_owned(),
+        1 => "1 per host".to_owned(),
+        n => format!("{n} per host"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -197,6 +226,25 @@ mod tests {
             }),
             ("UNAVAILABLE", Tone::Error)
         );
+    }
+
+    #[test]
+    fn the_all_hosts_summary_names_hosts_window_and_rows() {
+        use ox_desk_core::overview::Limits;
+        assert_eq!(
+            all_hosts_summary(3, 3, Limits::default()),
+            "3 hosts · 24 hours · 3 per host"
+        );
+        assert_eq!(
+            all_hosts_summary(2, 3, Limits::from_persisted(Some(3600), Some(0))),
+            "2 of 3 hosts · 1 hour · no idle rows"
+        );
+        assert_eq!(
+            all_hosts_summary(1, 1, Limits::from_persisted(Some(7 * 86_400), Some(10))),
+            "1 host · 7 days · 10 per host"
+        );
+        assert_eq!(idle_rows_label(0), "None");
+        assert_eq!(idle_rows_label(5), "5 per host");
     }
 
     #[test]

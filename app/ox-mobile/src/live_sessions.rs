@@ -1,0 +1,243 @@
+//! One host's live session list, as its `WatchCatalog` link reports it.
+//!
+//! The Activity screen's `Catalog` keeps the current host's list in this
+//! model, and the All hosts overview keeps one per other paired host. Nothing
+//! here draws or talks to a host, so it is tested on the build machine.
+use crate::{
+    defined_projects::{Recent, session_status},
+    session_tree,
+};
+use ox_desk_core::{
+    host_protocol::{Scope, SessionView},
+    live_catalog::LiveCatalogEvent,
+};
+use std::collections::{HashMap, HashSet};
+
+#[derive(Default)]
+pub(crate) struct LiveSessions {
+    pub(crate) sessions: HashMap<Scope, HashMap<String, SessionView>>,
+    pub(crate) archived: HashMap<Scope, HashSet<String>>,
+    pub(crate) waiting: HashMap<Scope, HashSet<String>>,
+    pub(crate) draft_waiting: HashSet<Scope>,
+}
+
+impl LiveSessions {
+    /// Forget everything the host reported.
+    pub(crate) fn clear(&mut self) {
+        self.sessions.clear();
+        self.archived.clear();
+        self.waiting.clear();
+        self.draft_waiting.clear();
+    }
+
+    /// Apply one event in the order the host sent it. Returns whether the
+    /// event was a reset, after which any per-row view state is stale.
+    pub(crate) fn apply(&mut self, event: LiveCatalogEvent) -> bool {
+        match event {
+            LiveCatalogEvent::Reset => {
+                self.clear();
+                return true;
+            }
+            LiveCatalogEvent::Archived(scope, ids) => {
+                self.archived.insert(scope, ids);
+            }
+            LiveCatalogEvent::Waiting(scope, ids) => {
+                self.waiting.insert(scope, ids);
+            }
+            LiveCatalogEvent::Replace(scope, rows) => {
+                self.sessions.insert(
+                    scope,
+                    rows.into_iter().map(|row| (row.id.clone(), row)).collect(),
+                );
+            }
+            LiveCatalogEvent::Update(scope, row) => {
+                self.sessions
+                    .entry(scope)
+                    .or_default()
+                    .insert(row.id.clone(), row);
+            }
+            LiveCatalogEvent::DraftWaiting(scope, true) => {
+                self.draft_waiting.insert(scope);
+            }
+            LiveCatalogEvent::DraftWaiting(scope, false) => {
+                self.draft_waiting.remove(&scope);
+            }
+            LiveCatalogEvent::Notice(_) => {}
+        }
+        false
+    }
+
+    pub(crate) fn archived_id(&self, scope: &Scope, id: &str) -> bool {
+        self.archived
+            .get(scope)
+            .is_some_and(|archived| archived.contains(id))
+    }
+
+    pub(crate) fn title_for(&self, scope: &Scope, id: &str) -> Option<String> {
+        let row = self.sessions.get(scope)?.get(id)?;
+        (!self.archived_id(scope, id) && !row.title.trim().is_empty()).then(|| row.title.clone())
+    }
+
+    /// Project-list rows use the same role and parent caption for live and
+    /// historical sessions.
+    pub(crate) fn recent_session(&self, scope: &Scope, row: &SessionView, live: bool) -> Recent {
+        let waiting = live
+            && self
+                .waiting
+                .get(scope)
+                .is_some_and(|ids| ids.contains(&row.id));
+        let (role, origin) = session_tree::classify_session(row);
+        let native_parent = session_tree::session_parent_id(row);
+        let parent = session_tree::parent_lookup(scope, origin.as_ref(), native_parent);
+        let handoff = origin.as_ref().is_some_and(|stamp| {
+            stamp.relation == ox_desk_core::origin::Relation::Handoff || stamp.handoff.is_some()
+        });
+        let parent_hint = role
+            .is_subordinate()
+            .then(|| {
+                if let Some(origin) = origin.as_ref() {
+                    if let Some(linked) = origin.linked.as_ref() {
+                        return if linked.host.trim().is_empty() {
+                            Some("Lead on another host".into())
+                        } else {
+                            Some(format!("Lead on {}", linked.host))
+                        };
+                    }
+                    if let Some(parent_id) = origin.parent.session.as_deref()
+                        && let Some(parent_scope) = origin.parent.scope.as_ref()
+                        && let Some(title) = self.title_for(parent_scope, parent_id)
+                    {
+                        return Some(format!("Under {title}"));
+                    }
+                    let leaf = origin
+                        .parent
+                        .project
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| origin.parent.project.display().to_string());
+                    return Some(format!("Lead in {leaf}"));
+                }
+                native_parent
+                    .and_then(|parent_id| self.title_for(scope, parent_id))
+                    .map(|title| format!("Under {title}"))
+            })
+            .flatten();
+        Recent {
+            scope: scope.clone(),
+            id: row.id.clone(),
+            title: if row.title.is_empty() {
+                row.id.clone()
+            } else {
+                row.title.clone()
+            },
+            updated_at: row.updated_at,
+            status: session_status(&row.status, waiting),
+            live,
+            role,
+            parent,
+            handoff,
+            parent_hint,
+        }
+    }
+
+    /// Every listed session that is not archived.
+    pub(crate) fn recent(&self) -> Vec<Recent> {
+        let mut out = Vec::new();
+        for (scope, sessions) in &self.sessions {
+            for row in sessions.values() {
+                if !self.archived_id(scope, &row.id) {
+                    out.push(self.recent_session(scope, row, true));
+                }
+            }
+        }
+        out
+    }
+
+    /// The listed rows that are not archived, as a saved copy keeps them.
+    pub(crate) fn rows(&self) -> Vec<(Scope, SessionView)> {
+        self.sessions
+            .iter()
+            .flat_map(|(scope, rows)| {
+                rows.values()
+                    .filter(|row| !self.archived_id(scope, &row.id))
+                    .map(|row| (scope.clone(), row.clone()))
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::defined_projects::Status;
+    use ox_desk_core::runtime::Route;
+
+    fn scope(project: &str) -> Scope {
+        Scope {
+            project: project.into(),
+            route: Route::CODEX_SUBSCRIPTION,
+        }
+    }
+
+    fn row(id: &str, status: &str) -> SessionView {
+        SessionView {
+            id: id.into(),
+            title: format!("Title {id}"),
+            parent: None,
+            status: status.into(),
+            updated_at: 10,
+            capabilities: Vec::new(),
+            detail: serde_json::Value::Null,
+        }
+    }
+
+    #[test]
+    fn events_build_the_list_the_host_reported() {
+        let mut live = LiveSessions::default();
+        let work = scope("/work");
+        assert!(live.apply(LiveCatalogEvent::Reset));
+        assert!(!live.apply(LiveCatalogEvent::Replace(
+            work.clone(),
+            vec![row("a", "idle"), row("b", "running")]
+        )));
+        live.apply(LiveCatalogEvent::Waiting(
+            work.clone(),
+            HashSet::from(["a".to_owned()]),
+        ));
+        live.apply(LiveCatalogEvent::Update(work.clone(), row("c", "idle")));
+        live.apply(LiveCatalogEvent::Archived(
+            work.clone(),
+            HashSet::from(["c".to_owned()]),
+        ));
+        let mut recent = live.recent();
+        recent.sort_by(|a, b| a.id.cmp(&b.id));
+        let states: Vec<_> = recent.iter().map(|r| (r.id.as_str(), r.status)).collect();
+        assert_eq!(
+            states,
+            vec![("a", Status::NeedsApproval), ("b", Status::Live)]
+        );
+        assert!(recent.iter().all(|r| r.live));
+        assert_eq!(live.rows().len(), 2);
+        assert_eq!(live.title_for(&work, "a").as_deref(), Some("Title a"));
+        assert_eq!(live.title_for(&work, "c"), None);
+        live.apply(LiveCatalogEvent::DraftWaiting(work.clone(), true));
+        assert!(live.draft_waiting.contains(&work));
+        live.apply(LiveCatalogEvent::DraftWaiting(work.clone(), false));
+        assert!(live.draft_waiting.is_empty());
+        assert!(live.apply(LiveCatalogEvent::Reset));
+        assert!(live.recent().is_empty());
+    }
+
+    #[test]
+    fn a_saved_row_is_never_waiting() {
+        let mut live = LiveSessions::default();
+        let work = scope("/work");
+        live.apply(LiveCatalogEvent::Waiting(
+            work.clone(),
+            HashSet::from(["a".to_owned()]),
+        ));
+        let saved = live.recent_session(&work, &row("a", "idle"), false);
+        assert_eq!(saved.status, Status::Idle);
+        assert!(!saved.live);
+    }
+}

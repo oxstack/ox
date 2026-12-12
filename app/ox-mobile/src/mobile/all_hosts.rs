@@ -1,0 +1,1258 @@
+//! Home's All hosts scope: the overview across every included paired host,
+//! the live session-list watch it keeps on each other host while it is on
+//! screen, and its Settings screen.
+//!
+//! The rows come from `crate::all_hosts`, which calls the shared
+//! `ox_desk_core::overview` selector. The current host reads from the
+//! existing `Catalog` and history; every other included host follows one
+//! `WatchCatalog` link of its own, and shows the copy Home saved at its last
+//! visit until that list arrives. Watches run only while the overview is on
+//! screen and the window is active, like the fleet's polls on the Hosts tab.
+use super::{
+    Mobile, Screen, button, column, fleet, remote, scroll,
+    scroll_rows::{ScrollRows, mobile_list},
+};
+use crate::{
+    all_hosts::{self as pure, Connection, HostInput, Preferences, Row, RowKey, ScopeChoice},
+    arcade::{self, Palette, Tone},
+    catalog,
+    defined_projects::{self as defined, Recent},
+    launch_cache::LaunchCache,
+    live_sessions::LiveSessions,
+    preferences,
+    session_tree::FoldState,
+    settings_ui,
+};
+use gpui::{
+    App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Task, Window, div,
+    prelude::FluentBuilder, px, rgb,
+};
+use gpui_component::{ActiveTheme as _, Disableable as _, button::ButtonVariants as _};
+use ox_desk_core::{
+    host_protocol::{Project, Scope, SessionView},
+    live_catalog::ActivityCounts,
+    overview::{IDLE_ROWS, IDLE_WINDOWS},
+};
+use std::{collections::HashMap, io, time::Duration};
+
+/// How long an unreachable or outdated host waits before it is asked again,
+/// the fleet's poll interval.
+const RETRY: Duration = Duration::from_secs(30);
+/// How long a host whose list stopped waits before it is followed again.
+const RECONNECT: Duration = Duration::from_secs(5);
+
+pub(super) struct Overview {
+    pub(super) prefs: Preferences,
+    feeds: HashMap<String, Feed>,
+    order: pure::Order,
+    folds: HashMap<String, FoldState>,
+    /// Bumped whenever a watch starts or stops, so a completion from a
+    /// stopped watch finds a different generation and is dropped.
+    generation: u64,
+    /// Bumped whenever anything the rows are built from changes.
+    revision: u64,
+    built: Option<Built>,
+    list: ScrollRows<RowKey>,
+    hosts_read: Option<Task<()>>,
+    /// The simulator fixture: nothing is read or watched.
+    fixture: bool,
+}
+
+impl Default for Overview {
+    fn default() -> Self {
+        Self {
+            prefs: preferences::load_all_hosts(),
+            feeds: HashMap::new(),
+            order: pure::Order::default(),
+            folds: HashMap::new(),
+            generation: 0,
+            revision: 0,
+            built: None,
+            list: ScrollRows::new(None),
+            hosts_read: None,
+            fixture: false,
+        }
+    }
+}
+
+struct Built {
+    key: BuildKey,
+    hosts: Vec<HostInput>,
+    rows: Vec<Row>,
+}
+
+/// Everything the rows are selected from. A change of any of it selects
+/// them again; so does a new minute, as threads age out of the window.
+#[derive(PartialEq)]
+struct BuildKey {
+    activity: u64,
+    revision: u64,
+    minute: i64,
+    pairing: Option<String>,
+    host_name: Option<String>,
+    catalog: (bool, bool, bool),
+    hosts: Vec<(String, Option<String>, bool)>,
+}
+
+/// One other host's part of the overview.
+#[derive(Default)]
+struct Feed {
+    generation: u64,
+    connection: Option<Connection>,
+    /// The host's list, once its snapshot arrived on the running watch.
+    live: Option<LiveSessions>,
+    /// What was saved for it, and when (epoch ms): Home's copy from the last
+    /// visit, or what this overview last saw live.
+    saved: Option<(i64, Vec<(Scope, SessionView)>)>,
+    /// The saved copy's project names, for the rows' subtitles.
+    projects: Vec<Project>,
+    saved_read: bool,
+    counts: Option<ActivityCounts>,
+    note: Option<String>,
+    task: Option<Task<()>>,
+}
+
+impl Feed {
+    /// Stop following the host. What it showed live stays as a saved copy,
+    /// without its running or waiting state.
+    fn pause(&mut self, now_ms: i64) {
+        self.task = None;
+        if let Some(live) = self.live.take() {
+            let mut rows = live.rows();
+            let mut seen: std::collections::HashSet<(Scope, String)> = rows
+                .iter()
+                .map(|(scope, row)| (scope.clone(), row.id.clone()))
+                .collect();
+            if let Some((_, older)) = self.saved.take() {
+                rows.extend(
+                    older
+                        .into_iter()
+                        .filter(|(scope, row)| seen.insert((scope.clone(), row.id.clone()))),
+                );
+            }
+            self.saved = Some((now_ms, rows));
+        }
+        self.connection = None;
+    }
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as i64)
+}
+
+enum Started {
+    Watch(remote::CatalogWatch),
+    Outdated(String, Option<ActivityCounts>),
+}
+
+impl Mobile {
+    fn openable_hosts(&self) -> usize {
+        self.hosts.iter().filter(|host| !host.legacy).count()
+    }
+
+    /// Whether Home offers the scope control: two or more paired hosts.
+    pub(super) fn all_hosts_offered(&self) -> bool {
+        pure::offered(self.openable_hosts())
+    }
+
+    /// Whether Home shows the All hosts overview instead of the host's Home.
+    pub(super) fn all_hosts_selected(&self) -> bool {
+        self.overview.prefs.scope == ScopeChoice::All && self.all_hosts_offered()
+    }
+
+    fn save_all_hosts_preferences(&mut self) {
+        if self.overview.fixture {
+            return;
+        }
+        self.error = preferences::save_all_hosts(&self.overview.prefs)
+            .err()
+            .map(|_| "Could not save the All hosts choice for the next launch.".into());
+    }
+
+    pub(super) fn set_home_scope(
+        &mut self,
+        scope: ScopeChoice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.overview.prefs.scope == scope {
+            return;
+        }
+        self.overview.prefs.scope = scope;
+        self.save_all_hosts_preferences();
+        self.overview.revision += 1;
+        self.overview.list.scroll_to_start();
+        self.projects_ui.invalidate_lists();
+        self.sync_overview(window, cx);
+        cx.notify();
+    }
+
+    /// Read the saved host list for Home's scope control. Reads this phone's
+    /// storage only.
+    pub(super) fn read_overview_hosts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overview.fixture {
+            return;
+        }
+        let task = cx.background_spawn(async move { remote::hosts() });
+        self.overview.hosts_read = Some(cx.spawn_in(window, async move |this, cx| {
+            let Ok(hosts) = task.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |app, window, cx| {
+                if app.hosts == hosts {
+                    return;
+                }
+                app.hosts = hosts;
+                if app.screen == Screen::Hosts {
+                    app.watch_fleet(window, cx);
+                }
+                app.overview.revision += 1;
+                app.sync_overview(window, cx);
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Stop every watch: the overview left the screen, the app went to the
+    /// background or the current host is being replaced.
+    pub(super) fn pause_overview(&mut self) {
+        if self.overview.fixture {
+            return;
+        }
+        let now = now_ms();
+        let mut paused = false;
+        for feed in self.overview.feeds.values_mut() {
+            if feed.task.is_some() || feed.live.is_some() {
+                feed.pause(now);
+                paused = true;
+            }
+        }
+        if paused {
+            self.overview.generation += 1;
+            self.overview.revision += 1;
+        }
+    }
+
+    /// Start or stop the other hosts' watches to match what is on screen.
+    pub(super) fn sync_overview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overview.fixture {
+            return;
+        }
+        let shown = self.screen == Screen::Projects
+            && self.all_hosts_selected()
+            && window.is_window_active();
+        let current = self.pairing.clone();
+        let wanted: Vec<String> = if shown {
+            self.hosts
+                .iter()
+                .filter(|host| {
+                    !host.legacy
+                        && current.as_deref() != Some(host.pairing.as_str())
+                        && self.overview.prefs.includes(&host.pairing)
+                })
+                .map(|host| host.pairing.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        // A host that is no longer paired leaves with everything it showed.
+        let gone: Vec<String> = self
+            .overview
+            .feeds
+            .keys()
+            .filter(|pairing| !self.hosts.iter().any(|host| host.pairing == **pairing))
+            .cloned()
+            .collect();
+        let mut changed = !gone.is_empty();
+        // The current host reads through Activity's catalog. If it becomes
+        // another host again, its feed starts from the copy Home saved.
+        if let Some(current) = &current
+            && self.overview.feeds.remove(current).is_some()
+        {
+            changed = true;
+        }
+        for pairing in gone {
+            self.overview.feeds.remove(&pairing);
+            self.overview.order.forget_host(&pairing);
+            self.overview.folds.remove(&pairing);
+        }
+        let now = now_ms();
+        let mut paused = false;
+        for (pairing, feed) in &mut self.overview.feeds {
+            if !wanted.contains(pairing) && (feed.task.is_some() || feed.live.is_some()) {
+                feed.pause(now);
+                paused = true;
+            }
+        }
+        if paused {
+            changed = true;
+            self.overview.generation += 1;
+            if self.screen != Screen::Hosts {
+                // Only the current host's reads go on; the others' links close.
+                remote::close_read_links(self.client.as_ref().map(|c| c.local_pairing_id()));
+            }
+        }
+        for pairing in wanted {
+            let running = self
+                .overview
+                .feeds
+                .get(&pairing)
+                .is_some_and(|feed| feed.task.is_some());
+            if !running {
+                self.start_feed(pairing, window, cx);
+                changed = true;
+            }
+        }
+        if changed {
+            self.overview.revision += 1;
+            cx.notify();
+        }
+    }
+
+    /// Ask unreachable hosts again now, from Refresh.
+    fn retry_overview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let offline: Vec<String> = self
+            .overview
+            .feeds
+            .iter()
+            .filter(|(_, feed)| {
+                feed.task.is_some()
+                    && matches!(
+                        feed.connection,
+                        Some(Connection::Offline | Connection::Outdated)
+                    )
+            })
+            .map(|(pairing, _)| pairing.clone())
+            .collect();
+        for pairing in offline {
+            self.start_feed(pairing, window, cx);
+        }
+    }
+
+    fn start_feed(&mut self, pairing: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.overview.generation += 1;
+        let generation = self.overview.generation;
+        let epoch = self.pairing_epoch;
+        let feed = self.overview.feeds.entry(pairing.clone()).or_default();
+        feed.generation = generation;
+        feed.connection = Some(Connection::Connecting);
+        feed.live = None;
+        let read_saved = !std::mem::replace(&mut feed.saved_read, true);
+        let executor = cx.background_executor().clone();
+        // Every completion checks that this is still the feed's watch and
+        // that the current host has not changed under it.
+        let current = move |app: &mut Mobile, pairing: &str| -> bool {
+            app.pairing_epoch == epoch
+                && app
+                    .overview
+                    .feeds
+                    .get(pairing)
+                    .is_some_and(|feed| feed.generation == generation)
+        };
+        let key = pairing.clone();
+        let task = cx.spawn_in(window, async move |view, cx| {
+            let pairing = key;
+            if read_saved {
+                let key = pairing.clone();
+                let saved = executor
+                    .spawn(async move {
+                        let client = remote::paired_read_client(&key).ok()?;
+                        LaunchCache::load(&key, client.local_pairing_id(), client.origin())
+                    })
+                    .await;
+                let Ok(()) = view.update(cx, |app, cx| {
+                    if !current(app, &pairing) {
+                        return;
+                    }
+                    if let Some(saved) = saved
+                        && let Some(feed) = app.overview.feeds.get_mut(&pairing)
+                    {
+                        feed.projects = saved.directory.defined.unwrap_or_default();
+                        if feed.saved.is_none() {
+                            feed.saved = Some((saved.saved_at, saved.activity));
+                        }
+                        app.overview.revision += 1;
+                        cx.notify();
+                    }
+                }) else {
+                    return;
+                };
+            }
+            loop {
+                let key = pairing.clone();
+                let started = executor
+                    .spawn(async move {
+                        let client = remote::paired_read_client(&key)?;
+                        match remote::watch_catalog(client.clone()) {
+                            Ok(watch) => Ok(Started::Watch(watch)),
+                            Err(error) if error.kind() == io::ErrorKind::Unsupported => {
+                                // An older host still reports its counts.
+                                let counts =
+                                    remote::fleet_summary(&client).ok().map(|s| s.activity);
+                                Ok(Started::Outdated(error.to_string(), counts))
+                            }
+                            Err(error) => Err(error),
+                        }
+                    })
+                    .await;
+                let wait = match started {
+                    Ok(Started::Watch(watch)) => {
+                        let incoming = watch.events();
+                        while let Ok(first) = incoming.recv_async().await {
+                            let mut batch = vec![first];
+                            batch.extend(incoming.try_iter().take(255));
+                            let Ok(more) = view.update(cx, |app, cx| {
+                                if !current(app, &pairing) {
+                                    return false;
+                                }
+                                let Some(feed) = app.overview.feeds.get_mut(&pairing) else {
+                                    return false;
+                                };
+                                let mut open = true;
+                                for event in batch {
+                                    match event {
+                                        remote::CatalogEvent::Live(event) => {
+                                            if feed.live.get_or_insert_default().apply(*event) {
+                                                app.overview.folds.remove(&pairing);
+                                            }
+                                        }
+                                        remote::CatalogEvent::Disconnected(_) => open = false,
+                                    }
+                                }
+                                if open {
+                                    feed.connection = Some(Connection::Online);
+                                    feed.note = None;
+                                    feed.counts = None;
+                                }
+                                app.overview.revision += 1;
+                                cx.notify();
+                                open
+                            }) else {
+                                return;
+                            };
+                            if !more {
+                                break;
+                            }
+                        }
+                        // The list stopped: keep what it showed as saved and
+                        // follow it again shortly.
+                        drop(watch);
+                        let Ok(()) = view.update(cx, |app, cx| {
+                            if current(app, &pairing)
+                                && let Some(feed) = app.overview.feeds.get_mut(&pairing)
+                            {
+                                let task = feed.task.take();
+                                feed.pause(now_ms());
+                                feed.task = task;
+                                feed.connection = Some(Connection::Offline);
+                                app.overview.revision += 1;
+                                cx.notify();
+                            }
+                        }) else {
+                            return;
+                        };
+                        RECONNECT
+                    }
+                    Ok(Started::Outdated(reason, counts)) => {
+                        let Ok(()) = view.update(cx, |app, cx| {
+                            if current(app, &pairing)
+                                && let Some(feed) = app.overview.feeds.get_mut(&pairing)
+                            {
+                                feed.connection = Some(Connection::Outdated);
+                                feed.note = Some(reason);
+                                feed.counts = counts;
+                                app.overview.revision += 1;
+                                cx.notify();
+                            }
+                        }) else {
+                            return;
+                        };
+                        RETRY
+                    }
+                    Err(error) => {
+                        let outdated = crate::host_status::needs_update(&error);
+                        let Ok(()) = view.update(cx, |app, cx| {
+                            if current(app, &pairing)
+                                && let Some(feed) = app.overview.feeds.get_mut(&pairing)
+                            {
+                                feed.connection = Some(if outdated.is_some() {
+                                    Connection::Outdated
+                                } else {
+                                    Connection::Offline
+                                });
+                                feed.note = outdated;
+                                app.overview.revision += 1;
+                                cx.notify();
+                            }
+                        }) else {
+                            return;
+                        };
+                        RETRY
+                    }
+                };
+                executor.timer(wait).await;
+            }
+        });
+        if let Some(feed) = self.overview.feeds.get_mut(&pairing) {
+            feed.task = Some(task);
+        }
+    }
+
+    fn host_name(&self, pairing: &str) -> String {
+        let current = self.pairing.as_deref() == Some(pairing);
+        let reported = current
+            .then(|| self.directory.host_name.clone())
+            .flatten()
+            .filter(|name| !name.trim().is_empty());
+        let host = self.hosts.iter().find(|host| host.pairing == pairing);
+        reported
+            .or_else(|| host.and_then(|host| host.name.clone()))
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| {
+                ox_host_web::short_address(host.map_or(self.origin.as_str(), |h| &h.origin))
+            })
+    }
+
+    /// Each included host's sessions, the current host first.
+    fn overview_inputs(&self) -> Vec<HostInput> {
+        let mut inputs = Vec::new();
+        let current = self.pairing.clone();
+        let latency = |origin: &str| ox_host_web::iroh_link::reach(origin).map(|r| r.millis());
+        if let Some(pairing) = current.clone()
+            && self.overview.prefs.includes(&pairing)
+        {
+            let connection = if self.catalog.is_ready() {
+                Connection::Online
+            } else if self.catalog.needs_host_update() {
+                Connection::Outdated
+            } else if self.catalog.disconnected() {
+                Connection::Offline
+            } else {
+                Connection::Connecting
+            };
+            inputs.push(HostInput {
+                name: self.host_name(&pairing),
+                pairing,
+                connection,
+                latency_ms: latency(&self.origin),
+                rows: self.projects_ui.activity().to_vec(),
+                saved_at: self.projects_ui.saved_at(),
+                counts: None,
+                note: (connection == Connection::Outdated)
+                    .then(|| "Update OX on the host to list sessions across projects.".into()),
+            });
+        }
+        for host in self.hosts.iter().filter(|host| {
+            !host.legacy
+                && current.as_deref() != Some(host.pairing.as_str())
+                && self.overview.prefs.includes(&host.pairing)
+        }) {
+            let feed = self.overview.feeds.get(&host.pairing);
+            let connection = feed
+                .and_then(|feed| feed.connection)
+                .unwrap_or(Connection::Connecting);
+            let saved = feed.and_then(|feed| feed.saved.as_ref());
+            let saved_rows = saved.map_or_else(Vec::new, |(_, rows)| pure::saved_rows(rows));
+            let live = feed.and_then(|feed| feed.live.as_ref());
+            let (rows, saved_at) = match live {
+                Some(live) => (pure::merged_rows(live.recent(), saved_rows), None),
+                None => (saved_rows, saved.map(|(at, _)| *at)),
+            };
+            inputs.push(HostInput {
+                pairing: host.pairing.clone(),
+                name: self.host_name(&host.pairing),
+                connection,
+                latency_ms: latency(&host.origin),
+                rows,
+                saved_at,
+                counts: feed.and_then(|feed| feed.counts),
+                note: feed.and_then(|feed| feed.note.clone()),
+            });
+        }
+        inputs
+    }
+
+    fn sync_overview_rows(&mut self) {
+        self.sync_recent_activity();
+        let now = now_ms();
+        let key = BuildKey {
+            activity: self.projects_ui.activity_generation(),
+            revision: self.overview.revision,
+            minute: now / 60_000,
+            pairing: self.pairing.clone(),
+            host_name: self.directory.host_name.clone(),
+            catalog: (
+                self.catalog.is_ready(),
+                self.catalog.disconnected(),
+                self.catalog.needs_host_update(),
+            ),
+            hosts: self
+                .hosts
+                .iter()
+                .map(|host| (host.pairing.clone(), host.name.clone(), host.legacy))
+                .collect(),
+        };
+        if self
+            .overview
+            .built
+            .as_ref()
+            .is_some_and(|built| built.key == key)
+        {
+            return;
+        }
+        let hosts = self.overview_inputs();
+        let rows = pure::build(
+            &hosts,
+            &mut self.overview.order,
+            &self.overview.folds,
+            now,
+            self.overview.prefs.limits,
+        );
+        let keys = rows.iter().map(|row| row.key(&hosts)).collect();
+        self.overview.list.replace(keys);
+        self.overview.built = Some(Built { key, hosts, rows });
+    }
+
+    /// Home in the All hosts scope.
+    pub(super) fn all_hosts_home(&mut self, window: &Window, cx: &Context<Self>) -> gpui::Div {
+        self.sync_overview_rows();
+        let view = cx.weak_entity();
+        let list = mobile_list(self.overview.list.list.clone(), move |index, window, cx| {
+            let Some(entity) = view.upgrade() else {
+                return div().into_any_element();
+            };
+            entity.read(cx).overview_row(index, &entity, window, cx)
+        });
+        let palette = Palette::get(cx);
+        let entity = cx.entity();
+        let new_thread = self.directory.support.scratch.then(|| {
+            let name = self
+                .pairing
+                .as_deref()
+                .map(|pairing| self.host_name(pairing))
+                .unwrap_or_default();
+            arcade::primary_keycap(
+                button("all-hosts-new-thread", format!("New thread · {name}")),
+                palette,
+            )
+            .w_full()
+            .disabled(self.busy)
+            .accessibility_label(format!("Start a new thread on {name}"))
+            .on_click(window.listener_for(&entity, |app, _, window, cx| {
+                app.start_new_thread(false, window, cx)
+            }))
+        });
+        column()
+            .min_h_0()
+            .flex_1()
+            .child(list)
+            .children(new_thread.map(|button| div().pt_2().child(button)))
+    }
+
+    fn overview_row(
+        &self,
+        index: usize,
+        entity: &Entity<Self>,
+        window: &Window,
+        cx: &App,
+    ) -> gpui::AnyElement {
+        if index == 0 {
+            return self.host_bar(entity, window).pb_2().into_any_element();
+        }
+        let Some(built) = &self.overview.built else {
+            return div().into_any_element();
+        };
+        let Some(row) = built.rows.get(index - 1) else {
+            return div().h(px(8.)).into_any_element();
+        };
+        let palette = Palette::get(cx);
+        let hosts = &built.hosts;
+        let item = match row {
+            Row::NeedsYou(count) => {
+                arcade::section_rule(palette, format!("NEEDS YOU · {count}"), cx).into_any_element()
+            }
+            Row::Empty => note(
+                "No paired host is included. Choose hosts in Settings under All hosts overview.",
+                palette,
+            )
+            .into_any_element(),
+            Row::Host { host, status } => div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .pt_2()
+                .min_w_0()
+                .child(
+                    div()
+                        .w(px(12.))
+                        .h(px(2.))
+                        .flex_shrink_0()
+                        .bg(rgb(palette.accent)),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(rgb(palette.fg))
+                        .child(hosts[*host].name.to_uppercase()),
+                )
+                .child(note(status.clone(), palette).text_xs())
+                .into_any_element(),
+            Row::Note { text, .. } => note(text.clone(), palette).into_any_element(),
+            Row::AllOn {
+                host,
+                older,
+                other_workers,
+            } => {
+                let pairing = hosts[*host].pairing.clone();
+                let name = &hosts[*host].name;
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        button(
+                            format!("all-hosts-all-on:{pairing}"),
+                            format!("All on {name} ›"),
+                        )
+                        .ghost()
+                        .disabled(self.busy)
+                        .accessibility_label(format!("Open Home on {name}"))
+                        .on_click(window.listener_for(
+                            entity,
+                            move |app, _, window, cx| {
+                                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                app.open_host_home(pairing.clone(), window, cx);
+                            },
+                        )),
+                    )
+                    .children(
+                        pure::left_out(*older, *other_workers)
+                            .map(|text| note(text, palette).text_xs()),
+                    )
+                    .into_any_element()
+            }
+            Row::Thread(row) => self.overview_thread(row, hosts, entity, window, cx),
+        };
+        column().pb_2().child(item).into_any_element()
+    }
+
+    fn overview_thread(
+        &self,
+        row: &pure::ThreadRow,
+        hosts: &[HostInput],
+        entity: &Entity<Self>,
+        window: &Window,
+        cx: &App,
+    ) -> gpui::AnyElement {
+        let palette = Palette::get(cx);
+        let host = &hosts[row.host];
+        let recent: &Recent = &row.recent;
+        let disabled = self.busy || self.catalog.pending().is_some();
+        let is_subordinate = recent.role.is_subordinate();
+        let projects: &[Project] = if self.pairing.as_deref() == Some(host.pairing.as_str()) {
+            self.defined()
+        } else {
+            self.overview
+                .feeds
+                .get(&host.pairing)
+                .map_or(&[] as &[Project], |feed| feed.projects.as_slice())
+        };
+        let folder = defined::compact_path(&recent.scope.project);
+        let place = defined::owner_name(projects, &recent.scope.project)
+            .map_or(folder.clone(), |name| format!("{name} · {folder}"));
+        let subtitle = if row.band {
+            format!("{} · {place}", host.name)
+        } else {
+            place
+        };
+        let caption = recent.role_caption().or_else(|| row.parent_label.clone());
+        let opened = (
+            host.pairing.clone(),
+            recent.scope.clone(),
+            recent.id.clone(),
+        );
+        // Two hosts can list the same scope and session id: every id names
+        // the host.
+        let thread_key = format!(
+            "{}:{}:{}:{}",
+            host.pairing,
+            recent.scope.route.label(),
+            recent.scope.project.display(),
+            recent.id
+        );
+        let active_bg = arcade::pressed_card_bg(palette);
+        let card_bg = if is_subordinate {
+            arcade::mix(palette.bg, palette.panel, 55)
+        } else {
+            palette.panel
+        };
+        let card = arcade::card(palette)
+            .bg(rgb(card_bg))
+            .border_color(rgb(catalog::status_border(palette, recent.status)))
+            .child(
+                div()
+                    .id(gpui::ElementId::from(gpui::SharedString::from(format!(
+                        "all-hosts-open:{}",
+                        thread_key
+                    ))))
+                    .flex()
+                    .flex_col()
+                    .min_h(px(arcade::TOUCH_TARGET))
+                    .justify_center()
+                    .gap(px(4.))
+                    .rounded(px(arcade::CONTROL_RADIUS))
+                    .active(move |style| style.bg(rgb(active_bg)))
+                    .on_click(window.listener_for(entity, move |app, _, window, cx| {
+                        if !disabled {
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                            let (pairing, scope, id) = opened.clone();
+                            app.open_overview_row(pairing, scope, id, window, cx);
+                        }
+                    }))
+                    .when_some(caption, |card, text| {
+                        let tone = match recent.status {
+                            catalog::ProjectStatus::NeedsApproval => Tone::Warning,
+                            catalog::ProjectStatus::Live => Tone::Success,
+                            catalog::ProjectStatus::Idle => Tone::Muted,
+                        };
+                        card.child(arcade::eyebrow(palette, tone, text, cx))
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .min_w_0()
+                            .child(arcade::cartridge(palette, recent.cartridge(), true))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_weight(if is_subordinate {
+                                        gpui::FontWeight::MEDIUM
+                                    } else {
+                                        gpui::FontWeight::SEMIBOLD
+                                    })
+                                    .text_color(rgb(palette.fg))
+                                    .child(recent.title.clone()),
+                            )
+                            .when_some(catalog::status_badge(recent.status), |row, (tone, text)| {
+                                row.child(arcade::status_pill(palette, tone, text, cx))
+                            })
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_sm()
+                                    .text_color(rgb(palette.muted))
+                                    .child("›"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .pl(px(22.))
+                            .min_w_0()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_xs()
+                            .truncate()
+                            .text_color(rgb(palette.muted))
+                            .child(subtitle),
+                    ),
+            );
+        let indent = if is_subordinate {
+            row.depth.clamp(1, 3)
+        } else {
+            0
+        };
+        let pairing = host.pairing.clone();
+        let key = (recent.scope.clone(), recent.id.clone());
+        let expanded = row.expanded;
+        column()
+            .pl(px(12. * indent as f32))
+            .child(card)
+            .when(row.rollup.children > 0, |col| {
+                col.child(
+                    button(
+                        format!("all-hosts-workers:{thread_key}"),
+                        row.rollup.branch_label(expanded),
+                    )
+                    .ghost()
+                    .min_h(px(arcade::TOUCH_TARGET))
+                    .on_click(window.listener_for(
+                        entity,
+                        move |app, _, _, cx| {
+                            app.overview
+                                .folds
+                                .entry(pairing.clone())
+                                .or_default()
+                                .toggle(key.clone(), expanded);
+                            app.overview.revision += 1;
+                            cx.notify();
+                        },
+                    )),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// Open a thread from the overview. A thread on another host switches to
+    /// that host first, as the Hosts tab does, and then opens it there.
+    fn open_overview_row(
+        &mut self,
+        pairing: String,
+        scope: Scope,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy || self.catalog.pending().is_some() {
+            return;
+        }
+        self.open_paired_host(pairing, fleet::Destination::Session(scope, id), window, cx);
+    }
+
+    /// `All on <host> ›`: that host's own Home, with the host scope selected.
+    fn open_host_home(&mut self, pairing: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.set_home_scope(ScopeChoice::Host, window, cx);
+        self.open_paired_host(pairing, fleet::Destination::Home, window, cx);
+    }
+
+    /// The overview's destination once the thread's host is current.
+    pub(super) fn open_overview_session(
+        &mut self,
+        scope: Scope,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy || self.catalog.pending().is_some() || self.client.is_none() {
+            // Something else holds the screen; say so instead of leaving the
+            // person on this host's Home wondering what happened.
+            self.failure(
+                io::Error::other(
+                    "That conversation did not open. Open it again from Home once this host has loaded.",
+                ),
+                cx,
+            );
+            return;
+        }
+        self.open_catalog_row(scope, id, window, cx);
+    }
+
+    /// Refresh in the All hosts scope: the current host's projects, and the
+    /// other hosts that could not be read.
+    pub(super) fn refresh_all_hosts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_projects(window, cx);
+        if self.all_hosts_selected() {
+            if self.catalog.disconnected() {
+                self.retry_catalog(window, cx);
+            }
+            self.retry_overview(window, cx);
+        }
+    }
+
+    pub(super) fn open_all_hosts_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.navigate(Screen::AllHosts, window, cx);
+        self.read_overview_hosts(window, cx);
+    }
+
+    /// The Settings row's live summary.
+    pub(super) fn all_hosts_summary(&self) -> String {
+        let paired: Vec<_> = self.hosts.iter().filter(|host| !host.legacy).collect();
+        let included = paired
+            .iter()
+            .filter(|host| self.overview.prefs.includes(&host.pairing))
+            .count();
+        settings_ui::all_hosts_summary(included, paired.len(), self.overview.prefs.limits)
+    }
+
+    fn change_all_hosts(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(&mut Preferences),
+    ) {
+        let before = self.overview.prefs.excluded.clone();
+        change(&mut self.overview.prefs);
+        for pairing in self.overview.prefs.excluded.difference(&before) {
+            // A host left out starts afresh if it is included again.
+            self.overview.order.forget_host(pairing);
+            self.overview.folds.remove(pairing);
+        }
+        self.save_all_hosts_preferences();
+        self.overview.revision += 1;
+        self.sync_overview(window, cx);
+        cx.notify();
+    }
+
+    /// Settings › All hosts overview.
+    pub(super) fn all_hosts_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::get(cx);
+        let prefs = &self.overview.prefs;
+        let choice = |id: gpui::ElementId,
+                      label: String,
+                      selected: bool,
+                      pill: Option<(Tone, &'static str)>,
+                      cx: &App| {
+            arcade::tappable_card(id, palette, selected).child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg))
+                            .child(label),
+                    )
+                    .when_some(pill, |row, (tone, text)| {
+                        row.child(arcade::status_pill(palette, tone, text, cx))
+                    }),
+            )
+        };
+        let hosts: Vec<_> = self
+            .hosts
+            .iter()
+            .filter(|host| !host.legacy)
+            .map(|host| {
+                let included = prefs.includes(&host.pairing);
+                let pairing = host.pairing.clone();
+                let name = self.host_name(&host.pairing);
+                let pill = if included {
+                    (Tone::Accent, "INCLUDED")
+                } else {
+                    (Tone::Muted, "LEFT OUT")
+                };
+                choice(
+                    format!("all-hosts-include:{pairing}").into(),
+                    name.clone(),
+                    included,
+                    Some(pill),
+                    cx,
+                )
+                .aria_label(if included {
+                    format!("{name}, included. Tap to leave it out.")
+                } else {
+                    format!("{name}, left out. Tap to include it.")
+                })
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                    app.change_all_hosts(window, cx, |prefs| {
+                        prefs.set_included(&pairing, !included)
+                    });
+                }))
+            })
+            .collect();
+        let windows: Vec<_> = IDLE_WINDOWS
+            .iter()
+            .enumerate()
+            .map(|(index, (secs, label))| {
+                let secs = *secs;
+                let selected = prefs.limits.idle_window_secs == secs;
+                choice(
+                    ("all-hosts-window", index).into(),
+                    (*label).to_owned(),
+                    selected,
+                    selected.then_some((Tone::Accent, "CURRENT")),
+                    cx,
+                )
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                    app.change_all_hosts(window, cx, |prefs| prefs.limits.idle_window_secs = secs);
+                }))
+            })
+            .collect();
+        let rows: Vec<_> = IDLE_ROWS
+            .iter()
+            .enumerate()
+            .map(|(index, rows)| {
+                let rows = *rows;
+                let selected = prefs.limits.idle_per_host == rows;
+                choice(
+                    ("all-hosts-rows", index).into(),
+                    settings_ui::idle_rows_label(rows),
+                    selected,
+                    selected.then_some((Tone::Accent, "CURRENT")),
+                    cx,
+                )
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                    app.change_all_hosts(window, cx, |prefs| prefs.limits.idle_per_host = rows);
+                }))
+            })
+            .collect();
+        scroll("all-hosts-settings")
+            .child(note(
+                "Home's All hosts scope lists every thread that needs you, then each host's live and recently idle threads. These choices stay on this phone.",
+                palette,
+            ))
+            .child(arcade::section_rule(palette, "HOSTS", cx))
+            .children(hosts)
+            .when(!self.all_hosts_offered(), |view| {
+                view.child(note(
+                    "Home offers All hosts once this phone has two paired hosts.",
+                    palette,
+                ))
+            })
+            .child(arcade::section_rule(palette, "IDLE WINDOW", cx))
+            .child(note(
+                "Idle threads updated within this window are listed under their host.",
+                palette,
+            ))
+            .children(windows)
+            .child(arcade::section_rule(palette, "IDLE ROWS PER HOST", cx))
+            .children(rows)
+    }
+
+    /// The simulator's All hosts Home: the current host and three others,
+    /// one waiting, one saved while offline and one with nothing to show.
+    #[cfg(any(all(target_os = "ios", target_abi = "sim"), debug_assertions))]
+    #[cfg_attr(not(all(target_os = "ios", target_abi = "sim")), allow(dead_code))]
+    pub(super) fn show_all_hosts_fixture(&mut self, cx: &mut Context<Self>) {
+        use ox_desk_core::live_catalog::LiveCatalogEvent;
+        let now = now_ms();
+        let secs = now / 1000;
+        let host = |pairing: &str, name: &str| remote::PairedHost {
+            pairing: pairing.into(),
+            origin: format!("https://{name}.fixture.invalid"),
+            name: Some(name.into()),
+            legacy: false,
+        };
+        self.pairing = Some("fixture-studio".into());
+        self.hosts = vec![
+            host("fixture-studio", "Studio"),
+            host("fixture-n0rpan", "n0rpan"),
+            host("fixture-yoga", "Yoga"),
+            host("fixture-quiet", "Quiet"),
+        ];
+        self.overview.fixture = true;
+        self.overview.prefs = Preferences::default();
+        self.overview.prefs.scope = ScopeChoice::All;
+        let scope = |project: &str| Scope {
+            project: project.into(),
+            route: ox_desk_core::runtime::Route::CODEX_SUBSCRIPTION,
+        };
+        let view = |id: &str, title: &str, status: &str, updated_at: i64| SessionView {
+            id: id.into(),
+            title: title.into(),
+            parent: None,
+            status: status.into(),
+            updated_at,
+            capabilities: Vec::new(),
+            detail: serde_json::Value::Null,
+        };
+        let worker = |id: &str, lead: &str, status: &str| SessionView {
+            parent: Some(lead.into()),
+            detail: serde_json::json!({ "worker": true }),
+            ..view(id, &format!("Worker {id}"), status, secs - 60)
+        };
+        self.catalog.receive_fixture_event(
+            LiveCatalogEvent::Replace(
+                scope("/work/ox"),
+                vec![
+                    view(
+                        "studio-live",
+                        "Accelerate Qwen4 decoding",
+                        "running",
+                        secs - 30,
+                    ),
+                    view(
+                        "studio-lead",
+                        "Benchmark the worker pool",
+                        "idle",
+                        secs - 300,
+                    ),
+                    worker("studio-w1", "studio-lead", "running"),
+                    worker("studio-w2", "studio-lead", "idle"),
+                    view(
+                        "studio-idle",
+                        "Fix job id precision in the worker list",
+                        "idle",
+                        secs - 2 * 3600,
+                    ),
+                ],
+            ),
+            cx,
+        );
+        let mut n0rpan = LiveSessions::default();
+        n0rpan.apply(LiveCatalogEvent::Replace(
+            scope("/srv/gateway"),
+            vec![
+                view(
+                    "n0rpan-ask",
+                    "Implement oxstack/ox all hosts overview with a long title",
+                    "running",
+                    secs - 10,
+                ),
+                view(
+                    "n0rpan-live",
+                    "LLM Gateway performance",
+                    "running",
+                    secs - 90,
+                ),
+            ],
+        ));
+        n0rpan.apply(LiveCatalogEvent::Waiting(
+            scope("/srv/gateway"),
+            std::collections::HashSet::from(["n0rpan-ask".to_owned()]),
+        ));
+        let feed = |connection, live, saved| Feed {
+            connection: Some(connection),
+            live,
+            saved,
+            saved_read: true,
+            ..Feed::default()
+        };
+        self.overview.feeds = HashMap::from([
+            (
+                "fixture-n0rpan".to_owned(),
+                feed(Connection::Online, Some(n0rpan), None),
+            ),
+            (
+                "fixture-yoga".to_owned(),
+                feed(
+                    Connection::Offline,
+                    None,
+                    Some((
+                        now - 3 * 3_600_000,
+                        vec![(
+                            scope("/home/yoga/notes"),
+                            view("yoga-1", "Draft the release notes", "idle", secs - 4 * 3600),
+                        )],
+                    )),
+                ),
+            ),
+            (
+                "fixture-quiet".to_owned(),
+                feed(Connection::Online, Some(LiveSessions::default()), None),
+            ),
+        ]);
+        self.overview.revision += 1;
+        cx.notify();
+    }
+}
+
+fn note(text: impl Into<gpui::SharedString>, palette: Palette) -> gpui::Div {
+    div()
+        .text_sm()
+        .text_color(rgb(palette.muted))
+        .child(text.into())
+}

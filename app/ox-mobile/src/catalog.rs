@@ -7,6 +7,7 @@ use crate::{
     arcade::{self, Palette, Tone},
     catalog_rows::{self, Filter, Row, Sort},
     keyboard_on_tap,
+    live_sessions::LiveSessions,
     mobile::{
         Mobile, Screen, button, column, keyboard,
         scroll_rows::{ScrollRows, mobile_list},
@@ -28,11 +29,7 @@ use ox_desk_core::{
     live_catalog::LiveCatalogEvent,
 };
 use ox_host_web::client::PairedClient;
-use std::{
-    cell::RefCell,
-    collections::{HashMap, HashSet},
-    io,
-};
+use std::{cell::RefCell, collections::HashSet, io};
 
 pub(crate) use crate::defined_projects::Status as ProjectStatus;
 
@@ -77,10 +74,7 @@ pub(crate) struct Catalog {
     token: u64,
     data_revision: u64,
     state: State,
-    sessions: HashMap<Scope, HashMap<String, SessionView>>,
-    archived: HashMap<Scope, HashSet<String>>,
-    waiting: HashMap<Scope, HashSet<String>>,
-    draft_waiting: HashSet<Scope>,
+    live: LiveSessions,
     /// The chips this catalog was last left on. Both reset with the watch, so
     /// they describe only the list currently on screen.
     filter: Filter,
@@ -129,10 +123,7 @@ impl Catalog {
             token: 0,
             data_revision: 0,
             state: State::Loading,
-            sessions: HashMap::new(),
-            archived: HashMap::new(),
-            waiting: HashMap::new(),
-            draft_waiting: HashSet::new(),
+            live: LiveSessions::default(),
             filter: Filter::All,
             sort: Sort::Recent,
             fold: FoldState::default(),
@@ -178,11 +169,6 @@ impl Catalog {
         open
     }
 
-    pub(crate) fn title_for(&self, scope: &Scope, id: &str) -> Option<String> {
-        let row = self.sessions.get(scope)?.get(id)?;
-        (!self.archived_id(scope, id) && !row.title.trim().is_empty()).then(|| row.title.clone())
-    }
-
     pub(crate) fn resolve_parent(
         &self,
         child_scope: &Scope,
@@ -199,6 +185,7 @@ impl Catalog {
         }
         let id = lookup.id()?;
         let live = self
+            .live
             .sessions
             .iter()
             .filter_map(|(scope, sessions)| sessions.get(id).map(|row| (scope, row)));
@@ -248,10 +235,10 @@ impl Catalog {
         }
         let saved = session_tree::saved_sessions(history);
         let historical = saved.iter().map(|(&(scope, _), &row)| (scope, row));
-        let live = self
-            .sessions
-            .iter()
-            .flat_map(|(scope, sessions)| sessions.values().map(move |session| (scope, session)));
+        let live =
+            self.live.sessions.iter().flat_map(|(scope, sessions)| {
+                sessions.values().map(move |session| (scope, session))
+            });
         // Resolve project-only and native parent references against every scope with this ID.
         let mut candidates: HashSet<_> = historical
             .clone()
@@ -268,6 +255,7 @@ impl Catalog {
                 continue;
             }
             let current = self
+                .live
                 .sessions
                 .get(scope)
                 .and_then(|sessions| sessions.get(&row.id));
@@ -290,6 +278,7 @@ impl Catalog {
                 status: active.status.clone(),
                 waiting: current.is_some()
                     && self
+                        .live
                         .waiting
                         .get(scope)
                         .is_some_and(|ids| ids.contains(&row.id)),
@@ -332,15 +321,17 @@ impl Catalog {
         if !matches!(self.state, State::Ready) {
             return 0;
         }
-        self.draft_waiting.len()
+        self.live.draft_waiting.len()
             + self
+                .live
                 .waiting
                 .iter()
                 .map(|(scope, ids)| {
                     catalog_rows::visible_waiting(
                         ids.iter().map(String::as_str),
                         |id| {
-                            self.sessions
+                            self.live
+                                .sessions
                                 .get(scope)
                                 .is_some_and(|sessions| sessions.contains_key(id))
                         },
@@ -351,8 +342,9 @@ impl Catalog {
     }
 
     fn count_approvals(&self) -> usize {
-        self.draft_waiting.len()
+        self.live.draft_waiting.len()
             + self
+                .live
                 .waiting
                 .iter()
                 .map(|(scope, ids)| ids.iter().filter(|id| !self.archived_id(scope, id)).count())
@@ -375,10 +367,11 @@ impl Catalog {
             return None;
         }
         let occupied: usize = self
+            .live
             .sessions
             .iter()
             .map(|(scope, sessions)| {
-                let waiting = self.waiting.get(scope);
+                let waiting = self.live.waiting.get(scope);
                 sessions
                     .iter()
                     .filter(|(id, row)| {
@@ -399,12 +392,12 @@ impl Catalog {
         if !matches!(self.state, State::Ready) {
             return out;
         }
-        for (scope, ids) in &self.waiting {
+        for (scope, ids) in &self.live.waiting {
             if ids.iter().any(|id| !self.archived_id(scope, id)) {
                 out.push((scope.project.as_path(), ProjectStatus::NeedsApproval));
             }
         }
-        for (scope, sessions) in &self.sessions {
+        for (scope, sessions) in &self.live.sessions {
             if sessions.iter().any(|(id, row)| {
                 !self.archived_id(scope, id) && Filter::Running.keeps(&row.status, false)
             }) {
@@ -421,78 +414,14 @@ impl Catalog {
         row: &SessionView,
         live: bool,
     ) -> crate::defined_projects::Recent {
-        let waiting = live
-            && self
-                .waiting
-                .get(scope)
-                .is_some_and(|ids| ids.contains(&row.id));
-        let (role, origin) = session_tree::classify_session(row);
-        let native_parent = session_tree::session_parent_id(row);
-        let parent = session_tree::parent_lookup(scope, origin.as_ref(), native_parent);
-        let handoff = origin.as_ref().is_some_and(|stamp| {
-            stamp.relation == ox_desk_core::origin::Relation::Handoff || stamp.handoff.is_some()
-        });
-        let parent_hint = role
-            .is_subordinate()
-            .then(|| {
-                if let Some(origin) = origin.as_ref() {
-                    if let Some(linked) = origin.linked.as_ref() {
-                        return if linked.host.trim().is_empty() {
-                            Some("Lead on another host".into())
-                        } else {
-                            Some(format!("Lead on {}", linked.host))
-                        };
-                    }
-                    if let Some(parent_id) = origin.parent.session.as_deref()
-                        && let Some(parent_scope) = origin.parent.scope.as_ref()
-                        && let Some(title) = self.title_for(parent_scope, parent_id)
-                    {
-                        return Some(format!("Under {title}"));
-                    }
-                    let leaf = origin
-                        .parent
-                        .project
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| origin.parent.project.display().to_string());
-                    return Some(format!("Lead in {leaf}"));
-                }
-                native_parent
-                    .and_then(|parent_id| self.title_for(scope, parent_id))
-                    .map(|title| format!("Under {title}"))
-            })
-            .flatten();
-        crate::defined_projects::Recent {
-            scope: scope.clone(),
-            id: row.id.clone(),
-            title: if row.title.is_empty() {
-                row.id.clone()
-            } else {
-                row.title.clone()
-            },
-            updated_at: row.updated_at,
-            status: crate::defined_projects::session_status(&row.status, waiting),
-            live,
-            role,
-            parent,
-            handoff,
-            parent_hint,
-        }
+        self.live.recent_session(scope, row, live)
     }
 
     pub(crate) fn recent(&self) -> Vec<crate::defined_projects::Recent> {
-        let mut out = Vec::new();
         if !matches!(self.state, State::Ready) {
-            return out;
+            return Vec::new();
         }
-        for (scope, sessions) in &self.sessions {
-            for row in sessions.values() {
-                if !self.archived_id(scope, &row.id) {
-                    out.push(self.recent_session(scope, row, true));
-                }
-            }
-        }
-        out
+        self.live.recent()
     }
 
     /// The rows listed now, for Home's saved copy. Empty until the host's
@@ -501,20 +430,21 @@ impl Catalog {
         if !matches!(self.state, State::Ready) {
             return Vec::new();
         }
-        self.sessions
-            .iter()
-            .flat_map(|(scope, rows)| {
-                rows.values()
-                    .filter(|row| !self.archived_id(scope, &row.id))
-                    .map(|row| (scope.clone(), row.clone()))
-            })
-            .collect()
+        self.live.rows()
     }
 
     pub(crate) fn archived_id(&self, scope: &Scope, id: &str) -> bool {
-        self.archived
-            .get(scope)
-            .is_some_and(|archived| archived.contains(id))
+        self.live.archived_id(scope, id)
+    }
+
+    /// The host's catalog arrived and this list follows it.
+    pub(crate) fn is_ready(&self) -> bool {
+        matches!(self.state, State::Ready)
+    }
+
+    /// The host is too old to list its sessions across projects.
+    pub(crate) fn needs_host_update(&self) -> bool {
+        matches!(self.state, State::UpdateHost)
     }
 
     /// Start a fresh watch, replacing any earlier one. The token makes every
@@ -551,10 +481,7 @@ impl Catalog {
         self.state = State::Loading;
         self.dismissed_disconnect = None;
         self.data_revision = self.data_revision.wrapping_add(1);
-        self.sessions.clear();
-        self.archived.clear();
-        self.waiting.clear();
-        self.draft_waiting.clear();
+        self.live.clear();
         self.approval_count = 0;
         self.filter = Filter::All;
         self.sort = Sort::Recent;
@@ -687,7 +614,8 @@ impl Catalog {
         ready
     }
 
-    #[cfg(all(target_os = "ios", target_abi = "sim"))]
+    #[cfg(any(all(target_os = "ios", target_abi = "sim"), debug_assertions))]
+    #[cfg_attr(not(all(target_os = "ios", target_abi = "sim")), allow(dead_code))]
     pub(crate) fn receive_fixture_event(
         &mut self,
         event: LiveCatalogEvent,
@@ -712,44 +640,13 @@ impl Catalog {
     }
 
     fn apply(&mut self, event: LiveCatalogEvent) {
-        match event {
-            LiveCatalogEvent::Reset => {
-                self.sessions.clear();
-                self.archived.clear();
-                self.waiting.clear();
-                self.draft_waiting.clear();
-                self.fold.clear();
-            }
-            LiveCatalogEvent::Archived(scope, ids) => {
-                self.archived.insert(scope, ids);
-            }
-            LiveCatalogEvent::Waiting(scope, ids) => {
-                self.waiting.insert(scope, ids);
-            }
-            LiveCatalogEvent::Replace(scope, rows) => {
-                self.sessions.insert(
-                    scope,
-                    rows.into_iter().map(|row| (row.id.clone(), row)).collect(),
-                );
-            }
-            LiveCatalogEvent::Update(scope, row) => {
-                self.sessions
-                    .entry(scope)
-                    .or_default()
-                    .insert(row.id.clone(), row);
-            }
-            LiveCatalogEvent::DraftWaiting(scope, true) => {
-                self.draft_waiting.insert(scope);
-            }
-            LiveCatalogEvent::DraftWaiting(scope, false) => {
-                self.draft_waiting.remove(&scope);
-            }
-            LiveCatalogEvent::Notice(_) => {}
+        if self.live.apply(event) {
+            self.fold.clear();
         }
     }
 
     pub(crate) fn has_draft_approval(&self, scope: &Scope) -> bool {
-        matches!(self.state, State::Ready) && self.draft_waiting.contains(scope)
+        matches!(self.state, State::Ready) && self.live.draft_waiting.contains(scope)
     }
 
     pub(crate) fn screen(
@@ -996,12 +893,13 @@ impl Catalog {
                 let rows = &self.display_rows;
                 // Keep the chips on screen while they are what empties the
                 // list, so the user can switch back.
-                if self.has_sessions || !self.draft_waiting.is_empty() {
+                if self.has_sessions || !self.live.draft_waiting.is_empty() {
                     view =
                         view.child(arcade::card(palette).child(self.controls(entity, window, cx)));
                 }
                 let query = self.query.to_lowercase();
                 let mut drafts: Vec<_> = self
+                    .live
                     .draft_waiting
                     .iter()
                     .filter(|scope| {
@@ -1458,7 +1356,8 @@ impl Catalog {
     /// Whether any scope lists a session this screen could draw, ignoring the
     /// search box and the filter.
     fn has_sessions(&self) -> bool {
-        self.sessions
+        self.live
+            .sessions
             .iter()
             .any(|(scope, sessions)| sessions.keys().any(|id| !self.archived_id(scope, id)))
     }
@@ -1539,6 +1438,7 @@ impl Catalog {
             let route = scope.route.label();
             let waiting = live
                 && self
+                    .live
                     .waiting
                     .get(scope)
                     .is_some_and(|waiting| waiting.contains(id));
@@ -1588,7 +1488,7 @@ impl Catalog {
             }
         };
         let mut inputs = Vec::new();
-        for (scope, sessions) in &self.sessions {
+        for (scope, sessions) in &self.live.sessions {
             for (id, session) in sessions {
                 if self.archived_id(scope, id) {
                     continue;
