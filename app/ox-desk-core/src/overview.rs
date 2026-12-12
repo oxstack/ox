@@ -8,7 +8,7 @@
 //!
 //! Both apps call [`select`] so they cannot disagree on what is listed or in
 //! which order. The module is generic over the caller's host key `H` and
-//! session key `K` and has no GPUI, protocol or I/O dependency. The caller
+//! session key `K`, and [`select`] has no GPUI, protocol or I/O dependency. The caller
 //! resolves lineage first: it passes each top-level conversation with its
 //! workers rolled up, and marks a worker whose lead is unavailable as
 //! detached.
@@ -17,6 +17,10 @@
 //! threads that need the operator and each host's live rows keep the caller's
 //! order; only the recently idle rows are sorted, by time. A row moves only
 //! when its state changes.
+//!
+//! [`choices`] reads and saves a device's own choices for the overview.
+
+pub mod choices;
 
 /// What a top-level conversation is doing, after its workers are rolled up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
