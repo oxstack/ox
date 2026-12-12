@@ -32,6 +32,7 @@ use std::{
 
 pub(crate) enum Message {
     RoutineAgentReply(Replier, Result<Value, String>),
+    WorkerEventForwarded(u64, Result<bool, String>),
     HostShellReply(
         Replier,
         Result<Value, String>,
@@ -469,6 +470,16 @@ pub(crate) struct Engine {
     in_flows: bool,
     draining: Option<Instant>,
     state_dir: PathBuf,
+    host_dir: PathBuf,
+    session_owner: Option<(
+        crate::rolling::ownership::Ownership,
+        crate::rolling::ownership::Slot,
+    )>,
+    /// The public socket of the engine that keeps the routine schedule, when this
+    /// engine serves conversations beside it during an update.
+    routine_owner: Option<PathBuf>,
+    /// Worker completion notices currently being forwarded to `routine_owner`.
+    forwarding_worker_events: HashSet<u64>,
     idle: Duration,
     next_reap: Instant,
     /// When a move that waits on this host is looked at again.
@@ -536,8 +547,17 @@ impl Engine {
         dir: &Path,
         tx: SyncSender<Message>,
     ) -> io::Result<Self> {
+        Self::open_generation(config, dir, dir, tx)
+    }
+
+    pub(crate) fn open_generation(
+        config: RuntimeConfig,
+        dir: &Path,
+        host_dir: &Path,
+        tx: SyncSender<Message>,
+    ) -> io::Result<Self> {
         let mut ledger = Ledger::open(dir)?;
-        let host_id = crate::identity::load(dir)?;
+        let host_id = crate::identity::load(host_dir)?;
         let seq = ledger.data.reserved;
         let mut workers = Registry::default();
         for saved in &ledger.data.scopes {
@@ -614,12 +634,35 @@ impl Engine {
             in_flows: false,
             draining: None,
             state_dir: dir.to_owned(),
+            host_dir: host_dir.to_owned(),
+            session_owner: if std::env::current_exe()
+                .ok()
+                .as_deref()
+                .and_then(ox_host_service::managed_install::generation_dir)
+                .is_some()
+            {
+                use crate::rolling::ownership::{Ownership, Slot};
+                Some((
+                    Ownership::open(host_dir)?,
+                    if dir == host_dir {
+                        Slot::Primary
+                    } else {
+                        Slot::Secondary
+                    },
+                ))
+            } else {
+                None
+            },
+            routine_owner: (dir != host_dir)
+                .then(|| std::env::var_os("OX_SESSION_PRIMARY_SOCKET").map(PathBuf::from))
+                .flatten(),
+            forwarding_worker_events: HashSet::new(),
             idle,
             next_reap: Instant::now() + REAP_EVERY,
             next_move_check: Instant::now(),
             routine_clock: routines::RoutineClock::default(),
             held_alerts: Vec::new(),
-            last_mode_policy: HostPolicy::read(dir).ok(),
+            last_mode_policy: HostPolicy::read(host_dir).ok(),
             schema_reader: Default::default(),
         };
         let engine = engine.recover_move_targets()?;
@@ -835,6 +878,9 @@ impl Engine {
                     self.record_worker_result(id, *result);
                 }
                 Some(Message::RoutineAgentReply(reply, result)) => self.answer(reply, result)?,
+                Some(Message::WorkerEventForwarded(notice_id, result)) => {
+                    self.worker_event_forwarded(notice_id, result)?
+                }
                 Some(Message::HostShellReply(reply, result, opened)) => {
                     self.host_shell_replied(reply, result, opened)?
                 }
@@ -2039,6 +2085,20 @@ impl Engine {
                 host,
                 request,
             } => self.routine_client(id, key, host, request),
+            Client::EngineRoutine {
+                id: key,
+                request,
+                level,
+                project,
+                folder,
+                identity,
+            } => self.engine_routine(id, key, request, level, project, folder, identity),
+            Client::EngineWorkerEvent {
+                id: key,
+                event,
+                scope,
+                session,
+            } => self.engine_worker_event(id, key, event, scope, session),
             Client::EditProject {
                 id: key,
                 edit,
@@ -2313,6 +2373,13 @@ impl Engine {
         }) {
             return Ok(false);
         }
+        // OpenCode keeps one controller per project partition, keyed by the
+        // host ID both engines share, so a second engine never opens one: its
+        // OpenCode state would not survive the takeover. Every path that opens a
+        // route ends here: clients, workers from hosted agents, handoffs, routines.
+        if scope.route.runtime == Runtime::OpenCode && self.state_dir != self.host_dir {
+            return Err(io::Error::other(crate::rolling::OPENCODE_DURING_UPDATE));
+        }
         self.launched += 1;
         let generation = self.launched;
         let notify = self.tx.clone();
@@ -2338,9 +2405,13 @@ impl Engine {
                 move |event| into.push(event),
             )?
         } else if scope.route.runtime == Runtime::Oxa {
-            oxa::open(scope, &self.state_dir, &self.config, move |event| {
-                into.push(event)
-            })?
+            oxa::open(
+                scope,
+                &self.state_dir,
+                &self.host_dir,
+                &self.config,
+                move |event| into.push(event),
+            )?
         } else {
             self.config
                 .open(scope, prepared, move |event| into.push(event))?
@@ -2348,10 +2419,10 @@ impl Engine {
         // Opening the route also subscribes it for stop, approval and recovery.
         // Actual launches read the policy again and report an unreadable file.
         store.use_host_policy(
-            HostPolicy::read(&self.state_dir).unwrap_or(HostPolicy::FollowInterface),
+            HostPolicy::read(&self.host_dir).unwrap_or(HostPolicy::FollowInterface),
         );
         store.enable_memory(
-            ox_desk_core::memory::store_path_for(&self.state_dir),
+            ox_desk_core::memory::store_path_for(&self.host_dir),
             self.host_id.to_string(),
         );
         // The scope detail subscribers hold, which the new runtime's detail patches. A
@@ -2478,6 +2549,7 @@ impl Engine {
         approval: Option<String>,
     ) -> io::Result<()> {
         self.refresh_mode_policy()?;
+        let (action, submitted) = self.continue_unstarted(scope, action);
         // A person's explicit model for a new conversation, from the picker or a
         // `/model` command, becomes that harness's start model once it applied;
         // workers and routines choose theirs through `dispatch`.
@@ -2486,6 +2558,13 @@ impl Engine {
             .get(scope)
             .and_then(|live| live.store.draft_model_choice(&action));
         self.act_with_mode_approval(id, key, scope, action, approval, None)?;
+        // The cut-off conversation's draft went out as the new one's first
+        // message; until then it stays, so a failed send loses nothing.
+        if let Some(thread) = submitted
+            && let Some(live) = self.running.get_mut(scope)
+        {
+            live.store.take_draft(&thread);
+        }
         if let Some(model) = start_model
             && let Some(live) = self.running.get_mut(scope)
             && let Err(e) = live.store.remember_start_model(&model)
@@ -2493,6 +2572,52 @@ impl Engine {
             eprintln!("ox host: could not save the start model: {e}");
         }
         Ok(())
+    }
+    /// A Claude conversation whose process was killed in its first turn, before
+    /// Claude Code saved the prompt, has nothing to resume, and Claude Code owns
+    /// its journal. A message to it starts a new conversation instead, and the
+    /// interrupted one says why.
+    /// Also the conversation whose draft a submit sends, for the caller to clear
+    /// once the send succeeded.
+    fn continue_unstarted(&mut self, scope: &Scope, action: Action) -> (Action, Option<String>) {
+        let Some(live) = self.running.get_mut(scope) else {
+            return (action, None);
+        };
+        let action = match action {
+            Action::SendText(Some(thread), text)
+                if live
+                    .store
+                    .claude_unstarted(&thread, crate::claude_processes::named) =>
+            {
+                live.store.mark_unstarted(&thread);
+                Action::SendText(None, text)
+            }
+            Action::SendImages(Some(thread), text, images)
+                if live
+                    .store
+                    .claude_unstarted(&thread, crate::claude_processes::named) =>
+            {
+                live.store.mark_unstarted(&thread);
+                Action::SendImages(None, text, images)
+            }
+            Action::Submit(Some(thread))
+                if live
+                    .store
+                    .claude_unstarted(&thread, crate::claude_processes::named) =>
+            {
+                live.store.mark_unstarted(&thread);
+                let text = live.store.draft(Some(&thread)).to_owned();
+                let images = live.store.draft_images(Some(&thread)).to_vec();
+                let action = if images.is_empty() {
+                    Action::SendText(None, text)
+                } else {
+                    Action::SendImages(None, text, images)
+                };
+                return (action, Some(thread));
+            }
+            action => action,
+        };
+        (action, None)
     }
     fn act_with_mode_approval(
         &mut self,
@@ -2784,13 +2909,15 @@ impl Engine {
         let sender = approved_mode
             .as_ref()
             .map_or_else(|| self.sender(id), |(_, sender)| sender.clone());
-        let upload = crate::attachments::stage(&self.state_dir, &action)?;
+        // Prompts name the files by path, so they stay in the host's own state
+        // directory, which a second engine shares and which outlives it.
+        let upload = crate::attachments::stage(&self.host_dir, &action)?;
         let submitted = upload.as_ref().map_or(&action, |(prompt, _)| prompt);
         let first_moved_input = self.moved_claude_input(scope, submitted)?;
         let live = self.running.get_mut(scope).expect("validated live scope");
         let mut fork_restore = None;
         if may_open {
-            let policy = HostPolicy::read(&self.state_dir)?;
+            let policy = HostPolicy::read(&self.host_dir)?;
             live.store.use_host_policy(policy);
             let resume = target.as_deref().filter(|t| {
                 (operator_turn || resume_command)
@@ -3111,6 +3238,9 @@ impl Engine {
             live.terminal = None;
         }
         let opened = live.store.take_opened();
+        if let (Some(thread), Some((owners, slot))) = (&opened, &self.session_owner) {
+            owners.ensure_writer(scope, thread, *slot)?;
+        }
         // A new session from a worker launch or a worker fork receives its stamp
         // before it is first published, so no client sees it unstamped.
         let mut launched = None;
@@ -3236,7 +3366,7 @@ impl Engine {
                 }
                 self.move_send.project_row(
                     &self.source_moves.ledger,
-                    &self.state_dir,
+                    &self.host_dir,
                     &self.target_moves,
                     scope,
                     row,
@@ -3833,11 +3963,11 @@ impl Engine {
     }
     fn host_info(&mut self) -> wire::HostInfo {
         let profile =
-            ox_host_web::host_profile::HostProfile::read(&self.state_dir).unwrap_or_default();
+            ox_host_web::host_profile::HostProfile::read(&self.host_dir).unwrap_or_default();
         wire::HostInfo {
             subscription_limits: self.subscription_limits.current(now_unix()),
             subscription_usage: Some(self.subscription_usage()),
-            mode_policy: HostPolicy::read(&self.state_dir).ok(),
+            mode_policy: HostPolicy::read(&self.host_dir).ok(),
             id: Some(self.host_id.to_string()),
             name: Some(if profile.name.is_empty() {
                 self.host_name.clone()
@@ -4042,7 +4172,7 @@ impl Engine {
         if matches!(caller, Caller::Linked { .. }) {
             return Ok(None);
         }
-        crate::project_workers::governing(&self.state_dir, parent_project)
+        crate::project_workers::governing(&self.host_dir, parent_project)
     }
     /// Applies the project's guardrails to a launch an agent requested: refuses a route
     /// it does not allow or a mode above its `max_permission`, and returns that maximum.
@@ -4087,7 +4217,7 @@ impl Engine {
             start.mode_request(),
             start.runtime,
         )?;
-        let policy = HostPolicy::read(&self.state_dir)
+        let policy = HostPolicy::read(&self.host_dir)
             .map_err(|e| format!("Could not read the host mode policy: {e}"))?;
         let ceiling = source.unwrap_or_else(|| self.terminal_ceiling());
         let ceiling = max.map_or(ceiling, |m| ceiling.min(m));
@@ -4287,7 +4417,7 @@ impl Engine {
             None if origin.linked.is_none() => &origin.parent.project,
             None => return worker_approvals(&self.config.desktop),
         };
-        match crate::project_workers::governing(&self.state_dir, project) {
+        match crate::project_workers::governing(&self.host_dir, project) {
             Ok(rules) => rules
                 .and_then(|g| g.approvals())
                 .unwrap_or_else(|| worker_approvals(&self.config.desktop)),
@@ -6141,6 +6271,33 @@ mod tests {
         assert!(!engine.running.contains_key(&scope));
     }
 
+    /// Every OpenCode route a second engine would open, for a client, a hosted
+    /// agent's worker, a handoff or a routine, is refused before it writes state.
+    #[test]
+    fn a_second_engine_never_opens_an_opencode_route() {
+        let root = tempfile::tempdir().unwrap();
+        let scope = Scope {
+            project: root.path().canonicalize().unwrap(),
+            route: Runtime::OpenCode.route(Some("fixture/model".into())),
+        };
+        let config = RuntimeConfig {
+            ox: "/usr/bin/false".into(),
+            path: "/bin".into(),
+            desktop: root.path().into(),
+            home: None,
+            codex_home: None,
+            stock_clients: None,
+        };
+        let secondary = root.path().join(crate::rolling::absorb::SECONDARY);
+        ox_host_service::private_directory(&secondary).unwrap();
+        let (tx, _rx) = std::sync::mpsc::sync_channel(8);
+        let mut engine = Engine::open_generation(config, &secondary, root.path(), tx).unwrap();
+        let error = engine.ensure(&scope, None).unwrap_err();
+        assert_eq!(error.to_string(), crate::rolling::OPENCODE_DURING_UPDATE);
+        assert!(!engine.running.contains_key(&scope));
+        assert!(!secondary.join("opencode").exists());
+    }
+
     #[test]
     fn pending_opencode_actions_survive_completed_receipt_eviction_and_device_reconnect() {
         use ox_desk_core::store::opencode::{Command, Event};
@@ -7142,6 +7299,203 @@ mod tests {
                 codex_home: None,
                 stock_clients: None,
             }
+        }
+        /// An agent on the second engine of an update saves its routine in the
+        /// primary's schedule, with the agent's identity and the agent's limits.
+        #[test]
+        fn a_routine_from_the_second_engine_joins_the_primary_schedule_as_the_agent() {
+            let root = tempfile::tempdir().unwrap();
+            let folder = root.path().canonicalize().unwrap().join("work");
+            std::fs::create_dir(&folder).unwrap();
+            let (tx, _rx) = std::sync::mpsc::sync_channel(8);
+            let mut engine = Engine::open(config(root.path()), root.path(), tx).unwrap();
+            let (peer, out) = crate::transport::test_peer();
+            engine.clients.insert(
+                1,
+                ClientState {
+                    update_lease: None,
+                    peer,
+                    version: Some(wire::VERSION),
+                    prepared: None,
+                    subscription: None,
+                    catalog: false,
+                    watch_resources: false,
+                    terminal: false,
+                    surface: None,
+                },
+            );
+            let definition = |title: &str| {
+                serde_json::from_value::<ox_desk_core::routines::RoutineDefinition>(json!({
+                    "title": title,
+                    "instructions": "Read the notes in the workspace",
+                    "folder": folder,
+                    "primary": {
+                        "route": ox_desk_core::runtime::Route::CODEX_SUBSCRIPTION,
+                        "access": ox_desk_core::runtime::Access::ReadOnly,
+                    },
+                }))
+                .unwrap()
+            };
+            let mut save = |id: &str, level, title: &str| {
+                engine
+                    .request(
+                        1,
+                        Client::EngineRoutine {
+                            id: id.into(),
+                            request: ox_desk_core::routines::RoutineRequest::Save {
+                                definition: Box::new(definition(title)),
+                            },
+                            level: Some(level),
+                            project: None,
+                            folder: folder.clone(),
+                            identity: "agent:second-engine".into(),
+                        },
+                    )
+                    .unwrap();
+                serde_json::from_slice::<Server>(&out.try_recv().unwrap()).unwrap()
+            };
+            let refused = save("read", Level::Read, "Refused");
+            assert!(
+                matches!(&refused, Server::WorkerReply { id, error: Some(_), .. } if id == "read"),
+                "{refused:?}"
+            );
+            let saved = save("write", Level::Write, "Saved");
+            assert!(
+                matches!(&saved, Server::WorkerReply { id, error: None, .. } if id == "write"),
+                "{saved:?}"
+            );
+            let definitions = &engine.ledger.data.routines.definitions;
+            assert_eq!(definitions.len(), 1);
+            let saved = definitions.values().next().unwrap();
+            assert_eq!(saved.title, "Saved");
+            assert_eq!(saved.updated_by, "agent:second-engine");
+        }
+        #[test]
+        fn a_secondary_worker_event_reaches_the_primary_routine_owner_once() {
+            let root = tempfile::tempdir().unwrap();
+            let folder = root.path().canonicalize().unwrap().join("work");
+            std::fs::create_dir(&folder).unwrap();
+            let (tx, _rx) = std::sync::mpsc::sync_channel(8);
+            let mut primary = Engine::open(config(root.path()), root.path(), tx).unwrap();
+            let (peer, out) = crate::transport::test_peer();
+            primary.clients.insert(
+                1,
+                ClientState {
+                    update_lease: None,
+                    peer,
+                    version: Some(wire::VERSION),
+                    prepared: None,
+                    subscription: None,
+                    catalog: false,
+                    watch_resources: false,
+                    terminal: false,
+                    surface: None,
+                },
+            );
+            let definition =
+                serde_json::from_value::<ox_desk_core::routines::RoutineDefinition>(json!({
+                    "title": "On worker done",
+                    "instructions": "Summarize worker completion",
+                    "folder": folder,
+                    "event": {
+                        "source": "ox.worker",
+                        "name": "finished",
+                    },
+                    "primary": {
+                        "route": ox_desk_core::runtime::Route::CODEX_SUBSCRIPTION,
+                        "access": ox_desk_core::runtime::Access::ReadOnly,
+                    },
+                }))
+                .unwrap();
+            let saved = primary.routine_request(
+                ox_desk_core::routines::RoutineRequest::Save {
+                    definition: Box::new(definition),
+                },
+                "local-operator",
+            );
+            assert!(saved.error.is_none(), "{:?}", saved.error);
+
+            let scope = Scope {
+                route: ox_desk_core::runtime::Route::CODEX_SUBSCRIPTION,
+                project: folder.clone(),
+            };
+            let event = ox_desk_core::routines::RoutineEvent {
+                source: "ox.worker".into(),
+                name: "finished".into(),
+                id: "stable-secondary-event-1".into(),
+                project: None,
+                payload: json!({
+                    "job_id": 42,
+                    "parent": "parent-thread",
+                    "status": "completed",
+                    "summary": "All green",
+                }),
+            };
+            for req_id in ["ev-1", "ev-2"] {
+                primary
+                    .request(
+                        1,
+                        Client::EngineWorkerEvent {
+                            id: req_id.into(),
+                            event: event.clone(),
+                            scope: scope.clone(),
+                            session: "parent-thread".into(),
+                        },
+                    )
+                    .unwrap();
+                let reply = serde_json::from_slice::<Server>(&out.try_recv().unwrap()).unwrap();
+                assert!(
+                    matches!(&reply, Server::WorkerReply { id, result: Some(v), error: None } if id == req_id && v["consumed"] == false),
+                    "{reply:?}"
+                );
+            }
+            assert_eq!(
+                primary.ledger.data.routines.runs.len(),
+                1,
+                "duplicate forwarded worker events must deduplicate by stable event id"
+            );
+
+            // Secondary holds publication until owner accepts, then marks published_to_routines.
+            let secondary_dir = root.path().join("secondary");
+            std::fs::create_dir(&secondary_dir).unwrap();
+            let (stx, _srx) = std::sync::mpsc::sync_channel(8);
+            let mut secondary =
+                Engine::open_generation(config(root.path()), &secondary_dir, root.path(), stx)
+                    .unwrap();
+            secondary.routine_owner = Some(root.path().join("missing-owner.sock"));
+            let notice = crate::worker_notices::Notice {
+                id: 1,
+                scope: scope.clone(),
+                session: "parent-thread".into(),
+                job: 42,
+                status: "completed".into(),
+                text: "All green".into(),
+                peer: false,
+                submitted: false,
+                announced: false,
+                published_to_routines: false,
+                event_id: None,
+            };
+            secondary
+                .ledger
+                .change(|data| data.worker_notices.pending.push(notice.clone()))
+                .unwrap();
+            assert!(secondary.route_worker_event(&notice).unwrap());
+            let stored = &secondary.ledger.data.worker_notices.pending[0];
+            assert!(
+                !stored.published_to_routines,
+                "secondary must not mark published_to_routines before owner accepts"
+            );
+            assert!(
+                stored.event_id.is_some(),
+                "secondary must persist a stable event_id before forwarding"
+            );
+            secondary
+                .worker_event_forwarded(1, Err("unavailable".into()))
+                .unwrap();
+            assert!(!secondary.ledger.data.worker_notices.pending[0].published_to_routines);
+            secondary.worker_event_forwarded(1, Ok(false)).unwrap();
+            assert!(secondary.ledger.data.worker_notices.pending[0].published_to_routines);
         }
         #[test]
         fn an_explicit_stop_during_forced_retirement_keeps_the_host_stopped() {
@@ -14489,6 +14843,35 @@ for line in sys.stdin:
                     .check_worker_cap(&thread(&parent, "a"), &parent_ref, rules.as_ref())
                     .is_ok()
             );
+        }
+
+        #[test]
+        fn a_hosted_agent_on_a_second_engine_cannot_start_an_opencode_worker() {
+            let root = tempfile::tempdir().unwrap();
+            let secondary = root.path().join(crate::rolling::absorb::SECONDARY);
+            ox_host_service::private_directory(&secondary).unwrap();
+            let (tx, _rx) = std::sync::mpsc::sync_channel(64);
+            let mut engine =
+                Engine::open_generation(config(root.path()), &secondary, root.path(), tx).unwrap();
+            let (parent, _, _) = routes(root.path());
+            with_parent(&mut engine, &parent, "workspace");
+            // Also with a placement rule, which could pick this host only after
+            // the checkout is made.
+            for placement in [None, Some("nearby".to_owned())] {
+                let mut opencode = start(false);
+                opencode.runtime = Runtime::OpenCode;
+                opencode.model = Some("fixture/model".into());
+                opencode.placement = placement;
+                let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+                engine
+                    .launch(thread(&parent, "a"), opencode, Replier::Channel(reply_tx))
+                    .unwrap();
+                assert_eq!(
+                    reply_rx.try_recv().unwrap().unwrap_err(),
+                    crate::rolling::OPENCODE_DURING_UPDATE
+                );
+            }
+            assert!(!secondary.join("opencode").exists());
         }
 
         #[test]

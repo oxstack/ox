@@ -313,6 +313,31 @@ pub enum Client {
         caller: crate::origin::ExternalCaller,
         call: crate::origin::ParentCall,
     },
+    /// A routine request of an agent the host runs on a second engine while an
+    /// update finishes, sent by that engine to the engine that keeps the routine
+    /// schedule. The sending engine has already checked the agent. A same-user
+    /// connection may send `Routine` with the operator's authority, so this grants
+    /// nothing new. Not part of the client protocol. Answered by `WorkerReply`.
+    #[cfg_attr(feature = "schema", schemars(skip))]
+    EngineRoutine {
+        id: String,
+        request: crate::routines::RoutineRequest,
+        level: Option<crate::modes::Level>,
+        project: Option<Box<Project>>,
+        folder: PathBuf,
+        identity: String,
+    },
+    /// A worker completion event emitted on a second engine while an update
+    /// finishes, forwarded to the engine that keeps the routine schedule so
+    /// subscribed routines fire once with a stable event identity. Not part of
+    /// the client protocol. Answered by `WorkerReply`.
+    #[cfg_attr(feature = "schema", schemars(skip))]
+    EngineWorkerEvent {
+        id: String,
+        event: crate::routines::RoutineEvent,
+        scope: Scope,
+        session: String,
+    },
 }
 impl Client {
     pub fn supported_by(&self, version: u32) -> bool {

@@ -330,7 +330,7 @@ impl Engine {
             start.checkout.take().as_deref(),
             source == Some(Level::Yolo),
         )?;
-        let peers = paired_hosts::worker_links(&self.state_dir.join("worker-links.json"))
+        let peers = paired_hosts::worker_links(&self.host_dir.join("worker-links.json"))
             .map_err(|e| e.to_string())?;
         let host = peers
             .into_iter()
@@ -403,7 +403,7 @@ impl Engine {
                     .min(ox_memory::Sensitivity::Private);
                 let project_id = ox_memory::canonical_project_id(&project);
                 let memory_brief =
-                    ox_memory::MemoryStore::open(ox_memory::store_path_for(&self.state_dir))
+                    ox_memory::MemoryStore::open(ox_memory::store_path_for(&self.host_dir))
                         .tier1_brief(
                             Some(&project_id),
                             None,
@@ -464,7 +464,7 @@ impl Engine {
         let j = self.ledger.data.forwarded[&id].clone();
         let queue = queue_path(&self.state_dir, &j.request);
         let staging = self.state_dir.join("linked-work/outgoing");
-        let registry = self.state_dir.join("worker-links.json");
+        let registry = self.host_dir.join("worker-links.json");
         let source = self.host_id.to_string();
         let tx = self.tx.clone();
         self.forward.busy.insert(id);
@@ -643,7 +643,7 @@ impl Engine {
     }
     fn send_remote(&mut self, id: u64, op: Operation, kind: Kind, reply: Option<Replier>) {
         let j = self.ledger.data.forwarded[&id].clone();
-        let registry = self.state_dir.join("worker-links.json");
+        let registry = self.host_dir.join("worker-links.json");
         let req = JobRequest {
             source: self.host_id.to_string(),
             target: j.host.clone(),
@@ -677,7 +677,7 @@ impl Engine {
             return;
         }
         let root = self.state_dir.join("linked-work");
-        let registry = self.state_dir.join("worker-links.json");
+        let registry = self.host_dir.join("worker-links.json");
         let source = self.host_id.to_string();
         let jobs: Vec<_> = self
             .ledger

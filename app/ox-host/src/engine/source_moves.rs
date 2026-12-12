@@ -488,6 +488,9 @@ impl Engine {
             | Action::ModelOptions(Some(thread), _) => (thread.as_str(), Effect::Next),
             _ => return Ok(()),
         };
+        if let Some((owners, slot)) = &self.session_owner {
+            owners.ensure_writer(scope, thread, *slot)?;
+        }
         self.check_move_effect(scope, thread, effect)
     }
 

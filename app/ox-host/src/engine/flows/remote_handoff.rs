@@ -182,7 +182,7 @@ impl Engine {
         if self.draining.is_some() || self.update_reserved() {
             reject!(crate::handover::REFUSAL);
         }
-        let policy = match HostPolicy::read(&self.state_dir) {
+        let policy = match HostPolicy::read(&self.host_dir) {
             Ok(p) => p,
             Err(e) => reject!(e),
         };

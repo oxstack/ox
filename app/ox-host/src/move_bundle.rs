@@ -15,7 +15,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const OUTGOING: &str = "outgoing-session-moves";
+pub(crate) const OUTGOING: &str = "outgoing-session-moves";
 const MANIFEST: &str = "manifest.json";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

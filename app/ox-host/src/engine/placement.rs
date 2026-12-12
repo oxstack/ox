@@ -67,6 +67,19 @@ impl Engine {
         }
         let mut prepare = || -> Result<_, String> {
             start.validate()?;
+            // Before a checkout is made: a second engine opens no OpenCode route.
+            // Placement and needs are resolved after the checkout and may pick
+            // this host, so only a worker named for another host goes ahead.
+            let host_id = self.host_id.to_string();
+            if start.runtime == ox_desk_core::runtime::Runtime::OpenCode
+                && self.state_dir != self.host_dir
+                && start
+                    .host
+                    .as_deref()
+                    .is_none_or(|host| host == "parent" || host == host_id)
+            {
+                return Err(crate::rolling::OPENCODE_DURING_UPDATE.into());
+            }
             let (parent_project, parent, level, external) =
                 self.worker_source(&caller, start.mode_request())?;
             if let Caller::Hosted { hint, .. } = &mut caller {
@@ -159,7 +172,7 @@ impl Engine {
     }
     /// What an agent sees of the inventory: only the routes its project allows it to use.
     pub(super) fn agent_view(&self, project: &Path, list: &mut Value) {
-        let rules = crate::project_workers::governing(&self.state_dir, project);
+        let rules = crate::project_workers::governing(&self.host_dir, project);
         if let Ok(Some(rules)) = rules
             && let Some(allowed) = &rules.workers.allowed_routes
         {
@@ -174,8 +187,8 @@ impl Engine {
         self.host_queries.insert(project.clone(), vec![query]);
         let host = self.host_info();
         let config = self.config.clone();
-        let registry = self.state_dir.join("worker-links.json");
-        let state_dir = self.state_dir.clone();
+        let registry = self.host_dir.join("worker-links.json");
+        let state_dir = self.host_dir.clone();
         let tx = self.tx.clone();
         thread::spawn(move || {
             let runtimes = config.installed_runtimes();

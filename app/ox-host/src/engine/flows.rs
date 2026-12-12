@@ -70,7 +70,7 @@ impl Engine {
         // Only the host's own projects.json grants this; a repository cannot grant itself.
         let by_project = (!by_default)
             .then(|| {
-                crate::project_workers::governing(&self.state_dir, &scope.project)
+                crate::project_workers::governing(&self.host_dir, &scope.project)
                     .ok()
                     .flatten()
                     .filter(|g| g.grants_yolo())
@@ -662,7 +662,7 @@ impl Engine {
         if let Some(reason) = self.handoff_blocker(scope, &start.source) {
             return Err(io::Error::other(reason));
         }
-        let policy = HostPolicy::read(&self.state_dir)?;
+        let policy = HostPolicy::read(&self.host_dir)?;
         if mode_approval.is_none() && policy != HostPolicy::AlwaysYolo {
             let uses_host_default =
                 policy.starting_level().is_some() && start.mode == modes::ModeRequest::Inherit;
@@ -869,7 +869,7 @@ impl Engine {
             }
             return Ok(());
         }
-        let policy = match HostPolicy::read(&self.state_dir) {
+        let policy = match HostPolicy::read(&self.host_dir) {
             Ok(policy) => policy,
             Err(error) => fail!(format!("Could not read the host mode policy: {error}")),
         };
@@ -1115,7 +1115,7 @@ impl Engine {
     }
 
     fn handoff_host(&self) -> handoff::SourceHost {
-        let name = ox_host_web::host_profile::HostProfile::read(&self.state_dir)
+        let name = ox_host_web::host_profile::HostProfile::read(&self.host_dir)
             .ok()
             .map(|p| p.name)
             .filter(|n| !n.is_empty())

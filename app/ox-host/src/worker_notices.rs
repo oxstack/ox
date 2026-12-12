@@ -49,6 +49,16 @@ pub(crate) struct Notice {
     pub announced: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub published_to_routines: bool,
+    /// Stable routine event identity assigned before forwarding from a
+    /// secondary engine so retries and takeover deduplicate identically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_id: Option<String>,
+}
+
+impl Notice {
+    pub(crate) fn routine_event_id(&self) -> String {
+        self.event_id.clone().unwrap_or_else(|| self.id.to_string())
+    }
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -111,6 +121,57 @@ impl Summary {
     }
 }
 impl Notices {
+    /// Take over the outbox of a retired engine that served the same host. Job
+    /// numbers are random, so they stay; notice and message numbers are this
+    /// outbox's own and are given again. A linked notice waits for its parent
+    /// host to acknowledge that number, so an outbox holding one is not taken.
+    pub(crate) fn absorb(&mut self, other: Notices) -> Result<(), String> {
+        if !other.linked.is_empty() {
+            return Err("a linked worker result is waiting for its parent host".into());
+        }
+        self.initialized |= other.initialized;
+        for (job, status) in other.observed {
+            self.observed.entry(job).or_insert(status);
+        }
+        for mut notice in other.pending {
+            // A worker notice is one per job and status. Peer messages all carry
+            // job 0, and their text, with its message number, tells them apart.
+            if self.pending.iter().any(|n| {
+                n.job == notice.job
+                    && n.session == notice.session
+                    && n.status == notice.status
+                    && n.peer == notice.peer
+                    && (!n.peer || n.text == notice.text)
+            }) {
+                continue;
+            }
+            self.next += 1;
+            notice.id = self.next;
+            self.pending.push(notice);
+        }
+        for summary in other.latest {
+            if !self.latest.iter().any(|s| {
+                s.scope == summary.scope
+                    && s.session == summary.session
+                    && s.job_id == summary.job_id
+            }) {
+                self.latest.push(summary);
+            }
+        }
+        for mut message in other.messages {
+            if self.messages.iter().any(|m| {
+                m.sent_at == message.sent_at && m.to == message.to && m.text == message.text
+            }) {
+                continue;
+            }
+            self.next += 1;
+            message.id = self.next;
+            self.messages.push(message);
+        }
+        // Past every number given here, whichever way the next one is taken.
+        self.next += 1;
+        Ok(())
+    }
     pub fn apply_to(&self, state: &mut ox_desk_core::host_protocol::ScopeState) {
         for row in &mut state.sessions {
             let messages = self.outgoing(&state.scope, &row.id);
@@ -200,6 +261,7 @@ impl Notices {
             submitted: false,
             announced: false,
             published_to_routines: false,
+            event_id: None,
         });
     }
 }
@@ -214,4 +276,47 @@ pub(crate) fn excerpt(preview: &str) -> String {
         .chars()
         .take(480)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn peer(scope: &Scope, id: u64, text: &str) -> Notice {
+        Notice {
+            id,
+            scope: scope.clone(),
+            session: "s".into(),
+            job: 0,
+            status: String::new(),
+            text: format!("#{id} {text}"),
+            peer: true,
+            submitted: false,
+            announced: true,
+            published_to_routines: false,
+            event_id: None,
+        }
+    }
+
+    #[test]
+    fn a_takeover_keeps_every_queued_peer_message_once() {
+        let scope = Scope {
+            route: ox_desk_core::runtime::Route::CODEX_SUBSCRIPTION,
+            project: "/p".into(),
+        };
+        let mut ours = Notices {
+            pending: vec![peer(&scope, 1, "ours")],
+            next: 1,
+            ..Default::default()
+        };
+        let theirs = Notices {
+            pending: vec![peer(&scope, 1, "first"), peer(&scope, 2, "second")],
+            next: 2,
+            ..Default::default()
+        };
+        ours.absorb(theirs.clone()).unwrap();
+        ours.absorb(theirs).unwrap();
+        let texts: Vec<_> = ours.pending.iter().map(|n| n.text.as_str()).collect();
+        assert_eq!(texts, ["#1 ours", "#1 first", "#2 second"]);
+    }
 }

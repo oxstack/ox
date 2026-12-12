@@ -39,6 +39,22 @@ pub fn ids_in_processes() -> HashSet<String> {
     HashSet::new()
 }
 
+/// `claude ...` or `node /path/claude ...` with `id` among its arguments.
+pub fn argv_names(args: &[&str], id: &str) -> bool {
+    let is_claude = args.iter().take(2).any(|a| {
+        std::path::Path::new(a)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n == "claude" || n == "claude.exe")
+    });
+    is_claude
+        && args
+            .iter()
+            .skip(1)
+            .flat_map(|a| a.split('='))
+            .any(|a| a == id)
+}
+
 /// Whether a registered pid is still running.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Liveness {
@@ -180,6 +196,25 @@ pub fn cmdline_ids(raw: &[u8]) -> Vec<String> {
 mod tests {
     use super::*;
     const ID: &str = "01234567-abcd-4567-abcd-0123456789ab";
+
+    #[test]
+    fn a_claude_argv_names_its_session_headless_or_not() {
+        let id = "21234567-abcd-4567-abcd-0123456789ab";
+        let resume = format!("--resume={id}");
+        assert!(argv_names(
+            &[
+                "claude",
+                "-p",
+                "--output-format",
+                "stream-json",
+                "--resume",
+                id
+            ],
+            id
+        ));
+        assert!(argv_names(&["node", "/x/claude", &resume], id));
+        assert!(!argv_names(&["sleep", &resume], id));
+    }
 
     #[test]
     fn a_registry_file_names_its_interactive_session_only() {

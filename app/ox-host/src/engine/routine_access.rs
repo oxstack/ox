@@ -92,6 +92,29 @@ impl AgentScope {
 }
 
 impl Engine {
+    /// An agent's routine request checked by the engine that runs the agent.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn engine_routine(
+        &mut self,
+        client: u64,
+        key: String,
+        request: RoutineRequest,
+        level: Option<Level>,
+        project: Option<Box<Project>>,
+        folder: PathBuf,
+        identity: String,
+    ) -> io::Result<()> {
+        let scope = AgentScope {
+            level,
+            project: project.map(|p| *p),
+            folder,
+        };
+        let result = self
+            .scoped_routine(request, &scope, &identity)
+            .and_then(serialize);
+        self.answer(Replier::Client(client, key), result)
+    }
+
     pub(super) fn routine_client(
         &mut self,
         client: u64,
@@ -140,6 +163,17 @@ impl Engine {
             Ok(resolved) => resolved,
             Err(error) => return self.answer(reply, Err(error)),
         };
+        if self.owns_routines(host.as_deref())
+            && let Some(owner) = self.routine_owner.clone()
+        {
+            // One engine keeps the schedule, so a routine never runs twice.
+            let tx = self.tx.clone();
+            thread::spawn(move || {
+                let result = forward_routine(&owner, request, scope, identity);
+                let _ = tx.send(Message::RoutineAgentReply(reply, result));
+            });
+            return Ok(());
+        }
         if self.owns_routines(host.as_deref()) {
             let result = self
                 .scoped_routine(request, &scope, &identity)
@@ -211,7 +245,7 @@ impl Engine {
         level: Option<Level>,
         identity: String,
     ) -> Result<(AgentScope, String), String> {
-        let projects = crate::projects::read(&self.state_dir).map_err(|error| error.to_string())?;
+        let projects = crate::projects::read(&self.host_dir).map_err(|error| error.to_string())?;
         Ok((
             AgentScope {
                 level,
@@ -311,7 +345,7 @@ impl Engine {
         request: RoutineRequest,
         agent: Option<(AgentScope, String)>,
     ) -> Result<(SavedHost, JobRequest), String> {
-        let hosts = paired_hosts::worker_links(&self.state_dir.join("worker-links.json"))
+        let hosts = paired_hosts::worker_links(&self.host_dir.join("worker-links.json"))
             .map_err(|e| e.to_string())?;
         let host = if let Some(host) = hosts.iter().find(|host| host.id == target) {
             host.clone()
@@ -377,7 +411,7 @@ impl Engine {
             return serialize(self.routine_request(request.clone(), &identity));
         };
         let identity = linked_routine_identity(&job.request.source, &job.device, agent, true);
-        let projects = crate::projects::read(&self.state_dir).map_err(|e| e.to_string())?;
+        let projects = crate::projects::read(&self.host_dir).map_err(|e| e.to_string())?;
         let mut matching = projects
             .into_iter()
             .filter(|project| project.repository_id.as_ref() == Some(repository));
@@ -452,6 +486,57 @@ fn linked_routine_identity(source: &str, device: &str, agent: &str, scoped: bool
         agent
     };
     format!("linked:{source}:{device}:{role}")
+}
+
+fn forward_routine(
+    owner: &Path,
+    request: RoutineRequest,
+    scope: AgentScope,
+    identity: String,
+) -> Result<Value, String> {
+    use std::io::{BufRead, Write};
+    let exchange = || -> io::Result<Result<Value, String>> {
+        let mut stream = std::os::unix::net::UnixStream::connect(owner)?;
+        crate::transport::same_user(&stream)?;
+        stream.set_read_timeout(Some(Duration::from_secs(60)))?;
+        let id = uuid::Uuid::new_v4().to_string();
+        for frame in [
+            Client::Hello {
+                version: wire::VERSION,
+            },
+            Client::EngineRoutine {
+                id: id.clone(),
+                request,
+                level: scope.level,
+                project: scope.project.map(Box::new),
+                folder: scope.folder,
+                identity,
+            },
+        ] {
+            let mut bytes = serde_json::to_vec(&frame)?;
+            bytes.push(b'\n');
+            stream.write_all(&bytes)?;
+        }
+        let mut lines = io::BufReader::new(stream).split(b'\n');
+        while let Some(line) = lines.next().transpose()? {
+            match serde_json::from_slice::<Server>(&line) {
+                Ok(Server::WorkerReply {
+                    id: answered,
+                    result,
+                    error,
+                }) if answered == id => {
+                    return Ok(match (result, error) {
+                        (Some(value), None) => Ok(value),
+                        (_, error) => Err(error.unwrap_or_else(|| "No routine answer.".into())),
+                    });
+                }
+                Ok(Server::Error { message, .. }) => return Ok(Err(message)),
+                _ => (),
+            }
+        }
+        Err(io::ErrorKind::UnexpectedEof.into())
+    };
+    exchange().unwrap_or_else(|e| Err(format!("The routine schedule is unavailable: {e}")))
 }
 
 fn serialize(response: RoutineResponse) -> Result<Value, String> {

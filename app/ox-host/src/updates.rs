@@ -1,6 +1,6 @@
 //! The host stages the release in the background, takes its normal idle reservation,
 //! then execs the verified generation in place. The login service keeps the same PID.
-use crate::engine::Message;
+use crate::{engine::Message, rolling::Staged};
 use ox_desk_core::host_protocol::{self as wire, Client, Server};
 use ox_host_service::{
     Paths,
@@ -23,7 +23,7 @@ const IDLE_POLL_BASE: Duration = Duration::from_secs(2);
 const IDLE_POLL_MAX: Duration = Duration::from_secs(5);
 const RECHECK_WHILE_WAITING: Duration = Duration::from_secs(1800);
 
-enum IdleProbe {
+pub(crate) enum IdleProbe {
     Reserved(UnixStream),
     Busy(Option<String>),
 }
@@ -63,7 +63,7 @@ fn retirement_due(mode: Mode, deadline: Option<u64>, now: std::time::SystemTime)
         })
 }
 
-fn verify_replacement(binary: &Path, state: &Path, version: &str) -> io::Result<()> {
+pub(crate) fn verify_replacement(binary: &Path, state: &Path, version: &str) -> io::Result<()> {
     let output = Command::new(binary)
         .arg("check-update-state")
         .arg("--state-dir")
@@ -84,6 +84,7 @@ fn verify_replacement(binary: &Path, state: &Path, version: &str) -> io::Result<
 /// The package store this host runs from, and the Desktop state directory whose
 /// preferences allow background updates.
 struct Install {
+    pool: Option<std::sync::Arc<crate::rolling::Pool>>,
     store: PathBuf,
     desktop: PathBuf,
 }
@@ -98,7 +99,12 @@ impl Install {
 }
 
 /// `desktop` is the Desktop state directory (`RuntimeConfig::desktop`).
-pub fn start(paths: Paths, desktop: PathBuf, tx: SyncSender<Message>) -> io::Result<()> {
+pub fn start(
+    paths: Paths,
+    desktop: PathBuf,
+    tx: SyncSender<Message>,
+    pool: Option<std::sync::Arc<crate::rolling::Pool>>,
+) -> io::Result<()> {
     let store = env::current_exe().ok().and_then(|p| package_store(&p));
     let controller = Controller::open(
         &paths.state_dir,
@@ -109,7 +115,11 @@ pub fn start(paths: Paths, desktop: PathBuf, tx: SyncSender<Message>) -> io::Res
         .set(controller)
         .map_err(|_| io::Error::other("Update service already initialized"))?;
     let Some(store) = store else { return Ok(()) };
-    let install = Install { store, desktop };
+    let install = Install {
+        store,
+        desktop,
+        pool,
+    };
     thread::Builder::new()
         .name("ox-host-updates".into())
         .spawn(move || {
@@ -163,6 +173,7 @@ fn check(
     immediate: bool,
     tx: &SyncSender<Message>,
 ) -> io::Result<CheckOutcome> {
+    let pool = install.pool.as_deref();
     controller.message(
         rev,
         format!("Checking the {} channel", prefs.channel.name()),
@@ -192,6 +203,8 @@ fn check(
         serde_json::from_slice(&out.stdout)?
     };
     if pending.is_none() && !already_switched {
+        // A second engine that only finishes older work retires on its own
+        // (`Pool::watch`), whatever the update preferences.
         controller.finish(rev, "Up to date", || Ok(()))?;
         return Ok(CheckOutcome::Done);
     }
@@ -207,9 +220,19 @@ fn check(
     if immediate {
         controller.message(rev, format!("Installing {version} now"));
     } else {
-        controller.message(rev, format!("Waiting for idle to install {version}"));
+        controller.message(rev, format!("Preparing {version}"));
     }
-    let retire_by = pending.as_ref().and_then(|c| c.retire_by);
+    let mut retire_by = pending.as_ref().and_then(|c| c.retire_by);
+    if let Some(pool) = pool {
+        retire_by = Some(pool.deadline("primary", &running, retire_by)?);
+    }
+    let target = match &pending {
+        Some(candidate) => candidate.host_binary(&install.store)?,
+        None => active.canonicalize()?,
+    };
+    if let Some(pool) = pool {
+        pool.note_secondary_candidate(&target, retire_by, immediate)?;
+    }
     let staged_at = Instant::now();
     let mut retry = IDLE_POLL_BASE;
     let mut error_retry = IDLE_POLL_BASE;
@@ -218,8 +241,24 @@ fn check(
             return Ok(CheckOutcome::RetrySoon);
         }
         let expired = retirement_due(prefs.mode, retire_by, std::time::SystemTime::now());
+        let automatic = prefs.mode == Mode::Automatic;
         let reservation = if immediate || expired {
-            None
+            // Work that is still running gets the forced path. New conversations
+            // already start on the selected release while it finishes.
+            match (pool, reserve(paths)) {
+                (_, Ok(IdleProbe::Reserved(socket))) => Some(socket),
+                (Some(pool), Ok(IdleProbe::Busy(_))) => {
+                    if let Err(e) =
+                        pool.stage(&target, &version, retire_by, rev, automatic, immediate)
+                    {
+                        ox_host_service::errlog::record(&format!(
+                            "Could not serve new conversations on {version}: {e}"
+                        ));
+                    }
+                    None
+                }
+                _ => None,
+            }
         } else {
             match reserve(paths) {
                 Ok(IdleProbe::Reserved(socket)) => {
@@ -227,10 +266,28 @@ fn check(
                     Some(socket)
                 }
                 Ok(IdleProbe::Busy(reason)) => {
+                    let staged = pool.map(|pool| {
+                        pool.stage(&target, &version, retire_by, rev, automatic, immediate)
+                    });
                     error_retry = IDLE_POLL_BASE;
-                    let status = match reason {
-                        Some(detail) => format!("Waiting to install {version} ({detail})"),
-                        None => format!("Waiting for idle to install {version}"),
+                    let status = match (staged, reason) {
+                        (Some(Ok(Staged::Serving)), Some(detail)) => format!(
+                            "New conversations use {version}. The previous release finishes its work ({detail})"
+                        ),
+                        (Some(Ok(Staged::Serving)), None) => format!(
+                            "New conversations use {version}. The previous release finishes its work"
+                        ),
+                        (Some(Ok(Staged::Busy)), _) => format!(
+                            "Waiting to install {version}. New conversations use the newest running release until another finishes its work"
+                        ),
+                        (Some(Ok(Staged::Incompatible)), _) => format!(
+                            "Waiting for idle to install {version}, which changes the client protocol"
+                        ),
+                        (Some(Err(e)), _) => format!(
+                            "Waiting for idle to install {version} (could not start it beside this release: {e})"
+                        ),
+                        (None, Some(detail)) => format!("Waiting to install {version} ({detail})"),
+                        (None, None) => format!("Waiting for idle to install {version}"),
                     };
                     let status = match retire_by.filter(|_| prefs.mode == Mode::Automatic) {
                         Some(at) => format!(
@@ -262,12 +319,24 @@ fn check(
         // A deadline can interrupt work. Prove that the successor understands
         // this host's actual ownership ledger before taking that step. The
         // probe never binds the live endpoint, opens a runtime or writes state.
-        let target = match &pending {
-            Some(candidate) => candidate.host_binary(&install.store)?,
-            None => active.canonicalize()?,
-        };
         if expired {
             verify_replacement(&target, &paths.state_dir, &version)?;
+        }
+        // A successor that cannot greet the other engine takes its ledger over
+        // first, once that engine is idle or its deadline has passed.
+        if let Some(pool) = pool
+            && !pool.prepare_switch(&target, &version, immediate || expired)?
+        {
+            drop(reservation);
+            controller.message(
+                rev,
+                format!(
+                    "Waiting for conversations on the other release to finish before installing {version}"
+                ),
+            );
+            controller.wait_idle(rev, retry);
+            retry = (retry + Duration::from_secs(1)).min(IDLE_POLL_MAX);
+            continue;
         }
         // Serialize the actual package switch with operator preference/cancel changes
         // while Command::Status continues serving lock-free snapshots.
@@ -299,16 +368,22 @@ fn check(
         });
         match result {
             Ok(Some(())) => {
-                tx.send(Message::Replace(target, reservation))
+                tx.send(Message::Replace(target.clone(), reservation))
                     .map_err(|_| io::Error::other("Host stopped"))?;
                 return Ok(CheckOutcome::Replaced);
             }
             Ok(None) => {
                 drop(reservation);
+                if let Some(pool) = pool {
+                    pool.abandon_switch();
+                }
                 break;
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 drop(reservation);
+                if let Some(pool) = pool {
+                    pool.abandon_switch();
+                }
                 controller.message(
                     rev,
                     format!("Waiting for another update before installing {version}"),
@@ -317,6 +392,9 @@ fn check(
             }
             Err(e) => {
                 drop(reservation);
+                if let Some(pool) = pool {
+                    pool.abandon_switch();
+                }
                 return Err(e);
             }
         }
@@ -331,7 +409,7 @@ fn failure(out: &std::process::Output) -> io::Error {
         detail.trim().chars().take(500).collect()
     })
 }
-fn reserve(paths: &Paths) -> io::Result<IdleProbe> {
+pub(crate) fn reserve(paths: &Paths) -> io::Result<IdleProbe> {
     let mut socket = UnixStream::connect(&paths.socket)?;
     crate::transport::same_user(&socket)?;
     socket.set_read_timeout(Some(Duration::from_secs(10)))?;

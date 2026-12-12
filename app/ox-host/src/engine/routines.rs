@@ -448,7 +448,7 @@ impl Engine {
             .project
             .as_ref()
             .map(|id| {
-                crate::projects::read(&self.state_dir)
+                crate::projects::read(&self.host_dir)
                     .map_err(|e| e.to_string())?
                     .into_iter()
                     .find(|project| &project.id == id)
@@ -565,7 +565,7 @@ impl Engine {
             self.routine_mode(route)?;
             if is_agent_revision(&entry.definition.updated_by)
                 && let Some(rules) =
-                    crate::project_workers::governing(&self.state_dir, &scope.project)?
+                    crate::project_workers::governing(&self.host_dir, &scope.project)?
             {
                 rules.check_route(&route.route)?;
                 if let Some(level) = Level::of(route.route.runtime, route.access) {
@@ -640,7 +640,7 @@ impl Engine {
     }
 
     pub(super) fn routine_mode(&self, route: &RoutineRoute) -> Result<(), String> {
-        let policy = HostPolicy::read(&self.state_dir).map_err(|e| e.to_string())?;
+        let policy = HostPolicy::read(&self.host_dir).map_err(|e| e.to_string())?;
         if policy == HostPolicy::YoloAsksEveryTime && route.access.bypasses_permissions() {
             return Err("The routine's access mode conflicts with the owner's session policy. Choose a mode the host can start unattended.".into());
         }
@@ -1009,6 +1009,76 @@ impl Engine {
         Ok(())
     }
 
+    pub(super) fn engine_worker_event(
+        &mut self,
+        client: u64,
+        key: String,
+        event: RoutineEvent,
+        scope: Scope,
+        session: String,
+    ) -> io::Result<()> {
+        let lead = self
+            .ledger
+            .data
+            .routines
+            .leads
+            .iter()
+            .find(|(_, lead)| {
+                lead.scope == scope
+                    && (lead.thread == session || lead.predecessors.contains(&session))
+            })
+            .and_then(|(id, _)| self.ledger.data.routines.definitions.get(id))
+            .filter(|definition| definition.continuing)
+            .cloned();
+        let now = crate::durable::unix_now();
+        let result = self
+            .ledger
+            .change(|data| {
+                let _ = data.routines.emit(&event, now);
+                if let Some(definition) = lead.as_ref()
+                    && definition.enabled
+                    && !definition.archived
+                {
+                    let occurrence =
+                        format!("event:{}", serde_json::json!([event.source, event.id]));
+                    data.routines
+                        .claim(definition.clone(), occurrence, now, Some(event));
+                }
+            })
+            .map(|()| {
+                self.routine_clock.next = Instant::now();
+                serde_json::json!({ "consumed": lead.is_some() })
+            })
+            .map_err(|error| error.to_string());
+        self.answer(Replier::Client(client, key), result)
+    }
+
+    pub(super) fn worker_event_forwarded(
+        &mut self,
+        notice_id: u64,
+        result: Result<bool, String>,
+    ) -> io::Result<()> {
+        self.forwarding_worker_events.remove(&notice_id);
+        let Ok(consumed) = result else {
+            return Ok(());
+        };
+        self.ledger.change(|data| {
+            if consumed {
+                data.worker_notices
+                    .pending
+                    .retain(|item| item.id != notice_id);
+            } else if let Some(item) = data
+                .worker_notices
+                .pending
+                .iter_mut()
+                .find(|item| item.id == notice_id)
+            {
+                item.published_to_routines = true;
+            }
+        })?;
+        self.deliver_worker_notices()
+    }
+
     pub(super) fn route_worker_event(
         &mut self,
         notice: &crate::worker_notices::Notice,
@@ -1022,9 +1092,53 @@ impl Engine {
         {
             return Ok(false);
         }
-        let registered = crate::projects::read(&self.state_dir).unwrap_or_default();
+        let registered = crate::projects::read(&self.host_dir).unwrap_or_default();
         let project = ox_desk_core::projects::owner(&registered, &notice.scope.project)
             .map(|project| project.id.clone());
+        if let Some(owner) = self.routine_owner.clone() {
+            if self.forwarding_worker_events.contains(&notice.id) {
+                return Ok(true);
+            }
+            let event_id = match notice.event_id.clone() {
+                Some(existing) => existing,
+                None => {
+                    let generated = uuid::Uuid::new_v4().to_string();
+                    self.ledger.change(|data| {
+                        if let Some(item) = data
+                            .worker_notices
+                            .pending
+                            .iter_mut()
+                            .find(|item| item.id == notice.id)
+                        {
+                            item.event_id = Some(generated.clone());
+                        }
+                    })?;
+                    generated
+                }
+            };
+            let event = RoutineEvent {
+                source: "ox.worker".into(),
+                name: "finished".into(),
+                id: event_id,
+                project,
+                payload: serde_json::json!({
+                    "job_id": notice.job,
+                    "parent": notice.session,
+                    "status": notice.status,
+                    "summary": notice.text,
+                }),
+            };
+            self.forwarding_worker_events.insert(notice.id);
+            let notice_id = notice.id;
+            let scope = notice.scope.clone();
+            let session = notice.session.clone();
+            let tx = self.tx.clone();
+            thread::spawn(move || {
+                let result = forward_worker_event(&owner, event, scope, session);
+                let _ = tx.send(Message::WorkerEventForwarded(notice_id, result));
+            });
+            return Ok(true);
+        }
         let lead = self
             .ledger
             .data
@@ -1042,7 +1156,7 @@ impl Engine {
         let event = RoutineEvent {
             source: "ox.worker".into(),
             name: "finished".into(),
-            id: notice.id.to_string(),
+            id: notice.routine_event_id(),
             project,
             payload: serde_json::json!({
                 "job_id": notice.job,
@@ -1169,6 +1283,57 @@ fn outcome(outcome: wire::SessionOutcome) -> RoutineStatus {
         wire::SessionOutcome::Failed => RoutineStatus::Failed,
         wire::SessionOutcome::Stopped => RoutineStatus::Cancelled,
     }
+}
+
+fn forward_worker_event(
+    owner: &Path,
+    event: RoutineEvent,
+    scope: Scope,
+    session: String,
+) -> Result<bool, String> {
+    use std::io::{BufRead, Write};
+    let exchange = || -> io::Result<Result<bool, String>> {
+        let mut stream = std::os::unix::net::UnixStream::connect(owner)?;
+        crate::transport::same_user(&stream)?;
+        stream.set_read_timeout(Some(Duration::from_secs(60)))?;
+        let id = uuid::Uuid::new_v4().to_string();
+        for frame in [
+            Client::Hello {
+                version: wire::VERSION,
+            },
+            Client::EngineWorkerEvent {
+                id: id.clone(),
+                event,
+                scope,
+                session,
+            },
+        ] {
+            let mut bytes = serde_json::to_vec(&frame)?;
+            bytes.push(b'\n');
+            stream.write_all(&bytes)?;
+        }
+        let mut lines = io::BufReader::new(stream).split(b'\n');
+        while let Some(line) = lines.next().transpose()? {
+            match serde_json::from_slice::<Server>(&line) {
+                Ok(Server::WorkerReply {
+                    id: answered,
+                    result,
+                    error,
+                }) if answered == id => {
+                    return Ok(match (result, error) {
+                        (Some(value), None) => Ok(value["consumed"].as_bool().unwrap_or(false)),
+                        (_, error) => {
+                            Err(error.unwrap_or_else(|| "No routine worker event answer.".into()))
+                        }
+                    });
+                }
+                Ok(Server::Error { message, .. }) => return Ok(Err(message)),
+                _ => (),
+            }
+        }
+        Err(io::ErrorKind::UnexpectedEof.into())
+    };
+    exchange().unwrap_or_else(|e| Err(format!("The routine schedule is unavailable: {e}")))
 }
 
 fn retire_lead(live: &Live, thread: Option<&str>) -> bool {

@@ -92,7 +92,7 @@ impl Outgoing {
     pub(super) fn project_row(
         &self,
         ledger: &Ledger,
-        state: &Path,
+        links: &Path,
         targets: &TargetMoves,
         scope: &Scope,
         row: &mut SessionView,
@@ -101,7 +101,7 @@ impl Outgoing {
             return Ok(());
         }
         targets.stamp_row(scope, row);
-        if let Some(progress) = self.progress(ledger, state, scope, &row.id)? {
+        if let Some(progress) = self.progress(ledger, links, scope, &row.id)? {
             attach_move_progress(row, progress);
         } else if is_owned_lead(row)
             && row.detail["native_live"].is_null()
@@ -124,7 +124,7 @@ impl Outgoing {
     fn progress(
         &self,
         ledger: &Ledger,
-        state: &Path,
+        links: &Path,
         scope: &Scope,
         native: &str,
     ) -> io::Result<Option<Value>> {
@@ -144,7 +144,7 @@ impl Outgoing {
             Status::Cancelled => "cancelled",
             Status::Prepared | Status::Active => return Ok(None),
         };
-        let destination = linked_host(state, plan.target_host).ok();
+        let destination = linked_host(links, plan.target_host).ok();
         let name = destination
             .as_ref()
             .map_or("Connected host", |host| host.name.as_str());
@@ -163,7 +163,7 @@ impl Engine {
     fn publish_move_progress(&mut self, scope: &Scope, native: &str) -> io::Result<()> {
         let Some(progress) =
             self.move_send
-                .progress(&self.source_moves.ledger, &self.state_dir, scope, native)?
+                .progress(&self.source_moves.ledger, &self.host_dir, scope, native)?
         else {
             return Ok(());
         };
@@ -308,7 +308,7 @@ impl Engine {
             .into_iter()
             .filter(|entry| entry.plan.session == session && entry.plan.target_host == destination)
             .collect();
-        let state = self.state_dir.clone();
+        let links = self.host_dir.clone();
         let actor = self.tx.clone();
         self.move_send.reserving.insert(
             operation,
@@ -322,7 +322,7 @@ impl Engine {
         );
         thread::spawn(move || {
             let result = (|| {
-                let destination = linked_host(&state, destination)?;
+                let destination = linked_host(&links, destination)?;
                 // Clear an earlier reservation before asking the same host to
                 // accept this session again. Delivery is idempotent.
                 for entry in earlier_cancellations {
@@ -547,12 +547,13 @@ impl Engine {
             };
             self.move_send.transferring.insert(plan.id);
             let state = self.state_dir.clone();
+            let links = self.host_dir.clone();
             let actor = self.tx.clone();
             thread::spawn(move || {
                 let outcome = match work {
                     Work::Prepare(presentation, timeline) => {
                         let result = (|| {
-                            let destination = linked_host(&state, plan.target_host)?;
+                            let destination = linked_host(&links, plan.target_host)?;
                             let bundle = Bundle::capture(&state, &plan, presentation, &timeline)?;
                             let archive = ArchivePin {
                                 manifest: bundle.manifest.sha256()?,
@@ -563,7 +564,7 @@ impl Engine {
                         Outcome::Prepared(plan, result)
                     }
                     Work::Activate(commit) => {
-                        let result = linked_host(&state, plan.target_host)
+                        let result = linked_host(&links, plan.target_host)
                             .and_then(|destination| activate(&destination, &state, &commit));
                         Outcome::Activated(plan, result)
                     }
@@ -649,10 +650,10 @@ impl Engine {
             self.move_send
                 .cancellations
                 .insert(id, CancellationDelivery::Sending);
-            let state = self.state_dir.clone();
+            let links = self.host_dir.clone();
             let actor = self.tx.clone();
             thread::spawn(move || {
-                let result = linked_host(&state, entry.plan.target_host)
+                let result = linked_host(&links, entry.plan.target_host)
                     .and_then(|destination| deliver_cancellation(&destination, &entry));
                 let _ = actor.send(Message::MoveSend(Box::new(Outcome::Cancelled(
                     entry, result,
@@ -740,9 +741,11 @@ fn cached_worker_links(path: &Path) -> io::Result<Vec<SavedHost>> {
     result.map_err(io::Error::other)
 }
 
-fn linked_host(state: &Path, id: Uuid) -> io::Result<SavedHost> {
+/// The paired host `id`, from the registry in the host's own state directory,
+/// which a second engine shares with the primary.
+fn linked_host(links: &Path, id: Uuid) -> io::Result<SavedHost> {
     let id = id.to_string();
-    cached_worker_links(&state.join("worker-links.json"))?
+    cached_worker_links(&links.join("worker-links.json"))?
         .into_iter()
         .find(|candidate| candidate.id == id)
         .ok_or_else(|| io::Error::other("The destination host link is unavailable."))

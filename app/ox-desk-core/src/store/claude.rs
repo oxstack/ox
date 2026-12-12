@@ -31,6 +31,9 @@ use std::{
 };
 
 pub const SUBSCRIPTION_PROVIDER: &str = "claude-subscription";
+/// Why a conversation killed before Claude Code saved its first prompt continues
+/// in a new one.
+pub const UNSTARTED: &str = "This conversation's first turn was cut off before Claude Code saved it, so it cannot continue. Your next message started a new conversation.";
 pub const API_PROVIDER: &str = "claude-ox-api";
 
 pub struct Launcher {
@@ -1195,6 +1198,63 @@ impl Store {
         self.transcripts.entry(id.into()).or_default().loading = true;
         Ok(())
     }
+    /// An ended conversation whose Claude Code process was killed during its first
+    /// turn, before it saved the prompt: it left no journal, or one Claude Code refuses
+    /// to resume or start again, and the catalog does not list it. Nothing may run it:
+    /// not OX, not a terminal client, not any `claude` process that still names
+    /// its ID, such as a headless one that outlived an engine killed mid-turn.
+    ///
+    /// `named` tells whether any running `claude` process names a native session
+    /// ID on its command line; `None` when the platform cannot tell, which
+    /// counts as held.
+    pub fn claude_unstarted(&self, id: &str, named: impl Fn(&str) -> Option<bool>) -> bool {
+        if !self.is_session_scoped()
+            || self.remote().is_some()
+            || !self.ended_threads.contains(id)
+            || self.catalog.get(id).is_some()
+            || self.moving_threads.contains(id)
+            || self.has_live_session(id)
+            || self.in_terminal(id)
+            || self.sending(Some(id))
+        {
+            return false;
+        }
+        let Ok(raw) = stock_id(id) else {
+            return false;
+        };
+        if session_key(&self.profile.route.billing, raw) != id {
+            return false;
+        }
+        let profiles = &self.claude().launcher.profiles;
+        let origin = if self.profile.route.is_api() {
+            Origin::Api
+        } else {
+            Origin::Subscription
+        };
+        let home = if self.profile.route.is_api() {
+            &profiles.api
+        } else {
+            &profiles.subscription
+        };
+        profiles.unstarted(&self.profile.project, raw, origin)
+            && named(raw) == Some(false)
+            && !crate::claude::live::ids_in_registry(home).ids.contains(raw)
+    }
+
+    /// A cut-off conversation's draft, which a submit sends as a new conversation.
+    pub fn take_draft(&mut self, id: &str) -> (String, Vec<crate::mentions::ImageInput>) {
+        let draft = self.drafts.remove(&Some(id.to_owned())).unwrap_or_default();
+        (draft.text, draft.images)
+    }
+
+    /// The conversation stays listed, ended, and says its first turn was cut off.
+    pub fn mark_unstarted(&mut self, id: &str) {
+        let t = self.transcripts.entry(id.into()).or_default();
+        t.error = Some(UNSTARTED.into());
+        self.changed.transcript(id);
+        self.changed.mark(Changed::THREADS);
+    }
+
     /// Resume an ended Claude session with the draft as its first input, so the message
     /// goes out as soon as the process is initialised.
     pub(super) fn claude_resume_send(&mut self, id: &str, command: Option<&str>) -> io::Result<()> {

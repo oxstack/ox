@@ -323,6 +323,12 @@ jobs:
         run: python3 app/tests/host_antigravity_session.py app/target/debug/ox-host app/target/debug/ox
       - name: Upgrade the host in the middle of a turn
         run: python3 app/tests/host_upgrade_session.py app/target/debug/ox-host app/target/debug/ox "$RUNNER_TEMP/stock/node_modules/.bin/claude"
+      - name: Start a second conversation on a different package while the first is running
+        run: python3 app/tests/host_rolling_session.py app/target/debug/ox-host app/target/debug/ox-host app/target/debug/ox "$RUNNER_TEMP/stock/node_modules/.bin/claude"
+      - name: Start a second Codex conversation on a different package while the first is running
+        run: python3 app/tests/host_rolling_session.py app/target/debug/ox-host app/target/debug/ox-host app/target/debug/ox "$RUNNER_TEMP/stock/node_modules/.bin/codex"
+      - name: Kill the primary and the second engine during a rolling update
+        run: python3 app/tests/host_rolling_recovery.py app/target/debug/ox-host app/target/debug/ox "$RUNNER_TEMP/stock/node_modules/.bin/claude"
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: env.SAVE_CACHE == 'true' && steps.cache.outputs.cache-hit != 'true'
         with:

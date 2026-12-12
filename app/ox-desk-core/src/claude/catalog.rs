@@ -464,6 +464,42 @@ impl Profiles {
         Err(io::ErrorKind::NotFound.into())
     }
 
+    /// Whether `id` has no conversation for Claude Code to resume: Claude Code
+    /// writes the first prompt to the journal only once the turn is under way, so
+    /// a process killed during its first turn leaves no journal (older releases)
+    /// or one without a message row. A journal that cannot be read counts as
+    /// started, so a send resumes it as usual.
+    pub fn unstarted(&self, project: &Path, id: &str, origin: Origin) -> bool {
+        let profile = match origin {
+            Origin::Subscription => &self.subscription,
+            Origin::Api => &self.api,
+            Origin::Ambiguous => return false,
+        };
+        if !valid_session_id(id) {
+            return false;
+        }
+        let Ok(dirs) = candidates(profile, project) else {
+            return false;
+        };
+        let Some(path) = dirs
+            .into_iter()
+            .map(|d| d.join(format!("{id}.jsonl")))
+            .find(|p| fs::symlink_metadata(p).is_ok())
+        else {
+            return true;
+        };
+        let Ok(file) = open_transcript(&path) else {
+            return false;
+        };
+        let mut started = false;
+        records(BufReader::new(file), |row| {
+            started |= is_message(&row);
+            Ok(())
+        })
+        .is_ok()
+            && !started
+    }
+
     /// The `entrypoint` the last conversation row was written by: `sdk-cli` for a headless
     /// stream-json client such as OX, `cli` for a terminal. Read from the journal tail, so
     /// it survives restarts of whoever drove the session.
