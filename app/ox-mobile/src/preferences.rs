@@ -363,6 +363,16 @@ pub(crate) fn save_arcade_best_scores(
     store::save_arcade_best_scores(&scores.encode())
 }
 
+/// The All hosts scope on Home and its options. A missing or damaged value
+/// reads as the defaults.
+pub(crate) fn load_all_hosts() -> crate::all_hosts::Preferences {
+    crate::all_hosts::Preferences::parse(&store::load_all_hosts().unwrap_or_default())
+}
+
+pub(crate) fn save_all_hosts(preferences: &crate::all_hosts::Preferences) -> std::io::Result<()> {
+    store::save_all_hosts(&preferences.encode())
+}
+
 #[cfg(any(target_os = "ios", target_os = "android"))]
 pub(crate) fn confirm_multiline_terminal_paste() -> bool {
     store::load_confirm_multiline_terminal_paste().unwrap_or(false)
@@ -402,6 +412,9 @@ mod store {
     const ENTER_KEY: &str = "OXPhoneEnterKey";
     const CONFIRM_HOST_REMOVAL_KEY: &str = "OXPhoneConfirmHostRemoval";
     const ARCADE_BEST_KEY: &str = "OXPhoneArcadeBest";
+    const ALL_HOSTS_KEY: &str = "OXPhoneAllHosts";
+    /// Room for the excluded pairings of many hosts.
+    const ALL_HOSTS_CAPACITY: usize = 16 << 10;
 
     unsafe extern "C" {
         fn ox_ios_preference_read(key: *const c_char, value: *mut c_char, capacity: usize)
@@ -410,8 +423,13 @@ mod store {
     }
 
     fn read(key: &'static str) -> io::Result<String> {
+        read_with_capacity(key, 256)
+    }
+
+    /// `ox_ios_preference_read` reads nothing when the value does not fit.
+    fn read_with_capacity(key: &'static str, capacity: usize) -> io::Result<String> {
         let key = CString::new(key).map_err(io::Error::other)?;
-        let mut value = [0 as c_char; 256];
+        let mut value: Vec<c_char> = vec![0; capacity];
         let length =
             unsafe { ox_ios_preference_read(key.as_ptr(), value.as_mut_ptr(), value.len()) };
         if length == 0 {
@@ -502,6 +520,14 @@ mod store {
     pub(super) fn save_arcade_best_scores(encoded: &str) -> io::Result<()> {
         write(ARCADE_BEST_KEY, encoded)
     }
+
+    pub(super) fn load_all_hosts() -> io::Result<String> {
+        read_with_capacity(ALL_HOSTS_KEY, ALL_HOSTS_CAPACITY)
+    }
+
+    pub(super) fn save_all_hosts(encoded: &str) -> io::Result<()> {
+        write(ALL_HOSTS_KEY, encoded)
+    }
 }
 
 #[cfg(target_os = "android")]
@@ -530,6 +556,7 @@ mod store {
     const CONFIRM_HOST_REMOVAL_FILE: &str = "phone-confirm-host-removal.json";
     const CONFIRM_WORKTREE_REMOVAL_FILE: &str = "phone-confirm-worktree-removal.json";
     const ARCADE_BEST_FILE: &str = "phone-arcade-best.json";
+    const ALL_HOSTS_FILE: &str = "phone-all-hosts.json";
     static DIRECTORY: OnceLock<PathBuf> = OnceLock::new();
     static CACHE: OnceLock<Mutex<HashMap<&'static str, String>>> = OnceLock::new();
 
@@ -649,6 +676,14 @@ mod store {
     pub(super) fn save_arcade_best_scores(encoded: &str) -> io::Result<()> {
         write_cached(ARCADE_BEST_FILE, encoded)
     }
+
+    pub(super) fn load_all_hosts() -> io::Result<String> {
+        read(ALL_HOSTS_FILE)
+    }
+
+    pub(super) fn save_all_hosts(encoded: &str) -> io::Result<()> {
+        write_cached(ALL_HOSTS_FILE, encoded)
+    }
 }
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
@@ -702,6 +737,14 @@ mod store {
     }
 
     pub(super) fn save_arcade_best_scores(_: &str) -> io::Result<()> {
+        Ok(())
+    }
+
+    pub(super) fn load_all_hosts() -> io::Result<String> {
+        Ok(String::new())
+    }
+
+    pub(super) fn save_all_hosts(_: &str) -> io::Result<()> {
         Ok(())
     }
 }
@@ -878,5 +921,12 @@ mod tests {
         assert_eq!(super::load_reduce_motion(), ReduceMotion::System);
         super::save_enter_key(EnterKey::Send).unwrap();
         assert_eq!(super::load_enter_key(), EnterKey::NewLine);
+        let mut all_hosts = crate::all_hosts::Preferences::default();
+        all_hosts.set_scope(crate::all_hosts::ScopeChoice::All);
+        super::save_all_hosts(&all_hosts).unwrap();
+        assert_eq!(
+            super::load_all_hosts(),
+            crate::all_hosts::Preferences::default()
+        );
     }
 }

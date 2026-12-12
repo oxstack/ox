@@ -101,6 +101,7 @@ use ox_host_web::{
 
 const SIGN_IN_TO_RUNTIME: &str = "Sign in to this runtime on the OX host, then reconnect.";
 
+mod all_hosts;
 mod fleet;
 mod host_push;
 mod linked_worker;
@@ -131,6 +132,8 @@ pub(crate) enum Screen {
     Appearance,
     TextSize,
     EnterKey,
+    /// Settings › All hosts overview.
+    AllHosts,
     Projects,
     /// One defined project: its folders, details and worker rules.
     Project,
@@ -572,6 +575,8 @@ pub(crate) struct Mobile {
     /// Saved hosts read from this phone's storage, never from a host.
     hosts: Vec<PairedHost>,
     fleet: fleet::Fleet,
+    /// Home's All hosts scope and the other hosts' session lists it follows.
+    overview: all_hosts::Overview,
     /// Where the pair screen came from, so adding a host can be abandoned
     /// without losing the host list.
     pair_back: Option<Screen>,
@@ -1132,6 +1137,7 @@ impl Mobile {
             pairing: None,
             hosts: Vec::new(),
             fleet: fleet::Fleet::default(),
+            overview: all_hosts::Overview::default(),
             pair_back: None,
             hosts_back: Screen::Projects,
             catalog_back: Screen::Projects,
@@ -1342,7 +1348,10 @@ impl Mobile {
                 }
                 app.recovery.activated();
                 match app.screen {
-                    Screen::Projects => app.watch_home_routines(window, cx),
+                    Screen::Projects => {
+                        app.watch_home_routines(window, cx);
+                        app.sync_overview(window, cx);
+                    }
                     Screen::Hosts => app.watch_fleet(window, cx),
                     _ => {}
                 }
@@ -1360,6 +1369,7 @@ impl Mobile {
             } else {
                 app.fleet.pause_home();
                 app.fleet.pause();
+                app.pause_overview();
                 for broker in app.handoff_brokers.values() {
                     broker.pause();
                 }
@@ -2765,6 +2775,7 @@ impl Mobile {
         self.warm_session_link_if_picking(cx);
         if screen == Screen::Projects && from != Screen::Projects {
             self.watch_home_routines(window, cx);
+            self.read_overview_hosts(window, cx);
         } else if from == Screen::Projects && screen != Screen::Projects {
             self.fleet.pause_home();
         }
@@ -2773,6 +2784,9 @@ impl Mobile {
             // the other hosts' read links.
             self.watch_fleet(window, cx);
         }
+        // The All hosts overview follows the other hosts only while it shows.
+        // After the fleet closed its links, so none of these reads is cut.
+        self.sync_overview(window, cx);
         if from == Screen::Routines && screen != Screen::Routines {
             self.leave_routines();
         } else if from == Screen::Conversation && screen == Screen::Routines {
@@ -2821,6 +2835,7 @@ impl Mobile {
         }
         if screen == Screen::Settings {
             self.interrupt_tap();
+            self.read_overview_hosts(window, cx);
             host_details::service::refresh_in_background(self, window, cx);
             self.refresh_preview_access(window, cx);
             self.refresh_host_push(window, cx);
@@ -2997,6 +3012,8 @@ impl Mobile {
         let alert_pairing = binding.clone();
         self.adopt_host(pairing, origin, client, identity, window, cx);
         self.navigate(Screen::Projects, window, cx);
+        // Home's scope control needs the saved host list.
+        self.read_overview_hosts(window, cx);
         // `adopt_host` ran while still on the previous screen (e.g. Hosts), so
         // pre-warm the standby session link now that Home is active.
         self.warm_session_link_if_picking(cx);
@@ -3255,6 +3272,7 @@ impl Mobile {
         self.clear_native_transcript_entry();
         self.cancel_linked_worker_open();
         self.fleet.pause_home();
+        self.pause_overview();
         remote::close_read_links(None);
         self.pairing_epoch = self.pairing_epoch.wrapping_add(1);
         self.remote_handoff = None;
@@ -3268,6 +3286,7 @@ impl Mobile {
         self.draft_save = None;
         self.draft_storage = None;
         self.markdown_cache.borrow_mut().clear();
+        self.keep_departing_host();
         self.catalog.stop();
         self.catalog.clear_search(window, cx);
         self.stop_live_activity();
@@ -3422,9 +3441,10 @@ impl Mobile {
                 match result {
                     Ok(hosts) if app.hosts != hosts => {
                         app.hosts = hosts;
+                        app.overview_hosts_read();
                         app.watch_fleet(window, cx);
                     }
-                    Ok(_) => {}
+                    Ok(_) => app.overview_hosts_read(),
                     Err(error) => app.failure(error, cx),
                 }
                 cx.notify();
@@ -6798,6 +6818,7 @@ impl Render for Mobile {
             Screen::Appearance => "Appearance",
             Screen::TextSize => "Text size",
             Screen::EnterKey => "Hardware Enter key",
+            Screen::AllHosts => "All hosts overview",
             Screen::Projects => "Home",
             Screen::Project => "Project",
             Screen::NewProject => "New project",
@@ -7068,6 +7089,7 @@ impl Render for Mobile {
             Screen::Appearance => self.appearance_screen(cx).into_any_element(),
             Screen::TextSize => self.text_size_screen(cx).into_any_element(),
             Screen::EnterKey => self.enter_key_screen(cx).into_any_element(),
+            Screen::AllHosts => self.all_hosts_screen(cx).into_any_element(),
             Screen::Projects => self.home_screen(window, cx).into_any_element(),
             Screen::Project => self.project_screen(cx).into_any_element(),
             Screen::NewProject => self.new_project_screen(cx).into_any_element(),
@@ -7973,6 +7995,7 @@ impl Mobile {
             Screen::Appearance => Some(self.appearance_back),
             Screen::TextSize => Some(self.text_size_back),
             Screen::EnterKey => Some(self.enter_key_back),
+            Screen::AllHosts => Some(Screen::Settings),
             Screen::Projects => None,
             Screen::Routines => Some(self.routines.destination()),
             // Without an open host the list came from removing one, so there
@@ -8314,6 +8337,20 @@ impl Mobile {
                                 app.open_hosts(window, cx)
                             })),
                     )
+                    .when(self.all_hosts_offered(), |row| {
+                        row.child(
+                            button("home-scope-all", "All hosts")
+                                .flex_1()
+                                .accessibility_label("Show threads on all paired hosts")
+                                .on_click(window.listener_for(entity, |app, _, window, cx| {
+                                    app.set_home_scope(
+                                        crate::all_hosts::ScopeChoice::All,
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        )
+                    })
                     .child(
                         button("browse-folders", "Browse")
                             .flex_1()
@@ -10671,6 +10708,21 @@ impl Mobile {
             advanced
         };
 
+        // Device-local: which hosts Home's All hosts scope lists, and how much.
+        let all_hosts_row = Self::settings_disclosure(
+            "settings-all-hosts",
+            "All hosts overview",
+            self.all_hosts_summary(),
+            None,
+            true,
+            palette,
+            cx,
+        )
+        .on_click(cx.listener(|app, _, window, cx| {
+            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+            app.open_all_hosts_settings(window, cx);
+        }));
+
         let confirm_paste = preferences::confirm_multiline_terminal_paste();
         let app_card = arcade::card(palette)
             .child(self.text_size_button(cx).w_full())
@@ -10910,6 +10962,7 @@ impl Mobile {
             .child(arcade::section_rule(palette, "WORKSPACE", cx))
             .children(self.new_threads_setting(cx))
             .child(memory_row)
+            .child(all_hosts_row)
             .child(app_card)
             .children(android_alert_controls)
             .children(notification_controls)

@@ -31,6 +31,14 @@ pub(super) enum Destination {
     Terminal,
     Approvals,
     Routines(Option<(String, String)>),
+    /// One conversation, from Home's All hosts overview.
+    Session(ox_desk_core::host_protocol::Scope, String),
+    /// Activity's Needs approval list, from Home's All hosts overview; Back
+    /// returns Home.
+    NeedsYou,
+    /// That host's own Home, from the overview's `All on <host>`: the host
+    /// scope is chosen once the host is current.
+    HostHome,
 }
 
 const POLL: Duration = Duration::from_secs(30);
@@ -245,6 +253,15 @@ impl Mobile {
                 }
             }
             Destination::Routines(run) => self.open_routine_run(run, true, window, cx),
+            Destination::Session(scope, id) => self.open_overview_session(scope, id, window, cx),
+            Destination::NeedsYou => {
+                self.catalog.show_needs_approval(window, cx);
+                self.open_catalog(window, cx);
+            }
+            Destination::HostHome => {
+                self.set_home_scope(crate::all_hosts::ScopeChoice::Host, window, cx);
+                self.navigate(Screen::Projects, window, cx);
+            }
         }
     }
 

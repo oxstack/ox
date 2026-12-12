@@ -4,6 +4,9 @@
 mod arcade;
 
 #[cfg(any(target_os = "ios", target_os = "android", test))]
+mod all_hosts;
+
+#[cfg(any(target_os = "ios", target_os = "android", test))]
 mod advanced_configuration;
 
 #[cfg(any(target_os = "ios", target_os = "android"))]
@@ -72,6 +75,8 @@ mod keyboard_dismiss;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod launch_cache;
 mod linked_worker_open;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod live_sessions;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod markdown_cache;
 #[cfg(any(target_os = "ios", target_os = "android"))]

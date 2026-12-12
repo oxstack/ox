@@ -39,7 +39,7 @@ use ox_desk_core::{
 use std::{collections::HashMap, io, path::PathBuf, rc::Rc};
 
 impl Recent {
-    fn cartridge(&self) -> ox_desk_core::cartridge::Cartridge {
+    pub(super) fn cartridge(&self) -> ox_desk_core::cartridge::Cartridge {
         if self.role.is_subordinate() {
             ox_desk_core::cartridge::Cartridge::Worker
         } else {
@@ -47,7 +47,7 @@ impl Recent {
         }
     }
 
-    fn role_caption(&self) -> Option<String> {
+    pub(super) fn role_caption(&self) -> Option<String> {
         let role = self.role.eyebrow()?;
         Some(match &self.parent_hint {
             Some(parent) => format!("{role} · {parent}"),
@@ -189,6 +189,9 @@ pub(super) struct ProjectsUi {
     /// only rebuilds the visible indexes into these host-local sessions.
     activity_revision: Option<u64>,
     activity: Vec<Recent>,
+    /// Counts each rebuild of `activity`, so the All hosts overview knows
+    /// when to select its rows again.
+    activity_generation: u64,
     fold: FoldState,
     show_other_workers: bool,
     project_list: super::scroll_rows::ScrollRows<HomeKey>,
@@ -351,6 +354,20 @@ impl ProjectsUi {
         &self.history
     }
 
+    /// This host's threads, live and from history, as Home's Activity lists them.
+    pub(super) fn activity(&self) -> &[Recent] {
+        &self.activity
+    }
+
+    pub(super) fn activity_generation(&self) -> u64 {
+        self.activity_generation
+    }
+
+    /// When the saved copy on screen was saved, while Home shows one.
+    pub(super) fn saved_at(&self) -> Option<i64> {
+        self.saved_at
+    }
+
     #[cfg(all(target_os = "ios", target_abi = "sim"))]
     pub(super) fn fixture_activity(&self) -> &[Recent] {
         &self.activity
@@ -510,11 +527,13 @@ impl Mobile {
         self.catalog.recent().into_iter().chain(history)
     }
 
-    fn sync_recent_activity(&mut self) {
+    pub(super) fn sync_recent_activity(&mut self) {
         let revision = self.catalog.data_revision();
         if self.projects_ui.activity_revision != Some(revision) {
             self.projects_ui.activity = defined::recent_activity(self.recent_sessions());
             self.projects_ui.activity_revision = Some(revision);
+            self.projects_ui.activity_generation =
+                self.projects_ui.activity_generation.wrapping_add(1);
         }
     }
 
@@ -1207,7 +1226,12 @@ impl Mobile {
     /// Ask the host for a fresh scratch folder and open a new conversation in it.
     /// Without a usable default or remembered route, or when `choose` is set,
     /// the Routes screen asks.
-    fn start_new_thread(&mut self, choose: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn start_new_thread(
+        &mut self,
+        choose: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.start_scratch_thread(choose, None, window, cx);
     }
 
@@ -1410,7 +1434,10 @@ impl Mobile {
         self.navigate(Screen::NewProject, window, cx);
     }
 
-    fn host_bar(&self, entity: &gpui::Entity<Self>, window: &Window) -> gpui::Div {
+    /// Home's top row. With two or more paired hosts its first control is
+    /// the scope: All hosts, or the selected host, whose segment opens the
+    /// Hosts screen when it is already selected.
+    pub(super) fn host_bar(&self, entity: &gpui::Entity<Self>, window: &Window) -> gpui::Div {
         let host_label = self
             .directory
             .host_name
@@ -1418,8 +1445,47 @@ impl Mobile {
             .filter(|name| !name.trim().is_empty())
             .map(str::to_owned)
             .unwrap_or_else(|| ox_host_web::short_address(&self.origin));
-        row()
-            .child(
+        let all = self.all_hosts_selected();
+        let scope = if self.all_hosts_offered() {
+            row()
+                .flex_1()
+                .min_w(px(240.))
+                .child(
+                    button("home-scope-all", "All hosts")
+                        .flex_1()
+                        .selected(all)
+                        .accessibility_label(if all {
+                            "All hosts, selected".to_owned()
+                        } else {
+                            "Show threads on all paired hosts".to_owned()
+                        })
+                        .on_click(window.listener_for(entity, |app, _, window, cx| {
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                            app.set_home_scope(crate::all_hosts::ScopeChoice::All, window, cx);
+                        })),
+                )
+                .child(
+                    button("paired-hosts", format!("{host_label} ▾"))
+                        .flex_1()
+                        .min_w(px(120.))
+                        .selected(!all)
+                        .disabled(!all && !self.can_open_hosts())
+                        .accessibility_label(if all {
+                            format!("Show Home on {host_label}")
+                        } else {
+                            format!("Choose launch host, currently {host_label}")
+                        })
+                        .on_click(window.listener_for(entity, move |app, _, window, cx| {
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                            if all {
+                                app.set_home_scope(crate::all_hosts::ScopeChoice::Host, window, cx);
+                            } else {
+                                app.open_hosts(window, cx);
+                            }
+                        })),
+                )
+        } else {
+            row().flex_1().child(
                 button("paired-hosts", format!("Host · {host_label}"))
                     .flex_1()
                     .min_w(px(120.))
@@ -1430,6 +1496,9 @@ impl Mobile {
                             .listener_for(entity, |app, _, window, cx| app.open_hosts(window, cx)),
                     ),
             )
+        };
+        row()
+            .child(scope)
             .child(
                 button(
                     "refresh-projects",
@@ -1441,7 +1510,7 @@ impl Mobile {
                 )
                 .disabled(self.busy || self.is_projects_refreshing())
                 .on_click(window.listener_for(entity, |app, _, window, cx| {
-                    app.refresh_projects(window, cx)
+                    app.refresh_all_hosts(window, cx)
                 })),
             )
             .when(self.client.is_some(), |row| {
@@ -1526,7 +1595,10 @@ impl Mobile {
     }
 
     /// Home on a host that stores projects.
-    pub(super) fn home_screen(&mut self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
+    pub(super) fn home_screen(&mut self, window: &Window, cx: &Context<Self>) -> gpui::AnyElement {
+        if self.all_hosts_selected() {
+            return self.all_hosts_home(window, cx).into_any_element();
+        }
         self.sync_recent_activity();
         let revision = self.catalog.data_revision();
         let query = &self.catalog.query;
@@ -1623,6 +1695,7 @@ impl Mobile {
             .flex_1()
             .child(self.catalog.search_bar(&cx.entity(), window, cx))
             .child(list)
+            .into_any_element()
     }
 
     fn shown_home_rows(&self) -> (&[HomeRow], usize) {
