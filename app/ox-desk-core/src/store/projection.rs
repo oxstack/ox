@@ -3028,8 +3028,9 @@ mod session_change_tests {
 
         let whole = serde_json::to_vec(full).unwrap().len();
         let tail = crate::host_protocol::slim::tail(full);
-        assert_eq!(tail.items.len(), crate::host_protocol::TAIL_ITEMS);
-        assert_eq!(tail.hidden, total - crate::host_protocol::TAIL_ITEMS);
+        assert!(!tail.items.is_empty());
+        assert!(tail.items.len() < TAIL_ITEMS);
+        assert_eq!(tail.hidden + tail.items.len(), total);
         // Each item's content once: the whole thread in the slim form is about
         // half the size, and the tail a third of that.
         let mut slim = full.clone();
@@ -3556,7 +3557,14 @@ mod session_change_tests {
 
         // Meanwhile the host revises an item in the page this client holds and one
         // before it, and a running command prints more.
-        for n in [15, 2] {
+        for n in [20, 2] {
+            assert_eq!(
+                previous.transcript("lead").unwrap().holds(&ItemKey {
+                    turn: format!("turn-{n}"),
+                    item: format!("codex-{n}"),
+                }),
+                n == 20
+            );
             store.transcripts.get_mut("lead").unwrap().observe_item(
                 format!("turn-{n}"),
                 format!("codex-{n}"),

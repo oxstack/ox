@@ -7,8 +7,8 @@
 //! aggregated output, without `detail.output`. [`TimelineItem::restore`] rebuilds both.
 //! Replies, plans and every other `text` are sent as they are.
 //!
-//! A whole timeline goes out as its last [`TAIL_ITEMS`] items; `Timeline::hidden`
-//! says how many the host holds before them.
+//! A whole timeline goes out as a recent page bounded by item count and size.
+//! `Timeline::hidden` says how many items the host holds before it.
 use super::{Change, Timeline, TimelineItem};
 use serde_json::Value;
 
@@ -131,10 +131,15 @@ impl TimelineItem {
 /// thread, after the host replaced the thread's history, and per page of older items.
 pub const TAIL_ITEMS: usize = 100;
 
-/// The slim form of the last [`TAIL_ITEMS`] items of `timeline`, with `hidden`
-/// counting the items before them.
+// Give the first paint a small transfer. Earlier pages can carry more because
+// the reader already has a conversation on screen.
+const FIRST_PAGE_BYTES: usize = 32 * 1024;
+const OLDER_PAGE_BYTES: usize = 512 * 1024;
+
+/// The slim form of the last page of `timeline`, with `hidden` counting the
+/// items before it.
 pub fn tail(timeline: &Timeline) -> Timeline {
-    let start = timeline.items.len().saturating_sub(TAIL_ITEMS);
+    let start = page_start(&timeline.items, FIRST_PAGE_BYTES);
     Timeline {
         items: slim_items(&timeline.items[start..]),
         detail: timeline.detail.clone(),
@@ -154,8 +159,59 @@ pub fn page_before(
         .items
         .iter()
         .rposition(|item| item.turn == turn && item.id == id)?;
-    let start = end.saturating_sub(TAIL_ITEMS);
-    Some((slim_items(&timeline.items[start..end]), start))
+    let start = page_start(&timeline.items[..end], OLDER_PAGE_BYTES);
+    Some((
+        slim_items(&timeline.items[start..end]),
+        timeline.hidden + start,
+    ))
+}
+
+/// Use the in-memory payload size as a cheap estimate before copying or
+/// serializing it. Strings contribute their length without scanning their
+/// contents. Keep an oversized newest row whole and leave room for nearby
+/// small items, such as the question immediately before a long reply.
+fn page_start(items: &[TimelineItem], mut budget: usize) -> usize {
+    let Some((newest, earlier)) = items.split_last() else {
+        return 0;
+    };
+    let newest_size = item_size(newest);
+    if newest_size <= budget {
+        budget -= newest_size;
+    }
+    let mut start = earlier.len();
+    for item in earlier.iter().rev().take(TAIL_ITEMS - 1) {
+        let size = item_size(item);
+        if size > budget {
+            break;
+        }
+        budget -= size;
+        start -= 1;
+    }
+    start
+}
+
+fn item_size(item: &TimelineItem) -> usize {
+    item.turn.len() + item.id.len() + item.role.len() + item.text.len() + value_size(&item.detail)
+}
+
+fn value_size(value: &Value) -> usize {
+    match value {
+        Value::String(text) => text.len() + 2,
+        Value::Array(entries) => {
+            2 + entries
+                .iter()
+                .map(|entry| 1 + value_size(entry))
+                .sum::<usize>()
+        }
+        Value::Object(fields) => {
+            2 + fields
+                .iter()
+                .map(|(key, value)| key.len() + 4 + value_size(value))
+                .sum::<usize>()
+        }
+        Value::Number(_) => 16,
+        Value::Bool(_) | Value::Null => 5,
+    }
 }
 
 fn slim_items(items: &[TimelineItem]) -> Vec<TimelineItem> {
@@ -172,11 +228,123 @@ fn slim_items(items: &[TimelineItem]) -> Vec<TimelineItem> {
 /// What goes on the wire for `change`: slim items, and the tail of a whole timeline.
 pub fn wire(change: &mut Change) {
     match change {
-        Change::Transcript { timeline, .. } => *timeline = tail(timeline),
+        Change::Transcript { timeline, .. } => {
+            let start = page_start(&timeline.items, FIRST_PAGE_BYTES);
+            timeline.hidden += start;
+            timeline.items.drain(..start);
+            timeline.items.iter_mut().for_each(TimelineItem::slim);
+            timeline.synced = Default::default();
+        }
         Change::Items { items, .. }
         | Change::Revised { items, .. }
         | Change::Earlier { items, .. }
         | Change::Older { items, .. } => items.iter_mut().for_each(TimelineItem::slim),
         _ => (),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_tool_heavy_thread_opens_with_a_small_fresh_page_and_keeps_every_older_item() {
+        let command = "make";
+        let output = "command output\n".repeat(4096);
+        let items = (0..100)
+            .map(|n| TimelineItem {
+                turn: "turn".into(),
+                id: format!("tool-{n}"),
+                role: "tool".into(),
+                text: format!("{command}\n{output}"),
+                revision: 1,
+                detail: json!({
+                    "item": {"CommandExecution": {
+                        "command": command, "status": "completed", "aggregated_output": output,
+                    }},
+                    "output": output,
+                }),
+            })
+            .chain((0..10).map(|n| TimelineItem {
+                turn: "turn".into(),
+                id: format!("reply-{n}"),
+                role: "assistant".into(),
+                text: format!("Latest update {n}"),
+                revision: 1,
+                detail: json!({"update": true}),
+            }))
+            .collect();
+        let mut timeline = Timeline {
+            items,
+            detail: json!({"active": "turn", "ready": true, "reviews": {"order": [], "turns": {}}}),
+            ..Default::default()
+        };
+        let first_open = tail(&timeline);
+        let latest = timeline.items.last_mut().unwrap();
+        latest.text.push_str(" with new output");
+        latest.revision += 1;
+
+        let previous_page = Timeline {
+            items: slim_items(&timeline.items[timeline.items.len() - TAIL_ITEMS..]),
+            detail: timeline.detail.clone(),
+            hidden: timeline.items.len() - TAIL_ITEMS,
+            ..Default::default()
+        };
+        let reopened = tail(&timeline);
+        assert_eq!(reopened.items.len(), 10);
+        assert_ne!(reopened.items.last(), first_open.items.last());
+        assert_eq!(reopened.items.last(), timeline.items.last());
+        assert_eq!(reopened.detail, timeline.detail);
+        let previous_bytes = serde_json::to_vec(&previous_page).unwrap().len();
+        let open_bytes = serde_json::to_vec(&reopened).unwrap().len();
+        assert!(
+            open_bytes * 100 < previous_bytes,
+            "{open_bytes} of {previous_bytes} bytes"
+        );
+
+        let mut change = Change::Transcript {
+            thread: "lead".into(),
+            timeline: timeline.clone(),
+        };
+        wire(&mut change);
+        assert!(matches!(change, Change::Transcript { timeline: sent, .. } if sent == reopened));
+
+        let mut page = reopened;
+        while page.hidden > 0 {
+            let first = page.items.first().unwrap();
+            let (mut earlier, hidden) = page_before(&timeline, &first.turn, &first.id).unwrap();
+            assert_eq!(hidden + earlier.len(), page.hidden);
+            assert!(hidden < page.hidden);
+            earlier.iter_mut().for_each(TimelineItem::restore);
+            earlier.append(&mut page.items);
+            page.items = earlier;
+            page.hidden = hidden;
+        }
+        assert_eq!(page, timeline);
+    }
+
+    #[test]
+    fn an_oversized_item_is_included_at_the_end_of_each_page() {
+        let item = |id: &str, text: String| TimelineItem {
+            turn: "turn".into(),
+            id: id.into(),
+            role: "assistant".into(),
+            text,
+            revision: 1,
+            detail: Value::Null,
+        };
+        let context = item("prompt", "The question before the long reply".into());
+        let long = || "x".repeat(OLDER_PAGE_BYTES + 1);
+        let timeline = Timeline {
+            items: vec![item("old", long()), context, item("new", long())],
+            ..Default::default()
+        };
+        let recent = tail(&timeline);
+        assert_eq!(recent.items.as_slice(), &timeline.items[1..]);
+        assert_eq!(recent.hidden, 1);
+        let (older, hidden) = page_before(&timeline, "turn", "prompt").unwrap();
+        assert_eq!(older.as_slice(), &timeline.items[..1]);
+        assert_eq!(hidden, 0);
     }
 }
