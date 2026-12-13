@@ -2552,6 +2552,9 @@ impl Mobile {
         if screen != Screen::Projects {
             self.cancel_invitation_open();
         }
+        if from != screen {
+            self.leave_host_list_extras(from);
+        }
         #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
         if self.opening_cross_host_tap && self.tap.phase().is_some() && self.screen != screen {
             self.interrupt_tap();
@@ -3442,6 +3445,7 @@ impl Mobile {
                     Ok(hosts) if app.hosts != hosts => {
                         app.hosts = hosts;
                         app.overview_hosts_read();
+                        app.settle_host_list_extras();
                         app.watch_fleet(window, cx);
                     }
                     Ok(_) => app.overview_hosts_read(),
@@ -3513,6 +3517,7 @@ impl Mobile {
             let _ = this.update(cx, |app, cx| {
                 if app.client.is_none() && app.hosts.is_empty() {
                     app.hosts = hosts;
+                    app.settle_host_list_extras();
                     cx.notify();
                 }
             });
@@ -3546,6 +3551,7 @@ impl Mobile {
                         app.inline_terminals.retain(|key, _| key.pairing != removed);
                         app.drafts.retain(|key, _| key.pairing != removed);
                         app.hosts.retain(|host| host.pairing != removed);
+                        app.settle_host_list_extras();
                         if app.hosts.is_empty() && app.client.is_none() {
                             app.navigate(Screen::Pair, window, cx);
                         }
@@ -5641,16 +5647,15 @@ impl Mobile {
                     if app.pairing_epoch != epoch {
                         return;
                     }
+                    // Hosts in the operator's order; each host's checkouts
+                    // keep their order.
+                    let destinations = app
+                        .arrange_by_host(destinations, |destination| destination.pairing.as_str());
                     if let Some(form) = app.handoff.as_mut()
                         && form.binding == expected_binding
                     {
                         form.discovering_hosts = false;
-                        // Hosts in the operator's order; each host's
-                        // checkouts keep their order.
-                        form.remote_destinations = app
-                            .overview
-                            .prefs
-                            .arrange(destinations, |destination| destination.pairing.as_str());
+                        form.remote_destinations = destinations;
                         cx.notify();
                     }
                 });
@@ -5992,6 +5997,7 @@ impl Mobile {
                         let _ = DraftStorage::clear_pairing(&removed);
                         crate::launch_cache::clear_pairing(&removed);
                         app.hosts.retain(|host| host.pairing != removed);
+                        app.settle_host_list_extras();
                         app.client = None;
                         app.origin.clear();
                         app.pairing = next.clone();
@@ -8855,7 +8861,7 @@ impl Mobile {
         scroll("paired-hosts")
             .when_some(self.fleet_overview(cx), |view, overview| view.child(overview))
             .child(self.host_list_heading("PAIRED HOSTS", Screen::Hosts, cx))
-            .when(self.overview.reorder == Some(Screen::Hosts), |view| {
+            .when(self.reordering(Screen::Hosts), |view| {
                 view.child(self.host_order_editor(cx))
             })
             .when(self.busy, |view| {
@@ -8872,7 +8878,7 @@ impl Mobile {
                 )
             })
             .children(
-                (self.overview.reorder != Some(Screen::Hosts))
+                (!self.reordering(Screen::Hosts))
                     .then(|| self.ordered_hosts())
                     .into_iter()
                     .flatten()

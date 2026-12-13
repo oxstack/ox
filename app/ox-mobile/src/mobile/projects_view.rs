@@ -1537,10 +1537,15 @@ impl Mobile {
                         }
                     })),
             );
+        // A refresh in progress shows on More itself, as it did on Refresh.
+        let refreshing = self.is_projects_refreshing();
         let bar = row().child(scope).child(
-            button("home-more", "More")
+            button("home-more", if refreshing { "Loading…" } else { "More" })
                 .ghost()
-                .accessibility_label(if more_open {
+                .disabled(refreshing)
+                .accessibility_label(if refreshing {
+                    "Refreshing"
+                } else if more_open {
                     "Hide Refresh and Paste link"
                 } else {
                     "Show Refresh and Paste link"

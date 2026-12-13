@@ -12,6 +12,9 @@ use std::cell::Cell;
 thread_local! {
     static LAST_FIXTURE_ROW: Cell<Option<usize>> = const { Cell::new(None) };
     static HOST_ORDER: Cell<bool> = const { Cell::new(false) };
+    /// The fixture is taller than some simulators' list: it is ready once
+    /// its last row or the viewport's bottom edge has been laid out.
+    static UNTIL_FULL: Cell<bool> = const { Cell::new(false) };
 }
 
 pub(super) fn start(app: &mut Mobile, cx: &mut Context<Mobile>) -> bool {
@@ -30,8 +33,9 @@ pub(super) fn start(app: &mut Mobile, cx: &mut Context<Mobile>) -> bool {
     let last = match fixture.as_str() {
         // Home includes a section heading before each group.
         "home" | "saved-home" => Some(5),
-        // The band (title, two rows), n0rpan's card (header, one row),
-        // Studio's card (header, four rows) and the three host lines.
+        // The band (title, two rows), n0rpan's card (header, two rows), the
+        // outdated, offline and quiet host lines, and Studio's card
+        // (header, three rows).
         "all-hosts" => Some(13),
         "empty-home" => Some(3),
         "activity" => Some(2),
@@ -87,6 +91,7 @@ pub(super) fn start(app: &mut Mobile, cx: &mut Context<Mobile>) -> bool {
     }
     if fixture == "all-hosts" {
         app.show_all_hosts_fixture(cx);
+        UNTIL_FULL.set(true);
     }
     if fixture == "hosts-reorder" {
         app.show_hosts_fixture();
@@ -124,7 +129,11 @@ pub(super) fn observe(index: usize, row: Div) -> Div {
                 && (child.right() - viewport.right()).abs() <= px(1.),
             "row {index} occupies {child:?} inside {viewport:?}"
         );
-        if index == last && LAST_FIXTURE_ROW.take().is_some() {
+        // Rows are laid out top to bottom, and each one is checked above,
+        // so once a row reaches the viewport's bottom edge every row on
+        // screen has been checked.
+        let full = UNTIL_FULL.get() && child.bottom() >= viewport.bottom() - px(1.);
+        if (index == last || full) && LAST_FIXTURE_ROW.take().is_some() {
             eprintln!("OX Mobile list rows align with the viewport");
         }
     })

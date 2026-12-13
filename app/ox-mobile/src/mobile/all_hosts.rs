@@ -217,6 +217,7 @@ impl Mobile {
                 match result {
                     Ok(hosts) if app.hosts != hosts => {
                         app.hosts = hosts;
+                        app.settle_host_list_extras();
                         if app.screen == Screen::Hosts {
                             app.watch_fleet(window, cx);
                         }
@@ -235,6 +236,10 @@ impl Mobile {
     /// Stop every watch: the overview left the screen, the app went to the
     /// background or the current host is being replaced.
     pub(super) fn pause_overview(&mut self) {
+        // Backgrounded or switching host: Home's More sheet and any host
+        // order editor close, so neither is found open on return.
+        self.overview.more_open = false;
+        self.overview.reorder = None;
         if self.overview.fixture {
             return;
         }
@@ -955,19 +960,18 @@ impl Mobile {
         });
         // The host's card leaves the title the room it needs; the hidden
         // workers' count shows only when both fit.
+        // The host's card leaves the title and the trailing badge or age the
+        // room they need; the hidden workers' count shows only when it fits.
         let workers = (!row.band)
             .then(|| {
-                let trailing = match badge {
-                    Some(_) => 60.,
-                    None => 28.,
-                };
-                // Page margins, card borders and padding, cartridge, gaps.
-                let room =
-                    window.viewport_size().width.as_f32() - 32. - 2. - 24. - 22. - 16. - trailing;
                 pure::worker_count(
                     row.workers,
                     &recent.title,
-                    pure::characters_in(room, cx.theme().font_size.as_f32()),
+                    pure::row_room(
+                        window.viewport_size().width.as_f32(),
+                        cx.theme().font_size.as_f32(),
+                        badge.map(|(_, text)| text),
+                    ),
                 )
             })
             .flatten();
@@ -996,7 +1000,7 @@ impl Mobile {
             .min_w_0()
             .child(arcade::cartridge(palette, recent.cartridge(), true))
             .child(title)
-            .children(workers.map(|text| small(text, palette).flex_shrink_0()))
+            .children(workers.map(|text| small(text, palette).min_w_0().truncate()))
             .child(trailing);
         let open = div()
             .id(gpui::ElementId::from(gpui::SharedString::from(format!(
@@ -1227,16 +1231,50 @@ impl Mobile {
     /// opened last, as stored.
     pub(super) fn ordered_hosts(&self) -> Vec<&remote::PairedHost> {
         let (open, legacy): (Vec<_>, Vec<_>) = self.hosts.iter().partition(|host| !host.legacy);
-        let named = open
+        let mut hosts = self.arrange_by_host(open, |host| host.pairing.as_str());
+        hosts.extend(legacy);
+        hosts
+    }
+
+    /// The host order editor is open on `screen`, which is on screen, and
+    /// there are hosts to order.
+    pub(super) fn reordering(&self, screen: Screen) -> bool {
+        self.overview.reorder == Some(screen) && self.screen == screen && self.openable_hosts() >= 2
+    }
+
+    /// Leaving `from`: its host order editor and Home's More sheet close.
+    pub(super) fn leave_host_list_extras(&mut self, from: Screen) {
+        if self.overview.reorder == Some(from) {
+            self.overview.reorder = None;
+        }
+        if from == Screen::Projects {
+            self.overview.more_open = false;
+        }
+    }
+
+    /// The paired hosts changed: an editor with fewer than two hosts to
+    /// order, or a More sheet without the scope control, closes.
+    pub(super) fn settle_host_list_extras(&mut self) {
+        if self.openable_hosts() < 2 {
+            self.overview.reorder = None;
+        }
+        if !self.all_hosts_offered() {
+            self.overview.more_open = false;
+        }
+    }
+
+    /// `items` in host order, as every list of paired hosts shows them:
+    /// the saved order, then by name. Items of one host keep their order.
+    pub(super) fn arrange_by_host<T>(&self, items: Vec<T>, pairing: impl Fn(&T) -> &str) -> Vec<T> {
+        let named = items
             .into_iter()
-            .map(|host| (self.host_order_name(&host.pairing), host))
+            .map(|item| (self.host_order_name(pairing(&item)), item))
             .collect();
-        pure::arranged(named, &self.overview.prefs, |(name, host)| {
-            (name.as_str(), host.pairing.as_str())
+        pure::arranged(named, &self.overview.prefs, |(name, item)| {
+            (name.as_str(), pairing(item))
         })
         .into_iter()
-        .map(|(_, host)| host)
-        .chain(legacy)
+        .map(|(_, item)| item)
         .collect()
     }
 
@@ -1265,7 +1303,7 @@ impl Mobile {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let palette = Palette::get(cx);
-        let editing = self.overview.reorder == Some(screen);
+        let editing = self.reordering(screen);
         div()
             .flex()
             .items_center()
@@ -1277,7 +1315,9 @@ impl Mobile {
                     .min_w_0()
                     .child(arcade::section_rule(palette, title, cx)),
             )
-            .when(self.openable_hosts() >= 2, |row| {
+            // Done whenever the editor is open; Reorder once two hosts can
+            // be ordered.
+            .when(editing || self.openable_hosts() >= 2, |row| {
                 row.child(
                     button(
                         if screen == Screen::Hosts {
@@ -1487,10 +1527,10 @@ impl Mobile {
                 palette,
             ))
             .child(self.host_list_heading("HOSTS", Screen::AllHosts, cx))
-            .when(self.overview.reorder == Some(Screen::AllHosts), |view| {
+            .when(self.reordering(Screen::AllHosts), |view| {
                 view.child(self.host_order_editor(cx))
             })
-            .when(self.overview.reorder != Some(Screen::AllHosts), |view| {
+            .when(!self.reordering(Screen::AllHosts), |view| {
                 view.children(hosts)
             })
             .when(!self.all_hosts_offered(), |view| {
@@ -1510,9 +1550,10 @@ impl Mobile {
     }
 
     /// The simulator's All hosts Home across five paired hosts in a saved
-    /// order: two cards (one current), a waiting lead and a waiting worker in
-    /// the band, and an outdated, an offline and a quiet host on one line
-    /// each.
+    /// order: a waiting lead and a waiting worker in the band, n0rpan's card
+    /// (a live lead with workers, and the waiting worker's lead), an
+    /// outdated, an offline and a quiet host on one line each, and the
+    /// current host's card last.
     #[cfg(any(all(target_os = "ios", target_abi = "sim"), debug_assertions))]
     #[cfg_attr(not(all(target_os = "ios", target_abi = "sim")), allow(dead_code))]
     pub(super) fn show_all_hosts_fixture(&mut self, cx: &mut Context<Self>) {
@@ -1563,12 +1604,6 @@ impl Mobile {
                         "Fix job id precision in the worker list",
                         "idle",
                         secs - 2 * 3600,
-                    ),
-                    view(
-                        "studio-idle-2",
-                        "Showcasing Snapdragon inference",
-                        "idle",
-                        secs - 5 * 3600,
                     ),
                 ],
             ),
@@ -1680,7 +1715,7 @@ impl Mobile {
         self.overview.fixture = true;
         self.overview.hosts_known = true;
         self.overview.prefs = Preferences::parse(
-            r#"{"order":["fixture-n0rpan","fixture-studio","fixture-j2","fixture-yoga","fixture-quiet"]}"#,
+            r#"{"order":["fixture-n0rpan","fixture-j2","fixture-yoga","fixture-quiet","fixture-studio"]}"#,
         );
     }
 }

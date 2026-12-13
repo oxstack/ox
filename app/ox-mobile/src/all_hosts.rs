@@ -595,21 +595,22 @@ impl Row {
     }
 }
 
-/// A top-level conversation: the lead and its waiting workers.
-struct Family {
-    /// The lead's row, its state and worker count rolled up.
-    lead: Option<ThreadRow>,
-    /// Every waiting conversation in the family, lead or worker, as the band
-    /// lists it.
-    waiting: Vec<ThreadRow>,
+/// One row the overview can list for a host, as the selector sees it.
+///
+/// A lead is one item, in its host's card, with the state of its family
+/// apart from waiting workers. Each waiting worker is an item of its own,
+/// listed in NEEDS YOU, so its lead keeps its place in the card. A lead
+/// that waits itself is listed in NEEDS YOU and not in its card.
+struct Item {
+    row: ThreadRow,
     state: State,
     updated_at: i64,
     detached: bool,
 }
 
-/// Group one host's rows into top-level families, workers rolled up, in the
-/// order the phone first saw them.
-fn families(host: usize, input: &HostInput, order: &mut Order) -> Vec<Family> {
+/// One host's items, in the order the phone first saw each of them, so a
+/// row moves only when its state changes.
+fn items(host: usize, input: &HostInput, order: &mut Order) -> Vec<Item> {
     let inputs = input
         .rows
         .iter()
@@ -634,7 +635,7 @@ fn families(host: usize, input: &HostInput, order: &mut Order) -> Vec<Family> {
         false,
         &FoldState::default(),
     );
-    let mut families: Vec<(u64, Family)> = Vec::new();
+    let mut items: Vec<(u64, Item)> = Vec::new();
     // The titles of the open chain above the current node, by depth.
     let mut chain: Vec<String> = Vec::new();
     for node in tree {
@@ -646,50 +647,50 @@ fn families(host: usize, input: &HostInput, order: &mut Order) -> Vec<Family> {
             .and_then(|at| chain.get(at).cloned());
         chain.push(recent.title.clone());
         let waiting = recent.status == Status::NeedsApproval;
+        if node.depth > 0 && !waiting {
+            // Hidden behind its lead, which carries its count and state.
+            continue;
+        }
+        let rank = order.rank(&input.pairing, &recent.scope, &recent.id);
+        let state = if waiting {
+            State::NeedsYou
+        } else if recent.status == Status::Live || node.rollup.running > 0 {
+            State::Live
+        } else {
+            State::Idle
+        };
         let row = ThreadRow {
             host,
             depth: node.depth,
-            status: recent.status,
-            workers: node.rollup.descendants.max(node.rollup.children),
+            status: match state {
+                State::NeedsYou => Status::NeedsApproval,
+                State::Live => Status::Live,
+                State::Idle => Status::Idle,
+            },
+            workers: if node.depth == 0 {
+                node.rollup.descendants.max(node.rollup.children)
+            } else {
+                0
+            },
             band: false,
             lead,
             parent_label: node.parent_label,
             edges: Edges::default(),
             recent,
         };
-        if node.depth == 0 {
-            let state = if waiting || node.rollup.waiting > 0 {
-                State::NeedsYou
-            } else if row.recent.status == Status::Live || node.rollup.running > 0 {
-                State::Live
-            } else {
-                State::Idle
-            };
-            let lead_row = ThreadRow {
-                status: match state {
-                    State::NeedsYou => Status::NeedsApproval,
-                    State::Live => Status::Live,
-                    State::Idle => Status::Idle,
-                },
-                ..row.clone()
-            };
-            let rank = order.rank(&input.pairing, &row.recent.scope, &row.recent.id);
-            families.push((
-                rank,
-                Family {
-                    state,
-                    updated_at: node.rollup.latest_activity,
-                    detached: row.recent.role.is_subordinate(),
-                    lead: Some(lead_row),
-                    waiting: waiting.then_some(row).into_iter().collect(),
-                },
-            ));
-        } else if waiting && let Some((_, family)) = families.last_mut() {
-            family.waiting.push(ThreadRow { workers: 0, ..row });
-        }
+        let detached = node.depth > 0 || row.recent.role.is_subordinate();
+        items.push((
+            rank,
+            Item {
+                row,
+                state,
+                updated_at: node.rollup.latest_activity,
+                detached,
+            },
+        ));
     }
-    families.sort_by_key(|(rank, _)| *rank);
-    families.into_iter().map(|(_, family)| family).collect()
+    items.sort_by_key(|(rank, _)| *rank);
+    items.into_iter().map(|(_, item)| item).collect()
 }
 
 /// The text after a host's name: its connection, round trip and, when the
@@ -854,6 +855,26 @@ pub(crate) fn characters_in(width: f32, text_size: f32) -> usize {
     (width / (text_size * 0.55)).floor() as usize
 }
 
+/// How many title characters a host-card thread row has beside its
+/// cartridge and its trailing badge or age, at `text_size` in a viewport
+/// `width` points wide. The trailing element is the one that must never be
+/// clipped, so its room is reserved first and grows with the text size: the
+/// pill's small monospaced label, dot and padding, or a short age.
+pub(crate) fn row_room(width: f32, text_size: f32, badge: Option<&str>) -> usize {
+    // Small monospaced text is about three quarters of the text size, and a
+    // monospaced glyph about 0.62 of its size.
+    let glyph = 0.75 * text_size * 0.62;
+    let trailing = match badge {
+        // Padding 16, dot 6, gap 6, border 2.
+        Some(label) => 30. + glyph * label.chars().count() as f32,
+        None => glyph * 3.,
+    };
+    // Page margins 32, card borders 2, row padding 24, cartridge and gap
+    // 22, and the gaps around the count and the trailing element 16.
+    let room = width - 32. - 2. - 24. - 22. - 16. - trailing;
+    characters_in(room, text_size)
+}
+
 /// What a screen reader says for a thread row: the title, the state the row
 /// shows, the hidden workers and, in the band, the second line.
 pub(crate) fn thread_accessibility(
@@ -906,31 +927,33 @@ pub(crate) fn build(
     if hosts.is_empty() {
         return vec![Row::Empty];
     }
-    let mut all: Vec<Vec<Family>> = Vec::with_capacity(hosts.len());
+    let mut all: Vec<Vec<Option<ThreadRow>>> = Vec::with_capacity(hosts.len());
     let mut inputs = Vec::with_capacity(hosts.len());
     for (index, host) in hosts.iter().enumerate() {
-        let families = families(index, host, order);
+        let items = items(index, host, order);
         inputs.push(overview::Host {
             host: index,
             online: host.connection == Connection::Online,
-            sessions: families
+            sessions: items
                 .iter()
                 .enumerate()
-                .map(|(key, family)| overview::Session {
+                .map(|(key, item)| overview::Session {
                     key,
-                    state: family.state,
-                    updated_at: family.updated_at,
-                    detached_worker: family.detached,
+                    state: item.state,
+                    updated_at: item.updated_at,
+                    detached_worker: item.detached,
                 })
                 .collect(),
         });
-        all.push(families);
+        all.push(items.into_iter().map(|item| Some(item.row)).collect());
     }
     let selected = overview::select(inputs, now_ms.div_euclid(1000), limits);
+    let mut take = |host: usize, key: usize| all[host][key].take();
     let mut rows = Vec::new();
     let drafts: usize = hosts.iter().map(|host| host.drafts).sum();
     // Host by host, as the selector orders the band: a host's waiting drafts
-    // first, then what waits in each family. The band is one card.
+    // first, then what waits, in the order the phone first saw it. The band
+    // is one card.
     let mut band = Vec::new();
     for (index, host) in hosts.iter().enumerate() {
         if host.drafts > 0 {
@@ -941,16 +964,8 @@ pub(crate) fn build(
             });
         }
         for (_, key) in selected.needs_you.iter().filter(|(h, _)| *h == index) {
-            let family = &mut all[index][*key];
-            let mut waiting = std::mem::take(&mut family.waiting);
-            if waiting.is_empty() {
-                // The rollup says a worker waits but the tree did not reach
-                // it: list the lead so the family is not lost.
-                waiting.extend(family.lead.take());
-            }
-            band.extend(waiting.into_iter().map(|mut row| {
+            band.extend(take(index, *key).map(|mut row| {
                 row.band = true;
-                row.status = Status::NeedsApproval;
                 Row::Thread(Box::new(row))
             }));
         }
@@ -975,7 +990,7 @@ pub(crate) fn build(
             .live
             .iter()
             .chain(&group.recent)
-            .filter_map(|key| all[group.host][*key].lead.take())
+            .filter_map(|key| take(group.host, *key))
             .map(|row| Row::Thread(Box::new(row)))
             .collect();
         if threads.is_empty() {
@@ -1207,13 +1222,20 @@ mod tests {
             ],
         )];
         let rows = pick(&hosts, &mut Order::default());
-        // The band lists the worker that needs the answer, not its lead, and
-        // nothing else from the family; the count is the rows listed.
+        // The band lists the worker that needs the answer; its lead keeps
+        // its own row in the card, idle like the rest of its family, with
+        // its worker count. Nothing is counted twice.
         assert_eq!(
             shape(&hosts, &rows),
-            vec!["! 1", "mini/w1@1 band", "= mini online"]
+            vec!["! 1", "mini/w1@1 band", "# mini online", "mini/lead@0"]
         );
-        assert_eq!(edges(&rows), " O ");
+        assert_eq!(edges(&rows), " O B");
+        let Row::Thread(lead) = &rows[3] else {
+            panic!("lead row")
+        };
+        assert_eq!(lead.status, Status::Idle);
+        assert_eq!(lead.workers, 2);
+        assert!(!lead.band);
         let Row::Thread(waiting) = &rows[1] else {
             panic!("worker row")
         };
@@ -1262,13 +1284,94 @@ mod tests {
         let rows = pick(&hosts, &mut Order::default());
         assert_eq!(
             shape(&hosts, &rows),
-            vec!["! 1", "mini/c@2 band", "= mini online"]
+            vec!["! 1", "mini/c@2 band", "# mini online", "mini/a@0"]
         );
         let Row::Thread(row) = &rows[1] else {
             panic!("worker row")
         };
         assert_eq!(row.depth, 2);
         assert_eq!(row.lead.as_deref(), Some("Worker B"));
+    }
+
+    #[test]
+    fn a_lead_whose_worker_waits_stays_in_its_card_with_the_rest_of_its_state() {
+        let hosts = vec![host(
+            "mini",
+            vec![
+                recent("lead", Status::Idle, NOW - 600),
+                worker("ask", Some("lead"), Status::NeedsApproval, NOW - 5),
+                worker("run", Some("lead"), Status::Live, NOW - 9),
+            ],
+        )];
+        let rows = pick(&hosts, &mut Order::default());
+        assert_eq!(
+            shape(&hosts, &rows),
+            vec!["! 1", "mini/ask@1 band", "# mini online", "mini/lead@0"]
+        );
+        // Another worker runs, so the lead shows LIVE in its card.
+        let Row::Thread(lead) = &rows[3] else {
+            panic!("lead row")
+        };
+        assert_eq!(lead.status, Status::Live);
+        assert_eq!(lead.workers, 2);
+        // A lead outside the idle window leaves the card as usual and is
+        // counted as older; its waiting worker stays in the band.
+        let old = vec![host(
+            "mini",
+            vec![
+                recent("lead", Status::Idle, NOW - 9 * 86_400),
+                worker("ask", Some("lead"), Status::NeedsApproval, NOW - 9 * 86_400),
+            ],
+        )];
+        assert_eq!(
+            shape(&old, &pick(&old, &mut Order::default())),
+            vec!["! 1", "mini/ask@1 band", "= mini online [1 older]"]
+        );
+    }
+
+    #[test]
+    fn waiting_workers_keep_their_band_order_while_they_update() {
+        let family = |first: (Status, i64), second: (Status, i64), other: Status| {
+            vec![host(
+                "mini",
+                vec![
+                    recent("lead", Status::Idle, NOW - 600),
+                    worker("w1", Some("lead"), first.0, first.1),
+                    worker("w2", Some("lead"), second.0, second.1),
+                    worker("w3", Some("lead"), other, NOW - 900),
+                ],
+            )]
+        };
+        let mut order = Order::default();
+        let start = family(
+            (Status::NeedsApproval, NOW - 10),
+            (Status::NeedsApproval, NOW - 20),
+            Status::Idle,
+        );
+        let band = |hosts: &[HostInput], order: &mut Order| {
+            shape(hosts, &pick(hosts, order))[1..3].to_vec()
+        };
+        assert_eq!(
+            band(&start, &mut order),
+            ["mini/w1@1 band", "mini/w2@1 band"]
+        );
+        // w2 posts newer activity and w3 starts running: nothing in the band
+        // moves.
+        let later = family(
+            (Status::NeedsApproval, NOW - 10),
+            (Status::NeedsApproval, NOW),
+            Status::Live,
+        );
+        assert_eq!(
+            band(&later, &mut order),
+            ["mini/w1@1 band", "mini/w2@1 band"]
+        );
+        let rows = pick(&later, &mut order);
+        assert_eq!(rows[0], Row::NeedsYou(2));
+        let Row::Thread(lead) = &rows[4] else {
+            panic!("lead row")
+        };
+        assert_eq!(lead.status, Status::Live);
     }
 
     #[test]
@@ -1304,8 +1407,21 @@ mod tests {
         let title = "Mobile multi-host thread switching";
         assert_eq!(worker_count(15, title, 46).as_deref(), Some("15 workers"));
         assert_eq!(worker_count(15, title, 45), None);
-        // About 28 characters of 15pt text fit in 240pt.
+        // About 29 characters of 15pt text fit in 240pt.
         assert_eq!(characters_in(240., 15.), 29);
+        // The trailing badge's room grows with the text size, so the count
+        // gives way before the badge could be pushed out.
+        let default = row_room(390., 16., Some("LIVE"));
+        let largest = row_room(390., 30., Some("LIVE"));
+        assert!(default > 24, "{default}");
+        assert!(largest < default / 2, "{largest} vs {default}");
+        assert_eq!(worker_count(15, "Gateway", largest), None);
+        assert_eq!(
+            worker_count(15, "Gateway", default).as_deref(),
+            Some("15 workers")
+        );
+        assert!(row_room(390., 16., None) > default);
+        assert_eq!(row_room(100., 30., Some("LIVE")), 0);
         assert_eq!(characters_in(0., 15.), 0);
         assert_eq!(characters_in(100., 0.), 0);
         assert_eq!(
