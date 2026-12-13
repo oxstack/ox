@@ -52,7 +52,7 @@ pub(super) struct Overview {
     order: pure::Order,
     /// One-line hosts whose explanation is shown, by pairing.
     notes_open: HashSet<String>,
-    /// Whether the scope row's More sheet is open.
+    /// Whether the Home toolbar is expanded.
     pub(super) more_open: bool,
     /// The screen showing the host order editor (Hosts or Settings › All
     /// hosts overview), if any. Another screen shows its ordinary list.
@@ -154,7 +154,7 @@ impl Mobile {
         self.hosts.iter().filter(|host| !host.legacy).count()
     }
 
-    /// Whether Home offers the scope control: two or more paired hosts.
+    /// Whether the Hosts tab can offer the combined view.
     pub(super) fn all_hosts_offered(&self) -> bool {
         pure::scope_offered(self.overview.prefs.scope(), self.known_hosts())
     }
@@ -177,15 +177,19 @@ impl Mobile {
         pure::shows_overview(self.overview.prefs.scope(), self.known_hosts())
     }
 
+    pub(super) fn reveal_home_header(&mut self) {
+        if self.all_hosts_selected() {
+            self.overview.list.scroll_to_start();
+        } else {
+            self.scroll_home_to_start();
+        }
+    }
+
     pub(super) fn toggle_home_scene(&mut self, cx: &mut Context<Self>) {
         self.overview.prefs.toggle_scene();
         self.save_all_hosts_preferences();
         if self.overview.prefs.scene() {
-            if self.all_hosts_selected() {
-                self.overview.list.scroll_to_start();
-            } else {
-                self.scroll_home_to_start();
-            }
+            self.reveal_home_header();
         }
         cx.notify();
     }
@@ -250,7 +254,7 @@ impl Mobile {
         cx.notify();
     }
 
-    /// Read the saved host list for Home's scope control. Reads this phone's
+    /// Read the saved hosts to determine the Home view. Reads this phone's
     /// storage only.
     pub(super) fn read_overview_hosts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.overview.fixture {
@@ -757,11 +761,12 @@ impl Mobile {
         cx: &App,
     ) -> gpui::AnyElement {
         if index == 0 {
+            let tools = self.home_tools(entity, window, cx);
+            let scene = self.home_scene(entity, window, cx);
             return column()
-                .pb_2()
-                .children(self.home_scene(entity, window, cx))
-                .child(self.host_bar(entity, window, cx))
-                .children(self.home_actions(entity, window, cx))
+                .when(tools.is_some() || scene.is_some(), |header| header.pb_2())
+                .children(scene)
+                .children(tools)
                 .into_any_element();
         }
         let Some(built) = &self.overview.built else {
@@ -786,110 +791,42 @@ impl Mobile {
                     palette,
                 ))
                 .into_any_element(),
-            Row::Host {
-                host,
-                status,
-                left_out,
-            } => self.overview_header(&hosts[*host], status, left_out.as_deref(), entity, window, cx),
-            Row::Line {
-                host,
-                status,
-                left_out,
-                note,
-                action,
-            } => self.overview_line(
-                &hosts[*host],
-                status,
-                left_out.as_deref(),
-                note.as_deref(),
-                *action,
-                entity,
-                window,
-                cx,
-            ),
+            Row::Host { host, status, counts } | Row::Line { host, status, counts, .. } => {
+                let line = if let Row::Line { action, note, .. } = row {
+                    Some((*action, note.as_deref()))
+                } else {
+                    None
+                };
+                self.overview_header(&hosts[*host], status, *counts, line, entity, window, cx)
+            }
             Row::Thread(row) => self.overview_thread(row, hosts, entity, window, cx),
         }
     }
 
-    /// A host's card header: its name and connection, and what the overview
-    /// left out. It opens that host's own Home.
+    /// One header for cards and quiet hosts. Keep the workers disclosure a
+    /// sibling of the host link, so tapping it never changes the active host.
+    #[allow(clippy::too_many_arguments)]
     fn overview_header(
         &self,
         host: &HostInput,
         status: &str,
-        left_out: Option<&str>,
+        counts: pure::Counts,
+        standalone: Option<(pure::LineAction, Option<&str>)>,
         entity: &Entity<Self>,
         window: &Window,
         cx: &App,
     ) -> gpui::AnyElement {
-        let palette = Palette::get(cx);
-        let pairing = host.pairing.clone();
-        let busy = self.busy;
-        segment(
-            palette,
-            Edges {
-                top: true,
-                bottom: false,
-            },
-            palette.line,
-        )
-        .child(
-            div()
-                .id(gpui::ElementId::from(gpui::SharedString::from(format!(
-                    "all-hosts-host:{pairing}"
-                ))))
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_x(px(8.))
-                .min_h(px(arcade::TOUCH_TARGET))
-                .px(px(12.))
-                .py(px(4.))
-                .min_w_0()
-                .active(move |style| style.bg(rgb(arcade::pressed_card_bg(palette))))
-                .aria_label(pure::host_accessibility(
-                    &host.name,
-                    status,
-                    left_out,
-                    pure::LineAction::OpenHome,
-                    false,
-                ))
-                .on_click(window.listener_for(entity, move |app, _, window, cx| {
-                    if !busy {
-                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                        app.open_host_home(pairing.clone(), window, cx);
-                    }
-                }))
-                .child(host_name(&host.name, palette, cx))
-                .child(small(status.to_owned(), palette))
-                .child(
-                    small(pure::header_trailing(left_out), palette)
-                        .ml_auto()
-                        .font_family(cx.theme().mono_font_family.clone()),
-                ),
-        )
-        .into_any_element()
-    }
-
-    /// A host with nothing listed, on one line. An old host's explanation
-    /// opens in place under it; nothing else moves.
-    #[allow(clippy::too_many_arguments)]
-    fn overview_line(
-        &self,
-        host: &HostInput,
-        status: &str,
-        left_out: Option<&str>,
-        text: Option<&str>,
-        action: pure::LineAction,
-        entity: &Entity<Self>,
-        window: &Window,
-        cx: &App,
-    ) -> gpui::AnyElement {
+        let (action, text) = standalone.unwrap_or((pure::LineAction::OpenHome, None));
+        let older = pure::left_out(counts.older, 0);
+        let left_out = older.as_deref();
         let palette = Palette::get(cx);
         let pairing = host.pairing.clone();
         let open = self.overview.notes_open.contains(&pairing);
         let busy = self.busy;
         let trailing = match action {
+            // A standalone chevron beside the workers arrow looks like
+            // another disclosure and can wrap onto an empty line.
+            pure::LineAction::OpenHome if counts.other_workers > 0 => older.clone(),
             pure::LineAction::OpenHome => Some(pure::header_trailing(left_out)),
             pure::LineAction::ToggleNote => {
                 let chevron = crate::session_tree::chevron(open);
@@ -905,6 +842,7 @@ impl Mobile {
                 "all-hosts-line:{pairing}"
             ))))
             .flex()
+            .flex_1()
             .flex_wrap()
             .items_center()
             .gap_x(px(8.))
@@ -944,10 +882,51 @@ impl Mobile {
                     .ml_auto()
                     .font_family(cx.theme().mono_font_family.clone())
             }));
+        let workers = pure::left_out(0, counts.other_workers).map(|label| {
+            let pairing = host.pairing.clone();
+            let revealed = self.overview.order.shows_other_workers(&pairing);
+            let chevron = crate::session_tree::chevron(revealed);
+            let verb = if revealed { "Hide" } else { "Show" };
+            div()
+                .id(gpui::SharedString::from(format!(
+                    "all-hosts-other-workers:{pairing}"
+                )))
+                .flex()
+                .items_center()
+                .justify_center()
+                .min_h(px(arcade::TOUCH_TARGET))
+                .min_w(px(arcade::TOUCH_TARGET))
+                .px(px(10.))
+                .text_xs()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.accent))
+                .active(move |style| style.bg(rgb(arcade::pressed_card_bg(palette))))
+                .aria_label(format!("{verb} {label} on {}", host.name))
+                .on_click(window.listener_for(entity, move |app, _, _, cx| {
+                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                    app.overview.order.toggle_other_workers(&pairing);
+                    app.overview.revision += 1;
+                    cx.notify();
+                }))
+                .child(format!("{label} {chevron}"))
+        });
+        let bar = div().flex().items_center().child(line).children(workers);
+        if standalone.is_none() {
+            return segment(
+                palette,
+                Edges {
+                    top: true,
+                    bottom: false,
+                },
+                palette.line,
+            )
+            .child(bar)
+            .into_any_element();
+        }
         column()
             .gap(px(0.))
             .pb(px(4.))
-            .child(line)
+            .child(bar)
             .when_some(text.filter(|_| open), |column, text| {
                 column.child(note(text.to_owned(), palette).px(px(12.)).pb(px(8.)))
             })
@@ -982,25 +961,37 @@ impl Mobile {
             recent.id
         );
         let badge = catalog::status_badge(row.status);
-        let detail = row.band.then(|| {
-            let projects: &[Project] = if self.pairing.as_deref() == Some(host.pairing.as_str()) {
-                self.defined()
-            } else {
-                self.overview
-                    .feeds
-                    .get(&host.pairing)
-                    .map_or(&[] as &[Project], |feed| feed.projects.as_slice())
-            };
-            let folder = defined::compact_path(&recent.scope.project);
-            let place = defined::owner_name(projects, &recent.scope.project)
-                .map_or(folder.clone(), |name| format!("{name} · {folder}"));
-            pure::band_detail(
-                &host.name,
-                row.lead.as_deref(),
-                row.parent_label.as_deref(),
-                &place,
-            )
-        });
+        let detail = if !row.band && row.depth == 0 && recent.role.is_subordinate() {
+            let parent = row
+                .parent_label
+                .clone()
+                .unwrap_or_else(|| defined::compact_path(&recent.scope.project));
+            Some(match recent.role.eyebrow() {
+                Some(role) => format!("{role} · {parent}"),
+                None => parent,
+            })
+        } else {
+            row.band.then(|| {
+                let projects: &[Project] = if self.pairing.as_deref() == Some(host.pairing.as_str())
+                {
+                    self.defined()
+                } else {
+                    self.overview
+                        .feeds
+                        .get(&host.pairing)
+                        .map_or(&[] as &[Project], |feed| feed.projects.as_slice())
+                };
+                let folder = defined::compact_path(&recent.scope.project);
+                let place = defined::owner_name(projects, &recent.scope.project)
+                    .map_or(folder.clone(), |name| format!("{name} · {folder}"));
+                pure::band_detail(
+                    &host.name,
+                    row.lead.as_deref(),
+                    row.parent_label.as_deref(),
+                    &place,
+                )
+            })
+        };
         // The worker toggle keeps its own 44pt target even when there is
         // only room for a count and a chevron.
         let disclosure = (row.workers > 0).then(|| {
@@ -1082,7 +1073,7 @@ impl Mobile {
             .when(row.nested, |open| {
                 open.pl(px(12. + 16. * row.depth.min(4) as f32))
             })
-            .when(row.band, |open| open.py(px(6.)))
+            .when(detail.is_some(), |open| open.py(px(6.)))
             .min_w_0()
             .active(move |style| style.bg(rgb(arcade::pressed_card_bg(palette))))
             .aria_label(pure::thread_accessibility(
@@ -1327,14 +1318,10 @@ impl Mobile {
         }
     }
 
-    /// The paired hosts changed: an editor with fewer than two hosts to
-    /// order, or a More sheet without the scope control, closes.
+    /// A host order editor needs at least two hosts.
     pub(super) fn settle_host_list_extras(&mut self) {
         if self.openable_hosts() < 2 {
             self.overview.reorder = None;
-        }
-        if !self.all_hosts_offered() {
-            self.overview.more_open = false;
         }
     }
 
@@ -1627,7 +1614,7 @@ impl Mobile {
     /// The simulator's All hosts Home across five paired hosts in a saved
     /// order: a waiting lead and a waiting worker in the band, n0rpan's card
     /// (a live lead with workers, and the waiting worker's lead), an
-    /// outdated, an offline and a quiet host on one line each, and the
+    /// outdated, an offline and a worker-only host on one line each, and the
     /// current host's card last.
     #[cfg(any(all(target_os = "ios", target_abi = "sim"), debug_assertions))]
     #[cfg_attr(not(all(target_os = "ios", target_abi = "sim")), allow(dead_code))]
@@ -1703,6 +1690,10 @@ impl Mobile {
                 ),
                 worker("n0rpan-w1", "n0rpan-live", "running"),
                 worker("n0rpan-w2", "n0rpan-live", "idle"),
+                SessionView {
+                    title: "Check streaming on iPhone".into(),
+                    ..worker("n0rpan-other", "missing-lead", "running")
+                },
                 view(
                     "n0rpan-review",
                     "Review the gateway patch",
@@ -1734,9 +1725,33 @@ impl Mobile {
                 ),
             )],
         );
-        let mut quiet = pure::HostSessions::default();
-        quiet.apply(LiveCatalogEvent::Reset);
-        quiet.settle();
+        let mut air = pure::HostSessions::default();
+        air.apply(LiveCatalogEvent::Reset);
+        air.apply(LiveCatalogEvent::Replace(
+            scope("/srv/work"),
+            vec![
+                SessionView {
+                    detail: pure::linked_fixture(
+                        "n0rpan",
+                        &scope("/work/ox"),
+                        &scope("/srv/work").route,
+                        42,
+                    ),
+                    ..view("release", "Check the build artifacts", "idle", secs - 900)
+                },
+                SessionView {
+                    detail: pure::linked_fixture(
+                        "n0rpan",
+                        &scope("/work/ox"),
+                        &scope("/srv/work").route,
+                        43,
+                    ),
+                    ..view("test", "Run the mobile test suite", "running", secs - 60)
+                },
+                view("older", "Previous release", "idle", secs - 3 * 86_400),
+            ],
+        ));
+        air.settle();
         let feed = |connection, sessions| Feed {
             connection: Some(connection),
             sessions,
@@ -1762,7 +1777,7 @@ impl Mobile {
                 },
             ),
             ("fixture-yoga".to_owned(), feed(Connection::Offline, yoga)),
-            ("fixture-quiet".to_owned(), feed(Connection::Online, quiet)),
+            ("fixture-air".to_owned(), feed(Connection::Online, air)),
         ]);
         self.overview.revision += 1;
         cx.notify();
@@ -1774,6 +1789,7 @@ impl Mobile {
             project: "/srv/gateway".into(),
             route: ox_desk_core::runtime::Route::CODEX_SUBSCRIPTION,
         };
+        self.overview.order.toggle_other_workers("fixture-n0rpan");
         self.overview
             .order
             .toggle_workers("fixture-n0rpan", (scope, "n0rpan-live".into()));
@@ -1797,12 +1813,12 @@ impl Mobile {
             host("fixture-n0rpan", "n0rpan"),
             host("fixture-j2", "J2GDHHGP9T"),
             host("fixture-yoga", "Yoga"),
-            host("fixture-quiet", "Quiet"),
+            host("fixture-air", "Air"),
         ];
         self.overview.fixture = true;
         self.overview.hosts_known = true;
         self.overview.prefs = Preferences::parse(
-            r#"{"order":["fixture-n0rpan","fixture-j2","fixture-yoga","fixture-quiet","fixture-studio"]}"#,
+            r#"{"order":["fixture-n0rpan","fixture-j2","fixture-yoga","fixture-air","fixture-studio"]}"#,
         );
     }
 }

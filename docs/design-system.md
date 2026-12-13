@@ -147,13 +147,13 @@ Use one native proportional family for headings, labels, timestamps and conversa
 
 A conversation opens at its newest message. Earlier history loads by itself when the reader scrolls within about a screen of the top, one page per request, without moving the message being read. Load more without scrolling only to fill a screen that the first page leaves short. Show nothing at the top, apart from a small floating pill while a page loads or a compact retry if it failed. Desktop and Mobile share this behavior. [Paging rules](../app/ox-desk-core/src/transcript/older.rs)
 
-Home starts compact. The little ox opens Pocket Arcade. **Scene +** expands a pixel scene on this device and **Scene −** hides it. Mobile scrolls it with the list. The sky reflects local time when painted. Catch the star five times for a visitor and tap again to replay. The scene schedules no frames, network requests or timers. Only the visibility preference persists.
+Home starts compact. On Mobile, three quick taps on the OX mark reveal the game mascot and pixel scene. **Hide** tucks them away. The scene scrolls with the list. On Desktop, **Scene +** and **Scene −** change the scene visibility. The little ox opens Pocket Arcade. The sky reflects local time when painted. Catch the star five times for a visitor and tap again to replay. The scene schedules no frames, network requests or timers. Only the visibility preference persists.
 
 The marquee, host selection and small activity sprites carry the cabinet finish through shared semantic tokens. Games remain Easter eggs. Honor house Dark/Light, live Omarchy System colors and native phone appearance/motion. Keep platform code in charge of clipboard, IME, accessibility and real window/phone navigation. [Paired workbench plan and mockups](design/desktop/arcade-redesign.md)
 
 ### All hosts overview
 
-Home on Mobile and the Desktop sidebar offer a two-option scope control: the selected host, which shows Home exactly as described above, and **All hosts**. All hosts shows a strict overview across the paired hosts, in three bands:
+The Mobile **Hosts** tab and the Desktop sidebar let you view a single host or **All hosts**. All hosts shows a strict overview across the paired hosts, in three bands:
 
 1. **NEEDS YOU:** every thread waiting on an approval or a question, from any host, in one band at the top. Each waiting conversation counts once, including when its family is expanded.
 2. Per host, **LIVE:** threads running now.
@@ -161,11 +161,11 @@ Home on Mobile and the Desktop sidebar offer a two-option scope control: the sel
 
 Older threads stay out. The Mobile host header opens that host’s Home and shows how many threads it left out. Desktop links to the host’s full activity at the end of its group. A host with nothing to show takes one line. Offline hosts stay listed with the age of their saved data. Rows keep their place while sessions update and move only when their state changes.
 
-Switch to a host for its project list. Both scopes keep **New thread**, **New thread with…**, **New project** and **Routines** available when supported. The selected host owns these actions even when another host has the first waiting thread. Desktop names the destination above New thread. Mobile pins **New thread** and **New thread with…** together below a shared **Start on** label. The **Hosts** tab chooses the destination. **All hosts** and **This host** filter Home without switching hosts.
+Switch to a host for its project list. Both scopes keep **New thread**, **New thread with…**, **New project** and **Routines** available when supported. The selected host owns these actions even when another host has the first waiting thread. Desktop names the destination above New thread. Mobile groups **New thread** with its route arrow and **New project** below a shared **Start on** label. **More** holds Routines. **Hosts** chooses the destination. Its **All hosts** option preserves that destination.
 
 Both platforms keep workers under their lead. On Mobile, tap the worker count to open the family in place. A waiting worker also gets a direct shortcut in **NEEDS YOU** that names its parent. Opening the family keeps that shortcut available. When the lead itself is in the band, its expanded rows replace any separate shortcuts for those children. [Mobile overview](../app/ox-mobile/DESIGN.md#all-hosts-scope-on-home)
 
-The scope choice and its three options (which hosts are included, the idle window and the idle rows per host) are device-local settings in the `WORKSPACE` group. By default every paired host is included. The [hierarchy rules](#leads-and-workers-in-session-lists) apply. In this overview, a worker whose lead is unavailable is listed only when it needs approval and is otherwise counted on its host. Every platform selects the rows with `ox_desk_core::overview`. [Selection rules](../app/ox-desk-core/src/overview.rs)
+The scope choice and its three options (which hosts are included, the idle window and the idle rows per host) are device-local settings in the `WORKSPACE` group. By default every paired host is included. The [hierarchy rules](#leads-and-workers-in-session-lists) apply. A worker without a local lead appears in NEEDS YOU if waiting. Otherwise it counts toward its host’s other workers. On Mobile, tap that count to reveal their transcripts in place. Every platform selects the rows with `ox_desk_core::overview`. [Selection rules](../app/ox-desk-core/src/overview.rs)
 
 The operator can order their hosts. The order is device-local, and every list of paired hosts on a device follows it: the overview's groups and band, the host list, the host picker and Settings. Hosts the saved order does not name, such as one paired since, follow the named ones in the order the list used before any was chosen, and which host is current never changes it. The rule is implemented once, in `ox_desk_core::overview::order`. [Order rules](../app/ox-desk-core/src/overview/order.rs)
 

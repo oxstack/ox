@@ -92,6 +92,7 @@ pub(crate) fn cell_px(viewport_width: f32) -> f32 {
 
 /// Secret Home-header marquee easter egg:
 /// - Any tap triggers a crisp 1-second pixel shimmer.
+/// - 3 taps reveal the hidden Home scene.
 /// - 5 taps within 3 seconds unlocks the Pocket Cabinet directly even when idle.
 #[derive(Default)]
 #[allow(dead_code)]
@@ -125,6 +126,11 @@ impl MarqueeEasterEgg {
             return true;
         }
         false
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn reveals_scene(&self) -> bool {
+        self.taps == 3
     }
 
     #[allow(dead_code)]
@@ -748,6 +754,7 @@ mod tests {
         let t0 = Instant::now();
         for i in 0..4 {
             assert!(!egg.tap(t0 + Duration::from_millis(i * 200)));
+            assert_eq!(egg.reveals_scene(), i == 2);
             assert!(egg.is_shimmering(t0 + Duration::from_millis(i * 200 + 100)));
         }
         assert!(egg.tap(t0 + Duration::from_millis(900)));

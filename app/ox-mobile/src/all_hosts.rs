@@ -484,6 +484,8 @@ pub(crate) struct Order {
     seen: HashMap<(String, Scope, String), u64>,
     /// Families explicitly opened on each host. Never part of saved preferences.
     expanded: HashMap<String, HashSet<(Scope, String)>>,
+    /// Host disclosures are independent of individual worker families.
+    other_workers: HashSet<String>,
 }
 
 impl Order {
@@ -507,9 +509,20 @@ impl Order {
         }
     }
 
+    pub(crate) fn toggle_other_workers(&mut self, pairing: &str) {
+        if !self.other_workers.remove(pairing) {
+            self.other_workers.insert(pairing.to_owned());
+        }
+    }
+
+    pub(crate) fn shows_other_workers(&self, pairing: &str) -> bool {
+        self.other_workers.contains(pairing)
+    }
+
     /// A host left the overview: its rows start afresh if it comes back.
     pub(crate) fn forget_host(&mut self, pairing: &str) {
         self.seen.retain(|(host, _, _), _| host != pairing);
+        self.other_workers.remove(pairing);
         self.expanded.remove(pairing);
     }
 }
@@ -577,6 +590,14 @@ pub(crate) enum LineAction {
     None,
 }
 
+/// The two counts have different targets. Older threads live on the
+/// host's Home, while other workers open in place.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Counts {
+    pub older: usize,
+    pub other_workers: usize,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Row {
     /// `NEEDS YOU · n`.
@@ -594,14 +615,14 @@ pub(crate) enum Row {
     Host {
         host: usize,
         status: String,
-        left_out: Option<String>,
+        counts: Counts,
     },
     /// A host with nothing listed (quiet, offline without saved rows, or too
     /// old to list its sessions), on one line.
     Line {
         host: usize,
         status: String,
-        left_out: Option<String>,
+        counts: Counts,
         /// Why the host lists nothing, shown when the line is tapped.
         note: Option<String>,
         action: LineAction,
@@ -617,6 +638,11 @@ impl Row {
             Self::Drafts { host, .. } => RowKey::Drafts(pairing(host)),
             Self::Empty => RowKey::Empty,
             Self::Host { host, .. } => RowKey::Host(pairing(host)),
+            // An otherwise empty host turns into a card when revealed.
+            // Keep the header anchored while its worker rows come and go.
+            Self::Line { host, counts, .. } if counts.other_workers > 0 => {
+                RowKey::Host(pairing(host))
+            }
             Self::Line { host, .. } => RowKey::Line(pairing(host)),
             Self::Thread(row) if row.nested => RowKey::Child(
                 pairing(&row.host),
@@ -1002,8 +1028,23 @@ pub(crate) fn build(
     }
     let mut all: Vec<Vec<Option<Item>>> = Vec::with_capacity(hosts.len());
     let mut inputs = Vec::with_capacity(hosts.len());
+    let mut workers = Vec::with_capacity(hosts.len());
     for (index, host) in hosts.iter().enumerate() {
         let items = items(index, host, order);
+        // Use the same tree, identities and statuses that produced the
+        // count. Waiting shortcuts already appear in NEEDS YOU. Live
+        // families keep their first-seen order, then newest history first.
+        let mut revealed = Vec::new();
+        if order.shows_other_workers(&host.pairing) {
+            revealed.extend(items.iter().enumerate().filter_map(|(key, item)| {
+                (item.detached && item.state != State::NeedsYou).then_some(key)
+            }));
+            revealed.sort_by_key(|&key| {
+                let item = &items[key];
+                (item.state == State::Idle).then_some(std::cmp::Reverse(item.updated_at))
+            });
+        }
+        workers.push(revealed);
         inputs.push(overview::Host {
             host: index,
             online: host.connection == Connection::Online,
@@ -1066,10 +1107,13 @@ pub(crate) fn build(
             .saved_at
             .map(|saved_at| now_ms.saturating_sub(saved_at) / 1000);
         let status = host_status(host.connection, host.latency_ms, saved_age, host.counts);
-        let left_out = left_out(group.older, group.other_workers);
-        let mut threads: Vec<Row> = group
-            .live
+        let counts = Counts {
+            older: group.older,
+            other_workers: group.other_workers,
+        };
+        let mut threads: Vec<Row> = workers[group.host]
             .iter()
+            .chain(&group.live)
             .chain(&group.recent)
             .flat_map(|key| take(group.host, *key, false))
             .collect();
@@ -1077,7 +1121,7 @@ pub(crate) fn build(
             rows.push(Row::Line {
                 host: group.host,
                 status,
-                left_out,
+                counts,
                 action: line_action(host.connection, host.note.is_some()),
                 note: host.note.clone(),
             });
@@ -1091,11 +1135,33 @@ pub(crate) fn build(
         rows.push(Row::Host {
             host: group.host,
             status,
-            left_out,
+            counts,
         });
         rows.extend(threads);
     }
     rows
+}
+
+/// The same linked origin goes through the catalog decoder in the
+/// simulator and for every live/saved harness combination in tests.
+#[cfg(any(test, debug_assertions, all(target_os = "ios", target_abi = "sim")))]
+pub(crate) fn linked_fixture(
+    host: &str,
+    parent_scope: &Scope,
+    route: &ox_desk_core::runtime::Route,
+    job: u64,
+) -> Value {
+    let parent = serde_json::json!({
+        "scope": parent_scope, "project": parent_scope.project,
+        "session": "lead", "runtime": parent_scope.route.runtime
+    });
+    serde_json::json!({"origin": {
+        "linked": {"host": host, "device": "phone", "request_id": format!("job-{job}"),
+            "parent": parent, "verified_level": "write", "link_ceiling": "write"},
+        "relation": "worker", "parent": parent, "launch": "fixture", "by_operator": false,
+        "runtime": route.runtime, "route": route, "mode": "session", "job_id": job,
+        "requested": "write", "ceiling": "write"
+    }})
 }
 
 #[cfg(test)]
@@ -1163,8 +1229,8 @@ mod tests {
     /// header, `=` one-line host, `[...]` what was left out, and
     /// `host/id@depth` threads.
     fn shape(hosts: &[HostInput], rows: &[Row]) -> Vec<String> {
-        let left = |text: &Option<String>| {
-            text.as_ref()
+        let left = |counts: &Counts| {
+            left_out(counts.older, counts.other_workers)
                 .map(|text| format!(" [{text}]"))
                 .unwrap_or_default()
         };
@@ -1178,14 +1244,14 @@ mod tests {
                 Row::Host {
                     host,
                     status,
-                    left_out,
-                } => format!("# {} {status}{}", hosts[*host].pairing, left(left_out)),
+                    counts,
+                } => format!("# {} {status}{}", hosts[*host].pairing, left(counts)),
                 Row::Line {
                     host,
                     status,
-                    left_out,
+                    counts,
                     ..
-                } => format!("= {} {status}{}", hosts[*host].pairing, left(left_out)),
+                } => format!("= {} {status}{}", hosts[*host].pairing, left(counts)),
                 Row::Thread(row) => format!(
                     "{}/{}@{}{}",
                     hosts[row.host].pairing,
@@ -1586,6 +1652,47 @@ mod tests {
                     assert!(
                         matches!(&rows[2], Row::Thread(row) if row.nested && row.recent == job)
                     );
+
+                    // A linked lead on another machine never substitutes for
+                    // the machine, checkout or harness that owns the transcript.
+                    let view = SessionView {
+                        id: job.id.clone(),
+                        title: job.title.clone(),
+                        parent: None,
+                        status: "idle".into(),
+                        updated_at: NOW,
+                        capabilities: Vec::new(),
+                        detail: linked_fixture("mini", &lead.scope, child, 42),
+                    };
+                    let linked = if live {
+                        LiveSessions::default().recent_session(&job.scope, &view, true)
+                    } else {
+                        saved_rows(&[(job.scope.clone(), view)]).pop().unwrap()
+                    };
+                    assert_eq!(linked.role, Role::Worker { job_id: Some(42) });
+                    assert_eq!(linked.live, live);
+                    let hosts = vec![
+                        host("mini", vec![lead.clone()]),
+                        host("air", vec![linked.clone()]),
+                    ];
+                    let mut linked_order = Order::default();
+                    linked_order.toggle_other_workers("air");
+                    let rows = pick(&hosts, &mut linked_order);
+                    assert_eq!(
+                        shape(&hosts, &rows),
+                        [
+                            "# mini online",
+                            "mini/lead@0",
+                            "# air online [1 other worker]",
+                            "air/child@0"
+                        ]
+                    );
+                    assert!(matches!(&rows[3], Row::Thread(row) if row.recent == linked
+                        && row.parent_label.as_deref() == Some("Lead on mini")));
+                    assert_eq!(
+                        rows[3].key(&hosts),
+                        RowKey::Thread("air".into(), linked.scope, linked.id)
+                    );
                 }
             }
         }
@@ -1655,7 +1762,64 @@ mod tests {
     }
 
     #[test]
-    fn a_detached_worker_is_listed_only_when_it_needs_you() {
+    fn other_workers_expand_on_one_host_even_without_leads_and_do_not_displace_them() {
+        let jobs = vec![
+            worker("old", None, Status::Idle, NOW - 5 * 86400),
+            worker("new", None, Status::Idle, NOW - 60),
+            worker("live", None, Status::Live, NOW - 120),
+            worker("child", Some("live"), Status::Idle, NOW),
+            worker("ask", None, Status::NeedsApproval, NOW),
+        ];
+        let mut with_lead = jobs.clone();
+        with_lead.push(recent("lead", Status::Live, NOW));
+        let hosts = vec![host("air", jobs), host("mini", with_lead)];
+        let mut order = Order::default();
+        let initial = pick(&hosts, &mut order);
+        order.toggle_other_workers("air");
+        let revealed = pick(&hosts, &mut order);
+        assert_eq!(
+            shape(&hosts, &revealed),
+            [
+                "! 2",
+                "air/ask@0 band",
+                "mini/ask@0 band",
+                "# air online [3 other workers]",
+                "air/live@0",
+                "air/new@0",
+                "air/old@0",
+                "# mini online [3 other workers]",
+                "mini/lead@0",
+            ]
+        );
+        assert_eq!(initial[3].key(&hosts), revealed[3].key(&hosts));
+        order.toggle_workers("air", (scope("/work/ox"), "live".into()));
+        order.toggle_other_workers("mini");
+        let both = pick(&hosts, &mut order);
+        assert_eq!(
+            shape(&hosts, &both),
+            [
+                "! 2",
+                "air/ask@0 band",
+                "mini/ask@0 band",
+                "# air online [3 other workers]",
+                "air/live@0",
+                "air/child@1",
+                "air/new@0",
+                "air/old@0",
+                "# mini online [3 other workers]",
+                "mini/live@0",
+                "mini/new@0",
+                "mini/old@0",
+                "mini/lead@0",
+            ]
+        );
+        order.toggle_other_workers("air");
+        order.forget_host("mini");
+        assert_eq!(pick(&hosts, &mut order), initial);
+    }
+
+    #[test]
+    fn a_collapsed_detached_worker_is_listed_only_when_it_needs_you() {
         let hosts = vec![host(
             "mini",
             vec![

@@ -74,25 +74,30 @@ a relay with a host credential, so the switch stays hidden there.
 
 The bottom bar has three tabs, **Home**, **Hosts** and **Settings**.
 
-With multiple paired hosts, choose **All hosts** to see waiting threads first,
-then live and recent work grouped by host. Choose **This host** to see
-projects and activity on the current host. Switching views keeps the same
-destination. To change it, use the **Hosts** tab.
+Open **Hosts** to choose a machine. With two or more paired hosts, choose
+**All hosts** there to see waiting threads first, then live and recent work
+grouped by host. Tap a host heading to see its projects and activity. Opening
+the combined view keeps your current machine as the destination for new work.
 
-Both views keep **New thread** and **New thread with…** together at the bottom.
-**Start on** names the host for both actions. The keyboard temporarily hides
-the buttons so you have more room for search results.
+The bar above the tabs names the destination. Tap **New thread** for the
+usual harness, the arrow beside it to choose a different harness or provider,
+or **New project** to create a project. The keyboard temporarily hides the
+bar during search. **More** in the title bar holds **Routines**, **Refresh**
+and **Paste link** when available.
 
-Tap a host's header for its projects, a thread to open it, or a worker count
-to expand the family. Waiting workers appear in **NEEDS YOU** with the name
-of their lead. **More** holds **Refresh** and, when connected, **Paste link**.
+Tap a thread to open it, or a worker count to expand the family.
+Waiting workers appear in **NEEDS YOU** with the name of their lead.
+For a worker launched from another machine, find the host running it and
+tap **other workers** beside its name. Tap the worker title to open its
+transcript. Expanding the count leaves the current host selected.
 
 To put your most-used host first, go to **Hosts** and tap **Reorder**.
 Use **Up** and **Down**, then tap **Done**. Each move saves immediately on
 this phone. New hosts follow the ones you ordered, sorted by name.
 
-Tap the ox on Home for Pocket Arcade. **Scene +** shows a star hunt above
-the list. The scene scrolls away and remembers its visibility on this phone.
+Tap the **OX** mark three times in three seconds to reveal a local-time
+sky and a star hunt. Tap the little ox for Pocket Arcade or **Hide** to
+tuck the scene away. Five quick taps on **OX** open the cabinet directly.
 
 On a host that stores projects, Home lists the projects defined on that host,
 not every folder it has seen. A project is a name, an optional GitHub
@@ -106,7 +111,7 @@ its hub or **+** beside it to start a thread using its usual folder or worktree.
   conversation there with one tap: on the host's default route for new
   threads, else on the route this phone used last. Without either, or when
   the host's default is no longer offered, the route screen asks.
-  **New thread with…** always asks first. The host must offer
+  The arrow next to **New thread** always asks first. The host must offer
   `scratch_threads`. Both use the same harness-first route selector as
   **Choose a route**, with the host's default marked **DEFAULT** and a
   **Use as default for new threads** toggle that also saves the route you
@@ -183,7 +188,7 @@ prompt on Android are system dialogs and keep the system's behaviour.
    "This pairing used Tailscale, which OX no longer uses" and a **Remove**
    button: pair it again, then remove the old row.
 3. On **Home**, tap **New thread** to start a conversation in a fresh scratch
-   folder. OX uses the host default when available, then the phone’s last route, or asks you to choose. **New thread with…** opens the route picker directly. Open a conversation or start a new one, and verify
+   folder. OX uses the host default when available, then the phone’s last route, or asks you to choose. The arrow next to **New thread** opens the route picker directly. Open a conversation or start a new one, and verify
    that the streamed transcript is also visible on desktop.
 4. Steer a running turn, stop it, and answer a host approval or question.
    If the connection drops, the app tries to reopen the session. An unstable connection can settle at **Reconnect**. Runtime errors and sign-in prompts stay visible. The store carries unconfirmed drafts over a reconnect without resending them.
