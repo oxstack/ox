@@ -6819,6 +6819,7 @@ impl Render for Mobile {
             Screen::TextSize => "Text size",
             Screen::EnterKey => "Hardware Enter key",
             Screen::AllHosts => "All hosts overview",
+            Screen::Projects if self.all_hosts_selected() => "All hosts",
             Screen::Projects => "Home",
             Screen::Project => "Project",
             Screen::NewProject => "New project",
@@ -7018,7 +7019,8 @@ impl Render for Mobile {
                 })
             });
         let back_locked = self.navigation_locked;
-        let show_header_settings = self.screen == Screen::Projects && self.client.is_none();
+        let show_header_settings =
+            self.screen == Screen::Projects && self.client.is_none() && !self.overview.fixture;
         let header = div()
             .flex()
             .min_h(px(arcade::TOUCH_TARGET))
@@ -7060,6 +7062,9 @@ impl Render for Mobile {
                 header.child(
                     div()
                         .id("home-arcade-marquee")
+                        .min_h(px(arcade::TOUCH_TARGET))
+                        .flex()
+                        .items_center()
                         .on_click(cx.listener(|app, _, window, cx| {
                             app.tap_home_marquee(window, cx);
                         }))
@@ -7067,6 +7072,38 @@ impl Render for Mobile {
                 )
             })
             .children(inline_title)
+            .when(
+                self.screen == Screen::Projects && !show_header_settings,
+                |header| {
+                    let expanded = self.overview.prefs.scene();
+                    header
+                        .child(
+                            button("home-pocket-game", "")
+                                .ghost()
+                                .w(px(arcade::TOUCH_TARGET))
+                                .px_0()
+                                .accessibility_label("Play Ox Jump")
+                                .child(arcade::home_scene::mascot(palette, self.overview.hunt))
+                                .on_click(cx.listener(|app, _, window, cx| {
+                                    app.open_pocket_cabinet(
+                                        ox_desk_core::pocket_arcade::CartridgeGame::OxJump,
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(
+                            button("home-scene", if expanded { "Scene −" } else { "Scene +" })
+                                .ghost()
+                                .accessibility_label(if expanded {
+                                    "Hide the arcade scene"
+                                } else {
+                                    "Show the arcade scene"
+                                })
+                                .on_click(cx.listener(|app, _, _, cx| app.toggle_home_scene(cx))),
+                        )
+                },
+            )
             .children(conversation_state)
             .children(terminal_controls)
             .when(show_header_settings, |header| {

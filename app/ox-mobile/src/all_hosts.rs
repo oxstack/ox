@@ -40,6 +40,7 @@ pub(crate) enum ScopeChoice {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Preferences {
     scope: ScopeChoice,
+    scene: bool,
     limits: Limits,
     /// Pairings left out of the overview. Storing the exclusions means a
     /// newly paired host is included.
@@ -55,12 +56,14 @@ pub(crate) struct Preferences {
 impl PartialEq for Preferences {
     fn eq(&self, other: &Self) -> bool {
         self.scope == other.scope
+            && self.scene == other.scene
             && self.limits == other.limits
             && self.excluded == other.excluded
             && self.extra == other.extra
     }
 }
 
+const SCENE: &str = "home_scene";
 const SCOPE: &str = "scope";
 const IDLE_WINDOW: &str = "idle_window_secs";
 const IDLE_ROWS: &str = "idle_rows";
@@ -74,7 +77,7 @@ impl Preferences {
             return Self::default();
         };
         let mut raw = Map::new();
-        for key in [SCOPE, IDLE_WINDOW, IDLE_ROWS, EXCLUDED] {
+        for key in [SCOPE, IDLE_WINDOW, IDLE_ROWS, EXCLUDED, SCENE] {
             if let Some(value) = map.remove(key) {
                 raw.insert(key.into(), value);
             }
@@ -97,6 +100,7 @@ impl Preferences {
         };
         Self {
             scope,
+            scene: raw.get(SCENE).and_then(Value::as_bool).unwrap_or_default(),
             limits: Limits::from_persisted(window, rows),
             excluded,
             extra: map,
@@ -123,6 +127,7 @@ impl Preferences {
                 .into(),
             ),
         );
+        put(SCENE, self.scene.into());
         put(IDLE_WINDOW, self.limits.idle_window_secs.into());
         put(IDLE_ROWS, (self.limits.idle_per_host as u64).into());
         put(
@@ -130,6 +135,15 @@ impl Preferences {
             Value::Array(self.excluded.iter().cloned().map(Value::String).collect()),
         );
         Value::Object(map).to_string()
+    }
+
+    pub(crate) fn scene(&self) -> bool {
+        self.scene
+    }
+
+    pub(crate) fn toggle_scene(&mut self) {
+        self.scene = !self.scene;
+        self.edited.insert(SCENE);
     }
 
     pub(crate) fn scope(&self) -> ScopeChoice {
@@ -1173,6 +1187,28 @@ mod tests {
         assert_eq!(left_out(0, 0), None);
         assert_eq!(left_out(4, 1).as_deref(), Some("4 older · 1 other worker"));
         assert_eq!(left_out(0, 2).as_deref(), Some("2 other workers"));
+    }
+
+    #[test]
+    fn home_scene_is_opt_in_and_preserves_other_devices_choices() {
+        let mut prefs = Preferences::parse(r#"{"scope":"all","idle_rows":7,"future":"keep"}"#);
+        assert!(!prefs.scene());
+        prefs.toggle_scene();
+        let encoded = prefs.encode();
+        let saved: Value = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(saved["idle_rows"], 7);
+        assert_eq!(saved["scope"], "all");
+        assert_eq!(saved["future"], "keep");
+        let mut restored = Preferences::parse(&encoded);
+        assert!(restored.scene());
+        restored.toggle_scene();
+        assert!(!Preferences::parse(&restored.encode()).scene());
+
+        let mut unknown = Preferences::parse(r#"{"home_scene":"seasonal"}"#);
+        assert!(!unknown.scene());
+        unknown.set_scope(ScopeChoice::All);
+        let json: Value = serde_json::from_str(&unknown.encode()).unwrap();
+        assert_eq!(json["home_scene"], "seasonal");
     }
 
     #[test]

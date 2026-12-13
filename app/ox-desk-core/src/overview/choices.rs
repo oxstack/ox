@@ -15,6 +15,8 @@ pub const LOCAL: &str = "local";
 pub struct Choices {
     /// The sidebar shows the All hosts overview instead of the active host's Home.
     pub all_hosts: bool,
+    /// Expand the optional pixel scene on Home on this device.
+    pub scene: bool,
     /// Hosts left out of the overview. A host paired later is included.
     pub excluded: BTreeSet<String>,
     pub limits: Limits,
@@ -28,6 +30,7 @@ pub struct Choices {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Changed {
     pub scope: bool,
+    pub scene: bool,
     pub excluded: bool,
     pub window: bool,
     pub rows: bool,
@@ -37,6 +40,7 @@ pub struct Changed {
 impl Changed {
     pub const ALL: Self = Self {
         scope: true,
+        scene: true,
         excluded: true,
         window: true,
         rows: true,
@@ -45,6 +49,7 @@ impl Changed {
 
     pub fn between(before: &Choices, after: &Choices) -> Self {
         Self {
+            scene: before.scene != after.scene,
             scope: before.all_hosts != after.all_hosts,
             excluded: before.excluded != after.excluded,
             window: before.limits.idle_window_secs != after.limits.idle_window_secs,
@@ -92,6 +97,7 @@ impl Choices {
         let mut seen = BTreeSet::new();
         order.retain(|host| seen.insert(host.clone()));
         Self {
+            scene: value["home_scene"].as_bool().unwrap_or_default(),
             all_hosts: value["scope"].as_str() == Some("all"),
             excluded,
             limits: Limits::from_persisted(
@@ -103,6 +109,9 @@ impl Choices {
     }
 
     fn merge_into(&self, document: &mut Map<String, Value>, changed: Changed) {
+        if changed.scene {
+            document.insert("home_scene".into(), Value::from(self.scene));
+        }
         if changed.scope {
             document.insert(
                 "scope".into(),
@@ -193,6 +202,25 @@ mod tests {
     }
 
     #[test]
+    fn scene_uses_its_own_field_even_if_the_scope_changed_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        let before = load_at(&path);
+        assert!(!before.scene);
+        let mut after = before.clone();
+        after.scene = true;
+        std::fs::write(&path, r#"{"scope":"all","future":1}"#).unwrap();
+        save_at(&path, &after, Changed::between(&before, &after)).unwrap();
+        let restored = load_at(&path);
+        assert!(restored.scene && restored.all_hosts);
+        save_at(&path, &before, Changed::between(&after, &before)).unwrap();
+        let document: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(document["home_scene"], false);
+        assert_eq!(document["scope"], "all");
+        assert_eq!(document["future"], 1);
+    }
+
+    #[test]
     fn choices_round_trip_and_keep_fields_a_newer_release_wrote() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(FILE);
@@ -203,6 +231,7 @@ mod tests {
         .unwrap();
         let saved = Choices {
             all_hosts: true,
+            scene: true,
             excluded: BTreeSet::from(["studio".to_owned(), LOCAL.to_owned()]),
             limits: Limits {
                 idle_window_secs: 7 * 24 * 3600,

@@ -4183,7 +4183,7 @@ impl Host {
         col()
             .w(px(270.))
             .gap(px(SPACE_S))
-            .children(self.defined_actions(p, px(0.), cx))
+            .children(self.browse_projects_action(p))
             .child(picker)
             .child(route)
             .into_any_element()
@@ -4649,7 +4649,7 @@ impl Host {
             // Signature header: the sky runs edge to edge, the OX mark and the borderless
             // command button sit on the keyline.
             .when(owns_top_chrome || compact, |bar| bar.child(sidebar_header))
-            .child(self.navigator_header(p, pane_ready, scratch_ready, cx))
+            .child(self.navigator_header(p, pane_ready, scratch_ready, window.viewport_size().height, cx))
             .child(
                 div().pt(px(SPACE_S)).px(gutter).child(
                     crate::platform::layout_probe::mark_element(
@@ -4669,8 +4669,9 @@ impl Host {
                     ),
                 ),
             )
+            .children(self.defined_notice(p, gutter, cx))
             .when(!overview, |sidebar| {
-                sidebar.children(self.defined_notice(p, gutter, cx)).child(
+                sidebar.child(
                     row()
                         .px(gutter)
                         .pt(px(SPACE_XS))

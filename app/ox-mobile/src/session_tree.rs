@@ -394,10 +394,20 @@ pub(crate) struct TreeRollup {
     pub(crate) latest_activity: i64,
 }
 
+/// Android's bundled fonts lack the small triangular disclosure glyphs.
+pub(crate) fn chevron(expanded: bool) -> &'static str {
+    match (cfg!(target_os = "android"), expanded) {
+        (true, true) => "v",
+        (true, false) => ">",
+        (false, true) => "▾",
+        (false, false) => "▸",
+    }
+}
+
 impl TreeRollup {
     /// Short uppercase monospaced label for the inline branch toggle bar.
     pub(crate) fn branch_label(self, expanded: bool) -> String {
-        let chevron = if expanded { "▾" } else { "▸" };
+        let chevron = chevron(expanded);
         let count = self.descendants.max(self.children);
         let noun = if count == 1 { "WORKER" } else { "WORKERS" };
         if self.waiting > 0 {
