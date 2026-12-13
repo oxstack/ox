@@ -147,7 +147,7 @@ def run(gui, codex, claude, root, failure_image=None):
                 assert not launches.exists(), "Restoring or browsing native history launched the stock Claude CLI"
                 window.press("Thread actions")  # An icon button: no visible word to OCR.
                 window.word("Generate", click=True)
-                window.word("Orchard")
+                window.control("Orchard Planning")
                 assert len(vendor.requests) == calls_before_refresh + 1, "Expected one title request"
                 window.prompt("APPROVAL from the imported relay conversation")
                 window.wait(lambda s: s["selected_requests"], "imported session approval")
@@ -158,10 +158,17 @@ def run(gui, codex, claude, root, failure_image=None):
                 window.key("ctrl+n")
                 window.wait(lambda s: s["selected_thread"] is None, "new Claude draft")
                 window.prompt("Plan the spring planting")
-                window.word("Sapling")
+                window.control("Sapling Schedule")
                 window.press("threads-recent")
+                # The two titled conversations can push the older Alpha thread
+                # below the rendered rows. Find it the same way a user would.
+                window.press("thread-search")
+                window.text("Unassigned")
                 window.press("Unassigned history")
                 window.wait(lambda s: s["project"] == str(alpha), "unassigned work restored in its folder")
+                window.press("thread-search")
+                window.key("ctrl+a")
+                window.key("BackSpace")
                 window.press(f"hub-project-{beta_id}")
                 window.press("new-session")
                 window.wait(lambda s: s["connected"] and s["project"] == str(beta)
