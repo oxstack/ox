@@ -17,7 +17,7 @@ import tempfile
 from threading import Thread
 
 from host_fixture import session_host
-from host_stock_session import PROTOCOL, Client as SessionClient, ask, assert_refuses_older, change
+from host_stock_session import PROTOCOL, Client as SessionClient, ask, assert_refuses_older, change, restore
 
 
 FIXTURES = Path(__file__).resolve().parents[1] / "ox-host/tests/fixtures"
@@ -733,27 +733,53 @@ def tail_pagination_and_resume(root, host, helper, log):
         state = snapshot(phone, route)
         timeline = state["transcripts"][session]
         assert timeline["detail"]["older"] is True, timeline["detail"]
+        assert timeline["hidden"] > 0
         initial_users = texts(timeline, "user")
         assert "Turn 3 question" in initial_users and "Turn 0 question" not in initial_users, initial_users
 
-        # Page backward until the beginning of the conversation, verifying Change::Earlier.
+        # Retain the items across pages, as a replica does. It reads items
+        # already on the host before asking Antigravity to read older records.
         saw_earlier = False
-        for step in range(4):
-            phone.act(route, f"older-{step}", {"load_older": session})
-            response(phone, f"older-{step}", {"ack"})
+        for step in range(len(records)):
+            hidden = timeline.get("hidden", 0)
+            key = f"older-{step}"
+            if hidden:
+                first = timeline["items"][0]
+                action = {"read_items": [session, [first["turn"], first["id"]]]}
+                update_kind = "older"
+            elif timeline["detail"]["older"]:
+                action = {"load_older": session}
+                update_kind = "earlier"
+            else:
+                break
+            phone.act(route, key, action)
+            # A host page is sent before the acknowledgement. A journal read
+            # completes asynchronously after the acknowledgement.
+            if update_kind == "earlier":
+                response(phone, key, {"ack"})
             delta = phone.until(lambda f: any(
-                c.get("kind") == "earlier" and c.get("thread") == session
+                c.get("kind") == update_kind and c.get("thread") == session
                 for c in f.get("changes", [])
             ))
             assert not any(c.get("kind") == "transcript" for c in delta.get("changes", [])), delta
-            saw_earlier = True
-            state = snapshot(phone, route)
-            if not state["transcripts"][session]["detail"]["older"]:
-                break
+            update = change(delta, update_kind)
+            for item in update["items"]:
+                restore(item)
+            timeline["items"][:0] = update["items"]
+            if update_kind == "older":
+                timeline["hidden"] = update.get("hidden", 0)
+                assert timeline["hidden"] + len(update["items"]) == hidden, update
+                response(phone, key, {"ack"})
+            else:
+                detail = timeline_detail(delta, session)
+                if detail is not None:
+                    timeline["detail"] = detail
+                saw_earlier = True
         assert saw_earlier
-        full = state["transcripts"][session]
-        assert full["detail"]["older"] is False, full["detail"]
-        assert texts(full, "user") == [f"Turn {i} question" for i in range(4)], texts(full, "user")
+        assert timeline.get("hidden", 0) == 0
+        assert timeline["detail"]["older"] is False, timeline["detail"]
+        assert texts(timeline, "user") == [f"Turn {i} question" for i in range(4)], texts(timeline, "user")
+        assert texts(timeline, "assistant") == [f"Turn {i} answer {padding}" for i in range(4)]
 
         # Live follow-up prompt still works cleanly after session/resume.
         phone.act(route, "follow-up", {"send_text": [session, "Start with system prompt"]})

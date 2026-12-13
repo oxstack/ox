@@ -168,12 +168,16 @@ pub fn page_before(
 
 /// Use the in-memory payload size as a cheap estimate before copying or
 /// serializing it. Strings contribute their length without scanning their
-/// contents. Always keep one whole item so even an oversized row is reachable.
+/// contents. Keep an oversized newest row whole and leave room for nearby
+/// small items, such as the question immediately before a long reply.
 fn page_start(items: &[TimelineItem], mut budget: usize) -> usize {
     let Some((newest, earlier)) = items.split_last() else {
         return 0;
     };
-    budget = budget.saturating_sub(item_size(newest));
+    let newest_size = item_size(newest);
+    if newest_size <= budget {
+        budget -= newest_size;
+    }
     let mut start = earlier.len();
     for item in earlier.iter().rev().take(TAIL_ITEMS - 1) {
         let size = item_size(item);
@@ -322,22 +326,24 @@ mod tests {
 
     #[test]
     fn an_oversized_item_is_included_at_the_end_of_each_page() {
-        let item = |id: &str| TimelineItem {
+        let item = |id: &str, text: String| TimelineItem {
             turn: "turn".into(),
             id: id.into(),
             role: "assistant".into(),
-            text: "x".repeat(OLDER_PAGE_BYTES + 1),
+            text,
             revision: 1,
             detail: Value::Null,
         };
+        let context = item("prompt", "The question before the long reply".into());
+        let long = || "x".repeat(OLDER_PAGE_BYTES + 1);
         let timeline = Timeline {
-            items: vec![item("old"), item("new")],
+            items: vec![item("old", long()), context, item("new", long())],
             ..Default::default()
         };
         let recent = tail(&timeline);
         assert_eq!(recent.items.as_slice(), &timeline.items[1..]);
         assert_eq!(recent.hidden, 1);
-        let (older, hidden) = page_before(&timeline, "turn", "new").unwrap();
+        let (older, hidden) = page_before(&timeline, "turn", "prompt").unwrap();
         assert_eq!(older.as_slice(), &timeline.items[..1]);
         assert_eq!(hidden, 0);
     }
