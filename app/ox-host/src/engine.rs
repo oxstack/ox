@@ -13192,11 +13192,11 @@ for line in sys.stdin:
                     ..Default::default()
                 })
                 .unwrap();
+            // The settings request has a 15 s deadline. Keep Python startup
+            // out of this fixed reply on cold Intel runners (#694).
             crate::executable::write(
                 &ox_stub,
-                &format!(
-                    "#!/usr/bin/env python3\nimport sys\nsys.stdin.read()\nprint({empty_snapshot:?})\n"
-                ),
+                &format!("#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{empty_snapshot}'\n"),
             );
             let mut agy_store = Store::open_antigravity(
                 Profile {
