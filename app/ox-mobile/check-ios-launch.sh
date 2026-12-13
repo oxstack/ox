@@ -137,7 +137,7 @@ collect_crash_reports() {
   local mode="$1" report _attempt
   # ReportCrash can take several seconds to write the report.
   for _attempt in {1..20}; do
-    find "$reports" -maxdepth 1 -name 'OXGPUIProbe*' -newer "$started_at" 2>/dev/null | grep -q . && break
+    find "$reports" -maxdepth 1 -name 'OXGPUIProbe*' -newer "$started_at" 2>/dev/null | grep . >/dev/null && break
     sleep 1
   done
   while IFS= read -r report; do
@@ -176,6 +176,7 @@ if [[ -n "${3:-}" ]]; then
   # Stop the previous launch-check app (`stack-stress`) before starting the
   # disposable host so it does not compete for CPU/I/O during host startup.
   "${simctl[@]}" terminate "$device" "$bundle" >/dev/null 2>&1 || true
+  python3 -m unittest discover -s "$(dirname "$0")/tests" -p test_preview_png.py
   if ! python3 "$(dirname "$0")/tests/fixtures/paired_terminal.py" "$3" "$artifacts/paired-terminal" \
     --device "$device" --device-set "$device_set" --bundle "$bundle"; then
     collect_crash_reports paired-terminal

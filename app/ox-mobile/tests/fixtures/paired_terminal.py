@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 
 import preview_png
@@ -222,7 +223,9 @@ def check_preview(args, artifacts, root, env, state, origin, port, container=Non
     try:
         screen.checkpoint("preview image")
         assert configured(), "Enable did not persist on the paired host"
-        wait(lambda: preview_png.visible(screen), seconds=60)
+        seconds = 60
+        deadline = time.monotonic() + seconds
+        wait(lambda: preview_png.visible(screen, deadline), seconds=seconds)
         screen.input(0)  # Now open Settings and tap the host switch off.
         screen.checkpoint("preview disabled")
         assert not configured(), "Settings Off did not persist on the paired host"
