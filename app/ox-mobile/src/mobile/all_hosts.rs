@@ -47,6 +47,7 @@ const RECONNECT: Duration = Duration::from_secs(5);
 
 pub(super) struct Overview {
     pub(super) prefs: Preferences,
+    pub(super) hunt: ox_desk_core::home_scene::Hunt,
     feeds: HashMap<String, Feed>,
     order: pure::Order,
     /// One-line hosts whose explanation is shown, by pairing.
@@ -69,13 +70,14 @@ pub(super) struct Overview {
     /// host's Home that would be replaced a moment later.
     hosts_known: bool,
     /// The simulator fixture: nothing is read or watched.
-    fixture: bool,
+    pub(super) fixture: bool,
 }
 
 impl Default for Overview {
     fn default() -> Self {
         Self {
             prefs: preferences::load_all_hosts(),
+            hunt: Default::default(),
             feeds: HashMap::new(),
             order: pure::Order::default(),
             notes_open: HashSet::new(),
@@ -173,6 +175,50 @@ impl Mobile {
     /// Whether Home shows the All hosts overview instead of the host's Home.
     pub(super) fn all_hosts_selected(&self) -> bool {
         pure::shows_overview(self.overview.prefs.scope(), self.known_hosts())
+    }
+
+    pub(super) fn toggle_home_scene(&mut self, cx: &mut Context<Self>) {
+        self.overview.prefs.toggle_scene();
+        self.save_all_hosts_preferences();
+        if self.overview.prefs.scene() {
+            if self.all_hosts_selected() {
+                self.overview.list.scroll_to_start();
+            } else {
+                self.scroll_home_to_start();
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn home_scene(
+        &self,
+        entity: &Entity<Self>,
+        window: &Window,
+        cx: &App,
+    ) -> Option<gpui::Div> {
+        if !self.overview.prefs.scene() {
+            return None;
+        }
+        let view = entity.downgrade();
+        Some(
+            arcade::home_scene::postcard(
+                Palette::get(cx),
+                self.overview.hunt,
+                move |zone, _, cx| {
+                    let _ = view.update(cx, |app, cx| {
+                        if app.overview.hunt.tap(zone) {
+                            arcade::haptics::trigger(if app.overview.hunt.target().is_none() {
+                                arcade::haptics::Haptic::Success
+                            } else {
+                                arcade::haptics::Haptic::Light
+                            });
+                            cx.notify();
+                        }
+                    });
+                },
+            )
+            .h((window.viewport_size().width * 0.34).clamp(px(92.), px(140.))),
+        )
     }
 
     fn save_all_hosts_preferences(&mut self) {
@@ -698,18 +744,30 @@ impl Mobile {
                 button("all-hosts-new-thread", format!("New thread · {name}")),
                 palette,
             )
-            .w_full()
+            .flex_1()
+            .min_w_0()
             .disabled(self.busy)
             .accessibility_label(format!("Start a new thread on {name}"))
             .on_click(window.listener_for(&entity, |app, _, window, cx| {
                 app.start_new_thread(false, window, cx)
             }))
         });
-        column()
-            .min_h_0()
-            .flex_1()
-            .child(list)
-            .children(new_thread.map(|button| div().pt_2().child(button)))
+        column().min_h_0().flex_1().child(list).child(
+            div()
+                .pt_2()
+                .flex()
+                .gap_2()
+                .items_center()
+                .children(new_thread)
+                .child(
+                    button("start-host", "Hosts")
+                        .disabled(!self.can_open_hosts())
+                        .accessibility_label("Choose the host for new threads and projects")
+                        .on_click(window.listener_for(&entity, |app, _, window, cx| {
+                            app.open_hosts(window, cx)
+                        })),
+                ),
+        )
     }
 
     fn overview_row(
@@ -720,7 +778,12 @@ impl Mobile {
         cx: &App,
     ) -> gpui::AnyElement {
         if index == 0 {
-            return self.host_bar(entity, window, cx).pb_2().into_any_element();
+            return column()
+                .pb_2()
+                .children(self.home_scene(entity, window, cx))
+                .child(self.host_bar(entity, window, cx))
+                .children(self.home_actions(entity, window, cx, true))
+                .into_any_element();
         }
         let Some(built) = &self.overview.built else {
             return div().into_any_element();
@@ -850,7 +913,7 @@ impl Mobile {
         let trailing = match action {
             pure::LineAction::OpenHome => Some(pure::header_trailing(left_out)),
             pure::LineAction::ToggleNote => {
-                let chevron = if open { "▾" } else { "▸" };
+                let chevron = crate::session_tree::chevron(open);
                 Some(match left_out {
                     Some(text) => format!("{text} {chevron}"),
                     None => chevron.to_owned(),
@@ -932,7 +995,8 @@ impl Mobile {
         // Two hosts can list the same scope and session id: every id names
         // the host.
         let thread_key = format!(
-            "{}:{}:{}:{}",
+            "{}:{}:{}:{}:{}",
+            if row.nested { "child" } else { "session" },
             host.pairing,
             recent.scope.route.label(),
             recent.scope.project.display(),
@@ -958,23 +1022,47 @@ impl Mobile {
                 &place,
             )
         });
-        // The host's card leaves the title the room it needs; the hidden
-        // workers' count shows only when both fit.
-        // The host's card leaves the title and the trailing badge or age the
-        // room they need; the hidden workers' count shows only when it fits.
-        let workers = (!row.band)
-            .then(|| {
-                pure::worker_count(
-                    row.workers,
-                    &recent.title,
-                    pure::row_room(
-                        window.viewport_size().width.as_f32(),
-                        cx.theme().font_size.as_f32(),
-                        badge.map(|(_, text)| text),
-                    ),
-                )
-            })
-            .flatten();
+        // The worker toggle keeps its own 44pt target even when there is
+        // only room for a count and a chevron.
+        let disclosure = (row.workers > 0).then(|| {
+            let (pairing, scope, id) = opened.clone();
+            let chevron = crate::session_tree::chevron(row.expanded);
+            let label = pure::worker_count(
+                row.workers,
+                &recent.title,
+                pure::row_room(
+                    window.viewport_size().width.as_f32() - arcade::TOUCH_TARGET,
+                    cx.theme().font_size.as_f32(),
+                    badge.map(|(_, text)| text),
+                ),
+            )
+            .unwrap_or_else(|| row.workers.to_string());
+            let action = if row.expanded { "Hide" } else { "Show" };
+            let noun = if row.workers == 1 {
+                "worker"
+            } else {
+                "workers"
+            };
+            button(
+                gpui::SharedString::from(format!("all-hosts-workers:{thread_key}")),
+                format!("{label} {chevron}"),
+            )
+            .ghost()
+            .px_1()
+            .min_w(px(arcade::TOUCH_TARGET))
+            .accessibility_label(format!(
+                "{action} {} {noun} under {}",
+                row.workers, recent.title
+            ))
+            .on_click(window.listener_for(entity, move |app, _, _, cx| {
+                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                app.overview
+                    .order
+                    .toggle_workers(&pairing, (scope.clone(), id.clone()));
+                app.overview.revision += 1;
+                cx.notify();
+            }))
+        });
         let trailing = match badge {
             Some((tone, text)) => arcade::status_pill(palette, tone, text, cx).into_any_element(),
             None => small(pure::age(now_ms() / 1000 - recent.updated_at), palette)
@@ -1000,7 +1088,6 @@ impl Mobile {
             .min_w_0()
             .child(arcade::cartridge(palette, recent.cartridge(), true))
             .child(title)
-            .children(workers.map(|text| small(text, palette).min_w_0().truncate()))
             .child(trailing);
         let open = div()
             .id(gpui::ElementId::from(gpui::SharedString::from(format!(
@@ -1011,7 +1098,11 @@ impl Mobile {
             .justify_center()
             .gap(px(2.))
             .min_h(px(arcade::TOUCH_TARGET))
+            .flex_1()
             .px(px(12.))
+            .when(row.nested, |open| {
+                open.pl(px(12. + 16. * row.depth.min(4) as f32))
+            })
             .when(row.band, |open| open.py(px(6.)))
             .min_w_0()
             .active(move |style| style.bg(rgb(arcade::pressed_card_bg(palette))))
@@ -1041,7 +1132,12 @@ impl Mobile {
         } else {
             palette.line
         };
-        card_row(palette, row.edges, border, open)
+        card_row(
+            palette,
+            row.edges,
+            border,
+            div().flex().items_center().child(open).children(disclosure),
+        )
     }
 
     /// Open a thread from the overview. A thread on another host switches to
@@ -1691,6 +1787,18 @@ impl Mobile {
         ]);
         self.overview.revision += 1;
         cx.notify();
+    }
+
+    #[cfg(all(target_os = "ios", target_abi = "sim"))]
+    pub(super) fn expand_fixture_workers(&mut self) {
+        let scope = Scope {
+            project: "/srv/gateway".into(),
+            route: ox_desk_core::runtime::Route::CODEX_SUBSCRIPTION,
+        };
+        self.overview
+            .order
+            .toggle_workers("fixture-n0rpan", (scope, "n0rpan-live".into()));
+        self.overview.revision += 1;
     }
 
     /// The simulator's paired hosts, in a saved order that differs from

@@ -438,16 +438,27 @@ impl Host {
     ) -> Option<AnyElement> {
         use gpui_component::menu::DropdownMenu as _;
         let defined = self.discovery.defined.as_ref()?;
-        let routes = crate::defined::thread_routes(defined);
-        let (thread_default, has_default) =
-            (defined.thread_default, defined.new_thread_route.is_some());
+        let enabled = defined
+            .routes
+            .iter()
+            .any(|r| ox_desk_core::projects::validate_thread_route(r).is_ok());
         let host = cx.weak_entity();
         Some(
-            crate::kit::toolbar_button(p, id, label, !routes.is_empty(), |_, _, _| {})
+            crate::kit::toolbar_button(p, id, label, enabled, |_, _, _| {})
+                .px(px(SPACE_XS))
                 .dropdown_menu(move |menu, window, cx| {
+                    // Only materialize the route list when the menu actually opens.
+                    let Some(view) = host.upgrade() else {
+                        return menu;
+                    };
+                    let Some(defined) = view.read(cx).discovery.defined.as_ref() else {
+                        return menu;
+                    };
+                    let (thread_default, has_default) =
+                        (defined.thread_default, defined.new_thread_route.is_some());
                     Self::thread_route_menu(
                         host.clone(),
-                        routes.clone(),
+                        crate::defined::thread_routes(defined),
                         alternate.clone(),
                         (thread_default, has_default),
                         menu,
@@ -459,40 +470,44 @@ impl Host {
         )
     }
 
-    /// New thread and New project under New session, on a host that defines projects.
-    pub(super) fn defined_actions(
-        &self,
-        p: Palette,
-        gutter: Pixels,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let mut line = row().gap(px(SPACE_XS)).flex_wrap().px(gutter);
-        if self.navigator.project.is_none() {
-            let workspace = self.workspace.clone();
-            line = line.when_some(workspace, |line, workspace| {
-                line.child(crate::kit::toolbar_button(
-                    p,
-                    "browse-projects",
-                    "Browse projects",
-                    true,
-                    move |_, _, cx| {
-                        let _ = workspace.update(cx, |s, cx| s.browse_from_navigator(true, cx));
-                    },
-                ))
-            });
+    pub(super) fn browse_projects_action(&self, p: Palette) -> Option<AnyElement> {
+        if self.navigator.project.is_some() {
+            return None;
         }
-        let Some(defined) = self.discovery.defined.as_ref() else {
-            return (self.workspace.is_some() && self.navigator.project.is_none())
-                .then(|| line.into_any_element());
-        };
-        if self.navigator.project.is_none() {
-            line = line.child(crate::kit::toolbar_button(
+        let workspace = self.workspace.clone()?;
+        Some(
+            crate::kit::toolbar_button(
                 p,
-                "new-defined-project",
-                "New project",
+                "browse-projects",
+                "Browse projects",
                 true,
-                cx.listener(|s, _, _, cx| s.open_project_editor(None, Vec::new(), cx)),
-            ));
+                move |_, _, cx| {
+                    let _ = workspace.update(cx, |s, cx| s.browse_from_navigator(true, cx));
+                },
+            )
+            .into_any_element(),
+        )
+    }
+
+    /// Keep the launch controls directly on Home, including in All hosts.
+    pub(super) fn launch_actions(&self, p: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let defined = self.discovery.defined.as_ref()?;
+        let mut line = row()
+            .w_full()
+            .flex_wrap()
+            .justify_between()
+            .gap(px(SPACE_XS));
+        if self.navigator.project.is_none() {
+            line = line.child(
+                crate::kit::toolbar_button(
+                    p,
+                    "new-defined-project",
+                    "New project",
+                    true,
+                    cx.listener(|s, _, _, cx| s.open_project_editor(None, Vec::new(), cx)),
+                )
+                .px(px(SPACE_XS)),
+            );
         }
         if self.discovery.thread_ask.is_none() {
             let folder = self.navigator_folder();

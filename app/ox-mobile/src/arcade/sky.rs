@@ -40,6 +40,9 @@ mod gpui_sky {
     fn paint(p: Palette, sky: ClockSky, b: Bounds<gpui::Pixels>, window: &mut Window) {
         let w = f32::from(b.size.width);
         let h = f32::from(b.size.height);
+        if w < 32. {
+            return;
+        }
         let mut rect = |x: f32, y: f32, width: f32, height: f32, color: u32| {
             let left = x.max(0.);
             let width = (x + width).min(w) - left;
@@ -79,8 +82,8 @@ mod gpui_sky {
         }
 
         // Sun or phased moon crossing the right-hand arc.
-        let x0 = (w - 136.).max(w * 0.45);
-        let x1 = (w - 16.).max(x0 + 20.);
+        let x0 = (w - 136.).max(12.);
+        let x1 = (w - 12.).max(x0);
         let r = if sky.moon { 6. } else { 9. };
         let cx = x0 + sky.x * (x1 - x0);
         let cy = (h - 10.) - sky.height * (h - 10. - r - 2.).max(6.);

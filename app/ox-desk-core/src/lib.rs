@@ -54,6 +54,7 @@ pub mod titles;
 
 pub mod activity;
 pub mod cartridge;
+pub mod home_scene;
 pub mod pocket_arcade;
 pub mod sky_clock;
 

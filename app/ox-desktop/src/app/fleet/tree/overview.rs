@@ -302,8 +302,9 @@ pub(in crate::app) fn rows(
     p: Palette,
 ) -> Vec<TreeRow> {
     inputs.retain(|input| settings.includes(&input.id));
-    // This computer first, then by name. The order ignores which host is
-    // active, so opening a row on another host does not move any group.
+    // The operator's order; hosts it does not name follow with this computer
+    // first, then by name. The order ignores which host is active, so opening
+    // a row on another host does not move any group.
     inputs.sort_by_cached_key(|input| {
         (
             input.id.is_some(),
@@ -311,6 +312,7 @@ pub(in crate::app) fn rows(
             input.id.clone(),
         )
     });
+    let inputs = settings.ordered(inputs, |input| &input.id);
     // Every other filter of host and session lists matches in lower case.
     let filter = filter.to_lowercase();
     let query = Query::parse(&filter);
@@ -838,8 +840,8 @@ impl crate::app::Workspace {
 }
 
 impl crate::app::Workspace {
-    /// The hosts the overview can include, as Settings lists them: this
-    /// computer first, then by name.
+    /// The hosts the overview can include, as Settings lists them: in the
+    /// operator's order, and otherwise this computer first, then by name.
     pub(crate) fn overview_hosts(&self, cx: &gpui::App) -> Vec<(Option<String>, String)> {
         let mut hosts: Vec<_> = self
             .inventory
@@ -847,7 +849,7 @@ impl crate::app::Workspace {
             .map(|id| (id.clone(), self.host_name(id, cx)))
             .collect();
         hosts.sort_by_cached_key(|(id, name)| (id.is_some(), name.to_lowercase(), id.clone()));
-        hosts
+        crate::app::overview::ordered(cx, hosts, |(id, _)| id)
     }
 }
 
@@ -1319,6 +1321,67 @@ mod tests {
                 "# gamma · online",
                 "On gamma [LIVE]",
                 "> All on gamma › ()",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_saved_order_places_host_groups_and_the_needs_you_band() {
+        let mut fixture = Fixture::new(vec![
+            (
+                "gamma",
+                host(vec![view("c", "On gamma", "waiting", NOW)], &["c"]),
+            ),
+            (
+                "beta",
+                host(vec![view("b", "On beta", "running", NOW)], &[]),
+            ),
+            (
+                "alpha",
+                host(vec![view("a", "On alpha", "waiting", NOW)], &["a"]),
+            ),
+        ]);
+        fixture.hosts.push((
+            None,
+            host(vec![view("l", "On this computer", "running", NOW)], &[]),
+        ));
+        // gamma, then this computer; alpha and beta are not named and follow
+        // in today's order. A name of a removed host leaves no gap.
+        fixture.settings.order = vec!["gamma".into(), "removed".into(), "local".into()];
+        let ordered = [
+            "# Needs you · 2",
+            "On gamma [gamma]",
+            "On alpha [alpha]",
+            "# gamma · online",
+            "> All on gamma › ()",
+            "# This computer · online",
+            "On this computer [LIVE]",
+            "> All on This computer › ()",
+            "# alpha · online",
+            "> All on alpha › ()",
+            "# beta · online",
+            "On beta [LIVE]",
+            "> All on beta › ()",
+        ];
+        assert_eq!(fixture.shape(""), ordered);
+        // The order the inventory gives the hosts in plays no part.
+        fixture.hosts.reverse();
+        assert_eq!(fixture.shape(""), ordered);
+        // An excluded host stays out even when the order names it.
+        fixture.settings.excluded.insert("gamma".into());
+        assert_eq!(
+            fixture.shape(""),
+            [
+                "# Needs you · 1",
+                "On alpha [alpha]",
+                "# This computer · online",
+                "On this computer [LIVE]",
+                "> All on This computer › ()",
+                "# alpha · online",
+                "> All on alpha › ()",
+                "# beta · online",
+                "On beta [LIVE]",
+                "> All on beta › ()",
             ]
         );
     }

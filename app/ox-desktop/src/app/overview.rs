@@ -31,9 +31,19 @@ impl DerefMut for Settings {
     }
 }
 
-/// The excluded-set key of a host, as the workspace's inventory names it.
+/// The excluded-set and order key of a host, as the workspace's inventory
+/// names it.
 pub(crate) fn key(host: &Option<String>) -> &str {
     Choices::key(host)
+}
+
+/// `items` in the operator's host order on this device. Without a saved
+/// order they keep the order the caller gave.
+pub(crate) fn ordered<T>(cx: &App, items: Vec<T>, host: impl Fn(&T) -> &Option<String>) -> Vec<T> {
+    match cx.try_global::<Settings>() {
+        Some(settings) => settings.ordered(items, host),
+        None => items,
+    }
 }
 
 impl Settings {

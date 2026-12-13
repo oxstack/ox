@@ -15,6 +15,13 @@ use ox_host_web::host_updates::{Channel, Command, Mode, Status};
 use ox_host_web::push_service::{self, PushService};
 use std::io;
 
+/// The operator asked to change the order of their hosts, which Appearance &
+/// input → All hosts overview edits.
+pub(crate) struct ShowHostOrder;
+/// Whether the link to the host order can open it now.
+pub(crate) type OrderLink = std::rc::Rc<dyn Fn(&App) -> bool>;
+impl EventEmitter<ShowHostOrder> for Hosts {}
+
 pub(crate) struct Hosts {
     links: Option<worker_links::Directory>,
     pub(super) search_startup: Option<ScrollAnchor>,
@@ -40,6 +47,10 @@ pub(crate) struct Hosts {
     notice: String,
     failed: bool,
     _directory: Subscription,
+    _order: Subscription,
+    /// Whether the link to the host order can open it now. Settings always
+    /// can; the workspace's own Hosts page needs a host to open Settings on.
+    order_link: Option<OrderLink>,
 }
 impl Hosts {
     pub fn new(w: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -68,6 +79,9 @@ impl Hosts {
                 }
                 cx.notify();
             }),
+            // The roster follows the operator's host order.
+            _order: cx.observe_global::<crate::app::overview::Settings>(|_, cx| cx.notify()),
+            order_link: None,
             notice: loaded
                 .as_ref()
                 .err()
@@ -141,6 +155,11 @@ impl Hosts {
             cx.notify();
         }
     }
+    /// Offer the link to the host order only while `offered` holds.
+    pub(crate) fn offer_order_link(&mut self, offered: OrderLink) {
+        self.order_link = Some(offered);
+    }
+
     pub(crate) fn select(&mut self, host: Option<SavedHost>, cx: &mut Context<Self>) {
         self.links = None;
         self.selected = host;
@@ -752,28 +771,39 @@ impl Render for Hosts {
                 ))
             });
         let mut roster = kit::inline_sheet(p, "host-directory");
-        if local {
-            roster = roster.child(
-                overview::MachineRow {
-                    name: "This computer".into(),
-                    detail: format!(
-                        "Local · {} · {}",
-                        std::env::consts::OS,
-                        std::env::consts::ARCH
+        // This computer, then the paired hosts as saved, unless the operator
+        // chose an order (Appearance & input → All hosts overview).
+        let listed: Vec<(Option<String>, Option<SavedHost>)> = local
+            .then_some((None, None))
+            .into_iter()
+            .chain(
+                self.hosts
+                    .iter()
+                    .map(|host| (Some(host.id.clone()), Some(host.clone()))),
+            )
+            .collect();
+        for (_, host) in crate::app::overview::ordered(cx, listed, |(id, _)| id) {
+            let Some(host) = host else {
+                roster = roster.child(
+                    overview::MachineRow {
+                        name: "This computer".into(),
+                        detail: format!(
+                            "Local · {} · {}",
+                            std::env::consts::OS,
+                            std::env::consts::ARCH
+                        ),
+                        icon: gpui_component::IconName::SquareTerminal,
+                    }
+                    .button(
+                        p,
+                        "local-host",
+                        self.selected.is_none(),
+                        !self.busy,
+                        cx.listener(|s, _, _, cx| s.select(None, cx)),
                     ),
-                    icon: gpui_component::IconName::SquareTerminal,
-                }
-                .button(
-                    p,
-                    "local-host",
-                    self.selected.is_none(),
-                    !self.busy,
-                    cx.listener(|s, _, _, cx| s.select(None, cx)),
-                ),
-            );
-        }
-        for host in &self.hosts {
-            let host = host.clone();
+                );
+                continue;
+            };
             let address = ox_host_web::short_address(&host.origin);
             // While this desktop is connected to the host: whether the
             // traffic goes directly or through a relay, and how fast.
@@ -1229,6 +1259,15 @@ impl Render for Hosts {
         }
         if machines != 0 {
             page = page.child(roster);
+        }
+        if machines > 1 && self.order_link.as_ref().is_none_or(|offered| offered(cx)) {
+            page = page.child(row().child(kit::toolbar_button(
+                p,
+                "host-order",
+                "Change the order in Appearance & input → All hosts overview",
+                true,
+                cx.listener(|_, _, _, cx| cx.emit(ShowHostOrder)),
+            )));
         }
         if !self.pairing {
             return page.child(detail);

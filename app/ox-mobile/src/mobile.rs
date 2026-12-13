@@ -6830,6 +6830,7 @@ impl Render for Mobile {
             Screen::TextSize => "Text size",
             Screen::EnterKey => "Hardware Enter key",
             Screen::AllHosts => "All hosts overview",
+            Screen::Projects if self.all_hosts_selected() => "All hosts",
             Screen::Projects => "Home",
             Screen::Project => "Project",
             Screen::NewProject => "New project",
@@ -6951,6 +6952,9 @@ impl Render for Mobile {
         }
         // Pair already showcases the full-size OX marquee in its hero card;
         // show the compact cabinet marquee on the Projects root header.
+        let show_header_settings =
+            self.screen == Screen::Projects && self.client.is_none() && !self.overview.fixture;
+        let home_controls = self.screen == Screen::Projects && !show_header_settings;
         let show_marquee = self.screen == Screen::Projects
             || (self.screen == Screen::ArcadeGallery
                 && self.gallery_scene == Some(arcade::gallery::GalleryScene::Projects));
@@ -6968,7 +6972,7 @@ impl Render for Mobile {
             (None, Some(title))
         } else {
             let title = title
-                .flex_1()
+                .when(!home_controls, |title| title.flex_1())
                 .when(!narrow_large_text, |title| title.truncate());
             (Some(title), None)
         };
@@ -7029,7 +7033,6 @@ impl Render for Mobile {
                 })
             });
         let back_locked = self.navigation_locked;
-        let show_header_settings = self.screen == Screen::Projects && self.client.is_none();
         let header = div()
             .flex()
             .min_h(px(arcade::TOUCH_TARGET))
@@ -7071,6 +7074,9 @@ impl Render for Mobile {
                 header.child(
                     div()
                         .id("home-arcade-marquee")
+                        .min_h(px(arcade::TOUCH_TARGET))
+                        .flex()
+                        .items_center()
                         .on_click(cx.listener(|app, _, window, cx| {
                             app.tap_home_marquee(window, cx);
                         }))
@@ -7078,6 +7084,48 @@ impl Render for Mobile {
                 )
             })
             .children(inline_title)
+            .when(home_controls, |header| {
+                let expanded = self.overview.prefs.scene();
+                header
+                    // Keep the sun and moon clear of both tap targets.
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_w_0()
+                            .h(px(arcade::TOUCH_TARGET))
+                            .overflow_hidden()
+                            .child(arcade::sky::horizon(
+                                palette,
+                                ox_desk_core::sky_clock::ClockSky::now(),
+                            )),
+                    )
+                    .child(
+                        button("home-pocket-game", "")
+                            .ghost()
+                            .w(px(arcade::TOUCH_TARGET))
+                            .px_0()
+                            .accessibility_label("Play Ox Jump")
+                            .child(arcade::home_scene::mascot(palette, self.overview.hunt))
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                app.open_pocket_cabinet(
+                                    ox_desk_core::pocket_arcade::CartridgeGame::OxJump,
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    )
+                    .child(
+                        button("home-scene", if expanded { "Scene −" } else { "Scene +" })
+                            .ghost()
+                            .accessibility_label(if expanded {
+                                "Hide the arcade scene"
+                            } else {
+                                "Show the arcade scene"
+                            })
+                            .on_click(cx.listener(|app, _, _, cx| app.toggle_home_scene(cx))),
+                    )
+            })
             .children(conversation_state)
             .children(terminal_controls)
             .when(show_header_settings, |header| {
@@ -7220,7 +7268,7 @@ impl Render for Mobile {
             .pr(insets.right + padding)
             .pb(px(8.))
             .pl(insets.left + padding)
-            .when(show_marquee, |bar| {
+            .when(show_marquee && !home_controls, |bar| {
                 bar.child(arcade::sky::horizon(
                     palette,
                     ox_desk_core::sky_clock::ClockSky::now(),

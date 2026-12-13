@@ -29,7 +29,10 @@ pub(super) fn start(app: &mut Mobile, cx: &mut Context<Mobile>) -> bool {
     // saved order: the NEEDS YOU band, two host cards and three one-line
     // hosts (outdated, offline and quiet).
     // `hosts-reorder` is the Hosts tab with the host order editor open.
-    let populated = matches!(fixture.as_str(), "home" | "saved-home" | "all-hosts");
+    let populated = matches!(
+        fixture.as_str(),
+        "home" | "saved-home" | "all-hosts" | "home-scene" | "host-workers"
+    );
     let last = match fixture.as_str() {
         // Home includes a section heading before each group.
         "home" | "saved-home" => Some(5),
@@ -37,6 +40,8 @@ pub(super) fn start(app: &mut Mobile, cx: &mut Context<Mobile>) -> bool {
         // outdated, offline and quiet host lines, and Studio's card
         // (header, three rows).
         "all-hosts" => Some(13),
+        "home-scene" => Some(2),
+        "host-workers" => Some(7),
         "empty-home" => Some(3),
         "activity" => Some(2),
         // Not a virtual list: the editor reports itself.
@@ -89,8 +94,18 @@ pub(super) fn start(app: &mut Mobile, cx: &mut Context<Mobile>) -> bool {
     if fixture == "saved-home" {
         app.show_fixture_saved_home(cx);
     }
-    if fixture == "all-hosts" {
+    if matches!(
+        fixture.as_str(),
+        "all-hosts" | "home-scene" | "host-workers"
+    ) {
         app.show_all_hosts_fixture(cx);
+        if fixture == "home-scene" {
+            app.toggle_home_scene(cx);
+            assert!(app.overview.prefs.scene());
+        }
+        if fixture == "host-workers" {
+            app.expand_fixture_workers();
+        }
         UNTIL_FULL.set(true);
     }
     if fixture == "hosts-reorder" {
