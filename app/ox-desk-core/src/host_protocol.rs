@@ -1110,10 +1110,16 @@ impl ScopeState {
             .transcripts
             .iter()
             .map(|(thread, timeline)| {
-                let mut detail = timeline.detail.clone();
-                if let Some(map) = detail.as_object_mut() {
-                    map.remove("reviews");
-                }
+                let detail = match &timeline.detail {
+                    Value::Object(fields) => Value::Object(
+                        fields
+                            .iter()
+                            .filter(|(key, _)| key.as_str() != "reviews")
+                            .map(|(key, value)| (key.clone(), value.clone()))
+                            .collect(),
+                    ),
+                    other => other.clone(),
+                };
                 let timeline = Timeline {
                     items: Vec::new(),
                     detail,
