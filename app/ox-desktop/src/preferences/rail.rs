@@ -150,7 +150,7 @@ pub(super) const RAIL_GROUPS: &[(&str, &[RailEntry])] = &[
             rail(
                 Page::Behavior,
                 "Appearance & input",
-                "appearance theme text size input weather idle timeout updates titles motion animation font ceiling enter terminal option alt multiline paste all hosts overview sidebar scope recent window rows",
+                "appearance theme text size input weather idle timeout updates titles motion animation font ceiling enter terminal option alt multiline paste all hosts overview sidebar scope recent window rows order reorder sort",
             ),
             rail(Page::Notifications, "Notifications", "notifications alerts"),
             rail(Page::NewThreads, "New threads", "new threads default route"),
@@ -226,7 +226,9 @@ impl SearchField {
             Self::PairPhone => "pair phone device scan qr code",
             Self::Startup => "start at login background host launch boot automatically",
             Self::DefaultRoute => "default model route new thread",
-            Self::AllHosts => "all hosts overview sidebar scope recent idle window rows",
+            Self::AllHosts => {
+                "all hosts overview sidebar scope recent idle window rows order reorder sort"
+            }
         };
         !filter.trim().is_empty()
             && filter
@@ -371,6 +373,9 @@ mod tests {
             ("default model", SearchField::DefaultRoute, Page::NewThreads),
             ("all hosts", SearchField::AllHosts, Page::Behavior),
             ("recent rows", SearchField::AllHosts, Page::Behavior),
+            ("reorder", SearchField::AllHosts, Page::Behavior),
+            ("sort hosts", SearchField::AllHosts, Page::Behavior),
+            ("host order", SearchField::AllHosts, Page::Behavior),
         ] {
             assert_eq!(
                 SearchField::ALL

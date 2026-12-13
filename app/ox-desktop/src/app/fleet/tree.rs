@@ -100,6 +100,24 @@ impl Inventory {
     }
 }
 
+/// The Host tree's hosts: in the operator's order once they chose one,
+/// otherwise this computer first, then by name. The active host stays last
+/// either way, so peer headers stay reachable above a long active thread
+/// history and its own thread list, drawn below the tree, stays under its
+/// heading.
+fn tree_order<'a, T>(
+    mut entries: Vec<(&'a Option<String>, T)>,
+    name: impl Fn(&T) -> String,
+    active: &Option<String>,
+    choices: &ox_desk_core::overview::choices::Choices,
+) -> Vec<(&'a Option<String>, T)> {
+    entries.sort_by_cached_key(|(id, e)| (id.is_some(), name(e), (*id).clone()));
+    let mut entries = choices.ordered(entries, |(id, _)| id);
+    // Stable: the peers keep the order above.
+    entries.sort_by_key(|(id, _)| *id == active);
+    entries
+}
+
 pub(crate) struct Current<'a> {
     pub sidebar: &'a SidebarState,
     pub native_projects: HashSet<&'a Path>,
@@ -128,16 +146,16 @@ impl Workspace {
             return (Vec::new(), true);
         }
         let p = Palette::get(cx);
-        let mut entries: Vec<_> = self.inventory.iter().collect();
-        // Peer headers stay reachable above a long active thread history.
-        entries.sort_by_cached_key(|(id, e)| {
-            (
-                *id == active,
-                id.is_some(),
-                e.read(cx).display_name().to_lowercase(),
-                (*id).clone(),
-            )
-        });
+        let settings = cx
+            .try_global::<crate::app::overview::Settings>()
+            .cloned()
+            .unwrap_or_default();
+        let entries = tree_order(
+            self.inventory.iter().collect(),
+            |e| e.read(cx).display_name().to_lowercase(),
+            active,
+            &settings,
+        );
         let mut repositories: HashMap<&str, BTreeSet<String>> = HashMap::new();
         for (host, entry) in &entries {
             let name = self.host_name(host, cx);
@@ -901,6 +919,45 @@ impl TreeRow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn the_host_tree_follows_a_saved_order_and_keeps_the_active_host_last() {
+        let ids = [
+            None,
+            Some("studio".to_owned()),
+            Some("laptop".to_owned()),
+            Some("nas".to_owned()),
+        ];
+        use ox_desk_core::overview::choices::Choices;
+        let names = |active: &Option<String>, choices: &Choices| -> Vec<Option<String>> {
+            tree_order(
+                ids.iter().map(|id| (id, ())).collect(),
+                |_| String::new(),
+                active,
+                choices,
+            )
+            .into_iter()
+            .map(|(id, _)| id.clone())
+            .collect()
+        };
+        let mut choices = Choices::default();
+        // Today: this computer first, then by name (all equal here, so by id),
+        // with the active host last.
+        let studio = Some("studio".to_owned());
+        assert_eq!(
+            names(&studio, &choices),
+            [None, ids[2].clone(), ids[3].clone(), studio.clone()]
+        );
+        choices.order = vec!["nas".into(), "local".into(), "studio".into()];
+        assert_eq!(
+            names(&None, &choices),
+            [ids[3].clone(), studio.clone(), ids[2].clone(), None]
+        );
+        assert_eq!(
+            names(&studio, &choices),
+            [ids[3].clone(), None, ids[2].clone(), studio]
+        );
+    }
 
     #[::core::prelude::v1::test]
     fn every_project_level_row_keeps_the_tree_project_prefix() {
