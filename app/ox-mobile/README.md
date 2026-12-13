@@ -74,13 +74,19 @@ a relay with a host credential, so the switch stays hidden there.
 
 The bottom bar has three tabs: **Home**, **Activity** and **Settings**.
 
+With multiple paired hosts, choose **All hosts** to see waiting threads first,
+then live and recent work grouped by host. **New thread** at the bottom names
+the destination. Use **Hosts** beside it to change where new work starts.
+Tap the ox on Home for Pocket Arcade. **Scene +** shows a star hunt above
+the list. The scene scrolls away and remembers its visibility on this phone.
+
 On a host that stores projects, Home lists the projects defined on that host,
 not every folder it has seen. A project is a name, an optional GitHub
 repository (`owner/repo` or a URL; the host saves its normalised form) and
 one or more host folders. Pinned projects come first, newest pin first, then
 the rest by name. Each row shows the most urgent state of every session in
-the project's folders (**NEEDS YOU**, **LIVE**). Tapping a project with one
-folder opens its routes; a project with several folders lists them first.
+the project's folders (**NEEDS YOU**, **LIVE**). Tap the project to open
+its hub or **+** beside it to start a thread using its usual folder or worktree.
 
 - **New thread** asks the host for a new scratch folder and opens a new
   conversation there with one tap: on the host's default route for new

@@ -22,12 +22,18 @@ pub(super) fn start(app: &mut Mobile, cx: &mut Context<Mobile>) -> bool {
     // while the host has not answered yet.
     // `all-hosts` is Home's All hosts scope across four paired hosts: one
     // waiting, one saved while offline and one with nothing to show.
-    let populated = matches!(fixture.as_str(), "home" | "saved-home" | "all-hosts");
+    let populated = matches!(
+        fixture.as_str(),
+        "home" | "saved-home" | "all-hosts" | "home-scene"
+    );
     let last = match fixture.as_str() {
         // Home includes a section heading before each group.
         "home" | "saved-home" => 5,
         // The band, a host header and that host's three threads.
         "all-hosts" => 6,
+        // The expanded postcard shares the header with the launch controls.
+        // Check through the first waiting thread below that header.
+        "home-scene" => 2,
         "empty-home" => 3,
         "activity" => 2,
         _ => panic!("unknown alignment fixture {fixture}"),
@@ -78,8 +84,12 @@ pub(super) fn start(app: &mut Mobile, cx: &mut Context<Mobile>) -> bool {
     if fixture == "saved-home" {
         app.show_fixture_saved_home(cx);
     }
-    if fixture == "all-hosts" {
+    if matches!(fixture.as_str(), "all-hosts" | "home-scene") {
         app.show_all_hosts_fixture(cx);
+        if fixture == "home-scene" {
+            app.toggle_home_scene(cx);
+            assert!(app.overview.prefs.scene());
+        }
     }
     LAST_FIXTURE_ROW.set(Some(last));
     true

@@ -9,6 +9,9 @@ pub(crate) mod cabinet;
 pub(crate) mod gallery;
 pub(crate) mod haptics;
 #[cfg(any(target_os = "ios", target_os = "android"))]
+#[path = "../../common/home_scene.rs"]
+pub(crate) mod home_scene;
+#[cfg(any(target_os = "ios", target_os = "android"))]
 pub(crate) mod runner;
 pub(crate) mod scene;
 pub(crate) mod sky;

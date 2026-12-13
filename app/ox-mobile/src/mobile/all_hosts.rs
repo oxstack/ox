@@ -43,6 +43,7 @@ const RECONNECT: Duration = Duration::from_secs(5);
 
 pub(super) struct Overview {
     pub(super) prefs: Preferences,
+    pub(super) hunt: ox_desk_core::home_scene::Hunt,
     feeds: HashMap<String, Feed>,
     order: pure::Order,
     folds: HashMap<String, FoldState>,
@@ -59,13 +60,14 @@ pub(super) struct Overview {
     /// host's Home that would be replaced a moment later.
     hosts_known: bool,
     /// The simulator fixture: nothing is read or watched.
-    fixture: bool,
+    pub(super) fixture: bool,
 }
 
 impl Default for Overview {
     fn default() -> Self {
         Self {
             prefs: preferences::load_all_hosts(),
+            hunt: Default::default(),
             feeds: HashMap::new(),
             order: pure::Order::default(),
             folds: HashMap::new(),
@@ -161,6 +163,50 @@ impl Mobile {
     /// Whether Home shows the All hosts overview instead of the host's Home.
     pub(super) fn all_hosts_selected(&self) -> bool {
         pure::shows_overview(self.overview.prefs.scope(), self.known_hosts())
+    }
+
+    pub(super) fn toggle_home_scene(&mut self, cx: &mut Context<Self>) {
+        self.overview.prefs.toggle_scene();
+        self.save_all_hosts_preferences();
+        if self.overview.prefs.scene() {
+            if self.all_hosts_selected() {
+                self.overview.list.scroll_to_start();
+            } else {
+                self.scroll_home_to_start();
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn home_scene(
+        &self,
+        entity: &Entity<Self>,
+        window: &Window,
+        cx: &App,
+    ) -> Option<gpui::Div> {
+        if !self.overview.prefs.scene() {
+            return None;
+        }
+        let view = entity.downgrade();
+        Some(
+            arcade::home_scene::postcard(
+                Palette::get(cx),
+                self.overview.hunt,
+                move |zone, _, cx| {
+                    let _ = view.update(cx, |app, cx| {
+                        if app.overview.hunt.tap(zone) {
+                            arcade::haptics::trigger(if app.overview.hunt.target().is_none() {
+                                arcade::haptics::Haptic::Success
+                            } else {
+                                arcade::haptics::Haptic::Light
+                            });
+                            cx.notify();
+                        }
+                    });
+                },
+            )
+            .h((window.viewport_size().width * 0.34).clamp(px(92.), px(140.))),
+        )
     }
 
     fn save_all_hosts_preferences(&mut self) {
@@ -683,18 +729,30 @@ impl Mobile {
                 button("all-hosts-new-thread", format!("New thread · {name}")),
                 palette,
             )
-            .w_full()
+            .flex_1()
+            .min_w_0()
             .disabled(self.busy)
             .accessibility_label(format!("Start a new thread on {name}"))
             .on_click(window.listener_for(&entity, |app, _, window, cx| {
                 app.start_new_thread(false, window, cx)
             }))
         });
-        column()
-            .min_h_0()
-            .flex_1()
-            .child(list)
-            .children(new_thread.map(|button| div().pt_2().child(button)))
+        column().min_h_0().flex_1().child(list).child(
+            div()
+                .pt_2()
+                .flex()
+                .gap_2()
+                .items_center()
+                .children(new_thread)
+                .child(
+                    button("start-host", "Hosts")
+                        .disabled(!self.can_open_hosts())
+                        .accessibility_label("Choose the host for new threads and projects")
+                        .on_click(window.listener_for(&entity, |app, _, window, cx| {
+                            app.open_hosts(window, cx)
+                        })),
+                ),
+        )
     }
 
     fn overview_row(
@@ -705,7 +763,12 @@ impl Mobile {
         cx: &App,
     ) -> gpui::AnyElement {
         if index == 0 {
-            return self.host_bar(entity, window).pb_2().into_any_element();
+            return column()
+                .pb_2()
+                .children(self.home_scene(entity, window, cx))
+                .child(self.host_bar(entity, window))
+                .children(self.home_actions(entity, window, cx, true))
+                .into_any_element();
         }
         let Some(built) = &self.overview.built else {
             return div().into_any_element();

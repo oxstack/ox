@@ -7,6 +7,7 @@ use std::path::PathBuf;
 pub(super) struct Navigator {
     pub project: Option<Group>,
     pub fleet: bool,
+    hunt: ox_desk_core::home_scene::Hunt,
     pub missing_folder: Option<PathBuf>,
     home: Option<(UniformListScrollHandle, String)>,
 }
@@ -205,6 +206,8 @@ impl Host {
             Group::Folder(path) => format!("hub-folder-{}", path.display()),
             Group::Recent => unreachable!("unassigned activity has no project shortcut"),
         };
+        let start_scope = scope.clone();
+        let start_id = format!("{id}-new");
         let menu = match &scope {
             Group::Project(id) => self
                 .discovery
@@ -299,8 +302,32 @@ impl Host {
             .flex()
             .items_center()
             .px(px(crate::kit::GUTTER))
-            .child(button)
+            .child(div().min_w_0().flex_1().child(button))
+            .child(crate::kit::icon_button(
+                p,
+                start_id,
+                "+",
+                format!("New thread in {}", project.name),
+                cx.listener(move |s, _, w, cx| {
+                    s.set_navigator_project(Some(start_scope.clone()), w, cx);
+                    s.start_navigator_thread(w, cx);
+                }),
+            ))
             .into_any_element()
+    }
+
+    fn toggle_scene(&mut self, cx: &mut Context<Self>) {
+        let save = crate::app::overview::change(cx, |prefs| prefs.scene = !prefs.scene);
+        cx.spawn(async move |this, cx| {
+            if let Err(e) = save.await {
+                let _ = this.update(cx, |s, cx| {
+                    s.message = Some(format!("Could not save the Home scene: {e}"));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        cx.notify();
     }
 
     pub(super) fn navigator_header(
@@ -308,7 +335,8 @@ impl Host {
         p: Palette,
         pane_ready: bool,
         scratch_ready: bool,
-        cx: &Context<Self>,
+        viewport_height: Pixels,
+        cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let title = match &self.navigator.project {
             Some(Group::Project(id)) => self
@@ -318,6 +346,7 @@ impl Host {
                 .and_then(|d| d.find(id))
                 .map_or_else(|| "Project unavailable".to_owned(), |p| p.name.clone()),
             Some(Group::Folder(path)) => ox_desk_core::projects::folder_name(path),
+            _ if self.fleet_tree.overview => "All hosts".to_owned(),
             _ => "Home".to_owned(),
         };
         let scoped = self.navigator.project.is_some();
@@ -343,11 +372,13 @@ impl Host {
             || self.navigator.missing_folder.is_some();
         let new_label = if needs_folder {
             "Choose folder"
-        } else if scoped {
-            "New thread"
         } else {
-            "+ New"
+            "New thread"
         };
+        let expanded = !scoped
+            && cx
+                .try_global::<crate::app::overview::Settings>()
+                .is_some_and(|s| s.scene);
         col()
             .px(px(crate::kit::GUTTER))
             .pt(px(SPACE_S))
@@ -381,37 +412,94 @@ impl Host {
                             .text_size(p.text(Step::Ui) * 1.25)
                             .child(title.clone()),
                     )
-                    .child(
-                        row()
-                            .gap(px(SPACE_XS))
-                            .when(!overview, |row| row.child(self.navigator_tools(p, cx)))
-                            .child(
-                                crate::kit::button(
-                                    p,
-                                    "new-session",
-                                    new_label,
-                                    true,
-                                    scoped || pane_ready || scratch_ready,
-                                    cx.listener(|s, _, w, cx| s.start_navigator_thread(w, cx)),
-                                )
-                                .tooltip(
-                                    if scoped && !needs_folder {
-                                        format!("New thread in {title}")
-                                    } else if needs_folder {
-                                        "Choose a folder for this project".to_owned()
-                                    } else {
-                                        format!("New thread on {host_name}")
-                                    },
-                                ),
-                            ),
-                    ),
+                    .when(!scoped, |r| {
+                        r.child(
+                            crate::kit::nav_row(
+                                "home-pocket-game",
+                                "Play Ox Jump",
+                                crate::kit::ICON_SIZE,
+                                true,
+                                cx.listener(|s, _, w, cx| {
+                                    s.open_cabinet(
+                                        ox_desk_core::pocket_arcade::CartridgeGame::OxJump,
+                                        w,
+                                        cx,
+                                    )
+                                }),
+                            )
+                            .w(px(40.))
+                            .px_0()
+                            .justify_center()
+                            .child(crate::kit::home_scene::mascot(p, self.navigator.hunt)),
+                        )
+                        .child(crate::kit::toolbar_button(
+                            p,
+                            "home-scene",
+                            if expanded { "Scene −" } else { "Scene +" },
+                            true,
+                            cx.listener(|s, _, _, cx| s.toggle_scene(cx)),
+                        ))
+                    })
+                    .child(self.navigator_tools(p, cx)),
             )
+            .when(expanded, |d| {
+                let view = cx.weak_entity();
+                d.child(
+                    crate::kit::home_scene::postcard(p, self.navigator.hunt, move |zone, _, cx| {
+                        let _ = view.update(cx, |s, cx| {
+                            if s.navigator.hunt.tap(zone) {
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .h((viewport_height * 0.14).clamp(px(60.), px(120.))),
+                )
+            })
             .when(scope_choice, |d| {
                 d.child(self.scope_control(p, overview, cx))
             })
             .when(overview, |d| {
-                d.child(small(p, format!("New threads start on {host_name}")).truncate())
+                let route = self
+                    .discovery
+                    .defined
+                    .as_ref()
+                    .and_then(|d| d.new_thread_route.as_ref());
+                d.child(
+                    row()
+                        .w_full()
+                        .gap(px(SPACE_XS))
+                        .child(
+                            small(p, format!("Start on {host_name}"))
+                                .flex_1()
+                                .min_w_0()
+                                .truncate(),
+                        )
+                        .when_some(route, |r, route| {
+                            r.child(
+                                small(p, format!("Default · {}", route.runtime.name())).truncate(),
+                            )
+                        }),
+                )
             })
+            .child(
+                crate::kit::button(
+                    p,
+                    "new-session",
+                    new_label,
+                    true,
+                    scoped || pane_ready || scratch_ready,
+                    cx.listener(|s, _, w, cx| s.start_navigator_thread(w, cx)),
+                )
+                .w_full()
+                .tooltip(if scoped && !needs_folder {
+                    format!("New thread in {title}")
+                } else if needs_folder {
+                    "Choose a folder for this project".to_owned()
+                } else {
+                    format!("New thread on {host_name}")
+                }),
+            )
+            .children(self.launch_actions(p, cx))
     }
 
     /// This host's Home or the All hosts overview, for this device.

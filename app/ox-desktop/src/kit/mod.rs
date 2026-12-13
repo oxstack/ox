@@ -1,5 +1,7 @@
 //! Shared keyboard-accessible controls for the workspace and preferences.
-use crate::appearance::{AccentColor, Palette, Step};
+#[path = "../../../common/home_scene.rs"]
+pub(crate) mod home_scene;
+use crate::appearance::{AccentColor, Palette, Step, mix};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, App, AppContext, ClickEvent, Context, ElementId, InteractiveElement, IntoElement,
