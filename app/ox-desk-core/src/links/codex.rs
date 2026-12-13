@@ -1,6 +1,6 @@
 //! One owned stdio process group. Only its writer thread touches stdin.
 use crate::codex::{
-    frame::{Frame, RequestId},
+    frame::{Frame, ReplyTarget, RequestId},
     request::{Call, Outgoing},
 };
 use std::{
@@ -15,7 +15,8 @@ use std::{
     time::Duration,
 };
 
-const STDOUT_LINE_LIMIT: u64 = 64 * 1024 * 1024;
+// A fast path for ordinary RPCs, not a limit on a local conversation.
+const STDOUT_BUFFER: usize = 256 * 1024;
 const STDERR_LINE_LIMIT: u64 = 8192;
 const STDERR_LINES: usize = 12;
 const STDERR_LINE_CHARS: usize = 512;
@@ -78,28 +79,13 @@ impl Link {
             let result = (|| -> io::Result<()> {
                 let mut output = BufReader::new(stdout);
                 let mut bytes = Vec::new();
-                loop {
-                    bytes.clear();
-                    if bytes.capacity() > 256 * 1024 {
-                        bytes.shrink_to(64 * 1024);
-                    }
-                    let n = Read::by_ref(&mut output)
-                        .take(STDOUT_LINE_LIMIT + 1)
-                        .read_until(b'\n', &mut bytes)?;
-                    if n == 0 {
-                        return Ok(());
-                    }
-                    if n as u64 > STDOUT_LINE_LIMIT {
-                        return Err(io::Error::other("Codex output exceeded the frame limit"));
-                    }
-                    output_event(LinkEvent::Frame(Frame::decode_local_reply(
-                        &bytes,
-                        |id| match id {
-                            RequestId::Number(n) => reading.lock().unwrap().remove(n),
-                            RequestId::Text(_) => None,
-                        },
-                    )?));
+                while let Some(frame) = read_stdout_frame(&mut output, &mut bytes, |id| match id {
+                    RequestId::Number(n) => reading.lock().unwrap().remove(n),
+                    RequestId::Text(_) => None,
+                })? {
+                    output_event(LinkEvent::Frame(frame));
                 }
+                Ok(())
             })();
             let _ = read_close.send(
                 result
@@ -188,7 +174,6 @@ impl Link {
     }
 
     pub fn request(&self, seq: i64, call: Call) -> io::Result<()> {
-        use crate::codex::frame::ReplyTarget;
         let target = match &call {
             Call::GuardianHistory { before, .. } => ReplyTarget::GuardianPage {
                 before: before.clone(),
@@ -227,6 +212,55 @@ impl Drop for Link {
     }
 }
 
+/// The child writes one JSON object per line. Keep the fast slice decoder for
+/// small frames. For a large history page, feed the prefix and the rest of
+/// that line to the same decoder without buffering a second copy of the page.
+fn read_stdout_frame(
+    input: &mut impl BufRead,
+    prefix: &mut Vec<u8>,
+    lookup: impl FnOnce(&RequestId) -> Option<ReplyTarget>,
+) -> io::Result<Option<Frame>> {
+    prefix.clear();
+    let n = Read::by_ref(input)
+        .take(STDOUT_BUFFER as u64)
+        .read_until(b'\n', prefix)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if n < STDOUT_BUFFER || prefix.last() == Some(&b'\n') {
+        return Frame::decode_local_reply(prefix, lookup).map(Some);
+    }
+    let line = prefix.as_slice().chain(LineTail { input, done: false });
+    Frame::decode_local_stream(BufReader::new(line), lookup).map(Some)
+}
+
+/// Report EOF at the newline, even if another reply is already in the pipe.
+/// Waiting for the pipe to close would deadlock a long-lived app-server.
+struct LineTail<'a, R> {
+    input: &'a mut R,
+    done: bool,
+}
+
+impl<R: BufRead> Read for LineTail<'_, R> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if self.done || out.is_empty() {
+            return Ok(0);
+        }
+        let available = self.input.fill_buf()?;
+        let chunk = &available[..available.len().min(out.len())];
+        let n = match chunk.iter().position(|&byte| byte == b'\n') {
+            Some(index) => {
+                self.done = true;
+                index + 1
+            }
+            None => chunk.len(),
+        };
+        out[..n].copy_from_slice(&chunk[..n]);
+        self.input.consume(n);
+        Ok(n)
+    }
+}
+
 /// Read up to `STDERR_LINE_LIMIT` bytes of one stderr line, discarding any
 /// trailing bytes of an overlong line so a single huge line cannot grow memory
 /// or flood the bounded diagnostic tail.
@@ -259,6 +293,104 @@ fn read_bounded_stderr_line(stream: &mut impl BufRead, bytes: &mut Vec<u8>) -> b
 mod tests {
     use super::*;
     use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn resume_with_large_generated_images_keeps_the_thread_and_the_next_rpc() {
+        use crate::codex::{names::Method, reply::Reply};
+        use crate::transcript::item::Item;
+
+        // Produce more than the old 64 MiB limit without a giant test input allocation.
+        let start = br#"{"id":7,"result":{"model":"gpt-5","modelProvider":"openai","thread":{"id":"trip","cwd":"/work","modelProvider":"openai"},"initialTurnsPage":{"data":[{"id":"t","status":"completed","items":[{"id":"first","type":"agentMessage","text":"Before"}"#;
+        let mut wire: Box<dyn Read> = Box::new(start.as_slice());
+        for i in 0..8 {
+            let image = format!(
+                r#",{{"id":"img-{i}","type":"imageGeneration","status":"completed","result":""#
+            );
+            wire = Box::new(
+                wire.chain(io::Cursor::new(image))
+                    .chain(io::repeat(b'A').take(8 * 1024 * 1024))
+                    .chain(&b"\"}"[..]),
+            );
+        }
+        let end = br#",{"id":"last","type":"agentMessage","text":"After"}]}]}}}
+{"id":8,"result":null}
+"#;
+        let mut input = BufReader::new(wire.chain(end.as_slice()));
+        let mut prefix = Vec::new();
+        let frame = read_stdout_frame(&mut input, &mut prefix, |id| {
+            assert_eq!(*id, RequestId::Number(7));
+            Some(ReplyTarget::Method(Method::Resume))
+        })
+        .unwrap()
+        .unwrap();
+        let Frame::Reply {
+            result: Ok(Reply::Resume(resume, None)),
+            ..
+        } = frame
+        else {
+            panic!("missing resume");
+        };
+        assert_eq!(resume.thread.id, "trip");
+        let page = resume.initial_turns_page.unwrap();
+        let items = &page.data[0].items;
+        assert_eq!(items.len(), 10);
+        assert!(matches!(&items[0].item, Item::AgentMessage { text, .. } if text == "Before"));
+        assert!(
+            matches!(&items[1].item, Item::Unknown { kind, status } if kind == "imageGeneration" && status == "completed")
+        );
+        assert!(matches!(&items[9].item, Item::AgentMessage { text, .. } if text == "After"));
+        assert_eq!(prefix.len(), STDOUT_BUFFER);
+        assert!(matches!(
+            read_stdout_frame(&mut input, &mut prefix, |_| None).unwrap(),
+            Some(Frame::Reply {
+                id: RequestId::Number(8),
+                result: Ok(Reply::Unknown(_))
+            })
+        ));
+        assert!(
+            read_stdout_frame(&mut input, &mut prefix, |_| None)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn streamed_reply_can_split_utf8_and_cannot_consume_a_following_record() {
+        use crate::codex::reply::Reply;
+        let mut input = br#"{"id":3,"result":""#.to_vec();
+        input.resize(STDOUT_BUFFER - 1, b'a');
+        input.extend_from_slice("ø\\nend\"}\r\n".as_bytes());
+        input.extend_from_slice(br#"{"id":4,"result":"ok"}"#);
+        let mut reader = BufReader::with_capacity(47, input.as_slice());
+        let mut prefix = Vec::new();
+        for (seq, suffix) in [(3, "ø\nend"), (4, "ok")] {
+            let frame = read_stdout_frame(&mut reader, &mut prefix, |_| None)
+                .unwrap()
+                .unwrap();
+            assert!(
+                matches!(frame, Frame::Reply { id: RequestId::Number(n), result: Ok(Reply::Unknown(value)) }
+                if n == seq && value.as_str().unwrap().ends_with(suffix))
+            );
+        }
+    }
+
+    #[test]
+    fn an_incomplete_large_record_cannot_borrow_the_next_line() {
+        let mut input = vec![b' '; STDOUT_BUFFER];
+        input.extend_from_slice(b"{\"id\":3,\"result\":\n{\"id\":4,\"result\":null}\n");
+        let mut stream = input.as_slice();
+        let mut prefix = Vec::new();
+        assert!(
+            read_stdout_frame(&mut stream, &mut prefix, |_| panic!("incomplete reply")).is_err()
+        );
+        assert!(matches!(
+            read_stdout_frame(&mut stream, &mut prefix, |_| None).unwrap(),
+            Some(Frame::Reply {
+                id: RequestId::Number(4),
+                ..
+            })
+        ));
+    }
 
     #[test]
     fn bounded_stderr_line_discards_overflow_without_splitting_into_extra_lines() {
