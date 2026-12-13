@@ -413,11 +413,9 @@ pub(super) enum Branch<K> {
 
 /// Whether a linked job counts as running or waiting in its lead's branch badge.
 fn linked_activity(worker: &LinkedWorkerSummary) -> (bool, bool) {
-    let running = matches!(
-        worker.status.as_str(),
-        "preparing" | "starting" | "running" | "returning_result"
-    );
-    (running, worker.status == "waiting_for_operator")
+    let waiting = worker.status == "waiting_for_operator";
+    let running = !waiting && ox_desk_core::worker_roster::linked_active(&worker.status);
+    (running, waiting)
 }
 
 /// The linked jobs to nest under a lead. A job whose receiving session is

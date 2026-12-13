@@ -91,6 +91,15 @@ For a worker launched from another machine, find the host running it and
 tap **other workers** beside its name. Tap the worker title to open its
 transcript. Expanding the count leaves the current host selected.
 
+From the lead conversation, tap **Workers** beside the tools button or
+inside **Tools** on smaller screens. Its count includes running jobs and
+workers waiting for you. **Active** groups them by machine. **History**
+keeps earlier jobs, including failures. When all work is done, open
+**Tools → Worker history**. Tap a row with a chevron to open its transcript.
+For a linked worker, the lead host must report its destination and the phone
+needs a pairing with the machine running the worker. If the lead only has
+a summary, try **other workers** on that machine.
+
 To put your most-used host first, go to **Hosts** and tap **Reorder**.
 Use **Up** and **Down**, then tap **Done**. Each move saves immediately on
 this phone. New hosts follow the ones you ordered, sorted by name.

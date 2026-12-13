@@ -9,7 +9,10 @@ use crate::views::worker_sheet::OpenWorkerHosts;
 use crate::{activity, col, kit::button, row};
 use gpui::{prelude::FluentBuilder, *};
 use ox_desk_core::host_protocol::{Scope, SessionOutcome};
-use ox_desk_core::origin::LinkedWorkerSummary;
+use ox_desk_core::{
+    origin::{LinkedWorkerSummary, linked_worker_roster},
+    worker_roster,
+};
 
 impl Workbench {
     /// The recorded parent of an open worker or native subagent. The launch stamp
@@ -205,6 +208,7 @@ impl Workbench {
     /// Open the Workers panel of `id`, the thread being selected.
     pub(in crate::views) fn show_worker_results(&mut self, id: String, cx: &mut Context<Self>) {
         self.worker_results_open = Some(id);
+        self.worker_history = None;
         cx.notify();
     }
     pub(super) fn workers_line(&self, p: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -222,9 +226,9 @@ impl Workbench {
             .get(&(scope, owner.clone()))
             .map(Vec::as_slice)
             .unwrap_or_default();
-        let linked: Vec<LinkedWorkerSummary> = store
+        let mut linked = store
             .session_mark(id, "linked_workers")
-            .and_then(|value| serde::Deserialize::deserialize(value).ok())
+            .map(linked_worker_roster)
             .unwrap_or_default();
         let is_open = self.worker_results_open.as_deref() == Some(id);
         let index = self.workers.read(cx);
@@ -244,84 +248,131 @@ impl Workbench {
                     .iter()
                     .any(|w| w.target.project == self.project && w.target.id == row.id)
         };
-        let (subagents, subagent_count) = if is_open {
-            let mut list: Vec<WorkerRow> = store
-                .threads()
-                .iter()
-                .filter(is_untracked_subagent)
-                .map(|row| {
-                    let active = store
+        // Count native children when closed without building rows for the panel.
+        let mut subagents = Vec::new();
+        let native = store
+            .threads()
+            .iter()
+            .filter(is_untracked_subagent)
+            .map(|row| {
+                let waiting = store
+                    .asks()
+                    .iter()
+                    .any(|ask| ask.thread.as_deref() == Some(row.id.as_str()));
+                let active = waiting
+                    || store
                         .transcript(&row.id)
                         .is_some_and(|t| t.active_turn().is_some())
-                        || row.status.as_ref().is_some_and(|s| s.kind == "active");
-                    let waiting = store
-                        .asks()
-                        .iter()
-                        .any(|ask| ask.thread.as_deref() == Some(row.id.as_str()));
-                    let status = if waiting {
-                        "Needs you"
-                    } else if active {
-                        "Running"
-                    } else {
-                        "Subagent"
-                    };
-                    WorkerRow {
+                    || row.status.as_ref().is_some_and(|s| s.kind == "active");
+                if is_open {
+                    subagents.push(WorkerRow {
                         target: ParentLink {
                             project: self.project.clone(),
                             route: Some(self.route.clone()),
                             id: row.id.clone(),
                             title: Some(row.title().to_owned()),
                         },
-                        status,
-                        active: active || waiting,
+                        status: if waiting {
+                            "Needs you"
+                        } else if active {
+                            "Running"
+                        } else {
+                            "Subagent"
+                        },
+                        active,
                         billing: self.route.label(),
                         access: "Subagent".into(),
                         model: row.model.clone(),
-                    }
-                })
-                .collect();
-            // The host index also sees native children that run in another checkout.
-            list.extend(native_results.iter().cloned());
-            let len = list.len();
-            (list, len)
-        } else {
-            let count =
-                store.threads().iter().filter(is_untracked_subagent).count() + native_results.len();
-            (Vec::new(), count)
-        };
-        let count = workers.len() + subagent_count + linked.len();
-        if count > 0 {
-            let label = format!("Workers ({count}) {}", if is_open { "▾" } else { "▸" });
-            let mut panel = col().gap_1().child(row().child(button(
+                    });
+                }
+                active
+            });
+        let indexed = workers.iter().chain(native_results);
+        let counts = worker_roster::Counts::from_activity(
+            native.chain(indexed.clone().map(|w| w.active)).chain(
+                linked
+                    .iter()
+                    .map(|w| worker_roster::linked_active(&w.status)),
+            ),
+        );
+        if counts.total() > 0 {
+            let history = self.worker_history.unwrap_or(counts.active == 0);
+            let mut header = row().gap_1().flex_wrap().child(button(
                 p,
                 "worker-results-toggle",
-                label,
+                if is_open {
+                    "Workers ▾".to_owned()
+                } else {
+                    format!("{} ▸", counts.label())
+                },
                 false,
                 true,
                 cx.listener(move |s, _, _, cx| {
                     s.worker_results_open = (!is_open).then(|| owner.clone());
+                    s.worker_history = (!is_open).then_some(counts.active == 0);
                     cx.notify();
                 }),
-            )));
-            if is_open {
-                let mut list = col()
-                    .id("worker-results")
-                    .max_h(px(190.))
-                    .overflow_y_scroll()
-                    .p_2()
-                    .gap_1()
-                    .bg(rgb(p.panel))
-                    .border_1()
-                    .border_color(rgb(p.line));
-                for (position, worker) in workers.iter().chain(subagents.iter()).enumerate() {
+            ));
+            if !is_open {
+                return Some(header.into_any_element());
+            }
+            for (past, id, label) in [
+                (
+                    false,
+                    "worker-results-active",
+                    format!("Active · {}", counts.active),
+                ),
+                (
+                    true,
+                    "worker-results-history",
+                    format!("History · {}", counts.history),
+                ),
+            ] {
+                header = header.child(crate::kit::choice_button(
+                    p,
+                    id,
+                    label,
+                    history == past,
+                    true,
+                    cx.listener(move |s, _, _, cx| {
+                        s.worker_history = Some(past);
+                        cx.notify();
+                    }),
+                ));
+            }
+            let mut list = col()
+                .id(if history {
+                    "worker-history"
+                } else {
+                    "worker-results"
+                })
+                .max_h(px(190.))
+                .overflow_y_scroll()
+                .p_2()
+                .gap_1()
+                .bg(rgb(p.panel))
+                .border_1()
+                .border_color(rgb(p.line));
+            if (history && counts.history == 0) || (!history && counts.active == 0) {
+                list = list.child(crate::small(
+                    p,
+                    if history {
+                        "No past workers"
+                    } else {
+                        "No active workers"
+                    },
+                ));
+            }
+            for (position, worker) in indexed.chain(&subagents).enumerate() {
+                if worker.active != history {
                     list = list.child(Self::worker_result(worker, position, p, cx));
                 }
-                for worker in linked {
-                    list = list.child(self.linked_worker_result(worker, p, cx));
-                }
-                panel = panel.child(list);
             }
-            return Some(panel.into_any_element());
+            linked.retain(|w| worker_roster::linked_active(&w.status) != history);
+            for worker in worker_roster::by_host(&mut linked).into_iter().flatten() {
+                list = list.child(self.linked_worker_result(worker, p, cx));
+            }
+            return Some(col().gap_1().child(header).child(list).into_any_element());
         }
         if store.is_host_client()
             && self.route.runtime.supports_workers()
@@ -416,7 +467,7 @@ impl Workbench {
 
     pub(super) fn linked_worker_result(
         &self,
-        worker: LinkedWorkerSummary,
+        worker: &LinkedWorkerSummary,
         p: Palette,
         cx: &Context<Self>,
     ) -> AnyElement {
@@ -439,10 +490,14 @@ impl Workbench {
         if let Some(model) = &worker.actual_model {
             meta.push_str(&format!(" · {model}"));
         }
-        let title = worker
+        let label = match worker
             .title
-            .unwrap_or_else(|| format!("Worker #{}", worker.job));
-        let label = format!("{title} on {}", worker.name);
+            .as_deref()
+            .filter(|title| !title.trim().is_empty())
+        {
+            Some(title) => format!("{title} on {}", worker.name),
+            None => format!("Worker #{} on {}", worker.job, worker.name),
+        };
         col()
             .gap_1()
             .child(row().child(button(

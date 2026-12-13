@@ -76,6 +76,8 @@ and always pair color with visible text.
 
 Home, Activity and each project hub follow the [shared lead and worker rules](../../docs/design-system.md#leads-and-workers-in-session-lists). Tapping the lead opens the conversation. Its separate worker disclosure expands the nested rows and keeps the lead in place. A worker search result includes its lead even when only the child's title matches.
 
+Inside a conversation, one **Workers** control counts active work. It shares the route and access row when space allows and moves into **Tools** at narrow widths or larger type. If only history remains, **Worker history** lives in **Tools**. Keep the **Active** and **History** choices above the scrolling list. Group linked workers by host identity. The whole row opens a transcript when the lead supplies a destination. A summary without a destination has no chevron.
+
 ## All hosts scope on Home
 
 The Home header has the OX mark, title and **More**. Three quick taps on the mark reveal the sky, star hunt and game mascot. **Hide** returns to a plain header. Five quick taps still open the cabinet. Keep these extras off the default screen.

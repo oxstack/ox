@@ -1,11 +1,15 @@
-use super::{Mobile, Screen, SessionOpen, button};
+use super::{Mobile, Screen, SessionOpen};
 use crate::{
+    arcade::{self, Palette, Tone},
     linked_worker_open::{self, Parent, Target},
-    move_open, remote,
+    move_open, remote, route_picker,
 };
 use flume::Receiver;
-use gpui::{AppContext as _, Context, IntoElement, SharedString, Window};
-use gpui_component::Disableable as _;
+use gpui::{
+    AppContext as _, Context, InteractiveElement as _, IntoElement, ParentElement as _,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
+    prelude::FluentBuilder, px, rgb,
+};
 use ox_desk_core::{links::LinkEvent, origin::LinkedWorkerSummary, store::Connection};
 use ox_host_web::client::PairedClient;
 use uuid::Uuid;
@@ -36,23 +40,97 @@ impl Opening {
 }
 
 impl Mobile {
-    pub(super) fn linked_worker_action(
+    /// Only a worker with the existing verified opening path gets a disclosure.
+    pub(super) fn linked_worker_row(
         &self,
         worker: &LinkedWorkerSummary,
         cx: &mut Context<Self>,
-    ) -> Option<impl IntoElement> {
-        let target = Target::read(worker)?;
-        let source = self.linked_worker_source()?;
-        (source.parent.host != target.host).then(|| {
-            button(
-                SharedString::from(format!("open-linked-worker-{}", target.job)),
-                "Open worker",
+    ) -> gpui::AnyElement {
+        let palette = Palette::get(cx);
+        let title = worker
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .unwrap_or("Worker");
+        let route =
+            route_picker::conversation_model_label(&worker.route, worker.actual_model.as_deref());
+        let active = ox_desk_core::worker_roster::linked_active(&worker.status);
+        let open = Target::read(worker)
+            .zip(self.linked_worker_source())
+            .filter(|(target, source)| source.parent.host != target.host);
+        let badge = match worker.status.as_str() {
+            "waiting_for_operator" => Some((Tone::Warning, "NEEDS YOU")),
+            "running" => Some((Tone::Success, "LIVE")),
+            _ => None,
+        };
+        let mut meta = format!("{route} · #{}", worker.job);
+        if badge.is_none() {
+            meta = format!("{} · {meta}", worker.status_label());
+        }
+        let body = div()
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .min_h(px(arcade::TOUCH_TARGET))
+            .flex_shrink_0()
+            .justify_center()
+            .px(px(12.))
+            .py(px(5.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .child(arcade::cartridge(
+                        palette,
+                        arcade::cartridge_for_route(&worker.route),
+                        active,
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg))
+                            .child(title.to_owned()),
+                    )
+                    .when_some(badge, |row, (tone, label)| {
+                        row.child(arcade::status_pill(palette, tone, label, cx))
+                    })
+                    .when(open.is_some(), |row| {
+                        row.child(div().text_color(rgb(palette.muted)).child("›"))
+                    }),
             )
-            .disabled(self.busy)
-            .on_click(cx.listener(move |app, _, window, cx| {
-                app.open_linked_worker(&source, target.clone(), window, cx);
-            }))
-        })
+            .child(
+                div()
+                    .pl(px(22.))
+                    .text_xs()
+                    .text_color(rgb(palette.muted))
+                    .min_w_0()
+                    .truncate()
+                    .child(meta),
+            );
+        let Some((target, source)) = open else {
+            return body.into_any_element();
+        };
+        body.id(SharedString::from(format!(
+            "open-linked-worker-{}-{}",
+            target.host, target.job
+        )))
+        .active(move |style| style.bg(rgb(arcade::pressed_card_bg(palette))))
+        .aria_label(format!(
+            "Open worker {title} on {}, {}, job {}",
+            worker.name,
+            worker.status_label(),
+            worker.job
+        ))
+        .on_click(cx.listener(move |app, _, window, cx| {
+            app.open_linked_worker(&source, target.clone(), window, cx);
+        }))
+        .into_any_element()
     }
 
     fn linked_worker_source(&self) -> Option<Source> {

@@ -49,6 +49,7 @@ pub(super) struct Overview {
     pub(super) prefs: Preferences,
     pub(super) hunt: ox_desk_core::home_scene::Hunt,
     feeds: HashMap<String, Feed>,
+    host_ids: crate::linked_worker_open::HostIds,
     order: pure::Order,
     /// One-line hosts whose explanation is shown, by pairing.
     notes_open: HashSet<String>,
@@ -79,6 +80,7 @@ impl Default for Overview {
             prefs: preferences::load_all_hosts(),
             hunt: Default::default(),
             feeds: HashMap::new(),
+            host_ids: Default::default(),
             order: pure::Order::default(),
             notes_open: HashSet::new(),
             more_open: false,
@@ -150,6 +152,30 @@ enum Started {
 }
 
 impl Mobile {
+    pub(crate) fn remember_catalog_host(&mut self, id: Option<&str>) {
+        if let Some(pairing) = self.pairing.as_deref() {
+            self.overview.host_ids.observe(pairing, id);
+        }
+    }
+
+    pub(super) fn linked_lead_label(
+        &self,
+        parent: Option<&crate::session_tree::ParentLookup>,
+    ) -> Option<String> {
+        let crate::session_tree::ParentLookup::LinkedHost { host } = parent? else {
+            return None;
+        };
+        let paired = self
+            .hosts
+            .iter()
+            .filter(|h| !h.legacy)
+            .filter_map(|h| Some((h.pairing.as_str(), h.name.as_deref()?)));
+        self.overview
+            .host_ids
+            .name(host, paired)
+            .map(|name| format!("Lead on {name}"))
+    }
+
     fn openable_hosts(&self) -> usize {
         self.hosts.iter().filter(|host| !host.legacy).count()
     }
@@ -166,6 +192,9 @@ impl Mobile {
 
     /// The paired host list was read, here or by the Hosts tab.
     pub(super) fn overview_hosts_read(&mut self) {
+        self.overview
+            .host_ids
+            .retain(|key| self.hosts.iter().any(|h| h.pairing == key));
         if !self.overview.hosts_known {
             self.overview.hosts_known = true;
             self.overview.revision += 1;
@@ -502,6 +531,7 @@ impl Mobile {
                     .await;
                 let wait = match started {
                     Ok(Started::Watch(watch)) => {
+                        let mut hello = Some(watch.host_id.as_deref());
                         let incoming = watch.events();
                         while let Ok(first) = incoming.recv_async().await {
                             let mut batch = vec![first];
@@ -513,6 +543,9 @@ impl Mobile {
                                 let Some(feed) = app.overview.feeds.get_mut(&pairing) else {
                                     return false;
                                 };
+                                if let Some(id) = hello.take() {
+                                    app.overview.host_ids.observe(&pairing, id);
+                                }
                                 let mut open = true;
                                 for event in batch {
                                     match event {
@@ -961,10 +994,11 @@ impl Mobile {
             recent.id
         );
         let badge = catalog::status_badge(row.status);
+        let friendly = self.linked_lead_label(recent.parent.as_ref());
+        let parent_label = friendly.as_deref().or(row.parent_label.as_deref());
         let detail = if !row.band && row.depth == 0 && recent.role.is_subordinate() {
-            let parent = row
-                .parent_label
-                .clone()
+            let parent = parent_label
+                .map(str::to_owned)
                 .unwrap_or_else(|| defined::compact_path(&recent.scope.project));
             Some(match recent.role.eyebrow() {
                 Some(role) => format!("{role} · {parent}"),
@@ -984,12 +1018,7 @@ impl Mobile {
                 let folder = defined::compact_path(&recent.scope.project);
                 let place = defined::owner_name(projects, &recent.scope.project)
                     .map_or(folder.clone(), |name| format!("{name} · {folder}"));
-                pure::band_detail(
-                    &host.name,
-                    row.lead.as_deref(),
-                    row.parent_label.as_deref(),
-                    &place,
-                )
+                pure::band_detail(&host.name, row.lead.as_deref(), parent_label, &place)
             })
         };
         // The worker toggle keeps its own 44pt target even when there is
@@ -1623,6 +1652,10 @@ impl Mobile {
         let now = now_ms();
         let secs = now / 1000;
         self.show_hosts_fixture();
+        let lead_id = "ee93549c-9f90-4133-9593-826f33e56e14";
+        self.overview
+            .host_ids
+            .observe("fixture-n0rpan", Some(lead_id));
         self.overview.prefs.set_scope(ScopeChoice::All);
         let scope = |project: &str| Scope {
             project: project.into(),
@@ -1732,7 +1765,7 @@ impl Mobile {
             vec![
                 SessionView {
                     detail: pure::linked_fixture(
-                        "n0rpan",
+                        lead_id,
                         &scope("/work/ox"),
                         &scope("/srv/work").route,
                         42,
@@ -1741,7 +1774,7 @@ impl Mobile {
                 },
                 SessionView {
                     detail: pure::linked_fixture(
-                        "n0rpan",
+                        lead_id,
                         &scope("/work/ox"),
                         &scope("/srv/work").route,
                         43,
