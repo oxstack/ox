@@ -414,22 +414,44 @@ impl Workspace {
         true
     }
 
-    /// The Hosts page's link to the host order opens it in the visible
-    /// host's Settings.
+    /// The host view the workbench shows once the Hosts page and the fleet
+    /// pages are closed: the active host, or this computer.
+    fn workbench_host(&self) -> Option<&Entity<Host>> {
+        match &self.active {
+            Some(id) => self.hosts.get(id),
+            None => self.local.as_ref(),
+        }
+    }
+
+    /// The Hosts page's link to the host order closes that page and opens
+    /// the order in the workbench host's Settings. Without a workbench host,
+    /// as on a client-only desktop before a host is chosen, the page does not
+    /// offer the link.
     fn watch_host_order(
         hosts: &Entity<crate::preferences::Hosts>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let workspace = cx.weak_entity();
+        hosts.update(cx, |hosts, _| {
+            hosts.offer_order_link(std::rc::Rc::new(move |cx: &App| {
+                workspace
+                    .upgrade()
+                    .is_some_and(|ws| ws.read(cx).workbench_host().is_some())
+            }))
+        });
         cx.subscribe_in(
             hosts,
             w,
             |s, _, _: &crate::preferences::ShowHostOrder, w, cx| {
-                let Some(view) = s.visible_host().cloned() else {
+                let Some(view) = s.workbench_host().cloned() else {
                     return;
                 };
                 s.settings = None;
                 s.page = None;
+                s.chooser = None;
+                s.searching = false;
+                s.search_return = None;
                 view.update(cx, |view, cx| view.show_host_order(w, cx));
                 cx.notify();
             },

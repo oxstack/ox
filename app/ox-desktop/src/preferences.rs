@@ -383,6 +383,19 @@ impl Preferences {
         self.open_search_field(rail::SearchField::AllHosts, window, cx);
     }
 
+    /// Scroll to the field opened from elsewhere again, once the first load
+    /// has drawn the page: before it, Settings shows only "Loading settings…"
+    /// and the first scroll found nothing to scroll to. The scroll lands at
+    /// the start of the next frame and is drawn by the one after, so both are
+    /// requested: an idle window draws no frame of its own.
+    fn scroll_to_search_target(&mut self, window: &mut Window, cx: &mut App) {
+        if let Some((_, anchor)) = &self.search_target {
+            anchor.scroll_to(window, cx);
+            window.on_next_frame(|window, _| window.refresh());
+            window.refresh();
+        }
+    }
+
     /// Keep Settings open and put focus back on it, for a second ⌘K request.
     pub(crate) fn focus_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.focus.focus(window, cx);
@@ -522,7 +535,13 @@ impl Preferences {
                 .await;
             let _ = view.update_in(cx, |s, w, cx| {
                 s.saving = false;
-                s.initial_loading = false;
+                if std::mem::take(&mut s.initial_loading) && s.search_target.is_some() {
+                    let view = cx.entity();
+                    w.on_next_frame(move |w, cx| {
+                        view.update(cx, |s, cx| s.scroll_to_search_target(w, cx))
+                    });
+                    w.refresh();
+                }
                 match result {
                     Ok(data) => {
                         s.conflict = None;

@@ -18,6 +18,8 @@ use std::io;
 /// The operator asked to change the order of their hosts, which Appearance &
 /// input → All hosts overview edits.
 pub(crate) struct ShowHostOrder;
+/// Whether the link to the host order can open it now.
+pub(crate) type OrderLink = std::rc::Rc<dyn Fn(&App) -> bool>;
 impl EventEmitter<ShowHostOrder> for Hosts {}
 
 pub(crate) struct Hosts {
@@ -46,6 +48,9 @@ pub(crate) struct Hosts {
     failed: bool,
     _directory: Subscription,
     _order: Subscription,
+    /// Whether the link to the host order can open it now. Settings always
+    /// can; the workspace's own Hosts page needs a host to open Settings on.
+    order_link: Option<OrderLink>,
 }
 impl Hosts {
     pub fn new(w: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -76,6 +81,7 @@ impl Hosts {
             }),
             // The roster follows the operator's host order.
             _order: cx.observe_global::<crate::app::overview::Settings>(|_, cx| cx.notify()),
+            order_link: None,
             notice: loaded
                 .as_ref()
                 .err()
@@ -149,6 +155,11 @@ impl Hosts {
             cx.notify();
         }
     }
+    /// Offer the link to the host order only while `offered` holds.
+    pub(crate) fn offer_order_link(&mut self, offered: OrderLink) {
+        self.order_link = Some(offered);
+    }
+
     pub(crate) fn select(&mut self, host: Option<SavedHost>, cx: &mut Context<Self>) {
         self.links = None;
         self.selected = host;
@@ -1249,7 +1260,7 @@ impl Render for Hosts {
         if machines != 0 {
             page = page.child(roster);
         }
-        if machines > 1 {
+        if machines > 1 && self.order_link.as_ref().is_none_or(|offered| offered(cx)) {
             page = page.child(row().child(kit::toolbar_button(
                 p,
                 "host-order",
