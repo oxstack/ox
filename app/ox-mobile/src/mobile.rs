@@ -3015,7 +3015,7 @@ impl Mobile {
         let alert_pairing = binding.clone();
         self.adopt_host(pairing, origin, client, identity, window, cx);
         self.navigate(Screen::Projects, window, cx);
-        // Home's scope control needs the saved host list.
+        // Home and the host picker share the saved host list.
         self.read_overview_hosts(window, cx);
         // `adopt_host` ran while still on the previous screen (e.g. Hosts), so
         // pre-warm the standby session link now that Home is active.
@@ -3492,9 +3492,7 @@ impl Mobile {
                 match result {
                     Ok((origin, client, identity)) => {
                         app.connected(selected.clone(), origin, client, identity, None, window, cx);
-                        if !matches!(destination, fleet::Destination::Home)
-                            && app.pairing.as_deref() == Some(selected.as_str())
-                            && app.client.is_some()
+                        if app.pairing.as_deref() == Some(selected.as_str()) && app.client.is_some()
                         {
                             app.open_fleet_destination(destination, window, cx);
                         }
@@ -6884,6 +6882,15 @@ impl Render for Mobile {
             Screen::WebSearch => "Web search",
         }
         .to_owned();
+        let title = if self.screen == Screen::Projects
+            && !self.all_hosts_selected()
+            && !self.directory.support.scratch
+            && !self.directory.support.projects
+        {
+            self.home_host_name()
+        } else {
+            title
+        };
         let error_location = format!("Mobile → {title}");
         let back = self.screen_back(cx);
         let palette = Palette::get(cx);
@@ -6972,7 +6979,7 @@ impl Render for Mobile {
             (None, Some(title))
         } else {
             let title = title
-                .when(!home_controls, |title| title.flex_1())
+                .flex_1()
                 .when(!narrow_large_text, |title| title.truncate());
             (Some(title), None)
         };
@@ -7085,45 +7092,51 @@ impl Render for Mobile {
             })
             .children(inline_title)
             .when(home_controls, |header| {
-                let expanded = self.overview.prefs.scene();
+                let more = self.overview.more_open;
                 header
-                    // Keep the sun and moon clear of both tap targets.
+                    .when(self.overview.prefs.scene(), |header| {
+                        header
+                            .child(
+                                button("home-pocket-game", "")
+                                    .ghost()
+                                    .w(px(arcade::TOUCH_TARGET))
+                                    .px_0()
+                                    .accessibility_label("Play Ox Jump")
+                                    .child(arcade::home_scene::mascot(palette, self.overview.hunt))
+                                    .on_click(cx.listener(|app, _, window, cx| {
+                                        app.open_pocket_cabinet(
+                                            ox_desk_core::pocket_arcade::CartridgeGame::OxJump,
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                button("hide-home-scene", "Hide")
+                                    .ghost()
+                                    .accessibility_label("Hide the arcade scene")
+                                    .on_click(
+                                        cx.listener(|app, _, _, cx| app.toggle_home_scene(cx)),
+                                    ),
+                            )
+                    })
                     .child(
-                        div()
-                            .relative()
-                            .flex_1()
-                            .min_w_0()
-                            .h(px(arcade::TOUCH_TARGET))
-                            .overflow_hidden()
-                            .child(arcade::sky::horizon(
-                                palette,
-                                ox_desk_core::sky_clock::ClockSky::now(),
-                            )),
-                    )
-                    .child(
-                        button("home-pocket-game", "")
+                        button("home-more", if more { "Close" } else { "More" })
                             .ghost()
-                            .w(px(arcade::TOUCH_TARGET))
-                            .px_0()
-                            .accessibility_label("Play Ox Jump")
-                            .child(arcade::home_scene::mascot(palette, self.overview.hunt))
-                            .on_click(cx.listener(|app, _, window, cx| {
-                                app.open_pocket_cabinet(
-                                    ox_desk_core::pocket_arcade::CartridgeGame::OxJump,
-                                    window,
-                                    cx,
-                                );
-                            })),
-                    )
-                    .child(
-                        button("home-scene", if expanded { "Scene −" } else { "Scene +" })
-                            .ghost()
-                            .accessibility_label(if expanded {
-                                "Hide the arcade scene"
+                            .accessibility_label(if more {
+                                "Close Home actions"
                             } else {
-                                "Show the arcade scene"
+                                "More Home actions"
                             })
-                            .on_click(cx.listener(|app, _, _, cx| app.toggle_home_scene(cx))),
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                app.overview.more_open = !app.overview.more_open;
+                                if app.overview.more_open {
+                                    window.blur(cx);
+                                    app.reveal_home_header();
+                                }
+                                cx.notify();
+                            })),
                     )
             })
             .children(conversation_state)
@@ -7268,7 +7281,7 @@ impl Render for Mobile {
             .pr(insets.right + padding)
             .pb(px(8.))
             .pl(insets.left + padding)
-            .when(show_marquee && !home_controls, |bar| {
+            .when(show_marquee && self.overview.prefs.scene(), |bar| {
                 bar.child(arcade::sky::horizon(
                     palette,
                     ox_desk_core::sky_clock::ClockSky::now(),
@@ -7619,6 +7632,14 @@ impl Mobile {
     fn tap_home_marquee(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         arcade::haptics::trigger(arcade::haptics::Haptic::Light);
         let unlocked = self.marquee_egg.tap(std::time::Instant::now());
+        if self.screen == Screen::Projects
+            && self.has_host_tab()
+            && self.marquee_egg.reveals_scene()
+            && !self.overview.prefs.scene()
+        {
+            self.overview.more_open = false;
+            self.toggle_home_scene(cx);
+        }
         self.marquee_shimmer_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(950))
@@ -8352,7 +8373,7 @@ impl Mobile {
         } else {
             format!("PROJECTS · {project_count}")
         };
-        // Scope and refresh now live in the shared Home header.
+        // Browse is specific to folder-only hosts.
         column().pb_2()
             .child(
                 div().flex().items_center().gap_2()
@@ -8365,7 +8386,6 @@ impl Mobile {
                         }))),
             )
             .children(self.saved_home_note(cx))
-            .children(self.home_actions(entity, window, cx))
             .children(self.needs_you_action(entity, window))
             .children(self.catalog_reconnect_action(entity, window))
             .when(self.browsing_unavailable, |view| {
@@ -8834,6 +8854,19 @@ impl Mobile {
     fn hosts_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::get(cx);
         scroll("paired-hosts")
+            .when(self.all_hosts_offered() && !self.reordering(Screen::Hosts), |view| {
+                view.child(
+                    button("all-hosts-home", "All hosts")
+                        .selected(self.all_hosts_selected())
+                        .disabled(self.busy)
+                        .accessibility_label("Show threads from all hosts on Home")
+                        .on_click(cx.listener(|app, _, window, cx| {
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                            app.set_home_scope(crate::all_hosts::ScopeChoice::All, window, cx);
+                            app.navigate(Screen::Projects, window, cx);
+                        })),
+                )
+            })
             .when_some(self.fleet_overview(cx), |view, overview| view.child(overview))
             .child(self.host_list_heading("PAIRED HOSTS", Screen::Hosts, cx))
             .when(self.reordering(Screen::Hosts), |view| {

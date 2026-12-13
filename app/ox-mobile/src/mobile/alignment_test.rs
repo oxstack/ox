@@ -37,11 +37,11 @@ pub(super) fn start(app: &mut Mobile, cx: &mut Context<Mobile>) -> bool {
         // Home includes a section heading before each group.
         "home" | "saved-home" => Some(5),
         // The band (title, two rows), n0rpan's card (header, two rows), the
-        // outdated, offline and quiet host lines, and Studio's card
+        // outdated, offline and worker-only host lines, and Studio's card
         // (header, three rows).
         "all-hosts" => Some(13),
         "home-scene" => Some(2),
-        "host-workers" => Some(7),
+        "host-workers" => Some(8),
         "empty-home" => Some(3),
         "activity" => Some(2),
         // Not a virtual list: the editor reports itself.
@@ -136,6 +136,33 @@ pub(super) fn observe_host_order(editor: Div) -> Div {
     editor.on_children_prepainted(|children, _, _| {
         if children.len() >= 2 && HOST_ORDER.replace(false) {
             eprintln!("OX Mobile host order editor laid out");
+        }
+    })
+}
+
+/// Both halves of New thread touch. New project shares its baseline unless
+/// larger text moves the whole button to a second line.
+pub(super) fn observe_launch_row(row: Div, split: bool) -> Div {
+    if LAST_FIXTURE_ROW.get().is_none() {
+        return row;
+    }
+    row.on_children_prepainted(move |children, _, _| {
+        let [left, right] = children.as_slice() else {
+            panic!("expected two launch controls, got {children:?}");
+        };
+        for child in &children {
+            assert!(child.size.width >= px(crate::arcade::TOUCH_TARGET));
+            assert!(child.size.height >= px(crate::arcade::PRIMARY_HEIGHT));
+        }
+        if split || right.top() < left.bottom() {
+            assert!((left.top() - right.top()).abs() <= px(1.));
+            assert!((left.bottom() - right.bottom()).abs() <= px(1.));
+            assert!(right.left() >= left.right() - px(1.));
+            if split {
+                assert!((right.left() - left.right()).abs() <= px(1.));
+            }
+        } else {
+            assert!((left.left() - right.left()).abs() <= px(1.));
         }
     })
 }

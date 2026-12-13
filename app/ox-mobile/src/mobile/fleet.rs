@@ -27,7 +27,6 @@ use std::{
 
 #[derive(Clone)]
 pub(super) enum Destination {
-    Home,
     Terminal,
     Approvals,
     Routines(Option<(String, String)>),
@@ -36,7 +35,7 @@ pub(super) enum Destination {
     /// Activity's Needs approval list, from Home's All hosts overview; Back
     /// returns Home.
     NeedsYou,
-    /// That host's own Home, from the overview's host header or line: the host
+    /// That host's own Home, from Hosts or the overview. The host
     /// scope is chosen once the host is current.
     HostHome,
 }
@@ -239,7 +238,6 @@ impl Mobile {
         cx: &mut Context<Self>,
     ) {
         match destination {
-            Destination::Home => self.navigate(Screen::Projects, window, cx),
             Destination::Terminal => {
                 if let Some(client) = self.client.clone() {
                     self.show_host_terminal(client, Screen::Hosts, window, cx);
@@ -260,7 +258,10 @@ impl Mobile {
             }
             Destination::HostHome => {
                 self.set_home_scope(crate::all_hosts::ScopeChoice::Host, window, cx);
-                self.navigate(Screen::Projects, window, cx);
+                // Connecting a different host already navigated Home.
+                if self.screen != Screen::Projects {
+                    self.navigate(Screen::Projects, window, cx);
+                }
             }
         }
     }
@@ -284,7 +285,7 @@ impl Mobile {
             .map(|action| {
                 let pairing = pairing.to_owned();
                 let (id, destination) = match action {
-                    CardAction::Home | CardAction::Switch => ("host", Destination::Home),
+                    CardAction::Home | CardAction::Switch => ("host", Destination::HostHome),
                     CardAction::Terminal => ("host-terminal", Destination::Terminal),
                     CardAction::Routines => ("fleet-routines", Destination::Routines(None)),
                 };
