@@ -19,8 +19,10 @@
 //! when its state changes.
 //!
 //! [`choices`] reads and saves a device's own choices for the overview.
+//! [`order`] puts hosts in the order the operator chose.
 
 pub mod choices;
+pub mod order;
 
 /// What a top-level conversation is doing, after its workers are rolled up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
