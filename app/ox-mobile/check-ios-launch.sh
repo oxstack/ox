@@ -27,8 +27,20 @@ simctl=(xcrun simctl --set "$device_set")
 device=
 cleanup() {
   if [[ -n "$device" ]]; then
-    "${simctl[@]}" shutdown "$device" || true
-    "${simctl[@]}" delete "$device" || true
+    # CoreSimulator can stop answering after the final launch marker (#688).
+    # Bound the two best-effort operations separately so delete still runs
+    # after a stuck shutdown. Keep the launch check's original exit status.
+    python3 - "${simctl[@]}" "$device" <<'PY' || true
+import subprocess
+import sys
+
+*simctl, device = sys.argv[1:]
+for action in ("shutdown", "delete"):
+    try:
+        subprocess.run([*simctl, action, device], timeout=30, check=True)
+    except (OSError, subprocess.SubprocessError) as error:
+        print(f"::warning::iOS simulator cleanup ({action}): {error}", flush=True)
+PY
   fi
 }
 trap cleanup EXIT
