@@ -2552,6 +2552,9 @@ impl Mobile {
         if screen != Screen::Projects {
             self.cancel_invitation_open();
         }
+        if from != screen {
+            self.leave_host_list_extras(from);
+        }
         #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
         if self.opening_cross_host_tap && self.tap.phase().is_some() && self.screen != screen {
             self.interrupt_tap();
@@ -3442,6 +3445,7 @@ impl Mobile {
                     Ok(hosts) if app.hosts != hosts => {
                         app.hosts = hosts;
                         app.overview_hosts_read();
+                        app.settle_host_list_extras();
                         app.watch_fleet(window, cx);
                     }
                     Ok(_) => app.overview_hosts_read(),
@@ -3513,6 +3517,7 @@ impl Mobile {
             let _ = this.update(cx, |app, cx| {
                 if app.client.is_none() && app.hosts.is_empty() {
                     app.hosts = hosts;
+                    app.settle_host_list_extras();
                     cx.notify();
                 }
             });
@@ -3546,6 +3551,7 @@ impl Mobile {
                         app.inline_terminals.retain(|key, _| key.pairing != removed);
                         app.drafts.retain(|key, _| key.pairing != removed);
                         app.hosts.retain(|host| host.pairing != removed);
+                        app.settle_host_list_extras();
                         if app.hosts.is_empty() && app.client.is_none() {
                             app.navigate(Screen::Pair, window, cx);
                         }
@@ -5641,6 +5647,10 @@ impl Mobile {
                     if app.pairing_epoch != epoch {
                         return;
                     }
+                    // Hosts in the operator's order; each host's checkouts
+                    // keep their order.
+                    let destinations = app
+                        .arrange_by_host(destinations, |destination| destination.pairing.as_str());
                     if let Some(form) = app.handoff.as_mut()
                         && form.binding == expected_binding
                     {
@@ -5987,6 +5997,7 @@ impl Mobile {
                         let _ = DraftStorage::clear_pairing(&removed);
                         crate::launch_cache::clear_pairing(&removed);
                         app.hosts.retain(|host| host.pairing != removed);
+                        app.settle_host_list_extras();
                         app.client = None;
                         app.origin.clear();
                         app.pairing = next.clone();
@@ -6941,6 +6952,9 @@ impl Render for Mobile {
         }
         // Pair already showcases the full-size OX marquee in its hero card;
         // show the compact cabinet marquee on the Projects root header.
+        let show_header_settings =
+            self.screen == Screen::Projects && self.client.is_none() && !self.overview.fixture;
+        let home_controls = self.screen == Screen::Projects && !show_header_settings;
         let show_marquee = self.screen == Screen::Projects
             || (self.screen == Screen::ArcadeGallery
                 && self.gallery_scene == Some(arcade::gallery::GalleryScene::Projects));
@@ -6958,7 +6972,7 @@ impl Render for Mobile {
             (None, Some(title))
         } else {
             let title = title
-                .flex_1()
+                .when(!home_controls, |title| title.flex_1())
                 .when(!narrow_large_text, |title| title.truncate());
             (Some(title), None)
         };
@@ -7019,8 +7033,6 @@ impl Render for Mobile {
                 })
             });
         let back_locked = self.navigation_locked;
-        let show_header_settings =
-            self.screen == Screen::Projects && self.client.is_none() && !self.overview.fixture;
         let header = div()
             .flex()
             .min_h(px(arcade::TOUCH_TARGET))
@@ -7072,38 +7084,48 @@ impl Render for Mobile {
                 )
             })
             .children(inline_title)
-            .when(
-                self.screen == Screen::Projects && !show_header_settings,
-                |header| {
-                    let expanded = self.overview.prefs.scene();
-                    header
-                        .child(
-                            button("home-pocket-game", "")
-                                .ghost()
-                                .w(px(arcade::TOUCH_TARGET))
-                                .px_0()
-                                .accessibility_label("Play Ox Jump")
-                                .child(arcade::home_scene::mascot(palette, self.overview.hunt))
-                                .on_click(cx.listener(|app, _, window, cx| {
-                                    app.open_pocket_cabinet(
-                                        ox_desk_core::pocket_arcade::CartridgeGame::OxJump,
-                                        window,
-                                        cx,
-                                    );
-                                })),
-                        )
-                        .child(
-                            button("home-scene", if expanded { "Scene −" } else { "Scene +" })
-                                .ghost()
-                                .accessibility_label(if expanded {
-                                    "Hide the arcade scene"
-                                } else {
-                                    "Show the arcade scene"
-                                })
-                                .on_click(cx.listener(|app, _, _, cx| app.toggle_home_scene(cx))),
-                        )
-                },
-            )
+            .when(home_controls, |header| {
+                let expanded = self.overview.prefs.scene();
+                header
+                    // Keep the sun and moon clear of both tap targets.
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_w_0()
+                            .h(px(arcade::TOUCH_TARGET))
+                            .overflow_hidden()
+                            .child(arcade::sky::horizon(
+                                palette,
+                                ox_desk_core::sky_clock::ClockSky::now(),
+                            )),
+                    )
+                    .child(
+                        button("home-pocket-game", "")
+                            .ghost()
+                            .w(px(arcade::TOUCH_TARGET))
+                            .px_0()
+                            .accessibility_label("Play Ox Jump")
+                            .child(arcade::home_scene::mascot(palette, self.overview.hunt))
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                app.open_pocket_cabinet(
+                                    ox_desk_core::pocket_arcade::CartridgeGame::OxJump,
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    )
+                    .child(
+                        button("home-scene", if expanded { "Scene −" } else { "Scene +" })
+                            .ghost()
+                            .accessibility_label(if expanded {
+                                "Hide the arcade scene"
+                            } else {
+                                "Show the arcade scene"
+                            })
+                            .on_click(cx.listener(|app, _, _, cx| app.toggle_home_scene(cx))),
+                    )
+            })
             .children(conversation_state)
             .children(terminal_controls)
             .when(show_header_settings, |header| {
@@ -7246,7 +7268,7 @@ impl Render for Mobile {
             .pr(insets.right + padding)
             .pb(px(8.))
             .pl(insets.left + padding)
-            .when(show_marquee, |bar| {
+            .when(show_marquee && !home_controls, |bar| {
                 bar.child(arcade::sky::horizon(
                     palette,
                     ox_desk_core::sky_clock::ClockSky::now(),
@@ -8886,7 +8908,10 @@ impl Mobile {
         let palette = Palette::get(cx);
         scroll("paired-hosts")
             .when_some(self.fleet_overview(cx), |view, overview| view.child(overview))
-            .child(arcade::section_rule(palette, "PAIRED HOSTS", cx))
+            .child(self.host_list_heading("PAIRED HOSTS", Screen::Hosts, cx))
+            .when(self.reordering(Screen::Hosts), |view| {
+                view.child(self.host_order_editor(cx))
+            })
             .when(self.busy, |view| {
                 view.child(arcade::card(palette).child("Loading hosts…"))
             })
@@ -8900,7 +8925,13 @@ impl Mobile {
                     ),
                 )
             })
-            .children(self.hosts.iter().enumerate().map(|(index, host)| {
+            .children(
+                (!self.reordering(Screen::Hosts))
+                    .then(|| self.ordered_hosts())
+                    .into_iter()
+                    .flatten()
+                    .enumerate()
+                    .map(|(index, host)| {
                 let pairing = host.pairing.clone();
                 let title = host
                     .name

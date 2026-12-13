@@ -1437,7 +1437,12 @@ impl Mobile {
     /// Home's top row. With two or more paired hosts its first control is
     /// the scope: All hosts, or the selected host, whose segment opens the
     /// Hosts screen when it is already selected.
-    pub(super) fn host_bar(&self, entity: &gpui::Entity<Self>, window: &Window) -> gpui::Div {
+    pub(super) fn host_bar(
+        &self,
+        entity: &gpui::Entity<Self>,
+        window: &Window,
+        cx: &App,
+    ) -> gpui::Div {
         let host_label = self
             .directory
             .host_name
@@ -1445,92 +1450,161 @@ impl Mobile {
             .filter(|name| !name.trim().is_empty())
             .map(str::to_owned)
             .unwrap_or_else(|| ox_host_web::short_address(&self.origin));
+        let refresh = || {
+            button(
+                "refresh-projects",
+                if self.is_projects_refreshing() {
+                    "Loading…"
+                } else {
+                    "Refresh"
+                },
+            )
+            .disabled(self.busy || self.is_projects_refreshing())
+        };
+        let paste = || {
+            (self.client.is_some()).then(|| {
+                button("paste-session-link", "Paste link")
+                    .disabled(self.busy)
+                    .accessibility_label("Open a session link from the clipboard")
+            })
+        };
+        if !self.all_hosts_offered() {
+            // One paired host: the row as it always was.
+            return row()
+                .child(
+                    row().flex_1().child(
+                        button("paired-hosts", format!("Host · {host_label}"))
+                            .flex_1()
+                            .min_w(px(120.))
+                            .disabled(!self.can_open_hosts())
+                            .accessibility_label(format!(
+                                "Choose launch host, currently {host_label}"
+                            ))
+                            .on_click(window.listener_for(entity, |app, _, window, cx| {
+                                app.open_hosts(window, cx)
+                            })),
+                    ),
+                )
+                .child(
+                    refresh().on_click(window.listener_for(entity, |app, _, window, cx| {
+                        app.refresh_all_hosts(window, cx)
+                    })),
+                )
+                .children(paste().map(|button| {
+                    button.on_click(window.listener_for(entity, |app, _, window, cx| {
+                        app.paste_session_link(window, cx)
+                    }))
+                }));
+        }
+        // Two or more: the scope segments and one More control on one row;
+        // Refresh and Paste link wait in a small sheet under it.
         let all = self.all_hosts_selected();
-        let scope = if self.all_hosts_offered() {
-            row()
-                .flex_1()
-                .min_w(px(240.))
-                .child(
-                    button("home-scope-all", "All hosts")
-                        .flex_1()
-                        .selected(all)
-                        .accessibility_label(if all {
-                            "All hosts, selected".to_owned()
-                        } else {
-                            "Show threads on all paired hosts".to_owned()
-                        })
-                        .on_click(window.listener_for(entity, |app, _, window, cx| {
-                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                            app.set_home_scope(crate::all_hosts::ScopeChoice::All, window, cx);
-                        })),
-                )
-                .child(
-                    button("paired-hosts", host_label.clone())
-                        .flex_1()
-                        .min_w(px(120.))
-                        .selected(!all)
-                        .disabled(!all && !self.can_open_hosts())
-                        .accessibility_label(if all {
-                            format!("Show Home on {host_label}")
-                        } else {
-                            format!("Choose launch host, currently {host_label}")
-                        })
-                        .on_click(window.listener_for(entity, move |app, _, window, cx| {
-                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                            if all {
-                                app.set_home_scope(crate::all_hosts::ScopeChoice::Host, window, cx);
-                            } else {
-                                app.open_hosts(window, cx);
-                            }
-                        })),
-                )
-        } else {
-            row().flex_1().child(
-                button("paired-hosts", format!("Host · {host_label}"))
+        let more_open = self.overview.more_open;
+        let scale = (cx.theme().font_size.as_f32() / 16.).max(1.);
+        let scope = row()
+            .flex_1()
+            .min_w(px(200. * scale))
+            .child(
+                button("home-scope-all", "All hosts")
                     .flex_1()
-                    .min_w(px(120.))
-                    .disabled(!self.can_open_hosts())
-                    .accessibility_label(format!("Choose launch host, currently {host_label}"))
-                    .on_click(
-                        window
-                            .listener_for(entity, |app, _, window, cx| app.open_hosts(window, cx)),
+                    .selected(all)
+                    .accessibility_label(if all {
+                        "All hosts, selected".to_owned()
+                    } else {
+                        "Show threads on all paired hosts".to_owned()
+                    })
+                    .on_click(window.listener_for(entity, |app, _, window, cx| {
+                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                        app.set_home_scope(crate::all_hosts::ScopeChoice::All, window, cx);
+                    })),
+            )
+            .child(
+                button("paired-hosts", host_label.clone())
+                    .flex_1()
+                    .min_w(px(96. * scale))
+                    .selected(!all)
+                    .disabled(!all && !self.can_open_hosts())
+                    .accessibility_label(if all {
+                        format!("Show Home on {host_label}")
+                    } else {
+                        format!("Choose launch host, currently {host_label}")
+                    })
+                    .on_click(window.listener_for(entity, move |app, _, window, cx| {
+                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                        if all {
+                            app.set_home_scope(crate::all_hosts::ScopeChoice::Host, window, cx);
+                        } else {
+                            app.open_hosts(window, cx);
+                        }
+                    })),
+            );
+        // A refresh in progress shows on More itself, as it did on Refresh.
+        let refreshing = self.is_projects_refreshing();
+        let bar = row().child(scope).child(
+            button("home-more", if refreshing { "Loading…" } else { "More" })
+                .ghost()
+                .disabled(refreshing)
+                .accessibility_label(if refreshing {
+                    "Refreshing"
+                } else if more_open {
+                    "Hide Refresh and Paste link"
+                } else {
+                    "Show Refresh and Paste link"
+                })
+                .on_click(window.listener_for(entity, |app, _, _, cx| {
+                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                    app.overview.more_open = !app.overview.more_open;
+                    cx.notify();
+                })),
+        );
+        if !more_open {
+            return bar;
+        }
+        let palette = Palette::get(cx);
+        let sheet = arcade::card(palette)
+            .border_color(rgb(palette.line_strong))
+            .child(
+                row()
+                    .flex_nowrap()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(arcade::section_rule(palette, "MORE", cx)),
+                    )
+                    .child(
+                        button("home-more-close", "Close").on_click(window.listener_for(
+                            entity,
+                            |app, _, _, cx| {
+                                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                app.overview.more_open = false;
+                                cx.notify();
+                            },
+                        )),
                     ),
             )
-        };
-        let tools = row()
-            .flex_1()
-            .min_w(px(160.))
-            .justify_between()
             .child(
-                button(
-                    "refresh-projects",
-                    if self.is_projects_refreshing() {
-                        "Loading…"
-                    } else {
-                        "Refresh"
-                    },
-                )
-                .ghost()
-                .disabled(self.busy || self.is_projects_refreshing())
-                .on_click(window.listener_for(entity, |app, _, window, cx| {
-                    app.refresh_all_hosts(window, cx)
-                })),
-            )
-            .when(self.client.is_some(), |row| {
-                row.child(
-                    button("paste-session-link", "Paste link")
-                        .ghost()
-                        .disabled(self.busy)
-                        .accessibility_label("Open a session link from the clipboard")
-                        .on_click(window.listener_for(entity, |app, _, window, cx| {
-                            app.paste_session_link(window, cx)
-                        })),
-                )
-            })
-            .when(all && self.directory.routines, |r| {
-                r.child(self.home_routines(entity, window).ghost())
-            });
-        row().justify_between().child(scope).child(tools)
+                row()
+                    .child(
+                        refresh()
+                            .flex_1()
+                            .min_w(px(120.))
+                            .on_click(window.listener_for(entity, |app, _, window, cx| {
+                                app.overview.more_open = false;
+                                app.refresh_all_hosts(window, cx)
+                            })),
+                    )
+                    .children(paste().map(|button| {
+                        button
+                            .flex_1()
+                            .min_w(px(120.))
+                            .on_click(window.listener_for(entity, |app, _, window, cx| {
+                                app.overview.more_open = false;
+                                app.paste_session_link(window, cx)
+                            }))
+                    })),
+            );
+        column().child(bar).child(sheet)
     }
 
     fn home_routines(&self, entity: &Entity<Self>, window: &Window) -> Button {
@@ -1770,7 +1844,7 @@ impl Mobile {
             .is_some_and(|rows| !rows.query.trim().is_empty());
         if index == 0 {
             let header = if searching {
-                self.host_bar(entity, window).pb_2().into_any_element()
+                self.host_bar(entity, window, cx).pb_2().into_any_element()
             } else if self.directory.support.projects {
                 self.home_header(entity, window, cx).into_any_element()
             } else {
@@ -1849,15 +1923,21 @@ impl Mobile {
         pinned_start: bool,
     ) -> Option<gpui::Div> {
         let support = &self.directory.support;
-        let routines = !pinned_start && self.directory.routines;
+        let routines = self.directory.routines;
+        // Keep all three shortcuts in one row on a standard phone. At larger
+        // text sizes each control claims more room and the row wraps.
+        let scale = (cx.theme().font_size.as_f32() / 16.).max(1.);
         if !support.scratch && !support.projects && !routines {
             return None;
         }
+        let tight = pinned_start && window.viewport_size().width < px(350.);
+        let choose_width = if tight { 126. } else { 138. };
         let palette = Palette::get(cx);
         let choose = || {
             button("new-thread-with", "New thread with…")
                 .flex_1()
-                .min_w(px(148.))
+                .px_1()
+                .min_w(px(choose_width * scale))
                 .min_h(px(arcade::PRIMARY_HEIGHT))
                 .disabled(self.busy)
                 .accessibility_label("Choose the harness and provider, then start a new thread")
@@ -1884,11 +1964,13 @@ impl Mobile {
         if support.projects || routines || (pinned_start && support.scratch) {
             actions = actions.child(
                 row()
+                    .when(tight, |r| r.gap_1())
                     .when(support.projects, |r| {
                         r.child(
                             button("new-project", "New project")
                                 .flex_1()
-                                .min_w(px(112.))
+                                .px_1()
+                                .min_w(px(90. * scale))
                                 .disabled(self.busy)
                                 .on_click(window.listener_for(entity, |app, _, window, cx| {
                                     app.open_new_project(window, cx)
@@ -1897,7 +1979,12 @@ impl Mobile {
                     })
                     .when(pinned_start && support.scratch, |r| r.child(choose()))
                     .when(routines, |r| {
-                        r.child(self.home_routines(entity, window).flex_1().min_w(px(104.)))
+                        r.child(
+                            self.home_routines(entity, window)
+                                .flex_1()
+                                .px_1()
+                                .min_w(px(71. * scale)),
+                        )
                     }),
             );
         }
@@ -1914,7 +2001,7 @@ impl Mobile {
         let palette = Palette::get(cx);
         let mut view = column()
             .pb_2()
-            .child(self.host_bar(entity, window))
+            .child(self.host_bar(entity, window, cx))
             .children(self.saved_home_note(cx))
             .children(self.home_actions(entity, window, cx, false))
             .children(self.catalog_reconnect_action(entity, window))

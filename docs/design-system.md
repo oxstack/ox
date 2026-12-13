@@ -155,13 +155,19 @@ The marquee, host selection and small activity sprites carry the cabinet finish 
 
 Home on Mobile and the Desktop sidebar offer a two-option scope control: the selected host, which shows Home exactly as described above, and **All hosts**. All hosts shows a strict overview across the paired hosts, in three bands:
 
-1. **NEEDS YOU:** every thread waiting on an approval or a question, from any host, in one band at the top. These rows appear in no host group.
+1. **NEEDS YOU:** every thread waiting on an approval or a question, from any host, in one band at the top. Each waiting conversation counts once, including when its family is expanded.
 2. Per host, **LIVE:** threads running now.
 3. Per host, **RECENT:** idle threads updated within the idle window, newest first, up to the idle rows per host. Defaults are 24 hours and 3 rows.
 
-Older threads stay out. Each host group ends with a link to that host's full activity. A host with nothing to show collapses to its header. An offline host stays listed, and its saved rows are labelled as saved. Rows keep their place while sessions update and move only when their state changes. Switch to a host for its project list. Both scopes keep **New thread**, **New thread with…**, **New project** and **Routines** available when supported. The selected host owns these actions even when another host has the first waiting thread. Desktop names the destination above New thread. Mobile pins the named New thread action beside **Hosts**.
+Older threads stay out. The Mobile host header opens that host’s Home and shows how many threads it left out. Desktop links to the host’s full activity at the end of its group. A host with nothing to show takes one line. Offline hosts stay listed with the age of their saved data. Rows keep their place while sessions update and move only when their state changes.
 
-The scope choice and its three options (which hosts are included, the idle window and the idle rows per host) are device-local settings in the `WORKSPACE` group. By default every paired host is included. The [hierarchy rules](#leads-and-workers-in-session-lists) apply unchanged; a worker whose lead is unavailable is listed only when it needs approval and is otherwise counted on its host. Every platform selects the rows with `ox_desk_core::overview`. [Selection rules](../app/ox-desk-core/src/overview.rs)
+Switch to a host for its project list. Both scopes keep **New thread**, **New thread with…**, **New project** and **Routines** available when supported. The selected host owns these actions even when another host has the first waiting thread. Desktop names the destination above New thread. Mobile pins the named New thread action beside **Hosts**.
+
+Both platforms keep workers under their lead. On Mobile, tap the worker count to open the family in place. A waiting worker also gets a direct shortcut in **NEEDS YOU** that names its parent. Opening the family keeps that shortcut available. When the lead itself is in the band, its expanded rows replace any separate shortcuts for those children. [Mobile overview](../app/ox-mobile/DESIGN.md#all-hosts-scope-on-home)
+
+The scope choice and its three options (which hosts are included, the idle window and the idle rows per host) are device-local settings in the `WORKSPACE` group. By default every paired host is included. The [hierarchy rules](#leads-and-workers-in-session-lists) apply. In this overview, a worker whose lead is unavailable is listed only when it needs approval and is otherwise counted on its host. Every platform selects the rows with `ox_desk_core::overview`. [Selection rules](../app/ox-desk-core/src/overview.rs)
+
+The operator can order their hosts. The order is device-local, and every list of paired hosts on a device follows it: the overview's groups and band, the host list, the host picker and Settings. Hosts the saved order does not name, such as one paired since, follow the named ones in the order the list used before any was chosen, and which host is current never changes it. The rule is implemented once, in `ox_desk_core::overview::order`. [Order rules](../app/ox-desk-core/src/overview/order.rs)
 
 ### Leads and workers in session lists
 
