@@ -158,6 +158,13 @@ pub(crate) fn idle_rows_label(rows: usize) -> String {
     }
 }
 
+/// What a screen reader says for a host order control: the move and where
+/// the host is now.
+pub(crate) fn move_host_label(name: &str, up: bool, position: usize, total: usize) -> String {
+    let direction = if up { "up" } else { "down" };
+    format!("Move {name} {direction}. It is {position} of {total}.")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -245,6 +252,10 @@ mod tests {
         );
         assert_eq!(idle_rows_label(0), "None");
         assert_eq!(idle_rows_label(5), "5 per host");
+        assert_eq!(
+            move_host_label("Yoga", true, 2, 3),
+            "Move Yoga up. It is 2 of 3."
+        );
     }
 
     #[test]

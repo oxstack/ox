@@ -1437,7 +1437,12 @@ impl Mobile {
     /// Home's top row. With two or more paired hosts its first control is
     /// the scope: All hosts, or the selected host, whose segment opens the
     /// Hosts screen when it is already selected.
-    pub(super) fn host_bar(&self, entity: &gpui::Entity<Self>, window: &Window) -> gpui::Div {
+    pub(super) fn host_bar(
+        &self,
+        entity: &gpui::Entity<Self>,
+        window: &Window,
+        cx: &App,
+    ) -> gpui::Div {
         let host_label = self
             .directory
             .host_name
@@ -1445,84 +1450,155 @@ impl Mobile {
             .filter(|name| !name.trim().is_empty())
             .map(str::to_owned)
             .unwrap_or_else(|| ox_host_web::short_address(&self.origin));
+        let refresh = || {
+            button(
+                "refresh-projects",
+                if self.is_projects_refreshing() {
+                    "Loading…"
+                } else {
+                    "Refresh"
+                },
+            )
+            .disabled(self.busy || self.is_projects_refreshing())
+        };
+        let paste = || {
+            (self.client.is_some()).then(|| {
+                button("paste-session-link", "Paste link")
+                    .disabled(self.busy)
+                    .accessibility_label("Open a session link from the clipboard")
+            })
+        };
+        if !self.all_hosts_offered() {
+            // One paired host: the row as it always was.
+            return row()
+                .child(
+                    row().flex_1().child(
+                        button("paired-hosts", format!("Host · {host_label}"))
+                            .flex_1()
+                            .min_w(px(120.))
+                            .disabled(!self.can_open_hosts())
+                            .accessibility_label(format!(
+                                "Choose launch host, currently {host_label}"
+                            ))
+                            .on_click(window.listener_for(entity, |app, _, window, cx| {
+                                app.open_hosts(window, cx)
+                            })),
+                    ),
+                )
+                .child(
+                    refresh().on_click(window.listener_for(entity, |app, _, window, cx| {
+                        app.refresh_all_hosts(window, cx)
+                    })),
+                )
+                .children(paste().map(|button| {
+                    button.on_click(window.listener_for(entity, |app, _, window, cx| {
+                        app.paste_session_link(window, cx)
+                    }))
+                }));
+        }
+        // Two or more: the scope segments and one More control on one row;
+        // Refresh and Paste link wait in a small sheet under it.
         let all = self.all_hosts_selected();
-        let scope = if self.all_hosts_offered() {
-            row()
-                .flex_1()
-                .min_w(px(240.))
-                .child(
-                    button("home-scope-all", "All hosts")
-                        .flex_1()
-                        .selected(all)
-                        .accessibility_label(if all {
-                            "All hosts, selected".to_owned()
-                        } else {
-                            "Show threads on all paired hosts".to_owned()
-                        })
-                        .on_click(window.listener_for(entity, |app, _, window, cx| {
-                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                            app.set_home_scope(crate::all_hosts::ScopeChoice::All, window, cx);
-                        })),
-                )
-                .child(
-                    button("paired-hosts", format!("{host_label} ▾"))
-                        .flex_1()
-                        .min_w(px(120.))
-                        .selected(!all)
-                        .disabled(!all && !self.can_open_hosts())
-                        .accessibility_label(if all {
-                            format!("Show Home on {host_label}")
-                        } else {
-                            format!("Choose launch host, currently {host_label}")
-                        })
-                        .on_click(window.listener_for(entity, move |app, _, window, cx| {
-                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                            if all {
-                                app.set_home_scope(crate::all_hosts::ScopeChoice::Host, window, cx);
-                            } else {
-                                app.open_hosts(window, cx);
-                            }
-                        })),
-                )
-        } else {
-            row().flex_1().child(
-                button("paired-hosts", format!("Host · {host_label}"))
+        let more_open = self.overview.more_open;
+        let scope = row()
+            .flex_1()
+            .min_w(px(240.))
+            .child(
+                button("home-scope-all", "All hosts")
+                    .flex_1()
+                    .selected(all)
+                    .accessibility_label(if all {
+                        "All hosts, selected".to_owned()
+                    } else {
+                        "Show threads on all paired hosts".to_owned()
+                    })
+                    .on_click(window.listener_for(entity, |app, _, window, cx| {
+                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                        app.set_home_scope(crate::all_hosts::ScopeChoice::All, window, cx);
+                    })),
+            )
+            .child(
+                button("paired-hosts", format!("{host_label} ▾"))
                     .flex_1()
                     .min_w(px(120.))
-                    .disabled(!self.can_open_hosts())
-                    .accessibility_label(format!("Choose launch host, currently {host_label}"))
-                    .on_click(
-                        window
-                            .listener_for(entity, |app, _, window, cx| app.open_hosts(window, cx)),
+                    .selected(!all)
+                    .disabled(!all && !self.can_open_hosts())
+                    .accessibility_label(if all {
+                        format!("Show Home on {host_label}")
+                    } else {
+                        format!("Choose launch host, currently {host_label}")
+                    })
+                    .on_click(window.listener_for(entity, move |app, _, window, cx| {
+                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                        if all {
+                            app.set_home_scope(crate::all_hosts::ScopeChoice::Host, window, cx);
+                        } else {
+                            app.open_hosts(window, cx);
+                        }
+                    })),
+            );
+        let bar = row().child(scope).child(
+            button("home-more", "More")
+                .ghost()
+                .accessibility_label(if more_open {
+                    "Hide Refresh and Paste link"
+                } else {
+                    "Show Refresh and Paste link"
+                })
+                .on_click(window.listener_for(entity, |app, _, _, cx| {
+                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                    app.overview.more_open = !app.overview.more_open;
+                    cx.notify();
+                })),
+        );
+        if !more_open {
+            return bar;
+        }
+        let palette = Palette::get(cx);
+        let sheet = arcade::card(palette)
+            .border_color(rgb(palette.line_strong))
+            .child(
+                row()
+                    .flex_nowrap()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(arcade::section_rule(palette, "MORE", cx)),
+                    )
+                    .child(
+                        button("home-more-close", "Close").on_click(window.listener_for(
+                            entity,
+                            |app, _, _, cx| {
+                                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                app.overview.more_open = false;
+                                cx.notify();
+                            },
+                        )),
                     ),
             )
-        };
-        row()
-            .child(scope)
             .child(
-                button(
-                    "refresh-projects",
-                    if self.is_projects_refreshing() {
-                        "Loading…"
-                    } else {
-                        "Refresh"
-                    },
-                )
-                .disabled(self.busy || self.is_projects_refreshing())
-                .on_click(window.listener_for(entity, |app, _, window, cx| {
-                    app.refresh_all_hosts(window, cx)
-                })),
-            )
-            .when(self.client.is_some(), |row| {
-                row.child(
-                    button("paste-session-link", "Paste link")
-                        .disabled(self.busy)
-                        .accessibility_label("Open a session link from the clipboard")
-                        .on_click(window.listener_for(entity, |app, _, window, cx| {
-                            app.paste_session_link(window, cx)
-                        })),
-                )
-            })
+                row()
+                    .child(
+                        refresh()
+                            .flex_1()
+                            .min_w(px(120.))
+                            .on_click(window.listener_for(entity, |app, _, window, cx| {
+                                app.overview.more_open = false;
+                                app.refresh_all_hosts(window, cx)
+                            })),
+                    )
+                    .children(paste().map(|button| {
+                        button
+                            .flex_1()
+                            .min_w(px(120.))
+                            .on_click(window.listener_for(entity, |app, _, window, cx| {
+                                app.overview.more_open = false;
+                                app.paste_session_link(window, cx)
+                            }))
+                    })),
+            );
+        column().child(bar).child(sheet)
     }
 
     fn project_card(
@@ -1731,7 +1807,7 @@ impl Mobile {
             .is_some_and(|rows| !rows.query.trim().is_empty());
         if index == 0 {
             if searching {
-                return self.host_bar(entity, window).pb_2().into_any_element();
+                return self.host_bar(entity, window, cx).pb_2().into_any_element();
             }
             return if self.directory.support.projects {
                 self.home_header(entity, window, cx).into_any_element()
@@ -1851,7 +1927,7 @@ impl Mobile {
         });
         let mut view = column()
             .pb_2()
-            .child(self.host_bar(entity, window))
+            .child(self.host_bar(entity, window, cx))
             .children(self.saved_home_note(cx))
             .child(start)
             .children(actions)

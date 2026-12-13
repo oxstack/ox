@@ -5645,7 +5645,12 @@ impl Mobile {
                         && form.binding == expected_binding
                     {
                         form.discovering_hosts = false;
-                        form.remote_destinations = destinations;
+                        // Hosts in the operator's order; each host's
+                        // checkouts keep their order.
+                        form.remote_destinations = app
+                            .overview
+                            .prefs
+                            .arrange(destinations, |destination| destination.pairing.as_str());
                         cx.notify();
                     }
                 });
@@ -8849,7 +8854,10 @@ impl Mobile {
         let palette = Palette::get(cx);
         scroll("paired-hosts")
             .when_some(self.fleet_overview(cx), |view, overview| view.child(overview))
-            .child(arcade::section_rule(palette, "PAIRED HOSTS", cx))
+            .child(self.host_list_heading("PAIRED HOSTS", Screen::Hosts, cx))
+            .when(self.overview.reorder == Some(Screen::Hosts), |view| {
+                view.child(self.host_order_editor(cx))
+            })
             .when(self.busy, |view| {
                 view.child(arcade::card(palette).child("Loading hosts…"))
             })
@@ -8863,7 +8871,13 @@ impl Mobile {
                     ),
                 )
             })
-            .children(self.hosts.iter().enumerate().map(|(index, host)| {
+            .children(
+                (self.overview.reorder != Some(Screen::Hosts))
+                    .then(|| self.ordered_hosts())
+                    .into_iter()
+                    .flatten()
+                    .enumerate()
+                    .map(|(index, host)| {
                 let pairing = host.pairing.clone();
                 let title = host
                     .name
