@@ -1,6 +1,7 @@
 """A two-colour PNG and a check of the pixels the phone actually displayed."""
 import struct
 import subprocess
+import time
 import zlib
 
 
@@ -14,13 +15,31 @@ def write(path):
                      + chunk(b"IDAT", zlib.compress(row * 80)) + chunk(b"IEND", b""))
 
 
-def visible(simulator):
-    simulator.screenshot("outside-preview")
+def visible(simulator, deadline):
     if simulator.ios:
+        # The caller polls for pixels for 60s. Two 45s simctl waits in one
+        # poll could exhaust that window without observing a single frame
+        # (#688). Use the same 20s as the successful diagnostic capture.
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        try:
+            simulator.screenshot("outside-preview", attempts=1, timeout=min(20, remaining))
+        except subprocess.TimeoutExpired:
+            return False
         png = simulator.artifacts / "outside-preview.png"
         bmp = simulator.artifacts / "outside-preview.bmp"
-        subprocess.run(["sips", "--resampleHeightWidthMax", "600", "-s", "format", "bmp",
-                        str(png), "--out", str(bmp)], check=True, timeout=15, stdout=subprocess.DEVNULL)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        try:
+            subprocess.run(["sips", "--resampleHeightWidthMax", "600", "-s", "format", "bmp",
+                            str(png), "--out", str(bmp)], check=True, timeout=min(15, remaining),
+                           stdout=subprocess.DEVNULL)
+        except subprocess.TimeoutExpired as error:
+            bmp.unlink(missing_ok=True)
+            print(f"::warning::iOS preview conversion: {error}", flush=True)
+            return False
         raw = bmp.read_bytes()
         bmp.unlink()
         offset, = struct.unpack_from("<I", raw, 10)
@@ -32,6 +51,7 @@ def visible(simulator):
         data = memoryview(raw)[offset:]
         red, blue = 2, 0
     else:
+        simulator.screenshot("outside-preview")
         raw = subprocess.check_output([*simulator.adb, "exec-out", "screencap"], timeout=15)
         width, height, pixel_format = struct.unpack_from("<III", raw)
         assert pixel_format in (1, 2), pixel_format  # Android RGBA/RGBX 8888
