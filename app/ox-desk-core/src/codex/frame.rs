@@ -61,7 +61,11 @@ impl Frame {
         line: &[u8],
         lookup: impl FnOnce(&RequestId) -> Option<Method>,
     ) -> io::Result<Self> {
-        Self::decode_inner(line, |id| lookup(id).map(ReplyTarget::Method), false)
+        Self::decode_inner(
+            serde_json::from_slice(line)?,
+            |id| lookup(id).map(ReplyTarget::Method),
+            false,
+        )
     }
 
     #[cfg(test)]
@@ -69,22 +73,32 @@ impl Frame {
         line: &[u8],
         lookup: impl FnOnce(&RequestId) -> Option<Method>,
     ) -> io::Result<Self> {
-        Self::decode_inner(line, |id| lookup(id).map(ReplyTarget::Method), true)
+        Self::decode_inner(
+            serde_json::from_slice(line)?,
+            |id| lookup(id).map(ReplyTarget::Method),
+            true,
+        )
     }
 
     pub(crate) fn decode_local_reply(
         line: &[u8],
         lookup: impl FnOnce(&RequestId) -> Option<ReplyTarget>,
     ) -> io::Result<Self> {
-        Self::decode_inner(line, lookup, true)
+        Self::decode_inner(serde_json::from_slice(line)?, lookup, true)
+    }
+
+    pub(crate) fn decode_local_stream(
+        reader: impl io::Read,
+        lookup: impl FnOnce(&RequestId) -> Option<ReplyTarget>,
+    ) -> io::Result<Self> {
+        Self::decode_inner(serde_json::from_reader(reader)?, lookup, true)
     }
 
     fn decode_inner(
-        line: &[u8],
+        mut object: serde_json::Map<String, Value>,
         lookup: impl FnOnce(&RequestId) -> Option<ReplyTarget>,
         local: bool,
     ) -> io::Result<Self> {
-        let mut object: serde_json::Map<String, Value> = serde_json::from_slice(line)?;
         let id = object
             .remove("id")
             .map(from_value::<RequestId>)

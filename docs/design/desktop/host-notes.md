@@ -4,6 +4,13 @@ OX Desktop, the browser phone app and native OX Mobile subscribe to the same per
 
 ## Local boundary
 
+The Codex app-server can send an entire page of turns with inline image data
+in one JSON line. OX buffers the first 256 KiB of local stdout for fast
+decoding and streams the rest of a long line through the same RPC decoder.
+The newline ends that reply even if Codex keeps the pipe open. The decoded
+JSON still needs memory while OX projects it into transcript items. This
+does not change the paired protocol or the saved Codex session.
+
 The bundled Oxa executable has a private stdio launch path through
 `ox-host --oxa-stdio-v1`. Its caller supplies the selected model alias,
 project working directory, private state directory, session ID and access.
