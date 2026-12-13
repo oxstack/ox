@@ -13,14 +13,14 @@ use super::{
     scroll_rows::{ScrollRows, mobile_list},
 };
 use crate::{
-    all_hosts::{self as pure, Connection, HostInput, Preferences, Row, RowKey, ScopeChoice},
+    all_hosts::{
+        self as pure, Connection, Edges, HostInput, Preferences, Row, RowKey, ScopeChoice,
+    },
     arcade::{self, Palette, Tone},
     catalog,
     defined_projects::{self as defined, Recent},
     launch_cache::LaunchCache,
-    preferences,
-    session_tree::FoldState,
-    settings_ui,
+    preferences, settings_ui,
 };
 use gpui::{
     App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
@@ -33,7 +33,11 @@ use ox_desk_core::{
     live_catalog::ActivityCounts,
     overview::{IDLE_ROWS, IDLE_WINDOWS},
 };
-use std::{collections::HashMap, io, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    io,
+    time::Duration,
+};
 
 /// How long an unreachable or outdated host waits before it is asked again,
 /// the fleet's poll interval.
@@ -46,7 +50,13 @@ pub(super) struct Overview {
     pub(super) hunt: ox_desk_core::home_scene::Hunt,
     feeds: HashMap<String, Feed>,
     order: pure::Order,
-    folds: HashMap<String, FoldState>,
+    /// One-line hosts whose explanation is shown, by pairing.
+    notes_open: HashSet<String>,
+    /// Whether the scope row's More sheet is open.
+    pub(super) more_open: bool,
+    /// The screen showing the host order editor (Hosts or Settings › All
+    /// hosts overview), if any. Another screen shows its ordinary list.
+    pub(super) reorder: Option<Screen>,
     /// Bumped whenever a watch starts or stops, so a completion from a
     /// stopped watch finds a different generation and is dropped.
     generation: u64,
@@ -70,7 +80,9 @@ impl Default for Overview {
             hunt: Default::default(),
             feeds: HashMap::new(),
             order: pure::Order::default(),
-            folds: HashMap::new(),
+            notes_open: HashSet::new(),
+            more_open: false,
+            reorder: None,
             generation: 0,
             revision: 0,
             built: None,
@@ -251,6 +263,7 @@ impl Mobile {
                 match result {
                     Ok(hosts) if app.hosts != hosts => {
                         app.hosts = hosts;
+                        app.settle_host_list_extras();
                         if app.screen == Screen::Hosts {
                             app.watch_fleet(window, cx);
                         }
@@ -269,6 +282,10 @@ impl Mobile {
     /// Stop every watch: the overview left the screen, the app went to the
     /// background or the current host is being replaced.
     pub(super) fn pause_overview(&mut self) {
+        // Backgrounded or switching host: Home's More sheet and any host
+        // order editor close, so neither is found open on return.
+        self.overview.more_open = false;
+        self.overview.reorder = None;
         if self.overview.fixture {
             return;
         }
@@ -354,7 +371,7 @@ impl Mobile {
         for pairing in gone {
             self.overview.feeds.remove(&pairing);
             self.overview.order.forget_host(&pairing);
-            self.overview.folds.remove(&pairing);
+            self.overview.notes_open.remove(&pairing);
         }
         let now = now_ms();
         let mut paused = false;
@@ -662,8 +679,7 @@ impl Mobile {
                 note: feed.and_then(|feed| feed.note.clone()),
             });
         }
-        pure::order_hosts(&mut inputs);
-        inputs
+        pure::order_hosts(inputs, &self.overview.prefs)
     }
 
     fn sync_overview_rows(&mut self) {
@@ -698,7 +714,6 @@ impl Mobile {
         let rows = pure::build(
             &hosts,
             &mut self.overview.order,
-            &self.overview.folds,
             now,
             self.overview.prefs.limits(),
         );
@@ -766,7 +781,7 @@ impl Mobile {
             return column()
                 .pb_2()
                 .children(self.home_scene(entity, window, cx))
-                .child(self.host_bar(entity, window))
+                .child(self.host_bar(entity, window, cx))
                 .children(self.home_actions(entity, window, cx, true))
                 .into_any_element();
         }
@@ -778,82 +793,186 @@ impl Mobile {
         };
         let palette = Palette::get(cx);
         let hosts = &built.hosts;
-        let item = match row {
-            Row::NeedsYou(count) => {
-                arcade::section_rule(palette, format!("NEEDS YOU · {count}"), cx).into_any_element()
+        match row {
+            Row::NeedsYou(count) => arcade::section_rule(palette, format!("NEEDS YOU · {count}"), cx)
+                .pb(px(4.))
+                .into_any_element(),
+            Row::Drafts { host, count, edges } => {
+                self.overview_drafts(&hosts[*host], *count, *edges, entity, window, cx)
             }
-            Row::Drafts { host, count } => {
-                self.overview_drafts(&hosts[*host], *count, entity, window, cx)
-            }
-            Row::Empty => note(
-                "No paired host is included. Choose hosts in Settings under All hosts overview.",
-                palette,
-            )
-            .into_any_element(),
-            Row::Host { host, status } => div()
+            Row::Empty => column()
+                .pb_2()
+                .child(note(
+                    "No paired host is included. Choose hosts in Settings under All hosts overview.",
+                    palette,
+                ))
+                .into_any_element(),
+            Row::Host {
+                host,
+                status,
+                left_out,
+            } => self.overview_header(&hosts[*host], status, left_out.as_deref(), entity, window, cx),
+            Row::Line {
+                host,
+                status,
+                left_out,
+                note,
+                action,
+            } => self.overview_line(
+                &hosts[*host],
+                status,
+                left_out.as_deref(),
+                note.as_deref(),
+                *action,
+                entity,
+                window,
+                cx,
+            ),
+            Row::Thread(row) => self.overview_thread(row, hosts, entity, window, cx),
+        }
+    }
+
+    /// A host's card header: its name and connection, and what the overview
+    /// left out. It opens that host's own Home.
+    fn overview_header(
+        &self,
+        host: &HostInput,
+        status: &str,
+        left_out: Option<&str>,
+        entity: &Entity<Self>,
+        window: &Window,
+        cx: &App,
+    ) -> gpui::AnyElement {
+        let palette = Palette::get(cx);
+        let pairing = host.pairing.clone();
+        let busy = self.busy;
+        segment(
+            palette,
+            Edges {
+                top: true,
+                bottom: false,
+            },
+            palette.line,
+        )
+        .child(
+            div()
+                .id(gpui::ElementId::from(gpui::SharedString::from(format!(
+                    "all-hosts-host:{pairing}"
+                ))))
                 .flex()
                 .flex_wrap()
                 .items_center()
-                .gap_2()
-                .pt_2()
+                .gap_x(px(8.))
+                .min_h(px(arcade::TOUCH_TARGET))
+                .px(px(12.))
+                .py(px(4.))
                 .min_w_0()
+                .active(move |style| style.bg(rgb(arcade::pressed_card_bg(palette))))
+                .aria_label(pure::host_accessibility(
+                    &host.name,
+                    status,
+                    left_out,
+                    pure::LineAction::OpenHome,
+                    false,
+                ))
+                .on_click(window.listener_for(entity, move |app, _, window, cx| {
+                    if !busy {
+                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                        app.open_host_home(pairing.clone(), window, cx);
+                    }
+                }))
+                .child(host_name(&host.name, palette, cx))
+                .child(small(status.to_owned(), palette))
                 .child(
-                    div()
-                        .w(px(12.))
-                        .h(px(2.))
-                        .flex_shrink_0()
-                        .bg(rgb(palette.accent)),
-                )
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .font_family(cx.theme().mono_font_family.clone())
-                        .text_sm()
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(rgb(palette.fg))
-                        .child(hosts[*host].name.to_uppercase()),
-                )
-                .child(note(status.clone(), palette).text_xs())
-                .into_any_element(),
-            Row::Note { text, .. } => note(text.clone(), palette).into_any_element(),
-            Row::AllOn {
-                host,
-                older,
-                other_workers,
-            } => {
-                let pairing = hosts[*host].pairing.clone();
-                let name = &hosts[*host].name;
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        button(
-                            format!("all-hosts-all-on:{pairing}"),
-                            format!("All on {name} ›"),
-                        )
-                        .ghost()
-                        .disabled(self.busy)
-                        .accessibility_label(format!("Open Home on {name}"))
-                        .on_click(window.listener_for(
-                            entity,
-                            move |app, _, window, cx| {
+                    small(pure::header_trailing(left_out), palette)
+                        .ml_auto()
+                        .font_family(cx.theme().mono_font_family.clone()),
+                ),
+        )
+        .into_any_element()
+    }
+
+    /// A host with nothing listed, on one line. An old host's explanation
+    /// opens in place under it; nothing else moves.
+    #[allow(clippy::too_many_arguments)]
+    fn overview_line(
+        &self,
+        host: &HostInput,
+        status: &str,
+        left_out: Option<&str>,
+        text: Option<&str>,
+        action: pure::LineAction,
+        entity: &Entity<Self>,
+        window: &Window,
+        cx: &App,
+    ) -> gpui::AnyElement {
+        let palette = Palette::get(cx);
+        let pairing = host.pairing.clone();
+        let open = self.overview.notes_open.contains(&pairing);
+        let busy = self.busy;
+        let trailing = match action {
+            pure::LineAction::OpenHome => Some(pure::header_trailing(left_out)),
+            pure::LineAction::ToggleNote => {
+                let chevron = crate::session_tree::chevron(open);
+                Some(match left_out {
+                    Some(text) => format!("{text} {chevron}"),
+                    None => chevron.to_owned(),
+                })
+            }
+            pure::LineAction::None => left_out.map(str::to_owned),
+        };
+        let line = div()
+            .id(gpui::ElementId::from(gpui::SharedString::from(format!(
+                "all-hosts-line:{pairing}"
+            ))))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_x(px(8.))
+            .min_h(px(arcade::TOUCH_TARGET))
+            .px(px(12.))
+            .py(px(4.))
+            .min_w_0()
+            .rounded(px(arcade::CONTROL_RADIUS))
+            .aria_label(pure::host_accessibility(
+                &host.name, status, left_out, action, open,
+            ))
+            .when(action != pure::LineAction::None, |line| {
+                line.active(move |style| style.bg(rgb(arcade::pressed_card_bg(palette))))
+                    .on_click(window.listener_for(entity, move |app, _, window, cx| {
+                        match action {
+                            pure::LineAction::OpenHome if !busy => {
                                 arcade::haptics::trigger(arcade::haptics::Haptic::Light);
                                 app.open_host_home(pairing.clone(), window, cx);
-                            },
-                        )),
-                    )
-                    .children(
-                        pure::left_out(*older, *other_workers)
-                            .map(|text| note(text, palette).text_xs()),
-                    )
-                    .into_any_element()
-            }
-            Row::Thread(row) => self.overview_thread(row, hosts, entity, window, cx),
-        };
-        column().pb_2().child(item).into_any_element()
+                            }
+                            pure::LineAction::ToggleNote => {
+                                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                // Shown at once, with no animation, so it is
+                                // the same with reduced motion.
+                                if !app.overview.notes_open.remove(&pairing) {
+                                    app.overview.notes_open.insert(pairing.clone());
+                                }
+                                cx.notify();
+                            }
+                            _ => {}
+                        }
+                    }))
+            })
+            .child(host_name(&host.name, palette, cx))
+            .child(small(status.to_owned(), palette))
+            .children(trailing.map(|text| {
+                small(text, palette)
+                    .ml_auto()
+                    .font_family(cx.theme().mono_font_family.clone())
+            }));
+        column()
+            .gap(px(0.))
+            .pb(px(4.))
+            .child(line)
+            .when_some(text.filter(|_| open), |column, text| {
+                column.child(note(text.to_owned(), palette).px(px(12.)).pb(px(8.)))
+            })
+            .into_any_element()
     }
 
     fn overview_thread(
@@ -868,24 +987,6 @@ impl Mobile {
         let host = &hosts[row.host];
         let recent: &Recent = &row.recent;
         let disabled = self.busy || self.catalog.pending().is_some();
-        let is_subordinate = recent.role.is_subordinate();
-        let projects: &[Project] = if self.pairing.as_deref() == Some(host.pairing.as_str()) {
-            self.defined()
-        } else {
-            self.overview
-                .feeds
-                .get(&host.pairing)
-                .map_or(&[] as &[Project], |feed| feed.projects.as_slice())
-        };
-        let folder = defined::compact_path(&recent.scope.project);
-        let place = defined::owner_name(projects, &recent.scope.project)
-            .map_or(folder.clone(), |name| format!("{name} · {folder}"));
-        let subtitle = if row.band {
-            format!("{} · {place}", host.name)
-        } else {
-            place
-        };
-        let caption = recent.role_caption().or_else(|| row.parent_label.clone());
         let opened = (
             host.pairing.clone(),
             recent.scope.clone(),
@@ -894,126 +995,149 @@ impl Mobile {
         // Two hosts can list the same scope and session id: every id names
         // the host.
         let thread_key = format!(
-            "{}:{}:{}:{}",
+            "{}:{}:{}:{}:{}",
+            if row.nested { "child" } else { "session" },
             host.pairing,
             recent.scope.route.label(),
             recent.scope.project.display(),
             recent.id
         );
-        let active_bg = arcade::pressed_card_bg(palette);
-        let card_bg = if is_subordinate {
-            arcade::mix(palette.bg, palette.panel, 55)
-        } else {
-            palette.panel
+        let badge = catalog::status_badge(row.status);
+        let detail = row.band.then(|| {
+            let projects: &[Project] = if self.pairing.as_deref() == Some(host.pairing.as_str()) {
+                self.defined()
+            } else {
+                self.overview
+                    .feeds
+                    .get(&host.pairing)
+                    .map_or(&[] as &[Project], |feed| feed.projects.as_slice())
+            };
+            let folder = defined::compact_path(&recent.scope.project);
+            let place = defined::owner_name(projects, &recent.scope.project)
+                .map_or(folder.clone(), |name| format!("{name} · {folder}"));
+            pure::band_detail(
+                &host.name,
+                row.lead.as_deref(),
+                row.parent_label.as_deref(),
+                &place,
+            )
+        });
+        // The worker toggle keeps its own 44pt target even when there is
+        // only room for a count and a chevron.
+        let disclosure = (row.workers > 0).then(|| {
+            let (pairing, scope, id) = opened.clone();
+            let chevron = crate::session_tree::chevron(row.expanded);
+            let label = pure::worker_count(
+                row.workers,
+                &recent.title,
+                pure::row_room(
+                    window.viewport_size().width.as_f32() - arcade::TOUCH_TARGET,
+                    cx.theme().font_size.as_f32(),
+                    badge.map(|(_, text)| text),
+                ),
+            )
+            .unwrap_or_else(|| row.workers.to_string());
+            let action = if row.expanded { "Hide" } else { "Show" };
+            let noun = if row.workers == 1 {
+                "worker"
+            } else {
+                "workers"
+            };
+            button(
+                gpui::SharedString::from(format!("all-hosts-workers:{thread_key}")),
+                format!("{label} {chevron}"),
+            )
+            .ghost()
+            .px_1()
+            .min_w(px(arcade::TOUCH_TARGET))
+            .accessibility_label(format!(
+                "{action} {} {noun} under {}",
+                row.workers, recent.title
+            ))
+            .on_click(window.listener_for(entity, move |app, _, _, cx| {
+                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                app.overview
+                    .order
+                    .toggle_workers(&pairing, (scope.clone(), id.clone()));
+                app.overview.revision += 1;
+                cx.notify();
+            }))
+        });
+        let trailing = match badge {
+            Some((tone, text)) => arcade::status_pill(palette, tone, text, cx).into_any_element(),
+            None => small(pure::age(now_ms() / 1000 - recent.updated_at), palette)
+                .flex_shrink_0()
+                .font_family(cx.theme().mono_font_family.clone())
+                .into_any_element(),
         };
-        let card = arcade::card(palette)
-            .bg(rgb(card_bg))
-            .border_color(rgb(catalog::status_border(palette, recent.status)))
-            .child(
-                div()
-                    .id(gpui::ElementId::from(gpui::SharedString::from(format!(
-                        "all-hosts-open:{}",
-                        thread_key
-                    ))))
-                    .flex()
-                    .flex_col()
-                    .min_h(px(arcade::TOUCH_TARGET))
-                    .justify_center()
-                    .gap(px(4.))
-                    .rounded(px(arcade::CONTROL_RADIUS))
-                    .active(move |style| style.bg(rgb(active_bg)))
-                    .on_click(window.listener_for(entity, move |app, _, window, cx| {
-                        if !disabled {
-                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                            let (pairing, scope, id) = opened.clone();
-                            app.open_overview_row(pairing, scope, id, window, cx);
-                        }
-                    }))
-                    .when_some(caption, |card, text| {
-                        let tone = match recent.status {
-                            catalog::ProjectStatus::NeedsApproval => Tone::Warning,
-                            catalog::ProjectStatus::Live => Tone::Success,
-                            catalog::ProjectStatus::Idle => Tone::Muted,
-                        };
-                        card.child(arcade::eyebrow(palette, tone, text, cx))
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .min_w_0()
-                            .child(arcade::cartridge(palette, recent.cartridge(), true))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .font_weight(if is_subordinate {
-                                        gpui::FontWeight::MEDIUM
-                                    } else {
-                                        gpui::FontWeight::SEMIBOLD
-                                    })
-                                    .text_color(rgb(palette.fg))
-                                    .child(recent.title.clone()),
-                            )
-                            .when_some(catalog::status_badge(recent.status), |row, (tone, text)| {
-                                row.child(arcade::status_pill(palette, tone, text, cx))
-                            })
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .font_family(cx.theme().mono_font_family.clone())
-                                    .text_sm()
-                                    .text_color(rgb(palette.muted))
-                                    .child("›"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .pl(px(22.))
-                            .min_w_0()
-                            .font_family(cx.theme().mono_font_family.clone())
-                            .text_xs()
-                            .truncate()
-                            .text_color(rgb(palette.muted))
-                            .child(subtitle),
-                    ),
-            );
-        let indent = if is_subordinate {
-            row.depth.clamp(1, 3)
-        } else {
-            0
-        };
-        let pairing = host.pairing.clone();
-        let key = (recent.scope.clone(), recent.id.clone());
-        let expanded = row.expanded;
-        column()
-            .pl(px(12. * indent as f32))
-            .child(card)
-            .when(row.rollup.children > 0, |col| {
-                col.child(
-                    button(
-                        format!("all-hosts-workers:{thread_key}"),
-                        row.rollup.branch_label(expanded),
-                    )
-                    .ghost()
-                    .min_h(px(arcade::TOUCH_TARGET))
-                    .on_click(window.listener_for(
-                        entity,
-                        move |app, _, _, cx| {
-                            app.overview
-                                .folds
-                                .entry(pairing.clone())
-                                .or_default()
-                                .toggle(key.clone(), expanded);
-                            app.overview.revision += 1;
-                            cx.notify();
-                        },
-                    )),
-                )
+        let title = div()
+            .flex_1()
+            .min_w_0()
+            .truncate()
+            .font_weight(if row.depth > 0 {
+                gpui::FontWeight::MEDIUM
+            } else {
+                gpui::FontWeight::SEMIBOLD
             })
-            .into_any_element()
+            .text_color(rgb(palette.fg))
+            .child(recent.title.clone());
+        let first_line = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .min_w_0()
+            .child(arcade::cartridge(palette, recent.cartridge(), true))
+            .child(title)
+            .child(trailing);
+        let open = div()
+            .id(gpui::ElementId::from(gpui::SharedString::from(format!(
+                "all-hosts-open:{thread_key}"
+            ))))
+            .flex()
+            .flex_col()
+            .justify_center()
+            .gap(px(2.))
+            .min_h(px(arcade::TOUCH_TARGET))
+            .flex_1()
+            .px(px(12.))
+            .when(row.nested, |open| {
+                open.pl(px(12. + 16. * row.depth.min(4) as f32))
+            })
+            .when(row.band, |open| open.py(px(6.)))
+            .min_w_0()
+            .active(move |style| style.bg(rgb(arcade::pressed_card_bg(palette))))
+            .aria_label(pure::thread_accessibility(
+                &recent.title,
+                badge.map(|(_, text)| text),
+                if row.band { 0 } else { row.workers },
+                detail.as_deref(),
+            ))
+            .on_click(window.listener_for(entity, move |app, _, window, cx| {
+                if !disabled {
+                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                    let (pairing, scope, id) = opened.clone();
+                    app.open_overview_row(pairing, scope, id, window, cx);
+                }
+            }))
+            .child(first_line)
+            .children(detail.map(|detail| {
+                small(detail, palette)
+                    .pl(px(22.))
+                    .min_w_0()
+                    .truncate()
+                    .font_family(cx.theme().mono_font_family.clone())
+            }));
+        let border = if row.band {
+            catalog::status_border(palette, catalog::ProjectStatus::NeedsApproval)
+        } else {
+            palette.line
+        };
+        card_row(
+            palette,
+            row.edges,
+            border,
+            div().flex().items_center().child(open).children(disclosure),
+        )
     }
 
     /// Open a thread from the overview. A thread on another host switches to
@@ -1032,7 +1156,8 @@ impl Mobile {
         self.open_paired_host(pairing, fleet::Destination::Session(scope, id), window, cx);
     }
 
-    /// `All on <host> ›`: that host's own Home, with the host scope selected.
+    /// A host's header or line: that host's own Home, with the host scope
+    /// selected.
     fn open_host_home(&mut self, pairing: String, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
             return;
@@ -1048,6 +1173,7 @@ impl Mobile {
         &self,
         host: &HostInput,
         count: usize,
+        edges: Edges,
         entity: &Entity<Self>,
         window: &Window,
         cx: &App,
@@ -1056,66 +1182,61 @@ impl Mobile {
         let label = pure::drafts_label(count);
         let pairing = host.pairing.clone();
         let disabled = self.busy || self.catalog.pending().is_some();
-        arcade::card(palette)
-            .border_color(rgb(catalog::status_border(
-                palette,
-                catalog::ProjectStatus::NeedsApproval,
-            )))
+        let open = div()
+            .id(gpui::ElementId::from(gpui::SharedString::from(format!(
+                "all-hosts-drafts:{pairing}"
+            ))))
+            .flex()
+            .flex_col()
+            .justify_center()
+            .gap(px(2.))
+            .min_h(px(arcade::TOUCH_TARGET))
+            .px(px(12.))
+            .py(px(6.))
+            .min_w_0()
+            .active(move |style| style.bg(rgb(arcade::pressed_card_bg(palette))))
+            .aria_label(format!(
+                "{label} on {}. Open the conversations that need approval.",
+                host.name
+            ))
+            .on_click(window.listener_for(entity, move |app, _, window, cx| {
+                if !disabled {
+                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                    app.open_overview_drafts(pairing.clone(), window, cx);
+                }
+            }))
             .child(
                 div()
-                    .id(gpui::ElementId::from(gpui::SharedString::from(format!(
-                        "all-hosts-drafts:{pairing}"
-                    ))))
                     .flex()
-                    .flex_col()
-                    .min_h(px(arcade::TOUCH_TARGET))
-                    .justify_center()
-                    .gap(px(4.))
-                    .rounded(px(arcade::CONTROL_RADIUS))
-                    .active(move |style| style.bg(rgb(arcade::pressed_card_bg(palette))))
-                    .aria_label(format!(
-                        "{label} on {}. Open the conversations that need approval.",
-                        host.name
-                    ))
-                    .on_click(window.listener_for(entity, move |app, _, window, cx| {
-                        if !disabled {
-                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                            app.open_overview_drafts(pairing.clone(), window, cx);
-                        }
-                    }))
+                    .items_center()
+                    .gap(px(8.))
+                    .min_w_0()
                     .child(
                         div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(8.))
+                            .flex_1()
                             .min_w_0()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(rgb(palette.fg))
-                                    .child(label.clone()),
-                            )
-                            .when_some(
-                                catalog::status_badge(catalog::ProjectStatus::NeedsApproval),
-                                |row, (tone, text)| {
-                                    row.child(arcade::status_pill(palette, tone, text, cx))
-                                },
-                            ),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .font_family(cx.theme().mono_font_family.clone())
-                            .text_xs()
                             .truncate()
-                            .text_color(rgb(palette.muted))
-                            .child(host.name.clone()),
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg))
+                            .child(label.clone()),
+                    )
+                    .when_some(
+                        catalog::status_badge(catalog::ProjectStatus::NeedsApproval),
+                        |row, (tone, text)| row.child(arcade::status_pill(palette, tone, text, cx)),
                     ),
             )
-            .into_any_element()
+            .child(
+                small(host.name.clone(), palette)
+                    .min_w_0()
+                    .truncate()
+                    .font_family(cx.theme().mono_font_family.clone()),
+            );
+        card_row(
+            palette,
+            edges,
+            catalog::status_border(palette, catalog::ProjectStatus::NeedsApproval),
+            open,
+        )
     }
 
     fn open_overview_drafts(
@@ -1194,12 +1315,205 @@ impl Mobile {
         for pairing in self.overview.prefs.excluded().difference(&before) {
             // A host left out starts afresh if it is included again.
             self.overview.order.forget_host(pairing);
-            self.overview.folds.remove(pairing);
         }
         self.save_all_hosts_preferences();
         self.overview.revision += 1;
         self.sync_overview(window, cx);
         cx.notify();
+    }
+
+    /// The paired hosts as every list of them on this phone shows them: the
+    /// operator's saved order, then by name; pairings that can no longer be
+    /// opened last, as stored.
+    pub(super) fn ordered_hosts(&self) -> Vec<&remote::PairedHost> {
+        let (open, legacy): (Vec<_>, Vec<_>) = self.hosts.iter().partition(|host| !host.legacy);
+        let mut hosts = self.arrange_by_host(open, |host| host.pairing.as_str());
+        hosts.extend(legacy);
+        hosts
+    }
+
+    /// The host order editor is open on `screen`, which is on screen, and
+    /// there are hosts to order.
+    pub(super) fn reordering(&self, screen: Screen) -> bool {
+        self.overview.reorder == Some(screen) && self.screen == screen && self.openable_hosts() >= 2
+    }
+
+    /// Leaving `from`: its host order editor and Home's More sheet close.
+    pub(super) fn leave_host_list_extras(&mut self, from: Screen) {
+        if self.overview.reorder == Some(from) {
+            self.overview.reorder = None;
+        }
+        if from == Screen::Projects {
+            self.overview.more_open = false;
+        }
+    }
+
+    /// The paired hosts changed: an editor with fewer than two hosts to
+    /// order, or a More sheet without the scope control, closes.
+    pub(super) fn settle_host_list_extras(&mut self) {
+        if self.openable_hosts() < 2 {
+            self.overview.reorder = None;
+        }
+        if !self.all_hosts_offered() {
+            self.overview.more_open = false;
+        }
+    }
+
+    /// `items` in host order, as every list of paired hosts shows them:
+    /// the saved order, then by name. Items of one host keep their order.
+    pub(super) fn arrange_by_host<T>(&self, items: Vec<T>, pairing: impl Fn(&T) -> &str) -> Vec<T> {
+        let named = items
+            .into_iter()
+            .map(|item| (self.host_order_name(pairing(&item)), item))
+            .collect();
+        pure::arranged(named, &self.overview.prefs, |(name, item)| {
+            (name.as_str(), pairing(item))
+        })
+        .into_iter()
+        .map(|(_, item)| item)
+        .collect()
+    }
+
+    /// Move one paired host a place up or down. It applies and is saved at
+    /// once; every host list, the overview included, follows.
+    fn move_paired_host(&mut self, pairing: &str, up: bool, cx: &mut Context<Self>) {
+        let shown: Vec<String> = self
+            .ordered_hosts()
+            .into_iter()
+            .filter(|host| !host.legacy)
+            .map(|host| host.pairing.clone())
+            .collect();
+        self.overview.prefs.move_host(&shown, pairing, up);
+        self.save_all_hosts_preferences();
+        self.overview.revision += 1;
+        cx.notify();
+    }
+
+    /// A host list's section heading, with `Reorder` (or `Done`) once two
+    /// hosts can be ordered. `screen` is the screen it is drawn on: the
+    /// editor is open on one screen at a time.
+    pub(super) fn host_list_heading(
+        &self,
+        title: &'static str,
+        screen: Screen,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let palette = Palette::get(cx);
+        let editing = self.reordering(screen);
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .min_w_0()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(arcade::section_rule(palette, title, cx)),
+            )
+            // Done whenever the editor is open; Reorder once two hosts can
+            // be ordered.
+            .when(editing || self.openable_hosts() >= 2, |row| {
+                row.child(
+                    button(
+                        if screen == Screen::Hosts {
+                            "host-order-hosts"
+                        } else {
+                            "host-order-settings"
+                        },
+                        if editing { "Done" } else { "Reorder" },
+                    )
+                    .ghost()
+                    .accessibility_label(if editing {
+                        "Finish ordering hosts"
+                    } else {
+                        "Choose the order of your hosts on this phone"
+                    })
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                        app.overview.reorder = (!editing).then_some(screen);
+                        cx.notify();
+                    })),
+                )
+            })
+    }
+
+    /// The host order editor: each host a compact row with Up and Down.
+    /// Hosts and Settings › All hosts overview show this same control.
+    pub(super) fn host_order_editor(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let palette = Palette::get(cx);
+        let hosts: Vec<_> = self
+            .ordered_hosts()
+            .into_iter()
+            .filter(|host| !host.legacy)
+            .collect();
+        let total = hosts.len();
+        let mut editor = column().gap(px(0.)).pb_2();
+        for (index, host) in hosts.into_iter().enumerate() {
+            let name = self.host_order_name(&host.pairing);
+            let state = self.host_order_state(&host.pairing);
+            let edges = Edges {
+                top: index == 0,
+                bottom: index + 1 == total,
+            };
+            let control = |up: bool| {
+                let pairing = host.pairing.clone();
+                let enabled = if up { index > 0 } else { index + 1 < total };
+                button(
+                    (
+                        if up {
+                            "host-order-up"
+                        } else {
+                            "host-order-down"
+                        },
+                        index,
+                    ),
+                    if up { "Up" } else { "Down" },
+                )
+                .disabled(!enabled || self.busy)
+                .accessibility_label(settings_ui::move_host_label(&name, up, index + 1, total))
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                    app.move_paired_host(&pairing, up, cx);
+                }))
+            };
+            editor = editor.child(
+                segment(palette, edges, palette.line)
+                    .when(!edges.top, |segment| {
+                        segment.child(div().h(px(1.)).ml(px(12.)).bg(rgb(palette.line)))
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .px(px(12.))
+                            .py(px(4.))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(120.))
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(rgb(palette.fg))
+                                            .child(name.clone()),
+                                    )
+                                    .child(small(state, palette).truncate()),
+                            )
+                            .child(control(true))
+                            .child(control(false)),
+                    ),
+            );
+        }
+        #[cfg(all(target_os = "ios", target_abi = "sim"))]
+        let editor = super::alignment_test::observe_host_order(editor);
+        editor
     }
 
     /// Settings › All hosts overview.
@@ -1233,8 +1547,8 @@ impl Mobile {
             )
         };
         let hosts: Vec<_> = self
-            .hosts
-            .iter()
+            .ordered_hosts()
+            .into_iter()
             .filter(|host| !host.legacy)
             .map(|host| {
                 let included = prefs.includes(&host.pairing);
@@ -1308,8 +1622,13 @@ impl Mobile {
                 "Home's All hosts scope lists every thread that needs you, then each host's live and recently idle threads. These choices stay on this phone.",
                 palette,
             ))
-            .child(arcade::section_rule(palette, "HOSTS", cx))
-            .children(hosts)
+            .child(self.host_list_heading("HOSTS", Screen::AllHosts, cx))
+            .when(self.reordering(Screen::AllHosts), |view| {
+                view.child(self.host_order_editor(cx))
+            })
+            .when(!self.reordering(Screen::AllHosts), |view| {
+                view.children(hosts)
+            })
             .when(!self.all_hosts_offered(), |view| {
                 view.child(note(
                     "Home offers All hosts once this phone has two paired hosts.",
@@ -1326,30 +1645,18 @@ impl Mobile {
             .children(rows)
     }
 
-    /// The simulator's All hosts Home: the current host and three others,
-    /// one waiting, one saved while offline and one with nothing to show.
+    /// The simulator's All hosts Home across five paired hosts in a saved
+    /// order: a waiting lead and a waiting worker in the band, n0rpan's card
+    /// (a live lead with workers, and the waiting worker's lead), an
+    /// outdated, an offline and a quiet host on one line each, and the
+    /// current host's card last.
     #[cfg(any(all(target_os = "ios", target_abi = "sim"), debug_assertions))]
     #[cfg_attr(not(all(target_os = "ios", target_abi = "sim")), allow(dead_code))]
     pub(super) fn show_all_hosts_fixture(&mut self, cx: &mut Context<Self>) {
         use ox_desk_core::{host_protocol::SessionView, live_catalog::LiveCatalogEvent};
         let now = now_ms();
         let secs = now / 1000;
-        let host = |pairing: &str, name: &str| remote::PairedHost {
-            pairing: pairing.into(),
-            origin: format!("https://{name}.fixture.invalid"),
-            name: Some(name.into()),
-            legacy: false,
-        };
-        self.pairing = Some("fixture-studio".into());
-        self.hosts = vec![
-            host("fixture-studio", "Studio"),
-            host("fixture-n0rpan", "n0rpan"),
-            host("fixture-yoga", "Yoga"),
-            host("fixture-quiet", "Quiet"),
-        ];
-        self.overview.fixture = true;
-        self.overview.hosts_known = true;
-        self.overview.prefs = Preferences::default();
+        self.show_hosts_fixture();
         self.overview.prefs.set_scope(ScopeChoice::All);
         let scope = |project: &str| Scope {
             project: project.into(),
@@ -1375,18 +1682,19 @@ impl Mobile {
                 vec![
                     view(
                         "studio-live",
-                        "Accelerate Qwen4 decoding",
+                        "Accelerate Qwen4 decoding on the studio GPU",
                         "running",
                         secs - 30,
                     ),
                     view(
                         "studio-lead",
-                        "Benchmark the worker pool",
+                        "Mobile multi-host thread switching",
                         "idle",
                         secs - 300,
                     ),
                     worker("studio-w1", "studio-lead", "running"),
                     worker("studio-w2", "studio-lead", "idle"),
+                    worker("studio-w3", "studio-lead", "idle"),
                     view(
                         "studio-idle",
                         "Fix job id precision in the worker list",
@@ -1410,23 +1718,41 @@ impl Mobile {
                 ),
                 view(
                     "n0rpan-live",
-                    "LLM Gateway performance",
+                    "LLM Gateway performance optimisation",
                     "running",
                     secs - 90,
                 ),
+                worker("n0rpan-w1", "n0rpan-live", "running"),
+                worker("n0rpan-w2", "n0rpan-live", "idle"),
+                view(
+                    "n0rpan-review",
+                    "Review the gateway patch",
+                    "idle",
+                    secs - 600,
+                ),
+                SessionView {
+                    title: "Run the load test".into(),
+                    ..worker("n0rpan-load", "n0rpan-review", "running")
+                },
             ],
         ));
         n0rpan.apply(LiveCatalogEvent::Waiting(
             scope("/srv/gateway"),
-            std::collections::HashSet::from(["n0rpan-ask".to_owned()]),
+            std::collections::HashSet::from(["n0rpan-ask".to_owned(), "n0rpan-load".to_owned()]),
         ));
         n0rpan.settle();
+        // Yoga's saved copy is older than the idle window: one line.
         let mut yoga = pure::HostSessions::default();
         yoga.seed_saved(
             now - 3 * 3_600_000,
             vec![(
                 scope("/home/yoga/notes"),
-                view("yoga-1", "Draft the release notes", "idle", secs - 4 * 3600),
+                view(
+                    "yoga-1",
+                    "Draft the release notes",
+                    "idle",
+                    secs - 3 * 86_400,
+                ),
             )],
         );
         let mut quiet = pure::HostSessions::default();
@@ -1443,11 +1769,62 @@ impl Mobile {
                 "fixture-n0rpan".to_owned(),
                 feed(Connection::Online, n0rpan),
             ),
+            (
+                "fixture-j2".to_owned(),
+                Feed {
+                    note: Some(
+                        "This host runs an older OX. Update OX on the host, then reconnect.".into(),
+                    ),
+                    counts: Some(ActivityCounts {
+                        approvals: 1,
+                        running: 2,
+                    }),
+                    ..feed(Connection::Outdated, pure::HostSessions::default())
+                },
+            ),
             ("fixture-yoga".to_owned(), feed(Connection::Offline, yoga)),
             ("fixture-quiet".to_owned(), feed(Connection::Online, quiet)),
         ]);
         self.overview.revision += 1;
         cx.notify();
+    }
+
+    #[cfg(all(target_os = "ios", target_abi = "sim"))]
+    pub(super) fn expand_fixture_workers(&mut self) {
+        let scope = Scope {
+            project: "/srv/gateway".into(),
+            route: ox_desk_core::runtime::Route::CODEX_SUBSCRIPTION,
+        };
+        self.overview
+            .order
+            .toggle_workers("fixture-n0rpan", (scope, "n0rpan-live".into()));
+        self.overview.revision += 1;
+    }
+
+    /// The simulator's paired hosts, in a saved order that differs from
+    /// their names. Nothing is read or watched.
+    #[cfg(any(all(target_os = "ios", target_abi = "sim"), debug_assertions))]
+    #[cfg_attr(not(all(target_os = "ios", target_abi = "sim")), allow(dead_code))]
+    pub(super) fn show_hosts_fixture(&mut self) {
+        let host = |pairing: &str, name: &str| remote::PairedHost {
+            pairing: pairing.into(),
+            origin: format!("https://{}.fixture.invalid", name.to_lowercase()),
+            name: Some(name.into()),
+            legacy: false,
+        };
+        self.pairing = Some("fixture-studio".into());
+        self.hosts = vec![
+            host("fixture-studio", "Studio"),
+            host("fixture-n0rpan", "n0rpan"),
+            host("fixture-j2", "J2GDHHGP9T"),
+            host("fixture-yoga", "Yoga"),
+            host("fixture-quiet", "Quiet"),
+        ];
+        self.overview.fixture = true;
+        self.overview.hosts_known = true;
+        self.overview.prefs = Preferences::parse(
+            r#"{"order":["fixture-n0rpan","fixture-j2","fixture-yoga","fixture-quiet","fixture-studio"]}"#,
+        );
     }
 }
 
@@ -1456,4 +1833,67 @@ fn note(text: impl Into<gpui::SharedString>, palette: Palette) -> gpui::Div {
         .text_sm()
         .text_color(rgb(palette.muted))
         .child(text.into())
+}
+
+fn small(text: impl Into<gpui::SharedString>, palette: Palette) -> gpui::Div {
+    div()
+        .text_xs()
+        .text_color(rgb(palette.muted))
+        .child(text.into())
+}
+
+/// A host's name in its header or line: short, uppercase and monospaced.
+fn host_name(name: &str, palette: Palette, cx: &App) -> gpui::Div {
+    div()
+        .min_w_0()
+        .truncate()
+        .font_family(cx.theme().mono_font_family.clone())
+        .text_sm()
+        .font_weight(gpui::FontWeight::BOLD)
+        .text_color(rgb(palette.fg))
+        .child(name.to_uppercase())
+}
+
+/// One row's slice of a card: the card's side borders, and its top or
+/// bottom border and corners when the row starts or ends it. A card drawn
+/// this way stays one surface in a virtual list whose rows measure alone.
+fn segment(palette: Palette, edges: Edges, border: u32) -> gpui::Div {
+    let radius = px(arcade::CARD_RADIUS);
+    div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
+        .bg(rgb(palette.panel))
+        .border_l_1()
+        .border_r_1()
+        .border_color(rgb(border))
+        .when(edges.top, |segment| {
+            segment.border_t_1().rounded_tl(radius).rounded_tr(radius)
+        })
+        .when(edges.bottom, |segment| {
+            segment.border_b_1().rounded_bl(radius).rounded_br(radius)
+        })
+}
+
+/// A row inside a card: a hairline above it unless it starts the card, and
+/// the gap after the card when it ends it.
+fn card_row(
+    palette: Palette,
+    edges: Edges,
+    border: u32,
+    content: impl IntoElement,
+) -> gpui::AnyElement {
+    column()
+        .gap(px(0.))
+        .when(edges.bottom, |column| column.pb_2())
+        .child(
+            segment(palette, edges, border)
+                .when(!edges.top, |segment| {
+                    segment.child(div().h(px(1.)).ml(px(12.)).bg(rgb(palette.line)))
+                })
+                .child(content),
+        )
+        .into_any_element()
 }

@@ -11,7 +11,7 @@
 use crate::{
     defined_projects::{self as defined, Recent, Status},
     live_sessions::LiveSessions,
-    session_tree::{self, FoldState, TreeInput, TreeRollup},
+    session_tree::{self, FoldState, TreeInput},
 };
 use ox_desk_core::{
     host_protocol::{Scope, SessionView},
@@ -19,7 +19,7 @@ use ox_desk_core::{
     overview::{self, Limits, State},
 };
 use serde_json::{Map, Value};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// Which of Home's two scopes is selected.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -45,6 +45,10 @@ pub(crate) struct Preferences {
     /// Pairings left out of the overview. Storing the exclusions means a
     /// newly paired host is included.
     excluded: BTreeSet<String>,
+    /// The operator's order for their hosts, by pairing. Every list of
+    /// paired hosts on this phone passes through it
+    /// (`ox_desk_core::overview::order`). Empty until a host is moved.
+    order: Vec<String>,
     /// Fields this version does not know, kept when it saves.
     extra: Map<String, Value>,
     /// The known fields exactly as they were stored.
@@ -56,18 +60,32 @@ pub(crate) struct Preferences {
 impl PartialEq for Preferences {
     fn eq(&self, other: &Self) -> bool {
         self.scope == other.scope
-            && self.scene == other.scene
             && self.limits == other.limits
             && self.excluded == other.excluded
+            && self.order == other.order
+            && self.scene == other.scene
             && self.extra == other.extra
     }
 }
 
-const SCENE: &str = "home_scene";
 const SCOPE: &str = "scope";
 const IDLE_WINDOW: &str = "idle_window_secs";
 const IDLE_ROWS: &str = "idle_rows";
 const EXCLUDED: &str = "excluded";
+const ORDER: &str = "order";
+const SCENE: &str = "home_scene";
+
+/// Non-empty strings from a stored array, in their stored order.
+fn strings(value: Option<&Value>) -> impl Iterator<Item = String> + '_ {
+    value
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|item| match item {
+            Value::String(text) if !text.is_empty() => Some(text.clone()),
+            _ => None,
+        })
+}
 
 impl Preferences {
     /// Read the stored value. Anything missing, malformed or unknown falls
@@ -77,7 +95,7 @@ impl Preferences {
             return Self::default();
         };
         let mut raw = Map::new();
-        for key in [SCOPE, IDLE_WINDOW, IDLE_ROWS, EXCLUDED, SCENE] {
+        for key in [SCOPE, IDLE_WINDOW, IDLE_ROWS, EXCLUDED, ORDER, SCENE] {
             if let Some(value) = map.remove(key) {
                 raw.insert(key.into(), value);
             }
@@ -88,22 +106,20 @@ impl Preferences {
         };
         let window = raw.get(IDLE_WINDOW).and_then(Value::as_i64);
         let rows = raw.get(IDLE_ROWS).and_then(Value::as_i64);
-        let excluded = match raw.get(EXCLUDED) {
-            Some(Value::Array(items)) => items
-                .iter()
-                .filter_map(|item| match item {
-                    Value::String(pairing) if !pairing.is_empty() => Some(pairing.clone()),
-                    _ => None,
-                })
-                .collect(),
-            _ => BTreeSet::new(),
-        };
+        let excluded = strings(raw.get(EXCLUDED)).collect();
+        let mut order: Vec<String> = Vec::new();
+        for pairing in strings(raw.get(ORDER)) {
+            if !order.contains(&pairing) {
+                order.push(pairing);
+            }
+        }
         Self {
             scope,
-            scene: raw.get(SCENE).and_then(Value::as_bool).unwrap_or_default(),
             limits: Limits::from_persisted(window, rows),
             excluded,
+            order,
             extra: map,
+            scene: raw.get(SCENE).and_then(Value::as_bool).unwrap_or_default(),
             raw,
             edited: BTreeSet::new(),
         }
@@ -127,14 +143,26 @@ impl Preferences {
                 .into(),
             ),
         );
-        put(SCENE, self.scene.into());
         put(IDLE_WINDOW, self.limits.idle_window_secs.into());
         put(IDLE_ROWS, (self.limits.idle_per_host as u64).into());
+        put(SCENE, self.scene.into());
         put(
             EXCLUDED,
             Value::Array(self.excluded.iter().cloned().map(Value::String).collect()),
         );
+        // No order is saved until the operator moves a host, so a phone that
+        // never chose one keeps following names as hosts are paired.
+        if self.edited.contains(ORDER) || self.raw.contains_key(ORDER) {
+            put(
+                ORDER,
+                Value::Array(self.order.iter().cloned().map(Value::String).collect()),
+            );
+        }
         Value::Object(map).to_string()
+    }
+
+    pub(crate) fn scope(&self) -> ScopeChoice {
+        self.scope
     }
 
     pub(crate) fn scene(&self) -> bool {
@@ -144,10 +172,6 @@ impl Preferences {
     pub(crate) fn toggle_scene(&mut self) {
         self.scene = !self.scene;
         self.edited.insert(SCENE);
-    }
-
-    pub(crate) fn scope(&self) -> ScopeChoice {
-        self.scope
     }
 
     pub(crate) fn limits(&self) -> Limits {
@@ -184,6 +208,28 @@ impl Preferences {
             self.excluded.insert(pairing.to_owned());
         }
         self.edited.insert(EXCLUDED);
+    }
+
+    /// The saved host order, by pairing. Empty when none was chosen.
+    #[cfg(test)]
+    pub(crate) fn order(&self) -> &[String] {
+        &self.order
+    }
+
+    /// Move one host a place up or down among `shown`, the pairings as the
+    /// screen lists them now, and keep the result as the saved order.
+    pub(crate) fn move_host(&mut self, shown: &[String], pairing: &str, up: bool) {
+        let order = overview::order::moved(shown, pairing, up);
+        if order != self.order {
+            self.order = order;
+            self.edited.insert(ORDER);
+        }
+    }
+
+    /// `items` in the saved host order. Hosts it does not name keep the
+    /// caller's order after the named ones.
+    pub(crate) fn arrange<T>(&self, items: Vec<T>, pairing: impl Fn(&T) -> &str) -> Vec<T> {
+        overview::order::apply(items, &self.order, pairing)
     }
 }
 
@@ -246,16 +292,40 @@ pub(crate) struct HostInput {
     pub drafts: usize,
 }
 
-/// Put the hosts in the overview's fixed order: by name, then pairing.
-/// Which host is current does not move any group or band row.
-pub(crate) fn order_hosts(hosts: &mut [HostInput]) {
+/// Sort hosts by name, ignoring case, then by pairing: the order every list
+/// of paired hosts starts from. `key` gives a host's name and pairing; the
+/// name must not depend on which host is current.
+pub(crate) fn by_name<T>(hosts: &mut [T], key: impl Fn(&T) -> (&str, &str)) {
     hosts.sort_by(|a, b| {
-        a.order_name
+        let (a_name, a_pairing) = key(a);
+        let (b_name, b_pairing) = key(b);
+        a_name
             .to_lowercase()
-            .cmp(&b.order_name.to_lowercase())
-            .then_with(|| a.order_name.cmp(&b.order_name))
-            .then_with(|| a.pairing.cmp(&b.pairing))
+            .cmp(&b_name.to_lowercase())
+            .then_with(|| a_name.cmp(b_name))
+            .then_with(|| a_pairing.cmp(b_pairing))
     });
+}
+
+/// Hosts in the operator's order: the saved order first, then the hosts it
+/// does not name (paired since, or before any was chosen) by name and
+/// pairing. Every list of paired hosts on this phone uses it, so Home's
+/// overview, Hosts and Settings agree, whichever host is current.
+pub(crate) fn arranged<T>(
+    mut hosts: Vec<T>,
+    prefs: &Preferences,
+    key: impl Fn(&T) -> (&str, &str),
+) -> Vec<T> {
+    by_name(&mut hosts, &key);
+    prefs.arrange(hosts, |host| key(host).1)
+}
+
+/// Put the overview's hosts in the operator's order. Which host is current
+/// does not move any group or band row.
+pub(crate) fn order_hosts(hosts: Vec<HostInput>, prefs: &Preferences) -> Vec<HostInput> {
+    arranged(hosts, prefs, |host| {
+        (host.order_name.as_str(), host.pairing.as_str())
+    })
 }
 
 /// Saved rows carry no running or waiting state: that is only true live.
@@ -412,6 +482,8 @@ impl HostSessions {
 pub(crate) struct Order {
     next: u64,
     seen: HashMap<(String, Scope, String), u64>,
+    /// Families explicitly opened on each host. Never part of saved preferences.
+    expanded: HashMap<String, HashSet<(Scope, String)>>,
 }
 
 impl Order {
@@ -426,9 +498,19 @@ impl Order {
             })
     }
 
+    pub(crate) fn toggle_workers(&mut self, pairing: &str, key: (Scope, String)) {
+        let open = self.expanded.entry(pairing.to_owned()).or_default();
+        if !open.remove(&key) {
+            open.insert(key);
+        } else if open.is_empty() {
+            self.expanded.remove(pairing);
+        }
+    }
+
     /// A host left the overview: its rows start afresh if it comes back.
     pub(crate) fn forget_host(&mut self, pairing: &str) {
         self.seen.retain(|(host, _, _), _| host != pairing);
+        self.expanded.remove(pairing);
     }
 }
 
@@ -438,24 +520,61 @@ pub(crate) enum RowKey {
     NeedsYou,
     Drafts(String),
     Empty,
+    /// A host's card header.
     Host(String),
-    Note(String),
-    AllOn(String),
+    /// A host with nothing listed, on one line.
+    Line(String),
     Thread(String, Scope, String),
+    /// A worker under an expanded lead can also have a shortcut in NEEDS YOU.
+    Child(String, Scope, String),
 }
 
-/// One conversation row: a lead, or a worker shown under its expanded lead.
+/// Where a row sits in the card drawn around its group: the band, or one
+/// host. Rows of one card are drawn as segments of one bordered surface.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Edges {
+    /// The card's first row: it draws the top border and corners.
+    pub top: bool,
+    /// The card's last row: it draws the bottom border and corners.
+    pub bottom: bool,
+}
+
+/// One conversation row: a lead in its host's card, or in the NEEDS YOU
+/// band a waiting lead or the waiting worker itself. Opening a lead reveals
+/// its workers directly below it without changing the host’s idle limit.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ThreadRow {
     pub host: usize,
     pub recent: Recent,
+    /// Zero for leads, otherwise the depth in the recorded family.
     pub depth: usize,
-    pub rollup: TreeRollup,
+    /// The state the row shows: its own, or for a lead in a host's card,
+    /// its workers' rolled up with it (a live worker shows the lead LIVE).
+    pub status: Status,
+    /// The lead has been opened in place.
     pub expanded: bool,
+    /// Drawn inside its family, as distinct from a shortcut in NEEDS YOU.
+    pub nested: bool,
+    /// How many workers are behind a lead.
+    pub workers: usize,
     /// The row is in the NEEDS YOU band, which names its host.
     pub band: bool,
+    /// A waiting worker's recorded lead (its direct parent), by title.
+    pub lead: Option<String>,
     /// Who a lead-less worker belongs to.
     pub parent_label: Option<String>,
+    pub edges: Edges,
+}
+
+/// What tapping a host's one-line row does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LineAction {
+    /// Open that host's own Home.
+    OpenHome,
+    /// Show or hide why the host lists nothing, in place.
+    ToggleNote,
+    /// Nothing: the host cannot be reached.
+    None,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -466,24 +585,26 @@ pub(crate) enum Row {
     Drafts {
         host: usize,
         count: usize,
+        edges: Edges,
     },
     /// No host is included.
     Empty,
-    /// A host's header: its name and connection.
+    /// The header of a host's card: its name and connection, and what the
+    /// overview left out. Tapping it opens that host's Home.
     Host {
         host: usize,
         status: String,
+        left_out: Option<String>,
     },
-    /// What an old or unreachable host can still say.
-    Note {
+    /// A host with nothing listed (quiet, offline without saved rows, or too
+    /// old to list its sessions), on one line.
+    Line {
         host: usize,
-        text: String,
-    },
-    /// The link to that host's own Home, with what the overview left out.
-    AllOn {
-        host: usize,
-        older: usize,
-        other_workers: usize,
+        status: String,
+        left_out: Option<String>,
+        /// Why the host lists nothing, shown when the line is tapped.
+        note: Option<String>,
+        action: LineAction,
     },
     Thread(Box<ThreadRow>),
 }
@@ -496,8 +617,12 @@ impl Row {
             Self::Drafts { host, .. } => RowKey::Drafts(pairing(host)),
             Self::Empty => RowKey::Empty,
             Self::Host { host, .. } => RowKey::Host(pairing(host)),
-            Self::Note { host, .. } => RowKey::Note(pairing(host)),
-            Self::AllOn { host, .. } => RowKey::AllOn(pairing(host)),
+            Self::Line { host, .. } => RowKey::Line(pairing(host)),
+            Self::Thread(row) if row.nested => RowKey::Child(
+                pairing(&row.host),
+                row.recent.scope.clone(),
+                row.recent.id.clone(),
+            ),
             Self::Thread(row) => RowKey::Thread(
                 pairing(&row.host),
                 row.recent.scope.clone(),
@@ -507,23 +632,23 @@ impl Row {
     }
 }
 
-/// A top-level conversation and what is drawn under it.
-struct Family {
-    rows: Vec<ThreadRow>,
+/// One row the overview can list for a host, as the selector sees it.
+///
+/// A lead is one item, in its host's card, with the state of its family
+/// apart from waiting workers. Each waiting worker is an item of its own,
+/// listed in NEEDS YOU, so its lead keeps its place in the card. A lead
+/// that waits itself is listed in NEEDS YOU and not in its card.
+struct Item {
+    row: ThreadRow,
+    children: Vec<ThreadRow>,
     state: State,
     updated_at: i64,
     detached: bool,
 }
 
-/// Group one host's rows into top-level families, workers rolled up, in the
-/// order the phone first saw them.
-fn families(
-    host: usize,
-    input: &HostInput,
-    order: &mut Order,
-    fold: Option<&FoldState>,
-) -> Vec<Family> {
-    let empty = FoldState::default();
+/// One host's items, in the order the phone first saw each of them, so a
+/// row moves only when its state changes.
+fn items(host: usize, input: &HostInput, order: &mut Order) -> Vec<Item> {
     let inputs = input
         .rows
         .iter()
@@ -540,49 +665,105 @@ fn families(
             matched: true,
         })
         .collect();
+    // Normally the tree only needs to reveal paths to waiting workers. For an
+    // explicit disclosure request all paths, keeping just the opened families.
+    let reveal = order.expanded.contains_key(&input.pairing);
     let (tree, _) = session_tree::build_tree(
         inputs,
         crate::catalog_rows::Sort::Recent,
-        false,
-        fold.unwrap_or(&empty),
+        reveal,
+        &FoldState::default(),
     );
-    let mut families: Vec<(u64, Family)> = Vec::new();
+    let mut items: Vec<(u64, Item)> = Vec::new();
+    // The titles of the open chain above the current node, by depth.
+    let mut chain: Vec<&str> = Vec::new();
+    let mut open_root: Option<usize> = None;
     for node in tree {
-        let recent = input.rows[node.item].clone();
+        let recent = &input.rows[node.item];
+        chain.truncate(node.depth);
+        let lead = chain.last().copied();
+        chain.push(&recent.title);
+        let waiting = recent.status == Status::NeedsApproval;
+        if node.depth == 0 {
+            open_root = (node.rollup.children > 0
+                && order
+                    .expanded
+                    .get(&input.pairing)
+                    .is_some_and(|keys| keys.contains(&node.key)))
+            .then_some(items.len());
+        } else {
+            if let Some(root) = open_root {
+                let family = &mut items[root].1;
+                family.children.push(ThreadRow {
+                    host,
+                    recent: recent.clone(),
+                    depth: node.depth,
+                    status: recent.status,
+                    workers: 0,
+                    expanded: false,
+                    nested: true,
+                    band: false,
+                    lead: lead.map(str::to_owned),
+                    parent_label: None,
+                    edges: Edges::default(),
+                });
+                // A family already in NEEDS YOU shows its waiting children
+                // directly. Don't also list them as separate shortcuts.
+                if family.state == State::NeedsYou {
+                    if waiting {
+                        // Remember first sight even if the shortcut is currently folded in.
+                        order.rank(&input.pairing, &recent.scope, &recent.id);
+                    }
+                    continue;
+                }
+            }
+            if !waiting {
+                continue;
+            }
+        }
+        let rank = order.rank(&input.pairing, &recent.scope, &recent.id);
+        let state = if waiting {
+            State::NeedsYou
+        } else if recent.status == Status::Live || node.rollup.running > 0 {
+            State::Live
+        } else {
+            State::Idle
+        };
         let row = ThreadRow {
             host,
             depth: node.depth,
-            rollup: node.rollup,
-            expanded: node.expanded,
-            band: false,
-            parent_label: node.parent_label,
-            recent,
-        };
-        if node.depth == 0 {
-            let lead = &row.recent;
-            let state = if lead.status == Status::NeedsApproval || row.rollup.waiting > 0 {
-                State::NeedsYou
-            } else if lead.status == Status::Live || row.rollup.running > 0 {
-                State::Live
+            status: match state {
+                State::NeedsYou => Status::NeedsApproval,
+                State::Live => Status::Live,
+                State::Idle => Status::Idle,
+            },
+            workers: if node.depth == 0 {
+                node.rollup.descendants.max(node.rollup.children)
             } else {
-                State::Idle
-            };
-            let rank = order.rank(&input.pairing, &lead.scope, &lead.id);
-            families.push((
-                rank,
-                Family {
-                    state,
-                    updated_at: row.rollup.latest_activity,
-                    detached: lead.role.is_subordinate(),
-                    rows: vec![row],
-                },
-            ));
-        } else if let Some((_, family)) = families.last_mut() {
-            family.rows.push(row);
-        }
+                0
+            },
+            expanded: node.depth == 0 && open_root.is_some(),
+            nested: false,
+            band: false,
+            lead: lead.map(str::to_owned),
+            parent_label: node.parent_label,
+            edges: Edges::default(),
+            recent: recent.clone(),
+        };
+        let detached = node.depth > 0 || row.recent.role.is_subordinate();
+        items.push((
+            rank,
+            Item {
+                row,
+                children: Vec::new(),
+                state,
+                updated_at: node.rollup.latest_activity,
+                detached,
+            },
+        ));
     }
-    families.sort_by_key(|(rank, _)| *rank);
-    families.into_iter().map(|(_, family)| family).collect()
+    items.sort_by_key(|(rank, _)| *rank);
+    items.into_iter().map(|(_, item)| item).collect()
 }
 
 /// The text after a host's name: its connection, round trip and, when the
@@ -626,6 +807,16 @@ pub(crate) fn short_ago(seconds: i64) -> String {
     }
 }
 
+/// An idle row's age at its trailing edge: `now`, `12m`, `3h` or `2d`.
+pub(crate) fn age(seconds: i64) -> String {
+    match seconds.max(0) {
+        s if s < 60 => "now".into(),
+        s if s < 3600 => format!("{}m", s / 60),
+        s if s < 86_400 => format!("{}h", s / 3600),
+        s => format!("{}d", s / 86_400),
+    }
+}
+
 /// The NEEDS YOU row for approvals on threads that are not started yet.
 pub(crate) fn drafts_label(count: usize) -> String {
     match count {
@@ -634,7 +825,7 @@ pub(crate) fn drafts_label(count: usize) -> String {
     }
 }
 
-/// What `All on <host>` says the overview left out.
+/// What a host's header or line says the overview left out.
 pub(crate) fn left_out(older: usize, other_workers: usize) -> Option<String> {
     let mut parts = Vec::new();
     if older > 0 {
@@ -651,44 +842,190 @@ pub(crate) fn left_out(older: usize, other_workers: usize) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
+/// The trailing text of a host's card header, which opens that host's Home:
+/// what was left out, then `›`.
+pub(crate) fn header_trailing(left_out: Option<&str>) -> String {
+    match left_out {
+        Some(text) => format!("{text} ›"),
+        None => "›".into(),
+    }
+}
+
+/// What a screen reader says for a host's header or line.
+pub(crate) fn host_accessibility(
+    name: &str,
+    status: &str,
+    left_out: Option<&str>,
+    action: LineAction,
+    note_open: bool,
+) -> String {
+    let mut text = format!("{name}, {status}.");
+    if let Some(left_out) = left_out {
+        text.push_str(&format!(" Not listed here: {left_out}."));
+    }
+    text.push_str(match action {
+        LineAction::OpenHome => " Opens Home on this host.",
+        LineAction::ToggleNote if note_open => " Hides why it lists nothing.",
+        LineAction::ToggleNote => " Shows why it lists nothing.",
+        LineAction::None => "",
+    });
+    text
+}
+
+/// What a one-line host does when tapped. An old host explains itself; an
+/// unreachable one has nothing to open.
+pub(crate) fn line_action(connection: Connection, has_note: bool) -> LineAction {
+    match connection {
+        Connection::Outdated if has_note => LineAction::ToggleNote,
+        Connection::Outdated | Connection::Offline => LineAction::None,
+        Connection::Online | Connection::Connecting => LineAction::OpenHome,
+    }
+}
+
+/// The second line of a NEEDS YOU row: the host, then for a waiting worker
+/// its recorded lead (or, without one, who it belongs to), and for a lead
+/// its project and folder.
+pub(crate) fn band_detail(
+    host: &str,
+    lead: Option<&str>,
+    parent_label: Option<&str>,
+    place: &str,
+) -> String {
+    let context = match (lead, parent_label) {
+        (Some(lead), _) => format!("under {lead}"),
+        (None, Some(label)) => label.to_owned(),
+        (None, None) => place.to_owned(),
+    };
+    if context.is_empty() {
+        host.to_owned()
+    } else {
+        format!("{host} · {context}")
+    }
+}
+
+/// The muted worker count after a lead's title in a host's card, when the
+/// row has room for it: `room` is about how many characters fit beside the
+/// cartridge and the trailing badge or age. The title keeps priority, so the
+/// count is dropped once title and count no longer both fit.
+pub(crate) fn worker_count(workers: usize, title: &str, room: usize) -> Option<String> {
+    if workers == 0 {
+        return None;
+    }
+    let label = match workers {
+        1 => "1 worker".to_owned(),
+        n => format!("{n} workers"),
+    };
+    // Two characters of gap between the title and the count.
+    (title.chars().count() + 2 + label.chars().count() <= room).then_some(label)
+}
+
+/// About how many characters of the row's text size fit in `width` points:
+/// an average proportional glyph is a little over half the text size.
+pub(crate) fn characters_in(width: f32, text_size: f32) -> usize {
+    if width <= 0. || text_size <= 0. {
+        return 0;
+    }
+    (width / (text_size * 0.55)).floor() as usize
+}
+
+/// How many title characters a host-card thread row has beside its
+/// cartridge and its trailing badge or age, at `text_size` in a viewport
+/// `width` points wide. The trailing element is the one that must never be
+/// clipped, so its room is reserved first and grows with the text size: the
+/// pill's small monospaced label, dot and padding, or a short age.
+pub(crate) fn row_room(width: f32, text_size: f32, badge: Option<&str>) -> usize {
+    // Small monospaced text is about three quarters of the text size, and a
+    // monospaced glyph about 0.62 of its size.
+    let glyph = 0.75 * text_size * 0.62;
+    let trailing = match badge {
+        // Padding 16, dot 6, gap 6, border 2.
+        Some(label) => 30. + glyph * label.chars().count() as f32,
+        None => glyph * 3.,
+    };
+    // Page margins 32, card borders 2, row padding 24, cartridge and gap
+    // 22, and the gaps around the count and the trailing element 16.
+    let room = width - 32. - 2. - 24. - 22. - 16. - trailing;
+    characters_in(room, text_size)
+}
+
+/// What a screen reader says for a thread row: the title, the state the row
+/// shows, the hidden workers and, in the band, the second line.
+pub(crate) fn thread_accessibility(
+    title: &str,
+    state: Option<&str>,
+    workers: usize,
+    detail: Option<&str>,
+) -> String {
+    let mut text = title.to_owned();
+    if let Some(state) = state {
+        text.push_str(&format!(", {}", state.to_lowercase()));
+    }
+    match workers {
+        0 => {}
+        1 => text.push_str(", 1 worker"),
+        n => text.push_str(&format!(", {n} workers")),
+    }
+    if let Some(detail) = detail.filter(|detail| !detail.is_empty()) {
+        text.push_str(&format!(", {detail}"));
+    }
+    text.push_str(". Opens the conversation.");
+    text
+}
+
+/// Mark the first and last rows of one card.
+fn close_card(rows: &mut [Row]) {
+    let count = rows.len();
+    for (index, row) in rows.iter_mut().enumerate() {
+        let edges = Edges {
+            top: index == 0,
+            bottom: index + 1 == count,
+        };
+        match row {
+            Row::Thread(row) => row.edges = edges,
+            Row::Drafts { edges: at, .. } => *at = edges,
+            _ => {}
+        }
+    }
+}
+
 /// The overview's rows, top to bottom.
 ///
-/// `now_ms` is the phone's clock. `folds` holds each host's expanded leads,
-/// by pairing.
+/// `now_ms` is the phone's clock.
 pub(crate) fn build(
     hosts: &[HostInput],
     order: &mut Order,
-    folds: &HashMap<String, FoldState>,
     now_ms: i64,
     limits: Limits,
 ) -> Vec<Row> {
     if hosts.is_empty() {
         return vec![Row::Empty];
     }
-    let mut all: Vec<Vec<Family>> = Vec::with_capacity(hosts.len());
+    let mut all: Vec<Vec<Option<Item>>> = Vec::with_capacity(hosts.len());
     let mut inputs = Vec::with_capacity(hosts.len());
     for (index, host) in hosts.iter().enumerate() {
-        let families = families(index, host, order, folds.get(&host.pairing));
+        let items = items(index, host, order);
         inputs.push(overview::Host {
             host: index,
             online: host.connection == Connection::Online,
-            sessions: families
+            sessions: items
                 .iter()
                 .enumerate()
-                .map(|(key, family)| overview::Session {
+                .map(|(key, item)| overview::Session {
                     key,
-                    state: family.state,
-                    updated_at: family.updated_at,
-                    detached_worker: family.detached,
+                    state: item.state,
+                    updated_at: item.updated_at,
+                    detached_worker: item.detached,
                 })
                 .collect(),
         });
-        all.push(families);
+        all.push(items.into_iter().map(Some).collect());
     }
     let selected = overview::select(inputs, now_ms.div_euclid(1000), limits);
     let mut take = |host: usize, key: usize, band: bool| {
-        std::mem::take(&mut all[host][key].rows)
+        all[host][key]
+            .take()
             .into_iter()
+            .flat_map(|item| std::iter::once(item.row).chain(item.children))
             .map(move |mut row| {
                 row.band = band;
                 Row::Thread(Box::new(row))
@@ -696,47 +1033,67 @@ pub(crate) fn build(
     };
     let mut rows = Vec::new();
     let drafts: usize = hosts.iter().map(|host| host.drafts).sum();
-    if !selected.needs_you.is_empty() || drafts > 0 {
-        rows.push(Row::NeedsYou(selected.needs_you.len() + drafts));
-        // Host by host, as the selector orders the band: a host's waiting
-        // drafts first, then its threads.
-        for (index, host) in hosts.iter().enumerate() {
-            if host.drafts > 0 {
-                rows.push(Row::Drafts {
-                    host: index,
-                    count: host.drafts,
-                });
-            }
-            for (_, key) in selected.needs_you.iter().filter(|(h, _)| *h == index) {
-                rows.extend(take(index, *key, true));
-            }
+    // Host by host, as the selector orders the band: a host's waiting drafts
+    // first, then what waits, in the order the phone first saw it. The band
+    // is one card.
+    let mut band = Vec::new();
+    for (index, host) in hosts.iter().enumerate() {
+        if host.drafts > 0 {
+            band.push(Row::Drafts {
+                host: index,
+                count: host.drafts,
+                edges: Edges::default(),
+            });
         }
+        for (_, key) in selected.needs_you.iter().filter(|(h, _)| *h == index) {
+            band.extend(take(index, *key, true));
+        }
+    }
+    if !band.is_empty() {
+        let threads = band
+            .iter()
+            .filter(
+                |row| matches!(row, Row::Thread(thread) if thread.status == Status::NeedsApproval),
+            )
+            .count();
+        rows.push(Row::NeedsYou(threads + drafts));
+        close_card(&mut band);
+        rows.extend(band);
     }
     for group in &selected.hosts {
         let host = &hosts[group.host];
         let saved_age = host
             .saved_at
             .map(|saved_at| now_ms.saturating_sub(saved_at) / 1000);
+        let status = host_status(host.connection, host.latency_ms, saved_age, host.counts);
+        let left_out = left_out(group.older, group.other_workers);
+        let mut threads: Vec<Row> = group
+            .live
+            .iter()
+            .chain(&group.recent)
+            .flat_map(|key| take(group.host, *key, false))
+            .collect();
+        if threads.is_empty() {
+            rows.push(Row::Line {
+                host: group.host,
+                status,
+                left_out,
+                action: line_action(host.connection, host.note.is_some()),
+                note: host.note.clone(),
+            });
+            continue;
+        }
+        // The header is the card's top; its threads follow under hairlines.
+        close_card(&mut threads);
+        if let Some(Row::Thread(first)) = threads.first_mut() {
+            first.edges.top = false;
+        }
         rows.push(Row::Host {
             host: group.host,
-            status: host_status(host.connection, host.latency_ms, saved_age, host.counts),
+            status,
+            left_out,
         });
-        if let Some(text) = &host.note {
-            rows.push(Row::Note {
-                host: group.host,
-                text: text.clone(),
-            });
-        }
-        for key in group.live.iter().chain(&group.recent) {
-            rows.extend(take(group.host, *key, false));
-        }
-        if !group.quiet() {
-            rows.push(Row::AllOn {
-                host: group.host,
-                older: group.older,
-                other_workers: group.other_workers,
-            });
-        }
+        rows.extend(threads);
     }
     rows
 }
@@ -799,24 +1156,36 @@ mod tests {
     }
 
     fn pick(hosts: &[HostInput], order: &mut Order) -> Vec<Row> {
-        build(hosts, order, &HashMap::new(), NOW_MS, Limits::default())
+        build(hosts, order, NOW_MS, Limits::default())
     }
 
-    /// A compact picture of the rows: `!` band, `#` host, `>` all-on,
-    /// `-` note, and `host/id@depth` threads.
+    /// A compact picture of the rows: `!` band, `?` drafts, `#` card
+    /// header, `=` one-line host, `[...]` what was left out, and
+    /// `host/id@depth` threads.
     fn shape(hosts: &[HostInput], rows: &[Row]) -> Vec<String> {
+        let left = |text: &Option<String>| {
+            text.as_ref()
+                .map(|text| format!(" [{text}]"))
+                .unwrap_or_default()
+        };
         rows.iter()
             .map(|row| match row {
                 Row::NeedsYou(n) => format!("! {n}"),
-                Row::Drafts { host, count } => format!("? {} {count}", hosts[*host].pairing),
+                Row::Drafts { host, count, .. } => {
+                    format!("? {} {count}", hosts[*host].pairing)
+                }
                 Row::Empty => "empty".into(),
-                Row::Host { host, status } => format!("# {} {status}", hosts[*host].pairing),
-                Row::Note { host, text } => format!("- {} {text}", hosts[*host].pairing),
-                Row::AllOn {
+                Row::Host {
                     host,
-                    older,
-                    other_workers,
-                } => format!("> {} {older} {other_workers}", hosts[*host].pairing),
+                    status,
+                    left_out,
+                } => format!("# {} {status}{}", hosts[*host].pairing, left(left_out)),
+                Row::Line {
+                    host,
+                    status,
+                    left_out,
+                    ..
+                } => format!("= {} {status}{}", hosts[*host].pairing, left(left_out)),
                 Row::Thread(row) => format!(
                     "{}/{}@{}{}",
                     hosts[row.host].pairing,
@@ -826,6 +1195,62 @@ mod tests {
                 ),
             })
             .collect()
+    }
+
+    /// Each row's card edges: `T` top, `B` bottom, `-` neither, ` ` a row
+    /// outside any card's segments (headers, lines, the band title).
+    fn edges(rows: &[Row]) -> String {
+        rows.iter()
+            .map(|row| {
+                let edges = match row {
+                    Row::Thread(row) => row.edges,
+                    Row::Drafts { edges, .. } => *edges,
+                    _ => return ' ',
+                };
+                match (edges.top, edges.bottom) {
+                    (true, true) => 'O',
+                    (true, false) => 'T',
+                    (false, true) => 'B',
+                    (false, false) => '-',
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn home_scene_is_opt_in_and_preserves_other_devices_choices() {
+        let mut prefs = Preferences::parse(r#"{"scope":"all","idle_rows":7,"future":"keep"}"#);
+        assert!(!prefs.scene());
+        prefs.toggle_scene();
+        let encoded = prefs.encode();
+        let saved: Value = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(saved["idle_rows"], 7);
+        assert_eq!(saved["scope"], "all");
+        assert_eq!(saved["future"], "keep");
+        let mut restored = Preferences::parse(&encoded);
+        assert!(restored.scene());
+        restored.toggle_scene();
+        assert!(!Preferences::parse(&restored.encode()).scene());
+
+        let mut unknown = Preferences::parse(r#"{"home_scene":"seasonal"}"#);
+        assert!(!unknown.scene());
+        unknown.set_scope(ScopeChoice::All);
+        let json: Value = serde_json::from_str(&unknown.encode()).unwrap();
+        assert_eq!(json["home_scene"], "seasonal");
+    }
+
+    #[test]
+    fn host_order_and_home_scene_survive_each_others_edits() {
+        let mut prefs =
+            Preferences::parse(r#"{"order":["work","studio"],"future":{"enabled":true}}"#);
+        prefs.toggle_scene();
+        let mut restored = Preferences::parse(&prefs.encode());
+        assert_eq!(restored.order(), ["work", "studio"]);
+        restored.move_host(&["work".into(), "studio".into()], "studio", true);
+        let json: Value = serde_json::from_str(&restored.encode()).unwrap();
+        assert_eq!(json["future"]["enabled"], true);
+        assert_eq!(json["home_scene"], true);
+        assert_eq!(json["order"], serde_json::json!(["studio", "work"]));
     }
 
     #[test]
@@ -851,15 +1276,20 @@ mod tests {
             vec![
                 "! 1",
                 "server/ask@0 band",
-                "# mini online",
+                "# mini online [1 older]",
                 "mini/live@0",
                 "mini/idle@0",
-                "> mini 1 0",
-                "# server online",
-                "> server 0 0",
-                "# quiet online",
+                "= server online",
+                "= quiet online [1 older]",
             ]
         );
+        // The band is one card; mini's card is its header and two threads
+        // under hairlines; the hosts with nothing listed are lines.
+        assert_eq!(edges(&rows), " O -B  ");
+        let Row::Line { action, .. } = &rows[5] else {
+            panic!("line")
+        };
+        assert_eq!(*action, LineAction::OpenHome);
     }
 
     #[test]
@@ -874,11 +1304,9 @@ mod tests {
             vec![
                 "! 1",
                 "a/same@0 band",
-                "# a online",
-                "> a 0 0",
+                "= a online",
                 "# b online",
                 "b/same@0",
-                "> b 0 0",
             ]
         );
         assert_eq!(hosts[1].name, "b");
@@ -888,17 +1316,19 @@ mod tests {
             RowKey::Thread("a".into(), scope("/work/ox"), "same".into())
         );
         assert_eq!(
-            keys[5],
+            keys[4],
             RowKey::Thread("b".into(), scope("/work/ox"), "same".into())
         );
-        assert_ne!(keys[1], keys[5]);
+        assert_ne!(keys[1], keys[4]);
+        assert_eq!(keys[2], RowKey::Line("a".into()));
+        assert_eq!(keys[3], RowKey::Host("b".into()));
         for (i, key) in keys.iter().enumerate() {
             assert!(!keys[..i].contains(key), "duplicate key {key:?}");
         }
     }
 
     #[test]
-    fn a_waiting_worker_promotes_its_lead_and_shows_under_it() {
+    fn a_waiting_worker_is_listed_itself_with_its_lead_named() {
         let hosts = vec![host(
             "mini",
             vec![
@@ -908,59 +1338,319 @@ mod tests {
             ],
         )];
         let rows = pick(&hosts, &mut Order::default());
-        // A waiting worker expands its lead by default, as on Home.
+        // The band lists the worker that needs the answer; its lead keeps
+        // its own row in the card, idle like the rest of its family, with
+        // its worker count. Nothing is counted twice.
         assert_eq!(
             shape(&hosts, &rows),
-            vec![
-                "! 1",
-                "mini/lead@0 band",
-                "mini/w1@1 band",
-                "mini/w2@1 band",
-                "# mini online",
-                "> mini 0 0",
-            ]
+            vec!["! 1", "mini/w1@1 band", "# mini online", "mini/lead@0"]
         );
-        let Row::Thread(lead) = &rows[1] else {
+        assert_eq!(edges(&rows), " O B");
+        let Row::Thread(lead) = &rows[3] else {
             panic!("lead row")
         };
-        assert_eq!(lead.rollup.waiting, 1);
-        assert_eq!(lead.rollup.children, 2);
-        assert!(lead.expanded);
+        assert_eq!(lead.status, Status::Idle);
+        assert_eq!(lead.workers, 2);
+        assert!(!lead.band);
+        let Row::Thread(waiting) = &rows[1] else {
+            panic!("worker row")
+        };
+        assert_eq!(waiting.lead.as_deref(), Some("Thread lead"));
+        assert_eq!(waiting.status, Status::NeedsApproval);
+        assert_eq!(
+            band_detail("mini", waiting.lead.as_deref(), None, "ox"),
+            "mini · under Thread lead"
+        );
     }
 
     #[test]
-    fn a_running_worker_makes_its_lead_live_and_stays_folded() {
+    fn a_waiting_lead_is_listed_as_itself_beside_its_waiting_worker() {
         let hosts = vec![host(
             "mini",
             vec![
-                recent("lead", Status::Idle, NOW - 30 * 86_400),
-                worker("w1", Some("lead"), Status::Live, NOW - 30 * 86_400),
+                recent("lead", Status::NeedsApproval, NOW - 60),
+                worker("w1", Some("lead"), Status::NeedsApproval, NOW - 5),
+                worker("w2", Some("lead"), Status::Live, NOW - 9),
             ],
         )];
         let rows = pick(&hosts, &mut Order::default());
         assert_eq!(
             shape(&hosts, &rows),
-            vec!["# mini online", "mini/lead@0", "> mini 0 0"]
+            vec!["! 2", "mini/lead@0 band", "mini/w1@1 band", "= mini online"]
         );
+        assert_eq!(edges(&rows), " TB ");
         let Row::Thread(lead) = &rows[1] else {
             panic!("lead row")
         };
-        assert_eq!(lead.rollup.running, 1);
-        assert!(!lead.expanded);
-        // The user's fold choice for that host opens it, on that host only.
-        let mut fold = FoldState::default();
-        fold.toggle((scope("/work/ox"), "lead".into()), false);
-        let folds = HashMap::from([("mini".to_owned(), fold)]);
-        let rows = build(
-            &hosts,
-            &mut Order::default(),
-            &folds,
-            NOW_MS,
-            Limits::default(),
-        );
+        assert_eq!(lead.lead, None);
+        assert_eq!(band_detail("mini", None, None, "ox"), "mini · ox");
+    }
+
+    #[test]
+    fn a_nested_waiting_worker_names_its_recorded_lead() {
+        // A leads B, B leads C, and C waits.
+        let mut c = worker("c", Some("b"), Status::NeedsApproval, NOW - 5);
+        c.title = "Worker C".into();
+        let mut b = worker("b", Some("a"), Status::Idle, NOW - 50);
+        b.title = "Worker B".into();
+        let hosts = vec![host(
+            "mini",
+            vec![recent("a", Status::Idle, NOW - 600), b, c],
+        )];
+        let rows = pick(&hosts, &mut Order::default());
         assert_eq!(
             shape(&hosts, &rows),
-            vec!["# mini online", "mini/lead@0", "mini/w1@1", "> mini 0 0"]
+            vec!["! 1", "mini/c@2 band", "# mini online", "mini/a@0"]
+        );
+        let Row::Thread(row) = &rows[1] else {
+            panic!("worker row")
+        };
+        assert_eq!(row.depth, 2);
+        assert_eq!(row.lead.as_deref(), Some("Worker B"));
+    }
+
+    #[test]
+    fn a_lead_whose_worker_waits_stays_in_its_card_with_the_rest_of_its_state() {
+        let hosts = vec![host(
+            "mini",
+            vec![
+                recent("lead", Status::Idle, NOW - 600),
+                worker("ask", Some("lead"), Status::NeedsApproval, NOW - 5),
+                worker("run", Some("lead"), Status::Live, NOW - 9),
+            ],
+        )];
+        let rows = pick(&hosts, &mut Order::default());
+        assert_eq!(
+            shape(&hosts, &rows),
+            vec!["! 1", "mini/ask@1 band", "# mini online", "mini/lead@0"]
+        );
+        // Another worker runs, so the lead shows LIVE in its card.
+        let Row::Thread(lead) = &rows[3] else {
+            panic!("lead row")
+        };
+        assert_eq!(lead.status, Status::Live);
+        assert_eq!(lead.workers, 2);
+        // A lead outside the idle window leaves the card as usual and is
+        // counted as older; its waiting worker stays in the band.
+        let old = vec![host(
+            "mini",
+            vec![
+                recent("lead", Status::Idle, NOW - 9 * 86_400),
+                worker("ask", Some("lead"), Status::NeedsApproval, NOW - 9 * 86_400),
+            ],
+        )];
+        assert_eq!(
+            shape(&old, &pick(&old, &mut Order::default())),
+            vec!["! 1", "mini/ask@1 band", "= mini online [1 older]"]
+        );
+    }
+
+    #[test]
+    fn waiting_workers_keep_their_band_order_while_they_update() {
+        let family = |first: (Status, i64), second: (Status, i64), other: Status| {
+            vec![host(
+                "mini",
+                vec![
+                    recent("lead", Status::Idle, NOW - 600),
+                    worker("w1", Some("lead"), first.0, first.1),
+                    worker("w2", Some("lead"), second.0, second.1),
+                    worker("w3", Some("lead"), other, NOW - 900),
+                ],
+            )]
+        };
+        let mut order = Order::default();
+        let start = family(
+            (Status::NeedsApproval, NOW - 10),
+            (Status::NeedsApproval, NOW - 20),
+            Status::Idle,
+        );
+        let band = |hosts: &[HostInput], order: &mut Order| {
+            shape(hosts, &pick(hosts, order))[1..3].to_vec()
+        };
+        assert_eq!(
+            band(&start, &mut order),
+            ["mini/w1@1 band", "mini/w2@1 band"]
+        );
+        // w2 posts newer activity and w3 starts running: nothing in the band
+        // moves.
+        let later = family(
+            (Status::NeedsApproval, NOW - 10),
+            (Status::NeedsApproval, NOW),
+            Status::Live,
+        );
+        assert_eq!(
+            band(&later, &mut order),
+            ["mini/w1@1 band", "mini/w2@1 band"]
+        );
+        let rows = pick(&later, &mut order);
+        assert_eq!(rows[0], Row::NeedsYou(2));
+        let Row::Thread(lead) = &rows[4] else {
+            panic!("lead row")
+        };
+        assert_eq!(lead.status, Status::Live);
+    }
+
+    #[test]
+    fn a_running_worker_shows_its_lead_live_and_stays_hidden() {
+        let hosts = vec![host(
+            "mini",
+            vec![
+                recent("lead", Status::Idle, NOW - 30 * 86_400),
+                worker("w1", Some("lead"), Status::Live, NOW - 30 * 86_400),
+                worker("w2", Some("lead"), Status::Idle, NOW - 30 * 86_400),
+            ],
+        )];
+        let rows = pick(&hosts, &mut Order::default());
+        assert_eq!(shape(&hosts, &rows), vec!["# mini online", "mini/lead@0"]);
+        // The header is the card's top; its one thread closes it.
+        assert_eq!(edges(&rows), " B");
+        let Row::Thread(lead) = &rows[1] else {
+            panic!("lead row")
+        };
+        // The lead is idle itself; its live worker makes the row LIVE.
+        assert_eq!(lead.recent.status, Status::Idle);
+        assert_eq!(lead.status, Status::Live);
+        assert_eq!(lead.workers, 2);
+    }
+
+    #[test]
+    fn expanded_workers_are_scoped_and_keep_their_approval_shortcut() {
+        let family = vec![
+            recent("lead", Status::Idle, NOW),
+            worker("middle", Some("lead"), Status::Live, NOW),
+            worker("ask", Some("middle"), Status::NeedsApproval, NOW),
+        ];
+        let hosts = vec![host("a", family.clone()), host("b", family)];
+        let mut order = Order::default();
+        let key = (scope("/work/ox"), "lead".to_owned());
+        let collapsed = pick(&hosts, &mut order);
+        order.toggle_workers("b", key.clone());
+        let rows = pick(&hosts, &mut order);
+        assert_eq!(
+            shape(&hosts, &rows),
+            vec![
+                "! 2",
+                "a/ask@2 band",
+                "b/ask@2 band",
+                "# a online",
+                "a/lead@0",
+                "# b online",
+                "b/lead@0",
+                "b/middle@1",
+                "b/ask@2"
+            ]
+        );
+        assert_ne!(rows[2].key(&hosts), rows[8].key(&hosts));
+        assert_eq!(edges(&rows), " TB B --B");
+        order.toggle_workers("b", key.clone());
+        assert_eq!(pick(&hosts, &mut order), collapsed);
+        order.toggle_workers("b", key);
+        order.forget_host("b");
+        assert_eq!(pick(&hosts, &mut order), collapsed);
+    }
+
+    #[test]
+    fn overview_disclosures_follow_each_live_and_saved_harness_pair() {
+        use ox_desk_core::runtime::Runtime;
+        let routes: Vec<_> = Runtime::ALL
+            .into_iter()
+            .filter(|runtime| runtime.supports_workers())
+            .map(|runtime| {
+                runtime.route((runtime == Runtime::OpenCode).then(|| "fixture/model".into()))
+            })
+            .collect();
+        for parent in &routes {
+            for child in &routes {
+                let mut lead = recent("lead", Status::Idle, NOW);
+                lead.scope.route = parent.clone();
+                let mut job = worker("child", None, Status::Idle, NOW);
+                job.scope = Scope {
+                    project: "/work/checkout".into(),
+                    route: child.clone(),
+                };
+                job.parent = Some(ParentLookup::HostScope {
+                    scope: lead.scope.clone(),
+                    id: lead.id.clone(),
+                });
+                let mut order = Order::default();
+                order.toggle_workers("mini", (lead.scope.clone(), lead.id.clone()));
+                for live in [true, false] {
+                    lead.live = live;
+                    job.live = live;
+                    let hosts = vec![host("mini", vec![job.clone(), lead.clone()])];
+                    let rows = pick(&hosts, &mut order);
+                    assert_eq!(
+                        shape(&hosts, &rows),
+                        ["# mini online", "mini/lead@0", "mini/child@1"]
+                    );
+                    assert!(
+                        matches!(&rows[2], Row::Thread(row) if row.nested && row.recent == job)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn expanding_a_waiting_family_counts_only_waiting_sessions_once() {
+        let hosts = vec![host(
+            "studio",
+            vec![
+                recent("lead", Status::NeedsApproval, NOW),
+                worker("live", Some("lead"), Status::Live, NOW),
+                worker("ask", Some("lead"), Status::NeedsApproval, NOW),
+            ],
+        )];
+        let mut order = Order::default();
+        order.toggle_workers("studio", (scope("/work/ox"), "lead".into()));
+        let rows = pick(&hosts, &mut order);
+        assert_eq!(
+            shape(&hosts, &rows),
+            vec![
+                "! 2",
+                "studio/lead@0 band",
+                "studio/ask@1 band",
+                "studio/live@1 band",
+                "= studio online"
+            ]
+        );
+        assert_eq!(edges(&rows), " T-B ");
+    }
+
+    #[test]
+    fn the_worker_count_gives_way_to_the_title() {
+        assert_eq!(worker_count(0, "Short", 40), None);
+        assert_eq!(worker_count(1, "Short", 40).as_deref(), Some("1 worker"));
+        assert_eq!(worker_count(15, "Short", 40).as_deref(), Some("15 workers"));
+        // "Mobile multi-host thread switching" is 34 characters; with the
+        // gap and "15 workers" it needs 46.
+        let title = "Mobile multi-host thread switching";
+        assert_eq!(worker_count(15, title, 46).as_deref(), Some("15 workers"));
+        assert_eq!(worker_count(15, title, 45), None);
+        // About 29 characters of 15pt text fit in 240pt.
+        assert_eq!(characters_in(240., 15.), 29);
+        // The trailing badge's room grows with the text size, so the count
+        // gives way before the badge could be pushed out.
+        let default = row_room(390., 16., Some("LIVE"));
+        let largest = row_room(390., 30., Some("LIVE"));
+        assert!(default > 24, "{default}");
+        assert!(largest < default / 2, "{largest} vs {default}");
+        assert_eq!(worker_count(15, "Gateway", largest), None);
+        assert_eq!(
+            worker_count(15, "Gateway", default).as_deref(),
+            Some("15 workers")
+        );
+        assert!(row_room(390., 16., None) > default);
+        assert_eq!(row_room(100., 30., Some("LIVE")), 0);
+        assert_eq!(characters_in(0., 15.), 0);
+        assert_eq!(characters_in(100., 0.), 0);
+        assert_eq!(
+            thread_accessibility("Gateway", Some("LIVE"), 2, None),
+            "Gateway, live, 2 workers. Opens the conversation."
+        );
+        assert_eq!(
+            thread_accessibility("Ask", Some("NEEDS YOU"), 0, Some("mini · under Lead")),
+            "Ask, needs you, mini · under Lead. Opens the conversation."
         );
     }
 
@@ -981,15 +1671,18 @@ mod tests {
             vec![
                 "! 1",
                 "mini/waiting@0 band",
-                "# mini online",
+                "# mini online [2 other workers]",
                 "mini/lead@0",
-                "> mini 0 2",
             ]
         );
         let Row::Thread(waiting) = &rows[1] else {
             panic!("worker row")
         };
         assert_eq!(waiting.parent_label.as_deref(), Some("Lead in ox"));
+        assert_eq!(
+            band_detail("mini", None, waiting.parent_label.as_deref(), "ox"),
+            "mini · Lead in ox"
+        );
     }
 
     #[test]
@@ -1038,7 +1731,6 @@ mod tests {
                 "# mini online",
                 "mini/c@0",
                 "mini/a@0",
-                "> mini 0 0",
             ]
         );
     }
@@ -1078,12 +1770,7 @@ mod tests {
         }];
         assert_eq!(
             shape(&offline, &pick(&offline, &mut order)),
-            vec![
-                "# yoga offline · saved 3h ago",
-                "yoga/b@0",
-                "yoga/a@0",
-                "> yoga 0 0",
-            ]
+            vec!["# yoga offline · saved 3h ago", "yoga/b@0", "yoga/a@0",]
         );
         // The live snapshot arrives: both are now live and keep the order
         // the saved copy gave them, though `a` is now the newest.
@@ -1098,7 +1785,7 @@ mod tests {
         let rows = pick(&online, &mut order);
         assert_eq!(
             shape(&online, &rows),
-            vec!["# yoga online", "yoga/b@0", "yoga/a@0", "> yoga 0 0"]
+            vec!["# yoga online", "yoga/b@0", "yoga/a@0"]
         );
         let Row::Thread(row) = &rows[1] else {
             panic!("thread row")
@@ -1127,11 +1814,46 @@ mod tests {
             vec![
                 "# mini online",
                 "mini/x@0",
-                "> mini 0 0",
-                "# old needs an update · 80 ms · 2 running · 1 need you",
-                "- old Update OX on the host to list sessions across projects.",
+                "= old needs an update · 80 ms · 2 running · 1 need you",
             ]
         );
+        // Its explanation waits behind a tap on the line.
+        let Row::Line { note, action, .. } = &rows[2] else {
+            panic!("line")
+        };
+        assert_eq!(*action, LineAction::ToggleNote);
+        assert_eq!(
+            note.as_deref(),
+            Some("Update OX on the host to list sessions across projects.")
+        );
+        assert_eq!(line_action(Connection::Outdated, false), LineAction::None);
+        assert_eq!(line_action(Connection::Offline, false), LineAction::None);
+        assert_eq!(
+            line_action(Connection::Connecting, false),
+            LineAction::OpenHome
+        );
+        assert_eq!(
+            host_accessibility(
+                "old",
+                "needs an update",
+                None,
+                LineAction::ToggleNote,
+                false
+            ),
+            "old, needs an update. Shows why it lists nothing."
+        );
+        assert_eq!(
+            host_accessibility(
+                "mini",
+                "online · 74 ms",
+                Some("3 older"),
+                LineAction::OpenHome,
+                false
+            ),
+            "mini, online · 74 ms. Not listed here: 3 older. Opens Home on this host."
+        );
+        assert_eq!(header_trailing(Some("3 older")), "3 older ›");
+        assert_eq!(header_trailing(None), "›");
     }
 
     #[test]
@@ -1184,31 +1906,13 @@ mod tests {
         assert_eq!(short_ago(-5), "just now");
         assert_eq!(short_ago(12 * 60), "12m ago");
         assert_eq!(short_ago(2 * 86_400 + 5), "2d ago");
+        assert_eq!(age(-1), "now");
+        assert_eq!(age(5 * 60), "5m");
+        assert_eq!(age(2 * 3600 + 1), "2h");
+        assert_eq!(age(3 * 86_400), "3d");
         assert_eq!(left_out(0, 0), None);
         assert_eq!(left_out(4, 1).as_deref(), Some("4 older · 1 other worker"));
         assert_eq!(left_out(0, 2).as_deref(), Some("2 other workers"));
-    }
-
-    #[test]
-    fn home_scene_is_opt_in_and_preserves_other_devices_choices() {
-        let mut prefs = Preferences::parse(r#"{"scope":"all","idle_rows":7,"future":"keep"}"#);
-        assert!(!prefs.scene());
-        prefs.toggle_scene();
-        let encoded = prefs.encode();
-        let saved: Value = serde_json::from_str(&encoded).unwrap();
-        assert_eq!(saved["idle_rows"], 7);
-        assert_eq!(saved["scope"], "all");
-        assert_eq!(saved["future"], "keep");
-        let mut restored = Preferences::parse(&encoded);
-        assert!(restored.scene());
-        restored.toggle_scene();
-        assert!(!Preferences::parse(&restored.encode()).scene());
-
-        let mut unknown = Preferences::parse(r#"{"home_scene":"seasonal"}"#);
-        assert!(!unknown.scene());
-        unknown.set_scope(ScopeChoice::All);
-        let json: Value = serde_json::from_str(&unknown.encode()).unwrap();
-        assert_eq!(json["home_scene"], "seasonal");
     }
 
     #[test]
@@ -1300,18 +2004,19 @@ mod tests {
             ..host(pairing, vec![recent(id, Status::NeedsApproval, NOW)])
         };
         // The caller lists the current host first; B is current here.
-        let mut b_current = vec![
+        let b_current = vec![
             named("p-b", "beta", "x"),
             named("p-a", "Alpha", "y"),
             named("p-c", "alpha", "z"),
         ];
-        let mut a_current = vec![
+        let a_current = vec![
             named("p-a", "Alpha", "y"),
             named("p-b", "beta", "x"),
             named("p-c", "alpha", "z"),
         ];
-        order_hosts(&mut b_current);
-        order_hosts(&mut a_current);
+        let none = Preferences::default();
+        let b_current = order_hosts(b_current, &none);
+        let a_current = order_hosts(a_current, &none);
         assert_eq!(b_current, a_current);
         let pairings: Vec<_> = a_current.iter().map(|h| h.pairing.as_str()).collect();
         assert_eq!(pairings, ["p-a", "p-c", "p-b"]);
@@ -1323,6 +2028,71 @@ mod tests {
             first[..4],
             ["! 3", "p-a/y@0 band", "p-c/z@0 band", "p-b/x@0 band"]
         );
+
+        // A saved order leads, whichever host is current; a host it does
+        // not name follows by name.
+        let mut prefs = Preferences::default();
+        let shown: Vec<String> = a_current.iter().map(|h| h.pairing.clone()).collect();
+        prefs.move_host(&shown, "p-b", true);
+        assert_eq!(prefs.order(), ["p-a", "p-b", "p-c"]);
+        let shown = order_hosts(a_current.clone(), &prefs)
+            .into_iter()
+            .map(|h| h.pairing)
+            .collect::<Vec<_>>();
+        prefs.move_host(&shown, "p-b", true);
+        assert_eq!(prefs.order(), ["p-b", "p-a", "p-c"]);
+        let mut with_new = b_current.clone();
+        with_new.push(named("p-0", "aardvark", "n"));
+        let ordered = order_hosts(with_new, &prefs);
+        let pairings: Vec<_> = ordered.iter().map(|h| h.pairing.as_str()).collect();
+        assert_eq!(pairings, ["p-b", "p-a", "p-c", "p-0"]);
+        let ordered = order_hosts(a_current.clone(), &prefs);
+        let first = shape(&ordered, &pick(&ordered, &mut order));
+        assert_eq!(
+            first[..4],
+            ["! 3", "p-b/x@0 band", "p-a/y@0 band", "p-c/z@0 band"]
+        );
+    }
+
+    #[test]
+    fn the_saved_order_survives_edits_and_older_files() {
+        // A file from before the order existed: no saved order, and saving
+        // another field does not invent one.
+        let older = r#"{"scope":"all","idle_window_secs":3600,"idle_rows":3,"excluded":[]}"#;
+        let mut read = Preferences::parse(older);
+        assert!(read.order().is_empty());
+        read.set_included("x", false);
+        let written: Value = serde_json::from_str(&read.encode()).unwrap();
+        assert!(written.get("order").is_none());
+
+        // An order is kept when another field is edited, here or by a
+        // release that keeps unknown fields.
+        let mut prefs = Preferences::default();
+        prefs.move_host(&["a".into(), "b".into()], "b", true);
+        let mut again = Preferences::parse(&prefs.encode());
+        assert_eq!(again.order(), ["b", "a"]);
+        again.set_idle_rows(5);
+        again.set_scope(ScopeChoice::All);
+        let written: Value = serde_json::from_str(&again.encode()).unwrap();
+        assert_eq!(written["order"], serde_json::json!(["b", "a"]));
+        assert_eq!(Preferences::parse(&again.encode()), again);
+
+        // A damaged entry is skipped and a repeated one read once; the raw
+        // value is written back until the order is changed here.
+        let damaged = r#"{"order":["b",7,"","a","b"]}"#;
+        let mut read = Preferences::parse(damaged);
+        assert_eq!(read.order(), ["b", "a"]);
+        read.set_idle_rows(0);
+        let written: Value = serde_json::from_str(&read.encode()).unwrap();
+        assert_eq!(written["order"], serde_json::json!(["b", 7, "", "a", "b"]));
+        read.move_host(&["b".into(), "a".into()], "a", true);
+        let written: Value = serde_json::from_str(&read.encode()).unwrap();
+        assert_eq!(written["order"], serde_json::json!(["a", "b"]));
+        // A move that changes nothing is not an edit.
+        let mut same = Preferences::parse(damaged);
+        same.move_host(&["b".into(), "a".into()], "b", true);
+        let written: Value = serde_json::from_str(&same.encode()).unwrap();
+        assert_eq!(written["order"], serde_json::json!(["b", 7, "", "a", "b"]));
     }
 
     fn view(id: &str, status: &str, updated_at: i64) -> (Scope, SessionView) {
@@ -1597,9 +2367,8 @@ mod tests {
                 "? a 1",
                 "a/ask@0 band",
                 "? b 2",
-                "# a online",
-                "> a 0 0",
-                "# b online",
+                "= a online",
+                "= b online",
             ]
         );
         assert_eq!(rows[3].key(&hosts), RowKey::Drafts("b".into()));

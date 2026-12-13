@@ -36,7 +36,7 @@ pub(super) enum Destination {
     /// Activity's Needs approval list, from Home's All hosts overview; Back
     /// returns Home.
     NeedsYou,
-    /// That host's own Home, from the overview's `All on <host>`: the host
+    /// That host's own Home, from the overview's host header or line: the host
     /// scope is chosen once the host is current.
     HostHome,
 }
@@ -381,6 +381,33 @@ impl Mobile {
         }
     }
 
+    /// A host's state in the host order editor: whether it is the current
+    /// host, and what the Hosts tab last read about it.
+    pub(super) fn host_order_state(&self, pairing: &str) -> String {
+        let reading = self.fleet.hosts.get(pairing);
+        let state = match reading.and_then(|reading| reading.reachable) {
+            Some(true) => Some("Online"),
+            Some(false) if reading.is_some_and(|reading| reading.outdated.is_some()) => {
+                Some("Needs an update")
+            }
+            Some(false) => Some("Unreachable"),
+            None => None,
+        };
+        let current = (self.pairing.as_deref() == Some(pairing)).then_some("Current host");
+        let address = self
+            .hosts
+            .iter()
+            .find(|host| host.pairing == pairing)
+            .map(|host| ox_host_web::short_address(&host.origin));
+        current
+            .into_iter()
+            .chain(state)
+            .map(str::to_owned)
+            .reduce(|a, b| format!("{a} · {b}"))
+            .or(address)
+            .unwrap_or_default()
+    }
+
     pub(super) fn fleet_overview(&self, cx: &mut Context<Self>) -> Option<Div> {
         let total = self.hosts.iter().filter(|host| !host.legacy).count();
         if total == 0 {
@@ -419,8 +446,8 @@ impl Mobile {
         let mut attention = div().flex().flex_col().gap_2();
         let mut has_attention = false;
         for (index, host) in self
-            .hosts
-            .iter()
+            .ordered_hosts()
+            .into_iter()
             .enumerate()
             .filter(|(_, host)| !host.legacy)
         {

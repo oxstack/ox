@@ -1,5 +1,6 @@
-//! Simulator fixtures for the real Home, All hosts and Activity lists, with screenshots
-//! captured by check-ios-launch.sh once both short and long rows are on screen.
+//! Simulator fixtures for the real Home, All hosts and Activity lists and the Hosts
+//! tab's host order editor, with screenshots captured by check-ios-launch.sh once both
+//! short and long rows are on screen.
 use super::{Mobile, Screen};
 use gpui::{Context, Div, px};
 use ox_desk_core::{
@@ -10,6 +11,10 @@ use std::cell::Cell;
 
 thread_local! {
     static LAST_FIXTURE_ROW: Cell<Option<usize>> = const { Cell::new(None) };
+    static HOST_ORDER: Cell<bool> = const { Cell::new(false) };
+    /// The fixture is taller than some simulators' list: it is ready once
+    /// its last row or the viewport's bottom edge has been laid out.
+    static UNTIL_FULL: Cell<bool> = const { Cell::new(false) };
 }
 
 pub(super) fn start(app: &mut Mobile, cx: &mut Context<Mobile>) -> bool {
@@ -20,28 +25,33 @@ pub(super) fn start(app: &mut Mobile, cx: &mut Context<Mobile>) -> bool {
     };
     // `saved-home` is Home painted from the copy saved at the last visit,
     // while the host has not answered yet.
-    // `all-hosts` is Home's All hosts scope across four paired hosts: one
-    // waiting, one saved while offline and one with nothing to show.
+    // `all-hosts` is Home's All hosts scope across five paired hosts in a
+    // saved order: the NEEDS YOU band, two host cards and three one-line
+    // hosts (outdated, offline and quiet).
+    // `hosts-reorder` is the Hosts tab with the host order editor open.
     let populated = matches!(
         fixture.as_str(),
-        "home" | "saved-home" | "all-hosts" | "home-scene"
+        "home" | "saved-home" | "all-hosts" | "home-scene" | "host-workers"
     );
     let last = match fixture.as_str() {
         // Home includes a section heading before each group.
-        "home" | "saved-home" => 5,
-        // The band, a host header and that host's three threads.
-        "all-hosts" => 6,
-        // The expanded postcard shares the header with the launch controls.
-        // Check through the first waiting thread below that header.
-        "home-scene" => 2,
-        "empty-home" => 3,
-        "activity" => 2,
+        "home" | "saved-home" => Some(5),
+        // The band (title, two rows), n0rpan's card (header, two rows), the
+        // outdated, offline and quiet host lines, and Studio's card
+        // (header, three rows).
+        "all-hosts" => Some(13),
+        "home-scene" => Some(2),
+        "host-workers" => Some(7),
+        "empty-home" => Some(3),
+        "activity" => Some(2),
+        // Not a virtual list: the editor reports itself.
+        "hosts-reorder" => None,
         _ => panic!("unknown alignment fixture {fixture}"),
     };
-    app.screen = if fixture == "activity" {
-        Screen::Catalog
-    } else {
-        Screen::Projects
+    app.screen = match fixture.as_str() {
+        "activity" => Screen::Catalog,
+        "hosts-reorder" => Screen::Hosts,
+        _ => Screen::Projects,
     };
     app.directory.support.projects = true;
     app.directory.support.scratch = true;
@@ -84,15 +94,40 @@ pub(super) fn start(app: &mut Mobile, cx: &mut Context<Mobile>) -> bool {
     if fixture == "saved-home" {
         app.show_fixture_saved_home(cx);
     }
-    if matches!(fixture.as_str(), "all-hosts" | "home-scene") {
+    if matches!(
+        fixture.as_str(),
+        "all-hosts" | "home-scene" | "host-workers"
+    ) {
         app.show_all_hosts_fixture(cx);
         if fixture == "home-scene" {
             app.toggle_home_scene(cx);
             assert!(app.overview.prefs.scene());
         }
+        if fixture == "host-workers" {
+            app.expand_fixture_workers();
+        }
+        UNTIL_FULL.set(true);
     }
-    LAST_FIXTURE_ROW.set(Some(last));
+    if fixture == "hosts-reorder" {
+        app.show_hosts_fixture();
+        app.overview.reorder = Some(Screen::Hosts);
+        HOST_ORDER.set(true);
+    }
+    LAST_FIXTURE_ROW.set(last);
     true
+}
+
+/// The host order editor in the `hosts-reorder` fixture: report once it is
+/// laid out, so the launch check can capture it.
+pub(super) fn observe_host_order(editor: Div) -> Div {
+    if !HOST_ORDER.get() {
+        return editor;
+    }
+    editor.on_children_prepainted(|children, _, _| {
+        if children.len() >= 2 && HOST_ORDER.replace(false) {
+            eprintln!("OX Mobile host order editor laid out");
+        }
+    })
 }
 
 pub(super) fn observe(index: usize, row: Div) -> Div {
@@ -109,7 +144,11 @@ pub(super) fn observe(index: usize, row: Div) -> Div {
                 && (child.right() - viewport.right()).abs() <= px(1.),
             "row {index} occupies {child:?} inside {viewport:?}"
         );
-        if index == last && LAST_FIXTURE_ROW.take().is_some() {
+        // Rows are laid out top to bottom, and each one is checked above,
+        // so once a row reaches the viewport's bottom edge every row on
+        // screen has been checked.
+        let full = UNTIL_FULL.get() && child.bottom() >= viewport.bottom() - px(1.);
+        if (index == last || full) && LAST_FIXTURE_ROW.take().is_some() {
             eprintln!("OX Mobile list rows align with the viewport");
         }
     })

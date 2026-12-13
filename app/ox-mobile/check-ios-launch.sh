@@ -139,9 +139,10 @@ check_launch launch 'OX Mobile scene active'
 check_launch input-test 'OX Mobile native input test laid out' --input-test
 check_launch terminal-grid 'OX Mobile painted the terminal grid' --terminal-grid-test
 check_launch sigpipe 'OX Mobile survived a write to a closed socket' --sigpipe-test
-for layout in home saved-home empty-home activity all-hosts home-scene; do
+for layout in home saved-home empty-home activity all-hosts home-scene host-workers; do
   check_launch "alignment-$layout" 'OX Mobile list rows align with the viewport' "--alignment=$layout"
 done
+check_launch alignment-hosts-reorder 'OX Mobile host order editor laid out' --alignment=hosts-reorder
 check_launch sessions-scroll 'OX Mobile virtual Sessions and transcript rendered and scrolled' --sessions-scroll-test
 check_launch transcript-reader 'OX Mobile native transcript exposes ordered accessibility labels' --transcript-reader-test
 check_launch find-navigation 'OX Mobile verified Find, Changes & plan and Project Hub navigation' --find-navigation-test
