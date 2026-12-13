@@ -266,7 +266,7 @@ impl Workspace {
             }
         }
         for group in groups.values_mut() {
-            sort_choices(group);
+            sort_choices(group, cx);
         }
         groups
     }
@@ -331,7 +331,7 @@ impl Workspace {
                         }
                     }
                 }
-                sort_choices(&mut choices);
+                sort_choices(&mut choices, cx);
                 (row, choices)
             })
             .collect()
@@ -1331,7 +1331,9 @@ impl Workspace {
         page
     }
 }
-fn sort_choices(group: &mut [Choice]) {
+/// This computer first, then by host name and checkout; hosts in the
+/// operator's order once they chose one.
+fn sort_choices(group: &mut Vec<Choice>, cx: &App) {
     group.sort_by(|a, b| {
         (&a.checkout.host.is_some(), &a.host_name, &a.checkout).cmp(&(
             &b.checkout.host.is_some(),
@@ -1339,6 +1341,8 @@ fn sort_choices(group: &mut [Choice]) {
             &b.checkout,
         ))
     });
+    *group =
+        crate::app::overview::ordered(cx, std::mem::take(group), |choice| &choice.checkout.host);
 }
 fn matches_directory(dir: &ProjectDirectory, choice: &Choice, key: &ProjectKey) -> bool {
     choice

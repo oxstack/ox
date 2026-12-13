@@ -10,7 +10,7 @@ pub(crate) mod layout;
 mod memory;
 mod new_threads;
 mod weather;
-pub(crate) use hosts::{HostDirectory, Hosts, host_renamed};
+pub(crate) use hosts::{HostDirectory, Hosts, ShowHostOrder, host_renamed};
 mod rail;
 mod remote;
 mod sessions;
@@ -222,10 +222,19 @@ impl Preferences {
         });
         cx.observe_window_activation(window, |_, _, cx| cx.notify())
             .detach();
+        let host_list = cx.new(|cx| hosts::Hosts::new(window, cx));
+        cx.subscribe_in(
+            &host_list,
+            window,
+            |settings, _, _: &hosts::ShowHostOrder, window, cx| {
+                settings.open_host_order(window, cx)
+            },
+        )
+        .detach();
         let mut ui = Self {
             top_chrome: false,
             link,
-            hosts: cx.new(|cx| hosts::Hosts::new(window, cx)),
+            hosts: host_list,
             hosts_opened: false,
             focus,
             _key_interceptor: key_interceptor,
@@ -366,6 +375,12 @@ impl Preferences {
             }
             _ => self.goto(page, cx),
         }
+    }
+
+    /// Show Appearance & input → All hosts overview, where the order of the
+    /// hosts is chosen.
+    pub(crate) fn open_host_order(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_search_field(rail::SearchField::AllHosts, window, cx);
     }
 
     /// Keep Settings open and put focus back on it, for a second ⌘K request.

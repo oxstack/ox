@@ -786,15 +786,25 @@ impl Preferences {
                 .collect(),
             cx,
         );
+        // The hosts as listed, by key: Up and Down move one of them among
+        // these, so a host the saved order did not name stays where it is.
+        let shown: std::rc::Rc<Vec<String>> = std::rc::Rc::new(
+            hosts
+                .iter()
+                .map(|(host, _)| overview::key(host).to_owned())
+                .collect(),
+        );
+        let movable = shown.len() > 1;
         let mut included = div().flex().flex_col().gap_2();
-        for (host, name) in hosts {
+        for (index, (host, name)) in hosts.into_iter().enumerate() {
             let key = overview::key(&host).to_owned();
-            included = included.child(
-                Switch::new(SharedString::from(format!("overview-host:{key}")))
-                    .label(name)
-                    .checked(current.includes(&host))
-                    .color(rgb(p.accent))
-                    .on_change(cx.listener(move |s, checked: &bool, _, cx| {
+            let switch = Switch::new(SharedString::from(format!("overview-host:{key}")))
+                .label(name.clone())
+                .checked(current.includes(&host))
+                .color(rgb(p.accent))
+                .on_change(cx.listener({
+                    let key = key.clone();
+                    move |s, checked: &bool, _, cx| {
                         let (key, checked) = (key.clone(), *checked);
                         s.save_overview(
                             move |settings| {
@@ -806,7 +816,46 @@ impl Preferences {
                             },
                             cx,
                         )
-                    })),
+                    }
+                }));
+            let mut line = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_1()
+                .child(div().flex_1().min_w(px(160.)).child(switch));
+            if movable {
+                for (up, caption, enabled) in [
+                    (true, "Up", index > 0),
+                    (false, "Down", index + 1 < shown.len()),
+                ] {
+                    let (key, shown) = (key.clone(), shown.clone());
+                    line = line.child(
+                        crate::kit::toolbar_button(
+                            p,
+                            SharedString::from(format!("overview-host-{caption}:{key}")),
+                            caption,
+                            enabled,
+                            cx.listener(move |s, _, _, cx| {
+                                let order = ox_desk_core::overview::order::moved(&shown, &key, up);
+                                s.save_overview(move |settings| settings.order = order, cx)
+                            }),
+                        )
+                        .when(!enabled, |button| button.opacity(0.55))
+                        .tooltip(format!("Move {name} {}", caption.to_lowercase())),
+                    );
+                }
+            }
+            included = included.child(line);
+        }
+        if movable {
+            included = included.child(
+                div()
+                    .text_size(p.text(Step::Meta))
+                    .text_color(rgb(p.muted))
+                    .child(
+                        "Up and Down set the order of your hosts in every host list on this device.",
+                    ),
             );
         }
         div()

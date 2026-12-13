@@ -1066,6 +1066,19 @@ impl Host {
         cx.notify();
     }
 
+    /// Open Settings where the order of the hosts is chosen.
+    pub(crate) fn show_host_order(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.preferences.is_none() {
+            self.show_settings(window, cx);
+        } else {
+            self.close_drawer(window, cx);
+        }
+        if let Some(view) = &self.preferences {
+            view.update(cx, |view, cx| view.open_host_order(window, cx));
+        }
+        cx.notify();
+    }
+
     /// Open Settings on its Remote access page, or move an open Settings there.
     fn show_remote(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.preferences.is_none() {

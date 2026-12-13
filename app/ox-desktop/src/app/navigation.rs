@@ -17,13 +17,15 @@ impl Workspace {
                 .iter()
                 .find(|host| self.active.as_ref() == Some(&host.id))
                 .cloned();
-            self.settings = Some(cx.new(|cx| {
+            let hosts = cx.new(|cx| {
                 let mut hosts = crate::preferences::Hosts::new(window, cx);
                 if selected.is_some() {
                     hosts.select(selected, cx);
                 }
                 hosts
-            }));
+            });
+            Self::watch_host_order(&hosts, window, cx);
+            self.settings = Some(hosts);
         }
         cx.notify();
     }
@@ -70,29 +72,38 @@ impl Workspace {
             .min_w_0()
             .overflow_x_scroll()
             .gap(px(kit::SPACE_XS));
-        if self.local.is_some() {
-            tabs = tabs.child(tab(
-                kit::choice_button(
-                    p,
-                    "choose-local",
-                    "This computer",
-                    workbench && self.active.is_none(),
-                    true,
-                    cx.listener(|s, _, _, cx| {
-                        s.set_active(None);
-                        s.settings = None;
-                        s.page = None;
-                        cx.notify();
-                    }),
-                ),
-                workbench && self.active.is_none(),
-                IconName::SquareTerminal,
-            ));
-        }
         let saved = &cx.global::<crate::preferences::HostDirectory>().0;
         let paired = !saved.is_empty();
-        for host in saved {
-            let id = Some(host.id.clone());
+        let ids: Vec<_> = saved.iter().map(|host| host.id.clone()).collect();
+        let settings = cx
+            .try_global::<crate::app::overview::Settings>()
+            .cloned()
+            .unwrap_or_default();
+        for id in tab_order(self.local.is_some(), &ids, &settings) {
+            let Some(id) = id else {
+                tabs = tabs.child(tab(
+                    kit::choice_button(
+                        p,
+                        "choose-local",
+                        "This computer",
+                        workbench && self.active.is_none(),
+                        true,
+                        cx.listener(|s, _, _, cx| {
+                            s.set_active(None);
+                            s.settings = None;
+                            s.page = None;
+                            cx.notify();
+                        }),
+                    ),
+                    workbench && self.active.is_none(),
+                    IconName::SquareTerminal,
+                ));
+                continue;
+            };
+            let Some(host) = saved.iter().find(|host| host.id == id) else {
+                continue;
+            };
+            let id = Some(id);
             let label = if self.inventory.contains_key(&id) {
                 self.host_name(&id, cx)
             } else {
@@ -209,5 +220,64 @@ impl Workspace {
             .border_b_1()
             .border_color(rgb(p.line))
             .child(kit::page_column().py(px(kit::SPACE_XS)).child(nav))
+    }
+}
+
+/// The host strip's tabs by host: this computer, then the paired hosts in the
+/// order they were paired, unless the operator chose an order.
+fn tab_order(
+    local: bool,
+    saved: &[String],
+    choices: &ox_desk_core::overview::choices::Choices,
+) -> Vec<Option<String>> {
+    let tabs = local
+        .then_some(None)
+        .into_iter()
+        .chain(saved.iter().cloned().map(Some))
+        .collect();
+    choices.ordered(tabs, |id| id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tab_order;
+    use ox_desk_core::overview::choices::{Choices, LOCAL};
+
+    fn ids(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| item.to_string()).collect()
+    }
+
+    #[test]
+    fn the_strip_follows_the_saved_order_and_otherwise_stays_as_it_was() {
+        let saved = ids(&["studio", "laptop", "nas"]);
+        let mut choices = Choices::default();
+        assert_eq!(
+            tab_order(true, &saved, &choices),
+            [
+                None,
+                Some("studio".into()),
+                Some("laptop".into()),
+                Some("nas".into())
+            ]
+        );
+        choices.order = ids(&["laptop", LOCAL]);
+        assert_eq!(
+            tab_order(true, &saved, &choices),
+            [
+                Some("laptop".into()),
+                None,
+                Some("studio".into()),
+                Some("nas".into())
+            ]
+        );
+        // A client-only desktop has no local tab to place.
+        assert_eq!(
+            tab_order(false, &saved, &choices),
+            [
+                Some("laptop".into()),
+                Some("studio".into()),
+                Some("nas".into())
+            ]
+        );
     }
 }

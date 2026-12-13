@@ -165,6 +165,9 @@ impl Workspace {
                 .0
                 .is_empty())
         .then(|| cx.new(|cx| crate::preferences::Hosts::new(w, cx)));
+        if let Some(hosts) = &settings {
+            Self::watch_host_order(hosts, w, cx);
+        }
         let filter = kit::field(
             "",
             "Filter by title, project, @host or is:waiting",
@@ -409,6 +412,29 @@ impl Workspace {
         local.update(cx, |host, cx| host.send_error_report(report, window, cx));
         cx.notify();
         true
+    }
+
+    /// The Hosts page's link to the host order opens it in the visible
+    /// host's Settings.
+    fn watch_host_order(
+        hosts: &Entity<crate::preferences::Hosts>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.subscribe_in(
+            hosts,
+            w,
+            |s, _, _: &crate::preferences::ShowHostOrder, w, cx| {
+                let Some(view) = s.visible_host().cloned() else {
+                    return;
+                };
+                s.settings = None;
+                s.page = None;
+                view.update(cx, |view, cx| view.show_host_order(w, cx));
+                cx.notify();
+            },
+        )
+        .detach();
     }
 
     fn set_active(&mut self, id: Option<String>) {

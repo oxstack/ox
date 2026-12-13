@@ -1021,7 +1021,12 @@ impl super::Workspace {
             }
         }
         matches.sort_by(|a, b| (&a.name, &a.id, &a.project).cmp(&(&b.name, &b.id, &b.project)));
-        matches
+        let mut keyed: Vec<_> = matches
+            .into_iter()
+            .map(|m| (m.link.remote().map(|h| h.id.clone()), m))
+            .collect();
+        keyed = crate::app::overview::ordered(cx, keyed, |(host, _)| host);
+        keyed.into_iter().map(|(_, m)| m).collect()
     }
     /// The inventory entry of the host `link` points at, as a handoff result names it.
     pub(crate) fn registration(&self, link: &HostLink) -> Option<EntityId> {
@@ -1212,6 +1217,8 @@ impl super::Workspace {
                     &b.title,
                 ))
         });
+        // Grouped by host in the operator's order, when they chose one.
+        let rows = crate::app::overview::ordered(cx, rows, |row| &row.target.host);
         let forest: Vec<_> = rows
             .iter()
             .map(|row| {
