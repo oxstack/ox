@@ -91,6 +91,13 @@ pub(super) fn start(app: &mut Mobile, cx: &mut Context<Mobile>) -> bool {
         ox_desk_core::live_catalog::LiveCatalogEvent::Replace(scope, rows),
         cx,
     );
+    if fixture == "home" {
+        // Draw the same paired hosts and bottom tabs in both Home scopes.
+        app.show_hosts_fixture();
+        assert!(!app.all_hosts_selected());
+        assert!(app.has_host_tab());
+        assert_eq!(app.home_host_name(), "Studio");
+    }
     if fixture == "saved-home" {
         app.show_fixture_saved_home(cx);
     }
@@ -99,6 +106,9 @@ pub(super) fn start(app: &mut Mobile, cx: &mut Context<Mobile>) -> bool {
         "all-hosts" | "home-scene" | "host-workers"
     ) {
         app.show_all_hosts_fixture(cx);
+        assert!(app.all_hosts_selected());
+        assert!(app.has_host_tab());
+        assert_eq!(app.home_host_name(), "Studio");
         if fixture == "home-scene" {
             app.toggle_home_scene(cx);
             assert!(app.overview.prefs.scene());

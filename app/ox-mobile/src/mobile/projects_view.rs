@@ -1434,22 +1434,27 @@ impl Mobile {
         self.navigate(Screen::NewProject, window, cx);
     }
 
-    /// Home's top row. With two or more paired hosts its first control is
-    /// the scope: All hosts, or the selected host, whose segment opens the
-    /// Hosts screen when it is already selected.
+    /// The scope filters the list. Host selection belongs to the Hosts tab.
     pub(super) fn host_bar(
         &self,
         entity: &gpui::Entity<Self>,
         window: &Window,
         cx: &App,
     ) -> gpui::Div {
-        let host_label = self
-            .directory
-            .host_name
-            .as_deref()
-            .filter(|name| !name.trim().is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| ox_host_web::short_address(&self.origin));
+        let host_label = self.home_host_name();
+        let palette = Palette::get(cx);
+        // Without a paired connection there is no tab bar. Keep the saved
+        // hosts reachable during recovery.
+        let fallback = || {
+            (!self.has_host_tab()).then(|| {
+                button("paired-hosts", "Hosts")
+                    .disabled(!self.can_open_hosts())
+                    .on_click(
+                        window
+                            .listener_for(entity, |app, _, window, cx| app.open_hosts(window, cx)),
+                    )
+            })
+        };
         let refresh = || {
             button(
                 "refresh-projects",
@@ -1469,22 +1474,11 @@ impl Mobile {
             })
         };
         if !self.all_hosts_offered() {
-            // One paired host: the row as it always was.
             return row()
-                .child(
-                    row().flex_1().child(
-                        button("paired-hosts", format!("Host · {host_label}"))
-                            .flex_1()
-                            .min_w(px(120.))
-                            .disabled(!self.can_open_hosts())
-                            .accessibility_label(format!(
-                                "Choose launch host, currently {host_label}"
-                            ))
-                            .on_click(window.listener_for(entity, |app, _, window, cx| {
-                                app.open_hosts(window, cx)
-                            })),
-                    ),
-                )
+                .children(fallback())
+                .when(!self.directory.support.scratch, |bar| {
+                    bar.child(note(host_label, palette).flex_1().min_w_0().truncate())
+                })
                 .child(
                     refresh().on_click(window.listener_for(entity, |app, _, window, cx| {
                         app.refresh_all_hosts(window, cx)
@@ -1514,27 +1508,26 @@ impl Mobile {
                         "Show threads on all paired hosts".to_owned()
                     })
                     .on_click(window.listener_for(entity, |app, _, window, cx| {
-                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                        app.set_home_scope(crate::all_hosts::ScopeChoice::All, window, cx);
+                        if !app.all_hosts_selected() {
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                            app.set_home_scope(crate::all_hosts::ScopeChoice::All, window, cx);
+                        }
                     })),
             )
             .child(
-                button("paired-hosts", host_label.clone())
+                button("home-scope-current", "This host")
                     .flex_1()
                     .min_w(px(96. * scale))
                     .selected(!all)
-                    .disabled(!all && !self.can_open_hosts())
                     .accessibility_label(if all {
-                        format!("Show Home on {host_label}")
+                        format!("Show projects and threads on {host_label}")
                     } else {
-                        format!("Choose launch host, currently {host_label}")
+                        format!("This host, {host_label}, selected")
                     })
-                    .on_click(window.listener_for(entity, move |app, _, window, cx| {
-                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                        if all {
+                    .on_click(window.listener_for(entity, |app, _, window, cx| {
+                        if app.all_hosts_selected() {
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
                             app.set_home_scope(crate::all_hosts::ScopeChoice::Host, window, cx);
-                        } else {
-                            app.open_hosts(window, cx);
                         }
                     })),
             );
@@ -1557,10 +1550,15 @@ impl Mobile {
                     cx.notify();
                 })),
         );
+        let bar = bar.children(fallback());
+        let bar = if self.directory.support.scratch {
+            bar
+        } else {
+            column().child(bar).child(note(host_label, palette))
+        };
         if !more_open {
             return bar;
         }
-        let palette = Palette::get(cx);
         let sheet = arcade::card(palette)
             .border_color(rgb(palette.line_strong))
             .child(
@@ -1709,9 +1707,21 @@ impl Mobile {
 
     /// Home on a host that stores projects.
     pub(super) fn home_screen(&mut self, window: &Window, cx: &Context<Self>) -> gpui::AnyElement {
-        if self.all_hosts_selected() {
-            return self.all_hosts_home(window, cx).into_any_element();
-        }
+        let all = self.all_hosts_selected();
+        let list = if all {
+            self.all_hosts_list(cx)
+        } else {
+            self.current_host_list(cx)
+        };
+        column()
+            .min_h_0()
+            .flex_1()
+            .child(list)
+            .children(self.thread_actions(&cx.entity(), window, cx))
+            .into_any_element()
+    }
+
+    fn current_host_list(&mut self, cx: &Context<Self>) -> gpui::List {
         self.sync_recent_activity();
         let revision = self.catalog.data_revision();
         let query = &self.catalog.query;
@@ -1794,7 +1804,7 @@ impl Mobile {
             self.sync_home_list();
         }
         let view = cx.weak_entity();
-        let list = mobile_list(
+        mobile_list(
             self.projects_ui.home_list.list.clone(),
             move |index, window, cx| {
                 let Some(entity) = view.upgrade() else {
@@ -1802,13 +1812,7 @@ impl Mobile {
                 };
                 entity.read(cx).home_row(index, &entity, window, cx)
             },
-        );
-        column()
-            .min_h_0()
-            .flex_1()
-            .child(self.catalog.search_bar(&cx.entity(), window, cx))
-            .child(list)
-            .into_any_element()
+        )
     }
 
     fn shown_home_rows(&self) -> (&[HomeRow], usize) {
@@ -1843,18 +1847,21 @@ impl Mobile {
             .as_ref()
             .is_some_and(|rows| !rows.query.trim().is_empty());
         if index == 0 {
-            let header = if searching {
-                self.host_bar(entity, window, cx).pb_2().into_any_element()
+            let header = column()
+                .children(self.home_scene(entity, window, cx))
+                .child(self.host_bar(entity, window, cx))
+                .child(self.catalog.search_bar(entity, window, cx));
+            return if searching {
+                header.pb_2().into_any_element()
             } else if self.directory.support.projects {
-                self.home_header(entity, window, cx).into_any_element()
+                header
+                    .child(self.home_header(entity, window, cx))
+                    .into_any_element()
             } else {
-                self.folder_list_header(entity, window, cx)
+                header
+                    .child(self.folder_list_header(entity, window, cx))
                     .into_any_element()
             };
-            return column()
-                .children(self.home_scene(entity, window, cx))
-                .child(header)
-                .into_any_element();
         }
         // Index into the cached rows directly. The list only asks for rows in
         // the shown prefix, plus one footer.
@@ -1914,96 +1921,114 @@ impl Mobile {
         self.projects_ui.home_list.scroll_to_start();
     }
 
-    /// All hosts already pins the named scratch start below the list.
+    /// Both ways to start a thread share a destination and stay in thumb reach.
+    fn thread_actions(
+        &self,
+        entity: &Entity<Self>,
+        window: &Window,
+        cx: &App,
+    ) -> Option<gpui::Div> {
+        // Search needs the remaining height while the keyboard is visible.
+        #[cfg(target_os = "android")]
+        let typing = self.keyboard_px > 0;
+        #[cfg(target_os = "ios")]
+        let typing = gpui_mobile::keyboard_height() > 0.0;
+        if !self.directory.support.scratch || typing {
+            return None;
+        }
+        let palette = Palette::get(cx);
+        let host = self.home_host_name();
+        let scale = (cx.theme().font_size.as_f32() / 16.).max(1.);
+        let destination = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg))
+                    .child(format!("Start on {host}")),
+            )
+            .when_some(self.directory.new_thread_route.as_ref(), |line, route| {
+                line.child(
+                    note(format!("Default · {}", new_thread::title(route)), palette)
+                        .text_xs()
+                        .min_w_0()
+                        .max_w(gpui::relative(0.55))
+                        .truncate(),
+                )
+            });
+        let start = arcade::primary_keycap(button("new-thread", "New thread"), palette)
+            .flex_1()
+            .min_w(px(112. * scale))
+            .px_1()
+            .disabled(self.busy)
+            .accessibility_label(format!("Start a new thread on {host}"))
+            .on_click(window.listener_for(entity, |app, _, window, cx| {
+                app.start_new_thread(false, window, cx)
+            }));
+        let choose = button("new-thread-with", "New thread with…")
+            .flex_1()
+            .min_w(px(138. * scale))
+            .px_1()
+            .h(px(arcade::PRIMARY_HEIGHT))
+            .disabled(self.busy)
+            .accessibility_label(format!(
+                "Choose the harness and provider for a new thread on {host}"
+            ))
+            .on_click(window.listener_for(entity, |app, _, window, cx| {
+                app.start_new_thread(true, window, cx)
+            }));
+        Some(
+            column()
+                .gap_1()
+                .child(destination)
+                .child(row().child(start).child(choose)),
+        )
+    }
+
     pub(super) fn home_actions(
         &self,
         entity: &Entity<Self>,
         window: &Window,
         cx: &App,
-        pinned_start: bool,
     ) -> Option<gpui::Div> {
-        let support = &self.directory.support;
+        let projects = self.directory.support.projects;
         let routines = self.directory.routines;
-        // Keep all three shortcuts in one row on a standard phone. At larger
-        // text sizes each control claims more room and the row wraps.
         let scale = (cx.theme().font_size.as_f32() / 16.).max(1.);
-        if !support.scratch && !support.projects && !routines {
-            return None;
-        }
-        let tight = pinned_start && window.viewport_size().width < px(350.);
-        let choose_width = if tight { 126. } else { 138. };
-        let palette = Palette::get(cx);
-        let choose = || {
-            button("new-thread-with", "New thread with…")
-                .flex_1()
-                .px_1()
-                .min_w(px(choose_width * scale))
-                .min_h(px(arcade::PRIMARY_HEIGHT))
-                .disabled(self.busy)
-                .accessibility_label("Choose the harness and provider, then start a new thread")
-                .on_click(window.listener_for(entity, |app, _, window, cx| {
-                    app.start_new_thread(true, window, cx)
-                }))
-        };
-        let mut actions = column();
-        if support.scratch && !pinned_start {
-            let start = button("new-thread", "New thread")
-                .flex_1()
-                .min_w(px(112.))
-                .disabled(self.busy)
-                .accessibility_label("Start a new thread outside any project")
-                .on_click(window.listener_for(entity, |app, _, window, cx| {
-                    app.start_new_thread(false, window, cx)
-                }));
-            actions = actions.child(
-                row()
-                    .child(arcade::primary_keycap(start, palette))
-                    .child(choose()),
-            );
-        }
-        if support.projects || routines || (pinned_start && support.scratch) {
-            actions = actions.child(
-                row()
-                    .when(tight, |r| r.gap_1())
-                    .when(support.projects, |r| {
-                        r.child(
-                            button("new-project", "New project")
-                                .flex_1()
-                                .px_1()
-                                .min_w(px(90. * scale))
-                                .disabled(self.busy)
-                                .on_click(window.listener_for(entity, |app, _, window, cx| {
-                                    app.open_new_project(window, cx)
-                                })),
-                        )
-                    })
-                    .when(pinned_start && support.scratch, |r| r.child(choose()))
-                    .when(routines, |r| {
-                        r.child(
-                            self.home_routines(entity, window)
-                                .flex_1()
-                                .px_1()
-                                .min_w(px(71. * scale)),
-                        )
-                    }),
-            );
-        }
-        if support.scratch
-            && let Some(route) = self.directory.new_thread_route.as_ref()
-        {
-            actions = actions
-                .child(note(format!("Default · {}", new_thread::title(route)), palette).text_xs());
-        }
-        Some(actions)
+        (projects || routines).then(|| {
+            row()
+                .when(projects, |buttons| {
+                    buttons.child(
+                        button("new-project", "New project")
+                            .flex_1()
+                            .min_w(px(112. * scale))
+                            .disabled(self.busy)
+                            .on_click(window.listener_for(entity, |app, _, window, cx| {
+                                app.open_new_project(window, cx)
+                            })),
+                    )
+                })
+                .when(routines, |buttons| {
+                    buttons.child(
+                        self.home_routines(entity, window)
+                            .flex_1()
+                            .min_w(px(104. * scale)),
+                    )
+                })
+        })
     }
 
     fn home_header(&self, entity: &gpui::Entity<Self>, window: &Window, cx: &App) -> gpui::Div {
         let palette = Palette::get(cx);
         let mut view = column()
             .pb_2()
-            .child(self.host_bar(entity, window, cx))
             .children(self.saved_home_note(cx))
-            .children(self.home_actions(entity, window, cx, false))
+            .children(self.home_actions(entity, window, cx))
             .children(self.catalog_reconnect_action(entity, window))
             .child(self.file_health(entity, window, cx));
         if self.directory.defined.is_none() {

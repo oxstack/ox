@@ -75,8 +75,14 @@ a relay with a host credential, so the switch stays hidden there.
 The bottom bar has three tabs, **Home**, **Hosts** and **Settings**.
 
 With multiple paired hosts, choose **All hosts** to see waiting threads first,
-then live and recent work grouped by host. **New thread** at the bottom names
-the destination. Use **Hosts** beside it to change where new work starts.
+then live and recent work grouped by host. Choose **This host** to see
+projects and activity on the current host. Switching views keeps the same
+destination. To change it, use the **Hosts** tab.
+
+Both views keep **New thread** and **New thread with…** together at the bottom.
+**Start on** names the host for both actions. The keyboard temporarily hides
+the buttons so you have more room for search results.
+
 Tap a host's header for its projects, a thread to open it, or a worker count
 to expand the family. Waiting workers appear in **NEEDS YOU** with the name
 of their lead. **More** holds **Refresh** and, when connected, **Paste link**.

@@ -240,6 +240,8 @@ impl Mobile {
             return;
         }
         self.overview.prefs.set_scope(scope);
+        self.overview.more_open = false;
+        self.scroll_home_to_start();
         self.save_all_hosts_preferences();
         self.overview.revision += 1;
         self.overview.list.scroll_to_start();
@@ -598,6 +600,19 @@ impl Mobile {
         }
     }
 
+    /// Both launch actions use the current host, independent of the scope
+    /// or which host happens to have the first approval.
+    pub(super) fn home_host_name(&self) -> String {
+        if let Some(pairing) = &self.pairing {
+            return self.host_name(pairing);
+        }
+        self.directory
+            .host_name
+            .clone()
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| ox_host_web::short_address(&self.origin))
+    }
+
     fn host_name(&self, pairing: &str) -> String {
         let current = self.pairing.as_deref() == Some(pairing);
         let reported = current
@@ -722,52 +737,16 @@ impl Mobile {
         self.overview.built = Some(Built { key, hosts, rows });
     }
 
-    /// Home in the All hosts scope.
-    pub(super) fn all_hosts_home(&mut self, window: &Window, cx: &Context<Self>) -> gpui::Div {
+    /// Home supplies the same launch controls below either list.
+    pub(super) fn all_hosts_list(&mut self, cx: &Context<Self>) -> gpui::List {
         self.sync_overview_rows();
         let view = cx.weak_entity();
-        let list = mobile_list(self.overview.list.list.clone(), move |index, window, cx| {
+        mobile_list(self.overview.list.list.clone(), move |index, window, cx| {
             let Some(entity) = view.upgrade() else {
                 return div().into_any_element();
             };
             entity.read(cx).overview_row(index, &entity, window, cx)
-        });
-        let palette = Palette::get(cx);
-        let entity = cx.entity();
-        let new_thread = self.directory.support.scratch.then(|| {
-            let name = self
-                .pairing
-                .as_deref()
-                .map(|pairing| self.host_name(pairing))
-                .unwrap_or_default();
-            arcade::primary_keycap(
-                button("all-hosts-new-thread", format!("New thread · {name}")),
-                palette,
-            )
-            .flex_1()
-            .min_w_0()
-            .disabled(self.busy)
-            .accessibility_label(format!("Start a new thread on {name}"))
-            .on_click(window.listener_for(&entity, |app, _, window, cx| {
-                app.start_new_thread(false, window, cx)
-            }))
-        });
-        column().min_h_0().flex_1().child(list).child(
-            div()
-                .pt_2()
-                .flex()
-                .gap_2()
-                .items_center()
-                .children(new_thread)
-                .child(
-                    button("start-host", "Hosts")
-                        .disabled(!self.can_open_hosts())
-                        .accessibility_label("Choose the host for new threads and projects")
-                        .on_click(window.listener_for(&entity, |app, _, window, cx| {
-                            app.open_hosts(window, cx)
-                        })),
-                ),
-        )
+        })
     }
 
     fn overview_row(
@@ -782,7 +761,7 @@ impl Mobile {
                 .pb_2()
                 .children(self.home_scene(entity, window, cx))
                 .child(self.host_bar(entity, window, cx))
-                .children(self.home_actions(entity, window, cx, true))
+                .children(self.home_actions(entity, window, cx))
                 .into_any_element();
         }
         let Some(built) = &self.overview.built else {

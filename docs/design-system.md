@@ -161,7 +161,7 @@ Home on Mobile and the Desktop sidebar offer a two-option scope control: the sel
 
 Older threads stay out. The Mobile host header opens that host’s Home and shows how many threads it left out. Desktop links to the host’s full activity at the end of its group. A host with nothing to show takes one line. Offline hosts stay listed with the age of their saved data. Rows keep their place while sessions update and move only when their state changes.
 
-Switch to a host for its project list. Both scopes keep **New thread**, **New thread with…**, **New project** and **Routines** available when supported. The selected host owns these actions even when another host has the first waiting thread. Desktop names the destination above New thread. Mobile pins the named New thread action beside **Hosts**.
+Switch to a host for its project list. Both scopes keep **New thread**, **New thread with…**, **New project** and **Routines** available when supported. The selected host owns these actions even when another host has the first waiting thread. Desktop names the destination above New thread. Mobile pins **New thread** and **New thread with…** together below a shared **Start on** label. The **Hosts** tab chooses the destination. **All hosts** and **This host** filter Home without switching hosts.
 
 Both platforms keep workers under their lead. On Mobile, tap the worker count to open the family in place. A waiting worker also gets a direct shortcut in **NEEDS YOU** that names its parent. Opening the family keeps that shortcut available. When the lead itself is in the band, its expanded rows replace any separate shortcuts for those children. [Mobile overview](../app/ox-mobile/DESIGN.md#all-hosts-scope-on-home)
 
