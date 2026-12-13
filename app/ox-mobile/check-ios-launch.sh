@@ -44,27 +44,7 @@ PY
   fi
 }
 trap cleanup EXIT
-config="$("${simctl[@]}" list runtimes -j | python3 -c '
-import json
-import sys
-
-runtimes = json.load(sys.stdin)["runtimes"]
-for runtime in reversed(runtimes):
-    if not runtime["isAvailable"] or not runtime["version"].startswith("27."):
-        continue
-    if not runtime["identifier"].startswith("com.apple.CoreSimulator.SimRuntime.iOS-"):
-        continue
-    phones = [
-        device["identifier"] for device in runtime["supportedDeviceTypes"]
-        if device["identifier"].startswith("com.apple.CoreSimulator.SimDeviceType.iPhone-")
-    ]
-    if phones:
-        # Prefer the conventional single-screen phone used by the launch check.
-        preferred = "com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro"
-        print(preferred if preferred in phones else phones[0], runtime["identifier"])
-        sys.exit(0)
-sys.exit("An iOS 27 runtime with a supported iPhone is required.")
-')"
+config="$("${simctl[@]}" list runtimes -j | python3 "$(dirname "$0")/tests/fixtures/ios_simulator.py")"
 read -r type runtime <<< "$config"
 printf 'iOS simulator device type: %s (%s)\n' "$type" "$runtime"
 device="$("${simctl[@]}" create "OX Mobile CI" "$type" "$runtime")"
