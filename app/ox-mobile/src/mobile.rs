@@ -7826,6 +7826,10 @@ impl Mobile {
             })
     }
 
+    fn has_host_tab(&self) -> bool {
+        self.client.is_some() || self.overview.fixture
+    }
+
     /// Thumb-zone OX Arcade bottom navigation bar on top-level paired screens.
     fn bottom_nav_bar(
         &self,
@@ -7836,7 +7840,7 @@ impl Mobile {
         let gallery_projects = self.screen == Screen::ArcadeGallery
             && self.gallery_scene == Some(arcade::gallery::GalleryScene::Projects);
         if !gallery_projects
-            && (self.client.is_none()
+            && (!self.has_host_tab()
                 || !matches!(
                     self.screen,
                     Screen::Projects | Screen::Catalog | Screen::Hosts | Screen::Settings
@@ -8348,97 +8352,20 @@ impl Mobile {
         } else {
             format!("PROJECTS · {project_count}")
         };
-        let host_label = self
-            .directory
-            .host_name
-            .as_deref()
-            .filter(|name| !name.trim().is_empty())
-            .unwrap_or_else(|| self.origin.as_str())
-            .to_owned();
-        let host_bar = arcade::card(palette)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .min_w_0()
-                    .child(arcade::status_pill(
-                        palette,
-                        if self.busy {
-                            Tone::Warning
-                        } else {
-                            Tone::Success
-                        },
-                        if self.busy { "SYNCING" } else { "HOST" },
-                        cx,
-                    ))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(rgb(palette.fg))
-                            .child(host_label),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(
-                        button("paired-hosts", "Hosts")
-                            .flex_1()
-                            .disabled(!self.can_open_hosts())
-                            .on_click(window.listener_for(entity, |app, _, window, cx| {
-                                app.open_hosts(window, cx)
-                            })),
-                    )
-                    .when(self.all_hosts_offered(), |row| {
-                        row.child(
-                            button("home-scope-all", "All hosts")
-                                .flex_1()
-                                .accessibility_label("Show threads on all paired hosts")
-                                .on_click(window.listener_for(entity, |app, _, window, cx| {
-                                    app.set_home_scope(
-                                        crate::all_hosts::ScopeChoice::All,
-                                        window,
-                                        cx,
-                                    );
-                                })),
-                        )
-                    })
-                    .child(
-                        button("browse-folders", "Browse")
-                            .flex_1()
-                            .disabled(self.busy)
-                            .on_click(window.listener_for(entity, |app, _, window, cx| {
-                                app.open_browse(window, cx)
-                            })),
-                    )
-                    .child(
-                        button(
-                            "refresh-projects",
-                            if self.is_projects_refreshing() {
-                                "Loading…"
-                            } else {
-                                "Refresh"
-                            },
-                        )
-                        .flex_1()
-                        .disabled(self.busy || self.is_projects_refreshing())
-                        .on_click(
-                            window.listener_for(entity, |app, _, window, cx| {
-                                app.refresh_projects(window, cx)
-                            }),
-                        ),
-                    ),
-            );
+        // Scope and refresh now live in the shared Home header.
         column().pb_2()
-            .child(host_bar)
+            .child(
+                div().flex().items_center().gap_2()
+                    .when(self.busy, |row| row.child(arcade::status_pill(palette, Tone::Warning, "SYNCING", cx)))
+                    .child(button("browse-folders", "Browse")
+                        .flex_1()
+                        .disabled(self.busy)
+                        .on_click(window.listener_for(entity, |app, _, window, cx| {
+                            app.open_browse(window, cx)
+                        }))),
+            )
             .children(self.saved_home_note(cx))
+            .children(self.home_actions(entity, window, cx))
             .children(self.needs_you_action(entity, window))
             .children(self.catalog_reconnect_action(entity, window))
             .when(self.browsing_unavailable, |view| {
