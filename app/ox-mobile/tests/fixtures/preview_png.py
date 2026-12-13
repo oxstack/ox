@@ -29,8 +29,17 @@ def visible(simulator, deadline):
             return False
         png = simulator.artifacts / "outside-preview.png"
         bmp = simulator.artifacts / "outside-preview.bmp"
-        subprocess.run(["sips", "--resampleHeightWidthMax", "600", "-s", "format", "bmp",
-                        str(png), "--out", str(bmp)], check=True, timeout=15, stdout=subprocess.DEVNULL)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        try:
+            subprocess.run(["sips", "--resampleHeightWidthMax", "600", "-s", "format", "bmp",
+                            str(png), "--out", str(bmp)], check=True, timeout=min(15, remaining),
+                           stdout=subprocess.DEVNULL)
+        except subprocess.TimeoutExpired as error:
+            bmp.unlink(missing_ok=True)
+            print(f"::warning::iOS preview conversion: {error}", flush=True)
+            return False
         raw = bmp.read_bytes()
         bmp.unlink()
         offset, = struct.unpack_from("<I", raw, 10)

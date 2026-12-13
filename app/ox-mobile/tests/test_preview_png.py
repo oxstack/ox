@@ -15,7 +15,7 @@ class PreviewCapture(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.screen = Mock(ios=True, artifacts=Path(directory.name))
 
-    @patch.object(preview_png.time, "monotonic", side_effect=[0, 20.1, 41, 59, 60])
+    @patch.object(preview_png.time, "monotonic", side_effect=[0, 20.1, 41, 42, 59, 59.5, 60])
     @patch.object(preview_png.subprocess, "run")
     def test_stalls_leave_the_existing_pixel_check_time_to_observe_a_frame(self, convert, clock):
         timeout = subprocess.TimeoutExpired("simctl", 20)
@@ -38,6 +38,18 @@ class PreviewCapture(unittest.TestCase):
             call("outside-preview", attempts=1, timeout=seconds) for seconds in (20, 20, 19, 1)
         ])
         self.assertEqual(convert.call_count, 2)
+        self.assertEqual(convert.call_args.kwargs["timeout"], 0.5)
+
+    @patch.object(preview_png.time, "monotonic", return_value=55)
+    @patch.object(preview_png.subprocess, "run", side_effect=subprocess.TimeoutExpired("sips", 5))
+    def test_timed_out_conversion_discards_partial_pixels(self, convert, clock):
+        bmp = self.screen.artifacts / "outside-preview.bmp"
+        bmp.touch()
+        with patch("builtins.print") as warning:
+            self.assertFalse(preview_png.visible(self.screen, 60))
+        warning.assert_called_once()
+        self.assertFalse(bmp.exists())
+        self.assertEqual(convert.call_args.kwargs["timeout"], 5)
 
     def test_invalid_capture_is_still_an_error(self):
         self.screen.screenshot.side_effect = AssertionError("Invalid screenshot")
