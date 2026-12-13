@@ -377,6 +377,7 @@ pub struct Workbench {
     pub(super) inline_terminals: HashMap<String, super::terminal_review::InlineTerminal>,
     pub(super) visible_inline_terminal: Option<EntityId>,
     worker_results_open: Option<String>,
+    worker_history: Option<bool>,
     pub(super) enter_sends: bool,
     review: review::ReviewPane,
     browser_preview: Option<browser_preview::BrowserPreview>,
@@ -630,6 +631,7 @@ impl Workbench {
             link,
             workers,
             worker_results_open: None,
+            worker_history: None,
             enter_sends: cx
                 .global::<crate::preferences::behavior::Active>()
                 .enter_sends,

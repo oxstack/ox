@@ -47,9 +47,10 @@ impl Recent {
         }
     }
 
-    pub(super) fn role_caption(&self) -> Option<String> {
+    fn role_caption(&self, app: &Mobile) -> Option<String> {
         let role = self.role.eyebrow()?;
-        Some(match &self.parent_hint {
+        let friendly = app.linked_lead_label(self.parent.as_ref());
+        Some(match friendly.as_ref().or(self.parent_hint.as_ref()) {
             Some(parent) => format!("{role} · {parent}"),
             None => role,
         })
@@ -2153,7 +2154,7 @@ impl Mobile {
                             );
                         }
                     }))
-                    .when_some(recent.role_caption(), |card, text| {
+                    .when_some(recent.role_caption(self), |card, text| {
                         let tone = match recent.status {
                             catalog::ProjectStatus::NeedsApproval => Tone::Warning,
                             catalog::ProjectStatus::Live => Tone::Success,
@@ -2636,7 +2637,7 @@ impl Mobile {
             .when(subordinate, |card| {
                 card.bg(rgb(arcade::mix(palette.bg, palette.panel, 55)))
             })
-            .when_some(recent.role_caption(), |card, caption| {
+            .when_some(recent.role_caption(self), |card, caption| {
                 card.child(arcade::eyebrow(palette, Tone::Muted, caption, cx))
             })
             .on_click(window.listener_for(entity, move |app, _, window, cx| {

@@ -8,6 +8,7 @@ use crate::arcade::{
     runner::{Finished, PlayRequested, Runner},
     scene::{self, Scene},
 };
+use crate::defined_projects::Status as WorkerStatus;
 use crate::device_auth;
 use crate::host_details;
 #[cfg(target_os = "ios")]
@@ -49,6 +50,7 @@ use gpui_component::{
     switch::Switch,
     text::{TextView, TextViewState, TextViewStyle},
 };
+use ox_desk_core::worker_roster::{self, Counts as WorkerCounts};
 use ox_desk_core::{
     actions::Action,
     asks::{choice_selected, toggle_choice},
@@ -768,7 +770,8 @@ pub(crate) struct Mobile {
     /// The last turn and the one-shot finale for the open conversation.
     finale: scene::FinaleState,
     conversation_tools_open: bool,
-    conversation_worker_count: Cell<Option<(u64, usize)>>,
+    conversation_worker_count: Cell<Option<(u64, WorkerCounts)>>,
+    worker_history: bool,
     copied_ask_id: Option<ox_desk_core::runtime::RequestId>,
     gallery_scene: Option<arcade::gallery::GalleryScene>,
 }
@@ -1279,6 +1282,7 @@ impl Mobile {
             finale: scene::FinaleState::default(),
             conversation_tools_open: false,
             conversation_worker_count: Cell::new(None),
+            worker_history: false,
             copied_ask_id: None,
             gallery_scene: None,
         };
@@ -12277,88 +12281,140 @@ impl Mobile {
     }
 
     /// Open workers already on this host and show summaries from linked hosts.
-    fn linked_workers_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn linked_workers_screen(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let palette = Palette::get(cx);
-        let view = scroll("linked-workers");
+        let view = scroll(if self.worker_history {
+            "worker-history"
+        } else {
+            "linked-workers"
+        });
         let Some(binding) = self
             .linked_workers_owner
             .as_ref()
             .filter(|_| self.linked_workers_current())
         else {
-            return view.child(arcade::banner(
-                palette,
-                Tone::Warning,
-                "CONVERSATION CHANGED",
-                "This conversation changed. Open Workers again.",
-                cx,
-            ));
+            return view
+                .child(arcade::banner(
+                    palette,
+                    Tone::Warning,
+                    "CONVERSATION CHANGED",
+                    "This conversation changed. Open Workers again.",
+                    cx,
+                ))
+                .into_any_element();
         };
         let Some(store) = self
             .store()
             .filter(|store| store.state() == &Connection::Ready)
         else {
-            return view.child(arcade::banner(
-                palette,
-                Tone::Warning,
-                "OFFLINE",
-                "Reconnect to the host to see workers.",
-                cx,
-            ));
+            return view
+                .child(arcade::banner(
+                    palette,
+                    Tone::Warning,
+                    "OFFLINE",
+                    "Reconnect to the host to see workers.",
+                    cx,
+                ))
+                .into_any_element();
         };
         let lead_title = self
             .owner()
             .and_then(|id| store.catalog_row(id))
             .map(|row| row.title().to_owned())
             .unwrap_or_else(|| "Lead conversation".into());
-        let workers = self.linked_workers();
-        let local = self.local_workers().collect::<Vec<_>>();
-        let host_other = self.host_workers();
-        if workers.is_empty() && local.is_empty() && host_other.is_empty() {
-            return view.child(arcade::banner(
-                palette,
-                Tone::Muted,
-                "NO WORKERS",
-                "This conversation has no available workers.",
-                cx,
-            ));
-        }
-        view.child(
-            arcade::card(palette)
-                .child(arcade::eyebrow(
+        let counts = self.worker_counts();
+        if counts.total() == 0 {
+            return view
+                .child(arcade::banner(
                     palette,
-                    Tone::Accent,
-                    "WORKERS UNDER LEAD",
+                    Tone::Muted,
+                    "NO WORKERS",
+                    "This conversation has no available workers.",
                     cx,
                 ))
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(rgb(palette.fg))
-                        .child(lead_title),
-                ),
-        )
-        .when(!local.is_empty() || !host_other.is_empty(), |view| {
-            view.child(arcade::section_rule(palette, "THIS HOST", cx))
-                .children(local.into_iter().map(|row| {
+                .into_any_element();
+        }
+        let history = self.worker_history;
+        let showing = |status| (status == WorkerStatus::Idle) == history;
+        let mut local = self
+            .local_workers()
+            .filter_map(|row| {
+                let status = self.local_worker_status(row);
+                showing(status).then_some((row, status))
+            })
+            .collect::<Vec<_>>();
+        local.sort_by_key(|(_, status)| std::cmp::Reverse(status.rank()));
+        let mut host_other = self.host_workers();
+        host_other.retain(|child| showing(child.status));
+        let mut workers = self.linked_workers();
+        workers.retain(|worker| worker_roster::linked_active(&worker.status) != history);
+        let tab = |past: bool, label: String, cx: &mut Context<Self>| {
+            button(
+                if past {
+                    "show-worker-history"
+                } else {
+                    "show-active-workers"
+                },
+                label,
+            )
+            .flex_1()
+            .min_w(px(130.))
+            .selected(history == past)
+            .on_click(cx.listener(move |app, _, _, cx| {
+                app.worker_history = past;
+                cx.notify();
+            }))
+        };
+        let header = column()
+            .child(
+                div()
+                    .text_sm()
+                    .truncate()
+                    .text_color(rgb(palette.muted))
+                    .child(lead_title),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(tab(false, format!("Active · {}", counts.active), cx))
+                    .child(tab(true, format!("History · {}", counts.history), cx)),
+            );
+        let view = view
+            .when(
+                local.is_empty() && host_other.is_empty() && workers.is_empty(),
+                |view| {
+                    view.child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(palette.muted))
+                            .child(if history {
+                                "No past workers for this conversation."
+                            } else {
+                                "No active workers for this conversation."
+                            }),
+                    )
+                },
+            )
+            .when(!local.is_empty() || !host_other.is_empty(), |view| {
+                view.child(arcade::section_rule(
+                    palette,
+                    format!(
+                        "{} · {}",
+                        self.home_host_name().to_uppercase(),
+                        local.len() + host_other.len()
+                    ),
+                    cx,
+                ))
+                .children(local.into_iter().map(|(row, status)| {
                     let id = row.id.clone();
                     let open_id = id.clone();
                     let binding = binding.clone();
                     let title = row.title().to_owned();
                     let role = session_tree::classify_thread(row, store.origin(&row.id));
-                    let waiting = store
-                        .asks()
-                        .iter()
-                        .any(|ask| ask.thread.as_deref() == Some(id.as_str()));
-                    let live = !waiting
-                        && (store
-                            .transcript(&id)
-                            .is_some_and(|t| t.active_turn().is_some())
-                            || row
-                                .status
-                                .as_ref()
-                                .is_some_and(|status| status.kind == "active"));
+                    let waiting = status == WorkerStatus::NeedsApproval;
+                    let live = status == WorkerStatus::Live;
                     let eyebrow = role.eyebrow().unwrap_or_else(|| "WORKER".into());
                     let tone = if waiting {
                         Tone::Warning
@@ -12437,9 +12493,10 @@ impl Mobile {
                     let scope = child.scope.clone();
                     let id = child.id.clone();
                     let binding = binding.clone();
-                    let live = !child.waiting && child.status == "running";
+                    let waiting = child.status == WorkerStatus::NeedsApproval;
+                    let live = child.status == WorkerStatus::Live;
                     let eyebrow = child.role.eyebrow().unwrap_or_else(|| "WORKER".into());
-                    let tone = if child.waiting {
+                    let tone = if waiting {
                         Tone::Warning
                     } else if live {
                         Tone::Success
@@ -12459,7 +12516,7 @@ impl Mobile {
                         false,
                     )
                     .bg(rgb(arcade::mix(palette.bg, palette.panel, 55)))
-                    .border_color(rgb(if child.waiting {
+                    .border_color(rgb(if waiting {
                         palette.warning
                     } else if live {
                         palette.success
@@ -12485,7 +12542,7 @@ impl Mobile {
                             .child(arcade::cartridge(
                                 palette,
                                 ox_desk_core::cartridge::Cartridge::Worker,
-                                child.waiting || live,
+                                waiting || live,
                             ))
                             .child(
                                 div()
@@ -12497,7 +12554,7 @@ impl Mobile {
                                     .text_color(rgb(palette.fg))
                                     .child(child.title),
                             )
-                            .when(child.waiting, |row| {
+                            .when(waiting, |row| {
                                 row.child(arcade::status_pill(
                                     palette,
                                     Tone::Warning,
@@ -12528,69 +12585,103 @@ impl Mobile {
                             .child(meta),
                     )
                 }))
-        })
-        .when(!workers.is_empty(), |view| {
-            view.child(arcade::section_rule(palette, "LINKED HOSTS", cx))
-        })
-        .children(workers.iter().map(|worker| {
-            let title = worker
-                .title
-                .as_deref()
-                .map(str::trim)
-                .filter(|title| !title.is_empty())
-                .unwrap_or("Worker");
-            let title = match worker.name.trim() {
-                "" => title.to_owned(),
-                host => format!("{title} on {host}"),
-            };
-            let (route_title, route_sub) = route_picker::compact_route_parts(&worker.route);
-            let meta = format!("{} · {route_title} · {route_sub}", worker.status_label());
-            arcade::card(palette)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .min_w_0()
-                        .child(arcade::cartridge(
-                            palette,
-                            arcade::cartridge_for_route(&worker.route),
-                            true,
-                        ))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(rgb(palette.fg))
-                                .child(title),
-                        ),
-                )
-                .child(
-                    div()
-                        .pl(px(22.))
-                        .min_w_0()
-                        .truncate()
-                        .text_xs()
-                        .text_color(rgb(palette.muted))
-                        .child(meta),
-                )
-                .children(self.linked_worker_action(worker, cx))
-        }))
+            })
+            .children(
+                worker_roster::by_host(&mut workers)
+                    .into_iter()
+                    .map(|group| {
+                        let host = &group[0];
+                        let name = if host.name.trim().is_empty() {
+                            &host.host
+                        } else {
+                            &host.name
+                        };
+                        let mut card = arcade::card(palette).p_0().gap_0().overflow_hidden();
+                        for (index, worker) in group.iter().enumerate() {
+                            if index != 0 {
+                                card =
+                                    card.child(div().h(px(1.)).ml(px(12.)).bg(rgb(palette.line)));
+                            }
+                            card = card.child(self.linked_worker_row(worker, cx));
+                        }
+                        column()
+                            .gap_1()
+                            .child(arcade::section_rule(
+                                palette,
+                                format!("{} · {}", name.to_uppercase(), group.len()),
+                                cx,
+                            ))
+                            .child(card)
+                    }),
+            );
+        column()
+            .flex_1()
+            .child(header)
+            .child(view)
+            .into_any_element()
     }
 
-    fn worker_count(&self) -> usize {
+    fn local_worker_status(&self, row: &ThreadRow) -> WorkerStatus {
+        let Some(store) = self.store() else {
+            return WorkerStatus::Idle;
+        };
+        if store
+            .asks()
+            .iter()
+            .any(|ask| ask.thread.as_deref() == Some(&row.id))
+        {
+            WorkerStatus::NeedsApproval
+        } else if store
+            .transcript(&row.id)
+            .is_some_and(|t| t.active_turn().is_some())
+            || row
+                .status
+                .as_ref()
+                .is_some_and(|status| status.kind == "active")
+        {
+            WorkerStatus::Live
+        } else {
+            WorkerStatus::Idle
+        }
+    }
+
+    fn worker_counts(&self) -> WorkerCounts {
         let revision = self.catalog.data_revision();
-        if let Some((cached_revision, count)) = self.conversation_worker_count.get()
+        if let Some((cached_revision, counts)) = self.conversation_worker_count.get()
             && cached_revision == revision
         {
-            return count;
+            return counts;
         }
-        let count =
-            self.linked_workers().len() + self.local_workers().count() + self.host_workers().len();
-        self.conversation_worker_count.set(Some((revision, count)));
-        count
+        let counts = WorkerCounts::from_activity(
+            self.local_workers()
+                .map(|row| self.local_worker_status(row) != WorkerStatus::Idle)
+                .chain(
+                    self.host_workers()
+                        .iter()
+                        .map(|child| child.status != WorkerStatus::Idle),
+                )
+                .chain(
+                    self.linked_workers()
+                        .iter()
+                        .map(|worker| worker_roster::linked_active(&worker.status)),
+                ),
+        );
+        self.conversation_worker_count.set(Some((revision, counts)));
+        counts
+    }
+
+    fn workers_button(&self, counts: WorkerCounts, cx: &mut Context<Self>) -> Button {
+        button("linked-workers", counts.label()).on_click(cx.listener(|app, _, window, cx| {
+            let counts = app.worker_counts();
+            if let Some(binding) = app.worker_binding()
+                && counts.total() > 0
+            {
+                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                app.worker_history = counts.active == 0;
+                app.linked_workers_owner = Some(binding);
+                app.navigate(Screen::LinkedWorkers, window, cx);
+            }
+        }))
     }
 
     fn conversation(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -12606,7 +12697,10 @@ impl Mobile {
         let store = self.store();
         let owner = self.owner();
         let transcript = owner.and_then(|id| store?.transcript(id));
-        let worker_count = self.worker_count();
+        let workers = self.worker_counts();
+        let inline_workers = workers.active > 0
+            && window.viewport_size().width
+                >= px(380. * (cx.theme().font_size.as_f32() / 16.).max(1.));
         let current_row = owner.and_then(|id| store?.catalog_row(id));
         let current_origin = owner.and_then(|id| store?.origin(id));
         let (current_role, lookup) = self
@@ -12730,9 +12824,11 @@ impl Mobile {
         let header_card = column()
             .gap(px(4.))
             .when_some(worker_eyebrow, |card, eyebrow| {
-                let caption = parent_dest
-                    .as_ref()
-                    .and_then(ParentDestination::linked_caption);
+                let caption = self.linked_lead_label(lookup.as_ref()).or_else(|| {
+                    parent_dest
+                        .as_ref()
+                        .and_then(ParentDestination::linked_caption)
+                });
                 card.child(
                     div()
                         .flex()
@@ -12818,7 +12914,10 @@ impl Mobile {
                     .when_some(self.access_picker_button(cx), |row, permissions| {
                         row.child(permissions)
                     })
-                    .when_some(tools_button, |row, tools| row.child(tools)),
+                    .when_some(tools_button, |row, tools| row.child(tools))
+                    .when(inline_workers, |row| {
+                        row.child(self.workers_button(workers, cx).ghost().px_2())
+                    }),
             );
         let tools_drawer = tools_open.then(|| {
             // Keep space for the composer while a long tool list scrolls.
@@ -12872,7 +12971,8 @@ impl Mobile {
             }
             // The drawer already carries Rename, Fork, Archive and the session
             // terminal, so the old "Actions" entry would duplicate them.
-            let workers_section = terminal_row.is_some()
+            let workers_section = (!inline_workers && workers.total() > 0)
+                || terminal_row.is_some()
                 || shell_row.is_some()
                 || self.can_start_worker()
                 || (owner.is_some() && !self.creating);
@@ -12905,24 +13005,8 @@ impl Mobile {
                         .child(arcade::section_rule(palette, "WORKERS & TERMINAL", cx))
                         .children(shell_row)
                         .children(terminal_row)
-                        .when(worker_count > 0, |drawer| {
-                            drawer.child(
-                                button("linked-workers", format!("Workers ({worker_count})"))
-                                    .w_full()
-                                    .on_click(cx.listener(|app, _, window, cx| {
-                                        if let Some(binding) = app.worker_binding()
-                                            && (!app.linked_workers().is_empty()
-                                                || app.local_workers().next().is_some()
-                                                || !app.host_workers().is_empty())
-                                        {
-                                            arcade::haptics::trigger(
-                                                arcade::haptics::Haptic::Light,
-                                            );
-                                            app.linked_workers_owner = Some(binding);
-                                            app.navigate(Screen::LinkedWorkers, window, cx);
-                                        }
-                                    })),
-                            )
+                        .when(!inline_workers && workers.total() > 0, |drawer| {
+                            drawer.child(self.workers_button(workers, cx).w_full())
                         })
                         .when(self.can_start_worker(), |drawer| {
                             drawer.child(

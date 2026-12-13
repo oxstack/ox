@@ -171,6 +171,36 @@ impl Target {
     }
 }
 
+/// A host UUID is distinct from the phone's local pairing key. Only use
+/// identities seen on the existing catalog connections, and only for labels.
+#[derive(Default)]
+pub(crate) struct HostIds(std::collections::HashMap<String, uuid::Uuid>);
+
+impl HostIds {
+    pub(crate) fn observe(&mut self, pairing: &str, id: Option<&str>) {
+        if let Some(id) = id.and_then(host_id) {
+            self.0.insert(pairing.to_owned(), id);
+        } else {
+            self.0.remove(pairing);
+        }
+    }
+
+    pub(crate) fn retain(&mut self, keep: impl Fn(&str) -> bool) {
+        self.0.retain(|key, _| keep(key));
+    }
+
+    pub(crate) fn name<'a>(
+        &self,
+        host: &str,
+        pairs: impl Iterator<Item = (&'a str, &'a str)>,
+    ) -> Option<&'a str> {
+        let id = host_id(host)?;
+        let mut matches = pairs.filter(|(key, _)| self.0.get(*key) == Some(&id));
+        let (_, name) = matches.next()?;
+        (matches.next().is_none() && !name.trim().is_empty()).then_some(name)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -283,6 +313,22 @@ mod tests {
             },
             scopes,
         }))
+    }
+
+    #[test]
+    fn a_name_requires_a_unique_current_pairing_for_the_reported_host() {
+        let id = "ee93549c-9f90-4133-9593-826f33e56e14";
+        let mut ids = HostIds::default();
+        let pairs = [("a", "oscar-mini"), ("b", "air")];
+        assert_eq!(ids.name(id, pairs.into_iter()), None);
+        ids.observe("a", Some(id));
+        assert_eq!(ids.name(id, pairs.into_iter()), Some("oscar-mini"));
+        ids.observe("b", Some(id));
+        assert_eq!(ids.name(id, pairs.into_iter()), None);
+        ids.retain(|key| key != "b");
+        assert_eq!(ids.name(id, pairs.into_iter()), Some("oscar-mini"));
+        ids.observe("a", None);
+        assert_eq!(ids.name(id, pairs.into_iter()), None);
     }
 
     #[test]

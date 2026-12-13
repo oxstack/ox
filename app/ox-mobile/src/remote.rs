@@ -1692,6 +1692,7 @@ fn send_catalog(sender: &flume::Sender<CatalogEvent>, event: LiveCatalogEvent) -
 /// it waits on an idle stream. The reader also stops as soon as its bounded
 /// channel has no receiver.
 pub(crate) struct CatalogWatch {
+    pub(crate) host_id: Option<String>,
     socket: UnixStream,
     events: Receiver<CatalogEvent>,
 }
@@ -1756,6 +1757,7 @@ pub(crate) fn watch_catalog(client: PairedClient) -> io::Result<CatalogWatch> {
         })
         .map_err(io::Error::other)?;
     Ok(CatalogWatch {
+        host_id: link.host_id,
         socket: link.socket,
         events,
     })

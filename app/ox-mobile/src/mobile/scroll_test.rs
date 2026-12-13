@@ -375,7 +375,12 @@ impl Mobile {
                             cx,
                         );
                         app.refresh_conversation(window, cx);
-                        assert_eq!(app.worker_count(), 1, "conversation lost its host catalog");
+                        assert_eq!(
+                            app.worker_counts().total(),
+                            1,
+                            "conversation lost its host catalog"
+                        );
+                        assert_eq!(app.worker_counts().active, 1);
                         app.catalog.receive_fixture_event(
                             ox_desk_core::live_catalog::LiveCatalogEvent::Replace(
                                 scope.clone(),
@@ -383,15 +388,78 @@ impl Mobile {
                             ),
                             cx,
                         );
-                        assert_eq!(app.worker_count(), 0, "removed worker remained visible");
+                        assert_eq!(
+                            app.worker_counts().total(),
+                            0,
+                            "removed worker remained visible"
+                        );
                         app.catalog.receive_fixture_event(
                             ox_desk_core::live_catalog::LiveCatalogEvent::Replace(
-                                scope,
-                                vec![child],
+                                scope.clone(),
+                                vec![child.clone()],
                             ),
                             cx,
                         );
-                        assert_eq!(app.worker_count(), 1, "catalog-only arrival stayed hidden");
+                        assert_eq!(
+                            app.worker_counts().total(),
+                            1,
+                            "catalog-only arrival stayed hidden"
+                        );
+                        // History outlives the current checkout. Only a live
+                        // update or an outstanding request makes it active.
+                        app.projects_ui
+                            .scroll_fixture_history(vec![(scope.clone(), child.clone())]);
+                        app.catalog.receive_fixture_event(
+                            ox_desk_core::live_catalog::LiveCatalogEvent::Replace(
+                                scope.clone(),
+                                vec![],
+                            ),
+                            cx,
+                        );
+                        assert_eq!(
+                            app.worker_counts(),
+                            super::WorkerCounts {
+                                active: 0,
+                                history: 1
+                            }
+                        );
+                        let mut idle = child;
+                        idle.status = "idle".into();
+                        app.catalog.receive_fixture_event(
+                            ox_desk_core::live_catalog::LiveCatalogEvent::Replace(
+                                scope.clone(),
+                                vec![idle.clone()],
+                            ),
+                            cx,
+                        );
+                        app.catalog.receive_fixture_event(
+                            ox_desk_core::live_catalog::LiveCatalogEvent::Waiting(
+                                scope.clone(),
+                                [idle.id].into(),
+                            ),
+                            cx,
+                        );
+                        assert_eq!(
+                            app.worker_counts(),
+                            super::WorkerCounts {
+                                active: 1,
+                                history: 0
+                            }
+                        );
+                        app.catalog.receive_fixture_event(
+                            ox_desk_core::live_catalog::LiveCatalogEvent::Waiting(
+                                scope,
+                                Default::default(),
+                            ),
+                            cx,
+                        );
+                        assert_eq!(
+                            app.worker_counts(),
+                            super::WorkerCounts {
+                                active: 0,
+                                history: 1
+                            }
+                        );
                         app.list.scroll_to(ListOffset {
                             item_ix: TOOL_TURNS / 2,
                             offset_in_item: px(0.),

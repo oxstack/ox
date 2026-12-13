@@ -40,8 +40,7 @@ pub(crate) struct HostChild {
     pub(crate) id: String,
     pub(crate) title: String,
     pub(crate) role: Role,
-    pub(crate) status: String,
-    pub(crate) waiting: bool,
+    pub(crate) status: ProjectStatus,
 }
 
 /// A row the user asked to open. `token` ties the request to one catalog
@@ -275,19 +274,22 @@ impl Catalog {
                 id: row.id.clone(),
                 title,
                 role: session_tree::classify_session(lineage).0,
-                status: active.status.clone(),
-                waiting: current.is_some()
-                    && self
+                // Saved history may still say running after the live
+                // catalog dropped a finished checkout.
+                status: current.map_or(ProjectStatus::Idle, |current| {
+                    let waiting = self
                         .live
                         .waiting
                         .get(scope)
-                        .is_some_and(|ids| ids.contains(&row.id)),
+                        .is_some_and(|ids| ids.contains(&row.id));
+                    crate::defined_projects::session_status(&current.status, waiting)
+                }),
             });
         }
         out.sort_by(|a, b| {
-            b.waiting
-                .cmp(&a.waiting)
-                .then_with(|| (b.status == "running").cmp(&(a.status == "running")))
+            b.status
+                .rank()
+                .cmp(&a.status.rank())
                 .then_with(|| a.title.cmp(&b.title))
                 .then_with(|| a.id.cmp(&b.id))
         });
@@ -482,6 +484,11 @@ impl Catalog {
         self.startup = Some(cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |app, window, cx| {
+                if app.catalog.token == token
+                    && let Ok(watch) = &result
+                {
+                    app.remember_catalog_host(watch.host_id.as_deref());
+                }
                 app.catalog.started(token, result, window, cx);
             });
         }));

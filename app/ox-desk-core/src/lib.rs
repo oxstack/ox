@@ -47,6 +47,7 @@ pub mod native_catalog;
 pub mod origin;
 pub mod overview;
 pub mod usage;
+pub mod worker_roster;
 
 pub mod runtime;
 
