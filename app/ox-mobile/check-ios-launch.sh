@@ -27,32 +27,24 @@ simctl=(xcrun simctl --set "$device_set")
 device=
 cleanup() {
   if [[ -n "$device" ]]; then
-    "${simctl[@]}" shutdown "$device" || true
-    "${simctl[@]}" delete "$device" || true
+    # CoreSimulator can stop answering after the final launch marker (#688).
+    # Bound the two best-effort operations separately so delete still runs
+    # after a stuck shutdown. Keep the launch check's original exit status.
+    python3 - "${simctl[@]}" "$device" <<'PY' || true
+import subprocess
+import sys
+
+*simctl, device = sys.argv[1:]
+for action in ("shutdown", "delete"):
+    try:
+        subprocess.run([*simctl, action, device], timeout=30, check=True)
+    except (OSError, subprocess.SubprocessError) as error:
+        print(f"::warning::iOS simulator cleanup ({action}): {error}", flush=True)
+PY
   fi
 }
 trap cleanup EXIT
-config="$("${simctl[@]}" list runtimes -j | python3 -c '
-import json
-import sys
-
-runtimes = json.load(sys.stdin)["runtimes"]
-for runtime in reversed(runtimes):
-    if not runtime["isAvailable"] or not runtime["version"].startswith("27."):
-        continue
-    if not runtime["identifier"].startswith("com.apple.CoreSimulator.SimRuntime.iOS-"):
-        continue
-    phones = [
-        device["identifier"] for device in runtime["supportedDeviceTypes"]
-        if device["identifier"].startswith("com.apple.CoreSimulator.SimDeviceType.iPhone-")
-    ]
-    if phones:
-        # Prefer the conventional single-screen phone used by the launch check.
-        preferred = "com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro"
-        print(preferred if preferred in phones else phones[0], runtime["identifier"])
-        sys.exit(0)
-sys.exit("An iOS 27 runtime with a supported iPhone is required.")
-')"
+config="$("${simctl[@]}" list runtimes -j | python3 "$(dirname "$0")/tests/fixtures/ios_simulator.py")"
 read -r type runtime <<< "$config"
 printf 'iOS simulator device type: %s (%s)\n' "$type" "$runtime"
 device="$("${simctl[@]}" create "OX Mobile CI" "$type" "$runtime")"
@@ -125,7 +117,7 @@ collect_crash_reports() {
   local mode="$1" report _attempt
   # ReportCrash can take several seconds to write the report.
   for _attempt in {1..20}; do
-    find "$reports" -maxdepth 1 -name 'OXGPUIProbe*' -newer "$started_at" 2>/dev/null | grep -q . && break
+    find "$reports" -maxdepth 1 -name 'OXGPUIProbe*' -newer "$started_at" 2>/dev/null | grep . >/dev/null && break
     sleep 1
   done
   while IFS= read -r report; do
@@ -164,6 +156,7 @@ if [[ -n "${3:-}" ]]; then
   # Stop the previous launch-check app (`stack-stress`) before starting the
   # disposable host so it does not compete for CPU/I/O during host startup.
   "${simctl[@]}" terminate "$device" "$bundle" >/dev/null 2>&1 || true
+  python3 -m unittest discover -s "$(dirname "$0")/tests" -p test_preview_png.py
   if ! python3 "$(dirname "$0")/tests/fixtures/paired_terminal.py" "$3" "$artifacts/paired-terminal" \
     --device "$device" --device-set "$device_set" --bundle "$bundle"; then
     collect_crash_reports paired-terminal
