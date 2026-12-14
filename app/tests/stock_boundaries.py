@@ -34,13 +34,16 @@ def run_worker(ox, launch, project, env):
             "clientInfo": {"name": "ox_desktop", "title": "OX Desktop", "version": "0.1"},
             "capabilities": {"experimentalApi": True},
         }})
-        approved = False
-        deadline = time.monotonic() + 35
-        while time.monotonic() < deadline:
+        # Cold Codex startup alone took 24.5s on the x86 package runner.
+        # The worker cannot start until we answer the parent. Bound the
+        # two phases independently and never reset on a later approval.
+        started = time.monotonic()
+        approved_at = None
+        while time.monotonic() - (approved_at or started) < 35:
             for directory in {launch, project}:
                 marker = directory / "worker-marker"
                 if marker.exists() and marker.read_text() == directory.name:
-                    assert approved, "worker ran before its explicit approval"
+                    assert approved_at is not None, "worker ran before its explicit approval"
                     return directory
             try:
                 frame = inbox.get(timeout=0.05)
@@ -52,7 +55,8 @@ def run_worker(ox, launch, project, env):
                 assert method == "mcpServer/elicitation/request", method
                 assert "start_ox_worker" in str(frame["params"])
                 send({"id": frame["id"], "result": {"action": "accept", "content": {}}})
-                approved = True
+                if approved_at is None:
+                    approved_at = time.monotonic()
             elif "error" in frame and "id" in frame:
                 raise AssertionError(frame["error"]["message"])
             elif frame.get("id") == 1:
@@ -66,7 +70,9 @@ def run_worker(ox, launch, project, env):
                 send({"id": 3, "method": "turn/start", "params": {
                     "threadId": thread["id"], "input": [{"type": "text", "text": "Start the fixture worker."}],
                 }})
-        raise AssertionError(f"No worker marker; launch={launch.name}, thread={project.name}, approved={approved}")
+        phase = "worker" if approved_at is not None else "parent"
+        raise AssertionError(f"No worker marker in {phase} phase, launch={launch.name}, thread={project.name}, "
+                             f"elapsed={time.monotonic() - started:.2f}s")
     finally:
         # OX's signal handler shuts its jobs down before exiting.
         if process.poll() is None:

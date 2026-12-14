@@ -247,7 +247,11 @@ def live_session(window, provider, env, root, harness):
         provider.release_stream.set()
         wait(lambda: seen("final"), 30)
         window.wait(lambda s:s["selected_thread"]==thread and not s["visible_turn"], "signed native and desktop received the final chunk")
-        window.word("Sunbeam")
+        try:
+            window.word("Sunbeam")
+        except AssertionError:
+            capture(window, "native-final")
+            raise
 
     marker.unlink()
     with ExitStack() as stopped:
