@@ -455,9 +455,37 @@ def check_url(args):
     return 0
 
 
+def probe_failure(args):
+    """Keep Gradle properties, project paths and repository URLs out of CI logs."""
+    with open(args.file, encoding="utf-8", errors="replace") as log:
+        report = log.read()
+    categories = (
+        ("No space left on device", "out of disk space"),
+        ("OutOfMemoryError|Java heap space", "out of memory"),
+        ("a Gradle internal API that was removed", "plugin uses a removed Gradle API"),
+        ("timed out|Connection reset|UnknownHostException", "repository connection failed"),
+        ("Could not resolve|Could not download|was not found in any of the following sources",
+         "dependency or plugin resolution failed"),
+        ("SDK location not found|Failed to find target|Failed to install the following Android SDK",
+         "Android SDK unavailable"),
+        ("daemon disappeared", "Gradle daemon disappeared"),
+    )
+    status = re.search(r"Received status code ([45][0-9]{2})\b", report)
+    if status:
+        print(f"repository returned HTTP {status[1]}")
+    else:
+        print(next((label for pattern, label in categories if re.search(pattern, report, re.I)),
+                   "unclassified configuration failure"))
+    return 0
+
+
 def main(argv):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
+
+    probe_parser = commands.add_parser("probe-failure", help="summarize a failed Gradle dry run")
+    probe_parser.add_argument("--file", required=True)
+    probe_parser.set_defaults(handler=probe_failure)
 
     select_parser = commands.add_parser("select", help="print usable Gradle release candidates, newest line first")
     select_parser.add_argument("--now", required=True, help="current time as epoch seconds (injected for deterministic checks)")

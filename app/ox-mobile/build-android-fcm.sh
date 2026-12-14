@@ -490,7 +490,17 @@ install_gradle_distribution() {
 # version can read this project and the pinned Android Gradle Plugin; a plain
 # --version check does not.
 probe_gradle() {
-    "$1" "${gradle_args[@]}" --dry-run >"$2" 2>&1
+    local status reason
+    if "$1" "${gradle_args[@]}" --dry-run >"$2" 2>&1; then
+        return 0
+    else
+        status=$?
+    fi
+    # A hosted runner discards the log. Report the category and the exit
+    # status without echoing build arguments or the raw Gradle output.
+    reason="$(python3 "$release_tool" probe-failure --file "$2")" || reason="unreadable log"
+    printf 'Gradle dry run failed (exit %s, %s).\n' "$status" "$reason" >&2
+    return "$status"
 }
 
 gradle_bin=""
