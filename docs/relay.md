@@ -189,7 +189,7 @@ ox: unknown command "docter"
 
 | What you see | What to do |
 | --- | --- |
-| `ox: command not found` after installing | Add `~/.local/bin` to your `PATH`. The installer prints the exact line for your shell. |
+| `ox: command not found` after installing | Add `~/.local/bin` to your `PATH`. The installer prints the exact line for your shell. For OX Desktop installed from the macOS DMG, first choose **Settings → Accounts → Install ox in PATH**. |
 | The installer reports glibc older than 2.39, or musl | [Build from source](configuration.md#build-from-source). |
 | `no stable ox release has been published yet` from `ox update` | Run `ox update --dev`. This is expected until the first stable tag. |
 | ``could not find `codex` on PATH`` (or `claude`) | Run the install command on the error's `fix:` line. ox starts the stock client and does not bundle it. |

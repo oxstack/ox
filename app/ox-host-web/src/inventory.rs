@@ -248,7 +248,7 @@ fn check_peer(
     }
     if peer.inventory.has_project != Some(true) {
         return Err(io::Error::other(format!(
-            "Register a checkout of this repository on {target} with ox host project add DIR."
+            "{target} has no checkout of this repository. Add its folder to a project on {target} in OX Desktop or OX Mobile, or run ox host project add DIR there."
         )));
     }
     if !peer.inventory.runtimes.contains(&start.runtime) {
