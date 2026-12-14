@@ -106,7 +106,10 @@ impl Engine {
                         self.notice_attempts.remove(&id);
                         self.notice_history.remove(&id);
                     }
-                    Rejected(id) => {
+                    Deferred(id) | Rejected(id) => {
+                        if matches!(receipt, Deferred(_)) {
+                            self.notice_attempts.remove(&id);
+                        }
                         if let Some(n) = d.worker_notices.pending.iter_mut().find(|n| n.id == id) {
                             n.submitted = false;
                         }
@@ -219,6 +222,19 @@ impl Engine {
         if self.ledger.data.worker_notices.pending.is_empty() {
             return Ok(());
         }
+        // Recheck the durable queue too: a previous host version or multiple
+        // transitions in one remote poll can leave already answered requests.
+        // Only the most recent, still open request for a job is actionable.
+        let stale = self.ledger.data.worker_notices.obsolete_requests();
+        if !stale.is_empty() {
+            self.ledger.change(|d| {
+                d.worker_notices.pending.retain(|n| !stale.contains(&n.id));
+            })?;
+            for id in stale {
+                self.notice_attempts.remove(&id);
+                self.notice_history.remove(&id);
+            }
+        }
         let pending = self.ledger.data.worker_notices.pending.clone();
         let mut parents = HashSet::new();
         for notice in pending {
@@ -317,10 +333,16 @@ impl Engine {
             return Ok(false);
         }
         let update_reserved = self.update_reserved();
+        self.ensure_unswapped(&n.scope, &n.session);
         let Some(live) = self.running.get_mut(&n.scope) else {
             return Ok(false);
         };
         let store = &mut live.store;
+        if !n.peer && n.submitted && store.antigravity_notice_pending(&n.session, n.id) {
+            // Its own native receipt will settle this notice. Do not retry it
+            // or hold later results behind the rest of the ACP turn.
+            return Ok(true);
+        }
         if n.submitted
             && !self.notice_attempts.contains_key(&n.id)
             && store
@@ -345,14 +367,14 @@ impl Engine {
         // process running; explicitly ending the process holds the event until reopen.
         if self.draining.is_some()
             || update_reserved
-            || store.thread_busy(&n.session)
             || !verified
-            || !store.can_compose(Some(&n.session))
+            || !store.can_submit_notice(&n.session, n.peer)
         {
             return Ok(false);
         }
         let draft = store.draft(Some(&n.session));
         if !n.peer
+            && !store.thread_busy(&n.session)
             && ((!draft.is_empty() && draft != n.text)
                 || !store.draft_images(Some(&n.session)).is_empty())
         {
@@ -368,7 +390,7 @@ impl Engine {
             // After a restart, a crash between the native send and the ledger
             // acknowledgment is reconciled against all pages before retrying.
             let transcript = store.transcript(&n.session).expect("verified above");
-            if transcript.is_loading() {
+            if transcript.is_loading() || transcript.active_turn().is_some() {
                 return Ok(false);
             }
             if let Some(cursor) = transcript.older_cursor() {
@@ -412,7 +434,9 @@ impl Engine {
             {
                 entry.marks.begin_run();
             }
+            let concurrent = !n.peer && store.antigravity_notice_pending(&n.session, n.id);
             self.process_scope(&n.scope, vec![], true)?;
+            return Ok(concurrent);
         }
         Ok(false)
     }

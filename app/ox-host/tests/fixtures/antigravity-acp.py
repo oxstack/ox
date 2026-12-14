@@ -254,10 +254,14 @@ for line in sys.stdin:
                     assert not st.get("isError"), st
                     assert st["structuredContent"]["job_id"] == job_id, st
             chunk("agent", "Started the fixture worker.", "worker-started")
-            reply(key, stopReason="end_turn")
+            # Keep the lead working until its worker steers the same ACP turn.
+            prompt_id = key
         elif text.startswith(f"OX worker #{job_id}: completed"):
+            assert prompt_id is not None and key != prompt_id
             chunk("agent", "Received the fixture worker result.", "worker-completed")
             reply(key, stopReason="end_turn")
+            reply(prompt_id, stopReason="end_turn")
+            prompt_id = None
         elif text == "Start permission mode test":
             saved_prompt.write_text(text)
             chunk("agent", FIRST_REPLY, "agent-original")

@@ -524,6 +524,11 @@ impl Store {
         session.link.as_ref()?;
         session.mode
     }
+    pub(super) fn claude_notice_pending(&self, id: &str) -> bool {
+        matches!(&self.link, links::Link::Claude(project)
+            if project.sessions.get(id).is_some_and(|p| p.worker_notice.is_some()))
+    }
+
     pub(super) fn claude_can_submit(&self, id: Option<&str>) -> bool {
         let project = self.claude();
         let owner = id.or(project.dispatching_worker.as_deref());
@@ -1547,7 +1552,16 @@ impl Store {
         let images = std::mem::take(&mut process.first_images);
         process.first_context = None;
         process.events.sent(&id, &text, images.clone());
+        let notice = process
+            .worker_notice
+            .as_ref()
+            .is_some_and(|(uuid, _)| uuid == &id);
         let transcript = self.transcripts.get_mut(owner).unwrap();
+        // Claude can echo a steer just after the previous result. Let its
+        // echo place the update on the right turn instead of drawing it twice.
+        if notice && transcript.active_turn.is_some() {
+            return Ok(());
+        }
         let turn = transcript
             .active_turn
             .get_or_insert_with(|| id.clone())

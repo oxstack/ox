@@ -992,7 +992,10 @@ def after_continue(run, n=1, timeout=90):
     i = next(k for k, b in enumerate(leads) if lead_view(b)[-1][0] == "user" and
              any(x == ("text", "continue") for x in lead_view(b)[-1][1]) and
              sum(1 for r in lead_view(b) for x in r[1] if x == ("text", "continue")) == n)
-    return leads[i], next(b for b in leads[i:] if lead_view(b)[-1][1][-1][:2] == ("tool_result", f"toolu_lead_status_c{n}"))
+    # A steer can follow the matching tool result in the same user message.
+    final, = [b for b in leads[i:] if any(x[:2] == ("tool_result", f"toolu_lead_status_c{n}")
+                                          for x in lead_view(b)[-1][1])]
+    return leads[i], final
 
 
 def check_lead_resume(ctx, before_view, resumed, final):
@@ -1143,26 +1146,40 @@ def case_4(ctx):
 def completed_parent_history(run):
     """The exact history through the parent's reply to its worker completion notice."""
     ctx = run.ctx
+    ctx.fixture.arm("worker_done")
+    run.send(LEAD_PROMPT, "go")
+    run.wait_until(lambda: ctx.fixture.reached["worker_done"].is_set(), "the worker to finish")
+    job = start_result(ctx)["job_id"]
+
+    def sent_during_turn():
+        queue = json.loads(ctx.ledger())["worker_notices"]
+        return (queue["observed"].get(str(job)) == "completed"
+                and all(n["submitted"] for n in queue["pending"] if n["job"] == job))
+
+    run.wait_until(sent_during_turn, "the host to steer the busy lead")
+    ctx.fixture.gates["worker_done"].set()
     run.settle()
-    job = check_end_to_end(ctx, run)["job_id"]
+    assert check_end_to_end(ctx, run)["job_id"] == job
     notice = f"OX worker #{job}: completed (update 1).\n{FINAL}"
-    # Wait for the three distinct parent turns: prep, the delegating turn that
-    # reads status, and the automatic completion notice. The last provider
-    # request contains the notice, but its reply is only visible in the transcript.
+    # Prep and delegation. The completion arrives alongside the tool result
+    # in the delegating turn. Stock clients wrap it in user or system text.
     def finished_turns():
         return sum(c["kind"] == "notification" and c["event"] == "finished" and c["thread"] == run.thread
                    for f in run.desk.frames for c in f.get("changes", []))
-    run.wait_until(lambda: finished_turns() >= 3 and run.lead_saw(notice), "the parent to answer its worker notice")
-    assert finished_turns() == 3
-    views = [lead_view(request) for request in lead_requests(ctx)]
+    run.wait_until(lambda: finished_turns() >= 2, "the parent to answer its worker notice")
+    assert finished_turns() == 2
+    requests = lead_requests(ctx)
+    views = [lead_view(request) for request in requests]
     status_request, = [view for view in views if any(block[:2] == ("tool_result", "toolu_lead_status")
                                                      for block in view[-1][1])]
-    notice_input = ("user", [("text", notice)])
-    assert views[-1] == status_request + [("assistant", [("text", "LEAD-SAW")]), notice_input]
-    assert sum(view[-1] == notice_input for view in views) == 1
+    assert views[-1] == status_request
+    assert sum(b.get("text", "").count(notice) for r in requests for m in r["messages"] for b in blocks(m)) == 1
+    assert any(notice in b.get("text", "") for m in requests[-1]["messages"]
+               if m["role"] in ("user", "system") for b in blocks(m))
     messages = [(i["role"], i["text"]) for i in transcript_items(desk_snapshot(ctx, run), run.thread)
                 if i["role"] in ("user", "assistant")]
-    assert messages[-2:] == [("user", notice), ("assistant", "LEAD-OK")], messages[-2:]
+    assert messages.count(("user", notice)) == 1
+    assert messages[-2:] == [("user", notice), ("assistant", "LEAD-SAW")], messages[-2:]
     return views[-1] + [("assistant", [("text", messages[-1][1])])]
 
 
@@ -1170,7 +1187,6 @@ def case_5(ctx):
     """After the reap, just before the first resend."""
     run = Run(ctx).boot()
     run.prep()
-    run.send(LEAD_PROMPT, "go")
     pre = completed_parent_history(run)
     before, ledger = ctx.journals(), ctx.ledger()
     run.desk.client.act(ctx.scope, "end", {"end_session": run.thread})
@@ -1202,7 +1218,6 @@ def case_6(ctx):
     """A torn ledger rewrite and a torn journal append, then resume."""
     run = Run(ctx).boot()
     run.prep()
-    run.send(LEAD_PROMPT, "go")
     pre = completed_parent_history(run)
     ctx.stop_host(kill=True)
     ledger_path = ctx.root / "state/ox/host/ownership-v1.json"

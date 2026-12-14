@@ -832,6 +832,8 @@ impl Engine {
         let job = &self.ledger.data.forwarded[&id];
         let target = job.observed_target(&self.host_id.to_string(), &view);
         let before = job.roster_entry();
+        let cursor = job.cursor;
+        let more = view["more_notices"] == true;
         if status == "interrupted" && view["status"] == "not_started" {
             if job.awaiting_start && job.active() {
                 return Ok(Ok(job.summary()));
@@ -856,9 +858,17 @@ impl Engine {
             if let Some(error) = view["worker_changes_error"].as_str() {
                 j.changes_error = Some(error.into());
             }
-            let old = j.cursor;
             for n in notices {
                 if n.job == id && n.id > j.cursor {
+                    j.cursor = n.id;
+                    // A reconnect can span several pages of transitions. A wait
+                    // on a non-final page has already been superseded on the
+                    // worker host. Acknowledge it without waking the parent.
+                    if n.status == "waiting_for_operator"
+                        && (more || status != "waiting_for_operator")
+                    {
+                        continue;
+                    }
                     let mut preview = format!("Worker on {}. ", j.name);
                     if super::linked::terminal(&n.status) {
                         if let Some(local) = &j.changes {
@@ -879,11 +889,10 @@ impl Engine {
                     preview.push_str(&n.preview);
                     d.worker_notices
                         .observe_on(&j.origin, &n.status, &preview, Some(&j.name));
-                    j.cursor = n.id;
                 }
             }
             if recovered
-                && old == j.cursor
+                && cursor == j.cursor
                 && let Some(changes) = &j.changes
             {
                 let message = format!(
@@ -896,7 +905,7 @@ impl Engine {
                 d.worker_notices
                     .observe_on(&j.origin, "changes_ready", &message, Some(&j.name));
             }
-            j.sync_notices = kind == Kind::Start || j.cursor != old || view["more_notices"] == true;
+            j.sync_notices = kind == Kind::Start || j.cursor != cursor || more;
             j.awaiting_start = false;
             j.status = status.into();
             j.message = crate::worker_notices::excerpt(message);
@@ -930,7 +939,12 @@ impl Engine {
         if self.ledger.data.forwarded[&id].roster_entry() != before {
             self.publish_forwarded(id);
         }
-        if view["worker_changes_pending"] == true && view["worker_changes_error"].is_string() {
+        if more && self.ledger.data.forwarded[&id].cursor > cursor {
+            // Drain a known backlog without paying another poll interval per
+            // page. A duplicate or malformed page keeps the normal backoff.
+            self.forward.next.insert(id, Instant::now());
+        } else if view["worker_changes_pending"] == true && view["worker_changes_error"].is_string()
+        {
             self.forward
                 .next
                 .insert(id, Instant::now() + Duration::from_secs(60));
@@ -1110,6 +1124,55 @@ mod tests {
             "request": uuid::Uuid::new_v4(), "status": "starting", "message": "Starting"
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn remote_backlog_drains_on_progress_and_only_the_last_page_can_request_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let scope = Scope {
+            project: dir.path().canonicalize().unwrap(),
+            route: Route::CODEX_SUBSCRIPTION,
+        };
+        let config = RuntimeConfig {
+            ox: "/usr/bin/false".into(),
+            path: "/bin".into(),
+            desktop: scope.project.clone(),
+            home: None,
+            codex_home: None,
+            stock_clients: None,
+        };
+        let (tx, _) = std::sync::mpsc::sync_channel(8);
+        let mut engine = Engine::open(config, dir.path(), tx).unwrap();
+        let mut job = saved_job(21, &scope, "lead");
+        job.origin.by_operator = false;
+        engine.ledger.data.forwarded.insert(21, job);
+        let page = json!({"job_id":21, "status":"waiting_for_operator", "more_notices":true,
+            "linked_notices":[{"job":21, "id":10, "status":"waiting_for_operator", "preview":"obsolete"}]});
+        for progress in [true, false] {
+            let before = Instant::now();
+            engine
+                .accept_remote_reply(21, Kind::Status, page.clone())
+                .unwrap()
+                .unwrap();
+            assert_eq!(engine.ledger.data.forwarded[&21].cursor, 10);
+            assert!(engine.ledger.data.worker_notices.pending.is_empty());
+            if progress {
+                assert!(engine.forward.next[&21] <= Instant::now());
+            } else {
+                assert!(engine.forward.next[&21] >= before + Duration::from_secs(4));
+            }
+        }
+        let last = json!({"job_id":21, "status":"waiting_for_operator",
+            "linked_notices":[{"job":21, "id":11, "status":"running", "preview":""},
+                              {"job":21, "id":12, "status":"waiting_for_operator", "preview":"current"}]});
+        engine
+            .accept_remote_reply(21, Kind::Status, last)
+            .unwrap()
+            .unwrap();
+        assert_eq!(engine.ledger.data.forwarded[&21].cursor, 12);
+        let q = &engine.ledger.data.worker_notices;
+        assert_eq!(q.pending.len(), 1);
+        assert!(q.pending[0].text.ends_with("current"));
     }
 
     #[test]
