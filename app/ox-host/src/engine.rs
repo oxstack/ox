@@ -13087,6 +13087,32 @@ mod tests {
             }
         }
 
+        // Feed the source host the same status and durable transitions it gets from a
+        // paired worker host. Repeat polls use the same transition IDs.
+        fn remote_finish(engine: &mut Engine, scope: &Scope, parent: &str, id: u64) {
+            let mut owner = workers_parent(scope, parent);
+            owner.runtime = Some(scope.route.runtime);
+            let mut worker = origin(owner, Ceiling::Read);
+            worker.job_id = id;
+            engine.ledger.data.forwarded.entry(id).or_insert_with(|| {
+                serde_json::from_value(json!({
+                    "origin": worker, "host": "air", "name": "Air", "pairing": "paired",
+                    "request": uuid::Uuid::new_v4(), "status":"running", "message":""
+                }))
+                .unwrap()
+            });
+            engine.outbound(forwarding::Event::Reply(
+                id, forwarding::Kind::Status, None,
+                Ok(Ok(json!({
+                    "job_id": id, "status": "completed", "linked_notices": [
+                        {"job":id, "id":1, "status":"waiting_for_operator", "preview":"expired question"},
+                        {"job":id, "id":2, "status":"running", "preview":""},
+                        {"job":id, "id":3, "status":"completed", "preview":format!("result {id}")}
+                    ]
+                }))),
+            )).unwrap();
+        }
+
         #[test]
         fn hosted_all_four_runtimes_discover_and_exchange_session_messages() {
             use ox_desk_core::codex::{
@@ -13277,8 +13303,8 @@ for line in sys.stdin:
                 ..Default::default()
             };
             oc_store.apply(LinkEvent::OpenCode(OpenCodeEvent::Snapshot {
-                session: Box::new(oc_session),
-                transcript: oc_timeline,
+                session: Box::new(oc_session.clone()),
+                transcript: oc_timeline.clone(),
                 asks: vec![],
                 sequence: Some(1),
             }));
@@ -13445,10 +13471,99 @@ for line in sys.stdin:
                 agy_recorded.contains("Reply from OpenCode"),
                 "{agy_recorded}"
             );
+
+            // Keep all ACP replies in the fixture inbox until BOTH worker updates
+            // have reached the active session. An ACP prompt can last the entire turn.
+            let store = &mut engine.running.get_mut(&agy_scope).unwrap().store;
+            store
+                .dispatch(Action::SendText(
+                    Some(agy_id.into()),
+                    "long parent turn".into(),
+                ))
+                .unwrap();
+            store.edit(Some(agy_id), "private draft".into());
+            remote_finish(&mut engine, &agy_scope, agy_id, 71);
+            remote_finish(&mut engine, &agy_scope, agy_id, 72);
+            remote_finish(&mut engine, &agy_scope, agy_id, 71);
+            let queued = &engine.ledger.data.worker_notices.pending;
+            assert_eq!(queued.len(), 2, "answered questions must not be delivered");
+            assert!(
+                queued
+                    .iter()
+                    .all(|n| n.submitted && n.status == "completed")
+            );
+            let store = &engine.running[&agy_scope].store;
+            assert_eq!(store.draft(Some(agy_id)), "private draft");
+            assert!(store.thread_busy(agy_id));
+            pump_engine(&mut engine, &agy_scope, &agy_rx, &|e| {
+                e.ledger.data.worker_notices.pending.is_empty()
+            });
+            let recorded = std::fs::read_to_string(&agy_log).unwrap();
+            for result in ["result 71", "result 72"] {
+                assert_eq!(recorded.matches(result).count(), 1);
+            }
+            assert!(!recorded.contains("expired question") && !recorded.contains("private draft"));
+
+            // A subscription steer waits for both the account check and the
+            // native acknowledgment, even though the original turn is still live.
+            remote_finish(&mut engine, &codex, codex_id, 73);
+            assert!(engine.ledger.data.worker_notices.pending[0].submitted);
+            engine
+                .process(&codex, vec![frame(7, account())], false)
+                .unwrap();
+            assert_eq!(engine.ledger.data.worker_notices.pending.len(), 1);
+            engine
+                .process(
+                    &codex,
+                    vec![frame(8, Reply::Steered("codex-turn".into()))],
+                    false,
+                )
+                .unwrap();
+            assert!(engine.ledger.data.worker_notices.pending.is_empty());
+            assert!(engine.running[&codex].store.thread_busy(codex_id));
+
+            // Stock OpenCode cannot accept another prompt in the active turn.
+            engine
+                .running
+                .get_mut(&opencode_scope)
+                .unwrap()
+                .store
+                .edit(Some(opencode_id), String::new());
+            remote_finish(&mut engine, &opencode_scope, opencode_id, 74);
+            assert!(!engine.ledger.data.worker_notices.pending[0].submitted);
+            assert!(oc_rx.try_recv().is_err());
+            engine
+                .process(
+                    &opencode_scope,
+                    vec![LinkEvent::OpenCode(OpenCodeEvent::Snapshot {
+                        session: Box::new(oc_session),
+                        transcript: oc_timeline,
+                        asks: vec![],
+                        sequence: Some(3),
+                    })],
+                    false,
+                )
+                .unwrap();
+            let (key, command) = oc_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(
+                matches!(command, OpenCodeCommand::Send { ref id, ref text, .. }
+                if id.as_deref() == Some(opencode_id) && text.contains("result 74"))
+            );
+            engine
+                .process(
+                    &opencode_scope,
+                    vec![LinkEvent::OpenCode(OpenCodeEvent::Finished {
+                        key,
+                        result: Ok(None),
+                    })],
+                    false,
+                )
+                .unwrap();
+            assert!(engine.ledger.data.worker_notices.pending.is_empty());
         }
 
         #[test]
-        fn worker_notices_wait_for_a_busy_parent_and_confirm_native_acceptance() {
+        fn worker_notices_steer_busy_claude_and_wait_for_each_native_echo() {
             let root = tempfile::tempdir().unwrap();
             let (scope, lead, mut engine, rx) = warm_claude(root.path());
             let origin = origin(workers_parent(&scope, &lead), Ceiling::Read);
@@ -13466,6 +13581,9 @@ for line in sys.stdin:
                         .observe(&origin, "waiting_for_operator", "Please answer.");
                     d.worker_notices
                         .observe(&origin, "waiting_for_operator", "Same open request.");
+                    // A second job finishes while the first still needs input.
+                    let mut origin = origin;
+                    origin.job_id += 1;
                     d.record_outcome(crate::durable::Outcome {
                         origin,
                         status: "declined".into(),
@@ -13476,14 +13594,12 @@ for line in sys.stdin:
             engine.advance_flows().unwrap();
             let pending = &engine.ledger.data.worker_notices.pending;
             assert_eq!(pending.len(), 2);
-            assert!(pending.iter().all(|n| !n.submitted));
+            assert!(pending[0].submitted);
+            assert!(!pending[1].submitted);
             let messages: Vec<_> = pending.iter().map(|n| n.text.clone()).collect();
-            // Only drive the prior native turn to its boundary. The automatic input
-            // is now in Claude's stdin but its echo is still in the fixture's inbox.
-            while !engine.ledger.data.worker_notices.pending[0].submitted {
-                let event = rx.recv_timeout(Duration::from_secs(3)).unwrap();
-                engine.process(&scope, vec![event], false).unwrap();
-            }
+            // The original turn and both echoes are still in the fixture inbox.
+            // A second delivery pass cannot overwrite the first pending UUID.
+            engine.advance_flows().unwrap();
             assert_eq!(
                 engine.ledger.data.worker_notices.pending.len(),
                 2,
@@ -13497,6 +13613,40 @@ for line in sys.stdin:
             for text in &messages {
                 assert_eq!(t.user_messages(text, &[]), 1);
             }
+        }
+
+        #[test]
+        fn a_saved_queue_keeps_results_and_only_the_current_open_worker_request() {
+            let root = tempfile::tempdir().unwrap();
+            let (tx, _) = std::sync::mpsc::sync_channel(8);
+            let mut engine = Engine::open(config(root.path()), root.path(), tx.clone()).unwrap();
+            let (scope, _) = scopes(root.path());
+            let mut worker = origin(workers_parent(&scope, "parent"), Ceiling::Read);
+            engine
+                .ledger
+                .change(|d| {
+                    let q = &mut d.worker_notices;
+                    q.observe(&worker, "waiting_for_operator", "old question");
+                    q.pending[0].submitted = true;
+                    q.observe(&worker, "completed", "keep this result");
+                    worker.job_id += 1;
+                    q.observe(&worker, "waiting_for_operator", "already answered");
+                    q.observe(&worker, "running", "");
+                    q.observe(&worker, "waiting_for_operator", "current question");
+                    worker.job_id += 1;
+                    q.observe(&worker, "waiting_for_operator", "answered too");
+                    q.observe(&worker, "running", "");
+                    assert!(q.latest.is_empty());
+                    assert_eq!(q.pending.len(), 5);
+                })
+                .unwrap();
+            drop(engine);
+            let mut engine = Engine::open(config(root.path()), root.path(), tx).unwrap();
+            engine.advance_flows().unwrap();
+            let pending = &engine.ledger.data.worker_notices.pending;
+            assert_eq!(pending.len(), 2);
+            assert!(pending[0].text.ends_with("keep this result"));
+            assert!(pending[1].text.ends_with("current question"));
         }
 
         #[test]

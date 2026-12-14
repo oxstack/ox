@@ -835,8 +835,11 @@ The parent agent can answer its workers' questions with `answer_ox_worker`. It
 can also approve their actions when its own mode runs without asking you (Auto,
 Auto-review or YOLO), except for read-only workers. Explicit YOLO requests use a stored grant or go to the operator. A parent in a mode
 that asks you before acting can answer questions but not approvals, so those
-come to you. The host sends an open request to the parent as a message, which
-starts a turn if the parent is idle or waits for the end of its current turn.
+come to you. The host sends open requests and worker results to the parent,
+including when the worker runs on another host. Codex, Claude Code, Antigravity
+and Oxa can receive these updates during a turn. Stock OpenCode receives them
+when idle. If the parent is idle, the message starts a turn once the composer
+is free. OX skips queued questions the worker has stopped asking.
 For a request the parent may answer, your alert waits 90 seconds and is
 dropped if the parent answers first. To answer every worker request yourself, choose **I answer**
 under Worker requests: in OX Desktop at Settings › Accounts › Agents, on the

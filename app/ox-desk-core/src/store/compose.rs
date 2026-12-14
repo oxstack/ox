@@ -114,6 +114,8 @@ pub(super) struct Submit {
 pub enum WorkerNoticeReceipt {
     Accepted(u64),
     Rejected(u64),
+    /// The turn changed during the account check, before any native send.
+    Deferred(u64),
 }
 
 #[derive(Debug)]
@@ -586,7 +588,9 @@ impl Store {
                 if matches!(
                     self.sender,
                     Some(
-                        crate::surface::Sender::PeerNotice { .. } | crate::surface::Sender::Routine
+                        crate::surface::Sender::PeerNotice { .. }
+                            | crate::surface::Sender::WorkerNotice { .. }
+                            | crate::surface::Sender::Routine
                     )
                 ) && let Some(previous) = previous
                     && let Some(current) = self.drafts.get_mut(&owner)
@@ -1104,6 +1108,22 @@ impl Store {
             || self.asks.iter().any(|a| a.thread.as_deref() == Some(id))
     }
 
+    /// Peer messages wait for idle. Worker updates may also steer a running
+    /// turn. Never answer a question, race Stop or overwrite a pending echo.
+    pub fn can_submit_notice(&self, id: &str, peer: bool) -> bool {
+        !self.claude_notice_pending(id)
+            && !self.sending(Some(id))
+            && !self.asks.iter().any(|a| a.thread.as_deref() == Some(id))
+            && self.transcript(id).is_some_and(|t| {
+                t.stop_requested.is_none()
+                    && if t.active_turn().is_some() {
+                        !peer && self.can_steer(id)
+                    } else {
+                        self.can_compose(Some(id))
+                    }
+            })
+    }
+
     pub(super) fn compose_failed(&mut self, op: Operation, reason: String) {
         if let Operation::New(s) = &op
             && !s.routine
@@ -1183,6 +1203,18 @@ impl Store {
             (Operation::Account(mut s), Reply::Account(account)) if account.chatgpt() => {
                 let id = s.owner.as_deref().expect("opened thread");
                 let t = &self.transcripts[id];
+                // Re-evaluate the outbox against the new turn and its ownership.
+                // Nothing was sent, so there is no refusal or uncertain send to back off.
+                if let Some(notice) = s.worker_notice
+                    && (s.expected_turn != t.active_turn
+                        || t.stop_requested.is_some()
+                        || self.asks.iter().any(|a| a.thread.as_deref() == Some(id)))
+                {
+                    self.drafts.get_mut(&s.owner).unwrap().sent = None;
+                    self.worker_notice_receipts
+                        .push(WorkerNoticeReceipt::Deferred(notice));
+                    return Ok(());
+                }
                 // The message has never reached Codex. If its intended turn just
                 // completed, the same input can start a follow-up on this session.
                 if s.expected_turn.is_some()
@@ -1287,6 +1319,10 @@ impl Store {
             (Operation::Send(s), Reply::Steered(turn))
                 if s.expected_turn.as_ref() == Some(&turn) =>
             {
+                if let Some(id) = s.worker_notice {
+                    self.worker_notice_receipts
+                        .push(WorkerNoticeReceipt::Accepted(id));
+                }
                 let draft = self.drafts.get_mut(&s.owner).unwrap();
                 draft.sent = None;
                 draft.complete_delivery(Ok(()));
@@ -1964,6 +2000,37 @@ mod tests {
                 serde_json::from_value(serde_json::json!({"account":{"type":"chatgpt"}})).unwrap(),
             )),
         })
+    }
+
+    #[test]
+    fn worker_steer_is_deferred_if_the_parent_finishes_during_the_account_check() {
+        let mut store = ready();
+        let owner = "parent";
+        let t = store.transcripts.entry(owner.into()).or_default();
+        t.ready = true;
+        t.verified = true;
+        t.active_turn = Some("finishing".into());
+        assert!(store.can_submit_notice(owner, false));
+        assert!(!store.can_submit_notice(owner, true));
+        store.edit(Some(owner), "private draft".into());
+        store
+            .dispatch_as(
+                crate::actions::Action::SendText(Some(owner.into()), "worker update".into()),
+                crate::surface::Sender::WorkerNotice { id: 42 },
+            )
+            .unwrap();
+        let account = store.seq;
+        assert!(!store.can_submit_notice(owner, false));
+        finish_steered_turn(&mut store, owner);
+        store.apply(subscription_account_reply(account));
+        assert_eq!(store.seq, account);
+        assert_eq!(
+            store.take_worker_notice_receipts(),
+            [WorkerNoticeReceipt::Deferred(42)]
+        );
+        assert!(!store.sending(Some(owner)));
+        assert_eq!(store.draft(Some(owner)), "private draft");
+        assert!(store.notice().is_none());
     }
 
     #[test]

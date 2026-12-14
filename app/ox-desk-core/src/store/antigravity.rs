@@ -662,6 +662,18 @@ impl Store {
         Ok(())
     }
 
+    /// ACP can keep a session/prompt open until the whole turn ends. Each
+    /// overlapping prompt has its own receipt, so one needn't hold the next.
+    pub fn antigravity_notice_pending(&self, id: &str, notice: u64) -> bool {
+        self.is_antigravity()
+            && self.agy_generation(id).is_some_and(|generation| {
+                self.agy().sessions[&generation]
+                    .prompts
+                    .values()
+                    .any(|p| p.worker_notice == Some(notice))
+            })
+    }
+
     pub(super) fn antigravity_can_submit(&self, owner: Option<&str>) -> bool {
         match owner {
             None => !self.antigravity_opening(),

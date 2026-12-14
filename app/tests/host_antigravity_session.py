@@ -528,11 +528,14 @@ def worker_launch(root, host, helper, log):
         session = response(target, "start-worker", {"opened"})["thread"]
         target.until(lambda f: any(
             c.get("session", {}).get("id") == session and
-            (c["session"]["detail"].get("last_result") or {}).get("turn") == "2"
+            (c["session"]["detail"].get("last_result") or {}).get("turn") == "1"
             for c in f.get("changes", [])))
         state = snapshot(target, route)
         row = next(row for row in state["sessions"] if row["id"] == session)
         assert row["detail"]["worker_notice"]["status"] == "completed", row
+        prompts = texts(state["transcripts"][session], "user")
+        assert len(prompts) == 2 and prompts[1].startswith(
+            f"OX worker #{row['detail']['worker_notice']['job_id']}: completed"), prompts
         assert texts(state["transcripts"][session], "assistant") == [
             "Started the fixture worker.", "Received the fixture worker result."]
     print("PASS: Antigravity uses a host-only API key, starts a worker, and receives its result")

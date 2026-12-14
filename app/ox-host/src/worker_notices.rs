@@ -6,7 +6,7 @@ use ox_desk_core::{
     origin::{Origin, Relation},
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Notices {
@@ -121,6 +121,24 @@ impl Summary {
     }
 }
 impl Notices {
+    /// A request is a snapshot of an open question, never a result. Once
+    /// superseded, even an uncertain submission must not be replayed. The
+    /// original approval and native receipt still belong to their owners.
+    pub(crate) fn obsolete_requests(&self) -> HashSet<u64> {
+        let mut seen = HashSet::new();
+        self.pending
+            .iter()
+            .rev()
+            .filter(|n| {
+                !n.peer
+                    && n.status == "waiting_for_operator"
+                    && (!seen.insert(n.job)
+                        || self.observed.get(&n.job).is_some_and(|s| s != &n.status))
+            })
+            .map(|n| n.id)
+            .collect()
+    }
+
     /// Take over the outbox of a retired engine that served the same host. Job
     /// numbers are random, so they stay; notice and message numbers are this
     /// outbox's own and are given again. A linked notice waits for its parent
@@ -229,6 +247,8 @@ impl Notices {
         };
         self.observed.insert(origin.job_id, status.into());
         if status == "running" {
+            self.latest
+                .retain(|s| s.job_id != origin.job_id || s.status != "waiting_for_operator");
             return;
         }
         self.latest
