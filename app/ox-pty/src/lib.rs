@@ -398,14 +398,14 @@ impl Terminal {
                     if events.is_disconnected() {
                         return Ok(None);
                     }
-                    let (mut master, mut child) = spawn(project, command, size, interactive_shell)
+                    let (master, mut child) = spawn(project, command, size, interactive_shell)
                         .map_err(|e| e.to_string())?;
                     worker_screen.lock().unwrap().started = true;
                     let _ = changed.try_send(());
                     // The waiter signals the poll loop on exit without reaping the leader. Its
                     // PID remains reserved until we have closed the entire PTY session.
                     let result = supervise(
-                        &mut master,
+                        master,
                         &mut child,
                         &mut listener,
                         &events,
@@ -570,9 +570,30 @@ fn spawn(
     Ok((master, process.spawn()?))
 }
 
+fn wait_for_exit(leader: libc::pid_t) -> io::Result<()> {
+    loop {
+        let mut info = std::mem::MaybeUninit::zeroed();
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                leader as _,
+                info.as_mut_ptr(),
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        if result >= 0 {
+            return Ok(());
+        }
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn supervise(
-    master: &mut File,
+    mut master: File,
     child: &mut Child,
     wake: &mut UnixStream,
     input: &flume::Receiver<Vec<u8>>,
@@ -590,53 +611,41 @@ fn supervise(
     }
     let clear_foreground = ClearForeground(activity);
     let result = std::thread::scope(|scope| -> io::Result<bool> {
-        let (exit, watched) = UnixStream::pair()?;
-        let waiter = std::thread::Builder::new()
-            .name("ox-local-pty-wait".into())
-            .spawn_scoped(scope, move || {
-                // Closing this socket wakes poll even when a background job retains the slave.
-                let result = loop {
-                    let mut info = std::mem::MaybeUninit::zeroed();
-                    let result = unsafe {
-                        libc::waitid(
-                            libc::P_PID,
-                            leader as _,
-                            info.as_mut_ptr(),
-                            libc::WEXITED | libc::WNOWAIT,
-                        )
-                    };
-                    if result >= 0 {
-                        break Ok(());
-                    }
-                    let e = io::Error::last_os_error();
-                    if e.kind() != io::ErrorKind::Interrupted {
-                        break Err(e);
-                    }
-                };
-                drop(exit);
-                result
-            })?;
-        let result = pump(
-            master,
-            wake,
-            watched.as_raw_fd(),
-            input,
-            desired,
-            screen,
-            changed,
-            activity,
-        );
+        let mut waiter = None;
+        let result = UnixStream::pair().and_then(|(exit, watched)| {
+            waiter = Some(
+                std::thread::Builder::new()
+                    .name("ox-local-pty-wait".into())
+                    .spawn_scoped(scope, move || {
+                        // Closing this socket wakes poll even when a background job retains the slave.
+                        let _notify = exit;
+                        wait_for_exit(leader)
+                    })?,
+            );
+            pump(
+                &mut master,
+                wake,
+                watched.as_raw_fd(),
+                input,
+                desired,
+                screen,
+                changed,
+                activity,
+            )
+        });
         drop(clear_foreground);
         terminate(leader, master.as_raw_fd());
-        waiter
-            .join()
-            .map_err(|_| io::Error::other("Terminal wait failed"))??;
+        // On macOS the exiting shell can wait for unread terminal output
+        // to drain. The pump has already stopped, so close both master
+        // handles before waiting for exit, including on setup failure.
+        drop(master);
+        if let Some(waiter) = waiter {
+            waiter
+                .join()
+                .map_err(|_| io::Error::other("Terminal wait failed"))??;
+        }
         result
     });
-    // Also clean up if creating the wait channel itself failed.
-    if result.is_err() {
-        terminate(leader, master.as_raw_fd());
-    }
     let status = child.wait()?;
     Ok(if result? { status.code() } else { None })
 }

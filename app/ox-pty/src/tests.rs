@@ -208,6 +208,20 @@ fn eof_goes_through_terminal_line_discipline() {
 }
 
 #[test]
+fn closing_panel_while_the_child_is_writing_reaps_the_shell() {
+    let temp = tempfile::tempdir().unwrap();
+    let (tty, screen, updates) = command(
+        temp.path(),
+        "while :; do printf 'still-writing\\r'; done",
+        &[],
+    );
+    wait(&screen, &updates, |s| output(s).contains("still-writing"));
+    drop(tty);
+    wait(&screen, &updates, |s| s.outcome.is_some());
+    assert_eq!(code(&screen.lock().unwrap()), None);
+}
+
+#[test]
 fn closing_panel_terminates_background_job_group() {
     let temp = tempfile::tempdir().unwrap();
     let (tty, s, u) = command(
