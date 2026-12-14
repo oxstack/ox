@@ -375,6 +375,21 @@ trap 'rm -rf "$check_root"' EXIT
     [[ "$cache_root" == "$(cd "$check_root/symlinked" && pwd -P)/sub" ]] || exit 1
 ) || die "a relative or symlinked cache root is not made one absolute directory"
 
+# A hosted runner discards the full log. Keep diagnostics useful without
+# printing input properties or repository URLs.
+probe_reason() {
+    printf '%s\n' "$1" 'private-property=fixture-value' >"$check_root/probe.log"
+    python3 "$release_tool" probe-failure --file "$check_root/probe.log"
+}
+[[ "$(probe_reason "Could not resolve plugin. Received status code 503 from server")" == "repository returned HTTP 503" ]] ||
+    die "a failed repository request lost its HTTP status"
+[[ "$(probe_reason "InternalProblems, a Gradle internal API that was removed in Gradle 9.6.0.")" == "plugin uses a removed Gradle API" ]] ||
+    die "a plugin incompatible with the installed Gradle was not identified"
+[[ "$(probe_reason "No space left on device")" == "out of disk space" ]] ||
+    die "a full runner disk was not identified"
+[[ "$(probe_reason "unexpected repository response")" == "unclassified configuration failure" ]] ||
+    die "an unrecognised failure should keep the raw Gradle output private"
+
 # Exercise the Gradle release selection with synthetic metadata: the newest
 # stable release of each minor line, at least 24 hours old, with release
 # candidates, milestones, nightlies, broken releases, missing build times,
