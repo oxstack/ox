@@ -1,4 +1,5 @@
 use super::*;
+use crate::lease::peers::{Action, Operation};
 use crate::worker_notices::{Address, Notice, SessionMessage};
 
 const MAX_TEXT: usize = 8 * 1024;
@@ -32,10 +33,12 @@ impl Engine {
         })
     }
 
-    pub(super) fn list_peer_sessions(&self, sender: &Address) -> Value {
+    pub(super) fn list_peer_sessions(&self, sender: Option<&Address>) -> Value {
         let mut sessions: Vec<_> = self
             .messageable_sessions()
-            .filter(|(scope, _, id)| *scope != &sender.0 || id != &sender.1)
+            .filter(|(scope, _, id)| {
+                sender.is_none_or(|sender| *scope != &sender.0 || id != &sender.1)
+            })
             .map(|(scope, live, id)| {
                 let model = self
                     .workers
@@ -60,11 +63,110 @@ impl Engine {
         json!({"sessions": sessions})
     }
 
+    pub(super) fn session_peer(&mut self, action: Action) -> Result<Value, String> {
+        match action {
+            Action::Inspect(caller) => {
+                let crate::workers::Resolved::Hosted { scope, session } = self.resolve(&caller)?
+                else {
+                    return Err("Peer tools require a session on this OX host.".into());
+                };
+                let from = (scope, session);
+                let mut result = self.list_peer_sessions(Some(&from));
+                result["sender"] = json!(from);
+                Ok(result)
+            }
+            Action::Confirm(caller, from, local) => {
+                let crate::workers::Resolved::Hosted { scope, session } = self.resolve(&caller)?
+                else {
+                    return Err("Peer tools require a session on this OX host.".into());
+                };
+                if (scope, session) != from || self.draining.is_some() || self.update_reserved() {
+                    return Err(crate::handover::REFUSAL.into());
+                }
+                if let Some((thread, text)) = local {
+                    self.queue_message(Some(from), &thread, text, true, None)
+                } else {
+                    Ok(Value::Null)
+                }
+            }
+            Action::Remote(Operation::List) => Ok(self.list_peer_sessions(None)),
+            Action::Remote(Operation::Receipt(transfer)) => Ok(json!(
+                self.ledger
+                    .data
+                    .worker_notices
+                    .messages
+                    .iter()
+                    .find(|m| m.transfer == Some(transfer))
+            )),
+            Action::Remote(Operation::Deliver {
+                from,
+                thread,
+                text,
+                transfer,
+            }) => {
+                if let Some(existing) = self
+                    .ledger
+                    .data
+                    .worker_notices
+                    .messages
+                    .iter()
+                    .find(|m| m.transfer == Some(transfer))
+                {
+                    if existing.from.as_ref() != Some(&from)
+                        || existing.to.1 != thread
+                        || existing.text != text
+                    {
+                        return Err("This session message ID is already in use.".into());
+                    }
+                    return Ok(json!(existing));
+                }
+                self.queue_message(Some(from), &thread, text, true, Some(transfer))
+            }
+            Action::Record(mut message) => {
+                let scope = message.from.as_ref().ok_or("Missing sender")?.0.clone();
+                self.ledger
+                    .change(|data| {
+                        let outbox = &mut data.worker_notices;
+                        if outbox
+                            .messages
+                            .iter()
+                            .any(|m| m.transfer == message.transfer)
+                        {
+                            return;
+                        }
+                        outbox.next += 1;
+                        message.id = outbox.next;
+                        outbox.messages.push(message);
+                        outbox
+                            .messages
+                            .drain(..outbox.messages.len().saturating_sub(RECENT));
+                    })
+                    .map_err(|e| e.to_string())?;
+                if self.running.contains_key(&scope) {
+                    self.process_scope(&scope, vec![], true)
+                        .map_err(|e| e.to_string())?;
+                }
+                Ok(Value::Null)
+            }
+        }
+    }
+
     pub(super) fn message_session(
         &mut self,
         from: Option<Address>,
         prefix: &str,
         text: String,
+    ) -> Result<Value, String> {
+        self.queue_message(from, prefix, text, false, None)
+    }
+
+    fn queue_message(
+        &mut self,
+        from: Option<Address>,
+        prefix: &str,
+        text: String,
+        exact: bool,
+        transfer: Option<uuid::Uuid>,
     ) -> Result<Value, String> {
         if self.draining.is_some() || self.update_reserved() {
             return Err(crate::handover::REFUSAL.into());
@@ -84,7 +186,13 @@ impl Engine {
         }
         let mut candidates: Vec<_> = self
             .messageable_sessions()
-            .filter(|(_, _, id)| id.starts_with(prefix))
+            .filter(|(_, _, id)| {
+                if exact {
+                    id == prefix
+                } else {
+                    id.starts_with(prefix)
+                }
+            })
             .map(|(scope, _, id)| (scope.clone(), id))
             .collect();
         if candidates.iter().any(|(_, id)| id == prefix) {
@@ -139,12 +247,14 @@ impl Engine {
         let id = outbox.next + 1;
         let message = SessionMessage {
             id,
+            transfer,
             sent_at: now,
             from: from.clone(),
             to: to.clone(),
             text,
         };
         let prompt = message.prompt();
+        let receipt = transfer.map(|_| json!(message));
         self.ledger
             .change(|data| {
                 let outbox = &mut data.worker_notices;
@@ -167,13 +277,16 @@ impl Engine {
                 outbox.messages.drain(..excess);
             })
             .map_err(|e| e.to_string())?;
-        if let Some((scope, _)) = from.as_ref().filter(|(scope, _)| *scope != to.0) {
+        if let Some((scope, _)) = from
+            .as_ref()
+            .filter(|(scope, _)| transfer.is_none() && *scope != to.0)
+        {
             self.process_scope(scope, vec![], true)
                 .map_err(|e| e.to_string())?;
         }
         self.process_scope(&to.0, vec![], true)
             .map_err(|e| e.to_string())?;
         self.deliver_worker_notices().map_err(|e| e.to_string())?;
-        Ok(json!({"thread": to.1, "message_id": id, "accepted": true}))
+        Ok(receipt.unwrap_or_else(|| json!({"thread": to.1, "message_id": id, "accepted": true})))
     }
 }

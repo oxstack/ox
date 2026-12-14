@@ -321,6 +321,11 @@ impl Pool {
             .clone()
     }
 
+    pub(crate) fn session_peer(&self) -> Option<(&Path, PathBuf)> {
+        let selected = self.current().filter(|engine| !engine.absorb)?;
+        Some((&self.state, selected.socket.clone()))
+    }
+
     /// Whether a second engine is selected. Without one, every conversation is
     /// the primary's and nothing needs a routing record.
     pub(super) fn tracking(&self) -> bool {
@@ -759,6 +764,10 @@ impl Pool {
                 .arg("session-generation")
                 .env("OX_SESSION_SUPERVISOR_PID", std::process::id().to_string())
                 .env("OX_SESSION_PRIMARY_SOCKET", &self.public)
+                .env(
+                    "OX_SESSION_PEER_V1",
+                    std::env::var_os("OX_HOST_LIFETIME_SOCKET").unwrap_or_default(),
+                )
                 .arg("--state-dir")
                 .arg(&self.state)
                 .arg("--socket")
