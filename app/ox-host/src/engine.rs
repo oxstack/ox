@@ -31,6 +31,7 @@ use std::{
 };
 
 pub(crate) enum Message {
+    SessionPeer(Box<crate::lease::peers::Action>, Replier),
     RoutineAgentReply(Replier, Result<Value, String>),
     WorkerEventForwarded(u64, Result<bool, String>),
     HostShellReply(
@@ -943,6 +944,10 @@ impl Engine {
                 Some(Message::LinkedJob(job, reply)) => self.linked_job(*job, reply)?,
                 Some(Message::MoveReceive(request)) => self.receive_move(*request),
                 Some(Message::MoveSend(outcome)) => self.move_outcome(*outcome)?,
+                Some(Message::SessionPeer(action, reply)) => {
+                    let result = self.session_peer(*action);
+                    self.answer(reply, result)?;
+                }
                 Some(Message::Gateway {
                     caller,
                     request,
@@ -4918,7 +4923,7 @@ impl Engine {
                     ParentCall::MessageSession { thread, text } => {
                         self.message_session(Some(sender), &thread, text)
                     }
-                    _ => Ok(self.list_peer_sessions(&sender)),
+                    _ => Ok(self.list_peer_sessions(Some(&sender))),
                 };
             }
             ParentCall::ListHosts => unreachable!("host inventory is answered asynchronously"),
@@ -12859,6 +12864,61 @@ mod tests {
                 .find(|s| s.id == lead)
                 .unwrap();
             assert_eq!(row.detail["worker_notice"]["job_id"], job);
+        }
+
+        #[test]
+        fn session_peer_replay_preserves_the_sender_and_queues_once_across_takeover() {
+            use crate::lease::peers::{Action as PeerAction, Operation};
+            let root = tempfile::tempdir().unwrap();
+            let (scope, thread, mut engine, _rx) = warm_claude(root.path());
+            let sender = Scope {
+                project: root.path().join("other-project"),
+                route: Route::CODEX_SUBSCRIPTION,
+            };
+            let transfer = uuid::Uuid::new_v4();
+            let deliver = |target: &str, text: &str| {
+                PeerAction::Remote(Operation::Deliver {
+                    from: (sender.clone(), "peer-source".into()),
+                    thread: target.to_owned(),
+                    text: text.to_owned(),
+                    transfer,
+                })
+            };
+            // Never reinterpret a vanished exact destination as a prefix.
+            assert!(
+                engine
+                    .session_peer(deliver(&thread[..6], "review"))
+                    .is_err()
+            );
+            let receipt = engine.session_peer(deliver(&thread, "review")).unwrap();
+            assert_eq!(
+                engine
+                    .session_peer(PeerAction::Remote(Operation::Receipt(transfer)))
+                    .unwrap(),
+                receipt
+            );
+            assert_eq!(receipt["from"][1], "peer-source");
+            assert_eq!(receipt["to"][0], json!(scope));
+            assert_eq!(receipt["to"][1], thread);
+            let mut saved: crate::worker_notices::Notices =
+                serde_json::from_value(json!(engine.ledger.data.worker_notices)).unwrap();
+            assert_eq!(saved.messages.len(), 1);
+            assert!(saved.messages[0].prompt().contains("from peer-source"));
+            let next = saved.next;
+            assert_eq!(
+                engine.session_peer(deliver(&thread, "review")).unwrap(),
+                receipt
+            );
+            assert!(engine.session_peer(deliver(&thread, "different")).is_err());
+            assert_eq!(engine.ledger.data.worker_notices.next, next);
+
+            let mut other = crate::worker_notices::Notices::default();
+            other
+                .messages
+                .push(serde_json::from_value(receipt).unwrap());
+            saved.absorb(other).unwrap();
+            assert_eq!(saved.messages.len(), 1);
+            assert_eq!(saved.outgoing(&sender, "peer-source")[0]["text"], "review");
         }
 
         #[test]

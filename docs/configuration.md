@@ -950,6 +950,12 @@ model, checkout, title, and whether each session is busy. Send with
 `message_ox_session`, using a full thread ID or a unique prefix. The message
 names the sender's thread so the recipient can reply with the same tool.
 
+During a rolling update these tools reach sessions on both releases when both
+engines support cross-release messaging. A prefix must identify one live
+session across the two engines. With an older engine the tools see only
+sessions on their own release. You can still use `ox send` from a terminal
+to reach the other release.
+
 The host queues messages until the recipient can start a turn and wakes an
 idle recipient. Messages carry peer information and the recipient continues
 with its own permission mode. Desktop and phone views show the delivered

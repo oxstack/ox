@@ -25,9 +25,15 @@ use std::{
     time::Duration,
 };
 
+pub(crate) mod peers;
+pub(crate) use peers::Peers;
+
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    SessionPeerV1 {
+        operation: Box<peers::Operation>,
+    },
     WorkerPlacement,
     AntigravityMcp {
         token: String,
@@ -97,7 +103,12 @@ impl Endpoint {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
         Ok(Self { path, listener })
     }
-    pub(crate) fn listen(&self, tx: SyncSender<Message>, runtime: RuntimeConfig) -> io::Result<()> {
+    pub(crate) fn listen(
+        &self,
+        tx: SyncSender<Message>,
+        runtime: RuntimeConfig,
+        peers: Option<Peers>,
+    ) -> io::Result<()> {
         let listener = self.listener.try_clone()?;
         let runtime = std::sync::Arc::new(runtime);
         let leases = std::sync::Arc::new(std::sync::Mutex::new(Groups::default()));
@@ -106,8 +117,9 @@ impl Endpoint {
                 let tx = tx.clone();
                 let leases = leases.clone();
                 let runtime = runtime.clone();
+                let peers = peers.clone();
                 thread::spawn(move || {
-                    let _ = serve(socket, tx, &leases, &runtime);
+                    let _ = serve(socket, tx, &leases, &runtime, peers.as_ref());
                 });
             }
         });
@@ -226,11 +238,20 @@ fn serve(
     tx: SyncSender<Message>,
     groups: &std::sync::Mutex<Groups>,
     runtime: &RuntimeConfig,
+    peers: Option<&Peers>,
 ) -> io::Result<()> {
     same_user(&socket)?;
     socket.set_read_timeout(Some(Duration::from_secs(5)))?;
     // Worker launch tasks (up to 128 KiB) and peer messages can expand when JSON-escaped.
     match frame(&mut socket, 512 * 1024)? {
+        Request::SessionPeerV1 { operation } => {
+            let peer = peers
+                .and_then(Peers::other)
+                .ok_or_else(|| io::Error::other("No other session engine"))?;
+            peer.verify(&socket)?;
+            let result = peers::ask(&tx, peers::Action::Remote(*operation));
+            reply(&mut socket, result)?;
+        }
         Request::WorkerPlacement => socket.write_all(&[1])?,
         Request::AntigravityMcp { token } => return antigravity_mcp(socket, runtime, token),
         Request::Lease { id, parent } => {
@@ -286,6 +307,15 @@ fn serve(
                 launch,
             };
             match request.map(Gateway::Call) {
+                Ok(Gateway::Call(
+                    call @ (ParentCall::ListSessions | ParentCall::MessageSession { .. }),
+                )) => {
+                    if let Some(peer) = peers.and_then(Peers::other) {
+                        reply(&mut socket, peer.route(&tx, caller, call))?;
+                    } else {
+                        answer(&mut socket, &tx, caller, Gateway::Call(call), 10)?;
+                    }
+                }
                 Ok(request @ Gateway::Call(ParentCall::Routine { host: Some(_), .. })) => {
                     answer(&mut socket, &tx, caller, request, 80)?
                 }

@@ -223,7 +223,8 @@ fn serve(
             pool.watch(paths.clone(), tx.clone())?;
         }
     }
-    lease.listen(tx.clone(), runtime)?;
+    let peers = lease::Peers::open(&lease.path, pool.clone(), host_dir, &paths.socket);
+    lease.listen(tx.clone(), runtime, peers)?;
     let jobs = tx.clone();
     let flush_pool = pool.clone();
     let listener = guard.listener.try_clone()?;

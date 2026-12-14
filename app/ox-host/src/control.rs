@@ -98,7 +98,7 @@ pub(crate) fn probe(paths: &Paths) -> io::Result<Option<Probe>> {
     }))
 }
 
-fn peer_pid(stream: &UnixStream) -> io::Result<libc::pid_t> {
+pub(crate) fn peer_pid(stream: &UnixStream) -> io::Result<libc::pid_t> {
     #[cfg(target_os = "linux")]
     {
         let mut peer: libc::ucred = unsafe { std::mem::zeroed() };

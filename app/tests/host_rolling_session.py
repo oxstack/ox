@@ -24,7 +24,7 @@ import time
 
 from claude_stock_session import setup
 from host_fixture import descendants, session_host
-from host_stock_session import change
+from host_stock_session import ask, change
 from host_upgrade_session import hello, ready, finish
 import copy
 import uuid
@@ -151,7 +151,67 @@ def launcher_pids(trace, start=0):
     return [int(line.split()[1]) for line in trace.read_text().splitlines()[start:]]
 
 
-def run(root, before, after, ox, claude, third=None):
+class PeerExchange:
+    """Ask both stock clients to list, then message, the other engine."""
+
+    def __init__(self):
+        self.targets = {}
+        self.results = {"FIRST-RELEASE": [], "SECOND-RELEASE": []}
+        self.received = []
+
+    def respond(self, body, prompt):
+        if prompt.startswith("OX session message from "):
+            self.received.append(json.loads(prompt.split("\n\n", 1)[1]))
+            return
+        history = body["messages"]
+        side = next((s for s in self.targets if s in str(history[0])), None)
+        if side is None:
+            return
+        results = self.results[side]
+        blocks = history[-1]["content"]
+        if isinstance(blocks, list):
+            results.extend(b["content"] for b in blocks if b["type"] == "tool_result")
+        if len(results) >= 2:
+            return
+        tool, args = "list_ox_sessions", {}
+        if results:
+            tool = "message_ox_session"
+            args = {"thread": self.targets[side], "text": side}
+        return [{
+            "type": "tool_use", "name": "mcp__ox_workers__" + tool,
+            "input": args, "id": "toolu_" + uuid.uuid4().hex[:16],
+        }]
+
+    def exercise(self, client, scope, first, second, release, release_second):
+        self.targets = {"FIRST-RELEASE": second, "SECOND-RELEASE": first}
+        release.set()
+        release_second.set()
+        answered = set()
+
+        def complete(frame):
+            pending = ask(frame)
+            if pending and pending["token"] not in answered:
+                answered.add(pending["token"])
+                client.act(scope, uuid.uuid4().hex,
+                           {"answer_ask": [pending["id"], 0]}, pending["token"])
+            for side, result in self.results.items():
+                if len(result) == 2:
+                    target = self.targets[side]
+                    listed, receipt = map(json.loads, result)
+                    assert target in {row["thread"] for row in listed["sessions"]}, listed
+                    assert receipt.get("accepted") and receipt["thread"] == target, receipt
+            return len(self.received) >= 2 and all(len(r) == 2 for r in self.results.values())
+
+        client.until(complete)
+        for side, target in self.targets.items():
+            sender = first if target == second else second
+            assert self.received.count({
+                "from": f"Claude Code {sender}", "to": f"Claude Code {target}", "text": side
+            }) == 1, self.received
+        print("Stock Claude Code listed and messaged peers in both directions", flush=True)
+
+
+def run(root, before, after, ox, claude, third=None, peers=None):
     with ExitStack() as resources:
         provider, env = setup(root, claude, resources)
         env.update(
@@ -188,6 +248,8 @@ def run(root, before, after, ox, claude, third=None):
                 deliveries.append(prompt)
                 second.set()
                 release_second.wait(90)
+            if peers:
+                return peers.respond(body, prompt)
             return [{"type": "text", "text": "completed " + prompt[:20]}]
 
         provider.script = respond
@@ -279,6 +341,13 @@ def run(root, before, after, ox, claude, third=None):
                     "Second conversation ran on the new release before the first completed",
                     flush=True,
                 )
+
+                if peers:
+                    peers.exercise(phone, scope, first_id, response["thread"], release, release_second)
+                    release_other.set()
+                    client.until(lambda f: (n := change(f, "notification"))
+                                 and n["thread"] == other_id and n["event"] == "finished")
+                    return
 
                 def sees_second(frame):
                     if frame["type"] == "snapshot":
@@ -670,3 +739,7 @@ if __name__ == "__main__":
             run_codex(Path(directory), *args)
         else:
             run(Path(directory), *args)
+            # The regular lifecycle case also runs with older binaries.
+            if args[0] == args[1]:
+                with tempfile.TemporaryDirectory(prefix="ox-peers-") as other:
+                    run(Path(other), *args, peers=PeerExchange())

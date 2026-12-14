@@ -76,6 +76,8 @@ pub(crate) type Address = (Scope, String);
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct SessionMessage {
     pub id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transfer: Option<uuid::Uuid>,
     pub sent_at: i64,
     pub from: Option<Address>,
     pub to: Address,
@@ -177,9 +179,19 @@ impl Notices {
             }
         }
         for mut message in other.messages {
-            if self.messages.iter().any(|m| {
-                m.sent_at == message.sent_at && m.to == message.to && m.text == message.text
-            }) {
+            if self
+                .messages
+                .iter()
+                .any(|m| match (m.transfer, message.transfer) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => {
+                        m.sent_at == message.sent_at
+                            && m.from == message.from
+                            && m.to == message.to
+                            && m.text == message.text
+                    }
+                })
+            {
                 continue;
             }
             self.next += 1;
