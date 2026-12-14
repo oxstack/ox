@@ -210,6 +210,45 @@ class PeerExchange:
             }) == 1, self.received
         print("Stock Claude Code listed and messaged peers in both directions", flush=True)
 
+    def after_takeover(self, primary, new, selection, endpoint, scope, other_id):
+        # Finishing the last held turn releases the scheduled update. Do not
+        # signal the primary while it is replacing its executable. Require the
+        # new sole engine to serve both outgoing receipts exactly once.
+        until = time.monotonic() + 60
+        while selection.exists() or Path(f"/proc/{primary.pid}/exe").resolve() != new:
+            assert time.monotonic() < until, "Peer conversations were not taken over"
+            time.sleep(0.1)
+        while True:
+            try:
+                sole, _ = hello(endpoint)
+                break
+            except (FileNotFoundError, ConnectionResetError, ConnectionRefusedError):
+                assert time.monotonic() < until, "Updated host did not reopen"
+                time.sleep(0.05)
+        try:
+            rows = {row["id"]: row["detail"] for row in ready(sole, scope)["sessions"]}
+            # The old connection can close before its final notification.
+            # Check the actual completed reply on the new owner instead.
+            sole.act(scope, "check-final", {"select_thread": other_id})
+            def reopened(frame):
+                for update in frame.get("changes", []):
+                    if update.get("thread") == other_id:
+                        detail = update.get("timeline", update).get("detail", {})
+                        if detail.get("ready") and not detail.get("loading"):
+                            return True
+                return False
+
+            sole.until(reopened)
+            last = sole.read_items(scope, other_id)
+            assert last and any("completed OTHER-FIRST" in item["text"] for item in last["items"]), last
+            for side, target in self.targets.items():
+                source = next(t for t in self.targets.values() if t != target)
+                outgoing = rows[source].get("session_messages", [])
+                assert [msg["text"] for msg in outgoing] == [side], (source, outgoing)
+        finally:
+            sole.close()
+        print("Each outgoing peer message survived takeover once", flush=True)
+
 
 def run(root, before, after, ox, claude, third=None, peers=None):
     with ExitStack() as resources:
@@ -248,8 +287,8 @@ def run(root, before, after, ox, claude, third=None, peers=None):
                 deliveries.append(prompt)
                 second.set()
                 release_second.wait(90)
-            if peers:
-                return peers.respond(body, prompt)
+            if peers and (tool := peers.respond(body, prompt)):
+                return tool
             return [{"type": "text", "text": "completed " + prompt[:20]}]
 
         provider.script = respond
@@ -345,8 +384,7 @@ def run(root, before, after, ox, claude, third=None, peers=None):
                 if peers:
                     peers.exercise(phone, scope, first_id, response["thread"], release, release_second)
                     release_other.set()
-                    client.until(lambda f: (n := change(f, "notification"))
-                                 and n["thread"] == other_id and n["event"] == "finished")
+                    peers.after_takeover(primary, new, selection, endpoint, scope, other_id)
                     return
 
                 def sees_second(frame):
