@@ -176,7 +176,14 @@ mod tests {
         assert!(restarted.begin(state).is_err());
         let lock = File::open(store.join("update.lock")).unwrap();
         lock.lock().unwrap();
-        assert!(restarted.restore().is_err());
+        // A sibling test can fork while we hold the lock. Keep a duplicate
+        // open just as that child would until exec, even after drop(lock).
+        let _inherited = lock.try_clone().unwrap();
+        assert_eq!(
+            restarted.restore().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        lock.unlock().unwrap();
         drop(lock);
         assert_eq!(restarted.restore().unwrap(), bin(&old));
         assert_eq!(store.join("current").canonicalize().unwrap(), old);
