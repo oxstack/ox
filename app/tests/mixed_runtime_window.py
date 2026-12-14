@@ -132,11 +132,10 @@ class Window:
         """Locate a rendered label, allowing for scale and font differences."""
         deadline = time.monotonic() + 10
         shot = self.root / "window.png"
-        visible = []
+        visible = set()
         while time.monotonic() < deadline:
-            self.command("import", "-window", self.id, str(shot))
-            for cells in ocr_passes(self.command, self.root, shot):
-                visible = [text for text, *_ in cells]
+            for cells in ocr_passes(self.command, self.root, shot, self.id):
+                visible.update(text for text, *_ in cells)
                 matches = []
                 neighbors = []
                 for text, x, y, height in cells:
@@ -155,7 +154,7 @@ class Window:
                         self.command("xdotool", "mousemove", "--window", self.id, str(x), str(y), "click", "1")
                     return
             time.sleep(.1)
-        raise AssertionError(f"Missing visible {word!r}. Read {visible}")
+        raise AssertionError(f"Missing visible {word!r}. Read {sorted(visible)}")
 
 
 def ocr_cells(command, page, scale=1, top=0):
@@ -172,7 +171,7 @@ def ocr_cells(command, page, scale=1, top=0):
     return cells
 
 
-def ocr_passes(command, root, shot, band=40, step=20):
+def ocr_passes(command, root, shot, window_id, band=40, step=20):
     """Yield OCR results for the window, then a 2x negated copy, then bands.
 
     Tesseract's page layout can drop a whole row inside a focus frame or a
@@ -181,7 +180,11 @@ def ocr_passes(command, root, shot, band=40, step=20):
     transcript, in the full window and in 120px bands, while a 40px band read
     it exactly. Overlapping 40px bands are the last, slowest pass.
     """
+    command("import", "-window", window_id, str(shot))
     yield ocr_cells(command, shot)
+    # The first grab can still show the previous streamed chunk. Take a
+    # fresh frame before spending the rest of the deadline scanning bands.
+    command("import", "-window", window_id, str(shot))
     large = root / "large.png"
     command(shutil.which("magick") or "convert", str(shot), "-resize", "200%", "-colorspace", "gray", "-negate", str(large))
     yield ocr_cells(command, large, scale=2)

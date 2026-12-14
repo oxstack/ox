@@ -447,7 +447,15 @@ jobs:
             # this fixture. Other release lines can appear in the same repo.
             release=latest
           fi
-          metadata="$(gh api "repos/${repo}/releases/${release}")"
+          # A single 502 on the metadata lookup used to prevent both tracks
+          # from reaching the verified download. Keep only a complete reply.
+          for attempt in 1 2 3 4; do
+            if metadata="$(gh api "repos/${repo}/releases/${release}")"; then
+              break
+            fi
+            if [ "$attempt" = 4 ]; then exit 1; fi
+            sleep "$attempt"
+          done
           tag="$(jq -er '
             select(.draft == false and .prerelease == false) | .tag_name
             | select(test("^v[0-9]+[.][0-9]+[.][0-9]+$"))

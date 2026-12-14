@@ -870,11 +870,18 @@ def reuse(f):
         f.press(target_row)
         f.wait_for("the selected session", lambda: f.stats()["selected_thread"] == target_row.removeprefix(prefix))
         f.press("new-session")
-        f.wait_for("composer", lambda: f.control("composer"))
+        # The previous session also has a composer. Wait for the new draft,
+        # then for Send to enable before exercising the keyboard shortcut.
+        f.wait_for("new session composer", lambda: f.stats()["selected_thread"] is None
+                   and f.control("composer"))
         f.press("composer")
-        f.x("type", f"Create thread {i}")
+        prompt = f"Create thread {i}"
+        f.x("type", prompt)
+        f.wait_for(f"new session {i} ready to send", lambda: f.stats().get("draft") == prompt
+                   and f.control("send-message"))
         f.x("key", "ctrl+Return")
-        sent = wait(lambda: events[-1] if len(events := f.events("send")) == i + 1 else None)
+        sent = f.wait_for(f"fixture send {i + 1} of 20",
+                          lambda: events[-1] if len(events := f.events("send")) == i + 1 else None)
         thread = sent["id"]
         # The fake server can record the send before the replica selects the
         # newly created thread. The route picker binds its callback to the
