@@ -4,6 +4,8 @@
 
 Download the signed DMG for [Apple Silicon](https://github.com/oxstack/ox/releases/download/dev/ox-desktop-macos-arm64.dmg) or [Intel](https://github.com/oxstack/ox/releases/download/dev/ox-desktop-macos-x86_64.dmg). Open it, drag **OX Desktop** onto **Applications**, then launch OX Desktop from Applications.
 
+The `ox` command is inside the application. To use it in a terminal, for example for `ox host project add`, open **Settings → Accounts** and choose **Install ox in PATH**. This writes a launcher at `~/.local/bin/ox` that follows the application through updates. If a new terminal cannot find `ox`, run the PATH command shown under the button. An `ox` that the terminal installer placed there is kept.
+
 While OX Desktop is open, it checks its release channel in the background, verifies each update, and restarts when local agents are idle. The app, session host, bundled phone interface, and CLI update together. The DMGs linked above follow the rolling dev release.
 
 Use **Settings → Appearance & input → OX updates → Check manually** to turn off automatic installation. To check on demand, go to **Settings → Accounts → Check for updates**. If macOS prevents OX from replacing the app in **Applications**, move it to the **Applications** folder in your home folder and open it there. If your copy predates automatic updates, replace it once with the app from the latest DMG.

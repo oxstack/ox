@@ -1,4 +1,5 @@
 use crate::appearance::Step;
+use crate::platform::cli_path;
 use crate::{appearance::Palette, kit, platform::versions, version::VERSION};
 use gpui::{prelude::*, *};
 
@@ -7,6 +8,8 @@ pub(super) struct About {
     checking: bool,
     _updates: Subscription,
     notice: Option<String>,
+    launcher: Option<(cli_path::Launcher, cli_path::Status)>,
+    launcher_error: Option<String>,
 }
 impl About {
     pub(super) fn new(cx: &mut Context<Self>) -> Self {
@@ -26,7 +29,94 @@ impl About {
             checking: false,
             _updates: cx.observe_global::<crate::updates::Updates>(|_, cx| cx.notify()),
             notice: None,
+            launcher: crate::platform::cli_launcher().map(|launcher| {
+                let status = launcher.status();
+                (launcher, status)
+            }),
+            launcher_error: None,
         }
+    }
+
+    fn install_launcher(&mut self, cx: &mut Context<Self>) {
+        let Some((launcher, status)) = &mut self.launcher else {
+            return;
+        };
+        self.launcher_error = launcher
+            .install()
+            .err()
+            .map(|e| format!("Could not write {}: {e}", launcher.path().display()));
+        *status = launcher.status();
+        cx.notify();
+    }
+
+    /// The `ox` command for a terminal, offered by a copy installed from the DMG.
+    fn command_line(&self, p: Palette, cx: &mut Context<Self>) -> Option<Div> {
+        let (launcher, status) = self.launcher.as_ref()?;
+        let path = launcher.path().display();
+        let (text, action) = match status {
+            cli_path::Status::Missing => (
+                "The ox command is inside OX Desktop. Install it for your terminal to run commands such as ox host project add.".to_owned(),
+                Some("Install ox in PATH"),
+            ),
+            cli_path::Status::Stale => (
+                format!("{path} starts a copy of OX Desktop at another location."),
+                Some("Use this OX Desktop for ox"),
+            ),
+            cli_path::Status::Installed => (
+                format!("The ox command is installed at {path}. If a new terminal cannot find ox, add its folder to PATH:"),
+                None,
+            ),
+            cli_path::Status::Other => (
+                format!("The ox command at {path} belongs to another installation."),
+                None,
+            ),
+        };
+        let command = cli_path::path_command(std::env::var_os("SHELL").as_deref());
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .pt_2()
+                .child(div().text_size(p.text(Step::Ui)).child(text))
+                .children(action.map(|label| {
+                    div().child(kit::button(
+                        p,
+                        "ox-cli-path-install",
+                        label,
+                        false,
+                        true,
+                        cx.listener(|s, _, _, cx| s.install_launcher(cx)),
+                    ))
+                }))
+                .when(*status == cli_path::Status::Installed, |section| {
+                    section.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(p.text(Step::Meta))
+                                    .text_color(rgb(p.muted))
+                                    .child(command),
+                            )
+                            .child(kit::copy_message(
+                                p,
+                                "ox-cli-path-copy",
+                                "ox-cli-path".to_owned(),
+                                command,
+                            )),
+                    )
+                })
+                .children(self.launcher_error.clone().map(|e| {
+                    div()
+                        .text_size(p.text(Step::Ui))
+                        .text_color(rgb(p.warning))
+                        .child(e)
+                })),
+        )
     }
 
     fn check(&mut self, cx: &mut Context<Self>) {
@@ -142,6 +232,7 @@ impl About {
                     .into_any_element()
                 })
             })
+            .children(self.command_line(p, cx))
             .child(
                 div()
                     .pt_2()

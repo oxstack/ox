@@ -1,5 +1,6 @@
 pub(crate) mod attachments;
 pub(crate) mod browser;
+pub(crate) mod cli_path;
 mod host_client;
 pub(crate) mod hosts;
 #[cfg(test)]
@@ -47,6 +48,19 @@ fn sibling_ox(executable_path: &Path) -> Option<PathBuf> {
 
 pub fn init_companion() {
     PACKAGED_OX.get_or_init(|| env::current_exe().ok().and_then(|path| sibling_ox(&path)));
+}
+
+/// The launcher for the CLI of an application that no installer manages.
+pub(crate) fn cli_launcher() -> Option<cli_path::Launcher> {
+    let executable = env::current_exe().ok()?.canonicalize().ok()?;
+    if ox_host_service::managed_install::package_store(&executable).is_some() {
+        return None;
+    }
+    let cli = cli_path::bundled_cli(&executable).filter(|cli| self::executable(cli))?;
+    Some(cli_path::Launcher::new(
+        cli,
+        Path::new(&env::var_os("HOME")?),
+    ))
 }
 
 pub fn ox() -> PathBuf {
