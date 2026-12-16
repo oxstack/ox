@@ -70,16 +70,16 @@ relay. The endpoint-to-relay HTTPS exchange becomes hybrid once both sides
 of that connection upgrade. Endpoint identities and saved pairings carry
 over. [Iroh 1.7 release notes](https://www.iroh.computer/blog/iroh-1-7-0)
 
-Use the version in `app/Cargo.lock`. For Helsinki's x86-64 Linux relay, stage
+Use the version in `app/Cargo.lock`. For Helsinki's ARM64 Linux relay, stage
 the official AWS-LC-enabled binary after verifying its archive against the
 digest published with the [GitHub release](https://github.com/n0-computer/iroh/releases/tag/v1.7.0).
-On ARM64, use the corresponding aarch64 asset and its published digest.
+On x86-64, use the corresponding x86_64 asset and its published digest.
 
 ```sh
 version=1.7.0
-asset="iroh-relay-v${version}-x86_64-unknown-linux-musl.tar.gz"
+asset="iroh-relay-v${version}-aarch64-unknown-linux-musl.tar.gz"
 gh release download "v$version" -R n0-computer/iroh --pattern "$asset"
-printf '%s  %s\n' 5bae9cb4a5cc08a727d2dc8cb1572908daf1311db60daff863b60cb021f53704 "$asset" | sha256sum -c
+printf '%s  %s\n' 20ce9b66f2f288e6c7ae7debd3db798c9ae0d3a6d2ed3d16d7ef825377062171 "$asset" | sha256sum -c
 ```
 
 After the checksum passes, extract the archive and copy its `iroh-relay`
