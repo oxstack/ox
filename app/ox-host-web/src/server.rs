@@ -1765,15 +1765,15 @@ mod tests {
             .invite(crate::admin::Grants::DEVICE)
             .unwrap();
         assert!(
-            invite.url.starts_with(&format!(
+            invite.sharing_url().starts_with(&format!(
                 "{}/#pair=",
                 crate::pairing::branded_origin(&origin)
             )),
             "{}",
-            invite.url
+            invite.sharing_url()
         );
-        assert!(client::Invitation::is_qr_payload(&invite.url));
-        let invitation = client::Invitation::parse(&invite.url, "").unwrap();
+        assert!(client::Invitation::is_qr_payload(invite.sharing_url()));
+        let invitation = client::Invitation::parse(invite.sharing_url(), "").unwrap();
         let device_identity = ClientIdentity::new(Some("iOS"), Some("1.2.3"));
         let credential = client::register_phone(invitation, "Phone", &device_identity)
             .await

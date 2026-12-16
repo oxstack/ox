@@ -228,10 +228,33 @@ pub struct Pairing {
     pub short_code: Option<String>,
     pub url: String,
     pub qr_svg: String,
+    /// Branded presentation for clients that understand the new link.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share: Option<PairingShare>,
     pub expires_at: i64,
     /// What the invitation lets its holder become on this host.
     #[serde(default)]
     pub grants: Grants,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct PairingShare {
+    pub url: String,
+    pub qr_svg: String,
+}
+
+impl Pairing {
+    pub fn sharing_url(&self) -> &str {
+        self.share.as_ref().map_or(&self.url, |share| &share.url)
+    }
+
+    /// Select the branded link and its matching QR in an updated sharing UI.
+    pub fn prefer_sharing_link(&mut self) {
+        if let Some(share) = self.share.take() {
+            self.url = share.url;
+            self.qr_svg = share.qr_svg;
+        }
+    }
 }
 
 /// A deliberate pairing window. While it is open, a device that reaches this

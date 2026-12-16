@@ -876,13 +876,25 @@ impl State {
         if self.invites.len() >= 16 {
             return Err(io::Error::other("Too many active pairing invitations"));
         }
+        let render_qr = |url: &str| -> io::Result<String> {
+            Ok(qrcode::QrCode::new(url)
+                .map_err(io::Error::other)?
+                .render::<qrcode::render::svg::Color>()
+                .min_dimensions(240, 240)
+                .build())
+        };
+        let url = format!("{origin}/#pair={code}");
+        let qr_svg = render_qr(&url)?;
         let share_origin = crate::relay::status(self.dir()).share_origin(&origin);
-        let url = format!("{share_origin}/#pair={code}");
-        let qr_svg = qrcode::QrCode::new(&url)
-            .map_err(io::Error::other)?
-            .render::<qrcode::render::svg::Color>()
-            .min_dimensions(240, 240)
-            .build();
+        let share = if share_origin != origin {
+            let url = format!("{share_origin}/#pair={code}");
+            Some(crate::admin::PairingShare {
+                qr_svg: render_qr(&url)?,
+                url,
+            })
+        } else {
+            None
+        };
         self.invites.insert(
             digest(&code),
             Invite {
@@ -897,6 +909,7 @@ impl State {
             short_code: Some(format!("{}-{}-{}", &short[..4], &short[4..8], &short[8..])),
             url,
             qr_svg,
+            share,
             expires_at,
             grants,
         })
@@ -2500,14 +2513,23 @@ mod tests {
 
         let dir = private();
         let mut state = open(dir.path());
-        let link = state.invite(Grants::DEVICE).unwrap().url;
-        assert!(link.starts_with("ox://"));
-        assert_eq!(
-            crate::phone_link::parse_invitation(&link, "")
-                .unwrap()
-                .origin,
-            address(),
-        );
+        let invite = state.invite(Grants::DEVICE).unwrap();
+        #[derive(serde::Deserialize)]
+        struct PreviousPairing {
+            url: String,
+            qr_svg: String,
+        }
+        let previous =
+            serde_json::from_value::<PreviousPairing>(serde_json::to_value(&invite).unwrap())
+                .unwrap();
+        assert!(previous.url.starts_with("iroh://"));
+        assert!(previous.qr_svg.contains("<svg"));
+        assert!(invite.sharing_url().starts_with("ox://"));
+        let legacy = crate::phone_link::parse_invitation(&previous.url, "").unwrap();
+        let branded = crate::phone_link::parse_invitation(invite.sharing_url(), "").unwrap();
+        assert_eq!(legacy.origin, address());
+        assert_eq!(legacy.origin, branded.origin);
+        assert_eq!(legacy.code, branded.code);
 
         relay::apply(
             dir.path(),
@@ -2516,10 +2538,11 @@ mod tests {
             },
         )
         .unwrap();
-        let link = state.invite(Grants::DEVICE).unwrap().url;
-        assert!(link.starts_with("iroh://"));
+        let invite = state.invite(Grants::DEVICE).unwrap();
+        assert!(invite.share.is_none());
+        assert!(invite.sharing_url().starts_with("iroh://"));
         assert_eq!(
-            crate::phone_link::parse_invitation(&link, "")
+            crate::phone_link::parse_invitation(invite.sharing_url(), "")
                 .unwrap()
                 .origin,
             address(),
@@ -2538,7 +2561,7 @@ mod tests {
             state
                 .invite(Grants::DEVICE)
                 .unwrap()
-                .url
+                .sharing_url()
                 .starts_with("iroh://")
         );
     }
@@ -2549,10 +2572,7 @@ mod tests {
         let mut s = open(dir.path());
         let invite = s.invite(Grants::DEVICE).unwrap();
         assert!(invite.qr_svg.contains("<svg"));
-        assert!(invite.url.starts_with(&format!(
-            "{}/#pair=",
-            crate::pairing::branded_origin(&address())
-        )));
+        assert!(invite.url.starts_with(&format!("{}/#pair=", address())));
         let code = long_code(&invite);
         let (key, public) = device_key();
         let (other, _) = device_key();

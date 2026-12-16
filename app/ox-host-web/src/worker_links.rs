@@ -129,9 +129,12 @@ pub(super) fn execute(app: &App, device: Option<&str>, action: Action) -> io::Re
                         e
                     }
                 })?;
-            let link = invite["url"].as_str().ok_or_else(|| {
-                io::Error::other("Update the receiving host to create a worker invitation.")
-            })?;
+            let link = invite["share"]["url"]
+                .as_str()
+                .or_else(|| invite["url"].as_str())
+                .ok_or_else(|| {
+                    io::Error::other("Update the receiving host to create a worker invitation.")
+                })?;
             let invitation = Invitation::parse(link, "")?;
             if invitation.origin != target.origin {
                 return Err(io::Error::other("The receiver's pairing address changed."));
