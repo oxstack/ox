@@ -21,6 +21,7 @@ For a first install, start with the [quickstart](../README.md#install-and-first-
 | Schedule agent instructions and inspect runs | [Routines](routines.md) | [Host scheduler](../app/ox-host/src/engine/routines.rs) · [CLI](../src/routine_cli.rs) |
 | Save or recall project preferences | [Memory guide](configuration.md#remember-project-preferences) | [Memory CLI](../src/memory_cli.rs) · [Storage and search](../app/ox-memory/src) |
 | Inspect host lifecycle, session recovery or remote access | [Host protocol and recovery](design/desktop/host-notes.md) | [Wire types and version negotiation](../app/ox-desk-core/src/host_protocol.rs) · [Host daemon](../app/ox-host/src) |
+| Operate the Iroh relay for remote access | [Relay setup and upgrades](../iroh-relay/README.md) · [Choose a relay](configuration.md#choose-the-iroh-relay) | [Relay provisioning](../iroh-relay/setup.sh) · [Systemd service](../iroh-relay/iroh-relay.service) |
 | Set up native phone notifications | [Host push setting](mobile-push-relay-host.md) · [Hosted APNs worker](../mobile-push-worker/README.md) · [Self-operated APNs/FCM relay](../mobile-push-relay/README.md) | [Worker](../mobile-push-worker/src/worker.js) · [Self-operated relay setup](../mobile-push-relay/RUNNING.md) · [Container deployment](../mobile-push-relay/CONTAINER.md) |
 
 ## Work on OX

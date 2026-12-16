@@ -38,7 +38,7 @@ futures-util = { version = "0.3", features = ["sink"], optional = true }
 tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"], optional = true }
 # Dial-by-key QUIC between paired devices and hosts. The default features add
 # UPnP port mapping and metrics, which the phone must not pull in.
-iroh = { version = "1.6", default-features = false, features = ["tls-ring"], optional = true }
+iroh = { workspace = true, optional = true }
 hyper = { version = "1", default-features = false, features = ["client", "http1"], optional = true }
 hyper-util = { version = "0.1", default-features = false, features = ["tokio"], optional = true }
 http-body-util = { version = "0.1", optional = true }
