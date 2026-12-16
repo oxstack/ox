@@ -24,15 +24,14 @@ pub(super) fn register(origin: &str) {
     if !enabled() {
         return;
     }
+    let origin = crate::pairing::iroh_origin(origin);
     let value = env::var("OX_TEST_IROH_ADDR").unwrap();
     for entry in value.split(';').filter(|e| !e.trim().is_empty()) {
         let (key, sockets) = entry
             .trim()
             .split_once('@')
             .expect("OX_TEST_IROH_ADDR is <host key>@<ip:port>[,<ip:port>…][;…]");
-        if crate::pairing::iroh_origin(&format!("{}{key}", crate::pairing::IROH_SCHEME)).as_deref()
-            != Some(origin)
-        {
+        if crate::pairing::iroh_origin(&format!("{}{key}", crate::pairing::IROH_SCHEME)) != origin {
             continue;
         }
         let id = iroh::EndpointId::from_str(key).expect("fixture host key");

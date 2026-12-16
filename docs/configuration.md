@@ -1349,9 +1349,16 @@ ox host relay use ox       # the OX relay in Helsinki (the default)
 ox host relay use public   # iroh's public relays, and no request to any gate
 ```
 
-- **The OX relay in Helsinki** (`https://relay-hel1.oxstack.eu`, gate `https://gate.oxstack.eu`). The relay carries only keys its gate admits. The host asks the gate how long its key is admitted (`/v1/endpoint/status`) at start, every 15 minutes, and soon after a device connects while it is not yet admitted. While it is admitted it makes the OX relay its home; until then it uses iroh's public relays, and it switches without restarting. A host is admitted when OX on an iPhone vouches for it with App Attest, for 30 days from the phone's last use, or when an admitted host vouches for it. An admitted host vouches with its own key (`/v1/endpoint/vouch`) for the keys its paired devices and incoming worker links connected with, the key it dials linked hosts with and the worker hosts it links to: at start, whenever one is new, and twice a day. Those last until the host's own admission ends, so the whole network around one phone in use, including a headless worker host that the phone never talks to, uses the OX relay, and stops when the phone has not vouched for 30 days. The host publishes the gate's origin in its address record from the start, so a device that pairs admits itself there for 15 minutes.
+- **The OX relay in Helsinki** (`https://relay-hel1.oxstack.eu`, gate `https://gate.oxstack.eu`). The relay carries keys the gate admits. The host makes Helsinki its home once admitted and uses iroh's public relays until then. It checks admission at startup, every 15 minutes, and soon after a device connects while admission is pending. The host can enroll its own key. It can also be admitted by an iPhone using App Attest or by an admitted host. An admitted host vouches with its key for paired devices, incoming worker links, the key it dials linked hosts with, and its linked worker hosts. Those grants end when the host's admission ends. The host publishes the gate's origin in its address record. A legacy pairing can still request 15 minutes of admission through that gate.
 - **Public relays.** iroh's public relays only. The host sends nothing to any gate.
 - **Your own relay**, below.
+
+New invitations for a host using Helsinki use `ox://`. Invitations for a host
+using public or operator-owned relays use `iroh://`. Updated OX apps accept both
+and keep existing paired host keys. An updated host using Helsinki can enroll
+its own key when remote access is enabled. A client opening an `ox://` or `oxe://` invitation enrolls its own key when
+the host advertises the OX gate.
+[Relay enrollment for OX and OXE](../relay-gate/README.md#v1enroll-for-ox-and-oxe)
 
 The chosen relay is a fallback, not the path in use. The phone's Hosts tab and Host connection page, and the Hosts list in OX Desktop, show how the device reaches each host right now and the round trip: `Direct · 4 ms`, or `Relay · OX relay in Helsinki · 38 ms` while no direct path is open.
 

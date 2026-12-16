@@ -86,6 +86,10 @@ pub fn pair_cli(paths: &Paths, args: &[String]) -> Result<(), String> {
         .iroh
         .clone()
         .ok_or("The host did not start answering on its key")?;
+    let origin = reply
+        .relay
+        .as_ref()
+        .map_or(origin.clone(), |relay| relay.share_origin(&origin));
     match request {
         PairRequest::Window => {
             reply
@@ -163,9 +167,10 @@ fn qr(text: &str) -> Result<String, String> {
 /// the QR a phone scans, the full link to paste, and the address and manual
 /// code to type. All three redeem the same invitation.
 fn invitation_output(pairing: &admin::Pairing, origin: Option<&str>) -> Result<String, String> {
-    let mut out = qr(&pairing.url)?;
+    let url = pairing.sharing_url();
+    let mut out = qr(url)?;
     out.push_str("\n\nInvitation  ");
-    out.push_str(&pairing.url);
+    out.push_str(url);
     if let Some(origin) = origin {
         out.push_str("\nAddress     ");
         out.push_str(origin);
@@ -1021,6 +1026,7 @@ mod tests {
             short_code: Some("1A2B-3C4D-5E6F".into()),
             url: format!("{ORIGIN}/#pair=secret"),
             qr_svg: String::new(),
+            share: None,
             expires_at: 0,
             grants: Grants::DEVICE,
         }

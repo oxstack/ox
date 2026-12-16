@@ -876,12 +876,25 @@ impl State {
         if self.invites.len() >= 16 {
             return Err(io::Error::other("Too many active pairing invitations"));
         }
+        let render_qr = |url: &str| -> io::Result<String> {
+            Ok(qrcode::QrCode::new(url)
+                .map_err(io::Error::other)?
+                .render::<qrcode::render::svg::Color>()
+                .min_dimensions(240, 240)
+                .build())
+        };
         let url = format!("{origin}/#pair={code}");
-        let qr_svg = qrcode::QrCode::new(&url)
-            .map_err(io::Error::other)?
-            .render::<qrcode::render::svg::Color>()
-            .min_dimensions(240, 240)
-            .build();
+        let qr_svg = render_qr(&url)?;
+        let share_origin = crate::relay::status(self.dir()).share_origin(&origin);
+        let share = if share_origin != origin {
+            let url = format!("{share_origin}/#pair={code}");
+            Some(crate::admin::PairingShare {
+                qr_svg: render_qr(&url)?,
+                url,
+            })
+        } else {
+            None
+        };
         self.invites.insert(
             digest(&code),
             Invite {
@@ -896,6 +909,7 @@ impl State {
             short_code: Some(format!("{}-{}-{}", &short[..4], &short[4..8], &short[8..])),
             url,
             qr_svg,
+            share,
             expires_at,
             grants,
         })
@@ -2494,6 +2508,65 @@ mod tests {
     }
 
     #[test]
+    fn new_invitations_use_the_scheme_for_the_selected_relay() {
+        use crate::relay::{self, Choice, Edit};
+
+        let dir = private();
+        let mut state = open(dir.path());
+        let invite = state.invite(Grants::DEVICE).unwrap();
+        #[derive(serde::Deserialize)]
+        struct PreviousPairing {
+            url: String,
+            qr_svg: String,
+        }
+        let previous =
+            serde_json::from_value::<PreviousPairing>(serde_json::to_value(&invite).unwrap())
+                .unwrap();
+        assert!(previous.url.starts_with("iroh://"));
+        assert!(previous.qr_svg.contains("<svg"));
+        assert!(invite.sharing_url().starts_with("ox://"));
+        let legacy = crate::phone_link::parse_invitation(&previous.url, "").unwrap();
+        let branded = crate::phone_link::parse_invitation(invite.sharing_url(), "").unwrap();
+        assert_eq!(legacy.origin, address());
+        assert_eq!(legacy.origin, branded.origin);
+        assert_eq!(legacy.code, branded.code);
+
+        relay::apply(
+            dir.path(),
+            Edit::Use {
+                choice: Choice::Public,
+            },
+        )
+        .unwrap();
+        let invite = state.invite(Grants::DEVICE).unwrap();
+        assert!(invite.share.is_none());
+        assert!(invite.sharing_url().starts_with("iroh://"));
+        assert_eq!(
+            crate::phone_link::parse_invitation(invite.sharing_url(), "")
+                .unwrap()
+                .origin,
+            address(),
+        );
+
+        relay::apply(
+            dir.path(),
+            Edit::Set {
+                url: "https://relay.example.com".to_owned(),
+                gate: "https://gate.example.com".to_owned(),
+                token: "fixture-operator-token".to_owned(),
+            },
+        )
+        .unwrap();
+        assert!(
+            state
+                .invite(Grants::DEVICE)
+                .unwrap()
+                .sharing_url()
+                .starts_with("iroh://")
+        );
+    }
+
+    #[test]
     fn identity_one_time_challenges_and_device_recovery() {
         let dir = private();
         let mut s = open(dir.path());
@@ -3203,7 +3276,10 @@ mod tests {
         state.set_iroh(Some(address())).unwrap();
 
         let invite = state.invite(Grants::DEVICE).unwrap();
-        assert_eq!(invite.url.split_once("/#pair=").unwrap().0, address());
+        assert_eq!(
+            crate::pairing::iroh_origin(invite.url.split_once("/#pair=").unwrap().0),
+            Some(address())
+        );
         let code = invite.short_code.unwrap();
         let phone = state
             .pair(

@@ -3,7 +3,12 @@
 A Cloudflare Worker that tells the OX iroh relay which endpoint ids to admit.
 `iroh-relay` asks it about every endpoint that connects, after checking that
 the client owns the key. The source is public, so the gate relies on no secret
-shipped in a client. An id is admitted in one of four ways:
+shipped in a client. An id is admitted in one of five ways.
+
+- OX and OXE can explicitly enroll their own Iroh endpoint keys for 30 days,
+  without a phone. This keeps routine use of Iroh's public relays separate from
+  traffic that opts in to Helsinki. Enrollment is public to clients that make
+  this request and prove they own the endpoint key.
 
 - A phone proves with [Apple App Attest](https://developer.apple.com/documentation/devicecheck/validating-apps-that-connect-to-your-server)
   that it runs the signed OX app, then vouches for endpoint ids: its own and
@@ -62,6 +67,32 @@ minutes either side of the gate's clock. The id is admitted until 15 minutes
 from now; a longer admission it already has is kept. The answer is
 `{ "status": "admitted", "admittedUntil": <ms> }`.
 
+### `/v1/enroll` for OX and OXE
+
+```json
+{ "app": "oxe", "endpointId": "<hex>", "issuedAt": 1800000000000, "signature": "<base64url>" }
+```
+
+Use `app` equal to `ox` or `oxe`. Sign the UTF-8 bytes
+`ox-relay-gate/enroll/1\n<app>\n<endpointId>\n<issuedAt>` with the corresponding
+Iroh endpoint key and encode the signature as unpadded base64url. The timestamp
+may be five minutes either side of the gate's clock. The request admits only
+the signing key, until 30 days from `issuedAt`. Retrying the same request
+keeps the same expiry. An enrolled endpoint can use the existing endpoint
+vouch route for peers. Standard clients that merely connect to the relay
+still need a grant.
+
+An OXE service should keep its endpoint key across restarts, call this route
+before using Helsinki and renew before the grant expires. It needs no operator
+token or native OX app. OX hosts configured to use Helsinki enroll when remote
+access by host key is enabled. Updated OX apps redeeming a branded invitation
+enroll when the host advertises the OX gate. Older clients and gates continue
+to use the existing pairing route.
+
+Deploy the relay gate from `main` using the manual **Relay gate** workflow
+before testing production enrollment. The existing relay binary and hook
+configuration already support this gate response.
+
 ### `/v1/operator/vouch`: the operator admits endpoint ids
 
 ```json
@@ -101,7 +132,8 @@ so only the key's owner learns its admission. The answer is
 `{ "status": "admitted", "admittedUntil": <ms>, "source": "<source>" }` or
 `{ "status": "not_admitted", "admittedUntil": null }`. `source` is where the
 admission that lasts longest came from: `phone`, `operator`, `endpoint` or
-`pairing`. An OX host asks this to decide whether to use the relay and
+`pairing`. Self-enrollment is reported as `endpoint` with an additional
+`"enrolled": true` field. An OX host asks this to decide whether to use the relay and
 whether it may vouch.
 
 ### `/v1/attest/challenge`

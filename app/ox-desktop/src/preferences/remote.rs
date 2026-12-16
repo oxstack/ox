@@ -182,6 +182,7 @@ impl Remote {
                             s.own_relay = None;
                         }
                         if let Some(pair) = &mut r.access.host.pairing {
+                            pair.prefer_sharing_link();
                             if let Some((_, target)) = &s.session {
                                 match ox_host_web::phone_link::invitation_link(&pair.url, target) {
                                     Ok((url, svg)) => {

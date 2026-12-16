@@ -356,7 +356,7 @@ pub(crate) fn enroll_window(
     let rt = client::runtime()?;
     let credential = rt.block_on(client::register_window(origin, label, worker_source))?;
     finish(
-        origin.to_owned(),
+        credential.origin().to_owned(),
         credential,
         registry,
         background,

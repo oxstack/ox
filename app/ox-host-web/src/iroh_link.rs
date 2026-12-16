@@ -58,6 +58,7 @@ const DIRECT_PATH: Duration = Duration::from_secs(5);
 const WAKE_CHECK: Duration = Duration::from_secs(2);
 const WAKE_GAP: Duration = Duration::from_secs(4);
 
+use crate::pairing::RelayBrand;
 pub use crate::pairing::{IROH_SCHEME as SCHEME, iroh_origin as origin};
 
 pub fn is_origin(input: &str) -> bool {
@@ -457,7 +458,7 @@ pub(crate) fn pairing_request(key: &iroh::SecretKey, issued_at: i64) -> serde_js
 /// minutes, so it can reach a host whose relay admits only known keys. Done
 /// during first pairing and when a paired host is slow to connect. Returns
 /// whether the gate admitted it.
-async fn admit_self(endpoint: &Endpoint, host: EndpointId) -> bool {
+async fn admit_self(endpoint: &Endpoint, host: EndpointId, brand: Option<RelayBrand>) -> bool {
     use futures_util::StreamExt as _;
     let Ok(lookup) = endpoint.address_lookup() else {
         return false;
@@ -489,12 +490,14 @@ async fn admit_self(endpoint: &Endpoint, host: EndpointId) -> bool {
     // Admission is for our endpoint at this gate. Several remote hosts can
     // discover the same gate simultaneously when a laptop wakes.
     type Gate = std::sync::Arc<tokio::sync::Mutex<Admission>>;
-    static GATES: std::sync::LazyLock<Mutex<HashMap<String, Gate>>> =
+    type AdmissionKey = (String, Option<RelayBrand>);
+    static GATES: std::sync::LazyLock<Mutex<HashMap<AdmissionKey, Gate>>> =
         std::sync::LazyLock::new(Default::default);
+    let brand = brand.filter(|_| gate == crate::relay::OX_GATE);
     let slot = GATES
         .lock()
         .unwrap()
-        .entry(gate.clone())
+        .entry((gate.clone(), brand))
         .or_default()
         .clone();
     let started = Instant::now();
@@ -502,7 +505,11 @@ async fn admit_self(endpoint: &Endpoint, host: EndpointId) -> bool {
     if let Some(retry_dial) = admission.cached(started) {
         return retry_dial;
     }
-    let admitted = request_admission(endpoint, &gate).await;
+    let enrolled = match brand {
+        Some(brand) => enroll(endpoint.secret_key(), brand).await,
+        None => false,
+    };
+    let admitted = enrolled || request_admission(endpoint, &gate).await;
     admission.last = Some((Instant::now(), admitted));
     admitted
 }
@@ -527,13 +534,9 @@ impl Admission {
     }
 }
 
-async fn request_admission(endpoint: &Endpoint, gate: &str) -> bool {
+fn admission_http() -> Option<&'static reqwest::Client> {
     static ADMISSION_HTTP: OnceLock<Option<reqwest::Client>> = OnceLock::new();
-    let issued_at = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as i64;
-    let Some(http) = ADMISSION_HTTP
+    ADMISSION_HTTP
         .get_or_init(|| {
             reqwest::Client::builder()
                 .https_only(true)
@@ -543,11 +546,45 @@ async fn request_admission(endpoint: &Endpoint, gate: &str) -> bool {
                 .ok()
         })
         .as_ref()
-    else {
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+
+fn enrollment_request(
+    key: &iroh::SecretKey,
+    brand: RelayBrand,
+    issued_at: i64,
+) -> serde_json::Value {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+    let id = key.public().to_string();
+    let app = brand.name();
+    let message = format!("ox-relay-gate/enroll/1\n{app}\n{id}\n{issued_at}");
+    let signature = B64.encode(key.sign(message.as_bytes()).to_bytes());
+    serde_json::json!({"app": app, "endpointId": id, "issuedAt": issued_at, "signature": signature})
+}
+
+pub(crate) async fn enroll(key: &iroh::SecretKey, brand: RelayBrand) -> bool {
+    let Some(http) = admission_http() else {
+        return false;
+    };
+    http.post(format!("{}/v1/enroll", crate::relay::OX_GATE))
+        .json(&enrollment_request(key, brand, now_ms()))
+        .send()
+        .await
+        .is_ok_and(|answer| answer.status().is_success())
+}
+
+async fn request_admission(endpoint: &Endpoint, gate: &str) -> bool {
+    let Some(http) = admission_http() else {
         return false;
     };
     http.post(format!("{gate}/v1/pairing"))
-        .json(&pairing_request(endpoint.secret_key(), issued_at))
+        .json(&pairing_request(endpoint.secret_key(), now_ms()))
         .send()
         .await
         .is_ok_and(|answer| answer.status().is_success())
@@ -824,7 +861,11 @@ where
     }
 }
 
-async fn connect(id: EndpointId, first_contact: bool) -> io::Result<Connection> {
+async fn connect(
+    id: EndpointId,
+    first_contact: bool,
+    brand: Option<RelayBrand>,
+) -> io::Result<Connection> {
     let endpoint = endpoint().await?;
     // Driven on the client runtime: when the caller gives up first, a
     // connection made after a self-admission is still kept for its next try.
@@ -847,7 +888,7 @@ async fn connect(id: EndpointId, first_contact: bool) -> io::Result<Connection> 
                 tokio::time::sleep(ADMISSION_DELAY).await;
             }
             // Once started, finish the admission even if a direct path wins.
-            tokio::spawn(admit_self(endpoint, id))
+            tokio::spawn(admit_self(endpoint, id, brand))
                 .await
                 .unwrap_or(false)
         };
@@ -899,7 +940,7 @@ pub(crate) fn forget(origin: &str, connection: usize) {
 
 /// Open one stream to the host, reusing the live connection when there is one.
 pub(crate) async fn open(origin: &str) -> io::Result<Stream> {
-    open_for(origin, false).await
+    open_for(origin, false, None).await
 }
 
 /// Tests: make every request to this host pay `delay` once, as a round trip
@@ -921,7 +962,11 @@ fn test_delay(origin: &str) -> Option<Duration> {
 }
 
 /// `first_contact` is a pairing: this device is new to the host and its relay.
-async fn open_for(origin: &str, first_contact: bool) -> io::Result<Stream> {
+async fn open_for(
+    origin: &str,
+    first_contact: bool,
+    brand: Option<RelayBrand>,
+) -> io::Result<Stream> {
     #[cfg(test)]
     if let Some(delay) = test_delay(origin) {
         tokio::time::sleep(delay).await;
@@ -933,7 +978,7 @@ async fn open_for(origin: &str, first_contact: bool) -> io::Result<Stream> {
             Err(_) => evict(id, connection.stable_id()),
         }
     }
-    let connection = connect(id, first_contact).await?;
+    let connection = connect(id, first_contact, brand).await?;
     let (send, recv) = connection.open_bi().await.map_err(unreachable)?;
     Ok(Stream::on(&connection, send, recv))
 }
@@ -1008,9 +1053,17 @@ pub(crate) async fn post(
 ) -> io::Result<Answer> {
     // Asking to pair: by invitation, or in a host's pairing window.
     let first_contact = matches!(path, "pair" | "pair/window");
+    let brand = RelayBrand::from_address(origin).filter(|_| first_contact);
+    let canonical;
+    let origin = if brand.is_some() {
+        canonical = self::origin(origin).ok_or_else(|| io::Error::other("Invalid OX host key"))?;
+        canonical.as_str()
+    } else {
+        origin
+    };
     let used = std::sync::atomic::AtomicUsize::new(0);
     let exchange = async {
-        let stream = open_for(origin, first_contact).await?;
+        let stream = open_for(origin, first_contact, brand).await?;
         used.store(stream.connection(), std::sync::atomic::Ordering::Relaxed);
         let (mut sender, connection) =
             hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
@@ -1550,6 +1603,31 @@ mod tests {
         key.public()
             .verify(message.as_bytes(), &iroh::Signature::from_bytes(&signature))
             .unwrap();
+    }
+
+    #[test]
+    fn a_branded_enrollment_signs_the_app_and_endpoint_key() {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+
+        let key = iroh::SecretKey::from_bytes(&[9; 32]);
+        let timestamp = 1_800_000_000_000;
+        for brand in [RelayBrand::Ox, RelayBrand::Oxe] {
+            let body = enrollment_request(&key, brand, timestamp);
+            let id = key.public().to_string();
+            let app = brand.name();
+            assert_eq!(body["endpointId"], id.as_str());
+            assert_eq!(body["issuedAt"], timestamp);
+            assert_eq!(body["app"], app);
+            let signature: [u8; 64] = B64
+                .decode(body["signature"].as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap();
+            let text = format!("ox-relay-gate/enroll/1\n{app}\n{id}\n{timestamp}");
+            key.public()
+                .verify(text.as_bytes(), &iroh::Signature::from_bytes(&signature))
+                .unwrap();
+        }
     }
 
     #[test]

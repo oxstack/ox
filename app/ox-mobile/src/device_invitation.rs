@@ -33,7 +33,13 @@ impl Owner {
 pub(crate) struct Reply {
     short_code: String,
     url: String,
+    share: Option<Share>,
     expires_at: u64,
+}
+
+#[derive(Deserialize)]
+struct Share {
+    url: String,
 }
 
 pub(crate) struct PairingCode {
@@ -54,8 +60,14 @@ impl PairingCode {
         {
             return None;
         }
-        // A host addressed by its key has no port to complete.
-        let address = origin.to_owned();
+        let address = reply
+            .share
+            .and_then(|share| {
+                let (address, _) = share.url.split_once('#')?;
+                let invitation = Invitation::parse(&share.url, "").ok()?;
+                (invitation.origin == origin).then(|| address.trim_end_matches('/').to_owned())
+            })
+            .unwrap_or_else(|| origin.to_owned());
         if Invitation::parse(&address, &reply.short_code).ok()?.origin != origin {
             return None;
         }
@@ -276,6 +288,28 @@ mod tests {
             Invitation::parse(&code.address, &code.code).unwrap().origin,
             ONE
         );
+    }
+
+    #[test]
+    fn an_updated_phone_presents_the_branded_address_for_the_same_host() {
+        let mut reply = fixture(ONE);
+        let preferred = ONE.replacen("iroh://", "ox://", 1);
+        reply.share = Some(Share {
+            url: reply.url.replacen("iroh://", "ox://", 1),
+        });
+        let code = PairingCode::from_reply(reply, ONE, wall_clock(1_100), Instant::now()).unwrap();
+        assert_eq!(code.address, preferred);
+        assert_eq!(
+            Invitation::parse(&code.address, &code.code).unwrap().origin,
+            ONE
+        );
+
+        let mut wrong = fixture(ONE);
+        wrong.share = Some(Share {
+            url: fixture(OTHER).url.replacen("iroh://", "ox://", 1),
+        });
+        let code = PairingCode::from_reply(wrong, ONE, wall_clock(1_100), Instant::now()).unwrap();
+        assert_eq!(code.address, ONE);
     }
 
     #[test]

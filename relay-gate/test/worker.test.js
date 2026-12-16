@@ -372,7 +372,13 @@ async function host() {
     issuedAt,
     signature: await sign(`${context}\n${endpointId}\n${issuedAt}`),
   });
-  return { endpointId, request, endpointVouch, status };
+  const enroll = async (app, issuedAt = NOW) => ({
+    app,
+    endpointId,
+    issuedAt,
+    signature: await sign(`ox-relay-gate/enroll/1\n${app}\n${endpointId}\n${issuedAt}`),
+  });
+  return { endpointId, request, endpointVouch, status, enroll };
 }
 
 // ---------------------------------------------------------------------------
@@ -385,7 +391,7 @@ test('an unknown path is not found and only POST is allowed', async () => {
     assert.equal(response.status, 404, path);
     assert.deepEqual(await response.json(), { status: 'not_found' });
   }
-  for (const path of ['/v1/admit', '/v1/pairing', '/v1/attest/challenge', '/v1/attest/register', '/v1/vouch', '/v1/operator/vouch', '/v1/endpoint/vouch', '/v1/endpoint/status']) {
+  for (const path of ['/v1/admit', '/v1/pairing', '/v1/enroll', '/v1/attest/challenge', '/v1/attest/register', '/v1/vouch', '/v1/operator/vouch', '/v1/endpoint/vouch', '/v1/endpoint/status']) {
     const response = await send(new Request(`https://gate.example${path}`));
     assert.equal(response.status, 405, path);
     assert.equal(response.headers.get('allow'), 'POST');
@@ -493,6 +499,36 @@ test('a host that signs with its endpoint key is admitted for 15 minutes', async
   assert.deepEqual(await admits(machine.endpointId), TRUE);
   clock.now = NOW + 15 * MINUTE;
   assert.deepEqual(await admits(machine.endpointId), FALSE);
+});
+
+test('OX and OXE enroll their own keys while ordinary Iroh stays out', async () => {
+  const { post, admits, clock } = world();
+  const generic = await host();
+  assert.equal((await post('/v1/enroll', await generic.enroll('iroh'))).status, 400);
+  assert.deepEqual(await admits(generic.endpointId), FALSE);
+
+  for (const app of ['ox', 'oxe']) {
+    const machine = await host();
+    const request = await machine.enroll(app);
+    assert.equal((await post('/v1/enroll', { ...request, endpointId: generic.endpointId })).status, 401);
+    assert.equal((await post('/v1/enroll', { ...await machine.request(), app })).status, 401);
+    assert.deepEqual(await admits(machine.endpointId), FALSE);
+    const expected = { status: 200, body: { status: 'admitted', admittedUntil: NOW + 30 * DAY } };
+    assert.deepEqual(await post('/v1/enroll', request), expected);
+    assert.deepEqual((await post('/v1/endpoint/status', await machine.status())).body, {
+      status: 'admitted', admittedUntil: NOW + 30 * DAY, source: 'endpoint', enrolled: true,
+    });
+    clock.now = NOW + MINUTE;
+    assert.deepEqual(await post('/v1/enroll', request), expected);
+    const peer = await host();
+    assert.equal((await post('/v1/endpoint/vouch', await machine.endpointVouch([peer.endpointId]))).status, 200);
+    assert.deepEqual(await admits(peer.endpointId), TRUE);
+    assert.deepEqual(await admits(generic.endpointId), FALSE);
+    clock.now = NOW + 30 * DAY;
+    assert.deepEqual(await admits(machine.endpointId), FALSE);
+    assert.deepEqual(await admits(peer.endpointId), FALSE);
+    clock.now = NOW;
+  }
 });
 
 test('a pairing request is good for five minutes either side of its time', async () => {

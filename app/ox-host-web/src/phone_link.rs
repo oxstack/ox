@@ -77,7 +77,7 @@ pub fn parse_invitation(address: &str, manual: &str) -> io::Result<Invitation> {
     };
     let target = fragment.and_then(|fragment| fragment.1);
     let origin = crate::pairing::iroh_origin(address)
-        .ok_or_else(|| io::Error::other("Enter the iroh:// address printed by ox host pair."))?;
+        .ok_or_else(|| io::Error::other("Enter the address printed by ox host pair."))?;
     Ok(Invitation {
         origin,
         code,

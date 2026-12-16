@@ -97,9 +97,8 @@ fn execute(app: &App, device: &str, action: KeyAction) -> Result<Value, &'static
             json!({"hosts":hosts.iter().filter(|h| !own(&h.origin)).map(description).collect::<Vec<_>>()}),
         ),
         KeyAction::PairKeyDestination { address, code } => {
-            let invite = Invitation::parse(&address, &code).map_err(
-                |_| "Paste a destination invitation, or its iroh:// address and pairing code.",
-            )?;
+            let invite = Invitation::parse(&address, &code)
+                .map_err(|_| "Paste a destination invitation, or its address and pairing code.")?;
             if own(&invite.origin) {
                 return Err("Choose a different host.");
             }
