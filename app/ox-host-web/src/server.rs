@@ -1765,7 +1765,10 @@ mod tests {
             .invite(crate::admin::Grants::DEVICE)
             .unwrap();
         assert!(
-            invite.url.starts_with(&format!("{origin}/#pair=")),
+            invite.url.starts_with(&format!(
+                "{}/#pair=",
+                crate::pairing::branded_origin(&origin)
+            )),
             "{}",
             invite.url
         );

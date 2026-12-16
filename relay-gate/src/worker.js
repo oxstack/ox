@@ -2,8 +2,9 @@
 //
 // `iroh-relay` asks `/v1/admit` about every endpoint that connects, after it
 // has checked that the client owns the key. An id is admitted while it has an
-// unexpired admission. There are two ways to get one:
+// unexpired admission.
 //
+// - OX and OXE can enroll their own endpoint keys for 30 days.
 // - A phone proves with Apple App Attest that it runs the signed OX app, then
 //   vouches for endpoint ids: its own and its hosts'. Those last 30 days.
 // - A host that opens a pairing signs a request with its endpoint key and is
@@ -49,6 +50,7 @@ const DELETE_BATCH = 128;
 const MAX_BODY_BYTES = 16 * 1024;
 const MAX_APP_IDS = 8;
 
+const ENROLLMENT_CONTEXT = 'ox-relay-gate/enroll/1';
 const PAIRING_CONTEXT = 'ox-relay-gate/pairing/1';
 const VOUCH_CONTEXT = 'ox-relay-gate/vouch/1';
 const ENDPOINT_VOUCH_CONTEXT = 'ox-relay-gate/endpoint-vouch/1';
@@ -58,9 +60,10 @@ const STATUS_CONTEXT = 'ox-relay-gate/status/1';
  * Where an admission came from. `pairing` alone never lets an endpoint vouch;
  * the others do, until they end.
  */
-const SOURCES = ['phone', 'operator', 'endpoint', 'pairing'];
-const VOUCHING_SOURCES = ['phone', 'operator', 'endpoint'];
+const SOURCES = ['phone', 'operator', 'endpoint', 'enrollment', 'pairing'];
+const VOUCHING_SOURCES = ['phone', 'operator', 'endpoint', 'enrollment'];
 
+const ENROLLMENT_FIELDS = new Set(['app', 'endpointId', 'issuedAt', 'signature']);
 const PAIRING_FIELDS = new Set(['endpointId', 'issuedAt', 'signature']);
 const REGISTER_FIELDS = new Set(['platform', 'keyId', 'attestation', 'challenge']);
 const VOUCH_FIELDS = new Set(['platform', 'keyId', 'assertion', 'challenge', 'endpointIds']);
@@ -113,6 +116,7 @@ export const APPLE_APP_ATTESTATION_ROOT_CA =
 const ROUTES = new Map([
   ['/v1/admit', admit],
   ['/v1/pairing', pairing],
+  ['/v1/enroll', enroll],
   ['/v1/attest/challenge', challenge],
   ['/v1/attest/register', register],
   ['/v1/vouch', vouch],
@@ -188,6 +192,23 @@ async function pairing(request, env, { now, gate }) {
   const result = await gate('pair', { endpointId });
   if (result.status === 'rate_limited') return reply(429, 'rate_limited');
   if (result.status === 'busy') return reply(503, 'busy');
+  return reply(200, 'admitted', { admittedUntil: result.admittedUntil });
+}
+
+/** An endpoint explicitly opts in to this relay from OX or OXE. */
+async function enroll(request, env, { now, gate }) {
+  if (!(await withinRateLimit(request, env))) return reply(429, 'rate_limited');
+  const input = await readBody(request);
+  if (!hasOnly(input, ENROLLMENT_FIELDS)) return reply(400, 'invalid_request');
+  const { app, endpointId, issuedAt, signature } = input;
+  if ((app !== 'ox' && app !== 'oxe') || !validSigned(endpointId, issuedAt, signature)) {
+    return reply(400, 'invalid_request');
+  }
+  if (Math.abs(now() - issuedAt) > PAIRING_SKEW_MS) return reply(422, 'expired');
+  const message = `${ENROLLMENT_CONTEXT}\n${app}\n${endpointId}\n${issuedAt}`;
+  if (!(await signedBy(endpointId, signature, message))) return reply(401, 'unauthorized');
+
+  const result = await gate('enroll', { endpointId, issuedAt });
   return reply(200, 'admitted', { admittedUntil: result.admittedUntil });
 }
 
@@ -333,7 +354,8 @@ async function endpointStatus(request, env, { now, gate }) {
   }
   const result = await gate('status', { endpointId });
   if (result.admittedUntil === null) return reply(200, 'not_admitted', { admittedUntil: null });
-  return reply(200, 'admitted', { admittedUntil: result.admittedUntil, source: result.source });
+  const { admittedUntil, source, enrolled } = result;
+  return reply(200, 'admitted', { admittedUntil, source, ...(enrolled === true ? { enrolled } : {}) });
 }
 
 function validSigned(endpointId, issuedAt, signature) {
@@ -843,6 +865,7 @@ export class RelayGate {
     this.operations = new Map([
       ['admitted', (input) => this.admitted(input)],
       ['pair', (input) => this.pair(input)],
+      ['enroll', (input) => this.enroll(input)],
       ['challenge', (input) => this.challenge(input)],
       ['key', (input) => this.key(input)],
       ['register', (input) => this.register(input)],
@@ -876,6 +899,10 @@ export class RelayGate {
     const record = await this.admission(endpointId);
     const best = record && strongest(record.grants, now, SOURCES);
     if (!best) return { admittedUntil: null };
+    // Older hosts can use and pass along a grant reported as an endpoint grant.
+    if (best.source === 'enrollment') {
+      return { admittedUntil: best.until, source: 'endpoint', enrolled: true };
+    }
     return { admittedUntil: best.until, source: best.source };
   }
 
@@ -897,6 +924,12 @@ export class RelayGate {
     const admittedUntil = await this.extend(endpointId, 'pairing', now + ADMIT_PAIRING_MS, now);
     await this.scheduleSweep(now);
     return { status: 'admitted', admittedUntil };
+  }
+
+  async enroll({ endpointId, issuedAt }) {
+    const now = this.now();
+    // Retrying the same signed request keeps the original expiry.
+    return this.admitVouched([endpointId], 'enrollment', issuedAt + ADMIT_VOUCH_MS, now);
   }
 
   async challenge({ challenge: value }) {

@@ -61,13 +61,7 @@ impl Hosts {
             worker_address: field("", "Host invitation or host URL", false, w, cx),
             worker_code: field("", "Code (for a host URL)", true, w, cx),
             profile_fields: None,
-            address: field(
-                "",
-                "Invitation link, or the host's iroh:// address",
-                false,
-                w,
-                cx,
-            ),
+            address: field("", "Invitation link, or the host’s address", false, w, cx),
             link_workers: true,
             _directory: cx.observe_global::<HostDirectory>(|s, cx| {
                 // Names the hosts report on connect replace the saved ones.

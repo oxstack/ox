@@ -96,10 +96,49 @@ pub enum Role {
 
 pub const IROH_SCHEME: &str = "iroh://";
 
-/// Accepts and normalizes exactly `iroh://<64 lowercase hex characters>`: a
-/// host addressed by its public key.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum RelayBrand {
+    Ox,
+    Oxe,
+}
+
+impl RelayBrand {
+    pub(crate) fn from_address(address: &str) -> Option<Self> {
+        [Self::Ox, Self::Oxe]
+            .into_iter()
+            .find(|brand| address.starts_with(brand.scheme()))
+    }
+
+    fn scheme(self) -> &'static str {
+        match self {
+            Self::Ox => "ox://",
+            Self::Oxe => "oxe://",
+        }
+    }
+
+    #[cfg(feature = "client")]
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Ox => "ox",
+            Self::Oxe => "oxe",
+        }
+    }
+
+    pub(crate) fn share_origin(self, origin: &str) -> String {
+        origin.replacen(IROH_SCHEME, self.scheme(), 1)
+    }
+}
+
+pub(crate) fn branded_origin(origin: &str) -> String {
+    RelayBrand::Ox.share_origin(origin)
+}
+
+/// Normalize either sharing scheme to the stored origin for this host key.
 pub fn iroh_origin(input: &str) -> Option<String> {
-    let key = input.trim_end_matches('/').strip_prefix(IROH_SCHEME)?;
+    let input = input.trim_end_matches('/');
+    let key = input
+        .strip_prefix(IROH_SCHEME)
+        .or_else(|| input.strip_prefix(RelayBrand::from_address(input)?.scheme()))?;
     (key.len() == 64
         && key
             .bytes()
@@ -165,8 +204,13 @@ pub(crate) fn normalize_code(input: &str) -> io::Result<String> {
 /// The address to ask for a pairing window: a host's key.
 #[cfg(feature = "client")]
 pub(crate) fn window_origin(address: &str) -> io::Result<String> {
-    iroh_origin(address.trim().trim_end_matches('/'))
-        .ok_or_else(|| io::Error::other("Enter the iroh:// address printed by ox host pair."))
+    let address = address.trim();
+    let origin = iroh_origin(address)
+        .ok_or_else(|| io::Error::other("Enter the address printed by ox host pair."))?;
+    Ok(match RelayBrand::from_address(address) {
+        Some(brand) => brand.share_origin(&origin),
+        None => origin,
+    })
 }
 
 /// A link that opens one conversation on a host the device is paired with.

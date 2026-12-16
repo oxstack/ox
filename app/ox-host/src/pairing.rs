@@ -86,6 +86,10 @@ pub fn pair_cli(paths: &Paths, args: &[String]) -> Result<(), String> {
         .iroh
         .clone()
         .ok_or("The host did not start answering on its key")?;
+    let origin = reply
+        .relay
+        .as_ref()
+        .map_or(origin.clone(), |relay| relay.share_origin(&origin));
     match request {
         PairRequest::Window => {
             reply

@@ -876,7 +876,8 @@ impl State {
         if self.invites.len() >= 16 {
             return Err(io::Error::other("Too many active pairing invitations"));
         }
-        let url = format!("{origin}/#pair={code}");
+        let share_origin = crate::relay::status(self.dir()).share_origin(&origin);
+        let url = format!("{share_origin}/#pair={code}");
         let qr_svg = qrcode::QrCode::new(&url)
             .map_err(io::Error::other)?
             .render::<qrcode::render::svg::Color>()
@@ -2494,12 +2495,64 @@ mod tests {
     }
 
     #[test]
+    fn new_invitations_use_the_scheme_for_the_selected_relay() {
+        use crate::relay::{self, Choice, Edit};
+
+        let dir = private();
+        let mut state = open(dir.path());
+        let link = state.invite(Grants::DEVICE).unwrap().url;
+        assert!(link.starts_with("ox://"));
+        assert_eq!(
+            crate::phone_link::parse_invitation(&link, "")
+                .unwrap()
+                .origin,
+            address(),
+        );
+
+        relay::apply(
+            dir.path(),
+            Edit::Use {
+                choice: Choice::Public,
+            },
+        )
+        .unwrap();
+        let link = state.invite(Grants::DEVICE).unwrap().url;
+        assert!(link.starts_with("iroh://"));
+        assert_eq!(
+            crate::phone_link::parse_invitation(&link, "")
+                .unwrap()
+                .origin,
+            address(),
+        );
+
+        relay::apply(
+            dir.path(),
+            Edit::Set {
+                url: "https://relay.example.com".to_owned(),
+                gate: "https://gate.example.com".to_owned(),
+                token: "fixture-operator-token".to_owned(),
+            },
+        )
+        .unwrap();
+        assert!(
+            state
+                .invite(Grants::DEVICE)
+                .unwrap()
+                .url
+                .starts_with("iroh://")
+        );
+    }
+
+    #[test]
     fn identity_one_time_challenges_and_device_recovery() {
         let dir = private();
         let mut s = open(dir.path());
         let invite = s.invite(Grants::DEVICE).unwrap();
         assert!(invite.qr_svg.contains("<svg"));
-        assert!(invite.url.starts_with(&format!("{}/#pair=", address())));
+        assert!(invite.url.starts_with(&format!(
+            "{}/#pair=",
+            crate::pairing::branded_origin(&address())
+        )));
         let code = long_code(&invite);
         let (key, public) = device_key();
         let (other, _) = device_key();
@@ -3203,7 +3256,10 @@ mod tests {
         state.set_iroh(Some(address())).unwrap();
 
         let invite = state.invite(Grants::DEVICE).unwrap();
-        assert_eq!(invite.url.split_once("/#pair=").unwrap().0, address());
+        assert_eq!(
+            crate::pairing::iroh_origin(invite.url.split_once("/#pair=").unwrap().0),
+            Some(address())
+        );
         let code = invite.short_code.unwrap();
         let phone = state
             .pair(

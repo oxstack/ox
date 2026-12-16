@@ -432,7 +432,7 @@ fn pairing_window(
             div()
                 .text_sm()
                 .text_color(rgb(p.muted))
-                .child("Open a five-minute pairing window for another device. That device enters this host's iroh:// address, and you accept its request here."),
+                .child("Open a five-minute pairing window for another device. That device enters this host's address, and you accept its request here."),
         );
     }
     let action_button = if open {

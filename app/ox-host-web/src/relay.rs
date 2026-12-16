@@ -81,6 +81,8 @@ pub enum Source {
     Operator,
     /// Another admitted OX host vouched with its key.
     Endpoint,
+    /// OX or OXE enrolled its own key.
+    Enrollment,
     /// A pairing admitted the key for a few minutes. It cannot vouch.
     Pairing,
     #[serde(other)]
@@ -90,7 +92,10 @@ pub enum Source {
 impl Source {
     /// Whether a key admitted this way may vouch for others.
     pub fn may_vouch(self) -> bool {
-        matches!(self, Source::Phone | Source::Operator | Source::Endpoint)
+        matches!(
+            self,
+            Source::Phone | Source::Operator | Source::Endpoint | Source::Enrollment
+        )
     }
 
     fn by(self) -> &'static str {
@@ -98,6 +103,7 @@ impl Source {
             Source::Phone => "by your phone",
             Source::Operator => "by the relay operator",
             Source::Endpoint => "by another OX host",
+            Source::Enrollment => "by OX or OXE enrollment",
             Source::Pairing => "for a pairing",
             Source::Other => "",
         }
@@ -172,6 +178,15 @@ fn day(secs: i64) -> String {
 }
 
 impl Status {
+    /// Format an address for a new pairing according to the host's relay choice.
+    pub fn share_origin(&self, origin: &str) -> String {
+        if self.chosen() == Choice::Ox {
+            crate::pairing::branded_origin(origin)
+        } else {
+            origin.to_owned()
+        }
+    }
+
     /// The choice, also from a host that only knew its own relay.
     pub fn chosen(&self) -> Choice {
         match (self.choice, &self.url) {
@@ -335,6 +350,8 @@ mod host {
     const RETRY_OWN: Duration = Duration::from_secs(15 * 60);
     /// The OX relay is used only while the admission lasts at least this long.
     const MARGIN: i64 = 120;
+    /// Renew an opted-in host before its existing admission expires.
+    const ENROLL_MARGIN: i64 = 24 * 3600;
     const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
     const ENDPOINT_VOUCH_CONTEXT: &str = "ox-relay-gate/endpoint-vouch/1";
     const STATUS_CONTEXT: &str = "ox-relay-gate/status/1";
@@ -627,15 +644,18 @@ mod host {
             admitted_until: Option<i64>,
             #[serde(default)]
             source: Option<Source>,
+            #[serde(default)]
+            enrolled: bool,
         }
         // `null` is an answer; a missing field is not.
         body.get("admittedUntil")?;
         let answer: Answer = serde_json::from_value(body.clone()).ok()?;
-        Some(
-            answer
-                .admitted_until
-                .map(|ms| (ms / 1000, answer.source.unwrap_or(Source::Other))),
-        )
+        let source = if answer.enrolled {
+            Source::Enrollment
+        } else {
+            answer.source.unwrap_or(Source::Other)
+        };
+        Some(answer.admitted_until.map(|ms| (ms / 1000, source)))
     }
 
     /// Every endpoint key this host vouches for: its own listener key, the
@@ -777,9 +797,10 @@ mod host {
     /// Ask, vouch and keep [`Status`] for the chosen relay: nothing for the
     /// public relays; the operator path for your own relay; for the OX relay,
     /// ask the gate how long this host is admitted every 15 minutes and soon
-    /// after a peer connects while it may not vouch yet, and while a phone,
-    /// the operator or another host vouched for it, vouch for its peers at
-    /// start, whenever one is new and twice a day.
+    /// after a peer connects while it may not vouch yet. An enabled host
+    /// enrolls its own key when it has no admission or nears expiry. A host
+    /// that may vouch does so for its peers at start, when one is new, and
+    /// twice a day.
     pub(crate) async fn watch(app: App) {
         // Tests stay on the machine and ask no gate.
         if crate::iroh_link::stays_local() {
@@ -857,23 +878,37 @@ mod host {
                     }
                 }
                 Setting::Ox => {
-                    let key = app
-                        .state
-                        .lock()
-                        .unwrap()
-                        .iroh_key()
-                        .map(|key| SecretKey::from_bytes(&key));
+                    let key = {
+                        let state = app.state.lock().unwrap();
+                        if state.iroh_enabled() {
+                            state.iroh_key().ok().map(|key| SecretKey::from_bytes(&key))
+                        } else {
+                            None
+                        }
+                    };
+                    if key.is_none() {
+                        checked = None;
+                        check_due = Instant::now() + CHECK_EVERY;
+                    }
                     let may_vouch = || {
                         let status = STATUS.lock().unwrap();
                         status.admitted_until.is_some_and(|t| t > state::now())
                             && status.source.is_some_and(Source::may_vouch)
                     };
                     let asked_lately = checked.is_some_and(|at| at.elapsed() < CHECK_ON_PEER);
-                    if let Ok(key) = &key
-                        && (Instant::now() >= check_due || (peer && !may_vouch() && !asked_lately))
+                    if let Some(key) = &key
+                        && (checked.is_none()
+                            || Instant::now() >= check_due
+                            || (peer && !may_vouch() && !asked_lately))
                     {
                         let before = may_vouch();
-                        let result = admission(OX_GATE, key).await;
+                        let mut result = admission(OX_GATE, key).await;
+                        if result.as_ref().is_ok_and(|grant| {
+                            grant.is_none_or(|(until, _)| until <= state::now() + ENROLL_MARGIN)
+                        }) && crate::iroh_link::enroll(key, crate::pairing::RelayBrand::Ox).await
+                        {
+                            result = admission(OX_GATE, key).await;
+                        }
                         checked = Some(Instant::now());
                         check_due = Instant::now() + CHECK_EVERY;
                         let mut status = STATUS.lock().unwrap();
@@ -898,7 +933,7 @@ mod host {
                             vouched = None;
                         }
                     }
-                    if let Ok(key) = &key
+                    if let Some(key) = &key
                         && may_vouch()
                     {
                         let own = key.public().to_string();

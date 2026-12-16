@@ -235,6 +235,7 @@ pub struct Invitation {
     pub origin: String,
     code: String,
     target: Option<crate::phone_link::SessionTarget>,
+    brand: Option<crate::pairing::RelayBrand>,
 }
 impl Invitation {
     pub fn parse(address: &str, manual: &str) -> io::Result<Self> {
@@ -243,14 +244,13 @@ impl Invitation {
             origin: invitation.origin,
             code: invitation.code,
             target: invitation.target,
+            brand: crate::pairing::RelayBrand::from_address(address.trim_start()),
         })
     }
 
     /// Check a camera payload against the native pairing form’s invitation parser.
     pub fn is_qr_payload(text: &str) -> bool {
-        text.starts_with(crate::pairing::IROH_SCHEME)
-            && text.contains('#')
-            && Self::parse(text, "").is_ok()
+        text.contains('#') && Self::parse(text, "").is_ok()
     }
 
     /// The scoped conversation this invitation names, if it names one.
@@ -636,7 +636,11 @@ async fn register_kind(
         payload["signature"] = json!(key.sign(&message)?);
         payload["key"] = json!(key.public()?);
         payload["label"] = json!(label);
-        let answer = checked(send_pairing(&invite.origin, "pair", payload, identity).await, refusal).await?;
+        let address = match invite.brand {
+            Some(brand) => brand.share_origin(&invite.origin),
+            None => invite.origin.clone(),
+        };
+        let answer = checked(send_pairing(&address, "pair", payload, identity).await, refusal).await?;
         // Hosts before invitation grants answer with no body.
         let reply = answer.json().ok();
         let grants = reply
@@ -766,6 +770,8 @@ async fn register_window_kind(
     source: Option<&str>,
     identity: &ClientIdentity,
 ) -> io::Result<Credential> {
+    let canonical = crate::pairing::iroh_origin(origin)
+        .ok_or_else(|| io::Error::other("Invalid OX host key"))?;
     let (key, saved) = DeviceKey::generate()?;
     let result: io::Result<String> = async {
         let mut payload = asked(kind, source);
@@ -785,7 +791,7 @@ async fn register_window_kind(
         let until = std::time::Instant::now() + Duration::from_secs(50);
         loop {
             let poll = json!({"request": id});
-            let response = send(origin, "pair/window/poll", None, &poll, None, None)
+            let response = send(&canonical, "pair/window/poll", None, &poll, None, None)
                 .await
                 .map_err(|e| io::Error::new(io::ErrorKind::NotConnected, e))?;
             if response.status == reqwest::StatusCode::NO_CONTENT {
@@ -815,7 +821,7 @@ async fn register_window_kind(
         let _ = key.discard();
     })?;
     Ok(Credential {
-        origin: origin.to_owned(),
+        origin: canonical,
         key: saved,
         token,
         grants: None,
@@ -1763,6 +1769,28 @@ mod tests {
         let error = status_result(reqwest::StatusCode::FORBIDDEN, "pair again").unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(error.to_string(), "pair again");
+    }
+
+    #[test]
+    fn pairing_keeps_the_canonical_origin_and_detects_a_branded_invitation() {
+        let origin = format!("iroh://{}", "ab".repeat(32));
+        let code = "Z".repeat(43);
+        let legacy = format!("{origin}/#pair={code}");
+        let branded = crate::pairing::branded_origin(&legacy);
+        assert!(Invitation::is_qr_payload(&legacy));
+        assert!(Invitation::is_qr_payload(&branded));
+
+        let legacy = Invitation::parse(&legacy, "").unwrap();
+        let branded = Invitation::parse(&branded, "").unwrap();
+        assert_eq!(legacy.origin, origin);
+        assert_eq!(branded.origin, origin);
+        assert_eq!(legacy.brand, None);
+        assert_eq!(branded.brand, Some(crate::pairing::RelayBrand::Ox));
+        let oxe = crate::pairing::RelayBrand::Oxe.share_origin(&format!("{origin}/#pair={code}"));
+        assert!(Invitation::is_qr_payload(&oxe));
+        let oxe = Invitation::parse(&oxe, "").unwrap();
+        assert_eq!(oxe.origin, origin);
+        assert_eq!(oxe.brand, Some(crate::pairing::RelayBrand::Oxe));
     }
 
     #[test]
