@@ -112,6 +112,7 @@ def remote_access_by_key(state):
     grants = {"device": True, "terminal": True, "worker": True}
     pairing = request("pair", grants=grants)["Ok"]["pairing"]
     assert pairing["url"].startswith(origin + "/#pair=") and pairing["grants"] == grants, pairing
+    assert pairing["share"]["url"] == pairing["url"].replace("iroh://", "ox://", 1), pairing
     # A worker host never gets terminal access, and an invitation grants something.
     for refused in ({"device": False, "terminal": False, "worker": False},
                     {"device": False, "terminal": True, "worker": True}):
@@ -174,20 +175,26 @@ def run(ox, host, root):
                         ["--iroh"]):
             refused = command("pair", *removed, check=False)
             assert refused.returncode != 0, (removed, refused)
+        branded = origin.replace("iroh://", "ox://", 1)
         paired = command("pair")
-        assert f"Invitation  {origin}/#pair=" in paired.stdout, paired
-        assert f"Address     {origin}" in paired.stdout, paired
+        assert f"Invitation  {branded}/#pair=" in paired.stdout, paired
+        assert f"Address     {branded}" in paired.stdout, paired
         code = re.search(r"^Code        (\S+)$", paired.stdout, re.MULTILINE)
         assert code and re.fullmatch(r"[0-9A-Z]{4}-[0-9A-Z]{4}-[0-9A-Z]{4}", code.group(1)), paired
         assert any(block in paired.stdout for block in "█▀▄"), f"no QR code in {paired.stdout!r}"
         # Grants combine: one invitation for a device with terminal access that
         # may also link this host as a worker host.
         combined = command("pair", "--terminal", "--worker-host")
-        assert f"{origin}/#pair=" in combined.stdout and "terminal" in combined.stdout, combined
+        assert f"{branded}/#pair=" in combined.stdout and "terminal" in combined.stdout, combined
         assert f"Remote access by host key: {origin}" in command("status").stdout
         # A pairing window lets the phone enter the host key and wait for approval.
         window = command("pair", "--window")
-        assert origin in window.stdout, window
+        assert branded in window.stdout, window
+        command("relay", "use", "public")
+        public = command("pair")
+        assert f"Invitation  {origin}/#pair=" in public.stdout, public
+        assert f"Address     {origin}" in public.stdout, public
+        command("relay", "use", "ox")
         assert "No device is waiting to pair." in command("pending").stdout
         devices = command("devices").stdout
         assert "key-phone  Current phone · Phone" in devices and "Last used " in devices, devices
