@@ -4,6 +4,8 @@ default-members = ["ox-desktop"]
 resolver = "3"
 
 [workspace.dependencies]
+# Prefer hybrid X25519 + ML-KEM while keeping older peers and relays reachable.
+iroh = { version = "1.7", default-features = false, features = ["tls-ring-ml-kem"] }
 # `stacker` moves Div layout, prepaint and paint and Taffy layout onto a heap
 # stack segment when the thread's stack runs low, so element nesting depth is
 # no longer bounded by the iPhone's 1 MiB main-thread stack.

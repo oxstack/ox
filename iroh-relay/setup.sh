@@ -1,5 +1,5 @@
 #!/bin/sh
-# Set up a Debian 13 server as an OX iroh relay. Safe to run again.
+# Set up a Debian 13 server as an OX iroh relay. For initial provisioning.
 #
 #   sudo RELAY_HOSTNAME=relay-hel1.oxstack.eu ACME_CONTACT=you@example.org \
 #        ADMIN_USER=oscar sh setup.sh
@@ -25,7 +25,7 @@ export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get -y -qq dist-upgrade
 apt-get -y -qq install unattended-upgrades ufw sudo curl ca-certificates \
-  build-essential pkg-config
+  build-essential cmake pkg-config
 
 # Admin login in place of root.
 id "$ADMIN_USER" >/dev/null 2>&1 || adduser --disabled-password --gecos "" "$ADMIN_USER"
@@ -72,7 +72,7 @@ ufw --force enable
 # The relay is built here, as the admin user, at that version.
 if [ "$(/usr/local/bin/iroh-relay --version 2>/dev/null)" != "iroh-relay $IROH_RELAY_VERSION" ]; then
   su - "$ADMIN_USER" -c '[ -x ~/.cargo/bin/cargo ] || curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal'
-  su - "$ADMIN_USER" -c "\$HOME/.cargo/bin/cargo install iroh-relay --version $IROH_RELAY_VERSION --features server --locked --force"
+  su - "$ADMIN_USER" -c "\$HOME/.cargo/bin/cargo install iroh-relay --version =$IROH_RELAY_VERSION --features server,tls-aws-lc-rs --locked --force"
   install -m 755 "$home/.cargo/bin/iroh-relay" /usr/local/bin/iroh-relay
 fi
 
