@@ -57,8 +57,8 @@ const VENDOR_ALIAS: &str = "vendor/fixture-model";
 const DISCOVERY_ROUTE: &str = "/backend-api/wham/accounts/check";
 const INFERENCE_ROUTE: &str = "/backend-api/codex/responses";
 
-/// The Python fixture is embedded so this test owns exactly one new file. It
-/// serves three loopback endpoints and appends every request as one JSON line:
+/// The embedded Python fixture serves three loopback endpoints and appends
+/// every request as one JSON line:
 ///
 /// * `discovery` - HTTP; returns the accounts/check payload that routes Codex
 ///   to the HTTPS origin.
@@ -70,6 +70,7 @@ const PYTHON_FIXTURE: &str = r##"
 import json, ssl, sys, threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from stock_codex_tools import worker_call
 
 state = Path(sys.argv[1])
 cert = sys.argv[2]
@@ -146,23 +147,11 @@ class Handler(BaseHTTPRequestHandler):
                      for item in json.loads(body).get("input", [])):
                 self.inference_reply("gpt-5.1-codex", "worker call failed")
             else:
-                tools = json.loads(body).get("tools", [])
-                match = next(((t["name"], {}) for t in tools if t.get("name", "").endswith("delegate_to_ox_model")), None)
-                if match is None:
-                    match = next(((child["name"], {"namespace": t["name"]})
-                                  for t in tools for child in t.get("tools", [])
-                                  if child.get("name") == "delegate_to_ox_model"), None)
-                if match is None:
-                    names = [t.get("name", t.get("type", "")) for t in tools]
-                    self.inference_reply("gpt-5.1-codex", "worker tool missing: " + ", ".join(names))
-                else:
-                    name, namespace = match
-                    self.inference_reply("gpt-5.1-codex", "", {
-                        "id": "fc_worker_tool", "type": "function_call", "status": "completed",
-                        "call_id": "call_worker_fixture", "name": name,
-                        "arguments": json.dumps({"model": "vendor/fixture-model", "task": "delegated-only marker"}),
-                        **namespace,
-                    })
+                item = worker_call(
+                    json.loads(body), "delegate_to_ox_model", "call_worker_fixture",
+                    {"model": "vendor/fixture-model", "task": "delegated-only marker"},
+                )
+                self.inference_reply("gpt-5.1-codex", "worker tool missing", item)
         elif self.server_tag == "vendor" and self.path == "/v1/responses":
             self.inference_reply("fixture-model", "vendor fixture reply")
         elif self.server_tag == "vendor" and self.path == "/v1/chat/completions":
@@ -705,8 +694,6 @@ fn stock_codex_uses_native_credentials_and_an_isolated_relay_profile() {
             "--disable",
             "enable_request_compression",
             "--disable",
-            "tool_search",
-            "--disable",
             "plugins",
             "--disable",
             "hooks",
@@ -1079,6 +1066,11 @@ fn openssl(directory: &Path, args: &[&str]) {
 fn start_fixture(state: &Path, leaf_cert: &Path, leaf_key: &Path) -> Child {
     let script = state.join("fixture.py");
     fs::write(&script, PYTHON_FIXTURE).expect("write python fixture");
+    fs::write(
+        state.join("stock_codex_tools.py"),
+        include_str!("../app/tests/stock_codex_tools.py"),
+    )
+    .expect("write stock Codex tools fixture");
     let stdout = File::create(state.join("fixture.out")).expect("create fixture stdout");
     let stderr = File::create(state.join("fixture.err")).expect("create fixture stderr");
     let mut command = Command::new("python3");
