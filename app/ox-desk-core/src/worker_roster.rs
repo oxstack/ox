@@ -43,18 +43,11 @@ pub fn linked_active(status: &str) -> bool {
 }
 
 /// Group by the worker host's identity. Aliases and titles can collide.
-/// Keep the host's job order within each state.
+/// A status update must not move a worker or its host while the list is open.
 pub fn by_host(workers: &mut [LinkedWorkerSummary]) -> Vec<&[LinkedWorkerSummary]> {
-    workers.sort_by_cached_key(|worker| {
-        (worker.host.clone(), worker.status != "waiting_for_operator")
-    });
+    workers.sort_by(|a, b| a.host.cmp(&b.host).then_with(|| a.job.cmp(&b.job)));
     let mut groups: Vec<_> = workers.chunk_by(|a, b| a.host == b.host).collect();
-    groups.sort_by_cached_key(|group| {
-        (
-            group[0].status != "waiting_for_operator",
-            group[0].name.to_lowercase(),
-        )
-    });
+    groups.sort_by_cached_key(|group| group[0].name.to_lowercase());
     groups
 }
 
@@ -121,16 +114,42 @@ mod tests {
     }
 
     #[test]
-    fn matching_host_names_do_not_mix_sessions_and_waiting_workers_come_first() {
-        let mut workers = [
-            worker("a", "running", 1),
-            worker("b", "running", 2),
+    fn linked_worker_order_is_stable_when_approvals_move_between_hosts() {
+        let active = [
+            worker("b", "running", 5),
             worker("a", "waiting_for_operator", 3),
-            worker("a", "running", 4),
+            worker("a", "running", 1),
+            worker("c", "running", 4),
+            worker("b", "running", 2),
+            worker("d", "running", 6),
         ];
-        let groups = by_host(&mut workers);
-        assert_eq!(groups.len(), 2);
-        assert_eq!(groups[0].len(), 3);
-        assert_eq!(workers.map(|w| w.job), [3, 1, 4, 2]);
+        let mut roster: Vec<_> = (7..407)
+            .map(|job| worker(["a", "b", "c", "d"][job as usize % 4], "completed", job))
+            .chain(active)
+            .collect();
+        for waiting in [3, 5, 2, 4, 1, 6] {
+            roster.reverse();
+            for worker in roster
+                .iter_mut()
+                .filter(|worker| linked_active(&worker.status))
+            {
+                worker.status = if worker.job == waiting {
+                    "waiting_for_operator"
+                } else {
+                    "running"
+                }
+                .into();
+            }
+            let mut workers: Vec<_> = roster
+                .iter()
+                .filter(|worker| linked_active(&worker.status))
+                .cloned()
+                .collect();
+            let groups: Vec<Vec<_>> = by_host(&mut workers)
+                .into_iter()
+                .map(|group| group.iter().map(|w| w.job).collect())
+                .collect();
+            assert_eq!(groups, [vec![1, 3], vec![2, 5], vec![4], vec![6]]);
+        }
     }
 }

@@ -14,6 +14,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from stock_codex_tools import worker_call
 
 ACCOUNT = "desktop-fixture-account"
 
@@ -172,25 +173,6 @@ class Fixture(BaseHTTPRequestHandler):
                 if result is not None and "job_id" not in str(result):
                     item["content"][0]["text"] = f"OX worker launch failed: {result}"
                 if result is None:
-                    tools = payload["tools"]
-                    choices = [(t.get("name", ""), {}) for t in tools]
-                    choices.extend(
-                        (child["name"], {"namespace": group["name"]})
-                        for group in tools
-                        for child in group.get("tools", [])
-                    )
-                    match = next(
-                        (
-                            (name, ns)
-                            for name, ns in choices
-                            if name.endswith("start_ox_worker")
-                        ),
-                        None,
-                    )
-                    assert match is not None, (
-                        f"Fixture expected OX worker in tools {choices}"
-                    )
-                    name, namespace = match
                     args = {
                         "runtime": "codex",
                         "mode": "session",
@@ -201,15 +183,8 @@ class Fixture(BaseHTTPRequestHandler):
                         args["checkout"] = str(self.server.project.with_name("worker-checkout"))
                     if self.server.mode == "worker-cwd":
                         args["workspace_write"] = True
-                    item = {
-                        "id": "fc_start",
-                        "type": "function_call",
-                        "status": "completed",
-                        "call_id": "start-fixture-job",
-                        "name": name,
-                        "arguments": json.dumps(args),
-                        **namespace,
-                    }
+                    item = worker_call(payload, "start_ox_worker", "start-fixture-job", args)
+                    assert item is not None, "Fixture expected a direct or discoverable OX worker tool"
             events = [
                 {"type": "response.output_item.done", "output_index": 0, "item": item},
                 {
@@ -602,9 +577,7 @@ def run():
                     )
                 if mode in ("ox-workers", "worker-cwd", "worker-inherit"):
                     with (home / "config.toml").open("a") as config:
-                        config.write(
-                            "[features]\ntool_search=false\nenable_request_compression=false\n"
-                        )
+                        config.write("[features]\nenable_request_compression=false\n")
                 if mode not in ("legacy", "native", "wrong-auth"):
                     (home / "codeox.toml").write_text(
                         f'[providers.fixture]\nname="Fixture"\nwire_api="chat_completions"\nbase_url="{vendor_base}"\n'

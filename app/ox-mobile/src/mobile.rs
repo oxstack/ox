@@ -12322,8 +12322,14 @@ impl Mobile {
             .and_then(|id| store.catalog_row(id))
             .map(|row| row.title().to_owned())
             .unwrap_or_else(|| "Lead conversation".into());
-        let counts = self.worker_counts();
-        if counts.total() == 0 {
+        let mut local: Vec<_> = self
+            .local_workers()
+            .map(|row| (row, self.local_worker_status(row)))
+            .collect();
+        let mut host_other = self.host_workers();
+        let mut workers = self.linked_workers();
+        let total = local.len() + host_other.len() + workers.len();
+        if total == 0 {
             return view
                 .child(arcade::banner(
                     palette,
@@ -12336,18 +12342,25 @@ impl Mobile {
         }
         let history = self.worker_history;
         let showing = |status| (status == WorkerStatus::Idle) == history;
-        let mut local = self
-            .local_workers()
-            .filter_map(|row| {
-                let status = self.local_worker_status(row);
-                showing(status).then_some((row, status))
-            })
-            .collect::<Vec<_>>();
-        local.sort_by_key(|(_, status)| std::cmp::Reverse(status.rank()));
-        let mut host_other = self.host_workers();
+        local.retain(|(_, status)| showing(*status));
         host_other.retain(|child| showing(child.status));
-        let mut workers = self.linked_workers();
         workers.retain(|worker| worker_roster::linked_active(&worker.status) != history);
+        let visible = local.len() + host_other.len() + workers.len();
+        let (active_count, history_count) = if history {
+            (total - visible, visible)
+        } else {
+            (visible, total - visible)
+        };
+        if !history {
+            local.sort_by(|(a, _), (b, _)| a.id.cmp(&b.id));
+            host_other.sort_by_cached_key(|child| {
+                (
+                    child.id.clone(),
+                    child.scope.project.clone(),
+                    child.scope.route.label(),
+                )
+            });
+        }
         let tab = |past: bool, label: String, cx: &mut Context<Self>| {
             button(
                 if past {
@@ -12378,25 +12391,22 @@ impl Mobile {
                     .flex()
                     .flex_wrap()
                     .gap_2()
-                    .child(tab(false, format!("Active · {}", counts.active), cx))
-                    .child(tab(true, format!("History · {}", counts.history), cx)),
+                    .child(tab(false, format!("Active · {active_count}"), cx))
+                    .child(tab(true, format!("History · {history_count}"), cx)),
             );
         let view = view
-            .when(
-                local.is_empty() && host_other.is_empty() && workers.is_empty(),
-                |view| {
-                    view.child(
-                        div()
-                            .text_sm()
-                            .text_color(rgb(palette.muted))
-                            .child(if history {
-                                "No past workers for this conversation."
-                            } else {
-                                "No active workers for this conversation."
-                            }),
-                    )
-                },
-            )
+            .when(visible == 0, |view| {
+                view.child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(palette.muted))
+                        .child(if history {
+                            "No past workers for this conversation."
+                        } else {
+                            "No active workers for this conversation."
+                        }),
+                )
+            })
             .when(!local.is_empty() || !host_other.is_empty(), |view| {
                 view.child(arcade::section_rule(
                     palette,
@@ -12489,7 +12499,7 @@ impl Mobile {
                             ),
                     )
                 }))
-                .children(host_other.into_iter().enumerate().map(|(idx, child)| {
+                .children(host_other.into_iter().map(|child| {
                     let scope = child.scope.clone();
                     let id = child.id.clone();
                     let binding = binding.clone();
@@ -12511,7 +12521,7 @@ impl Mobile {
                         .unwrap_or_else(|| child.scope.project.display().to_string());
                     let meta = format!("{project} · {}", child.scope.route.label());
                     arcade::tappable_card(
-                        SharedString::from(format!("host-worker-{idx}-{}", child.id)),
+                        SharedString::from(format!("host-worker-{:?}-{}", child.scope, child.id)),
                         palette,
                         false,
                     )

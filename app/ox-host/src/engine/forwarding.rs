@@ -907,7 +907,11 @@ impl Engine {
             }
             j.sync_notices = kind == Kind::Start || j.cursor != cursor || more;
             j.awaiting_start = false;
-            j.status = status.into();
+            // Preparing another attempt to return changes does not restart
+            // a finished worker. Keep polling via changes_pending.
+            if status != "returning_result" || !super::linked::terminal(&j.status) {
+                j.status = status.into();
+            }
             j.message = crate::worker_notices::excerpt(message);
             if let Some(target) = target
                 && j.target.as_ref().is_none_or(|previous| previous == &target)
@@ -1342,7 +1346,18 @@ mod tests {
                 .unwrap()
                 .is_ok()
         );
+        let mut returning = view.clone();
+        returning["status"] = "returning_result".into();
+        returning["worker_status"] = "completed".into();
+        returning["worker_changes_pending"] = true.into();
+        engine
+            .accept_remote_reply(11, Kind::Status, returning.clone())
+            .unwrap()
+            .unwrap();
+        assert_eq!(engine.ledger.data.forwarded[&11].status, "returning_result");
         view["status"] = "completed".into();
+        view["worker_changes_pending"] = true.into();
+        view["worker_changes_error"] = "Will retry the result transfer.".into();
         // A failed projection write must not change the successful job reply.
         engine.replay.cursor.seq = u64::MAX;
         assert!(
@@ -1351,6 +1366,11 @@ mod tests {
                 .unwrap()
                 .is_ok()
         );
+        engine
+            .accept_remote_reply(11, Kind::Status, returning)
+            .unwrap()
+            .unwrap();
+        assert!(engine.ledger.data.forwarded[&11].changes_pending);
         for engine in [engine, Engine::open(config, dir.path(), tx).unwrap()] {
             let rows = &engine.cold[&scope].sessions;
             let workers =
