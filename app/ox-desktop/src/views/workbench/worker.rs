@@ -363,10 +363,22 @@ impl Workbench {
                     },
                 ));
             }
-            for (position, worker) in indexed.chain(&subagents).enumerate() {
-                if worker.active != history {
-                    list = list.child(Self::worker_result(worker, position, p, cx));
-                }
+            let mut visible: Vec<_> = indexed
+                .chain(&subagents)
+                .filter(|worker| worker.active != history)
+                .collect();
+            if !history {
+                visible.sort_by_cached_key(|worker| {
+                    let target = &worker.target;
+                    (
+                        target.id.clone(),
+                        target.project.clone(),
+                        worker.billing.clone(),
+                    )
+                });
+            }
+            for worker in visible {
+                list = list.child(Self::worker_result(worker, p, cx));
             }
             linked.retain(|w| worker_roster::linked_active(&w.status) != history);
             for worker in worker_roster::by_host(&mut linked).into_iter().flatten() {
@@ -433,12 +445,7 @@ impl Workbench {
         )
     }
 
-    pub(super) fn worker_result(
-        worker: &WorkerRow,
-        position: usize,
-        p: Palette,
-        cx: &Context<Self>,
-    ) -> AnyElement {
+    pub(super) fn worker_result(worker: &WorkerRow, p: Palette, cx: &Context<Self>) -> AnyElement {
         let target = worker.target.clone();
         let title = target
             .title
@@ -455,7 +462,10 @@ impl Workbench {
             .gap_1()
             .child(row().child(button(
                 p,
-                ("worker-result", position),
+                SharedString::from(format!(
+                    "worker-result-{:?}-{:?}-{}",
+                    target.project, target.route, target.id
+                )),
                 title,
                 false,
                 true,
@@ -502,7 +512,10 @@ impl Workbench {
             .gap_1()
             .child(row().child(button(
                 p,
-                ("linked-worker-result", worker.job),
+                SharedString::from(format!(
+                    "linked-worker-result-{}-{}",
+                    worker.host, worker.job
+                )),
                 label,
                 false,
                 true,
