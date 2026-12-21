@@ -711,7 +711,8 @@ results branch|ref|direct, result_max_age_days DAYS, default_route ROUTE,
 default_max_minutes 1-10080, and the guardrails, which bind workers an agent
 starts and never a worker you start from OX: allowed_routes ROUTE[,ROUTE...],
 max_permission read|write|classifier|yolo, max_per_parent N, plus
-approvals parent|operator and yolo_grant true|false. ROUTE is codex, claude,
+approvals parent|operator, parent_read_commands true|false and yolo_grant true|false.
+ROUTE is codex, claude,
 antigravity, codex:ALIAS, claude:ALIAS or opencode:ALIAS. yolo_grant true runs
 the workers and handoffs of every session in the project's folders without
 permission prompts.
@@ -1553,6 +1554,7 @@ mod tests {
             ("max_permission", "write"),
             ("max_per_parent", "3"),
             ("approvals", "operator"),
+            ("parent_read_commands", "true"),
             ("yolo_grant", "true"),
         ] {
             run(&["workers", "OX", "set", key, value]).unwrap();
@@ -1574,12 +1576,13 @@ mod tests {
                 "max_permission": "write",
                 "max_per_parent": 3,
                 "approvals": "operator",
+                "parent_read_commands": true,
                 "yolo_grant": true
             })
         );
         assert_eq!(
             crate::project_workers::show(Some(&w)),
-            "placement.default = label:big\nplacement.os = linux\nplacement.heavy = build\nresults = ref\nresult_max_age_days = 7\ndefault_route = opencode:fixture/fast\ndefault_max_minutes = 90\nallowed_routes = codex,claude:fixture,opencode:fixture/fast\nmax_permission = write\nmax_per_parent = 3\napprovals = operator\nyolo_grant = true\n"
+            "placement.default = label:big\nplacement.os = linux\nplacement.heavy = build\nresults = ref\nresult_max_age_days = 7\ndefault_route = opencode:fixture/fast\ndefault_max_minutes = 90\nallowed_routes = codex,claude:fixture,opencode:fixture/fast\nmax_permission = write\nmax_per_parent = 3\napprovals = operator\nparent_read_commands = true\nyolo_grant = true\n"
         );
         let fail = |args: &[&str]| run(args).unwrap_err().to_string();
         assert_eq!(
@@ -1678,6 +1681,7 @@ mod tests {
             "max_permission",
             "max_per_parent",
             "approvals",
+            "parent_read_commands",
             "yolo_grant",
         ] {
             run(&["workers", "OX", "unset", key]).unwrap();

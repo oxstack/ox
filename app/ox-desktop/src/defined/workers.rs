@@ -27,6 +27,7 @@ pub(crate) struct Form {
     pub max_permission: Option<Level>,
     pub max_per_parent: String,
     pub approvals: Option<WorkerApprovals>,
+    pub parent_read_commands: Option<bool>,
     pub yolo_grant: Option<bool>,
 }
 
@@ -72,6 +73,7 @@ impl Form {
             max_permission: w.max_permission,
             max_per_parent: number(w.max_per_parent),
             approvals: w.approvals,
+            parent_read_commands: w.parent_read_commands,
             yolo_grant: w.yolo_grant,
         }
     }
@@ -103,6 +105,7 @@ impl Form {
             max_permission: self.max_permission,
             max_per_parent: parse_number("Workers per session", &self.max_per_parent)?,
             approvals: self.approvals,
+            parent_read_commands: self.parent_read_commands,
             yolo_grant: self.yolo_grant,
             extra: base.extra,
         };
@@ -166,6 +169,7 @@ impl Form {
             max_permission,
             max_per_parent,
             approvals,
+            parent_read_commands,
             yolo_grant
         );
         let (mine, before) = (

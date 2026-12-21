@@ -606,7 +606,7 @@ impl Engine {
         Ok(())
     }
     fn remote_parent_level(&self, origin: &Origin) -> Result<Level, String> {
-        if self.worker_approvals(origin)
+        if self.worker_approval_policy(origin).who
             == ox_desk_core::desktop_behavior::WorkerApprovals::Operator
         {
             return Err("The operator answers worker requests under the sending host’s settings or project rules.".into());

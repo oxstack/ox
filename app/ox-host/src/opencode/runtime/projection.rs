@@ -661,6 +661,7 @@ pub(super) fn asks(
                                     command: command.into(),
                                     cwd: ask.reviewed_workdir,
                                     decline: 2,
+                                    allow_once: Some(0),
                                     codex_execution: None,
                                 });
                     }
@@ -819,6 +820,7 @@ mod tests {
         assert!(views[0].choice_details[1].is_some());
         assert!(views[0].choice_details[2].is_none());
         assert_eq!(views[0].command.as_ref().unwrap().decline, 2);
+        assert_eq!(views[0].command.as_ref().unwrap().allow_once, Some(0));
     }
 
     #[test]

@@ -833,7 +833,9 @@ the worker keeps running after you close the terminal, its approvals reach
 your desktop and paired phone, and a resumed parent can still read its status.
 The parent agent can answer its workers' questions with `answer_ox_worker`. It
 can also approve their actions when its own mode runs without asking you (Auto,
-Auto-review or YOLO), except for read-only workers. Explicit YOLO requests use a stored grant or go to the operator. A parent in a mode
+Auto-review or YOLO). Read-worker approvals go to you by default. A project can
+opt in to letting a local YOLO parent answer a read worker's native one-time
+command requests. Explicit YOLO requests use a stored grant or go to the operator. A parent in a mode
 that asks you before acting can answer questions but not approvals, so those
 come to you. The host sends open requests and worker results to the parent,
 including when the worker runs on another host. Codex, Claude Code, Antigravity
@@ -1101,10 +1103,20 @@ ox host project workers OX --json
 | `default_route` | `codex`, `claude`, `antigravity`, `codex:ALIAS`, `claude:ALIAS` | Advice for the agent, reported by `list_ox_hosts`. Never enforced. |
 | `default_max_minutes` | 1 to 10080 | Time limit for a worker whose request sets none, remote workers included. |
 | `approvals` | `parent` or `operator` | Who answers worker approvals and questions. Replaces the **Settings** choice for this project. |
+| `parent_read_commands` | `true` or `false` | Lets a hosted YOLO parent approve or reject individual native command requests from read workers on the same host. |
 | `allowed_routes` | comma-separated routes | Guardrail: the only routes an agent may start workers on. |
 | `max_permission` | `read`, `write`, `classifier` or `yolo` | Guardrail: the highest mode an agent's worker gets. A worker that inherits is lowered to it; a request above it is refused. |
 | `max_per_parent` | 1 or more | Guardrail: workers one session may run at once. Replaces `OX_WORKER_MAX_PER_PARENT`. |
 | `yolo_grant` | `true` or `false` | Grants YOLO to workers and handoffs of every session in the project. |
+
+Set **One-time commands from read workers on this host** under the project's
+worker rules, or run `ox host project workers OX set parent_read_commands true`.
+A command may execute with the permissions allowed by the harness for that
+specific approval. The worker remains in its read mode. The host needs an
+explicit one-time decision from the harness. Codex, Claude Code, Antigravity,
+and OpenCode can provide one when they present a native command approval.
+Linked workers, any project with `approvals = "operator"` or
+`max_permission` below YOLO, and requests for lasting permissions go to you.
 
 A missing key changes nothing. For each setting, a value in the worker
 request wins, then the project rule, then the repository's `codeox.toml`, then

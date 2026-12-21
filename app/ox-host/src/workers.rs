@@ -361,21 +361,22 @@ pub(crate) fn declines_plan_exit(
             .all(|mode| Level::of(Runtime::Claude, mode) == Some(Level::Read))
 }
 
-/// Whether the parent agent may answer this worker request in place of the
-/// operator. Questions are answers, not grants, so a parent fills them in unless
-/// one is secret. An approval decides whether an action runs, so the parent may
-/// approve only when its own verified mode already runs actions without a person
-/// (Auto, Auto-review or YOLO): it then stands in as the reviewer, the way a
-/// classifier would. A read worker's approvals always wait for a person: any of
-/// them would let it go beyond reading. So do YOLO acceptances, which this
-/// policy never sees because they are raised on the parent itself.
+/// The host's current policy for a worker's requests.
+pub(crate) struct ApprovalPolicy {
+    pub who: ox_desk_core::desktop_behavior::WorkerApprovals,
+    pub read_commands: bool,
+}
+
+/// A parent with a verified non-interactive mode can answer regular approvals.
+/// The project opt-in lets a local YOLO parent review a read worker's native
+/// one-time command request using the runtime's own approval interface.
 pub(crate) fn parent_may_answer(
     worker: &Origin,
     parent_level: Option<Level>,
     ask: &ox_desk_core::asks::Ask,
-    setting: ox_desk_core::desktop_behavior::WorkerApprovals,
+    policy: &ApprovalPolicy,
 ) -> Result<(), &'static str> {
-    if setting == ox_desk_core::desktop_behavior::WorkerApprovals::Operator {
+    if policy.who == ox_desk_core::desktop_behavior::WorkerApprovals::Operator {
         return Err(
             "The operator answers worker requests (Worker requests setting or the project's approvals rule).",
         );
@@ -390,13 +391,26 @@ pub(crate) fn parent_may_answer(
             Ok(())
         };
     }
-    if ask.detail.chars().count() > REQUEST_DETAIL_LIMIT {
+    if request_detail(worker, ask).chars().count() > REQUEST_DETAIL_LIMIT {
         return Err("This request is too long to show you in full, so the operator decides.");
     }
     if worker.ceiling == Level::Read {
-        return Err(
-            "This is a read worker: approving its request would let it do more than read, so the operator decides.",
-        );
+        return if policy.read_commands
+            && parent_level == Some(Level::Yolo)
+            && ask.command.as_ref().is_some_and(|command| {
+                command.allow_once.is_some_and(|allow| {
+                    allow != command.decline
+                        && allow < ask.decisions().len()
+                        && command.decline < ask.decisions().len()
+                        && !command.command.trim().is_empty()
+                })
+            }) {
+            Ok(())
+        } else {
+            Err(
+                "A read worker's command needs a local YOLO parent and the project's parent_read_commands rule. Other read-worker approvals go to the operator.",
+            )
+        };
     }
     match parent_level {
         Some(level) if level >= Level::Classifier => Ok(()),
@@ -406,11 +420,10 @@ pub(crate) fn parent_may_answer(
     }
 }
 
-/// Whether a parent may pick this choice of a request it may answer. A choice
-/// that sets a lasting rule (Codex "Always allow this prefix", a host rule or
-/// any other policy amendment, which carry their scope as the choice detail)
-/// outlives the task, so it stays with the operator.
+/// A parent can choose a one-time decision. For a read worker's command, the
+/// runtime must have identified the exact approval and rejection indices.
 pub(crate) fn parent_may_choose(
+    worker: &Origin,
     ask: &ox_desk_core::asks::Ask,
     choice: usize,
 ) -> Result<(), &'static str> {
@@ -419,7 +432,34 @@ pub(crate) fn parent_may_choose(
         Some(d) if d.detail.is_some() => Err(
             "This choice sets a lasting rule, so the operator decides. Pick a one-time choice or leave the request to the operator.",
         ),
+        Some(_)
+            if worker.ceiling == Level::Read
+                && ask.questions.is_empty()
+                && !ask.command.as_ref().is_some_and(|command| {
+                    command.allow_once == Some(choice) || command.decline == choice
+                }) =>
+        {
+            Err("Choose the runtime's one-time command approval or rejection.")
+        }
         Some(_) => Ok(()),
+    }
+}
+
+fn request_detail<'a>(
+    worker: &Origin,
+    ask: &'a ox_desk_core::asks::Ask,
+) -> std::borrow::Cow<'a, str> {
+    if worker.ceiling == Level::Read
+        && let Some(command) = &ask.command
+    {
+        let mut detail = format!("Command: {}\n", command.command);
+        if let Some(cwd) = &command.cwd {
+            detail.push_str(&format!("Working directory: {}\n", cwd.display()));
+        }
+        detail.push_str(&ask.detail);
+        detail.into()
+    } else {
+        ask.detail.as_str().into()
     }
 }
 
@@ -429,9 +469,14 @@ pub(crate) fn parent_may_choose(
 pub(crate) const REQUEST_DETAIL_LIMIT: usize = 16_000;
 
 /// One open worker request as its parent agent sees it.
-pub(crate) fn request_view(ask: &ox_desk_core::asks::Ask, may: Result<(), &str>) -> Value {
-    let mut detail: String = ask.detail.chars().take(REQUEST_DETAIL_LIMIT).collect();
-    if detail.len() < ask.detail.len() {
+pub(crate) fn request_view(
+    worker: &Origin,
+    ask: &ox_desk_core::asks::Ask,
+    may: Result<(), &str>,
+) -> Value {
+    let full_detail = request_detail(worker, ask);
+    let mut detail: String = full_detail.chars().take(REQUEST_DETAIL_LIMIT).collect();
+    if detail.len() < full_detail.len() {
         detail.push_str("\n[… detail cut: the operator answers this request]");
     }
     let mut view = json!({
@@ -442,7 +487,7 @@ pub(crate) fn request_view(ask: &ox_desk_core::asks::Ask, may: Result<(), &str>)
         // The scope of a rule-setting choice, such as the command prefix or host.
         "choice_details": ask.decisions().iter().map(|d| &d.detail).collect::<Vec<_>>(),
         "parent_choices": (0..ask.decisions().len())
-            .filter(|&i| parent_may_choose(ask, i).is_ok())
+            .filter(|&i| parent_may_choose(worker, ask, i).is_ok())
             .collect::<Vec<_>>(),
         "questions": ask.questions.iter().map(|q| json!({
             "question": q.question,

@@ -355,6 +355,7 @@ impl Workspace {
             host_name: self.host_name(&host, cx),
             routes: defined.routes.clone(),
             worker_rules: defined.worker_rules,
+            read_worker_commands: defined.read_worker_commands,
             worktrees: defined.worktrees,
             others: defined.projects.clone(),
             revision: defined.revision,

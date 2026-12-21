@@ -809,6 +809,7 @@ mod tests {
             command: text.to_owned(),
             cwd: Some("/demo".into()),
             decline: 1,
+            allow_once: None,
             codex_execution: None,
         })
     }
@@ -933,6 +934,7 @@ mod tests {
             command: "sudo id".into(),
             cwd: Some(explicit.clone()),
             decline: 1,
+            allow_once: None,
             codex_execution: None,
         };
         let review = Review::approval(&command).unwrap();

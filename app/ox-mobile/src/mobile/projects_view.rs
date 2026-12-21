@@ -3466,6 +3466,27 @@ impl Mobile {
             );
         }
 
+        let read_commands = row().children(
+            [
+                (None, "Not set"),
+                (Some(true), "YOLO parent can answer"),
+                (Some(false), "A person"),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(index, (value, label))| {
+                chip(
+                    ("rules-read-worker-commands", index),
+                    label,
+                    draft.parent_read_commands == value,
+                )
+                .disabled(busy)
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    app.rules_choice(cx, |d| d.parent_read_commands = value)
+                }))
+            }),
+        );
+
         let mut yolo = row();
         for (index, (value, text)) in [(None, "Not set"), (Some(true), "On"), (Some(false), "Off")]
             .into_iter()
@@ -3565,7 +3586,11 @@ impl Mobile {
                     .child(label("Workers per session at once", palette))
                     .child(rules.max_per_parent.view(cx))
                     .child(label("Who answers worker approvals", palette))
-                    .child(approvals),
+                    .child(approvals)
+                    .when(self.directory.support.read_worker_commands, |card| {
+                        card.child(label("One-time commands from read workers on this host", palette))
+                            .child(read_commands)
+                    }),
             )
             .child(arcade::section_rule(palette, "YOLO GRANT", cx))
             .child(
@@ -3671,6 +3696,7 @@ fn restored_directory(saved: SavedDirectory) -> remote::Directory {
         routes: saved.routes,
         host_name: saved.host_name,
         support: defined::Support {
+            read_worker_commands: false,
             projects: support.projects,
             worker_rules: support.worker_rules,
             scratch: support.scratch,
