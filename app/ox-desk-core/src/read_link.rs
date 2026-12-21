@@ -574,31 +574,31 @@ mod tests {
             let input = BufReader::new(host.try_clone().unwrap());
             for line in input.lines() {
                 let Ok(line) = line else { break };
+                let Ok(Client::ListProcesses { id }) = serde_json::from_str(&line) else {
+                    continue;
+                };
                 let mut output = host.try_clone().unwrap();
-                match serde_json::from_str(&line) {
-                    Ok(Client::ListProcesses { id }) => match id.as_str() {
-                        "silent" => {}
-                        "orphan" => send(
-                            &mut output,
-                            &Server::Error {
-                                id: None,
-                                message: "?".into(),
-                            },
-                        ),
-                        _ => {
-                            thread::spawn(move || {
-                                thread::sleep(delay);
-                                send(
-                                    &mut output,
-                                    &Server::Processes {
-                                        id,
-                                        processes: Vec::new(),
-                                    },
-                                );
-                            });
-                        }
-                    },
-                    _ => {}
+                match id.as_str() {
+                    "silent" => {}
+                    "orphan" => send(
+                        &mut output,
+                        &Server::Error {
+                            id: None,
+                            message: "?".into(),
+                        },
+                    ),
+                    _ => {
+                        thread::spawn(move || {
+                            thread::sleep(delay);
+                            send(
+                                &mut output,
+                                &Server::Processes {
+                                    id,
+                                    processes: Vec::new(),
+                                },
+                            );
+                        });
+                    }
                 }
             }
         });
