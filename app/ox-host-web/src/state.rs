@@ -1280,6 +1280,8 @@ impl State {
         Some(grant)
     }
     fn inherited_worker_pause(&self, source: &str) -> Option<PauseRecord> {
+        let pauses: HashMap<String, PauseRecord> =
+            read_registry(&self.dir.join(PAUSES)).unwrap_or_default();
         let restricted = self.disk.devices.iter().filter(|(_, row)| {
             !row.commands_only
                 && row
@@ -1291,7 +1293,7 @@ impl State {
         let mut longest: Option<PauseRecord> = None;
         let mut may_resume = true;
         for (id, _) in restricted {
-            if let Some(record) = self.disk.pauses.get(id) {
+            if let Some(record) = pauses.get(id) {
                 may_resume &= record.resume_launch;
                 if longest.as_ref().is_none_or(|old| {
                     record.pause.until.unwrap_or(i64::MAX) > old.pause.until.unwrap_or(i64::MAX)
@@ -1578,8 +1580,17 @@ impl State {
                 "This link only allows the isolated project check.",
             ));
         }
-        let resume_launch =
-            !protected && previous.map_or(grant.may_launch, |record| record.resume_launch);
+        let resume_launch = !protected
+            && match previous {
+                None => grant.may_launch,
+                Some(previous) => {
+                    // An interrupted switch to an isolated check can have
+                    // removed the durable pause before the in-memory commit.
+                    let saved: HashMap<String, PauseRecord> =
+                        read_registry(&self.dir.join(PAUSES))?;
+                    saved.get(id) == Some(previous) && previous.resume_launch
+                }
+            };
         let changed = length.map(|length| HostPause {
             until: match length {
                 PauseLength::Hour => Some(now().saturating_add(3600)),
@@ -1700,8 +1711,18 @@ impl State {
                 }
             }
         })?;
-        // Close the legacy grants before acknowledging the new, narrower
-        // operation. A restart between the writes leaves ordinary access off.
+        // Cancel automatic resumes before closing the legacy grants. A pause
+        // already has launches closed, so even a rollback between these writes
+        // cannot use its timer to reopen them. Publish the check after all
+        // legacy grants are closed.
+        if let Some(index) = staged
+            .plan
+            .files
+            .iter()
+            .position(|(name, _)| *name == PAUSES)
+        {
+            staged.plan.files[..=index].rotate_right(1);
+        }
         staged
             .plan
             .files
@@ -3622,7 +3643,33 @@ mod tests {
         let mut update = state
             .prepare_project_check(&id, None, Some(rule.clone()))
             .unwrap();
-        update.take_plan().write_to_disk().unwrap();
+        let plan = update.take_plan();
+        assert_eq!(
+            plan.files.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+            [PAUSES, "incoming-worker-hosts.json", State::PROJECT_CHECKS]
+        );
+        for (index, (name, bytes)) in plan.files.iter().enumerate() {
+            write_registry_bytes(dir.path(), name, bytes).unwrap();
+            let recovered = open(dir.path());
+            assert!(recovered.next_pause_expiry().is_none());
+            assert!(!recovered.worker_grant(&id).unwrap().may_launch);
+            assert_eq!(
+                recovered.project_check(&id).unwrap().as_ref(),
+                (index == 2).then_some(&rule)
+            );
+            if index == 0 {
+                let (resume, _) = state.prepare_worker_pause(&id, pause, None).unwrap();
+                assert!(
+                    !resume.next_disk.devices[&id]
+                        .device
+                        .worker
+                        .as_ref()
+                        .unwrap()
+                        .may_launch
+                );
+                assert!(state.inherited_worker_pause(SOURCE).is_none());
+            }
+        }
         state.commit_update(update);
         let legacy: WorkerDisk =
             read_registry(&dir.path().join("incoming-worker-hosts.json")).unwrap();
