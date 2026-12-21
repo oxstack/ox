@@ -1250,6 +1250,35 @@ impl State {
         }
         Some(grant)
     }
+    fn inherited_worker_pause(&self, source: &str) -> Option<PauseRecord> {
+        let restricted = self.disk.devices.iter().filter(|(_, row)| {
+            !row.commands_only
+                && row
+                    .device
+                    .worker
+                    .as_ref()
+                    .is_some_and(|grant| grant.source == source && !grant.may_launch)
+        });
+        let mut longest: Option<PauseRecord> = None;
+        let mut may_resume = true;
+        for (id, _) in restricted {
+            if let Some(record) = self.disk.pauses.get(id) {
+                may_resume &= record.resume_launch;
+                if longest.as_ref().is_none_or(|old| {
+                    record.pause.until.unwrap_or(i64::MAX) > old.pause.until.unwrap_or(i64::MAX)
+                }) {
+                    longest = Some(record.clone());
+                }
+            } else {
+                may_resume = false;
+            }
+        }
+        longest.map(|mut pause| {
+            pause.resume_launch = may_resume;
+            pause
+        })
+    }
+
     fn register(
         &mut self,
         key: &str,
@@ -1263,6 +1292,10 @@ impl State {
         let t = random();
         let id = random();
         let paired_at = now();
+        let pause = worker
+            .as_ref()
+            .filter(|_| !commands_only)
+            .and_then(|worker| self.inherited_worker_pause(&worker.source));
         let registered = Registered {
             last_seen: paired_at,
             terminal_generation: 0,
@@ -1299,6 +1332,9 @@ impl State {
             let expiry = d.inactive_expiry_secs;
             d.devices.retain(|_, r| r.current(expiry));
             d.devices.insert(id.clone(), registered);
+            if let Some(pause) = pause {
+                d.pauses.insert(id.clone(), pause);
+            }
             // This device replaces one dropped Tailscale pairing of its kind.
             if let Some(i) = d.legacy_tailscale.iter().position(|l| l.class == class) {
                 d.legacy_tailscale.remove(i);
@@ -3361,7 +3397,28 @@ mod tests {
         assert!(!old.devices[&id].device.worker.as_ref().unwrap().may_launch);
         write_registry(dir.path(), "incoming-worker-hosts.json", &old).unwrap();
         assert_eq!(open(dir.path()).host_pause(&id), paused);
+        let replacement = recovered
+            .invite(Grants {
+                worker: true,
+                ..Grants::NONE
+            })
+            .unwrap()
+            .short_code
+            .unwrap();
+        let credential = recovered
+            .pair(
+                &replacement,
+                &public,
+                &sign(&key, &format!("{replacement}.host.{SOURCE}")),
+                "Studio",
+                worker(),
+            )
+            .unwrap();
+        let new_id = recovered.identity(&credential).unwrap();
+        assert_eq!(recovered.host_pause(&new_id), paused);
+        recovered.revoke(&id).unwrap();
         assert_eq!(recovered.next_pause_expiry().unwrap().2.as_secs(), 3600);
+        let id = new_id;
         at(start + 3600);
         assert!(recovered.next_pause_expiry().unwrap().2.is_zero());
         let (mut staged, after) = recovered.prepare_worker_pause(&id, paused, None).unwrap();
