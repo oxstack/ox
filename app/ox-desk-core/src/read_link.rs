@@ -561,8 +561,7 @@ mod tests {
 
     /// A host on the other end of a socket pair. It answers `ListProcesses`
     /// with its id after `delay`, unless the id is "silent" (never) or
-    /// "orphan" (an error naming no request), and answers `Discover` with
-    /// twelve pages and then its end.
+    /// "orphan" (an error naming no request).
     fn host(delay: Duration) -> (UnixStream, BufReader<UnixStream>) {
         use std::io::BufRead as _;
         fn send(output: &mut UnixStream, frame: &Server) {
@@ -577,31 +576,6 @@ mod tests {
                 let Ok(line) = line else { break };
                 let mut output = host.try_clone().unwrap();
                 match serde_json::from_str(&line) {
-                    Ok(Client::Discover { id, .. }) => {
-                        thread::spawn(move || {
-                            for _ in 0..12 {
-                                send(
-                                    &mut output,
-                                    &Server::Discovered {
-                                        id: id.clone(),
-                                        scope: crate::host_protocol::Scope {
-                                            project: "/p".into(),
-                                            route: crate::runtime::Route::CODEX_SUBSCRIPTION,
-                                        },
-                                        rows: Vec::new(),
-                                    },
-                                );
-                            }
-                            send(
-                                &mut output,
-                                &Server::DiscoveredEnd {
-                                    id,
-                                    errors: Vec::new(),
-                                    directory: None,
-                                },
-                            );
-                        });
-                    }
                     Ok(Client::ListProcesses { id }) => match id.as_str() {
                         "silent" => {}
                         "orphan" => send(
@@ -785,7 +759,8 @@ mod tests {
 
     #[test]
     fn an_answer_that_keeps_coming_is_not_cut_off_by_the_wait_for_one_frame() {
-        let (socket, input) = host(Duration::ZERO);
+        let (socket, _host) = UnixStream::pair().unwrap();
+        let input = BufReader::new(socket.try_clone().unwrap());
         let link = ReadLink::start(socket, input, ()).unwrap();
         let mut pages = 0;
         let mut waits = 0;
@@ -794,17 +769,30 @@ mod tests {
             id: id.into(),
             projects: None,
         };
-        let replies = link.register(id).unwrap();
+        let mut replies = std::iter::repeat_n(
+            Server::Discovered {
+                id: id.into(),
+                scope: crate::host_protocol::Scope {
+                    project: "/p".into(),
+                    route: crate::runtime::Route::CODEX_SUBSCRIPTION,
+                },
+                rows: Vec::new(),
+            },
+            12,
+        )
+        .chain(std::iter::once(Server::DiscoveredEnd {
+            id: id.into(),
+            errors: Vec::new(),
+            directory: None,
+        }));
         let timeout = quick().answer;
         link.exchange(
             &frame,
             |wait| {
-                // Every page and the end get the full per-frame budget.
-                // Give the real socket and reader the normal watchdog so
-                // scheduler delays do not determine the test's outcome.
+                // Verify the budget of every receive without scheduling a sender.
                 assert_eq!(wait, timeout, "wait for frame {}", waits + 1);
                 waits += 1;
-                replies.recv_timeout(ANSWER)
+                replies.next().ok_or(RecvTimeoutError::Disconnected)
             },
             timeout,
             &mut |frame| match frame {
