@@ -47,6 +47,24 @@ pub(super) fn execute(app: &App, device: Option<&str>, action: Action) -> io::Re
         let applied = state.edit_host_use(&id, &before, after)?;
         return Ok(json!({"host_use":applied}));
     }
+    if let Action::EditHostCleanup {
+        id,
+        before,
+        enabled,
+    } = action
+    {
+        if enabled && crate::maintenance::package_store().is_none() {
+            return Err(io::Error::other(
+                "This installation has no managed OX package cache.",
+            ));
+        }
+        let state = app.state.lock().unwrap();
+        if device.is_some_and(|caller| !state.alive(caller)) {
+            return Err(io::Error::other("This device needs to pair again."));
+        }
+        state.edit_cleanup_access(&id, before, enabled)?;
+        return Ok(json!({"cleanup":enabled}));
+    }
     let (registry, destinations, source_id, name, origin) = {
         let s = app.state.lock().unwrap();
         if device.is_some_and(|id| !s.alive(id)) {
@@ -95,7 +113,9 @@ pub(super) fn execute(app: &App, device: Option<&str>, action: Action) -> io::Re
         Ok(describe(&host))
     };
     match action {
-        Action::EditHostUse { .. } => unreachable!("handled before loading outbound links"),
+        Action::EditHostUse { .. } | Action::EditHostCleanup { .. } => {
+            unreachable!("handled before loading outbound links")
+        }
         Action::WorkerLinks => {
             let known = paired_hosts::destinations(&destinations)?
                 .into_iter()
@@ -114,11 +134,28 @@ pub(super) fn execute(app: &App, device: Option<&str>, action: Action) -> io::Re
                 .into_iter()
                 .collect::<Vec<_>>();
             let host_use = state.host_uses(&incoming)?;
+            let cleanup = if crate::maintenance::package_store().is_some() {
+                Some(
+                    incoming
+                        .iter()
+                        .filter_map(|device| {
+                            let source = &device.worker.as_ref()?.source;
+                            Some(
+                                state
+                                    .cleanup_access(source)
+                                    .map(|allowed| (device.id.clone(), allowed)),
+                            )
+                        })
+                        .collect::<io::Result<std::collections::HashMap<_, _>>>()?,
+                )
+            } else {
+                None
+            };
             let mode_policy = state.mode_policy(None).ok();
             Ok(
                 json!({"hosts":rows.iter().map(describe).collect::<Vec<_>>(), "available":known, "incoming":incoming,
                     "supports_session_moves": app.moves.is_some(),
-                    "supports_routine_access": app.jobs.is_some(), "mode_policy": mode_policy, "host_use": host_use}),
+                    "supports_routine_access": app.jobs.is_some(), "mode_policy": mode_policy, "host_use": host_use, "cleanup": cleanup}),
             )
         }
         Action::LinkPairedHost { host } => {

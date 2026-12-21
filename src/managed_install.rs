@@ -53,3 +53,51 @@ pub fn hold_generation() -> Option<std::fs::File> {
     file.lock_shared().ok()?;
     Some(file)
 }
+
+/// Hold the lock used by the installer and updater, without waiting for
+/// downloads or activation. The caller must hold it while retiring releases.
+pub fn try_update_lock(store: &Path) -> std::io::Result<std::fs::File> {
+    let lock = update_lock_file(store)?;
+    lock.try_lock().map_err(std::io::Error::from)?;
+    Ok(lock)
+}
+
+pub fn update_lock_file(store: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(store.join("update.lock"))
+}
+
+/// The installer marks legacy-style directories only once it can lease them.
+pub fn managed_release(path: &Path) -> bool {
+    let digest = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            name.strip_prefix("release-").is_some_and(digest)
+                || name.split_once('.').is_some_and(|(hash, suffix)| {
+                    digest(hash)
+                        && suffix.len() == 6
+                        && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+                        && path.join(".installer-managed").is_file()
+                })
+        })
+        && std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
+}
+
+pub fn try_release_lease(path: &Path) -> std::io::Result<std::fs::File> {
+    let file = std::fs::File::open(path.join(".in-use"))?;
+    file.try_lock().map_err(std::io::Error::from)?;
+    Ok(file)
+}
+
+/// Retire an exclusively leased release by renaming it out of the package
+/// namespace before removal. The caller holds both update and release locks.
+pub fn retire_release(store: &Path, path: &Path) -> std::io::Result<()> {
+    let trash = tempfile::tempdir_in(store)?;
+    std::fs::rename(path, trash.path().join("retired"))?;
+    trash.close()
+}

@@ -21,6 +21,7 @@ struct Inventory {
     supports_routine_access: bool,
     mode_policy: Option<ox_desk_core::host_policy::HostPolicy>,
     host_use: Option<std::collections::HashMap<String, ox_host_web::devices::HostUse>>,
+    cleanup: Option<std::collections::HashMap<String, bool>>,
 }
 
 #[derive(Deserialize)]
@@ -296,6 +297,19 @@ mod tests {
         assert_eq!(policies[SOURCE].note, "Use for iOS builds");
         assert!(!policies[REPLACEMENT].by_name);
         assert_eq!(policies[REPLACEMENT].note, "Use for Linux tests");
+    }
+
+    #[test]
+    fn cache_cleanup_requires_support_and_the_individual_link_grant() {
+        assert!(inventory(vec![]).cleanup.is_none());
+        let supported: Inventory = serde_json::from_value(json!({
+            "hosts":[], "incoming":[],
+            "cleanup":{(SOURCE):true,(REPLACEMENT):false}
+        }))
+        .unwrap();
+        let cleanup = supported.cleanup.unwrap();
+        assert!(cleanup[SOURCE]);
+        assert!(!cleanup[REPLACEMENT]);
     }
 
     #[test]

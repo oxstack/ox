@@ -139,6 +139,55 @@ impl WorkerLinks {
         cx.notify();
     }
 
+    fn save_host_cleanup(
+        &mut self,
+        id: String,
+        before: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.error = None;
+        self.notice = None;
+        let client = self.client.clone();
+        let task = cx.background_spawn(async move {
+            let runtime = client::runtime().map_err(|_| "Could not connect to the host.")?;
+            runtime.block_on(async move {
+                let reply = client.settings(json!({
+                    "action":"edit_host_cleanup", "id":id, "before":before, "enabled":!before
+                })).await.map_err(|_| "Could not confirm the save. Refresh the link before retrying.")?;
+                if reply["cleanup"].as_bool() != Some(!before) {
+                    return Err("The host did not confirm the disk cleanup change. Refresh the link before retrying.");
+                }
+                Ok((id, !before))
+            })
+        });
+        self._request = Some(cx.spawn_in(window, async move |view, cx| {
+            let result = task.await;
+            let _ = view.update_in(cx, |view, _, cx| {
+                view.busy = false;
+                match result {
+                    Ok((id, value)) => {
+                        if let Some(entries) = view
+                            .inventory
+                            .as_mut()
+                            .and_then(|inventory| inventory.cleanup.as_mut())
+                        {
+                            entries.insert(id, value);
+                        }
+                        view.notice = Some("Disk cleanup access saved.");
+                    }
+                    Err(error) => view.error = Some(error),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
     fn has_grant(&self, edit: &GrantEdit) -> bool {
         self.inventory
             .as_ref()
@@ -576,6 +625,36 @@ fn incoming(
             .map(|setting| (id, setting))
     }) {
         card = card.child(host_use_controls(view, id, index, setting, palette, cx));
+    }
+    if let Some((id, enabled)) = link.id.clone().and_then(|id| {
+        inventory
+            .cleanup
+            .as_ref()?
+            .get(&id)
+            .copied()
+            .map(|enabled| (id, enabled))
+    }) {
+        card = card
+            .child(
+                button(
+                    ("automatic-cache-cleanup", index),
+                    if enabled {
+                        "Automatic disk cleanup · On"
+                    } else {
+                        "Automatic disk cleanup · Off"
+                    },
+                )
+                .selected(enabled)
+                .disabled(view.busy)
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    view.save_host_cleanup(id.clone(), enabled, window, cx)
+                })),
+            )
+            .child(
+                div().text_xs().text_color(rgb(palette.muted)).child(
+                    "Unused OX packages only. Keeps the active, rollback and staged releases.",
+                ),
+            );
     }
     card = if grant.may_launch
         && grant.ceiling == Level::Yolo

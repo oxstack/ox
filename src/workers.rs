@@ -974,6 +974,26 @@ impl Service {
                     }
                 }
                 Some("list_ox_hosts") => tool_result(self.list_hosts(thread).await),
+                Some("maintain_ox_host") => {
+                    let args = &params["arguments"];
+                    let host = args["host"].as_str().filter(|id| id.len() == 36);
+                    let request = match args["operation"].as_str() {
+                        Some("estimate") if args.get("id").is_none() => {
+                            Some(json!({"operation":"estimate"}))
+                        }
+                        Some("reclaim") => args["id"]
+                            .as_str()
+                            .filter(|id| id.len() == 36)
+                            .map(|id| json!({"operation":"reclaim","id":id})),
+                        _ => None,
+                    };
+                    match (host, request) {
+                        (Some(host), Some(request)) => tool_result(self.host_call(
+                            json!({"op":"host_maintenance","host":host,"request":request}), thread
+                        ).await),
+                        _ => tool_result(Err("Choose a host ID from list_ox_hosts and an estimate or reclaim operation. Use a stable UUID for a reclaim.".into())),
+                    }
+                }
                 Some(
                     tool @ ("open_ox_shell" | "send_ox_shell" | "read_ox_shell" | "close_ox_shell"
                     | "list_ox_shells"),
@@ -1780,9 +1800,19 @@ fn tools() -> Value {
             },
             {
                 "name":"list_ox_hosts",
-                "description":"List this session's execution host and its paired worker hosts with live resources, labels, installed runtimes, configured billing routes, link permissions and whether each host has this repository. Unreachable hosts remain listed. host_use.note is optional guidance written by the receiving operator. host_use.by_name means choose that machine explicitly rather than through Auto or a label. The note does not grant access. named_placements lists the available rule names, and background_placement is the project's opt-in recommendation for long, portable workers. project_placement and project_rules report this project's worker rules: routes outside its allowed_routes are not listed, and default_route is advice.",
+                "description":"List this session's execution host and its paired worker hosts with live resources, labels, installed runtimes, configured billing routes, link permissions and whether each host has this repository. Unreachable hosts remain listed. host_use.note is optional guidance written by the receiving operator. host_use.by_name means choose that machine explicitly rather than through Auto or a label. The note does not grant access. may_clean_disk means that host opted in to the maintain_ox_host tool for its unused package cache. named_placements lists the available rule names, and background_placement is the project's opt-in recommendation for long, portable workers. project_placement and project_rules report this project's worker rules: routes outside its allowed_routes are not listed, and default_route is advice.",
                 "inputSchema":{"type":"object","properties":{},"additionalProperties":false},
                 "annotations":{"readOnlyHint":true,"openWorldHint":false}
+            },
+            {
+                "name":"maintain_ox_host",
+                "description":"Estimate or reclaim unused OX package storage on a linked host whose inventory shows may_clean_disk. Reclaim removes only eligible OX packages and requires a write-capable session. Use a UUID for reclaim. If a reply is interrupted, reuse that UUID to learn the previous outcome before starting another cleanup.",
+                "inputSchema":{"type":"object","additionalProperties":false,"properties":{
+                    "host":{"type":"string","description":"Stable host ID from list_ox_hosts."},
+                    "operation":{"type":"string","enum":["estimate","reclaim"]},
+                    "id":{"type":"string","description":"Stable request UUID. Required for reclaim."}
+                },"required":["host","operation"]},
+                "annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":true,"openWorldHint":true}
             },
             {
                 "name":"open_ox_shell",

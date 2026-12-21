@@ -991,9 +991,50 @@ async fn worker_link(
             #[serde(default)]
             fresh: bool,
         },
+        Maintenance {
+            request: crate::maintenance::Request,
+        },
         RevokeSelf,
     }
     let call = serde_json::from_str(&body.request).map_err(|_| StatusCode::BAD_REQUEST)?;
+    if let Call::Maintenance { request } = call {
+        let _slot = app
+            .slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+        let value = tokio::task::spawn_blocking(move || {
+            let _slot = _slot;
+            let (dir, source) = {
+                let mut state = app.state.lock().unwrap();
+                if !state.prove_worker(&id, &body.proof.nonce, &body.proof.signature, &body.request)
+                {
+                    return Err(DENY);
+                }
+                let grant = state.worker_grant(&id).ok_or(DENY)?;
+                if !state
+                    .cleanup_access(&grant.source)
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+                {
+                    return Err(DENY);
+                }
+                (state.maintenance_state_dir(), grant.source.clone())
+            };
+            Ok(
+                crate::maintenance::execute(&dir, &source, request).unwrap_or_else(|error| {
+                    let status = match error.kind() {
+                        io::ErrorKind::Unsupported => "unsupported",
+                        io::ErrorKind::WouldBlock => "busy",
+                        _ => "check_outcome",
+                    };
+                    json!({"status":status})
+                }),
+            )
+        })
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
+        return Ok(Json(value));
+    }
     let revoke_self = {
         let mut state = app.state.lock().unwrap();
         if !state.prove_worker(&id, &body.proof.nonce, &body.proof.signature, &body.request) {
@@ -1011,6 +1052,7 @@ async fn worker_link(
                 ));
             }
             Call::RevokeSelf => None,
+            Call::Maintenance { .. } => unreachable!("answered outside the state lock"),
         }
     };
     let Some((project, fresh)) = revoke_self else {
@@ -1061,6 +1103,10 @@ async fn worker_link(
             state
                 .host_use(&grant.source)
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+            crate::maintenance::package_store().is_some()
+                && state
+                    .cleanup_access(&grant.source)
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
         )
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
     ))
@@ -2028,6 +2074,14 @@ mod tests {
                 .await
                 .is_err()
         );
+        let cleanup = json!({"action":"maintenance", "request":{"operation":"estimate"}});
+        assert_eq!(
+            link.worker_request(cleanup.clone())
+                .await
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
         let device = client::Invitation::parse(&invite.url, "").unwrap();
         let desktop = client::register(device, "Desktop").await.unwrap();
         let desktop = client::PairedClient::new(&origin, &desktop).unwrap();
@@ -2090,6 +2144,15 @@ mod tests {
         let inventory = inventory.unwrap();
         assert_eq!(inventory["host_use"], reply["host_use"]);
         assert_eq!(inventory["grant"], info["grant"]);
+        state
+            .lock()
+            .unwrap()
+            .edit_cleanup_access(id, false, true)
+            .unwrap();
+        assert_eq!(
+            link.worker_request(cleanup).await.unwrap()["status"],
+            "unsupported"
+        );
         link.worker_request(serde_json::json!({"action": "revoke_self"}))
             .await
             .unwrap();

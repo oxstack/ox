@@ -324,7 +324,8 @@ fn serve(
                     request @ Gateway::Call(
                         ox_desk_core::origin::ParentCall::ReadThread { .. }
                         | ox_desk_core::origin::ParentCall::ListHosts
-                        | ox_desk_core::origin::ParentCall::HostShell { .. },
+                        | ox_desk_core::origin::ParentCall::HostShell { .. }
+                        | ox_desk_core::origin::ParentCall::HostMaintenance { .. },
                     ),
                 ) => answer(&mut socket, &tx, caller, request, HOST_SHELL_ANSWER_SECS)?,
                 Ok(request) => answer(&mut socket, &tx, caller, request, 10)?,
