@@ -38,6 +38,12 @@ fn local(request: admin::Request) -> io::Result<admin::Reply> {
     admin::request(&paths.state_dir, &request)
 }
 #[derive(Deserialize)]
+struct HostUseReply {
+    host_use: Option<HostUse>,
+    error: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct LinkChange {
     revoked: Option<bool>,
 }
@@ -120,12 +126,16 @@ impl Hosts {
         self.work(
             cx,
             move || {
-                let reply: serde_json::Value =
+                let reply: HostUseReply =
                     call(selected.as_ref(), Action::EditHostUse { id, before, after })?;
-                if let Some(error) = reply["error"].as_str() {
+                if let Some(error) = reply.error {
                     return Err(io::Error::other(error));
                 }
-                serde_json::from_value::<HostUse>(reply["host_use"].clone())?;
+                if reply.host_use.is_none() {
+                    return Err(io::Error::other(
+                        "The host did not confirm the Host use change.",
+                    ));
+                }
                 directory(selected.as_ref())
             },
             |s, links, _| {

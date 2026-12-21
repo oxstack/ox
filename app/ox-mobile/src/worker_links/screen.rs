@@ -1,11 +1,12 @@
 use super::{GrantEdit, GrantKind, Incoming, Inventory, Link, LinkEdit};
 use crate::{
     arcade::{self, Palette, Tone},
-    mobile::{Mobile, button, scroll},
+    keyboard_on_tap,
+    mobile::{Mobile, button, hide_keyboard_now, keyboard, scroll},
 };
 use gpui::{
-    AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, Styled as _, Task,
-    Window, div, prelude::FluentBuilder as _, px, rgb,
+    AppContext as _, Context, Entity, Focusable as _, IntoElement, ParentElement as _, Render,
+    Styled as _, Subscription, Task, Window, div, prelude::FluentBuilder as _, px, rgb,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Selectable as _,
@@ -20,11 +21,17 @@ use ox_host_web::{
 use serde_json::json;
 use std::io::ErrorKind;
 
+struct NoteEditor {
+    link: String,
+    input: Entity<InputState>,
+    _keyboard: Subscription,
+}
+
 pub(crate) struct WorkerLinks {
     client: PairedClient,
     inventory: Option<Inventory>,
     pending: Option<GrantEdit>,
-    host_use_editor: Option<(String, Entity<InputState>)>,
+    host_use_editor: Option<NoteEditor>,
     invitation: Option<String>,
     busy: bool,
     error: Option<&'static str>,
@@ -119,7 +126,9 @@ impl WorkerLinks {
                         {
                             entries.insert(id, value);
                         }
-                        view.host_use_editor = None;
+                        if view.host_use_editor.take().is_some() {
+                            hide_keyboard_now();
+                        }
                         view.notice = Some("Host use saved.");
                     }
                     Err(error) => view.error = Some(error),
@@ -391,21 +400,22 @@ fn host_use_controls(
         .gap_2()
         .child(title("Host use", palette))
         .child(div().flex().flex_wrap().gap_2().children(choices));
-    if let Some((_, input)) = view
+    if let Some(editor) = view
         .host_use_editor
         .as_ref()
-        .filter(|(editing, _)| editing == id)
+        .filter(|editor| editor.link == id)
     {
         let id = id.to_owned();
         let before = setting.clone();
-        let input = input.clone();
+        let input = editor.input.clone();
         controls = controls
             .child("Shown to agents on this linked host when they look for OX hosts.")
-            .child(
+            .child(keyboard_on_tap(
                 Input::new(&input)
                     .min_h(px(arcade::TOUCH_TARGET))
                     .disabled(view.busy),
-            )
+                input.read(cx).focus_handle(cx),
+            ))
             .child(
                 div()
                     .flex()
@@ -427,6 +437,7 @@ fn host_use_controls(
                             .disabled(view.busy)
                             .on_click(cx.listener(|view, _, _, cx| {
                                 view.host_use_editor = None;
+                                hide_keyboard_now();
                                 cx.notify();
                             })),
                     ),
@@ -449,7 +460,17 @@ fn host_use_controls(
                                 .default_value(note.clone())
                                 .placeholder("When should agents use this host?")
                         });
-                        view.host_use_editor = Some((id.clone(), input));
+                        let focus = input.read(cx).focus_handle(cx);
+                        let subscription =
+                            cx.subscribe_in(&input, window, |_, _, event, window, cx| {
+                                keyboard(event, window, cx);
+                            });
+                        view.host_use_editor = Some(NoteEditor {
+                            link: id.clone(),
+                            input,
+                            _keyboard: subscription,
+                        });
+                        window.on_next_frame(move |window, cx| focus.focus(window, cx));
                         cx.notify();
                     })),
             );
