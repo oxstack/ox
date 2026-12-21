@@ -261,7 +261,7 @@ pub fn validate_workers(workers: &ProjectWorkers) -> Result<(), String> {
 
 /// The setting names `ox host project workers` and clients use for each `ProjectWorkers`
 /// field, in display order. `placement.NAME` sets a named rule.
-pub const WORKER_SETTINGS: [&str; 13] = [
+pub const WORKER_SETTINGS: [&str; 14] = [
     "placement.default",
     "placement.os",
     "background_placement",
@@ -273,6 +273,7 @@ pub const WORKER_SETTINGS: [&str; 13] = [
     "max_permission",
     "max_per_parent",
     "approvals",
+    "parent_read_commands",
     "yolo_grant",
     "placement.NAME",
 ];

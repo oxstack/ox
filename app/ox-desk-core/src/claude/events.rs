@@ -383,6 +383,7 @@ impl Permission {
                     command: command.to_owned(),
                     cwd: self.cwd.clone(),
                     decline: deny_index,
+                    allow_once: Some(0),
                     codex_execution: None,
                 }),
             id: scoped_id,
@@ -520,6 +521,7 @@ mod window_tests {
         );
         assert_eq!(ask.decisions()[2].label, "Deny");
         assert_eq!(ask.command.as_ref().unwrap().decline, 2);
+        assert_eq!(ask.command.as_ref().unwrap().allow_once, Some(0));
         assert!(ask.lock_screen().is_none());
 
         let always_row = json!({

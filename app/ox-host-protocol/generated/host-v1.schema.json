@@ -2132,6 +2132,14 @@
     },
     "CommandApproval": {
       "properties": {
+        "allow_once": {
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "codex_execution": {
           "anyOf": [
             {
@@ -3888,6 +3896,13 @@
             }
           ],
           "description": "Guardrail, opt-in: the most permissive mode an agent's worker may get. A worker\nthat inherits is lowered to it; a request above it is refused. A worker the\noperator starts from a client is not limited by it."
+        },
+        "parent_read_commands": {
+          "description": "Lets a local YOLO parent answer a read worker's native one-time command approvals.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         },
         "placement": {
           "anyOf": [

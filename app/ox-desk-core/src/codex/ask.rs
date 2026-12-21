@@ -184,6 +184,7 @@ impl Ask {
                     command: string("command")?,
                     cwd: string("cwd").map(Into::into),
                     decline,
+                    allow_once: at("accept"),
                     codex_execution: Some(CodexApprovalExecution {
                         action,
                         cancels_turn,
@@ -357,6 +358,7 @@ mod decision_tests {
             Some(std::path::Path::new("/project/sub"))
         );
         assert_eq!(command.decline, 2);
+        assert_eq!(command.allow_once, Some(1));
         assert_eq!(
             ask.decisions[command.decline].answer.0,
             json!({"decision": "decline"})

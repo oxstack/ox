@@ -252,6 +252,7 @@ mod tests {
             command: "sudo id".into(),
             cwd: Some(scope.project.clone()),
             decline: 2,
+            allow_once: None,
             codex_execution: None,
         };
         let lookalike = Scope {
