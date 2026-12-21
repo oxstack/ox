@@ -684,6 +684,7 @@ pub struct WorktreeInfo {
 
 /// Hosts that apply `ProjectWorkers` rules to the OX workers a project's sessions start.
 pub const PROJECT_WORKER_RULES: &str = "project_worker_rules";
+pub const PROJECT_READ_WORKER_COMMANDS: &str = "project_read_worker_commands";
 
 /// Worker rules for a project. They govern the OX workers started from a session whose
 /// working directory is in the project's folders. With nested projects each setting
@@ -735,6 +736,9 @@ pub struct ProjectWorkers {
     /// for this project.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approvals: Option<crate::desktop_behavior::WorkerApprovals>,
+    /// Lets a local YOLO parent answer a read worker's native one-time command approvals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_read_commands: Option<bool>,
     /// True grants YOLO to the workers and handoffs of every session in the project's
     /// folders and their subdirectories, like `yolo_grant_projects` does for one exact
     /// folder. False or missing leaves `yolo_grant_projects` to decide; it never removes

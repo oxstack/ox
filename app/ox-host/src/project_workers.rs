@@ -136,6 +136,13 @@ pub(crate) fn of(projects: &[Project], cwd: &Path) -> Option<Governing> {
             n,
             &mut from,
         );
+        take(
+            &mut merged.parent_read_commands,
+            &w.parent_read_commands,
+            "parent_read_commands",
+            n,
+            &mut from,
+        );
         if w.yolo_grant == Some(true) && merged.yolo_grant != Some(true) {
             merged.yolo_grant = Some(true);
             from.insert("yolo_grant".into(), n.to_owned());
@@ -277,6 +284,9 @@ impl Governing {
         if let Some(a) = w.approvals {
             out["approvals"] = json!(a);
         }
+        if let Some(allow) = w.parent_read_commands {
+            out["parent_read_commands"] = allow.into();
+        }
         if let Some(rule) = &w.background_placement {
             out["background_placement"] = json!(rule);
         }
@@ -375,6 +385,9 @@ pub(crate) fn set(workers: &mut ProjectWorkers, key: &str, value: &str) -> Resul
                     .map_err(|e| e.to_string())?,
             )
         }
+        "parent_read_commands" => {
+            workers.parent_read_commands = Some(enumerated("true,false")? == "true");
+        }
         "yolo_grant" => workers.yolo_grant = Some(enumerated("true,false")? == "true"),
         _ => match key.strip_prefix("placement.") {
             Some(name) => {
@@ -403,6 +416,7 @@ pub(crate) fn unset(workers: &mut ProjectWorkers, key: &str) -> Result<(), Strin
         "max_permission" => workers.max_permission = None,
         "max_per_parent" => workers.max_per_parent = None,
         "approvals" => workers.approvals = None,
+        "parent_read_commands" => workers.parent_read_commands = None,
         "yolo_grant" => workers.yolo_grant = None,
         _ => match key.strip_prefix("placement.") {
             Some(name) => {
@@ -489,6 +503,9 @@ pub(crate) fn show(workers: Option<&ProjectWorkers>) -> String {
             }
             .into(),
         );
+    }
+    if let Some(allow) = w.parent_read_commands {
+        line("parent_read_commands", allow.to_string());
     }
     if let Some(g) = w.yolo_grant {
         line("yolo_grant", g.to_string());

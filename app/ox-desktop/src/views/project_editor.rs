@@ -25,6 +25,7 @@ pub(crate) struct Target {
     pub routes: Vec<Route>,
     /// The host takes worker rules (`PROJECT_WORKER_RULES`).
     pub worker_rules: bool,
+    pub read_worker_commands: bool,
     /// The host makes Git worktrees for sessions (`host_protocol::WORKTREES`).
     pub worktrees: bool,
     /// Every project the host defines, to name a folder's current owner.
@@ -632,6 +633,24 @@ impl Editor {
                 )
                 .into_any_element(),
             ))
+            .when(self.target.read_worker_commands, |section| {
+                section.child(labelled(
+                    "One-time commands from read workers on this host",
+                    self.choices(
+                        p,
+                        "parent-read-commands",
+                        self.form.parent_read_commands,
+                        vec![
+                            (None, "Not set".into()),
+                            (Some(true), "YOLO parent can answer".into()),
+                            (Some(false), "A person".into()),
+                        ],
+                        |f, v| f.parent_read_commands = v,
+                        cx,
+                    )
+                    .into_any_element(),
+                ))
+            })
             .child(labelled(
                 "YOLO for workers and handoffs in every folder and subdirectory of this project",
                 col()

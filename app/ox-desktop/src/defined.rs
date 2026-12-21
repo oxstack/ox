@@ -21,6 +21,7 @@ pub(crate) struct Defined {
     pub projects: Vec<Project>,
     /// The host advertises `WORKER_RULES`.
     pub worker_rules: bool,
+    pub read_worker_commands: bool,
     /// The routes the host offers, for the worker rules' route choices.
     pub routes: Vec<ox_desk_core::store::Route>,
     /// The host starts threads in a new folder of their own (`host_protocol::SCRATCH`).
@@ -266,6 +267,8 @@ impl Defined {
         Self {
             projects: directory.projects,
             worker_rules: has(WORKER_RULES),
+            read_worker_commands: has(WORKER_RULES)
+                && has(ox_desk_core::host_protocol::PROJECT_READ_WORKER_COMMANDS),
             routes: directory.routes,
             scratch: has(ox_desk_core::host_protocol::SCRATCH),
             worktrees: has(ox_desk_core::host_protocol::WORKTREES),
@@ -420,6 +423,7 @@ pub(crate) fn effective_workers(
         max_permission: first!(max_permission),
         max_per_parent: first!(max_per_parent),
         approvals: first!(approvals),
+        parent_read_commands: first!(parent_read_commands),
         yolo_grant: first!(yolo_grant),
         extra: Default::default(),
     })

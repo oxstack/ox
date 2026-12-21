@@ -196,6 +196,8 @@ pub struct CommandApproval {
     pub cwd: Option<std::path::PathBuf>,
     pub decline: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_once: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_execution: Option<CodexApprovalExecution>,
 }
 

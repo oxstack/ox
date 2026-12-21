@@ -70,6 +70,7 @@ pub(crate) struct Support {
     pub projects: bool,
     /// The host applies `ProjectWorkers`, so the worker rules editor is shown.
     pub worker_rules: bool,
+    pub read_worker_commands: bool,
     /// The host makes scratch folders for project-less threads (`SCRATCH`).
     /// Without it the phone offers no "New thread" action.
     pub scratch: bool,
@@ -91,6 +92,9 @@ pub(crate) fn support(capabilities: &[String]) -> Support {
     Support {
         projects: has(PROJECTS),
         worker_rules: has(PROJECTS) && has(PROJECT_WORKER_RULES),
+        read_worker_commands: has(PROJECTS)
+            && has(PROJECT_WORKER_RULES)
+            && has(ox_desk_core::host_protocol::PROJECT_READ_WORKER_COMMANDS),
         scratch: has(SCRATCH),
         repair: has(PROJECTS) && has(PROJECTS_REPAIR),
         new_thread_route: has(PROJECTS) && has(NEW_THREAD_ROUTE),
@@ -669,6 +673,7 @@ pub(crate) struct RulesDraft {
     pub max_permission: Option<Level>,
     pub max_per_parent: String,
     pub approvals: Option<WorkerApprovals>,
+    pub parent_read_commands: Option<bool>,
     pub yolo_grant: Option<bool>,
 }
 
@@ -723,6 +728,7 @@ impl RulesDraft {
             max_permission: w.max_permission,
             max_per_parent: number(w.max_per_parent),
             approvals: w.approvals,
+            parent_read_commands: w.parent_read_commands,
             yolo_grant: w.yolo_grant,
         }
     }
@@ -769,6 +775,7 @@ impl RulesDraft {
             allowed_routes,
             max_permission,
             approvals,
+            parent_read_commands,
             yolo_grant
         );
         let (mine, before) = (named_rules(&self.named)?, named_rules(&opened.named)?);
@@ -808,6 +815,7 @@ impl RulesDraft {
         workers.max_permission = self.max_permission;
         workers.max_per_parent = parse_number(&self.max_per_parent, "Workers per session")?;
         workers.approvals = self.approvals;
+        workers.parent_read_commands = self.parent_read_commands;
         workers.yolo_grant = self.yolo_grant;
         projects::validate_workers(&workers)?;
         Ok(workers)
@@ -1041,6 +1049,12 @@ mod tests {
                 ..Support::default()
             }
         );
+        let read_commands = ox_desk_core::host_protocol::PROJECT_READ_WORKER_COMMANDS;
+        assert!(!support(&caps(&[PROJECTS, PROJECT_WORKER_RULES])).read_worker_commands);
+        assert!(
+            support(&caps(&[PROJECTS, PROJECT_WORKER_RULES, read_commands])).read_worker_commands
+        );
+        assert!(!support(&caps(&[PROJECTS, read_commands])).read_worker_commands);
         // Worker rules belong to defined projects; one without the other is not offered.
         assert!(!support(&caps(&[PROJECT_WORKER_RULES])).worker_rules);
         assert!(support(&caps(&[SCRATCH])).scratch);

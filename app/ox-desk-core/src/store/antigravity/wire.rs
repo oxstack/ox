@@ -742,6 +742,7 @@ pub(super) fn permission(mut params: Value) -> Option<Permission> {
                     command,
                     cwd: Some(cwd),
                     decline,
+                    allow_once: choices.iter().position(|option| option.allow_once),
                     codex_execution: None,
                 })
         }
@@ -1021,6 +1022,7 @@ mod tests {
             Some(std::path::Path::new("/work/project"))
         );
         assert_eq!(command.decline, 2);
+        assert_eq!(command.allow_once, Some(1));
 
         for (field, invalid) in [
             ("/toolCall/kind", json!("read")),
