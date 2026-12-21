@@ -212,7 +212,12 @@ impl<H> ReadLink<H> {
         let _turn = matches!(frame, Client::Discover { .. })
             .then(|| self.discover.lock().unwrap_or_else(|e| e.into_inner()));
         let replies = self.register(id)?;
-        let result = self.exchange(frame, &replies, timeout, &mut answer);
+        let result = self.exchange(
+            frame,
+            |wait| replies.recv_timeout(wait),
+            timeout,
+            &mut answer,
+        );
         if let Some(waiting) = self.waiting.lock().unwrap().as_mut() {
             waiting.remove(id);
         }
@@ -232,7 +237,7 @@ impl<H> ReadLink<H> {
     fn exchange<T>(
         &self,
         frame: &Client,
-        replies: &Receiver<Server>,
+        mut receive: impl FnMut(Duration) -> Result<Server, RecvTimeoutError>,
         timeout: Duration,
         answer: &mut impl FnMut(Server) -> Option<io::Result<T>>,
     ) -> io::Result<T> {
@@ -243,7 +248,7 @@ impl<H> ReadLink<H> {
         loop {
             // Each frame of the answer restarts the wait, so a long answer in
             // many frames is not cut off while it keeps coming.
-            match replies.recv_timeout(timeout) {
+            match receive(timeout) {
                 Ok(frame) => {
                     if let Some(result) = answer(frame) {
                         return result;
@@ -556,8 +561,7 @@ mod tests {
 
     /// A host on the other end of a socket pair. It answers `ListProcesses`
     /// with its id after `delay`, unless the id is "silent" (never) or
-    /// "orphan" (an error naming no request), and answers `Discover` with a
-    /// page every 50 ms for 600 ms and then its end.
+    /// "orphan" (an error naming no request).
     fn host(delay: Duration) -> (UnixStream, BufReader<UnixStream>) {
         use std::io::BufRead as _;
         fn send(output: &mut UnixStream, frame: &Server) {
@@ -570,57 +574,31 @@ mod tests {
             let input = BufReader::new(host.try_clone().unwrap());
             for line in input.lines() {
                 let Ok(line) = line else { break };
+                let Ok(Client::ListProcesses { id }) = serde_json::from_str(&line) else {
+                    continue;
+                };
                 let mut output = host.try_clone().unwrap();
-                match serde_json::from_str(&line) {
-                    Ok(Client::Discover { id, .. }) => {
+                match id.as_str() {
+                    "silent" => {}
+                    "orphan" => send(
+                        &mut output,
+                        &Server::Error {
+                            id: None,
+                            message: "?".into(),
+                        },
+                    ),
+                    _ => {
                         thread::spawn(move || {
-                            for _ in 0..12 {
-                                thread::sleep(Duration::from_millis(50));
-                                send(
-                                    &mut output,
-                                    &Server::Discovered {
-                                        id: id.clone(),
-                                        scope: crate::host_protocol::Scope {
-                                            project: "/p".into(),
-                                            route: crate::runtime::Route::CODEX_SUBSCRIPTION,
-                                        },
-                                        rows: Vec::new(),
-                                    },
-                                );
-                            }
+                            thread::sleep(delay);
                             send(
                                 &mut output,
-                                &Server::DiscoveredEnd {
+                                &Server::Processes {
                                     id,
-                                    errors: Vec::new(),
-                                    directory: None,
+                                    processes: Vec::new(),
                                 },
                             );
                         });
                     }
-                    Ok(Client::ListProcesses { id }) => match id.as_str() {
-                        "silent" => {}
-                        "orphan" => send(
-                            &mut output,
-                            &Server::Error {
-                                id: None,
-                                message: "?".into(),
-                            },
-                        ),
-                        _ => {
-                            thread::spawn(move || {
-                                thread::sleep(delay);
-                                send(
-                                    &mut output,
-                                    &Server::Processes {
-                                        id,
-                                        processes: Vec::new(),
-                                    },
-                                );
-                            });
-                        }
-                    },
-                    _ => {}
                 }
             }
         });
@@ -781,24 +759,54 @@ mod tests {
 
     #[test]
     fn an_answer_that_keeps_coming_is_not_cut_off_by_the_wait_for_one_frame() {
-        let (socket, input) = host(Duration::ZERO);
-        // Frames come every 50 ms for 600 ms, longer than the wait for one.
-        let link = ReadLink::start_with(socket, input, (), quick()).unwrap();
+        let (socket, _host) = UnixStream::pair().unwrap();
+        let input = BufReader::new(socket.try_clone().unwrap());
+        let link = ReadLink::start(socket, input, ()).unwrap();
         let mut pages = 0;
+        let mut waits = 0;
+        let id = "history";
         let frame = Client::Discover {
-            id: "history".into(),
+            id: id.into(),
             projects: None,
         };
-        link.request(&frame, "history", |frame| match frame {
-            Server::Discovered { .. } => {
-                pages += 1;
-                None
-            }
-            Server::DiscoveredEnd { .. } => Some(Ok(())),
-            _ => None,
-        })
+        let mut replies = std::iter::repeat_n(
+            Server::Discovered {
+                id: id.into(),
+                scope: crate::host_protocol::Scope {
+                    project: "/p".into(),
+                    route: crate::runtime::Route::CODEX_SUBSCRIPTION,
+                },
+                rows: Vec::new(),
+            },
+            12,
+        )
+        .chain(std::iter::once(Server::DiscoveredEnd {
+            id: id.into(),
+            errors: Vec::new(),
+            directory: None,
+        }));
+        let timeout = quick().answer;
+        link.exchange(
+            &frame,
+            |wait| {
+                // Verify the budget of every receive without scheduling a sender.
+                assert_eq!(wait, timeout, "wait for frame {}", waits + 1);
+                waits += 1;
+                replies.next().ok_or(RecvTimeoutError::Disconnected)
+            },
+            timeout,
+            &mut |frame| match frame {
+                Server::Discovered { .. } => {
+                    pages += 1;
+                    None
+                }
+                Server::DiscoveredEnd { .. } => Some(Ok(())),
+                _ => None,
+            },
+        )
         .unwrap();
         assert_eq!(pages, 12);
+        assert_eq!(waits, 13);
         assert!(link.usable());
     }
 
