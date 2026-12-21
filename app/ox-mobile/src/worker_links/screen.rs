@@ -16,7 +16,7 @@ use gpui_component::{
 use ox_desk_core::modes::Level;
 use ox_host_web::{
     client::{self, PairedClient},
-    devices::HostUse,
+    devices::{HostPause, HostUse, PauseLength, ProjectCheck},
 };
 use serde_json::json;
 use std::io::ErrorKind;
@@ -32,6 +32,7 @@ pub(crate) struct WorkerLinks {
     inventory: Option<Inventory>,
     pending: Option<GrantEdit>,
     host_use_editor: Option<NoteEditor>,
+    project_check_editor: Option<(String, Vec<ProjectCheck>)>,
     invitation: Option<String>,
     busy: bool,
     error: Option<&'static str>,
@@ -46,6 +47,7 @@ impl WorkerLinks {
             inventory: None,
             pending: None,
             host_use_editor: None,
+            project_check_editor: None,
             invitation: None,
             busy: false,
             error: None,
@@ -130,6 +132,132 @@ impl WorkerLinks {
                             hide_keyboard_now();
                         }
                         view.notice = Some("Host use saved.");
+                    }
+                    Err(error) => view.error = Some(error),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn save_host_pause(
+        &mut self,
+        id: String,
+        before: Option<HostPause>,
+        length: Option<PauseLength>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.error = None;
+        self.notice = None;
+        let client = self.client.clone();
+        let task = cx.background_spawn(async move {
+            let runtime = client::runtime().map_err(|_| "Could not connect to the host.")?;
+            runtime.block_on(async move {
+                let reply = client
+                    .settings(json!({
+                        "action":"edit_host_pause","id":id,"before":before,"length":length
+                    }))
+                    .await
+                    .map_err(
+                        |_| "Could not confirm the pause. Refresh the link before retrying.",
+                    )?;
+                if reply["status"] != "applied" {
+                    return Err(
+                        "The host refused the pause change. Refresh the link before retrying.",
+                    );
+                }
+                read_inventory(&client).await
+            })
+        });
+        self._request = Some(cx.spawn_in(window, async move |view, cx| {
+            let result = task.await;
+            let _ = view.update_in(cx, |view, _, cx| {
+                view.busy = false;
+                match result {
+                    Ok(inventory) => {
+                        view.inventory = Some(inventory);
+                        view.notice = Some("Host availability saved.");
+                    }
+                    Err(error) => view.error = Some(error),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn choose_project_check(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.error = None;
+        let client = self.client.clone();
+        let task = cx.background_spawn(async move {
+            let runtime = client::runtime().map_err(|_| "Could not connect to the host.")?;
+            runtime.block_on(async move {
+                let reply = client
+                    .settings(json!({"action":"project_check_choices"}))
+                    .await
+                    .map_err(|_| "Could not load projects from the host.")?;
+                serde_json::from_value::<Vec<ProjectCheck>>(reply["projects"].clone())
+                    .map_err(|_| "Could not load projects from the host.")
+            })
+        });
+        self._request = Some(cx.spawn_in(window, async move |view, cx| {
+            let result = task.await;
+            let _ = view.update_in(cx, |view, _, cx| {
+                view.busy = false;
+                match result {
+                    Ok(projects) => view.project_check_editor = Some((id, projects)),
+                    Err(error) => view.error = Some(error),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn save_project_check(
+        &mut self,
+        id: String,
+        before: Option<ProjectCheck>,
+        project: Option<std::path::PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.error = None;
+        let client = self.client.clone();
+        let task = cx.background_spawn(async move {
+            let runtime = client::runtime().map_err(|_| "Could not connect to the host.")?;
+            runtime.block_on(async move {
+                let reply = client.settings(json!({"action":"edit_project_check","id":id,"before":before,"project":project})).await
+                    .map_err(|_| "Could not confirm the save. Refresh the link before retrying.")?;
+                if reply["status"] != "applied" {
+                    return Err("The host refused the project check change. Refresh the link before retrying.");
+                }
+                read_inventory(&client).await
+            })
+        });
+        self._request = Some(cx.spawn_in(window, async move |view, cx| {
+            let result = task.await;
+            let _ = view.update_in(cx, |view, _, cx| {
+                view.busy = false;
+                match result {
+                    Ok(inventory) => {
+                        view.inventory = Some(inventory);
+                        view.project_check_editor = None;
+                        view.notice = Some("Isolated project check saved.");
                     }
                     Err(error) => view.error = Some(error),
                 }
@@ -527,6 +655,78 @@ fn host_use_controls(
     controls
 }
 
+fn project_check_controls(
+    view: &WorkerLinks,
+    id: &str,
+    index: usize,
+    before: Option<&ProjectCheck>,
+    palette: Palette,
+    cx: &mut Context<WorkerLinks>,
+) -> gpui::Div {
+    let mut panel = div().flex().flex_col().gap_2().child(title(
+        before.map_or_else(
+            || "Isolated project check".into(),
+            |rule| format!("Isolated Python tests · {}", rule.label),
+        ),
+        palette,
+    ));
+    let binding = id.to_owned();
+    if let Some((_, projects)) = view
+        .project_check_editor
+        .as_ref()
+        .filter(|(editing, _)| editing == id)
+    {
+        panel = if projects.is_empty() {
+            panel.child(
+                "A registered Git project and a supported Linux isolation runtime are required.",
+            )
+        } else {
+            panel.child("Allow Python tests on a committed project snapshot. Turns off new worker launches, shell, moves, memory sync and routines. Existing workers keep running.")
+                .children(projects.iter().enumerate().map(|(number, project)| {
+                    let id = binding.clone();
+                    let before = before.cloned();
+                    let path = project.project.clone();
+                    button(format!("choose-project-check-{index}-{number}"), project.label.clone()).disabled(view.busy)
+                        .on_click(cx.listener(move |view, _, window, cx| view.save_project_check(id.clone(), before.clone(), Some(path.clone()), window, cx)))
+                }))
+        };
+        panel.child(
+            button(("close-project-check", index), "Close")
+                .disabled(view.busy)
+                .on_click(cx.listener(|view, _, _, cx| {
+                    view.project_check_editor = None;
+                    cx.notify();
+                })),
+        )
+    } else {
+        panel = panel.child(
+            button(
+                ("edit-project-check", index),
+                if before.is_some() {
+                    "Change project"
+                } else {
+                    "Choose project"
+                },
+            )
+            .disabled(view.busy)
+            .on_click(cx.listener(move |view, _, window, cx| {
+                view.choose_project_check(binding.clone(), window, cx)
+            })),
+        );
+        if let Some(rule) = before.cloned() {
+            let id = id.to_owned();
+            panel = panel.child(
+                button(("clear-project-check", index), "Remove isolated check")
+                    .disabled(view.busy)
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.save_project_check(id.clone(), Some(rule.clone()), None, window, cx)
+                    })),
+            );
+        }
+        panel
+    }
+}
+
 fn incoming(
     link: &Incoming,
     index: usize,
@@ -535,6 +735,11 @@ fn incoming(
     cx: &mut Context<WorkerLinks>,
 ) -> gpui::Div {
     let palette = Palette::get(cx);
+    let pause = link
+        .id
+        .as_deref()
+        .and_then(|id| inventory.paused.as_ref()?.get(id))
+        .copied();
     let grant = &link.worker;
     let (mode, mode_tone) = match grant.ceiling {
         Level::Read => ("READ", Tone::Accent),
@@ -626,6 +831,38 @@ fn incoming(
     }) {
         card = card.child(host_use_controls(view, id, index, setting, palette, cx));
     }
+    if let Some(id) = link
+        .id
+        .as_ref()
+        .filter(|_| inventory.paused.is_some() && (grant.may_launch || pause.is_some()))
+    {
+        let choices: &[(&str, Option<PauseLength>)] = if pause.is_some() {
+            &[("Resume now", None)]
+        } else {
+            &[
+                ("Pause 1 hour", Some(PauseLength::Hour)),
+                ("Pause 1 day", Some(PauseLength::Day)),
+                ("Pause until resumed", Some(PauseLength::UntilResumed)),
+            ]
+        };
+        card = card
+            .child(title("Pause worker launches", palette))
+            .when_some(pause, |card, pause| card.child(pause.label()))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .children(choices.iter().map(|&(label, length)| {
+                        let id = id.clone();
+                        button((label, index), label)
+                            .disabled(view.busy)
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.save_host_pause(id.clone(), pause, length, window, cx)
+                            }))
+                    })),
+            );
+    }
     if let Some((id, enabled)) = link.id.clone().and_then(|id| {
         inventory
             .cleanup
@@ -655,6 +892,16 @@ fn incoming(
                     "Unused OX packages only. Keeps the active, rollback and staged releases.",
                 ),
             );
+    }
+    if let Some((id, checks)) = link.id.as_deref().zip(inventory.project_checks.as_ref()) {
+        card = card.child(project_check_controls(
+            view,
+            id,
+            index,
+            checks.get(id),
+            palette,
+            cx,
+        ));
     }
     card = if grant.may_launch
         && grant.ceiling == Level::Yolo
@@ -714,6 +961,9 @@ fn incoming(
         GrantKind::Moves,
         GrantKind::Routines,
     ] {
+        if kind == GrantKind::Launch && pause.is_some() {
+            continue;
+        }
         if kind == GrantKind::Moves && !inventory.supports_session_moves {
             continue;
         }

@@ -974,6 +974,24 @@ impl Service {
                     }
                 }
                 Some("list_ox_hosts") => tool_result(self.list_hosts(thread).await),
+                Some("check_ox_host_project") => {
+                    let args = &params["arguments"];
+                    match (args["host"].as_str(), args["id"].as_str()) {
+                        (Some(host), Some(run)) if host.len() == 36 && run.len() == 36 => {
+                            tool_result(
+                                self.host_call(
+                                    json!({"op":"host_maintenance","host":host,
+                                "request":{"operation":"check_project","id":run}}),
+                                    thread,
+                                )
+                                .await,
+                            )
+                        }
+                        _ => tool_result(Err(
+                            "Choose a host ID from list_ox_hosts and a stable request UUID.".into(),
+                        )),
+                    }
+                }
                 Some("maintain_ox_host") => {
                     let args = &params["arguments"];
                     let host = args["host"].as_str().filter(|id| id.len() == 36);
@@ -1800,9 +1818,18 @@ fn tools() -> Value {
             },
             {
                 "name":"list_ox_hosts",
-                "description":"List this session's execution host and its paired worker hosts with live resources, labels, installed runtimes, configured billing routes, link permissions and whether each host has this repository. Unreachable hosts remain listed. host_use.note is optional guidance written by the receiving operator. host_use.by_name means choose that machine explicitly rather than through Auto or a label. The note does not grant access. may_clean_disk means that host opted in to the maintain_ox_host tool for its unused package cache. named_placements lists the available rule names, and background_placement is the project's opt-in recommendation for long, portable workers. project_placement and project_rules report this project's worker rules: routes outside its allowed_routes are not listed, and default_route is advice.",
+                "description":"List this session's execution host and its paired worker hosts with live resources, labels, installed runtimes, configured billing routes, link permissions and whether each host has this repository. Unreachable hosts remain listed. host_use.note is optional guidance written by the receiving operator. host_use.by_name means choose that machine explicitly rather than through Auto or a label. The note does not grant access. approved_project_check names the receiver-selected project eligible for check_ox_host_project. may_clean_disk means that host opted in to the maintain_ox_host tool for its unused package cache. named_placements lists the available rule names, and background_placement is the project's opt-in recommendation for long, portable workers. project_placement and project_rules report this project's worker rules: routes outside its allowed_routes are not listed, and default_route is advice.",
                 "inputSchema":{"type":"object","properties":{},"additionalProperties":false},
                 "annotations":{"readOnlyHint":true,"openWorldHint":false}
+            },
+            {
+                "name":"check_ox_host_project",
+                "description":"Run the receiving operator’s isolated Python unittest check on the approved project’s committed snapshot. Use a linked host whose inventory shows approved_project_check. The result is a status and checked commit, without paths or test output. Reuse the same request UUID to check an interrupted or still-running operation.",
+                "inputSchema":{"type":"object","additionalProperties":false,"properties":{
+                    "host":{"type":"string","description":"Stable host ID from list_ox_hosts."},
+                    "id":{"type":"string","description":"Stable request UUID."}
+                },"required":["host","id"]},
+                "annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":true}
             },
             {
                 "name":"maintain_ox_host",

@@ -36,8 +36,8 @@ impl Engine {
         thread::spawn(move || {
             let result = call(&registry, &host, request).map_err(|error| {
                 let message = error.to_string();
-                if let Request::Reclaim { id } = request {
-                    format!("{message} Check the outcome with the same cleanup ID {id} before starting another cleanup.")
+                if let Request::Reclaim { id } | Request::CheckProject { id } = request {
+                    format!("{message} Check the outcome with the same operation ID {id} before starting another operation.")
                 } else {
                     message
                 }

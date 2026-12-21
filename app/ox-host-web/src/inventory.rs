@@ -62,6 +62,10 @@ struct Peer {
     host_use: Option<crate::devices::HostUse>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     may_clean_disk: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pause: Option<crate::devices::HostPause>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    approved_project_check: Option<String>,
 }
 #[derive(Default)]
 pub(crate) struct Cache(tokio::sync::Mutex<Option<(Instant, Inventory, HashSet<String>)>>);
@@ -178,6 +182,8 @@ pub(crate) fn report(
     grant: WorkerGrant,
     host_use: crate::devices::HostUse,
     may_clean_disk: bool,
+    pause: Option<crate::devices::HostPause>,
+    approved_project_check: Option<String>,
 ) -> io::Result<Value> {
     if !grant.may_launch {
         inventory.host.subscription_limits.clear();
@@ -188,6 +194,8 @@ pub(crate) fn report(
         grant,
         host_use: Some(host_use),
         may_clean_disk,
+        pause,
+        approved_project_check,
     })?)
 }
 async fn query_peer(
@@ -253,6 +261,12 @@ fn check_peer(
     if !peer.inventory.linked_read {
         return Err(io::Error::other(format!(
             "Update {target} to run linked workers."
+        )));
+    }
+    if let Some(pause) = peer.pause {
+        return Err(io::Error::other(format!(
+            "{target} is {}.",
+            pause.label().to_lowercase()
         )));
     }
     if !peer.grant.may_launch {

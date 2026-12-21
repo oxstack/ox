@@ -998,11 +998,19 @@ On the receiving machine, open **Settings → Host & Fleet → Worker links** an
 
 Use **Edit note for agents** to give that linked host guidance such as “Use for iOS simulator tests when I ask.” The next `list_ox_hosts` call from a session on that host shows the note and placement preference alongside the link’s grants. A remote worker discovers links from the machine running that worker. The note can enter the agent’s model context. Actual launch and command access come from the link’s separate grants.
 
+Use **Pause worker launches** on the incoming link to keep it paired while it stops accepting new jobs. Choose an hour, a day, or until you resume it. The receiver owns the countdown and restores the previous launch setting when it expires. Running workers keep their current owner and can finish. Disk cleanup and full shells have their own controls.
+
 ### Reclaim unused OX packages on a linked host
 
 For an installer-managed package host, the incoming link’s **Automatic disk cleanup** switch lets that linked host estimate and reclaim unused OX packages through `maintain_ox_host`. Keep it off on links that should leave disk maintenance to you. The action does not require a shell. It keeps current, rollback, staged and leased releases and only scans the OX package store.
 
 Set the switch on the receiving machine under **Worker links** from Desktop or Mobile. A linked agent can find the target by its stable host ID in `list_ox_hosts`. A reclaim requires a write-capable caller and a stable operation ID. After a connection or host interruption, reuse that ID to see the result or to learn that the outcome is unknown. The estimate describes storage represented by eligible packages. Filesystem sharing and other disk activity can change how much free space increases.
+
+### Offer an isolated project check
+
+On a Linux host with a supported Bubblewrap installation and system Python, choose **Isolated project check** under the incoming worker link. Choose a Git project to let the sender run Python tests from its committed snapshot. OX disables ordinary workers, full shell access, session moves, linked routines, and memory sync for that link. Clearing the check leaves those grants off until you enable them yourself. Jobs already running keep their original ownership.
+
+The sending agent discovers the project label with `list_ox_hosts` and calls `check_ox_host_project` using the host ID and a request UUID. The check returns a status and the commit checked. It receives no repository metadata, home directory, or network, and does not return test output or changes. Bubblewrap support is checked on the receiving host. An interrupted check can be queried again with the same UUID. The check uses [Bubblewrap’s namespace and mount options](https://github.com/containers/bubblewrap/blob/main/bwrap.xml) to limit what the process sees.
 
 ### Let a linked host run commands
 

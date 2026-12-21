@@ -28,6 +28,7 @@ pub(crate) struct Hosts {
     worker_address: Entity<InputState>,
     worker_code: Entity<InputState>,
     host_use_editor: Option<(String, Entity<InputState>)>,
+    project_check_editor: Option<(String, Vec<ox_host_web::devices::ProjectCheck>)>,
     address: Entity<InputState>,
     /// Also let this computer's host run workers on the host being added.
     link_workers: bool,
@@ -62,6 +63,7 @@ impl Hosts {
             worker_address: field("", "Host invitation or host URL", false, w, cx),
             worker_code: field("", "Code (for a host URL)", true, w, cx),
             host_use_editor: None,
+            project_check_editor: None,
             profile_fields: None,
             address: field("", "Invitation link, or the host’s address", false, w, cx),
             link_workers: true,
@@ -159,6 +161,7 @@ impl Hosts {
     pub(crate) fn select(&mut self, host: Option<SavedHost>, cx: &mut Context<Self>) {
         self.links = None;
         self.host_use_editor = None;
+        self.project_check_editor = None;
         self.selected = host;
         self.policy = None;
         self.file_preview = None;
@@ -532,6 +535,7 @@ impl Hosts {
                 s.selected = None;
                 s.links = None;
                 s.host_use_editor = None;
+                s.project_check_editor = None;
                 s.policy = None;
                 s.push = None;
                 s.profile_fields = None;

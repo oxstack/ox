@@ -22,6 +22,8 @@ struct Inventory {
     mode_policy: Option<ox_desk_core::host_policy::HostPolicy>,
     host_use: Option<std::collections::HashMap<String, ox_host_web::devices::HostUse>>,
     cleanup: Option<std::collections::HashMap<String, bool>>,
+    paused: Option<std::collections::HashMap<String, ox_host_web::devices::HostPause>>,
+    project_checks: Option<std::collections::HashMap<String, ox_host_web::devices::ProjectCheck>>,
 }
 
 #[derive(Deserialize)]
@@ -280,6 +282,16 @@ mod tests {
     const REPLACEMENT: &str = "d9852581-0de3-4116-82b2-e24b0109eb34";
 
     #[test]
+    fn project_check_controls_are_disclosed_by_the_host() {
+        assert!(inventory(vec![]).project_checks.is_none());
+        let supported: Inventory = serde_json::from_value(json!({"hosts":[],"incoming":[],
+            "project_checks":{(SOURCE):{"project":"/example/work","label":"Work"}}
+        }))
+        .unwrap();
+        assert_eq!(supported.project_checks.unwrap()[SOURCE].label, "Work");
+    }
+
+    #[test]
     fn older_inventory_has_no_host_use_and_new_inventory_preserves_each_link_note() {
         let legacy = inventory(vec![]);
         assert!(legacy.host_use.is_none());
@@ -297,6 +309,19 @@ mod tests {
         assert_eq!(policies[SOURCE].note, "Use for iOS builds");
         assert!(!policies[REPLACEMENT].by_name);
         assert_eq!(policies[REPLACEMENT].note, "Use for Linux tests");
+    }
+
+    #[test]
+    fn only_new_hosts_offer_pause_controls() {
+        assert!(inventory(vec![]).paused.is_none());
+        let supported: Inventory = serde_json::from_value(json!({
+            "hosts":[], "incoming":[],
+            "paused":{(SOURCE):{"until":null}}
+        }))
+        .unwrap();
+        let paused = supported.paused.unwrap();
+        assert_eq!(paused[SOURCE].until, None);
+        assert!(!paused.contains_key(REPLACEMENT));
     }
 
     #[test]

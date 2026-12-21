@@ -65,6 +65,79 @@ pub(super) fn execute(app: &App, device: Option<&str>, action: Action) -> io::Re
         state.edit_cleanup_access(&id, before, enabled)?;
         return Ok(json!({"cleanup":enabled}));
     }
+    if let Action::EditHostPause { id, before, length } = action {
+        let paused = client::runtime()?.block_on(set_pause(
+            app,
+            device.map(str::to_owned),
+            id,
+            before,
+            length,
+        ))?;
+        return Ok(json!({"status":"applied","pause":paused}));
+    }
+    if matches!(
+        action,
+        Action::ProjectCheckChoices | Action::EditProjectCheck { .. }
+    ) {
+        let host = {
+            let state = app.state.lock().unwrap();
+            if device.is_some_and(|caller| !state.alive(caller)) {
+                return Err(io::Error::other("This device needs to pair again."));
+            }
+            state.host_id()?
+        };
+        let runtime = client::runtime()?;
+        return match action {
+            Action::ProjectCheckChoices => {
+                let projects = runtime.block_on(crate::project_check::projects(app, &host))?;
+                Ok(json!({"projects":projects}))
+            }
+            Action::EditProjectCheck {
+                id,
+                before,
+                project,
+            } => {
+                let selected = if let Some(path) = project {
+                    let choices = runtime.block_on(crate::project_check::projects(app, &host))?;
+                    Some(
+                        choices
+                            .into_iter()
+                            .find(|choice| choice.project == path)
+                            .ok_or_else(|| {
+                                io::Error::other(
+                                    "The registered project or isolation capability changed.",
+                                )
+                            })?,
+                    )
+                } else {
+                    None
+                };
+                let caller = device.map(str::to_owned);
+                let enabled = selected.is_some();
+                runtime.block_on(super::run_state_disk(
+                    app,
+                    move |state| {
+                        if caller.as_deref().is_some_and(|caller| !state.alive(caller)) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                "This device needs to pair again.",
+                            ));
+                        }
+                        Ok((
+                            Some(state.prepare_project_check(&id, before, selected)?),
+                            (),
+                        ))
+                    },
+                    |state, _| state.signal(),
+                ))?;
+                if enabled {
+                    app.shells.end_denied(&app.state);
+                }
+                Ok(json!({"status":"applied"}))
+            }
+            _ => unreachable!("matched a project check action"),
+        };
+    }
     let (registry, destinations, source_id, name, origin) = {
         let s = app.state.lock().unwrap();
         if device.is_some_and(|id| !s.alive(id)) {
@@ -113,7 +186,11 @@ pub(super) fn execute(app: &App, device: Option<&str>, action: Action) -> io::Re
         Ok(describe(&host))
     };
     match action {
-        Action::EditHostUse { .. } | Action::EditHostCleanup { .. } => {
+        Action::EditHostUse { .. }
+        | Action::EditHostCleanup { .. }
+        | Action::EditHostPause { .. }
+        | Action::ProjectCheckChoices
+        | Action::EditProjectCheck { .. } => {
             unreachable!("handled before loading outbound links")
         }
         Action::WorkerLinks => {
@@ -151,11 +228,20 @@ pub(super) fn execute(app: &App, device: Option<&str>, action: Action) -> io::Re
             } else {
                 None
             };
+            let paused: std::collections::HashMap<_, _> = incoming
+                .iter()
+                .filter_map(|device| {
+                    state
+                        .host_pause(&device.id)
+                        .map(|pause| (device.id.clone(), pause))
+                })
+                .collect();
+            let project_checks = state.project_checks()?;
             let mode_policy = state.mode_policy(None).ok();
             Ok(
                 json!({"hosts":rows.iter().map(describe).collect::<Vec<_>>(), "available":known, "incoming":incoming,
                     "supports_session_moves": app.moves.is_some(),
-                    "supports_routine_access": app.jobs.is_some(), "mode_policy": mode_policy, "host_use": host_use, "cleanup": cleanup}),
+                    "supports_routine_access": app.jobs.is_some(), "mode_policy": mode_policy, "host_use": host_use, "cleanup": cleanup, "paused": paused, "project_checks":project_checks}),
             )
         }
         Action::LinkPairedHost { host } => {
@@ -248,4 +334,57 @@ pub(super) fn execute(app: &App, device: Option<&str>, action: Action) -> io::Re
             Ok(json!({"removed":true, "revoked":revoked}))
         }
     }
+}
+
+async fn set_pause(
+    app: &App,
+    caller: Option<String>,
+    id: String,
+    before: Option<crate::devices::HostPause>,
+    length: Option<crate::devices::PauseLength>,
+) -> io::Result<Option<crate::devices::HostPause>> {
+    super::run_state_disk(
+        app,
+        move |state| {
+            if caller.as_deref().is_some_and(|caller| !state.alive(caller)) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "This device needs to pair again.",
+                ));
+            }
+            let (staged, pause) = state.prepare_worker_pause(&id, before, length)?;
+            Ok((Some(staged), pause))
+        },
+        |state, _| state.signal(),
+    )
+    .await
+}
+
+pub(super) fn start_pause_timer(app: App) {
+    let mut changes = app.state.lock().unwrap().changed.subscribe();
+    tokio::spawn(async move {
+        loop {
+            let next = app.state.lock().unwrap().next_pause_expiry();
+            match next {
+                Some((id, pause, wait)) if wait.is_zero() => {
+                    match set_pause(&app, None, id, Some(pause), None).await {
+                        Ok(_) => (),
+                        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+                        Err(_) => tokio::time::sleep(std::time::Duration::from_secs(5)).await,
+                    }
+                }
+                Some((_, _, wait)) => {
+                    tokio::select! {
+                        _ = tokio::time::sleep(wait.min(std::time::Duration::from_secs(60))) => (),
+                        change = changes.changed() => if change.is_err() { break; },
+                    }
+                }
+                None => {
+                    if changes.changed().await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
 }
