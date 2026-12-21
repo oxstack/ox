@@ -48,6 +48,39 @@ pub struct HostUse {
     pub note: String,
 }
 
+/// A receiving host's acknowledged pause for linked work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostPause {
+    pub until: Option<i64>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PauseLength {
+    Hour,
+    Day,
+    UntilResumed,
+}
+
+impl HostPause {
+    pub fn label(self) -> String {
+        let Some(until) = self.until else {
+            return "Paused until resumed".into();
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs() as i64);
+        let minutes = (until.saturating_sub(now).max(0) as u64).div_ceil(60);
+        if minutes == 0 {
+            "Paused · waiting for host to resume".into()
+        } else if minutes < 60 {
+            format!("Paused · {minutes} min left")
+        } else {
+            format!("Paused · {} h left", minutes.div_ceil(60))
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Device {
     #[serde(default)]

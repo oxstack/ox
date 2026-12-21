@@ -176,6 +176,7 @@ async fn serve(
             dir.clone(),
         ))),
     };
+    worker_links::start_pause_timer(app.clone());
     let local = crate::admin::socket_path(&dir);
     state::private_dir(local.parent().expect("admin socket directory"))?;
     if let Ok(meta) = fs::symlink_metadata(&local) {
@@ -1107,6 +1108,7 @@ async fn worker_link(
                 && state
                     .cleanup_access(&grant.source)
                     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+            state.host_pause(&id),
         )
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
     ))
@@ -2144,6 +2146,26 @@ mod tests {
         let inventory = inventory.unwrap();
         assert_eq!(inventory["host_use"], reply["host_use"]);
         assert_eq!(inventory["grant"], info["grant"]);
+        let paused = desktop
+            .settings(json!({
+                "action":"edit_host_pause", "id":id, "before":null, "length":"hour"
+            }))
+            .await
+            .unwrap();
+        assert_eq!(paused["status"], "applied");
+        assert!(paused["pause"]["until"].is_i64());
+        let paused_info = link.worker_request(json!({"action":"info"})).await.unwrap();
+        assert_eq!(paused_info["grant"]["may_launch"], false);
+        let resumed = desktop
+            .settings(json!({
+                "action":"edit_host_pause", "id":id, "before":paused["pause"], "length":null
+            }))
+            .await
+            .unwrap();
+        assert_eq!(resumed, json!({"status":"applied","pause":null}));
+        let resumed_info = link.worker_request(json!({"action":"info"})).await.unwrap();
+        assert_eq!(resumed_info["grant"], info["grant"]);
+
         state
             .lock()
             .unwrap()

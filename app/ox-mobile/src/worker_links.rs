@@ -22,6 +22,7 @@ struct Inventory {
     mode_policy: Option<ox_desk_core::host_policy::HostPolicy>,
     host_use: Option<std::collections::HashMap<String, ox_host_web::devices::HostUse>>,
     cleanup: Option<std::collections::HashMap<String, bool>>,
+    paused: Option<std::collections::HashMap<String, ox_host_web::devices::HostPause>>,
 }
 
 #[derive(Deserialize)]
@@ -297,6 +298,19 @@ mod tests {
         assert_eq!(policies[SOURCE].note, "Use for iOS builds");
         assert!(!policies[REPLACEMENT].by_name);
         assert_eq!(policies[REPLACEMENT].note, "Use for Linux tests");
+    }
+
+    #[test]
+    fn only_new_hosts_offer_pause_controls() {
+        assert!(inventory(vec![]).paused.is_none());
+        let supported: Inventory = serde_json::from_value(json!({
+            "hosts":[], "incoming":[],
+            "paused":{(SOURCE):{"until":null}}
+        }))
+        .unwrap();
+        let paused = supported.paused.unwrap();
+        assert_eq!(paused[SOURCE].until, None);
+        assert!(!paused.contains_key(REPLACEMENT));
     }
 
     #[test]

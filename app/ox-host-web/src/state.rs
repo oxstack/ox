@@ -128,12 +128,25 @@ fn default_inactive_expiry() -> Option<i64> {
 fn is_default_inactive_expiry(value: &Option<i64>) -> bool {
     *value == Some(INACTIVE)
 }
+const PAUSES: &str = "worker-pauses.json";
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+struct PauseRecord {
+    pause: crate::devices::HostPause,
+    resume_launch: bool,
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
+}
+
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct Disk {
     /// Unused. Older releases require it to read this file.
     #[serde(default)]
     port: u16,
     devices: HashMap<String, Registered>,
+    // Separate so an older registry writer keeps the resume schedule.
+    #[serde(skip)]
+    pauses: HashMap<String, PauseRecord>,
     /// The host answers on its own key.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     iroh: bool,
@@ -163,6 +176,7 @@ impl Default for Disk {
         Self {
             port: 0,
             devices: HashMap::new(),
+            pauses: HashMap::new(),
             iroh: false,
             iroh_known: false,
             legacy_tailscale: Vec::new(),
@@ -173,6 +187,7 @@ impl Default for Disk {
 }
 impl Disk {
     fn split(mut self) -> (Self, WorkerDisk) {
+        self.pauses.clear();
         let (hosts, devices) = self
             .devices
             .into_iter()
@@ -395,6 +410,7 @@ impl State {
         let mut disk: Disk = read_registry(&dir.join("remote.json"))?;
         disk.devices
             .retain(|_, r| r.device.class != DeviceClass::Host && r.device.worker.is_none());
+        disk.pauses = read_registry(&dir.join(PAUSES))?;
         let workers: WorkerDisk = read_registry(&dir.join("incoming-worker-hosts.json"))?;
         disk.devices
             .extend(workers.devices.into_iter().filter(|(_, r)| {
@@ -452,6 +468,26 @@ impl State {
                     .retain(|l| l.dropped_at.saturating_add(INACTIVE) > now);
             })?;
         }
+        if state.disk.pauses.iter().any(|(id, _)| {
+            state
+                .disk
+                .devices
+                .get(id)
+                .and_then(|row| row.device.worker.as_ref())
+                .is_some_and(|grant| grant.may_launch)
+        }) {
+            state.update(|disk| {
+                for id in disk.pauses.keys() {
+                    if let Some(grant) = disk
+                        .devices
+                        .get_mut(id)
+                        .and_then(|row| row.device.worker.as_mut())
+                    {
+                        grant.may_launch = false;
+                    }
+                }
+            })?;
+        }
         Ok(state)
     }
     /// Async lock that serializes disk-persisting `State` mutations so their
@@ -503,6 +539,16 @@ impl State {
         let (operators, workers) = disk.clone().split();
         let (old_operators, old_workers) = self.disk.clone().split();
         let mut files = Vec::new();
+        let pauses_changed = disk.pauses != self.disk.pauses;
+        // Record a new pause intent first. On restart, finish closing the grant
+        // if the process stopped before that second write.
+        let starting_pause = disk
+            .pauses
+            .keys()
+            .any(|id| !self.disk.pauses.contains_key(id));
+        if pauses_changed && starting_pause {
+            files.push((PAUSES, serde_json::to_vec(&disk.pauses)?));
+        }
         // Write the worker grants first, so a change that drops both groups
         // never leaves a worker grant behind the operator registry.
         if workers != old_workers && !(workers.devices.is_empty() && old_workers.devices.is_empty())
@@ -511,6 +557,9 @@ impl State {
         }
         if operators != old_operators {
             files.push(("remote.json", serde_json::to_vec(&operators)?));
+        }
+        if pauses_changed && !starting_pause {
+            files.push((PAUSES, serde_json::to_vec(&disk.pauses)?));
         }
         Ok(StagedDiskWrite {
             plan: DiskWritePlan {
@@ -1417,6 +1466,83 @@ impl State {
         write_registry_bytes(dir, "host-use.json", &bytes)
     }
 
+    pub(crate) fn host_pause(&self, id: &str) -> Option<crate::devices::HostPause> {
+        self.disk.pauses.get(id).map(|record| record.pause)
+    }
+
+    pub(crate) fn next_pause_expiry(
+        &self,
+    ) -> Option<(String, crate::devices::HostPause, std::time::Duration)> {
+        let now = now();
+        self.disk
+            .pauses
+            .iter()
+            .filter(|(id, _)| self.worker_grant(id).is_some())
+            .filter_map(|(id, record)| Some((record.pause.until?, id, record.pause)))
+            .min_by_key(|(until, _, _)| *until)
+            .map(|(until, id, pause)| {
+                (
+                    id.clone(),
+                    pause,
+                    std::time::Duration::from_secs(until.saturating_sub(now).max(0) as u64),
+                )
+            })
+    }
+
+    pub(crate) fn prepare_worker_pause(
+        &self,
+        id: &str,
+        before: Option<crate::devices::HostPause>,
+        length: Option<crate::devices::PauseLength>,
+    ) -> io::Result<(StagedDiskWrite, Option<crate::devices::HostPause>)> {
+        use crate::devices::{HostPause, PauseLength};
+        let grant = self
+            .worker_grant(id)
+            .ok_or_else(|| io::Error::other("Unknown worker link"))?;
+        let previous = self.disk.pauses.get(id);
+        if previous.map(|record| record.pause) != before {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "The pause changed. Refresh the link before saving.",
+            ));
+        }
+        let resume_launch = previous.map_or(grant.may_launch, |record| record.resume_launch);
+        let changed = length.map(|length| HostPause {
+            until: match length {
+                PauseLength::Hour => Some(now().saturating_add(3600)),
+                PauseLength::Day => Some(now().saturating_add(24 * 3600)),
+                PauseLength::UntilResumed => None,
+            },
+        });
+        let staged = self.prepare_update(|disk| {
+            let grant = disk
+                .devices
+                .get_mut(id)
+                .unwrap()
+                .device
+                .worker
+                .as_mut()
+                .unwrap();
+            if let Some(pause) = changed {
+                grant.may_launch = false;
+                disk.pauses.insert(
+                    id.to_owned(),
+                    PauseRecord {
+                        pause,
+                        resume_launch,
+                        extra: previous
+                            .map(|record| record.extra.clone())
+                            .unwrap_or_default(),
+                    },
+                );
+            } else if previous.is_some() {
+                grant.may_launch = resume_launch;
+                disk.pauses.remove(id);
+            }
+        })?;
+        Ok((staged, changed))
+    }
+
     pub(crate) fn prepare_edit_worker(
         &self,
         id: &str,
@@ -1434,6 +1560,12 @@ impl State {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "Worker access changed. Refresh this link before saving.",
+            ));
+        }
+        if self.host_pause(id).is_some() && may_launch != grant.may_launch {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "Resume this link before changing worker launches.",
             ));
         }
         grant.may_launch = may_launch;
@@ -1725,6 +1857,7 @@ impl State {
     pub(crate) fn prepare_revoke(&self, id: &str) -> io::Result<StagedDiskWrite> {
         self.prepare_update(|d| {
             d.devices.remove(id);
+            d.pauses.remove(id);
         })
     }
     pub(crate) fn commit_revoke(&mut self, id: &str) {
@@ -3177,6 +3310,66 @@ mod tests {
         restored.revoke(&id).unwrap();
         assert!(restored.identity(&token).is_none());
         assert!(restored.worker_grant(&replacement).is_some());
+    }
+
+    #[test]
+    fn timed_worker_pause_survives_a_partial_write_and_an_older_registry_writer() {
+        use crate::devices::PauseLength;
+        let _unpin = Unpin;
+        let start = 1_900_000_000;
+        at(start);
+        let dir = private();
+        let mut state = open(dir.path());
+        let (key, public) = device_key();
+        let invite = state
+            .invite(Grants {
+                worker: true,
+                ..Grants::NONE
+            })
+            .unwrap()
+            .short_code
+            .unwrap();
+        let token = state
+            .pair(
+                &invite,
+                &public,
+                &sign(&key, &format!("{invite}.host.{SOURCE}")),
+                "Studio",
+                worker(),
+            )
+            .unwrap();
+        let id = state.identity(&token).unwrap();
+        let first = state.worker_grant(&id).unwrap().clone();
+        assert!(first.may_launch);
+        let (mut staged, paused) = state
+            .prepare_worker_pause(&id, None, Some(PauseLength::Hour))
+            .unwrap();
+        assert_eq!(paused.unwrap().until, Some(start + 3600));
+        // The intent reached disk but the legacy grant did not change.
+        let plan = staged.take_plan();
+        let (name, data) = &plan.files[0];
+        assert_eq!(*name, PAUSES);
+        write_registry_bytes(dir.path(), name, data).unwrap();
+        drop(state);
+        let mut recovered = open(dir.path());
+        assert!(!recovered.worker_grant(&id).unwrap().may_launch);
+        assert_eq!(recovered.host_pause(&id), paused);
+        // An older binary reads and rewrites the incoming registry. The old
+        // reader sees launches disabled and has no pause fields to rewrite.
+        let old: WorkerDisk =
+            read_registry(&dir.path().join("incoming-worker-hosts.json")).unwrap();
+        assert!(!old.devices[&id].device.worker.as_ref().unwrap().may_launch);
+        write_registry(dir.path(), "incoming-worker-hosts.json", &old).unwrap();
+        assert_eq!(open(dir.path()).host_pause(&id), paused);
+        assert_eq!(recovered.next_pause_expiry().unwrap().2.as_secs(), 3600);
+        at(start + 3600);
+        assert!(recovered.next_pause_expiry().unwrap().2.is_zero());
+        let (mut staged, after) = recovered.prepare_worker_pause(&id, paused, None).unwrap();
+        assert!(after.is_none());
+        staged.take_plan().write_to_disk().unwrap();
+        recovered.commit_update(staged);
+        assert_eq!(recovered.worker_grant(&id).unwrap(), &first);
+        assert!(open(dir.path()).host_pause(&id).is_none());
     }
 
     #[test]

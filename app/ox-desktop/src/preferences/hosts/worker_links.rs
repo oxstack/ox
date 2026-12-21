@@ -3,7 +3,7 @@
 use super::*;
 use ox_desk_core::modes::Level;
 use ox_host_web::admin::{self, WorkerGrant, WorkerLinkAction as Action};
-use ox_host_web::devices::HostUse;
+use ox_host_web::devices::{HostPause, HostUse, PauseLength};
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::HashMap;
@@ -26,6 +26,7 @@ pub(super) struct Directory {
     mode_policy: Option<HostPolicy>,
     host_use: Option<HashMap<String, HostUse>>,
     cleanup: Option<HashMap<String, bool>>,
+    paused: Option<HashMap<String, HostPause>>,
 }
 
 /// What the command grant of an incoming link means.
@@ -149,6 +150,43 @@ impl Hosts {
                 s.host_use_editor = None;
                 s.links = Some(links);
                 s.notice = "Host use saved.".into();
+            },
+        );
+    }
+
+    fn save_host_pause(
+        &mut self,
+        id: String,
+        before: Option<HostPause>,
+        length: Option<PauseLength>,
+        cx: &mut Context<Self>,
+    ) {
+        #[derive(Deserialize)]
+        struct Reply {
+            status: Option<String>,
+            error: Option<String>,
+        }
+        let selected = self.selected.clone();
+        self.work(
+            cx,
+            move || {
+                let reply: Reply = call(
+                    selected.as_ref(),
+                    Action::EditHostPause { id, before, length },
+                )?;
+                if let Some(error) = reply.error {
+                    return Err(io::Error::other(error));
+                }
+                if reply.status.as_deref() != Some("applied") {
+                    return Err(io::Error::other(
+                        "The host did not confirm the pause change.",
+                    ));
+                }
+                directory(selected.as_ref())
+            },
+            |view, links, _| {
+                view.links = Some(links);
+                view.notice = "Host availability saved.".into();
             },
         );
     }
@@ -519,6 +557,11 @@ impl Hosts {
             };
             let id = incoming.id.clone();
             let grant = before.clone();
+            let pause = links
+                .paused
+                .as_ref()
+                .and_then(|paused| paused.get(&id))
+                .copied();
             section = section
                 .child(incoming.label.clone())
                 .when_some(
@@ -527,6 +570,21 @@ impl Hosts {
                         section.child(self.host_use_controls(p, &id, i, setting, cx))
                     },
                 )
+                .when(links.paused.is_some() && (grant.may_launch || pause.is_some()), |section| {
+                    let choices: &[(&str, Option<PauseLength>)] = if pause.is_some() {
+                        &[("Resume now", None)]
+                    } else {
+                        &[("Pause 1 hour", Some(PauseLength::Hour)), ("Pause 1 day", Some(PauseLength::Day)),
+                          ("Pause until resumed", Some(PauseLength::UntilResumed))]
+                    };
+                    section.child("Pause worker launches").when_some(pause, |section, pause| section.child(pause.label()))
+                        .child(row().flex_wrap().children(choices.iter().map(|&(label, length)| {
+                            let id = id.clone();
+                            button(p, (label, i), label.to_owned(), false, !self.busy, cx.listener(move |s, _, _, cx| {
+                                s.save_host_pause(id.clone(), pause, length, cx);
+                            }))
+                        })))
+                })
                 .when_some(links.cleanup.as_ref().and_then(|entries| entries.get(&id)).copied(), |section, enabled| {
                     let id = id.clone();
                     section.child(kit::choice_button(
@@ -545,7 +603,7 @@ impl Hosts {
                         "Allow worker launches · Off"
                     },
                     grant.may_launch,
-                    !self.busy,
+                    !self.busy && pause.is_none(),
                     cx.listener(move |s, _, _, cx| {
                         s.worker_access(
                             id.clone(),

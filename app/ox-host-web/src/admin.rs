@@ -396,6 +396,11 @@ pub struct RelayHealth {
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum WorkerLinkAction {
     WorkerLinks,
+    EditHostPause {
+        id: String,
+        before: Option<crate::devices::HostPause>,
+        length: Option<crate::devices::PauseLength>,
+    },
     EditHostCleanup {
         id: String,
         before: bool,

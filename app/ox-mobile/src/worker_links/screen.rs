@@ -16,7 +16,7 @@ use gpui_component::{
 use ox_desk_core::modes::Level;
 use ox_host_web::{
     client::{self, PairedClient},
-    devices::HostUse,
+    devices::{HostPause, HostUse, PauseLength},
 };
 use serde_json::json;
 use std::io::ErrorKind;
@@ -130,6 +130,57 @@ impl WorkerLinks {
                             hide_keyboard_now();
                         }
                         view.notice = Some("Host use saved.");
+                    }
+                    Err(error) => view.error = Some(error),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn save_host_pause(
+        &mut self,
+        id: String,
+        before: Option<HostPause>,
+        length: Option<PauseLength>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.error = None;
+        self.notice = None;
+        let client = self.client.clone();
+        let task = cx.background_spawn(async move {
+            let runtime = client::runtime().map_err(|_| "Could not connect to the host.")?;
+            runtime.block_on(async move {
+                let reply = client
+                    .settings(json!({
+                        "action":"edit_host_pause","id":id,"before":before,"length":length
+                    }))
+                    .await
+                    .map_err(
+                        |_| "Could not confirm the pause. Refresh the link before retrying.",
+                    )?;
+                if reply["status"] != "applied" {
+                    return Err(
+                        "The host refused the pause change. Refresh the link before retrying.",
+                    );
+                }
+                read_inventory(&client).await
+            })
+        });
+        self._request = Some(cx.spawn_in(window, async move |view, cx| {
+            let result = task.await;
+            let _ = view.update_in(cx, |view, _, cx| {
+                view.busy = false;
+                match result {
+                    Ok(inventory) => {
+                        view.inventory = Some(inventory);
+                        view.notice = Some("Host availability saved.");
                     }
                     Err(error) => view.error = Some(error),
                 }
@@ -535,6 +586,11 @@ fn incoming(
     cx: &mut Context<WorkerLinks>,
 ) -> gpui::Div {
     let palette = Palette::get(cx);
+    let pause = link
+        .id
+        .as_deref()
+        .and_then(|id| inventory.paused.as_ref()?.get(id))
+        .copied();
     let grant = &link.worker;
     let (mode, mode_tone) = match grant.ceiling {
         Level::Read => ("READ", Tone::Accent),
@@ -626,6 +682,38 @@ fn incoming(
     }) {
         card = card.child(host_use_controls(view, id, index, setting, palette, cx));
     }
+    if let Some(id) = link
+        .id
+        .as_ref()
+        .filter(|_| inventory.paused.is_some() && (grant.may_launch || pause.is_some()))
+    {
+        let choices: &[(&str, Option<PauseLength>)] = if pause.is_some() {
+            &[("Resume now", None)]
+        } else {
+            &[
+                ("Pause 1 hour", Some(PauseLength::Hour)),
+                ("Pause 1 day", Some(PauseLength::Day)),
+                ("Pause until resumed", Some(PauseLength::UntilResumed)),
+            ]
+        };
+        card = card
+            .child(title("Pause worker launches", palette))
+            .when_some(pause, |card, pause| card.child(pause.label()))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .children(choices.iter().map(|&(label, length)| {
+                        let id = id.clone();
+                        button((label, index), label)
+                            .disabled(view.busy)
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.save_host_pause(id.clone(), pause, length, window, cx)
+                            }))
+                    })),
+            );
+    }
     if let Some((id, enabled)) = link.id.clone().and_then(|id| {
         inventory
             .cleanup
@@ -714,6 +802,9 @@ fn incoming(
         GrantKind::Moves,
         GrantKind::Routines,
     ] {
+        if kind == GrantKind::Launch && pause.is_some() {
+            continue;
+        }
         if kind == GrantKind::Moves && !inventory.supports_session_moves {
             continue;
         }
