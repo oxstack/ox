@@ -20,6 +20,7 @@ struct Inventory {
     #[serde(default)]
     supports_routine_access: bool,
     mode_policy: Option<ox_desk_core::host_policy::HostPolicy>,
+    host_use: Option<std::collections::HashMap<String, ox_host_web::devices::HostUse>>,
 }
 
 #[derive(Deserialize)]

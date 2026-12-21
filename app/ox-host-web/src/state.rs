@@ -1287,6 +1287,86 @@ impl State {
         }
         self.disk.devices.get(id)?.device.worker.as_ref()
     }
+    /// Read separately from the paired-device registry so an older running
+    /// host can update its registry without discarding these settings.
+    pub(crate) fn host_use(&self, source: &str) -> io::Result<crate::devices::HostUse> {
+        Self::host_use_in(&self.host_use_entries()?, source)
+    }
+
+    pub(crate) fn host_uses(
+        &self,
+        devices: &[Device],
+    ) -> io::Result<HashMap<String, crate::devices::HostUse>> {
+        let entries = self.host_use_entries()?;
+        devices
+            .iter()
+            .filter_map(|device| {
+                let grant = device.worker.as_ref()?;
+                Some(
+                    Self::host_use_in(&entries, &grant.source)
+                        .map(|setting| (device.id.clone(), setting)),
+                )
+            })
+            .collect()
+    }
+
+    fn host_use_in(
+        entries: &serde_json::Map<String, serde_json::Value>,
+        source: &str,
+    ) -> io::Result<crate::devices::HostUse> {
+        entries
+            .get(source)
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()
+            .map(|setting| setting.unwrap_or_default())
+            .map_err(io::Error::from)
+    }
+
+    fn host_use_entries(&self) -> io::Result<serde_json::Map<String, serde_json::Value>> {
+        read_registry(&self.dir.join("host-use.json"))
+    }
+
+    pub(crate) fn edit_host_use(
+        &self,
+        id: &str,
+        before: &crate::devices::HostUse,
+        mut after: crate::devices::HostUse,
+    ) -> io::Result<crate::devices::HostUse> {
+        let grant = self
+            .worker_grant(id)
+            .ok_or_else(|| io::Error::other("Unknown worker link"))?;
+        let mut entries = self.host_use_entries()?;
+        let current = Self::host_use_in(&entries, &grant.source)?;
+        if &current != before {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "Host use changed. Refresh this link before saving.",
+            ));
+        }
+        after.note = after.note.trim().to_owned();
+        if after.note.chars().count() > 512 || after.note.chars().any(char::is_control) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Enter an agent note of up to 512 characters on one line.",
+            ));
+        }
+        let entry = entries
+            .entry(grant.source.clone())
+            .or_insert_with(|| serde_json::json!({}));
+        let entry = entry
+            .as_object_mut()
+            .ok_or_else(|| io::Error::other("Stored host use record is unreadable"))?;
+        entry.insert("note".into(), after.note.clone().into());
+        entry.insert("by_name".into(), after.by_name.into());
+        let bytes = serde_json::to_vec(&entries)?;
+        if bytes.len() >= 1024 * 1024 {
+            return Err(io::Error::other("Host use registry is full."));
+        }
+        write_registry_bytes(&self.dir, "host-use.json", &bytes)?;
+        Ok(after)
+    }
+
     pub(crate) fn prepare_edit_worker(
         &self,
         id: &str,
@@ -3047,6 +3127,69 @@ mod tests {
         restored.revoke(&id).unwrap();
         assert!(restored.identity(&token).is_none());
         assert!(restored.worker_grant(&replacement).is_some());
+    }
+
+    #[test]
+    fn host_use_is_scoped_to_the_link_source_and_preserves_newer_fields() {
+        use crate::devices::HostUse;
+        let dir = private();
+        let mut state = open(dir.path());
+        let (key, public) = device_key();
+        let invite = state
+            .invite(Grants {
+                worker: true,
+                ..Grants::NONE
+            })
+            .unwrap()
+            .short_code
+            .unwrap();
+        let token = state
+            .pair(
+                &invite,
+                &public,
+                &sign(&key, &format!("{invite}.host.{SOURCE}")),
+                "Studio",
+                worker(),
+            )
+            .unwrap();
+        let id = state.identity(&token).unwrap();
+        let mut entries = serde_json::Map::new();
+        entries.insert(
+            SOURCE.into(),
+            serde_json::json!({"future_field":{"enabled":true}}),
+        );
+        write_registry(dir.path(), "host-use.json", &entries).unwrap();
+        let policy = HostUse {
+            note: "Use for iOS builds".into(),
+            by_name: true,
+        };
+        assert_eq!(state.host_use(SOURCE).unwrap(), HostUse::default());
+        state
+            .edit_host_use(&id, &HostUse::default(), policy.clone())
+            .unwrap();
+        assert_eq!(
+            state.host_use("unrelated-source").unwrap(),
+            HostUse::default()
+        );
+        assert_eq!(
+            state
+                .edit_host_use(&id, &HostUse::default(), HostUse::default())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(
+            state.host_use_entries().unwrap()[SOURCE]["future_field"]["enabled"],
+            true
+        );
+        let mut restarted = open(dir.path());
+        assert_eq!(restarted.host_use(SOURCE).unwrap(), policy);
+        restarted.revoke(&id).unwrap();
+        assert!(
+            restarted
+                .edit_host_use(&id, &policy, HostUse::default())
+                .is_err()
+        );
     }
 
     #[test]

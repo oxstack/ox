@@ -1,0 +1,317 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OX · Host use prototype</title>
+<style>
+:root {
+  color-scheme: dark;
+  --base: #131619; --panel: #1b2024; --raised: #252c30; --line: #3b454a;
+  --ink: #f1f4f2; --muted: #adbab6; --accent: #b8ed91; --dim: #7ba85f;
+  font: 16px/1.45 system-ui, sans-serif;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--base); color: var(--ink); }
+header { border-bottom: 1px solid var(--line); background: var(--panel); }
+header div, main { max-width: 70rem; margin: auto; padding: 1rem clamp(.9rem, 3vw, 2.6rem); }
+header div, .bar, .row, .choices { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem; }
+.bar, .row { justify-content: space-between; }
+.brand, .eyebrow, .state { font-family: ui-monospace, monospace; }
+.brand, .state { color: var(--accent); }
+header span + span { color: var(--muted); }
+main { padding-top: 2rem; padding-bottom: 4rem; }
+h1, h2, p { margin: 0; overflow-wrap: anywhere; }
+h1 { font-size: clamp(1.8rem, 5vw, 2.5rem); line-height: 1.12; margin: .3rem 0; }
+h2 { font-size: 1.12rem; }
+.eyebrow { font-size: .78rem; color: var(--accent); letter-spacing: .06em; }
+.muted, small { color: var(--muted); }
+.layout { display: grid; grid-template-columns: minmax(14rem, 18rem) minmax(0, 1fr); gap: 1.5rem; margin-top: 1.5rem; }
+nav { display: grid; gap: .5rem; align-content: start; }
+button, select, textarea { font: inherit; color: inherit; }
+button, select { min-height: 44px; border: 1px solid var(--line); background: var(--raised); border-radius: .45rem; padding: .4rem .7rem; }
+button { cursor: pointer; }
+button:hover { border-color: var(--muted); }
+button[aria-pressed="true"] { border-color: var(--accent); }
+button:disabled { opacity: .55; cursor: default; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+nav button { display: grid; gap: .1rem; padding: .7rem .85rem; background: var(--panel); text-align: left; }
+nav strong { font-size: 1rem; }
+.panel { background: var(--panel); border: 1px solid var(--line); border-radius: .6rem; padding: 1rem; margin-bottom: .75rem; }
+.panel > * + *, .stack > * + * { margin-top: .65rem; }
+.row > :first-child { min-width: 0; }
+.row small { display: block; }
+summary { cursor: pointer; min-height: 44px; align-content: center; }
+details.panel { padding-block: .25rem; }
+details.panel[open] { padding-bottom: 1rem; }
+label.block { display: block; }
+textarea { display: block; width: 100%; min-height: 5.5rem; padding: .7rem; border-radius: .45rem; border: 1px solid var(--line); background: var(--base); resize: vertical; }
+dialog { max-width: min(36rem, calc(100% - 1.5rem)); max-height: 90dvh; width: 100%; background: var(--panel); color: var(--ink); border: 1px solid var(--line); border-radius: .6rem; padding: 1rem; }
+dialog::backdrop { background: #000b; }
+.primary { background: var(--accent); border-color: var(--dim); border-bottom-width: 3px; color: #172315; font-weight: 700; }
+dl { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.6fr); gap: .45rem 1rem; margin: .8rem 0; }
+dd { margin: 0; overflow-wrap: anywhere; }
+dt { color: var(--muted); }
+.mobile { display: none; }
+[hidden] { display: none !important; }
+@media (max-width: 760px) {
+  main { padding-top: 1rem; }
+  .layout { display: block; margin-top: 1rem; }
+  .mobile { display: inline-block; }
+  main[data-detail] nav, main:not([data-detail]) article { display: none; }
+  .row select { max-width: 100%; }
+}
+</style>
+</head>
+<body>
+<header><div><span class="brand">OX</span><span>Host &amp; Fleet</span><span class="muted">Prototype · Sample hosts</span></div></header>
+<main>
+  <p class="eyebrow">Settings</p>
+  <h1>Host use</h1>
+  <div class="layout">
+    <nav aria-label="Receiving hosts" tabindex="-1"></nav>
+    <article aria-labelledby="hostname">
+      <div class="bar">
+        <div><h2 id="hostname" tabindex="-1"></h2><p class="muted">Receiving work from Home Server</p></div>
+        <button id="back" class="mobile">Close</button>
+        <small id="status" class="state" role="status"></small>
+      </div>
+      <div class="stack" style="margin-top: 1rem">
+        <section class="panel">
+          <div class="row"><h2>Availability</h2><button id="presets">Starting points</button></div>
+          <div class="choices" id="availability">
+            <button data-value="Automatic">Automatic</button><button data-value="By name">By name</button><button data-value="Paused">Paused</button>
+          </div>
+          <p class="muted" id="availability-help"></p>
+        </section>
+        <section class="panel">
+          <h2>Allowed uses</h2>
+          <div class="row"><div>Workers<small id="worker-summary"></small></div>
+            <select id="workers" aria-label="Workers">
+              <option>Off</option><option>Standard workers</option><option>Isolated project work</option>
+            </select>
+          </div>
+          <div id="worker-settings" class="stack">
+            <div class="row"><label for="project">Projects</label>
+              <select id="project"><option>All registered projects</option><option>OX iOS</option><option>Docs</option></select>
+            </div>
+            <div class="row" id="operations-row"><label for="operations">Allowed operations</label>
+              <select id="operations"><option>General workers</option><option>iOS simulator tests</option><option>Build docs</option></select>
+            </div>
+            <div class="row"><label for="results">Worker results</label>
+              <select id="results"><option>Follow project rule</option><option>Private results</option><option>Keep results here</option></select>
+            </div>
+          </div>
+          <div class="row"><div>Full shell<small>Runs as your account</small></div>
+            <select id="shell" aria-label="Full shell"><option>Off</option><option>On</option></select>
+          </div>
+        </section>
+        <details class="panel" id="disk">
+          <summary id="disk-summary"></summary>
+          <p>OX-managed download cache</p>
+          <p class="muted">Eligible downloads only. Current and rollback files are kept.</p>
+          <div class="row"><label for="cleanup">Disk cleanup</label>
+            <select id="cleanup"><option>Off</option><option>Ask each time</option><option>Run automatically</option></select>
+          </div>
+          <p id="estimate"></p>
+        </details>
+        <section class="panel">
+          <div class="row"><h2><label for="note">Note for agents</label></h2><button id="preview">Preview for agents</button></div>
+          <p class="muted" id="note-help">Shown when sessions on Home Server look for OX hosts.</p>
+          <textarea id="note" aria-describedby="note-help" placeholder="When should Home Server use this machine?"></textarea>
+        </section>
+      </div>
+    </article>
+  </div>
+</main>
+<dialog aria-labelledby="dialog-title">
+  <div class="bar"><h2 id="dialog-title"></h2><form method="dialog"><button>Close</button></form></div>
+  <div class="stack" id="dialog-content"></div>
+</dialog>
+<script>
+const get = id => document.getElementById(id);
+const nav = document.querySelector('nav');
+const main = document.querySelector('main');
+const dialog = document.querySelector('dialog');
+const startingPoints = {
+  'Standard access': { availability: 'Automatic', workers: 'Standard workers', project: 'All registered projects', operations: 'General workers', results: 'Follow project rule', shell: 'Off', cleanup: 'Off' },
+  'On request': { availability: 'By name', workers: 'Standard workers', project: 'All registered projects', operations: 'General workers', results: 'Follow project rule', shell: 'Off', cleanup: 'Off' },
+  'Maintenance only': { availability: 'By name', workers: 'Off', project: 'All registered projects', operations: 'General workers', results: 'Follow project rule', shell: 'Off', cleanup: 'Run automatically' },
+  'Project only': { availability: 'By name', workers: 'Isolated project work', project: 'OX iOS', operations: 'iOS simulator tests', results: 'Private results', shell: 'Off', cleanup: 'Off' }
+};
+const hosts = [
+  { name: 'Travel laptop', ...startingPoints['On request'], estimate: '480 MB', note: 'Use this laptop for iOS simulator tests when I ask.' },
+  { name: 'Spare PC', ...startingPoints['Maintenance only'], estimate: '6.8 GB', note: 'If disk space is low, reclaim OX download cache.' },
+  { name: 'Private laptop', ...startingPoints['Project only'], estimate: '920 MB', note: 'Use only for the approved OX iOS project. Send results back for review.' }
+];
+let selected = 0;
+const current = () => hosts[selected];
+let saveTimer;
+function add(parent, tag, text) {
+  const element = document.createElement(tag);
+  element.textContent = text;
+  parent.append(element);
+  return element;
+}
+function settingsRows(host) {
+  return [
+    ['Placement', host.pause ? 'Paused · ' + host.pause : host.availability],
+    ['Workers', host.workers],
+    ['Projects', host.workers === 'Off' ? '—' : host.project],
+    ['Allowed operations', host.workers === 'Off' ? '—' : host.operations],
+    ['Results', host.workers === 'Off' ? '—' : host.results],
+    ['Disk cleanup', host.cleanup],
+    ['Full shell', host.shell]
+  ];
+}
+function showRows(parent, rows) {
+  const list = document.createElement('dl');
+  parent.append(list);
+  for (const [label, value] of rows) {
+    add(list, 'dt', label);
+    add(list, 'dd', value);
+  }
+}
+function summary(host) {
+  if (host.pause) return 'Paused · ' + host.pause;
+  if (host.workers === 'Off' && host.cleanup !== 'Off' && host.shell === 'Off') {
+    return 'Maintenance only · ' + (host.cleanup === 'Run automatically' ? 'Automatic cleanup' : 'Asks first');
+  }
+  if (host.workers === 'Off') return host.availability + (host.shell === 'On' ? ' · Full shell on' : ' · Workers off');
+  if (host.project !== 'All registered projects') return host.availability + ' · 1 project · ' + host.results;
+  return host.availability + ' · Workers';
+}
+function renderList() {
+  nav.replaceChildren();
+  for (const [index, host] of hosts.entries()) {
+    const button = add(nav, 'button', '');
+    button.setAttribute('aria-pressed', String(selected === index));
+    add(button, 'strong', host.name);
+    add(button, 'small', summary(host));
+    button.onclick = () => {
+      selected = index;
+      clearTimeout(saveTimer);
+      get('status').textContent = '';
+      main.setAttribute('data-detail', '');
+      render();
+      get('hostname').focus();
+    };
+  }
+}
+function render() {
+  const host = current();
+  renderList();
+  get('hostname').textContent = host.name;
+  for (const button of get('availability').querySelectorAll('button')) {
+    button.setAttribute('aria-pressed', String(button.dataset.value === (host.pause ? 'Paused' : host.availability)));
+  }
+  get('availability-help').textContent = host.pause
+    ? 'New work paused · ' + host.pause + '. Select a placement option to resume.'
+    : host.availability === 'By name' ? 'Home Server can select this host explicitly.' : 'Eligible for automatic placement.';
+  for (const field of ['workers', 'project', 'operations', 'results', 'shell', 'cleanup', 'note']) get(field).value = host[field];
+  get('worker-settings').hidden = host.workers === 'Off';
+  const isolated = host.workers === 'Isolated project work';
+  get('project').options[0].disabled = isolated;
+  get('results').options[0].disabled = isolated;
+  get('shell').disabled = isolated;
+  get('operations-row').hidden = !isolated;
+  get('operations').options[1].disabled = host.project !== 'OX iOS';
+  get('operations').options[2].disabled = host.project !== 'Docs';
+  get('worker-summary').textContent = isolated ? 'Workspace isolated · Full shell off' : '';
+  get('disk-summary').textContent = 'Disk space · Cleanup ' + ({
+    Off: 'off', 'Ask each time': 'asks first', 'Run automatically': 'automatic'
+  })[host.cleanup];
+  get('estimate').textContent = 'Estimated reclaim · ' + host.estimate;
+}
+function saved() {
+  clearTimeout(saveTimer);
+  get('status').textContent = 'Saved in preview';
+  saveTimer = setTimeout(() => { get('status').textContent = ''; }, 1800);
+}
+function changed() {
+  saved();
+  render();
+}
+function openDialog(title) {
+  get('dialog-title').textContent = title;
+  const content = get('dialog-content');
+  content.replaceChildren();
+  dialog.showModal();
+  return content;
+}
+get('back').onclick = () => {
+  main.removeAttribute('data-detail');
+  nav.children[selected].focus();
+};
+for (const button of get('availability').querySelectorAll('button')) {
+  button.onclick = () => {
+    const host = current();
+    if (button.dataset.value === 'Paused') {
+      const content = openDialog('Pause ' + host.name);
+      for (const duration of ['For 1 hour', 'Until tomorrow', 'Until I resume']) {
+        add(content, 'button', duration).onclick = () => {
+          host.pause = duration.toLowerCase();
+          dialog.close();
+          changed();
+        };
+      }
+      return;
+    }
+    host.availability = button.dataset.value;
+    delete host.pause;
+    changed();
+  };
+}
+for (const field of ['workers', 'project', 'operations', 'results', 'shell', 'cleanup']) {
+  get(field).onchange = event => {
+    const host = current();
+    host[field] = event.target.value;
+    if (field === 'workers' && host.workers === 'Isolated project work') {
+      host.shell = 'Off';
+      if (host.project === 'All registered projects') host.project = 'OX iOS';
+      if (host.results === 'Follow project rule') host.results = 'Private results';
+    }
+    if (field === 'project' && host.workers === 'Isolated project work' && host.operations !== 'General workers') {
+      host.operations = host.project === 'OX iOS' ? 'iOS simulator tests' : 'Build docs';
+    }
+    if (field === 'workers' && host.workers === 'Standard workers') host.operations = 'General workers';
+    changed();
+  };
+}
+get('note').oninput = event => { current().note = event.target.value; };
+get('note').onchange = saved;
+get('preview').onclick = () => {
+  const host = current();
+  const content = openDialog('What Home Server agents see');
+  add(content, 'p', host.name);
+  showRows(content, settingsRows(host));
+  add(content, 'h2', 'Operator note');
+  add(content, 'p', host.note.trim() || 'No note set.');
+};
+get('presets').onclick = () => {
+  const content = openDialog('Starting points');
+  const options = add(content, 'div', '');
+  options.className = 'choices';
+  const details = add(content, 'div', '');
+  for (const [name, preset] of Object.entries(startingPoints)) {
+    const option = add(options, 'button', name);
+    option.setAttribute('aria-pressed', 'false');
+    option.onclick = () => {
+      for (const button of options.children) button.setAttribute('aria-pressed', String(button === option));
+      details.replaceChildren();
+      showRows(details, settingsRows(preset));
+      const apply = add(details, 'button', 'Apply starting point');
+      apply.className = 'primary';
+      apply.onclick = () => {
+        Object.assign(current(), preset);
+        delete current().pause;
+        dialog.close();
+        changed();
+      };
+    };
+  }
+};
+render();
+</script>
+</body>
+</html>

@@ -1780,7 +1780,7 @@ fn tools() -> Value {
             },
             {
                 "name":"list_ox_hosts",
-                "description":"List the parent and its paired worker hosts with live resources, labels, installed runtimes, configured billing routes, link permissions and whether each host has this repository. Unreachable hosts remain listed. named_placements lists the available rule names, and background_placement is the project's opt-in recommendation for long, portable workers. project_placement and project_rules report this project's worker rules: routes outside its allowed_routes are not listed, and default_route is advice.",
+                "description":"List this session's execution host and its paired worker hosts with live resources, labels, installed runtimes, configured billing routes, link permissions and whether each host has this repository. Unreachable hosts remain listed. host_use.note is optional guidance written by the receiving operator. host_use.by_name means choose that machine explicitly rather than through Auto or a label. The note does not grant access. named_placements lists the available rule names, and background_placement is the project's opt-in recommendation for long, portable workers. project_placement and project_rules report this project's worker rules: routes outside its allowed_routes are not listed, and default_route is advice.",
                 "inputSchema":{"type":"object","properties":{},"additionalProperties":false},
                 "annotations":{"readOnlyHint":true,"openWorldHint":false}
             },

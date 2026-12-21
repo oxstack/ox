@@ -990,6 +990,12 @@ Open **Start worker** on desktop or in the web UI. **Same as parent** is the def
 
 A new worker link starts with launches, memory sync and session moves on. The receiving host turns any of them off per link under **Worker host links**, or with `ox host memory-sync <device> off` and `ox host moves <device> off`. `ox host memory-sync` exchanges non-`local_only` memories with links that allow it. Links paired before these grants defaulted to on keep their saved setting, and a re-paired link keeps what the receiver turned off.
 
+### Set host use and agent guidance
+
+On the receiving machine, open **Settings → Host & Fleet → Worker links** and find the sending host under incoming links. Under **Host use**, choose **Automatic** to let eligible jobs find this machine through Auto or a label, or **By name** to reserve it for direct choices. A project placement rule naming this machine is a direct choice. Both hosts need Host use support for this preference to affect Auto placement.
+
+Use **Edit note for agents** to give that linked host guidance such as “Use for iOS simulator tests when I ask.” The next `list_ox_hosts` call from a session on that host shows the note and placement preference alongside the link’s grants. A remote worker discovers links from the machine running that worker. The note can enter the agent’s model context. Actual launch and command access come from the link’s separate grants.
+
 ### Let a linked host run commands
 
 A host link can also let the linking host's agents run commands on the receiving machine, without that machine being a worker host. Use it, for example, to let agents on a home server work on your laptop. The grant is separate from worker launches: a link can have workers, commands or both, and neither implies the other.

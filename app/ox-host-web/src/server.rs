@@ -1055,8 +1055,14 @@ async fn worker_link(
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     Ok(Json(
-        crate::inventory::report(inventory, grant.clone())
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        crate::inventory::report(
+            inventory,
+            grant.clone(),
+            state
+                .host_use(&grant.source)
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
     ))
 }
 async fn upgrade(
@@ -1985,7 +1991,7 @@ mod tests {
         use crate::client;
         const SOURCE: &str = "11111111-1111-4111-8111-111111111111";
         const TARGET: &str = "22222222-2222-4222-8222-222222222222";
-        let live = live::start().await;
+        let mut live = live::start().await;
         fs::write(live.state_dir().join("host-id"), TARGET).unwrap();
         let (origin, listener) = key_listener(&live).await;
         let state = live.app.state.clone();
@@ -2023,7 +2029,67 @@ mod tests {
                 .is_err()
         );
         let device = client::Invitation::parse(&invite.url, "").unwrap();
-        client::register(device, "Desktop").await.unwrap();
+        let desktop = client::register(device, "Desktop").await.unwrap();
+        let desktop = client::PairedClient::new(&origin, &desktop).unwrap();
+        let links = desktop
+            .settings(json!({"action":"worker_links"}))
+            .await
+            .unwrap();
+        let id = links["incoming"][0]["id"].as_str().unwrap();
+        let edit = json!({
+            "action":"edit_host_use", "id":id,
+            "before":links["host_use"][id],
+            "after":{"by_name":true,"note":"Use for iOS builds"}
+        });
+        assert!(link.settings(edit.clone()).await.is_err());
+        let reply = desktop.settings(edit).await.unwrap();
+        assert_eq!(reply["host_use"]["note"], "Use for iOS builds");
+        let latest = desktop
+            .settings(json!({"action":"worker_links"}))
+            .await
+            .unwrap();
+        assert_eq!(latest["host_use"][id], reply["host_use"]);
+        let inventory = link.worker_request(json!({"action":"inventory"}));
+        let stand_in = async {
+            use ox_desk_core::host_protocol::{Client, HostInfo, Server, VERSION};
+            let mut socket = BufReader::new(live.host_connected.recv().await.unwrap());
+            let mut hello = String::new();
+            socket.read_line(&mut hello).await.unwrap();
+            assert!(matches!(
+                serde_json::from_str(&hello).unwrap(),
+                Client::Hello { .. }
+            ));
+            bridge::write(
+                socket.get_mut(),
+                &Server::Hello {
+                    version: VERSION,
+                    capabilities: vec!["worker_inventory".into()],
+                    projects: vec![],
+                    routes: vec![],
+                    host: Some(HostInfo {
+                        id: Some(TARGET.into()),
+                        name: None,
+                        version: "test".into(),
+                        epoch: "test".into(),
+                        labels: vec![],
+                        resources: None,
+                        mode_policy: None,
+                        subscription_limits: Default::default(),
+                        subscription_usage: None,
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+        };
+        let (inventory, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(inventory, stand_in)
+        })
+        .await
+        .unwrap();
+        let inventory = inventory.unwrap();
+        assert_eq!(inventory["host_use"], reply["host_use"]);
+        assert_eq!(inventory["grant"], info["grant"]);
         link.worker_request(serde_json::json!({"action": "revoke_self"}))
             .await
             .unwrap();

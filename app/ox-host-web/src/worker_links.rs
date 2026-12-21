@@ -39,6 +39,14 @@ fn describe(h: &SavedHost) -> Value {
 }
 
 pub(super) fn execute(app: &App, device: Option<&str>, action: Action) -> io::Result<Value> {
+    if let Action::EditHostUse { id, before, after } = action {
+        let state = app.state.lock().unwrap();
+        if device.is_some_and(|caller| !state.alive(caller)) {
+            return Err(io::Error::other("This device needs to pair again."));
+        }
+        let applied = state.edit_host_use(&id, &before, after)?;
+        return Ok(json!({"host_use":applied}));
+    }
     let (registry, destinations, source_id, name, origin) = {
         let s = app.state.lock().unwrap();
         if device.is_some_and(|id| !s.alive(id)) {
@@ -87,6 +95,7 @@ pub(super) fn execute(app: &App, device: Option<&str>, action: Action) -> io::Re
         Ok(describe(&host))
     };
     match action {
+        Action::EditHostUse { .. } => unreachable!("handled before loading outbound links"),
         Action::WorkerLinks => {
             let known = paired_hosts::destinations(&destinations)?
                 .into_iter()
@@ -104,11 +113,12 @@ pub(super) fn execute(app: &App, device: Option<&str>, action: Action) -> io::Re
                 .worker_hosts
                 .into_iter()
                 .collect::<Vec<_>>();
+            let host_use = state.host_uses(&incoming)?;
             let mode_policy = state.mode_policy(None).ok();
             Ok(
                 json!({"hosts":rows.iter().map(describe).collect::<Vec<_>>(), "available":known, "incoming":incoming,
                     "supports_session_moves": app.moves.is_some(),
-                    "supports_routine_access": app.jobs.is_some(), "mode_policy": mode_policy}),
+                    "supports_routine_access": app.jobs.is_some(), "mode_policy": mode_policy, "host_use": host_use}),
             )
         }
         Action::LinkPairedHost { host } => {

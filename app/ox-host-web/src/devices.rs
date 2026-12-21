@@ -39,6 +39,15 @@ pub struct WorkerGrant {
     pub ceiling: ox_desk_core::modes::Level,
 }
 
+/// Operator guidance and selection preferences for one incoming host link.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostUse {
+    #[serde(default)]
+    pub by_name: bool,
+    #[serde(default)]
+    pub note: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Device {
     #[serde(default)]
