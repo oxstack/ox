@@ -20,6 +20,7 @@ struct Inventory {
     #[serde(default)]
     supports_routine_access: bool,
     mode_policy: Option<ox_desk_core::host_policy::HostPolicy>,
+    host_use: Option<std::collections::HashMap<String, ox_host_web::devices::HostUse>>,
 }
 
 #[derive(Deserialize)]
@@ -276,6 +277,26 @@ mod tests {
     use super::*;
     const SOURCE: &str = "673a874d-a552-4db0-83d2-ec67e1e1ce4a";
     const REPLACEMENT: &str = "d9852581-0de3-4116-82b2-e24b0109eb34";
+
+    #[test]
+    fn older_inventory_has_no_host_use_and_new_inventory_preserves_each_link_note() {
+        let legacy = inventory(vec![]);
+        assert!(legacy.host_use.is_none());
+        let supported: Inventory = serde_json::from_value(json!({
+            "hosts":[],
+            "incoming":[],
+            "host_use":{
+                (SOURCE): {"by_name":true,"note":"Use for iOS builds"},
+                (REPLACEMENT): {"by_name":false,"note":"Use for Linux tests"}
+            }
+        }))
+        .unwrap();
+        let policies = supported.host_use.unwrap();
+        assert!(policies[SOURCE].by_name);
+        assert_eq!(policies[SOURCE].note, "Use for iOS builds");
+        assert!(!policies[REPLACEMENT].by_name);
+        assert_eq!(policies[REPLACEMENT].note, "Use for Linux tests");
+    }
 
     #[test]
     fn clipboard_request_adds_a_worker_link_and_checks_the_refreshed_host() {

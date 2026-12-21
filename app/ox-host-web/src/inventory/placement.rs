@@ -110,6 +110,11 @@ pub fn choose(
             } else {
                 let peer: Peer = serde_json::from_value(row.clone())
                     .map_err(|_| "update the host to report worker permissions")?;
+                if (any || label.is_some())
+                    && peer.host_use.as_ref().is_some_and(|policy| policy.by_name)
+                {
+                    return Err("choose this host by name or ID".into());
+                }
                 check_peer(&peer, name, start, parent).map_err(|e| e.to_string())?;
             }
             let r = inv.host.resources.ok_or("resource sample unavailable")?;
@@ -214,6 +219,33 @@ mod tests {
                     .contains("needs 64 GB of total memory")
             );
         }
+    }
+
+    #[test]
+    fn by_name_hosts_are_skipped_by_automatic_and_label_placement() {
+        let mut laptop = row("laptop", false, 0.0);
+        laptop["host_use"] = json!({"by_name":true,"note":"Use this for iOS tests when asked."});
+        let server = row("server", false, 6.0);
+        for selector in ["auto", "label:build"] {
+            assert_eq!(
+                select(
+                    vec![laptop.clone(), server.clone()],
+                    selector,
+                    WorkerNeeds::default()
+                )
+                .unwrap(),
+                "server"
+            );
+            assert!(
+                select(vec![laptop.clone()], selector, WorkerNeeds::default())
+                    .unwrap_err()
+                    .contains("choose this host by name or ID")
+            );
+        }
+        assert_eq!(
+            select(vec![laptop, server], "laptop", WorkerNeeds::default()).unwrap(),
+            "laptop"
+        );
     }
 
     #[test]

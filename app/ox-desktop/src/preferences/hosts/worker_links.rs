@@ -3,8 +3,10 @@
 use super::*;
 use ox_desk_core::modes::Level;
 use ox_host_web::admin::{self, WorkerGrant, WorkerLinkAction as Action};
+use ox_host_web::devices::HostUse;
 use serde::Deserialize;
 use serde_json::json;
+use std::collections::HashMap;
 
 #[derive(Deserialize)]
 struct Target {
@@ -22,6 +24,7 @@ pub(super) struct Directory {
     #[serde(default)]
     supports_routine_access: bool,
     mode_policy: Option<HostPolicy>,
+    host_use: Option<HashMap<String, HostUse>>,
 }
 
 /// What the command grant of an incoming link means.
@@ -34,6 +37,12 @@ fn local(request: admin::Request) -> io::Result<admin::Reply> {
     ox_host_web::access::status(&paths).map_err(io::Error::other)?;
     admin::request(&paths.state_dir, &request)
 }
+#[derive(Deserialize)]
+struct HostUseReply {
+    host_use: Option<HostUse>,
+    error: Option<String>,
+}
+
 #[derive(Deserialize)]
 struct LinkChange {
     revoked: Option<bool>,
@@ -106,6 +115,139 @@ impl Hosts {
             s.notice = "Invitation copied. Paste it in Worker host links on the sending host within five minutes. The new link starts with worker launches, memory sync and session moves on; turn any off below once it pairs.".into();
         });
     }
+    fn save_host_use(
+        &mut self,
+        id: String,
+        before: HostUse,
+        after: HostUse,
+        cx: &mut Context<Self>,
+    ) {
+        let selected = self.selected.clone();
+        self.work(
+            cx,
+            move || {
+                let reply: HostUseReply =
+                    call(selected.as_ref(), Action::EditHostUse { id, before, after })?;
+                if let Some(error) = reply.error {
+                    return Err(io::Error::other(error));
+                }
+                if reply.host_use.is_none() {
+                    return Err(io::Error::other(
+                        "The host did not confirm the Host use change.",
+                    ));
+                }
+                directory(selected.as_ref())
+            },
+            |s, links, _| {
+                s.host_use_editor = None;
+                s.links = Some(links);
+                s.notice = "Host use saved.".into();
+            },
+        );
+    }
+
+    fn host_use_controls(
+        &self,
+        p: Palette,
+        id: &str,
+        index: usize,
+        setting: &HostUse,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut controls = col().child("Host use").child(row().flex_wrap().children(
+            [("Automatic", false), ("By name", true)].map(|(label, by_name)| {
+                let id = id.to_owned();
+                let before = setting.clone();
+                kit::choice_button(
+                    p,
+                    (label, index),
+                    label,
+                    setting.by_name == by_name,
+                    !self.busy && setting.by_name != by_name,
+                    cx.listener(move |s, _, _, cx| {
+                        let after = HostUse {
+                            by_name,
+                            ..before.clone()
+                        };
+                        s.save_host_use(id.clone(), before.clone(), after, cx);
+                    }),
+                )
+            }),
+        ));
+        if let Some((_, input)) = self
+            .host_use_editor
+            .as_ref()
+            .filter(|(editing, _)| editing == id)
+        {
+            let id = id.to_owned();
+            let before = setting.clone();
+            let input = input.clone();
+            controls = controls
+                .child("Shown to agents on this linked host when they look for OX hosts.")
+                .child(crate::preferences::rail::form_input(&input, self.busy))
+                .child(
+                    row()
+                        .flex_wrap()
+                        .child(button(
+                            p,
+                            ("save-host-use-note", index),
+                            "Save note",
+                            false,
+                            !self.busy,
+                            cx.listener(move |s, _, _, cx| {
+                                let note = input.read(cx).value().to_string();
+                                let after = HostUse {
+                                    note,
+                                    ..before.clone()
+                                };
+                                s.save_host_use(id.clone(), before.clone(), after, cx);
+                            }),
+                        ))
+                        .child(button(
+                            p,
+                            ("close-host-use-note", index),
+                            "Close",
+                            false,
+                            !self.busy,
+                            cx.listener(|s, _, _, cx| {
+                                s.host_use_editor = None;
+                                cx.notify();
+                            }),
+                        )),
+                );
+        } else {
+            let id = id.to_owned();
+            let note = setting.note.clone();
+            controls = controls
+                .child(if note.is_empty() {
+                    "Note for agents · None".into()
+                } else {
+                    format!("Note for agents · {note}")
+                })
+                .child(button(
+                    p,
+                    ("edit-host-use-note", index),
+                    "Edit note for agents",
+                    false,
+                    !self.busy,
+                    cx.listener(move |s, _, window, cx| {
+                        s.host_use_editor = Some((
+                            id.clone(),
+                            field(
+                                &note,
+                                "When should agents use this host?",
+                                false,
+                                window,
+                                cx,
+                            ),
+                        ));
+                        cx.notify();
+                    }),
+                ));
+        }
+        controls
+    }
+
     fn worker_access(
         &mut self,
         id: String,
@@ -342,6 +484,12 @@ impl Hosts {
             let grant = before.clone();
             section = section
                 .child(incoming.label.clone())
+                .when_some(
+                    links.host_use.as_ref().and_then(|entries| entries.get(&id)),
+                    |section, setting| {
+                        section.child(self.host_use_controls(p, &id, i, setting, cx))
+                    },
+                )
                 .child(kit::choice_button(
                     p,
                     ("worker-enabled", i),

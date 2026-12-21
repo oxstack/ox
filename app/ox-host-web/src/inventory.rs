@@ -58,6 +58,8 @@ struct Peer {
     #[serde(flatten)]
     inventory: Inventory,
     grant: WorkerGrant,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    host_use: Option<crate::devices::HostUse>,
 }
 #[derive(Default)]
 pub(crate) struct Cache(tokio::sync::Mutex<Option<(Instant, Inventory, HashSet<String>)>>);
@@ -169,12 +171,20 @@ async fn sample(app: &App) -> io::Result<(Inventory, HashSet<String>)> {
         projects,
     ))
 }
-pub(crate) fn report(mut inventory: Inventory, grant: WorkerGrant) -> io::Result<Value> {
+pub(crate) fn report(
+    mut inventory: Inventory,
+    grant: WorkerGrant,
+    host_use: crate::devices::HostUse,
+) -> io::Result<Value> {
     if !grant.may_launch {
         inventory.host.subscription_limits.clear();
         inventory.host.subscription_usage = None;
     }
-    Ok(serde_json::to_value(Peer { inventory, grant })?)
+    Ok(serde_json::to_value(Peer {
+        inventory,
+        grant,
+        host_use: Some(host_use),
+    })?)
 }
 async fn query_peer(
     host: &paired_hosts::SavedHost,
