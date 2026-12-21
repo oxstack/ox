@@ -251,13 +251,7 @@ fn write_error(store: &Path, error: std::io::Error) -> String {
     }
 }
 fn open_lock_file(store: &Path) -> Result<File, RelayError> {
-    File::options()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(store.join("update.lock"))
-        .map_err(|e| write_error(store, e).into())
+    crate::managed_install::update_lock_file(store).map_err(|e| write_error(store, e).into())
 }
 
 pub(crate) fn store_lock(store: &Path, background: bool) -> Result<File, RelayError> {

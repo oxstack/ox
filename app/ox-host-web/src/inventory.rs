@@ -60,6 +60,8 @@ struct Peer {
     grant: WorkerGrant,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     host_use: Option<crate::devices::HostUse>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    may_clean_disk: bool,
 }
 #[derive(Default)]
 pub(crate) struct Cache(tokio::sync::Mutex<Option<(Instant, Inventory, HashSet<String>)>>);
@@ -175,6 +177,7 @@ pub(crate) fn report(
     mut inventory: Inventory,
     grant: WorkerGrant,
     host_use: crate::devices::HostUse,
+    may_clean_disk: bool,
 ) -> io::Result<Value> {
     if !grant.may_launch {
         inventory.host.subscription_limits.clear();
@@ -184,6 +187,7 @@ pub(crate) fn report(
         inventory,
         grant,
         host_use: Some(host_use),
+        may_clean_disk,
     })?)
 }
 async fn query_peer(

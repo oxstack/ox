@@ -33,6 +33,7 @@ use std::{
 pub(crate) enum Message {
     SessionPeer(Box<crate::lease::peers::Action>, Replier),
     RoutineAgentReply(Replier, Result<Value, String>),
+    HostMaintenanceReply(Replier, Result<Value, String>),
     WorkerEventForwarded(u64, Result<bool, String>),
     HostShellReply(
         Replier,
@@ -550,6 +551,7 @@ mod forward_queue;
 pub(crate) mod forwarding;
 mod linked;
 mod linked_shell;
+mod maintenance;
 mod placement;
 use placement::HostQuery;
 mod mode_requests;
@@ -934,7 +936,10 @@ impl Engine {
                 Some(Message::WorkerResult(id, result)) => {
                     self.record_worker_result(id, *result);
                 }
-                Some(Message::RoutineAgentReply(reply, result)) => self.answer(reply, result)?,
+                Some(
+                    Message::RoutineAgentReply(reply, result)
+                    | Message::HostMaintenanceReply(reply, result),
+                ) => self.answer(reply, result)?,
                 Some(Message::WorkerEventForwarded(notice_id, result)) => {
                     self.worker_event_forwarded(notice_id, result)?
                 }
@@ -964,6 +969,9 @@ impl Engine {
                         self.launch(caller, start, reply)?;
                     }
                     Gateway::Call(ParentCall::ListHosts) => self.list_hosts(&caller, reply)?,
+                    Gateway::Call(ParentCall::HostMaintenance { host, request }) => {
+                        self.host_maintenance(&caller, host, request, reply)?
+                    }
                     Gateway::Call(ParentCall::HostShell { host, call }) => {
                         self.host_shell(&caller, host, call, reply)?
                     }
@@ -1535,6 +1543,9 @@ impl Engine {
                     return self.list_hosts(&caller, reply);
                 }
                 match call {
+                    ParentCall::HostMaintenance { host, request } => {
+                        self.host_maintenance(&caller, host, request, reply)
+                    }
                     ParentCall::HostShell { host, call } => {
                         self.host_shell(&caller, host, call, reply)
                     }
@@ -4927,8 +4938,8 @@ impl Engine {
                 };
             }
             ParentCall::ListHosts => unreachable!("host inventory is answered asynchronously"),
-            ParentCall::HostShell { .. } => {
-                unreachable!("linked shells are answered asynchronously")
+            ParentCall::HostShell { .. } | ParentCall::HostMaintenance { .. } => {
+                unreachable!("linked host operations are answered asynchronously")
             }
             ParentCall::List => {
                 let mut jobs: Vec<u64> = self
@@ -5005,6 +5016,7 @@ impl Engine {
             ParentCall::List
             | ParentCall::ListHosts
             | ParentCall::HostShell { .. }
+            | ParentCall::HostMaintenance { .. }
             | ParentCall::ListSessions
             | ParentCall::MessageSession { .. }
             | ParentCall::Bind { .. }

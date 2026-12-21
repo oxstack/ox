@@ -3340,6 +3340,25 @@
         },
         {
           "additionalProperties": false,
+          "properties": {
+            "host": {
+              "type": "string"
+            },
+            "op": {
+              "const": "host_maintenance",
+              "type": "string"
+            },
+            "request": true
+          },
+          "required": [
+            "op",
+            "host",
+            "request"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
           "description": "Sent by a terminal gateway, never by the agent: the gateway observed its\nown native session. The host records it once on the launch's workers so\na later resume of that session can reach them.",
           "properties": {
             "op": {

@@ -25,6 +25,7 @@ pub(super) struct Directory {
     supports_routine_access: bool,
     mode_policy: Option<HostPolicy>,
     host_use: Option<HashMap<String, HostUse>>,
+    cleanup: Option<HashMap<String, bool>>,
 }
 
 /// What the command grant of an incoming link means.
@@ -37,6 +38,12 @@ fn local(request: admin::Request) -> io::Result<admin::Reply> {
     ox_host_web::access::status(&paths).map_err(io::Error::other)?;
     admin::request(&paths.state_dir, &request)
 }
+#[derive(Deserialize)]
+struct HostCleanupReply {
+    cleanup: Option<bool>,
+    error: Option<String>,
+}
+
 #[derive(Deserialize)]
 struct HostUseReply {
     host_use: Option<HostUse>,
@@ -142,6 +149,36 @@ impl Hosts {
                 s.host_use_editor = None;
                 s.links = Some(links);
                 s.notice = "Host use saved.".into();
+            },
+        );
+    }
+
+    fn save_host_cleanup(&mut self, id: String, before: bool, cx: &mut Context<Self>) {
+        let selected = self.selected.clone();
+        self.work(
+            cx,
+            move || {
+                let reply: HostCleanupReply = call(
+                    selected.as_ref(),
+                    Action::EditHostCleanup {
+                        id,
+                        before,
+                        enabled: !before,
+                    },
+                )?;
+                if let Some(error) = reply.error {
+                    return Err(io::Error::other(error));
+                }
+                if reply.cleanup != Some(!before) {
+                    return Err(io::Error::other(
+                        "The host did not confirm the disk cleanup change.",
+                    ));
+                }
+                directory(selected.as_ref())
+            },
+            |view, links, _| {
+                view.links = Some(links);
+                view.notice = "Disk cleanup access saved.".into();
             },
         );
     }
@@ -490,6 +527,15 @@ impl Hosts {
                         section.child(self.host_use_controls(p, &id, i, setting, cx))
                     },
                 )
+                .when_some(links.cleanup.as_ref().and_then(|entries| entries.get(&id)).copied(), |section, enabled| {
+                    let id = id.clone();
+                    section.child(kit::choice_button(
+                        p, ("worker-cleanup", i),
+                        if enabled { "Automatic disk cleanup · On" } else { "Automatic disk cleanup · Off" },
+                        enabled, !self.busy,
+                        cx.listener(move |s, _, _, cx| s.save_host_cleanup(id.clone(), enabled, cx)),
+                    ).tooltip("Allows this link to remove unused OX packages. Keeps the active, rollback and staged releases."))
+                })
                 .child(kit::choice_button(
                     p,
                     ("worker-enabled", i),

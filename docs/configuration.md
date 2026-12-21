@@ -996,6 +996,12 @@ On the receiving machine, open **Settings → Host & Fleet → Worker links** an
 
 Use **Edit note for agents** to give that linked host guidance such as “Use for iOS simulator tests when I ask.” The next `list_ox_hosts` call from a session on that host shows the note and placement preference alongside the link’s grants. A remote worker discovers links from the machine running that worker. The note can enter the agent’s model context. Actual launch and command access come from the link’s separate grants.
 
+### Reclaim unused OX packages on a linked host
+
+For an installer-managed package host, the incoming link’s **Automatic disk cleanup** switch lets that linked host estimate and reclaim unused OX packages through `maintain_ox_host`. Keep it off on links that should leave disk maintenance to you. The action does not require a shell. It keeps current, rollback, staged and leased releases and only scans the OX package store.
+
+Set the switch on the receiving machine under **Worker links** from Desktop or Mobile. A linked agent can find the target by its stable host ID in `list_ox_hosts`. A reclaim requires a write-capable caller and a stable operation ID. After a connection or host interruption, reuse that ID to see the result or to learn that the outcome is unknown. The estimate describes storage represented by eligible packages. Filesystem sharing and other disk activity can change how much free space increases.
+
 ### Let a linked host run commands
 
 A host link can also let the linking host's agents run commands on the receiving machine, without that machine being a worker host. Use it, for example, to let agents on a home server work on your laptop. The grant is separate from worker launches: a link can have workers, commands or both, and neither implies the other.

@@ -1327,6 +1327,49 @@ impl State {
         read_registry(&self.dir.join("host-use.json"))
     }
 
+    pub(crate) fn cleanup_access(&self, source: &str) -> io::Result<bool> {
+        Ok(self
+            .host_use_entries()?
+            .get(source)
+            .and_then(|entry| entry["cleanup"].as_bool())
+            .unwrap_or_default())
+    }
+
+    pub(crate) fn maintenance_state_dir(&self) -> PathBuf {
+        self.dir.clone()
+    }
+
+    pub(crate) fn edit_cleanup_access(
+        &self,
+        id: &str,
+        before: bool,
+        enabled: bool,
+    ) -> io::Result<()> {
+        let grant = self
+            .worker_grant(id)
+            .ok_or_else(|| io::Error::other("Unknown worker link"))?;
+        let mut entries = self.host_use_entries()?;
+        let entry = entries
+            .entry(grant.source.clone())
+            .or_insert_with(|| serde_json::json!({}));
+        let entry = entry
+            .as_object_mut()
+            .ok_or_else(|| io::Error::other("Stored host use record is unreadable"))?;
+        if entry
+            .get("cleanup")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or_default()
+            != before
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "Disk cleanup access changed. Refresh before saving.",
+            ));
+        }
+        entry.insert("cleanup".into(), enabled.into());
+        Self::save_host_use_entries(&self.dir, &entries)
+    }
+
     pub(crate) fn edit_host_use(
         &self,
         id: &str,
@@ -1359,12 +1402,19 @@ impl State {
             .ok_or_else(|| io::Error::other("Stored host use record is unreadable"))?;
         entry.insert("note".into(), after.note.clone().into());
         entry.insert("by_name".into(), after.by_name.into());
-        let bytes = serde_json::to_vec(&entries)?;
+        Self::save_host_use_entries(&self.dir, &entries)?;
+        Ok(after)
+    }
+
+    fn save_host_use_entries(
+        dir: &Path,
+        entries: &serde_json::Map<String, serde_json::Value>,
+    ) -> io::Result<()> {
+        let bytes = serde_json::to_vec(entries)?;
         if bytes.len() >= 1024 * 1024 {
             return Err(io::Error::other("Host use registry is full."));
         }
-        write_registry_bytes(&self.dir, "host-use.json", &bytes)?;
-        Ok(after)
+        write_registry_bytes(dir, "host-use.json", &bytes)
     }
 
     pub(crate) fn prepare_edit_worker(

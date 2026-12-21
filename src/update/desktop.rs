@@ -239,22 +239,7 @@ fn prune_unused(store: &Path, active: &Path) {
     let entries: Vec<_> = entries.flatten().collect();
     for entry in entries {
         let path = entry.path();
-        let name = entry.file_name();
-        let digest = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
-        let owned = name.to_str().is_some_and(|s| {
-            s.strip_prefix("release-").is_some_and(digest)
-                || s.split_once('.').is_some_and(|(hash, suffix)| {
-                    digest(hash)
-                        && suffix.len() == 6
-                        && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
-                        && path.join(".installer-managed").is_file()
-                })
-        });
-        if !owned
-            || path == active
-            || path == previous
-            || !entry.file_type().is_ok_and(|t| t.is_dir())
-        {
+        if path == active || path == previous || !crate::managed_install::managed_release(&path) {
             continue;
         }
         retire_unused_package(store, &path);
@@ -262,11 +247,9 @@ fn prune_unused(store: &Path, active: &Path) {
 }
 
 fn retire_unused_package(store: &Path, path: &Path) {
-    if let Ok(lease) = File::open(path.join(".in-use"))
-        && lease.try_lock().is_ok()
-        && let Ok(trash) = tempfile::tempdir_in(store)
-    {
-        let _ = fs::rename(path, trash.path().join("retired"));
+    if let Ok(lease) = crate::managed_install::try_release_lease(path) {
+        let _ = crate::managed_install::retire_release(store, path);
+        let _ = lease.unlock();
     }
 }
 
@@ -640,14 +623,13 @@ fn command_lock(
     opportunistic: bool,
 ) -> Result<Option<File>, RelayError> {
     if opportunistic {
-        let file = open_lock_file(store)?;
-        match file.try_lock() {
-            Ok(()) => Ok(Some(file)),
-            Err(std::fs::TryLockError::WouldBlock) => {
+        match crate::managed_install::try_update_lock(store) {
+            Ok(file) => Ok(Some(file)),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 println!("busy");
                 Ok(None)
             }
-            Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+            Err(error) => Err(write_error(store, error).into()),
         }
     } else {
         store_lock(store, background).map(Some)

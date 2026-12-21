@@ -570,6 +570,11 @@ pub enum ParentCall {
         #[cfg_attr(feature = "schema", schemars(with = "serde_json::Value"))]
         call: serde_json::Value,
     },
+    HostMaintenance {
+        host: String,
+        #[cfg_attr(feature = "schema", schemars(with = "serde_json::Value"))]
+        request: serde_json::Value,
+    },
     /// Sent by a terminal gateway, never by the agent: the gateway observed its
     /// own native session. The host records it once on the launch's workers so
     /// a later resume of that session can reach them.
