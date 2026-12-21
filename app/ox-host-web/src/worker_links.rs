@@ -75,6 +75,69 @@ pub(super) fn execute(app: &App, device: Option<&str>, action: Action) -> io::Re
         ))?;
         return Ok(json!({"status":"applied","pause":paused}));
     }
+    if matches!(
+        action,
+        Action::ProjectCheckChoices | Action::EditProjectCheck { .. }
+    ) {
+        let host = {
+            let state = app.state.lock().unwrap();
+            if device.is_some_and(|caller| !state.alive(caller)) {
+                return Err(io::Error::other("This device needs to pair again."));
+            }
+            state.host_id()?
+        };
+        let runtime = client::runtime()?;
+        return match action {
+            Action::ProjectCheckChoices => {
+                let projects = runtime.block_on(crate::project_check::projects(app, &host))?;
+                Ok(json!({"projects":projects}))
+            }
+            Action::EditProjectCheck {
+                id,
+                before,
+                project,
+            } => {
+                let selected = if let Some(path) = project {
+                    let choices = runtime.block_on(crate::project_check::projects(app, &host))?;
+                    Some(
+                        choices
+                            .into_iter()
+                            .find(|choice| choice.project == path)
+                            .ok_or_else(|| {
+                                io::Error::other(
+                                    "The registered project or isolation capability changed.",
+                                )
+                            })?,
+                    )
+                } else {
+                    None
+                };
+                let caller = device.map(str::to_owned);
+                let enabled = selected.is_some();
+                runtime.block_on(super::run_state_disk(
+                    app,
+                    move |state| {
+                        if caller.as_deref().is_some_and(|caller| !state.alive(caller)) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                "This device needs to pair again.",
+                            ));
+                        }
+                        Ok((
+                            Some(state.prepare_project_check(&id, before, selected)?),
+                            (),
+                        ))
+                    },
+                    |state, _| state.signal(),
+                ))?;
+                if enabled {
+                    app.shells.end_denied(&app.state);
+                }
+                Ok(json!({"status":"applied"}))
+            }
+            _ => unreachable!("matched a project check action"),
+        };
+    }
     let (registry, destinations, source_id, name, origin) = {
         let s = app.state.lock().unwrap();
         if device.is_some_and(|id| !s.alive(id)) {
@@ -125,7 +188,9 @@ pub(super) fn execute(app: &App, device: Option<&str>, action: Action) -> io::Re
     match action {
         Action::EditHostUse { .. }
         | Action::EditHostCleanup { .. }
-        | Action::EditHostPause { .. } => {
+        | Action::EditHostPause { .. }
+        | Action::ProjectCheckChoices
+        | Action::EditProjectCheck { .. } => {
             unreachable!("handled before loading outbound links")
         }
         Action::WorkerLinks => {
@@ -171,11 +236,12 @@ pub(super) fn execute(app: &App, device: Option<&str>, action: Action) -> io::Re
                         .map(|pause| (device.id.clone(), pause))
                 })
                 .collect();
+            let project_checks = state.project_checks()?;
             let mode_policy = state.mode_policy(None).ok();
             Ok(
                 json!({"hosts":rows.iter().map(describe).collect::<Vec<_>>(), "available":known, "incoming":incoming,
                     "supports_session_moves": app.moves.is_some(),
-                    "supports_routine_access": app.jobs.is_some(), "mode_policy": mode_policy, "host_use": host_use, "cleanup": cleanup, "paused": paused}),
+                    "supports_routine_access": app.jobs.is_some(), "mode_policy": mode_policy, "host_use": host_use, "cleanup": cleanup, "paused": paused, "project_checks":project_checks}),
             )
         }
         Action::LinkPairedHost { host } => {

@@ -23,6 +23,7 @@ struct Inventory {
     host_use: Option<std::collections::HashMap<String, ox_host_web::devices::HostUse>>,
     cleanup: Option<std::collections::HashMap<String, bool>>,
     paused: Option<std::collections::HashMap<String, ox_host_web::devices::HostPause>>,
+    project_checks: Option<std::collections::HashMap<String, ox_host_web::devices::ProjectCheck>>,
 }
 
 #[derive(Deserialize)]
@@ -279,6 +280,16 @@ mod tests {
     use super::*;
     const SOURCE: &str = "673a874d-a552-4db0-83d2-ec67e1e1ce4a";
     const REPLACEMENT: &str = "d9852581-0de3-4116-82b2-e24b0109eb34";
+
+    #[test]
+    fn project_check_controls_are_disclosed_by_the_host() {
+        assert!(inventory(vec![]).project_checks.is_none());
+        let supported: Inventory = serde_json::from_value(json!({"hosts":[],"incoming":[],
+            "project_checks":{(SOURCE):{"project":"/example/work","label":"Work"}}
+        }))
+        .unwrap();
+        assert_eq!(supported.project_checks.unwrap()[SOURCE].label, "Work");
+    }
 
     #[test]
     fn older_inventory_has_no_host_use_and_new_inventory_preserves_each_link_note() {

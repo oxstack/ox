@@ -999,41 +999,80 @@ async fn worker_link(
     }
     let call = serde_json::from_str(&body.request).map_err(|_| StatusCode::BAD_REQUEST)?;
     if let Call::Maintenance { request } = call {
-        let _slot = app
+        let slot = app
             .slots
             .clone()
             .try_acquire_owned()
             .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
-        let value = tokio::task::spawn_blocking(move || {
-            let _slot = _slot;
-            let (dir, source) = {
-                let mut state = app.state.lock().unwrap();
-                if !state.prove_worker(&id, &body.proof.nonce, &body.proof.signature, &body.request)
-                {
-                    return Err(DENY);
-                }
-                let grant = state.worker_grant(&id).ok_or(DENY)?;
+        let (dir, source, check) = {
+            let mut state = app.state.lock().unwrap();
+            if !state.prove_worker(&id, &body.proof.nonce, &body.proof.signature, &body.request) {
+                return Err(DENY);
+            }
+            let grant = state.worker_grant(&id).ok_or(DENY)?;
+            let check = if matches!(request, crate::maintenance::Request::CheckProject { .. }) {
+                let rule = state
+                    .project_check(&id)
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+                    .ok_or(DENY)?;
+                let target = state
+                    .host_id()
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                Some((rule, target))
+            } else {
                 if !state
                     .cleanup_access(&grant.source)
                     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
                 {
                     return Err(DENY);
                 }
-                (state.maintenance_state_dir(), grant.source.clone())
+                None
             };
-            Ok(
-                crate::maintenance::execute(&dir, &source, request).unwrap_or_else(|error| {
-                    let status = match error.kind() {
-                        io::ErrorKind::Unsupported => "unsupported",
-                        io::ErrorKind::WouldBlock => "busy",
-                        _ => "check_outcome",
-                    };
-                    json!({"status":status})
-                }),
-            )
+            (state.maintenance_state_dir(), grant.source.clone(), check)
+        };
+        if let (crate::maintenance::Request::CheckProject { id: run }, Some((rule, target))) =
+            (request, check)
+        {
+            let projects = crate::project_check::projects(&app, &target)
+                .await
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            if !projects.contains(&rule) {
+                return Ok(Json(json!({"status":"project_or_isolation_unavailable"})));
+            }
+            let value = tokio::task::spawn_blocking(move || {
+                let _slot = slot;
+                {
+                    let state = app.state.lock().unwrap();
+                    if state.worker_grant(&id).is_none()
+                        || state
+                            .project_check(&id)
+                            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+                            .as_ref()
+                            != Some(&rule)
+                    {
+                        return Err(DENY);
+                    }
+                }
+                Ok(crate::project_check::run(&dir, &source, run, &rule)
+                    .unwrap_or_else(|_| json!({"status":"check_outcome"})))
+            })
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
+            return Ok(Json(value));
+        }
+        let value = tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            crate::maintenance::execute(&dir, &source, request).unwrap_or_else(|error| {
+                let status = match error.kind() {
+                    io::ErrorKind::Unsupported => "unsupported",
+                    io::ErrorKind::WouldBlock => "busy",
+                    _ => "check_outcome",
+                };
+                json!({"status":status})
+            })
         })
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         return Ok(Json(value));
     }
     let revoke_self = {
@@ -1086,6 +1125,9 @@ async fn worker_link(
             io::ErrorKind::Unsupported => StatusCode::UNPROCESSABLE_ENTITY,
             _ => StatusCode::SERVICE_UNAVAILABLE,
         })?;
+    let isolated = tokio::task::spawn_blocking(crate::project_check::available)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let state = app.state.lock().unwrap();
     let grant = state.worker_grant(&id).ok_or(DENY)?;
     if inventory.host.id.as_deref()
@@ -1109,6 +1151,14 @@ async fn worker_link(
                     .cleanup_access(&grant.source)
                     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
             state.host_pause(&id),
+            if isolated {
+                state
+                    .project_check(&id)
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+                    .map(|rule| rule.label)
+            } else {
+                None
+            },
         )
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
     ))

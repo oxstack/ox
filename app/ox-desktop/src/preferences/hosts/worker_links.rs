@@ -3,7 +3,7 @@
 use super::*;
 use ox_desk_core::modes::Level;
 use ox_host_web::admin::{self, WorkerGrant, WorkerLinkAction as Action};
-use ox_host_web::devices::{HostPause, HostUse, PauseLength};
+use ox_host_web::devices::{HostPause, HostUse, PauseLength, ProjectCheck};
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::HashMap;
@@ -27,6 +27,7 @@ pub(super) struct Directory {
     host_use: Option<HashMap<String, HostUse>>,
     cleanup: Option<HashMap<String, bool>>,
     paused: Option<HashMap<String, HostPause>>,
+    project_checks: Option<HashMap<String, ProjectCheck>>,
 }
 
 /// What the command grant of an incoming link means.
@@ -189,6 +190,139 @@ impl Hosts {
                 view.notice = "Host availability saved.".into();
             },
         );
+    }
+
+    fn choose_project_check(&mut self, id: String, cx: &mut Context<Self>) {
+        #[derive(Deserialize)]
+        struct Choices {
+            projects: Option<Vec<ProjectCheck>>,
+            error: Option<String>,
+        }
+        let selected = self.selected.clone();
+        self.work(
+            cx,
+            move || {
+                let reply: Choices = call(selected.as_ref(), Action::ProjectCheckChoices)?;
+                if let Some(error) = reply.error {
+                    return Err(io::Error::other(error));
+                }
+                Ok(reply.projects.unwrap_or_default())
+            },
+            move |view, projects, _| view.project_check_editor = Some((id, projects)),
+        );
+    }
+
+    fn save_project_check(
+        &mut self,
+        id: String,
+        before: Option<ProjectCheck>,
+        project: Option<std::path::PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        #[derive(Deserialize)]
+        struct Reply {
+            status: Option<String>,
+            error: Option<String>,
+        }
+        let selected = self.selected.clone();
+        self.work(
+            cx,
+            move || {
+                let reply: Reply = call(
+                    selected.as_ref(),
+                    Action::EditProjectCheck {
+                        id,
+                        before,
+                        project,
+                    },
+                )?;
+                if let Some(error) = reply.error {
+                    return Err(io::Error::other(error));
+                }
+                if reply.status.as_deref() != Some("applied") {
+                    return Err(io::Error::other(
+                        "The host did not confirm the project check change.",
+                    ));
+                }
+                directory(selected.as_ref())
+            },
+            |view, links, _| {
+                view.links = Some(links);
+                view.project_check_editor = None;
+                view.notice = "Isolated project check saved.".into();
+            },
+        );
+    }
+
+    fn project_check_controls(
+        &self,
+        p: Palette,
+        id: &str,
+        index: usize,
+        before: Option<&ProjectCheck>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut panel = col().gap_2().child(before.map_or_else(
+            || "Isolated project check".into(),
+            |rule| format!("Isolated Python tests · {}", rule.label),
+        ));
+        let binding = id.to_owned();
+        if let Some((_, projects)) = self
+            .project_check_editor
+            .as_ref()
+            .filter(|(editing, _)| editing == id)
+        {
+            panel = if projects.is_empty() {
+                panel.child("A registered Git project and a supported Linux isolation runtime are required.")
+            } else {
+                panel.child("Allow Python tests on a committed project snapshot. New ordinary worker launches, shells, moves, memory sync and linked routines become unavailable. Existing workers keep running.")
+                    .children(projects.iter().enumerate().map(|(number, project)| {
+                        let id = binding.clone();
+                        let before = before.cloned();
+                        let path = project.project.clone();
+                        button(p, format!("choose-isolated-project-{index}-{number}"), project.label.clone(), false, !self.busy,
+                            cx.listener(move |view, _, _, cx| view.save_project_check(id.clone(), before.clone(), Some(path.clone()), cx)))
+                    }))
+            };
+            panel.child(button(
+                p,
+                ("close-isolated-project", index),
+                "Close",
+                false,
+                !self.busy,
+                cx.listener(|view, _, _, cx| {
+                    view.project_check_editor = None;
+                    cx.notify();
+                }),
+            ))
+        } else {
+            panel = panel.child(button(
+                p,
+                ("edit-isolated-project", index),
+                if before.is_some() {
+                    "Change project"
+                } else {
+                    "Choose project"
+                },
+                false,
+                !self.busy,
+                cx.listener(move |view, _, _, cx| view.choose_project_check(binding.clone(), cx)),
+            ));
+            if let Some(rule) = before.cloned() {
+                let id = id.to_owned();
+                panel = panel.child(button(
+                    p,
+                    ("clear-isolated-project", index),
+                    "Remove isolated check",
+                    false,
+                    !self.busy,
+                    cx.listener(move |view, _, _, cx| {
+                        view.save_project_check(id.clone(), Some(rule.clone()), None, cx)
+                    }),
+                ));
+            }
+            panel
+        }
     }
 
     fn save_host_cleanup(&mut self, id: String, before: bool, cx: &mut Context<Self>) {
@@ -593,6 +727,9 @@ impl Hosts {
                         enabled, !self.busy,
                         cx.listener(move |s, _, _, cx| s.save_host_cleanup(id.clone(), enabled, cx)),
                     ).tooltip("Allows this link to remove unused OX packages. Keeps the active, rollback and staged releases."))
+                })
+                .when_some(links.project_checks.as_ref(), |section, checks| {
+                    section.child(self.project_check_controls(p, &id, i, checks.get(&id), cx))
                 })
                 .child(kit::choice_button(
                     p,

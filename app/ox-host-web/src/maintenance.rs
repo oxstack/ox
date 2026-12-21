@@ -13,6 +13,7 @@ use std::{
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
     Estimate,
+    CheckProject { id: uuid::Uuid },
     Reclaim { id: uuid::Uuid },
 }
 
@@ -129,6 +130,9 @@ fn run(store: &Path, state_dir: &Path, source: &str, request: Request) -> io::Re
 }
 
 fn run_locked(store: &Path, state_dir: &Path, source: &str, request: Request) -> io::Result<Value> {
+    if matches!(request, Request::CheckProject { .. }) {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
     let protected = protected(store)?;
     let Request::Reclaim { id } = request else {
         return Ok(json!({"status":"estimated", "eligible":sweep(store, &protected, false)?}));

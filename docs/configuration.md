@@ -1004,6 +1004,12 @@ For an installer-managed package host, the incoming link’s **Automatic disk cl
 
 Set the switch on the receiving machine under **Worker links** from Desktop or Mobile. A linked agent can find the target by its stable host ID in `list_ox_hosts`. A reclaim requires a write-capable caller and a stable operation ID. After a connection or host interruption, reuse that ID to see the result or to learn that the outcome is unknown. The estimate describes storage represented by eligible packages. Filesystem sharing and other disk activity can change how much free space increases.
 
+### Offer an isolated project check
+
+On a Linux host with a supported Bubblewrap installation and system Python, choose **Isolated project check** under the incoming worker link. Choose a Git project to let the sender run Python tests from its committed snapshot. OX disables ordinary workers, full shell access, session moves, linked routines, and memory sync for that link. Clearing the check leaves those grants off until you enable them yourself. Jobs already running keep their original ownership.
+
+The sending agent discovers the project label with `list_ox_hosts` and calls `check_ox_host_project` using the host ID and a request UUID. The check returns a status and the commit checked. It receives no repository metadata, home directory, or network, and does not return test output or changes. Bubblewrap support is checked on the receiving host. An interrupted check can be queried again with the same UUID. The check uses [Bubblewrap’s namespace and mount options](https://github.com/containers/bubblewrap/blob/main/bwrap.xml) to limit what the process sees.
+
 ### Let a linked host run commands
 
 A host link can also let the linking host's agents run commands on the receiving machine, without that machine being a worker host. Use it, for example, to let agents on a home server work on your laptop. The grant is separate from worker launches: a link can have workers, commands or both, and neither implies the other.

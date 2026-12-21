@@ -81,6 +81,13 @@ impl HostPause {
     }
 }
 
+/// Only sent to an authenticated operator settings client. Worker discovery
+/// has a separate label-only projection.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ProjectCheck {
+    pub project: std::path::PathBuf,
+    pub label: String,
+}
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Device {
     #[serde(default)]

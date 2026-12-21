@@ -138,6 +138,14 @@ struct PauseRecord {
     extra: serde_json::Map<String, serde_json::Value>,
 }
 
+#[derive(Serialize, Deserialize)]
+struct StoredProjectCheck {
+    #[serde(flatten)]
+    rule: crate::devices::ProjectCheck,
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
+}
+
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct Disk {
     /// Unused. Older releases require it to read this file.
@@ -484,6 +492,20 @@ impl State {
                         .and_then(|row| row.device.worker.as_mut())
                     {
                         grant.may_launch = false;
+                    }
+                }
+            })?;
+        }
+        let checks = state.project_checks()?;
+        if !checks.is_empty() {
+            state.update(|disk| {
+                for id in checks.keys() {
+                    if let Some(grant) = disk
+                        .devices
+                        .get_mut(id)
+                        .and_then(|row| row.device.worker.as_mut())
+                    {
+                        Self::limit_to_project_check(grant);
                     }
                 }
             })?;
@@ -1248,6 +1270,13 @@ impl State {
             grant.may_manage_routines &= prior.may_manage_routines;
             grant.ceiling = grant.ceiling.min(prior.ceiling);
         }
+        if self
+            .stored_project_checks()
+            .ok()?
+            .contains_key(&grant.source)
+        {
+            Self::limit_to_project_check(&mut grant);
+        }
         Some(grant)
     }
     fn inherited_worker_pause(&self, source: &str) -> Option<PauseRecord> {
@@ -1542,7 +1571,15 @@ impl State {
                 "The pause changed. Refresh the link before saving.",
             ));
         }
-        let resume_launch = previous.map_or(grant.may_launch, |record| record.resume_launch);
+        let protected = self.project_check(id)?.is_some();
+        if protected && length.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "This link only allows the isolated project check.",
+            ));
+        }
+        let resume_launch =
+            !protected && previous.map_or(grant.may_launch, |record| record.resume_launch);
         let changed = length.map(|length| HostPause {
             until: match length {
                 PauseLength::Hour => Some(now().saturating_add(3600)),
@@ -1579,6 +1616,117 @@ impl State {
         Ok((staged, changed))
     }
 
+    const PROJECT_CHECKS: &'static str = "linked-project-checks.json";
+
+    fn stored_project_checks(&self) -> io::Result<HashMap<String, StoredProjectCheck>> {
+        read_registry(&self.dir.join(Self::PROJECT_CHECKS))
+    }
+
+    pub(crate) fn project_checks(
+        &self,
+    ) -> io::Result<HashMap<String, crate::devices::ProjectCheck>> {
+        let checks = self.stored_project_checks()?;
+        Ok(self
+            .disk
+            .devices
+            .iter()
+            .filter_map(|(id, row)| {
+                let source = &row.device.worker.as_ref()?.source;
+                checks
+                    .get(source)
+                    .map(|stored| (id.clone(), stored.rule.clone()))
+            })
+            .collect())
+    }
+
+    pub(crate) fn project_check(
+        &self,
+        id: &str,
+    ) -> io::Result<Option<crate::devices::ProjectCheck>> {
+        let Some(grant) = self
+            .disk
+            .devices
+            .get(id)
+            .and_then(|row| row.device.worker.as_ref())
+        else {
+            return Ok(None);
+        };
+        Ok(self
+            .stored_project_checks()?
+            .remove(&grant.source)
+            .map(|stored| stored.rule))
+    }
+
+    pub(crate) fn prepare_project_check(
+        &self,
+        id: &str,
+        before: Option<crate::devices::ProjectCheck>,
+        after: Option<crate::devices::ProjectCheck>,
+    ) -> io::Result<StagedDiskWrite> {
+        let source = &self
+            .worker_grant(id)
+            .ok_or_else(|| io::Error::other("Unknown worker link"))?
+            .source;
+        let mut checks = self.stored_project_checks()?;
+        if checks.get(source).map(|entry| &entry.rule) != before.as_ref() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "The allowed project changed. Refresh before saving.",
+            ));
+        }
+        let enabling = after.is_some();
+        if let Some(after) = after {
+            let extra = checks
+                .remove(source)
+                .map(|stored| stored.extra)
+                .unwrap_or_default();
+            checks.insert(source.clone(), StoredProjectCheck { rule: after, extra });
+        } else {
+            checks.remove(source);
+        }
+        let mut staged = self.prepare_update(|disk| {
+            if enabling {
+                for (id, row) in &mut disk.devices {
+                    if let Some(grant) = row
+                        .device
+                        .worker
+                        .as_mut()
+                        .filter(|grant| grant.source == *source)
+                    {
+                        Self::limit_to_project_check(grant);
+                        // An older scheduled resume must not reopen access.
+                        disk.pauses.remove(id);
+                    }
+                }
+            }
+        })?;
+        // Close the legacy grants before acknowledging the new, narrower
+        // operation. A restart between the writes leaves ordinary access off.
+        staged
+            .plan
+            .files
+            .push((Self::PROJECT_CHECKS, serde_json::to_vec(&checks)?));
+        Ok(staged)
+    }
+
+    fn limit_to_project_check(grant: &mut crate::admin::WorkerGrant) {
+        grant.may_launch = false;
+        grant.may_run_commands = false;
+        grant.may_accept_moves = false;
+        grant.may_manage_routines = false;
+        grant.may_sync_memory = false;
+    }
+
+    fn require_ordinary_access(&self, id: &str, enabled: bool) -> io::Result<()> {
+        if enabled && self.project_check(id)?.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "Clear the isolated project check before allowing broader access.",
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn prepare_edit_worker(
         &self,
         id: &str,
@@ -1604,6 +1752,10 @@ impl State {
                 "Resume this link before changing worker launches.",
             ));
         }
+        self.require_ordinary_access(
+            id,
+            may_launch || may_sync_memory == Some(true) || may_accept_moves == Some(true),
+        )?;
         grant.may_launch = may_launch;
         grant.ceiling = ceiling;
         if let Some(allowed) = may_sync_memory {
@@ -1653,6 +1805,7 @@ impl State {
                 "Worker access changed. Refresh this link before saving.",
             ));
         }
+        self.require_ordinary_access(id, enabled)?;
         grant.may_manage_routines = enabled;
         self.prepare_update(|disk| configure_workers(disk.devices.get_mut(id).unwrap(), grant))
     }
@@ -1685,6 +1838,7 @@ impl State {
                 "Host link access changed. Refresh this link before saving.",
             ));
         }
+        self.require_ordinary_access(id, enabled)?;
         grant.may_run_commands = enabled;
         self.prepare_update(|disk| disk.devices.get_mut(id).unwrap().device.worker = Some(grant))
     }
@@ -3427,6 +3581,79 @@ mod tests {
         recovered.commit_update(staged);
         assert_eq!(recovered.worker_grant(&id).unwrap(), &first);
         assert!(open(dir.path()).host_pause(&id).is_none());
+    }
+
+    #[test]
+    fn isolated_project_check_closes_legacy_grants_and_clear_does_not_restore_them() {
+        let dir = private();
+        let mut state = open(dir.path());
+        let (key, public) = device_key();
+        let invite = state
+            .invite(Grants {
+                worker: true,
+                commands: true,
+                ..Grants::NONE
+            })
+            .unwrap()
+            .short_code
+            .unwrap();
+        let token = state
+            .pair(
+                &invite,
+                &public,
+                &sign(&key, &format!("{invite}.host.{SOURCE}")),
+                "Studio",
+                worker(),
+            )
+            .unwrap();
+        let id = state.identity(&token).unwrap();
+        let original = state.worker_grant(&id).unwrap();
+        assert!(original.may_launch && original.may_run_commands);
+        let (mut temporary, pause) = state
+            .prepare_worker_pause(&id, None, Some(crate::devices::PauseLength::Hour))
+            .unwrap();
+        temporary.take_plan().write_to_disk().unwrap();
+        state.commit_update(temporary);
+        assert_eq!(state.host_pause(&id), pause);
+        let rule = crate::devices::ProjectCheck {
+            project: dir.path().join("approved"),
+            label: "Approved".into(),
+        };
+        let mut update = state
+            .prepare_project_check(&id, None, Some(rule.clone()))
+            .unwrap();
+        update.take_plan().write_to_disk().unwrap();
+        state.commit_update(update);
+        let legacy: WorkerDisk =
+            read_registry(&dir.path().join("incoming-worker-hosts.json")).unwrap();
+        let grant = legacy.devices[&id].device.worker.as_ref().unwrap();
+        assert!(
+            !grant.may_launch
+                && !grant.may_run_commands
+                && !grant.may_accept_moves
+                && !grant.may_manage_routines
+                && !grant.may_sync_memory
+        );
+        assert!(state.host_pause(&id).is_none());
+        assert!(state.next_pause_expiry().is_none());
+        assert!(state.prepare_command_access(&id, grant, true).is_err());
+        assert!(
+            state
+                .prepare_edit_worker(&id, grant, true, grant.ceiling, None, None)
+                .is_err()
+        );
+        let mut after_restart = open(dir.path());
+        assert_eq!(
+            after_restart.project_check(&id).unwrap(),
+            Some(rule.clone())
+        );
+        let mut update = after_restart
+            .prepare_project_check(&id, Some(rule), None)
+            .unwrap();
+        update.take_plan().write_to_disk().unwrap();
+        after_restart.commit_update(update);
+        assert_eq!(after_restart.worker_grant(&id), Some(grant));
+        assert!(after_restart.project_check(&id).unwrap().is_none());
     }
 
     #[test]

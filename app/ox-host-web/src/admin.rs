@@ -401,6 +401,12 @@ pub enum WorkerLinkAction {
         before: Option<crate::devices::HostPause>,
         length: Option<crate::devices::PauseLength>,
     },
+    ProjectCheckChoices,
+    EditProjectCheck {
+        id: String,
+        before: Option<crate::devices::ProjectCheck>,
+        project: Option<std::path::PathBuf>,
+    },
     EditHostCleanup {
         id: String,
         before: bool,
