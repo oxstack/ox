@@ -212,7 +212,12 @@ impl<H> ReadLink<H> {
         let _turn = matches!(frame, Client::Discover { .. })
             .then(|| self.discover.lock().unwrap_or_else(|e| e.into_inner()));
         let replies = self.register(id)?;
-        let result = self.exchange(frame, &replies, timeout, &mut answer);
+        let result = self.exchange(
+            frame,
+            |wait| replies.recv_timeout(wait),
+            timeout,
+            &mut answer,
+        );
         if let Some(waiting) = self.waiting.lock().unwrap().as_mut() {
             waiting.remove(id);
         }
@@ -232,7 +237,7 @@ impl<H> ReadLink<H> {
     fn exchange<T>(
         &self,
         frame: &Client,
-        replies: &Receiver<Server>,
+        mut receive: impl FnMut(Duration) -> Result<Server, RecvTimeoutError>,
         timeout: Duration,
         answer: &mut impl FnMut(Server) -> Option<io::Result<T>>,
     ) -> io::Result<T> {
@@ -243,7 +248,7 @@ impl<H> ReadLink<H> {
         loop {
             // Each frame of the answer restarts the wait, so a long answer in
             // many frames is not cut off while it keeps coming.
-            match replies.recv_timeout(timeout) {
+            match receive(timeout) {
                 Ok(frame) => {
                     if let Some(result) = answer(frame) {
                         return result;
@@ -556,8 +561,8 @@ mod tests {
 
     /// A host on the other end of a socket pair. It answers `ListProcesses`
     /// with its id after `delay`, unless the id is "silent" (never) or
-    /// "orphan" (an error naming no request), and answers `Discover` with a
-    /// page every 50 ms for 600 ms and then its end.
+    /// "orphan" (an error naming no request), and answers `Discover` with
+    /// twelve pages and then its end.
     fn host(delay: Duration) -> (UnixStream, BufReader<UnixStream>) {
         use std::io::BufRead as _;
         fn send(output: &mut UnixStream, frame: &Server) {
@@ -575,7 +580,6 @@ mod tests {
                     Ok(Client::Discover { id, .. }) => {
                         thread::spawn(move || {
                             for _ in 0..12 {
-                                thread::sleep(Duration::from_millis(50));
                                 send(
                                     &mut output,
                                     &Server::Discovered {
@@ -782,23 +786,39 @@ mod tests {
     #[test]
     fn an_answer_that_keeps_coming_is_not_cut_off_by_the_wait_for_one_frame() {
         let (socket, input) = host(Duration::ZERO);
-        // Frames come every 50 ms for 600 ms, longer than the wait for one.
-        let link = ReadLink::start_with(socket, input, (), quick()).unwrap();
+        let link = ReadLink::start(socket, input, ()).unwrap();
         let mut pages = 0;
+        let mut waits = 0;
+        let id = "history";
         let frame = Client::Discover {
-            id: "history".into(),
+            id: id.into(),
             projects: None,
         };
-        link.request(&frame, "history", |frame| match frame {
-            Server::Discovered { .. } => {
-                pages += 1;
-                None
-            }
-            Server::DiscoveredEnd { .. } => Some(Ok(())),
-            _ => None,
-        })
+        let replies = link.register(id).unwrap();
+        let timeout = quick().answer;
+        link.exchange(
+            &frame,
+            |wait| {
+                // Every page and the end get the full per-frame budget.
+                // Give the real socket and reader the normal watchdog so
+                // scheduler delays do not determine the test's outcome.
+                assert_eq!(wait, timeout, "wait for frame {}", waits + 1);
+                waits += 1;
+                replies.recv_timeout(ANSWER)
+            },
+            timeout,
+            &mut |frame| match frame {
+                Server::Discovered { .. } => {
+                    pages += 1;
+                    None
+                }
+                Server::DiscoveredEnd { .. } => Some(Ok(())),
+                _ => None,
+            },
+        )
         .unwrap();
         assert_eq!(pages, 12);
+        assert_eq!(waits, 13);
         assert!(link.usable());
     }
 
