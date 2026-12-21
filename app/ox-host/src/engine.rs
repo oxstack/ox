@@ -1228,6 +1228,7 @@ impl Engine {
                     ox_desk_core::routines::CAPABILITY,
                     ox_desk_core::routines::GITHUB_WEBHOOK_CAPABILITY,
                     wire::PROJECT_WORKER_RULES,
+                    wire::PROJECT_READ_WORKER_COMMANDS,
                     wire::PROJECTS_REPAIR,
                     wire::SCRATCH,
                     wire::WORKTREES,
@@ -4649,22 +4650,36 @@ impl Engine {
             self.workers.get(scope, session).map(|e| &e.origin),
         )
     }
-    /// Who answers this worker's requests: the `approvals` rule of the projects around
-    /// its parent's working directory, else the Desktop preference. When the rules cannot
-    /// be read, a person answers: an `approvals: operator` rule is never dropped.
-    fn worker_approvals(&self, origin: &Origin) -> ox_desk_core::desktop_behavior::WorkerApprovals {
-        // A terminal parent has no host scope but its directory is on this host. A linked
-        // parent's paths belong to its own host, which applied its rules before forwarding.
+    /// Merge the live project rules and the host's approval preference. A
+    /// linked worker keeps the original approval policy across host versions.
+    fn worker_approval_policy(&self, origin: &Origin) -> crate::workers::ApprovalPolicy {
+        use ox_desk_core::desktop_behavior::WorkerApprovals;
         let project = match origin.parent.scope.as_ref() {
-            Some(scope) => &scope.project,
-            None if origin.linked.is_none() => &origin.parent.project,
-            None => return worker_approvals(&self.config.desktop),
+            Some(scope) => Some(&scope.project),
+            None if origin.linked.is_none() => Some(&origin.parent.project),
+            None => None,
         };
-        match crate::project_workers::governing(&self.host_dir, project) {
-            Ok(rules) => rules
-                .and_then(|g| g.approvals())
-                .unwrap_or_else(|| worker_approvals(&self.config.desktop)),
-            Err(_) => ox_desk_core::desktop_behavior::WorkerApprovals::Operator,
+        let rules = project.map_or(Ok(None), |project| {
+            crate::project_workers::governing(&self.host_dir, project)
+        });
+        match rules {
+            Ok(rules) => crate::workers::ApprovalPolicy {
+                who: rules
+                    .as_ref()
+                    .and_then(|g| g.approvals())
+                    .unwrap_or_else(|| worker_approvals(&self.config.desktop)),
+                read_commands: origin.linked.is_none()
+                    && rules.is_some_and(|g| {
+                        g.workers.parent_read_commands == Some(true)
+                            && g.workers
+                                .max_permission
+                                .is_none_or(|max| max == Level::Yolo)
+                    }),
+            },
+            Err(_) => crate::workers::ApprovalPolicy {
+                who: WorkerApprovals::Operator,
+                read_commands: false,
+            },
         }
     }
     /// The saved ceiling for workers that terminal agents start on this host.
@@ -4690,12 +4705,13 @@ impl Engine {
         let Some(live) = self.running.get(scope) else {
             return vec![];
         };
-        let setting = self.worker_approvals(origin);
+        let policy = self.worker_approval_policy(origin);
         worker_asks(&live.store, id)
             .map(|ask| {
                 crate::workers::request_view(
+                    origin,
                     ask,
-                    crate::workers::parent_may_answer(origin, level, ask, setting),
+                    crate::workers::parent_may_answer(origin, level, ask, &policy),
                 )
             })
             .collect()
@@ -5098,7 +5114,7 @@ impl Engine {
             .get(scope, id)
             .map(|e| e.origin.clone())
             .ok_or("Unknown worker job for this parent session.")?;
-        let setting = self.worker_approvals(&origin);
+        let policy = self.worker_approval_policy(&origin);
         let live = self
             .running
             .get_mut(scope)
@@ -5106,10 +5122,10 @@ impl Engine {
         let ask = worker_asks(&live.store, id)
             .find(|a| a.id == request)
             .ok_or("This worker has no open request with that request_id. Read its requests with ox_worker_status.")?;
-        crate::workers::parent_may_answer(&origin, level, ask, setting).map_err(str::to_owned)?;
+        crate::workers::parent_may_answer(&origin, level, ask, &policy).map_err(str::to_owned)?;
         let result = match (choice, answers) {
             (Some(choice), None) => {
-                crate::workers::parent_may_choose(ask, choice).map_err(str::to_owned)?;
+                crate::workers::parent_may_choose(&origin, ask, choice).map_err(str::to_owned)?;
                 live.store.answer(&request, choice)
             }
             (None, Some(answers)) if !ask.questions.is_empty() => {
@@ -8734,6 +8750,119 @@ mod tests {
                 log.lock().unwrap()[0].0,
                 Action::AnswerAsk(RequestId::Number(9), 0)
             ));
+        }
+
+        #[test]
+        fn a_project_can_let_its_local_yolo_parent_answer_a_read_workers_command_once() {
+            let root = tempfile::tempdir().unwrap();
+            let (tx, _rx) = std::sync::mpsc::sync_channel(64);
+            let mut engine = Engine::open(config(root.path()), root.path(), tx).unwrap();
+            let (parent, worker) = scopes(root.path());
+            let command = AskView {
+                changes: vec![],
+                command: Some(ox_desk_core::asks::CommandApproval {
+                    command: "printf hello".into(),
+                    cwd: Some(root.path().into()),
+                    decline: 2,
+                    allow_once: Some(0),
+                    codex_execution: None,
+                }),
+                id: RequestId::Number(9),
+                token: "native".into(),
+                thread: Some("w".into()),
+                turn: Some("t1".into()),
+                item: None,
+                choice_details: vec![None, None, None],
+                title: "Run command".into(),
+                detail: String::new(),
+                choices: vec![
+                    "Allow once".into(),
+                    "Allow for this session".into(),
+                    "Decline".into(),
+                ],
+                questions: vec![],
+                held_for_parent: false,
+                lock_screen: None,
+            };
+            let mut files = command.clone();
+            files.id = RequestId::Number(10);
+            files.command = None;
+            files.title = "Apply file changes".into();
+            let (l, log) = live(
+                &worker,
+                vec![view(&worker, "w", "needs_input", "read_only")],
+                &["w"],
+                vec![command, files],
+            );
+            engine.running.insert(worker.clone(), l);
+            with_parent(&mut engine, &parent, "yolo");
+            engine.workers.stamp(
+                &worker,
+                "w",
+                origin(workers_parent(&parent, "a"), Ceiling::Read),
+            );
+            engine.process(&worker, vec![], true).unwrap();
+            let me = thread(&parent, "a");
+            let status = |engine: &mut Engine| {
+                engine
+                    .parent_call(&me, ParentCall::Status { job_id: 41 })
+                    .unwrap()
+            };
+            let answer = |request, choice| ParentCall::Answer {
+                job_id: 41,
+                request: RequestId::Number(request),
+                choice: Some(choice),
+                answers: None,
+            };
+            assert_eq!(
+                status(&mut engine)["requests"][0]["parent_may_answer"],
+                false
+            );
+            for rules in [
+                json!({"parent_read_commands": false}),
+                json!({"parent_read_commands": true, "approvals": "operator"}),
+                json!({"parent_read_commands": true, "max_permission": "write"}),
+            ] {
+                project_rules(root.path(), &[root.path()], rules);
+                assert_eq!(
+                    status(&mut engine)["requests"][0]["parent_may_answer"],
+                    false
+                );
+                assert!(engine.parent_call(&me, answer(9, 0)).is_err());
+            }
+            project_rules(
+                root.path(),
+                &[root.path()],
+                json!({"parent_read_commands": true}),
+            );
+            let shown = status(&mut engine);
+            assert_eq!(shown["requests"][0]["parent_may_answer"], true);
+            assert_eq!(shown["requests"][0]["parent_choices"], json!([0, 2]));
+            assert!(
+                shown["requests"][0]["detail"]
+                    .as_str()
+                    .unwrap()
+                    .contains("printf hello")
+            );
+            assert_eq!(shown["requests"][1]["parent_may_answer"], false);
+            assert!(engine.parent_call(&me, answer(9, 1)).is_err());
+            assert!(engine.parent_call(&me, answer(10, 0)).is_err());
+            with_parent(&mut engine, &parent, "workspace");
+            assert!(engine.parent_call(&me, answer(9, 0)).is_err());
+            assert!(log.lock().unwrap().is_empty());
+            with_parent(&mut engine, &parent, "yolo");
+            assert_eq!(
+                engine.parent_call(&me, answer(9, 0)).unwrap()["answered"],
+                true
+            );
+            assert!(matches!(
+                log.lock().unwrap()[0].0,
+                Action::AnswerAsk(RequestId::Number(9), 0)
+            ));
+            assert_eq!(
+                engine.workers.get(&worker, "w").unwrap().origin.ceiling,
+                Ceiling::Read
+            );
         }
 
         #[test]
@@ -16057,14 +16186,14 @@ for line in sys.stdin:
             let (parent, _) = scopes(root.path());
             let o = origin(workers_parent(&parent, "a"), Ceiling::Write);
             assert_eq!(
-                engine.worker_approvals(&o),
+                engine.worker_approval_policy(&o).who,
                 worker_approvals(&engine.config.desktop)
             );
             let mut terminal = o.clone();
             terminal.parent.scope = None;
             assert!(terminal.linked.is_none());
             assert_eq!(
-                engine.worker_approvals(&terminal),
+                engine.worker_approval_policy(&terminal).who,
                 worker_approvals(&engine.config.desktop)
             );
             use ox_desk_core::desktop_behavior::WorkerApprovals;
@@ -16073,15 +16202,18 @@ for line in sys.stdin:
                 ("parent", WorkerApprovals::Parent),
             ] {
                 project_rules(root.path(), &[root.path()], json!({"approvals": rule}));
-                assert_eq!(engine.worker_approvals(&o), expect);
+                assert_eq!(engine.worker_approval_policy(&o).who, expect);
                 // A terminal parent has no host scope; its directory decides.
-                assert_eq!(engine.worker_approvals(&terminal), expect);
+                assert_eq!(engine.worker_approval_policy(&terminal).who, expect);
             }
             // Rules that cannot be read leave the answer to a person.
             std::fs::write(root.path().join("projects.json"), b"{").unwrap();
-            assert_eq!(engine.worker_approvals(&o), WorkerApprovals::Operator);
             assert_eq!(
-                engine.worker_approvals(&terminal),
+                engine.worker_approval_policy(&o).who,
+                WorkerApprovals::Operator
+            );
+            assert_eq!(
+                engine.worker_approval_policy(&terminal).who,
                 WorkerApprovals::Operator
             );
         }

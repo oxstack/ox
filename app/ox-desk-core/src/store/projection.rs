@@ -2241,6 +2241,7 @@ mod session_change_tests {
                 command: "cargo test --locked".into(),
                 cwd: None,
                 decline: 1,
+                allow_once: None,
                 codex_execution: None,
             }),
             id: crate::runtime::RequestId::Number(1),

@@ -116,6 +116,7 @@ mod tests {
             command: command.into(),
             cwd: Some("/project".into()),
             decline: 0,
+            allow_once: None,
             codex_execution: None,
         })
         .map(|(_, argv)| argv)
@@ -139,6 +140,7 @@ mod tests {
             command: "sudo id".into(),
             cwd: None,
             decline: 0,
+            allow_once: None,
             codex_execution: None,
         };
         assert!(approved_sudo(&approval).is_none());
@@ -156,6 +158,7 @@ mod tests {
             command: "/usr/bin/bash -lc 'sudo -- true'".into(),
             cwd: Some("/project".into()),
             decline: 1,
+            allow_once: None,
             codex_execution: None,
         };
         assert!(approved_sudo(&approval).is_none());

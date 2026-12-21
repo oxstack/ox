@@ -1972,6 +1972,7 @@ mod local_command_tests {
                 command: "sudo id".into(),
                 cwd: Some("/tool-directory".into()),
                 decline: 2,
+                allow_once: None,
                 codex_execution: None,
             }),
             title: "Run command".into(),

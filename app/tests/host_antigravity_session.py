@@ -159,6 +159,7 @@ def run(root, host, helper, log):
         assert first_ask["thread"] == session and first_ask["choices"] == ["Allow once", "Reject once"], first_ask
         assert first_ask["command"] == {
             "command": "sudo id", "cwd": target_scope["project"], "decline": 1,
+            "allow_once": 0,
         }, first_ask
         active = snapshot(target, target_scope)
         timeline = active["transcripts"][session]
