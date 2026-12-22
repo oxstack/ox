@@ -847,7 +847,7 @@ impl Store {
     }
     pub fn stop(&mut self, id: &str) -> io::Result<()> {
         if self.remote().is_some() {
-            return self.forward(crate::actions::Action::Stop(id.into()));
+            return self.stop_replica(id.into());
         }
         if self.is_antigravity() {
             return self.antigravity_stop(id);

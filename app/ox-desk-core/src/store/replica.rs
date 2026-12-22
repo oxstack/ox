@@ -58,6 +58,9 @@ pub struct Remote {
     /// until the transcript shows it (then it is cleared) and is never sent again for
     /// the user.
     unconfirmed: Vec<Unconfirmed>,
+    /// Says that input came back unconfirmed, until this connection's first
+    /// snapshot: that replaces `notice` with the host's own.
+    restored_notice: Option<&'static str>,
     pub(super) origins: HashMap<String, crate::origin::Origin>,
     /// The runtime-confirmed model each session answered with, when the host has
     /// observed one. Kept apart from the origin stamp, which records what was
@@ -68,11 +71,31 @@ pub struct Remote {
     /// The request that opens the session this client is waiting for. Only its
     /// own `Opened` selects, and only its own `Error` stops the wait.
     pub(super) await_new: Option<String>,
+    /// The turn each Stop was sent for and its request, until that turn ends
+    /// or the host refuses the request.
+    stopping: HashMap<String, StopRequest>,
     /// Rows the catalog held before a fresh snapshot replaced it, and the
     /// loaded length at the last page request made to get back to them.
     pub(super) restore: Option<(usize, Option<usize>)>,
     resume: resume::Resume,
 }
+struct StopRequest {
+    turn: String,
+    request: String,
+    /// The connection that carried it closed first, so nobody knows whether
+    /// the host received it. It is never sent again for the user.
+    lost: bool,
+}
+
+/// What became of a Stop for the turn that is running now.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StopState {
+    /// Sent on the open connection. The turn has not ended yet.
+    Sent,
+    /// The connection dropped before the turn ended, and it is still running.
+    Lost,
+}
+
 struct PendingInput {
     owner: Option<String>,
     draft: Option<compose::Draft>,
@@ -83,6 +106,26 @@ struct PendingInput {
 }
 
 const UNCONFIRMED_SEND: &str = "The connection dropped while sending. Your message is back in the composer; check the conversation before sending it again.";
+/// There is no conversation to check for the first message of a new one.
+const UNCONFIRMED_OPENING: &str = "The connection dropped while sending. It may have started a conversation: check Sessions before sending again.";
+const UNCONFIRMED_ATTACHMENT: &str = "OX closed before the host confirmed your last message. Its text is back in the composer, but its attachments were not kept. Check the conversation before sending it again.";
+
+/// A send whose delivery is unknown, in the form a client can keep on disk.
+/// It holds what is needed to recognise the message if the host did take it.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct UnconfirmedSend {
+    pub thread: Option<String>,
+    pub text: String,
+    /// The number of attachments, which are not kept themselves.
+    #[serde(default)]
+    pub attachments: usize,
+    /// Identical messages the conversation already held when it was sent.
+    #[serde(default)]
+    pub seen: usize,
+    /// The last transcript item held when it was sent.
+    #[serde(default)]
+    pub after: Option<crate::transcript::ItemKey>,
+}
 
 struct Unconfirmed {
     request: String,
@@ -108,7 +151,8 @@ pub struct ReplicaDrafts {
     drafts: HashMap<Option<String>, compose::Draft>,
     unconfirmed: Vec<Unconfirmed>,
     restored_seen: HashMap<String, String>,
-    restored_pending: bool,
+    /// The notice for a send this copy put back in the composer.
+    restored_pending: Option<&'static str>,
 }
 impl Remote {
     pub(super) fn can(&self, id: &str, cap: &str) -> bool {
@@ -141,6 +185,12 @@ pub fn row(view: &SessionView) -> Option<ThreadRow> {
         .and_then(|s| s.parse().ok())
         .unwrap_or_default();
     Some(row)
+}
+fn lost_stops(stops: HashMap<String, StopRequest>) -> HashMap<String, StopRequest> {
+    stops
+        .into_iter()
+        .map(|(thread, stop)| (thread, StopRequest { lost: true, ..stop }))
+        .collect()
 }
 impl Remote {
     pub(super) fn has_pending(&self) -> bool {
@@ -179,9 +229,11 @@ impl Store {
             restored_seen: HashMap::new(),
             options: HashMap::new(),
             await_new: None,
+            stopping: HashMap::new(),
             restore: None,
             pending: HashMap::new(),
             unconfirmed: vec![],
+            restored_notice: None,
             origins: HashMap::new(),
             marks: HashMap::new(),
             results: HashMap::new(),
@@ -406,12 +458,7 @@ impl Store {
         } else {
             None
         };
-        let held = owner.as_deref().and_then(|o| self.transcripts.get(o));
-        let seen = draft.as_ref().zip(held).map_or(0, |(d, t)| {
-            let (text, attachments) = d.signature();
-            t.user_messages(&text, &attachments)
-        });
-        let after = held.and_then(Transcript::last_key);
+        let (seen, after) = self.send_mark(owner.as_deref(), draft.as_ref());
         self.remote_mut().pending.insert(
             id.clone(),
             PendingInput {
@@ -424,6 +471,140 @@ impl Store {
         );
         Ok(id)
     }
+    /// Where `owner`'s transcript stands before `draft` is sent to it: how often
+    /// it already holds the same message, and its last item.
+    fn send_mark(
+        &self,
+        owner: Option<&str>,
+        draft: Option<&compose::Draft>,
+    ) -> (usize, Option<crate::transcript::ItemKey>) {
+        let held = owner.and_then(|o| self.transcripts.get(o));
+        let seen = draft.zip(held).map_or(0, |(d, t)| {
+            let (text, attachments) = d.signature();
+            t.user_messages(&text, &attachments)
+        });
+        (seen, held.and_then(Transcript::last_key))
+    }
+
+    /// The record to keep on disk before the composer of `owner` is sent, so a
+    /// process that dies before the host answers can still show the message.
+    pub fn send_record(&self, owner: Option<&str>) -> Option<UnconfirmedSend> {
+        self.remote()?;
+        let draft = self.drafts.get(&owner.map(str::to_owned))?;
+        let (seen, after) = self.send_mark(owner, Some(draft));
+        Some(UnconfirmedSend {
+            thread: owner.map(str::to_owned),
+            text: draft.text.clone(),
+            attachments: draft.images.len(),
+            seen,
+            after,
+        })
+    }
+
+    /// Every send the host has not confirmed: in flight, or back in the composer
+    /// after its connection closed. Sorted, so a caller can compare two reads.
+    pub fn unconfirmed_sends(&self) -> Vec<UnconfirmedSend> {
+        let Some(remote) = self.remote() else {
+            return vec![];
+        };
+        let in_flight = remote.pending.values().filter_map(|input| {
+            let draft = input.draft.as_ref().filter(|_| !input.acknowledged)?;
+            Some(UnconfirmedSend {
+                thread: input.owner.clone(),
+                text: draft.text.clone(),
+                attachments: draft.images.len(),
+                seen: input.seen,
+                after: input.after.clone(),
+            })
+        });
+        let returned = remote
+            .unconfirmed
+            .iter()
+            .filter(|sent| sent.composer_copy(self).is_some())
+            .map(|sent| UnconfirmedSend {
+                thread: sent.owner.clone(),
+                text: sent.text.clone(),
+                attachments: sent.images.len(),
+                seen: sent.seen,
+                after: sent.after.clone(),
+            });
+        let mut sends: Vec<_> = in_flight.chain(returned).collect();
+        sends.sort_by(|a, b| (&a.thread, a.seen, &a.text).cmp(&(&b.thread, b.seen, &b.text)));
+        sends
+    }
+
+    /// Put sends kept by an earlier process back in their composers, before this
+    /// connection's first snapshot. The transcript clears one it does show.
+    pub fn restore_unconfirmed_sends(&mut self, kept: Vec<UnconfirmedSend>) {
+        if self.remote().is_none() || kept.is_empty() {
+            return;
+        }
+        let notice = if kept.iter().any(|send| send.attachments > 0) {
+            UNCONFIRMED_ATTACHMENT
+        } else if kept.iter().all(|send| send.thread.is_none()) {
+            UNCONFIRMED_OPENING
+        } else {
+            UNCONFIRMED_SEND
+        };
+        for (index, send) in kept.into_iter().enumerate() {
+            compose::Draft::with_input(send.text.clone(), vec![])
+                .restore_before(self.drafts.entry(send.thread.clone()).or_default());
+            // Without its attachments the composer copy is another message. It
+            // is an ordinary draft, which no transcript can confirm.
+            if send.attachments == 0 {
+                self.remote_mut().unconfirmed.push(Unconfirmed {
+                    request: format!("restored-{index}"),
+                    owner: send.thread,
+                    text: send.text,
+                    images: vec![],
+                    seen: send.seen,
+                    after: send.after,
+                });
+            }
+        }
+        self.returned_unconfirmed(notice);
+        self.changed.mark(Changed::DRAFT);
+    }
+
+    fn returned_unconfirmed(&mut self, notice: &'static str) {
+        self.remote_mut().restored_notice = Some(notice);
+        self.notice = Some(notice.into());
+        self.changed.mark(Changed::NOTICE);
+    }
+
+    /// Ask the host to stop the turn running in `id` and follow the request, so
+    /// a Stop that a dead connection swallowed does not look like it worked.
+    pub(super) fn stop_replica(&mut self, id: String) -> io::Result<()> {
+        let request = self.forward_id(Action::Stop(id.clone()))?;
+        if let Some(turn) = self
+            .transcripts
+            .get(&id)
+            .and_then(|t| t.active_turn().map(str::to_owned))
+        {
+            self.remote_mut().stopping.insert(
+                id.clone(),
+                StopRequest {
+                    turn,
+                    request,
+                    lost: false,
+                },
+            );
+            self.changed.transcript(&id);
+        }
+        Ok(())
+    }
+
+    /// Whether the turn running in `id` was asked to stop.
+    pub fn stop_state(&self, id: &str) -> Option<StopState> {
+        let stop = self.remote()?.stopping.get(id)?;
+        let running = self.transcripts.get(id)?.active_turn()?;
+        (self.state == Connection::Ready && running == stop.turn).then_some(if stop.lost {
+            StopState::Lost
+        } else {
+            StopState::Sent
+        })
+    }
+
     /// Open a fresh session and follow its receipt while leaving any saved
     /// composer draft and the host's starting permissions alone.
     pub fn start_error_report(&mut self, prompt: String) -> io::Result<()> {
@@ -796,6 +977,7 @@ impl Store {
                     self.remote_mut().await_new = Some(id);
                 }
             }
+            Action::Stop(id) => self.stop_replica(id)?,
             Action::ExecuteCommand(owner) => {
                 let text = self.draft(owner.as_deref()).to_owned();
                 return self.remote_command(owner, text, true);
@@ -944,6 +1126,12 @@ impl Store {
                 }
                 self.continue_restore();
                 self.reconcile_unconfirmed();
+                if let Some(notice) = self.remote_mut().restored_notice.take()
+                    && self.notice.is_none()
+                {
+                    self.notice = Some(notice.into());
+                    self.changed.mark(Changed::NOTICE);
+                }
             }
             Server::Delta { changes, .. } => {
                 for change in changes {
@@ -986,6 +1174,7 @@ impl Store {
                     remote
                         .answering_asks
                         .retain(|_, (_, receipt)| receipt != error_id);
+                    remote.stopping.retain(|_, stop| &stop.request != error_id);
                     if remote.answering_asks.len() != before {
                         self.changed.mark(Changed::ASK);
                     }
@@ -1029,6 +1218,9 @@ impl Store {
         if loaded > 0 {
             self.remote_mut().restore = Some((loaded, None));
         }
+        if let Link::Host(remote) = &mut previous.link {
+            self.remote_mut().stopping = lost_stops(std::mem::take(&mut remote.stopping));
+        }
         if let Some(drafts) = previous.take_replica_drafts() {
             self.restore_replica_drafts(drafts);
         } else {
@@ -1053,10 +1245,15 @@ impl Store {
         let mut unconfirmed = std::mem::take(&mut old.unconfirmed);
         let restored_seen = std::mem::take(&mut old.restored_seen);
         unsent.sort_by_key(|(_, p)| p.seen);
-        let mut restored_pending = false;
+        let mut restored_pending = None;
         for (request, input) in unsent {
             let Some(draft) = input.draft else { continue };
             let owner = input.owner;
+            restored_pending = Some(if owner.is_none() {
+                UNCONFIRMED_OPENING
+            } else {
+                UNCONFIRMED_SEND
+            });
             let text = draft.text.clone();
             let images = draft.images.clone();
             draft.restore_before(drafts.entry(owner.clone()).or_default());
@@ -1068,7 +1265,6 @@ impl Store {
                 seen: input.seen,
                 after: input.after,
             });
-            restored_pending = true;
         }
         if drafts.is_empty()
             && unconfirmed.is_empty()
@@ -1094,9 +1290,8 @@ impl Store {
         remote.pending = saved.awaiting_image_results;
         remote.unconfirmed = saved.unconfirmed;
         remote.restored_seen = saved.restored_seen;
-        if saved.restored_pending {
-            self.notice = Some(UNCONFIRMED_SEND.into());
-            self.changed.mark(Changed::NOTICE);
+        if let Some(notice) = saved.restored_pending {
+            self.returned_unconfirmed(notice);
         }
     }
     /// A restored message the host did take shows up in its thread as a new identical
@@ -1130,6 +1325,7 @@ impl Store {
             if delivered {
                 self.drafts.remove(&u.owner);
                 self.notice = None;
+                self.remote_mut().restored_notice = None;
                 self.changed.mark(Changed::NOTICE | Changed::DRAFT);
                 if let Some(o) = &u.owner {
                     self.changed.transcript(o);
@@ -1547,7 +1743,12 @@ impl Store {
             // The connection dropped before the Ack. The result identifies the
             // upload even though the transcript only echoes image placeholders.
             let restored = remote.unconfirmed.remove(index);
-            if remote.unconfirmed.is_empty() && self.notice.as_deref() == Some(UNCONFIRMED_SEND) {
+            if remote.unconfirmed.is_empty()
+                && self
+                    .notice
+                    .as_deref()
+                    .is_some_and(|n| n == UNCONFIRMED_SEND || n == UNCONFIRMED_OPENING)
+            {
                 self.notice = None;
                 self.changed.mark(Changed::NOTICE);
             }
@@ -3232,6 +3433,184 @@ mod local_command_tests {
             fresh.unsent_drafts().is_empty(),
             "delivery is unknown, so relaunch must not restore it"
         );
+    }
+
+    fn echo_scope(text: &str) -> Server {
+        let mut scope = scope_state(page(0, 1));
+        scope.sessions[0].capabilities = vec!["send".into()];
+        scope.transcripts.insert(
+            "t00000".into(),
+            crate::host_protocol::Timeline {
+                items: vec![TimelineItem {
+                    turn: "turn-1".into(),
+                    id: "item-1".into(),
+                    role: "user".into(),
+                    text: text.into(),
+                    revision: 1,
+                    detail: serde_json::to_value(Item::UserMessage {
+                        content: vec![crate::transcript::item::Content {
+                            text: Some(text.into()),
+                            path: None,
+                        }],
+                    })
+                    .unwrap(),
+                }],
+                detail: serde_json::json!({"ready": true}),
+                ..Default::default()
+            },
+        );
+        Server::Snapshot {
+            cursor: crate::host_protocol::Cursor {
+                epoch: "e".into(),
+                seq: 1,
+            },
+            scopes: vec![scope],
+        }
+    }
+
+    #[test]
+    fn a_send_kept_on_disk_returns_after_a_relaunch_unless_the_host_took_it() {
+        let mut store = Store::remote_client(profile(), |_, _| Ok("a-0".into()));
+        let mut rows = page(0, 1);
+        rows[0].capabilities = vec!["send".into()];
+        store.apply_host(snapshot(1, rows)).unwrap();
+        store.select_replica("t00000");
+        store.edit(Some("t00000"), "do not lose me".into());
+        let record = store.send_record(Some("t00000")).unwrap();
+        store.submit(Some("t00000")).unwrap();
+        assert_eq!(store.unconfirmed_sends(), std::slice::from_ref(&record));
+        let saved = serde_json::to_string(&record).unwrap();
+
+        // The process dies here. The next one starts from the saved record.
+        let relaunch = || {
+            let mut next = Store::remote_client(profile(), |_, _| Ok("b-0".into()));
+            next.restore_unconfirmed_sends(vec![serde_json::from_str(&saved).unwrap()]);
+            next
+        };
+        let mut lost = relaunch();
+        lost.apply_host(echo_scope("another message")).unwrap();
+        assert_eq!(lost.draft(Some("t00000")), "do not lose me");
+        assert_eq!(
+            lost.notice(),
+            Some(UNCONFIRMED_SEND),
+            "a snapshot keeps the warning on screen"
+        );
+        assert_eq!(lost.unconfirmed_sends(), std::slice::from_ref(&record));
+        // An edited message is an ordinary draft from then on.
+        lost.edit(Some("t00000"), "do not lose me!".into());
+        assert!(lost.unconfirmed_sends().is_empty());
+
+        let mut delivered = relaunch();
+        delivered.apply_host(echo_scope("do not lose me")).unwrap();
+        assert_eq!(delivered.draft(Some("t00000")), "");
+        assert_eq!(delivered.notice(), None);
+        assert!(delivered.unconfirmed_sends().is_empty());
+
+        store.apply_host(Server::Ack { id: "a-0".into() }).unwrap();
+        assert!(store.unconfirmed_sends().is_empty());
+    }
+
+    #[test]
+    fn a_kept_send_says_when_its_attachments_are_gone() {
+        let mut next = Store::remote_client(profile(), |_, _| Ok("b-0".into()));
+        next.restore_unconfirmed_sends(vec![UnconfirmedSend {
+            thread: Some("t00000".into()),
+            text: "look at this".into(),
+            attachments: 1,
+            seen: 0,
+            after: None,
+        }]);
+        next.apply_host(echo_scope("look at this")).unwrap();
+        assert_eq!(next.draft(Some("t00000")), "look at this");
+        assert_eq!(next.notice(), Some(UNCONFIRMED_ATTACHMENT));
+        // It is no longer the message that was sent, so it is a plain draft.
+        assert_eq!(next.unsent_drafts().len(), 1);
+    }
+
+    #[test]
+    fn a_lost_first_message_does_not_point_at_a_conversation_that_is_not_there() {
+        let mut old = Store::remote_client(profile(), |_, _| Ok("a-0".into()));
+        let mut scope = scope_state(vec![]);
+        scope.capabilities = vec!["start".into()];
+        old.apply_host(Server::Snapshot {
+            cursor: crate::host_protocol::Cursor {
+                epoch: "e".into(),
+                seq: 1,
+            },
+            scopes: vec![scope],
+        })
+        .unwrap();
+        old.edit(None, "start the work".into());
+        old.submit(None).unwrap();
+        let (mut fresh, _) = counting_replica();
+        fresh.recover_from(&mut old);
+        assert_eq!(fresh.draft(None), "start the work");
+        assert_eq!(fresh.notice(), Some(UNCONFIRMED_OPENING));
+    }
+
+    #[test]
+    fn a_stop_swallowed_by_a_dead_link_is_reported_only_for_the_same_turn() {
+        let running = |turn: Option<&str>| {
+            let mut scope = scope_state(page(0, 1));
+            scope.transcripts.insert(
+                "t00000".into(),
+                crate::host_protocol::Timeline {
+                    detail: serde_json::json!({"ready": true, "active": turn}),
+                    ..Default::default()
+                },
+            );
+            Server::Snapshot {
+                cursor: crate::host_protocol::Cursor {
+                    epoch: "e".into(),
+                    seq: 1,
+                },
+                scopes: vec![scope],
+            }
+        };
+        let stopped = || {
+            let mut store = Store::remote_client(profile(), |_, _| Ok("stop-0".into()));
+            store.apply_host(running(Some("turn-1"))).unwrap();
+            store.select_replica("t00000");
+            assert_eq!(store.stop_state("t00000"), None);
+            store.dispatch(Action::Stop("t00000".into())).unwrap();
+            assert_eq!(store.stop_state("t00000"), Some(StopState::Sent));
+            store
+        };
+        let mut store = stopped();
+        store
+            .apply_host(Server::Ack {
+                id: "stop-0".into(),
+            })
+            .unwrap();
+        assert_eq!(
+            store.stop_state("t00000"),
+            Some(StopState::Sent),
+            "an accepted request is not a stopped turn"
+        );
+        store
+            .apply_host(Server::Error {
+                id: Some("stop-0".into()),
+                message: "refused".into(),
+            })
+            .unwrap();
+        assert_eq!(store.stop_state("t00000"), None);
+
+        for (turn, expected) in [
+            (Some("turn-1"), Some(StopState::Lost)),
+            (Some("turn-2"), None),
+            (None, None),
+        ] {
+            let mut old = stopped();
+            old.apply(LinkEvent::Closed {
+                reason: "gone".into(),
+                stderr_tail: vec![],
+            });
+            assert_eq!(old.stop_state("t00000"), None);
+            let (mut fresh, _) = counting_replica();
+            fresh.recover_from(&mut old);
+            fresh.apply_host(running(turn)).unwrap();
+            assert_eq!(fresh.stop_state("t00000"), expected);
+        }
     }
 
     /// A snapshot whose first session carries a host draft restore.
