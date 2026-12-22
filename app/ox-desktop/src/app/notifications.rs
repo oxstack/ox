@@ -410,7 +410,34 @@ mod tests {
     }
 
     #[test]
-    fn resolved_forgets_only_approval_alerts_of_threads_no_longer_waiting() {
+    fn a_new_question_replaces_the_thread_s_earlier_question_alert() {
+        let mut notifications = Notifications::default();
+        let question = |thread: &str, cursor: u64| Notice {
+            thread: thread.into(),
+            kind: NotificationKind::Question,
+            cursor: Cursor {
+                epoch: "e".into(),
+                seq: cursor,
+            },
+            ..notice_with(None)
+        };
+        let scope = notice_with(None).scope;
+        let first = notifications
+            .remember(&HostLink::Local, &question("a", 1))
+            .unwrap();
+        let other = notifications
+            .remember(&HostLink::Local, &question("b", 2))
+            .unwrap();
+        assert_eq!(
+            notifications.supersede_question(&None, &scope, "a"),
+            [first]
+        );
+        assert_eq!(notifications.targets.len(), 1);
+        assert_eq!(notifications.targets[0].0, other);
+    }
+
+    #[test]
+    fn resolved_forgets_only_request_alerts_of_threads_no_longer_waiting() {
         let scope = notice_with(None).scope;
         let other_scope = Scope {
             project: "/b".into(),
@@ -427,6 +454,19 @@ mod tests {
         let kept = notifications
             .remember(&HostLink::Local, &still_waiting)
             .unwrap();
+        // Neither a question nor an approval without a host-bound reference has
+        // buttons, and both end when the thread stops waiting.
+        let question = Notice {
+            thread: "asked".into(),
+            kind: NotificationKind::Question,
+            ..notice_with(None)
+        };
+        let question = notifications.remember(&HostLink::Local, &question).unwrap();
+        let unbound = Notice {
+            thread: "unbound".into(),
+            ..notice_with(None)
+        };
+        let unbound = notifications.remember(&HostLink::Local, &unbound).unwrap();
         let finished = Notice {
             thread: "done".into(),
             kind: NotificationKind::Finished,
@@ -443,7 +483,7 @@ mod tests {
         let waiting = HashSet::from(["kept".to_owned()]);
 
         let gone = notifications.resolve(&None, &scope, &waiting);
-        assert_eq!(gone, vec![answered.clone()]);
+        assert_eq!(gone, vec![answered.clone(), question, unbound]);
         assert!(notifications.take_reply(&answered).is_none());
         assert!(notifications.take_reply(&kept).is_some());
         let remaining: Vec<_> = notifications
@@ -518,6 +558,7 @@ struct Target {
     link: HostLink,
     scope: Scope,
     thread: String,
+    kind: NotificationKind,
     /// The approval the buttons answer. One click takes it, so it is sent once.
     reply: Option<ApprovalRef>,
 }
@@ -572,6 +613,7 @@ impl Notifications {
                 link: link.clone(),
                 scope: notice.scope.clone(),
                 thread: notice.thread.clone(),
+                kind: notice.kind,
                 reply: approval.cloned(),
             },
         ));
@@ -612,18 +654,33 @@ impl Notifications {
                 && t.reply.as_ref().is_some_and(|r| r.reference != current)
         })
     }
-    /// Forget the approval alerts of `host` and `scope` whose thread is not in `waiting`.
+    /// Forget the question alerts of `thread` once a newer question arrives. The
+    /// host reports waiting threads, not questions, so an answered one would
+    /// otherwise stay for as long as the thread waits for the next.
+    fn supersede_question(&mut self, host: &Host, scope: &Scope, thread: &str) -> Vec<String> {
+        self.drop_where(|t| {
+            t.host == *host
+                && t.scope == *scope
+                && t.thread == thread
+                && t.kind == NotificationKind::Question
+        })
+    }
+    /// Forget the approval and question alerts of `host` and `scope` whose thread
+    /// is not in `waiting`.
     fn resolve(&mut self, host: &Host, scope: &Scope, waiting: &HashSet<String>) -> Vec<String> {
         self.drop_where(|t| {
             t.host == *host
                 && t.scope == *scope
-                && t.reply.is_some()
+                && matches!(
+                    t.kind,
+                    NotificationKind::Approval | NotificationKind::Question
+                )
                 && !waiting.contains(&t.thread)
         })
     }
 }
 
-/// Dismiss the approval alerts of `link`'s host and `scope` whose thread the host
+/// Dismiss the approval and question alerts of `link`'s host and `scope` whose thread the host
 /// no longer reports as waiting: the request was answered or withdrawn elsewhere.
 pub(crate) fn resolved(link: &HostLink, scope: &Scope, waiting: &HashSet<String>, cx: &mut App) {
     let tags = cx
@@ -660,6 +717,14 @@ impl Notice {
                 &self.scope,
                 &self.thread,
                 &approval.reference,
+            );
+            close_tags(cx, tags);
+        }
+        if self.kind == NotificationKind::Question {
+            let tags = cx.default_global::<Notifications>().supersede_question(
+                &host_of(link),
+                &self.scope,
+                &self.thread,
             );
             close_tags(cx, tags);
         }
