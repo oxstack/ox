@@ -12,6 +12,7 @@ use gpui_component::{
     Disableable,
     button::{Button, ButtonVariant, ButtonVariants},
     input::{Input, InputEvent, InputState},
+    scroll::ScrollableElement as _,
 };
 use ox_desk_core::actions::Action as DeskAction;
 use ox_desk_core::runtime::{RequestId, Runtime};
@@ -217,6 +218,12 @@ impl Workbench {
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(ask.title().to_owned()),
         );
+        // The one-off command detail already names its directory.
+        let place = if repeats_directory(&code, directory) {
+            String::new()
+        } else {
+            format!(" · {}", directory.display())
+        };
         let raw = (!code.is_empty()).then(|| code.join("\n"));
         for (i, text) in code.into_iter().enumerate() {
             body = body.child(code_block(p, ("ask-code", i), text));
@@ -229,9 +236,9 @@ impl Workbench {
                 .child(small(
                     p,
                     if ask.thread.as_deref() == store.selected() {
-                        format!("Requested by {} · {}", route.label(), directory.display())
+                        format!("Requested by {}{place}", route.label())
                     } else {
-                        format!("{} · {} · {}", title, route.label(), directory.display())
+                        format!("{title} · {}{place}", route.label())
                     },
                 ))
                 .when_some(raw, |line, raw| {
@@ -492,15 +499,7 @@ impl Workbench {
 
         let height = window.viewport_size().height;
         let questions = !ask.questions.is_empty();
-        // Questionnaires get more room, while compact approvals leave the live turn
-        // visible. Only the request details shrink when the pane is short.
-        let detail_limit = if questions {
-            (height * 0.40).clamp(px(64.), px(430.))
-        } else if height < px(580.) || width < px(400.) {
-            px(68.)
-        } else {
-            (height * 0.22).min(px(220.))
-        };
+        let detail_limit = detail_limit(height, width, questions);
         let sheet = crate::kit::inline_sheet(p, "ask-sheet")
             .track_focus(&self.approval_focus)
             .relative()
@@ -520,11 +519,12 @@ impl Workbench {
             .child(heading)
             .child(
                 div()
-                    .id(request)
                     .min_w_0()
                     .max_h(detail_limit)
-                    .overflow_y_scroll()
-                    .child(body),
+                    // The bar says that a cut-off request goes on below.
+                    .child(body)
+                    .overflow_y_scrollbar()
+                    .id(request),
             )
             .when(!decisions.is_empty() || questions, |sheet| {
                 sheet.child(
@@ -539,9 +539,56 @@ impl Workbench {
     }
 }
 
+/// The most height the request details take before they scroll. Questionnaires get more
+/// room, while compact approvals leave the live turn visible. Only the details shrink when
+/// the pane is short.
+fn detail_limit(height: Pixels, width: Pixels, questions: bool) -> Pixels {
+    if questions {
+        (height * 0.40).clamp(px(64.), px(430.))
+    } else if height < px(580.) || width < px(400.) {
+        px(68.)
+    } else {
+        // An ordinary one-line command with its directory and prefix rule fits at 900 px.
+        (height * 0.34).min(px(320.))
+    }
+}
+
+/// Whether a line of the shown request is this directory, on its own or as "cwd: …".
+fn repeats_directory(code: &[String], directory: &std::path::Path) -> bool {
+    let directory = directory.to_string_lossy();
+    code.iter().flat_map(|text| text.lines()).any(|line| {
+        line.trim()
+            .strip_suffix(directory.as_ref())
+            .is_some_and(|label| label.is_empty() || label.ends_with([' ', ':']))
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{card_kicker, is_broad_grant, needs_you_label, open_code_answers};
+    use super::{
+        card_kicker, detail_limit, is_broad_grant, needs_you_label, open_code_answers,
+        repeats_directory,
+    };
+
+    #[test]
+    fn a_tall_window_shows_more_of_a_request_and_a_short_one_keeps_the_turn_visible() {
+        use gpui::px;
+        assert_eq!(detail_limit(px(900.), px(900.), false), px(306.));
+        assert_eq!(detail_limit(px(2000.), px(900.), false), px(320.));
+        assert_eq!(detail_limit(px(500.), px(900.), false), px(68.));
+        assert_eq!(detail_limit(px(900.), px(380.), false), px(68.));
+        assert_eq!(detail_limit(px(900.), px(900.), true), px(360.));
+    }
+
+    #[test]
+    fn the_directory_is_named_once() {
+        let directory = std::path::Path::new("/work/ox");
+        let shown = |text: &str| repeats_directory(&[text.to_owned()], directory);
+        assert!(shown("cargo test\nWorking directory: /work/ox"));
+        assert!(shown("/work/ox"));
+        assert!(!shown("cat /work/ox/README.md"));
+        assert!(!shown("cd /elsewhere/work/ox"));
+    }
 
     #[test]
     fn open_code_answers_keep_literal_labels_and_custom_text() {

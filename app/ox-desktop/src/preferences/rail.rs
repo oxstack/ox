@@ -5,7 +5,7 @@ use crate::appearance::{Palette, Step};
 use crate::kit::{CONTROL_RADIUS, ICON_SIZE, SPACE_S};
 use gpui::{prelude::*, *};
 use gpui_component::{
-    Disableable,
+    Disableable, Selectable as _,
     button::{Button, ButtonVariants},
 };
 
@@ -42,6 +42,8 @@ pub(super) fn segmented_button(
         .when_some(segmented_background(p, selected), |b, bg| b.bg(bg))
         .text_color(rgb(if selected { p.fg } else { p.muted }))
         .when(selected, |b| b.font_weight(FontWeight::MEDIUM))
+        // Without this the hover style replaces the accent border until the pointer leaves.
+        .selected(selected)
         .disabled(!enabled)
         .tab_stop(enabled)
         .on_click(click);
@@ -62,6 +64,7 @@ pub(super) fn nav_rail_item(
     crate::kit::nav_row(id, label.clone(), SEGMENTED_HEIGHT, enabled, click)
         .px(px(SPACE_S + 2.))
         .flex_shrink_0()
+        .selected(selected)
         .border_l_2()
         .border_color(if selected {
             Hsla::from(rgb(p.accent))

@@ -1,6 +1,6 @@
 use super::workbench::Workbench;
 use crate::appearance::Step;
-use crate::kit::{DropdownMenu, PopupMenuItem};
+use crate::kit::{DropdownMenu, PopupMenuItem, menu_note};
 use crate::{appearance::Palette, col, kit::button, row};
 use gpui::{prelude::FluentBuilder, *};
 use gpui_component::{
@@ -385,7 +385,7 @@ impl Workbench {
         .tooltip(access_hint)
         .dropdown_menu_with_anchor(Anchor::BottomLeft, move |mut menu, _, _| {
             if after_turn {
-                menu = menu.item(PopupMenuItem::label("Changes apply after this turn"));
+                menu = menu.item(menu_note("Changes apply after this turn"));
             }
             for &preset in &presets {
                 let id = owner.clone();
@@ -415,7 +415,7 @@ impl Workbench {
                     .item(PopupMenuItem::label("Workers and handoffs"));
                 if granted {
                     menu = menu
-                        .item(PopupMenuItem::label(
+                        .item(menu_note(
                             "YOLO is allowed for workers and handoffs started here.",
                         ))
                         .item(
@@ -431,7 +431,7 @@ impl Workbench {
                         );
                 } else {
                     menu = menu
-                        .item(PopupMenuItem::label(
+                        .item(menu_note(
                             "Lets workers and handoffs start in YOLO without asking.",
                         ))
                         .item(
@@ -449,21 +449,16 @@ impl Workbench {
             }
             if let Some(on) = shell_grant {
                 let id = owner.clone();
+                let setup = view.clone();
                 let view = view.clone();
                 menu = menu
                     .separator()
                     .item(PopupMenuItem::label("Linked hosts"))
-                    .item(PopupMenuItem::label(if on {
+                    .item(menu_note(if on {
                         "This session runs commands on linked hosts without asking."
                     } else {
                         "Without this, each request to run commands on a linked host asks you."
                     }))
-                    .item(PopupMenuItem::label(
-                        ox_desk_core::store::LINKED_SHELL_SETUP[0],
-                    ))
-                    .item(PopupMenuItem::label(
-                        ox_desk_core::store::LINKED_SHELL_SETUP[1],
-                    ))
                     .item(
                         crate::kit::menu_item(if on {
                             "Ask before commands on linked hosts"
@@ -477,6 +472,16 @@ impl Workbench {
                                 }
                             });
                         }),
+                    )
+                    // The switch does nothing until the other computer accepts commands.
+                    .item(
+                        crate::kit::menu_item("Set up linked host commands…").on_click(
+                            move |_, _, cx| {
+                                let _ = setup.update(cx, |_, cx| {
+                                    cx.emit(super::worker_sheet::OpenWorkerHosts)
+                                });
+                            },
+                        ),
                     );
             }
             menu
@@ -520,9 +525,11 @@ impl Workbench {
             cx.listener(move |s, _, window, cx| s.send_input(send_owner.as_deref(), window, cx)),
         )
         .size(px(crate::kit::CONTROL_HEIGHT))
-        .when(enabled, |b| b.primary())
         .when(enabled, |b| {
-            b.border_b(px(crate::kit::KEYCAP_BEVEL))
+            b.primary()
+                // The icon control's own muted ink would otherwise sit on the accent fill.
+                .text_color(rgb(p.on_accent))
+                .border_b(px(crate::kit::KEYCAP_BEVEL))
                 .border_color(rgb(p.accent_dim))
         })
         .when(!enabled, |b| b.bg(rgb(p.raised)).text_color(rgb(p.quiet())));
