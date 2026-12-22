@@ -46,6 +46,10 @@ pub(super) struct Draft {
     backup_model: Field,
     continuing: bool,
     choosing_backup: Option<bool>,
+    /// The form's values when it opened. See [`Draft::contents`].
+    opened_as: Vec<String>,
+    /// The form was left unsaved and is open again.
+    restored: bool,
 }
 
 fn supports_access(route: &Route) -> bool {
@@ -81,12 +85,11 @@ impl Draft {
         let mut weekdays = [false; 7];
         let mut date = "";
         let mut clock = (9, 0);
-        let mut timezone = "UTC";
+        let timezone = editor_timezone(base.schedule.as_ref());
         let mut skip_missed = false;
         let frequency = match &base.schedule {
             None => Frequency::Manual,
             Some(schedule) => {
-                timezone = &schedule.timezone;
                 skip_missed = schedule.skip_missed;
                 match &schedule.time {
                     RoutineTime::Interval { .. } => Frequency::Interval,
@@ -145,7 +148,7 @@ impl Draft {
             window,
             cx,
         );
-        let timezone = Field::new("Europe/Oslo", timezone, window, cx);
+        let timezone = Field::new("Europe/Oslo", &timezone, window, cx);
         let hours = Field::new(
             "1",
             &match base.schedule.as_ref().map(|s| &s.time) {
@@ -191,7 +194,7 @@ impl Draft {
             window,
             cx,
         );
-        Self {
+        let mut draft = Self {
             title,
             instructions,
             _keyboard: keyboard,
@@ -214,8 +217,44 @@ impl Draft {
             backup_model,
             continuing: base.continuing,
             choosing_backup: None,
+            opened_as: Vec::new(),
+            restored: false,
             base,
-        }
+        };
+        draft.opened_as = draft.contents(cx);
+        draft
+    }
+
+    /// Every value the form holds, to tell an edit from an untouched form.
+    fn contents(&self, cx: &App) -> Vec<String> {
+        let mut contents: Vec<_> = [
+            &self.title,
+            &self.folder,
+            &self.date,
+            &self.clock,
+            &self.timezone,
+            &self.hours,
+            &self.source,
+            &self.name,
+            &self.matches,
+            &self.model,
+            &self.backup_model,
+        ]
+        .map(|field| field.text(cx))
+        .into();
+        contents.push(self.instructions.read(cx).value().to_string());
+        contents.push(format!(
+            "{:?} {} {:?} {} {} {:?} {:?} {}",
+            self.project,
+            self.frequency as u8,
+            self.weekdays,
+            self.skip_missed,
+            self.event,
+            self.primary,
+            self.backup,
+            self.continuing,
+        ));
+        contents
     }
 
     fn schedule(&self, cx: &App) -> Result<Option<RoutineSchedule>, String> {
@@ -333,6 +372,25 @@ impl Mobile {
         cx: &mut Context<Self>,
     ) {
         light_tap();
+        let routine = definition
+            .as_ref()
+            .and_then(|definition| optional(definition.id.clone()));
+        if let Some(draft) = self.take_kept_draft(routine.as_deref()) {
+            self.routines.page = Page::Edit { routine };
+            self.show_routine_draft(draft, cx);
+            return;
+        }
+        self.start_routine_draft(definition, window, cx);
+    }
+
+    /// Fill the form from the host's version, or from the defaults of a new
+    /// routine, whatever was typed before.
+    fn start_routine_draft(
+        &mut self,
+        definition: Option<RoutineDefinition>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let base = definition.unwrap_or_else(|| {
             let project = self.routines.project.clone();
             let folder = project
@@ -376,12 +434,132 @@ impl Mobile {
         self.routines.page = Page::Edit {
             routine: optional(base.id.clone()),
         };
-        self.routines.draft = Some(Draft::new(base, window, cx));
+        let draft = Draft::new(base, window, cx);
+        self.show_routine_draft(draft, cx);
+    }
+
+    fn show_routine_draft(&mut self, draft: Draft, cx: &mut Context<Self>) {
+        self.routines.draft = Some(draft);
         self.routines.preview.clear();
         self.routines.preview_for = None;
         self.routines.error = None;
         self.routines.notice = None;
         cx.notify();
+    }
+
+    pub(super) fn open_routine_key(&self) -> Option<DraftKey> {
+        let Page::Edit { routine } = &self.routines.page else {
+            return None;
+        };
+        self.routine_draft_key(routine.as_deref())
+    }
+
+    fn routine_draft_key(&self, routine: Option<&str>) -> Option<DraftKey> {
+        Some(DraftKey {
+            pairing: self.pairing.clone()?,
+            project: self.routines.project.clone(),
+            routine: routine.map(str::to_owned),
+        })
+    }
+
+    /// Put an edited form aside when its screen is left. An untouched one has
+    /// nothing to keep.
+    pub(in crate::mobile) fn keep_routine_draft(&mut self, cx: &App) {
+        let Some(mut draft) = self.routines.draft.take() else {
+            return;
+        };
+        let Some(key) = self.open_routine_key() else {
+            return;
+        };
+        if draft.contents(cx) != draft.opened_as {
+            draft.choosing_backup = None;
+            draft.restored = true;
+            self.routines.kept.retain(|(kept, _)| *kept != key);
+            self.routines.kept.push((key, draft));
+        }
+    }
+
+    pub(super) fn has_kept_draft(&self, routine: Option<&str>) -> bool {
+        self.routine_draft_key(routine)
+            .is_some_and(|key| self.routines.kept.iter().any(|(kept, _)| *kept == key))
+    }
+
+    fn take_kept_draft(&mut self, routine: Option<&str>) -> Option<Draft> {
+        let key = self.routine_draft_key(routine)?;
+        let index = self
+            .routines
+            .kept
+            .iter()
+            .position(|(kept, _)| *kept == key)?;
+        Some(self.routines.kept.remove(index).1)
+    }
+
+    fn discard_routine_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(draft) = self.routines.draft.take() else {
+            return;
+        };
+        light_tap();
+        let base = draft.base;
+        self.start_routine_draft((!base.id.is_empty()).then_some(base), window, cx);
+    }
+
+    /// What Save did last and Save itself, below the form so both stay in
+    /// view. A route picker covers the form and has no Save.
+    pub(super) fn routine_editor_footer(
+        &self,
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Div> {
+        let draft = self.routines.draft.as_ref()?;
+        if draft.choosing_backup.is_some() {
+            return None;
+        }
+        let busy = self.routines.request.is_some();
+        let stale = self.newer_routine(draft).is_some();
+        Some(
+            column()
+                .when_some(self.routines.error.clone(), |footer, error| {
+                    footer.child(arcade::banner_dismiss(
+                        palette,
+                        Tone::Warning,
+                        "ROUTINES",
+                        error,
+                        "dismiss-routines-error",
+                        cx.listener(|app, _, _, cx| {
+                            app.routines.error = None;
+                            cx.notify();
+                        }),
+                        cx,
+                    ))
+                })
+                .child(
+                    arcade::primary_keycap(
+                        button(
+                            "save-routine",
+                            if busy {
+                                "Contacting the host…"
+                            } else {
+                                "Save routine"
+                            },
+                        ),
+                        palette,
+                    )
+                    .w_full()
+                    .disabled(busy || stale)
+                    .on_click(cx.listener(|app, _, window, cx| app.submit_routine(window, cx))),
+                ),
+        )
+    }
+
+    /// The host's version when someone else saved it after this form opened.
+    fn newer_routine(&self, draft: &Draft) -> Option<&RoutineDefinition> {
+        self.routines
+            .detail
+            .as_ref()?
+            .definitions
+            .iter()
+            .find(|definition| definition.id == draft.base.id)
+            .filter(|definition| definition.revision != draft.base.revision)
     }
 
     fn submit_routine(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -439,15 +617,22 @@ impl Mobile {
         if let Some(backup) = draft.choosing_backup {
             return self.routine_route_picker(draft, backup, busy, palette, cx);
         }
-        let latest = self.routines.detail.as_ref().and_then(|reply| {
-            reply
-                .definitions
-                .iter()
-                .find(|definition| definition.id == draft.base.id)
-        });
-        let stale = latest.filter(|definition| definition.revision != draft.base.revision);
         let mut view = column();
-        if let Some(latest) = stale {
+        if draft.restored {
+            view = view.child(
+                actions()
+                    .justify_between()
+                    .child(note("Unsaved draft", palette))
+                    .child(
+                        button("routine-discard-draft", "Discard")
+                            .disabled(busy)
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                app.discard_routine_draft(window, cx);
+                            })),
+                    ),
+            );
+        }
+        if let Some(latest) = self.newer_routine(draft) {
             let latest = latest.clone();
             view = view.child(
                 arcade::card(palette)
@@ -458,7 +643,7 @@ impl Mobile {
                         button("routine-load-current", "Load host version")
                             .disabled(busy)
                             .on_click(cx.listener(move |app, _, window, cx| {
-                                app.edit_routine(Some(latest.clone()), window, cx);
+                                app.start_routine_draft(Some(latest.clone()), window, cx);
                             })),
                     ),
             );
@@ -504,11 +689,6 @@ impl Mobile {
                 ),
             ),
         )
-        .child(
-            arcade::primary_keycap(button("save-routine", "Save routine"), palette)
-                .disabled(busy || stale.is_some())
-                .on_click(cx.listener(|app, _, window, cx| app.submit_routine(window, cx))),
-        )
     }
 
     fn routine_triggers(
@@ -540,22 +720,18 @@ impl Mobile {
                 schedule = schedule.child(label("Date")).child(draft.date.view(cx));
             }
             if draft.frequency == Frequency::Weekly {
-                schedule = schedule.child(label("Days")).child(
-                    actions().children(
-                        ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
-                            .into_iter()
-                            .enumerate()
-                            .map(|(index, name)| {
-                                choice(("routine-day", index), name, draft.weekdays[index])
-                                    .on_click(cx.listener(move |app, _, _, cx| {
-                                        if let Some(draft) = app.routines.draft.as_mut() {
-                                            draft.weekdays[index] = !draft.weekdays[index];
-                                            cx.notify();
-                                        }
-                                    }))
+                schedule = schedule.child(label("Days")).child(actions().children(
+                    WEEKDAYS.into_iter().enumerate().map(|(index, name)| {
+                        choice(("routine-day", index), name, draft.weekdays[index]).on_click(
+                            cx.listener(move |app, _, _, cx| {
+                                if let Some(draft) = app.routines.draft.as_mut() {
+                                    draft.weekdays[index] = !draft.weekdays[index];
+                                    cx.notify();
+                                }
                             }),
-                    ),
-                );
+                        )
+                    }),
+                ));
             }
             schedule = if draft.frequency == Frequency::Interval {
                 schedule
@@ -563,7 +739,7 @@ impl Mobile {
                     .child(draft.hours.view(cx))
             } else {
                 schedule
-                    .child(label("Local time"))
+                    .child(label("Time"))
                     .child(draft.clock.view(cx))
                     .child(label("Time zone"))
                     .child(draft.timezone.view(cx))

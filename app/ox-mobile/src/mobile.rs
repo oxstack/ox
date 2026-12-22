@@ -3365,7 +3365,8 @@ impl Mobile {
             self.alerts = android_alerts::Alerts::default();
         }
         self.running.reset();
-        self.routines = routines::Routines::default();
+        self.keep_routine_draft(cx);
+        self.routines.reset();
         self.project_memory.reset();
         self.updates.reset();
         self.devices = devices::Devices::default();
@@ -6010,6 +6011,7 @@ impl Mobile {
                         // Only this host's drafts go; the other hosts keep theirs.
                         app.inline_terminals.retain(|key, _| key.pairing != removed);
                         app.drafts.retain(|key, _| key.pairing != removed);
+                        app.routines.forget_drafts(&removed);
                         let _ = DraftStorage::clear_pairing(&removed);
                         crate::launch_cache::clear_pairing(&removed);
                         app.hosts.retain(|host| host.pairing != removed);
