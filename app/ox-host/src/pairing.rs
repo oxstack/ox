@@ -97,7 +97,7 @@ pub fn pair_cli(paths: &Paths, args: &[String]) -> Result<(), String> {
                 .ok_or("The host did not open a pairing window")?;
             println!("Waiting five minutes for a device to pair.");
             println!(
-                "On your phone, or in Add host on OX Desktop, enter this address to ask to pair: {origin}"
+                "On your phone, or in Settings → Hosts → Pair a host on OX Desktop, enter this address to ask to pair: {origin}"
             );
             println!(
                 "A request waits for you here: approve it in OX Desktop or on a paired phone, or run `ox host pending` and `ox host approve <id> [--terminal]`."
@@ -127,12 +127,12 @@ fn invitation_notes(grants: Grants) -> String {
         out.push_str("It lets another OX host's agents open shells and run commands here as you, with no further prompt, like a saved SSH key. Every command is recorded in this host's host-commands.log. Turn it off later with ox host commands <device> off, or revoke the link.\n");
     }
     if grants.commands && !grants.worker {
-        out.push_str("That host cannot launch workers here; add --worker-host for that.\nOn the other host, paste it into Add host on OX Desktop, or into Settings → Hosts → Manage worker hosts.\n");
+        out.push_str("That host cannot launch workers here; add --worker-host for that.\nOn the other host, paste it into Pair a host on OX Desktop, or into Settings → Hosts → Worker links.\n");
     }
     if grants.worker {
-        out.push_str("It also lets another OX host launch workers here. The link starts with worker launches up to YOLO (subject to this host's mode policy), memory sync and session moves. Routine access is granted separately.\nTurn any of them off later in Worker host links, or with ox host moves <device> off and ox host memory-sync <device> off.\nOn the other host, paste it into Add host on OX Desktop, or into Settings → Hosts → Manage worker hosts.\n");
+        out.push_str("It also lets another OX host launch workers here. The link starts with worker launches up to YOLO (subject to this host's mode policy), memory sync and session moves. Routine access is granted separately.\nTurn any of them off later in Worker links, or with ox host moves <device> off and ox host memory-sync <device> off.\nOn the other host, paste it into Pair a host on OX Desktop, or into Settings → Hosts → Worker links.\n");
     }
-    out.push_str("Scan this invitation with OX on your phone, or paste it into Add host on OX Desktop. It expires in five minutes.\n");
+    out.push_str("Scan this invitation with OX on your phone, or paste it into Pair a host on OX Desktop. It expires in five minutes.\n");
     out
 }
 
@@ -933,7 +933,7 @@ mod tests {
             }
         );
         // A worker host invitation pairs a device too, so the same invitation
-        // pasted in Desktop's Add host links both.
+        // pasted in Desktop's Pair a host links both.
         assert_eq!(grants(&["--worker-host"]), access::WORKER_HOST);
         assert_eq!(
             grants(&["--terminal", "--worker-host"]),

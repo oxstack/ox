@@ -198,7 +198,7 @@ pub(crate) fn guidance(destinations: &[Destination]) -> Option<String> {
         .find(|destination| destination.unavailable == Some("Accept session moves is off"))
     {
         return Some(format!(
-            "On {}, enable Accept session moves in Worker host links.",
+            "On {}, enable Accept session moves in Worker links.",
             blocked.name
         ));
     }
@@ -696,7 +696,7 @@ mod tests {
         blocked["grant"]["may_accept_moves"] = json!(false);
         assert_eq!(
             guidance(&one(blocked)).as_deref(),
-            Some("On A, enable Accept session moves in Worker host links.")
+            Some("On A, enable Accept session moves in Worker links.")
         );
 
         let mut mixed_offline = row("a", "A");

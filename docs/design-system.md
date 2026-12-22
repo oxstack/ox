@@ -83,7 +83,7 @@ Settings use the **exact same 4 groups** on Desktop (fixed left Settings rail + 
 
 | Group | Owns | Desktop rail | Mobile disclosure rows |
 | --- | --- | --- | --- |
-| **`HOST & FLEET`** | Machine identity, connectivity, remote devices, active processes, updates, worker links, idle lifecycle, file preview access | `Hosts`, `Remote access`, `Sessions` | Top `Switch host` card, `Host details`, `Host connection`, `Running processes`, `Host updates`, `Paired devices`, `Worker links` |
+| **`HOST & FLEET`** | Machine identity, connectivity, remote devices, active processes, updates, worker links, idle lifecycle, file preview access | `Hosts`, `Remote access`, `Sessions`, `Updates & about` | Top `Switch host` card, `Host details`, `Host connection`, `Running processes`, `Host updates`, `Paired devices`, `Worker links` |
 | **`ACCOUNTS & MODELS`** | Subscriptions, API providers, keys, model ordering, web search | `Accounts`, `Providers & models`, `API keys`, `Starred models`, `Web search` | Compact `Accounts` rows (with one shared `Refresh`), `Providers`, `API keys`, `Starred models`, `Review key transfer` |
 | **`WORKSPACE`** | Appearance, motion, text size, input, notifications, new-thread defaults, memory, device security | `Appearance & input`, `Notifications`, `New threads`, `Memory` | `Notifications`, `New threads`, `Appearance`, `Text size`, `Hardware Enter key`, `Reduce motion`, iOS Face ID protection |
 | **`ADVANCED`** | Raw config editors, legacy compatibility, host removal | `Advanced configuration`, `Legacy Codex provider` | `Advanced configuration`, `Remove paired host` (with inline confirmation) |
@@ -91,8 +91,8 @@ Settings use the **exact same 4 groups** on Desktop (fixed left Settings rail + 
 ### Settings placement & UX rules
 1. **Host-owned vs. device-local:** Settings that change how the host runs agents (providers, API keys, starred models, accounts, projects, new-thread default, idle timeout, host push enrollment) belong to the active host and clearly show which host you are editing. Display/input/motion/device-lock settings are device-local.
 2. **Never make users tap blindly:** Every Mobile Settings row must show a live subtitle, count, or status pill plus a trailing `›` chevron (e.g., `2 LIVE`, `UPDATE`, `4 providers`, `6 starred`).
-3. **Never blank the screen on save:** Distinguish initial load from background saves. Toggling a preference keeps the form visible and updates an inline header status pill (`SYNCING` → `SAVED`, cleared on navigation or error).
-4. **One source of truth:** Never show contradictory settings on two pages (e.g., `Sessions` links directly to `Appearance & input` for `End idle sessions` and surfaces any `OX_HOST_IDLE_MINUTES` override clearly).
+3. **Never blank the screen on save:** Distinguish initial load from background saves. Toggling a preference keeps the form visible and updates an inline header status pill (`SYNCING` → `SAVED`, cleared on navigation or error). `UNSAVED` means a form on the page differs from what is stored. Closing Desktop Settings keeps such a form, and the rail marks its page; a typed key is never kept.
+4. **One source of truth:** Never show contradictory settings on two pages (e.g., Desktop keeps `End idle sessions` on `Sessions` and shows any `OX_HOST_IDLE_MINUTES` override there). Another page that needs the value links to it.
 5. **Always escapable:** Desktop Settings always shows an explicit `← Back` button and closes on unmodified `Esc` whenever no text input is focused.
 6. **No debug fixtures in release UI:** Internal probes (such as `"Input test"`) must be gated behind `cfg!(debug_assertions)` so beta/release users never see developer test tools.
 

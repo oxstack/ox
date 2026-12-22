@@ -171,7 +171,7 @@ An agent can use `list_ox_routines` to discover routines in its workspace,
 `recover_ox_routine_run` require write access in the project. The routine's agent mode must fit within the caller's
 verified permissions.
 
-On the owner, enable **Routine access** for the sending host in Worker host
+On the owner, enable **Routine access** for the sending host in Worker
 links, or use `ox host routine-access DEVICE on`. The sending host can then
 name that owner with the CLI's `--host HOST` option or the MCP tool's `host`
 argument. For agent calls, register the repository on both hosts so OX can
