@@ -100,7 +100,7 @@ pub fn choice_style(palette: Palette, selected: bool) -> ChoiceStyle {
     } else {
         ChoiceStyle {
             background: None,
-            border: None,
+            border: Some(palette.line),
             foreground: palette.muted,
         }
     }
@@ -254,6 +254,22 @@ pub fn micro_label(p: Palette, text: impl Into<SharedString>) -> gpui::Div {
         .text_size(p.text(Step::Label))
         .text_color(rgb(p.quiet()))
         .child(text.into())
+}
+
+/// The keys of a shortcut, drawn as a key.
+pub fn keycap(p: Palette, keys: impl Into<SharedString>) -> gpui::Div {
+    gpui::div()
+        .flex_shrink_0()
+        .px(px(6.))
+        .py(px(1.))
+        .rounded(px(4.))
+        .border_1()
+        .border_color(rgb(p.line_strong))
+        .bg(rgb(p.nav))
+        .font_family(crate::appearance::LABEL_FONT)
+        .text_size(p.text(Step::Label))
+        .text_color(rgb(p.muted))
+        .child(keys.into())
 }
 
 /// A text input on the control grid that grows with the native editor at large text sizes.
@@ -1020,7 +1036,7 @@ mod test {
 
         let idle = choice_style(p, false);
         assert_eq!(idle.background, None);
-        assert_eq!(idle.border, None);
+        assert_eq!(idle.border, Some(p.line));
         assert_eq!(idle.foreground, p.muted);
 
         let selected = choice_style(p, true);

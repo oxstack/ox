@@ -42,6 +42,29 @@ impl HostPolicy {
             Self::YoloAsksEveryTime => "YOLO asks every time",
         }
     }
+    /// The name of this policy as a choice for how new sessions start.
+    pub fn choice_label(self) -> &'static str {
+        match (self, self.starting_level()) {
+            (_, Some(level)) => level.choice_label(),
+            (Self::YoloAsksEveryTime, None) => self.label(),
+            (_, None) => "Use per-agent defaults",
+        }
+    }
+    /// What each agent's own starting mode means under this policy.
+    pub fn precedence(self) -> String {
+        match (self, self.starting_level()) {
+            (_, Some(level)) => format!(
+                "New sessions on this host start in {}. The choices for each agent apply only with Use per-agent defaults.",
+                level.choice_label()
+            ),
+            (Self::YoloAsksEveryTime, None) => "New sessions on this host start in YOLO, and OX asks you before each one uses it. The choices for each agent apply only with Use per-agent defaults.".into(),
+            (_, None) => "Each agent starts in the mode chosen for it below.".into(),
+        }
+    }
+    /// Whether this policy decides the starting mode instead of each agent's own.
+    pub fn overrides_agents(self) -> bool {
+        self != Self::FollowInterface
+    }
     /// What a YOLO launch does when an incoming link permits that mode.
     pub fn linked_yolo_description(self) -> &'static str {
         match self {
@@ -241,6 +264,27 @@ mod tests {
                 assert_eq!(capped.level, Level::Write);
             }
         }
+    }
+
+    #[test]
+    fn a_choice_says_when_it_replaces_each_agents_own_mode() {
+        for policy in HostPolicy::ALL {
+            assert_eq!(
+                policy.overrides_agents(),
+                policy != HostPolicy::FollowInterface
+            );
+        }
+        assert_eq!(HostPolicy::AlwaysWrite.choice_label(), "Workspace");
+        assert_eq!(
+            HostPolicy::FollowInterface.choice_label(),
+            "Use per-agent defaults"
+        );
+        assert!(HostPolicy::AlwaysRead.precedence().contains("Read only"));
+        assert!(
+            HostPolicy::YoloAsksEveryTime
+                .precedence()
+                .contains("start in YOLO")
+        );
     }
 
     #[test]
