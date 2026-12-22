@@ -273,6 +273,7 @@ impl Engine {
             },
             |cursor| cursor.row,
         );
+        let text = ox_terminal_grid::smart_case(query, text);
         let lines: Vec<_> = text.split('\n').collect();
         let len = lines.len();
         let matches = |row: usize| {
@@ -344,6 +345,17 @@ mod tests {
         engine.process(b"12345678abcdef\r\n87654321\r\nabcdef\r\n\r\n\r\nend");
         assert!(engine.find_history("678abc", false).unwrap());
         assert!(!engine.find_history("321abc", false).unwrap());
+    }
+
+    #[test]
+    fn a_lowercase_query_ignores_case_and_an_uppercase_one_does_not() {
+        let mut engine = Engine::new((3, 8)).unwrap();
+        engine.process("an ERROR: Ørsted\r\n\r\n\r\nend".as_bytes());
+        assert!(engine.find_history("error", true).unwrap());
+        assert!(engine.find_history("ERROR", true).unwrap());
+        assert!(!engine.find_history("Error", true).unwrap());
+        // This match continues on the row the line wrapped onto.
+        assert!(engine.find_history("or: ørs", true).unwrap());
     }
 
     #[test]

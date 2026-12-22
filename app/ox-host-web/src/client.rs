@@ -1941,6 +1941,7 @@ where
     let (resync, recovery) = flume::bounded(1);
     let (mut out, mut incoming) = socket.split();
     tokio::spawn(async move {
+        let scrolls_to_bottom = std::sync::atomic::AtomicBool::new(false);
         let send = async {
             loop {
                 let frame = tokio::select! {
@@ -1954,6 +1955,16 @@ where
                         frame
                     }
                 };
+                if let Input::ScrollToBottom { scrolled_rows } = frame
+                    && !scrolls_to_bottom.load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    for step in crate::terminal_protocol::scroll_steps(scrolled_rows) {
+                        out.send(Message::text(serde_json::to_string(&step)?))
+                            .await
+                            .map_err(io::Error::other)?;
+                    }
+                    continue;
+                }
                 if let Input::Paste { text } = &frame
                     && !frame.fits_frame()
                 {
@@ -1990,12 +2001,19 @@ where
                             Control::Selected {
                                 version,
                                 capability,
+                                features,
                             } if !selected
                                 && TERMINAL_PROTOCOLS.iter().any(|protocol| {
                                     protocol.version == version && protocol.capability == capability
                                 }) =>
                             {
                                 selected = true;
+                                scrolls_to_bottom.store(
+                                    features.iter().any(|feature| {
+                                        feature == crate::terminal_protocol::SCROLL_TO_BOTTOM
+                                    }),
+                                    std::sync::atomic::Ordering::Relaxed,
+                                );
                                 continue;
                             }
                             Control::Error { error } => Event::Error { error },

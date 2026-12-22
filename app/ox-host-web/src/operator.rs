@@ -294,6 +294,10 @@ async fn serve(app: App, grant: Grant, mut ws: Transport, request: Request) {
         .send(Control::Selected {
             version: selected.version,
             capability: selected.capability.into(),
+            features: crate::terminal_protocol::HOST_FEATURES
+                .iter()
+                .map(|feature| (*feature).to_owned())
+                .collect(),
         })
         .await
     {
@@ -891,6 +895,14 @@ async fn attach(
                                     }
                                     Err(_) => break,
                                 }
+                            }
+                            Ok(Input::ScrollToBottom { .. }) => {
+                                if session.scrolled.swap(false, Ordering::Relaxed) {
+                                    if screen.lock().unwrap().scroll_to_bottom().is_err() { break; }
+                                    session.refresh();
+                                    viewport_changed = true;
+                                }
+                                continue;
                             }
                             Ok(Input::Mouse { pointer: event }) => {
                                 let mut screen = screen.lock().unwrap();
