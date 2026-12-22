@@ -12,6 +12,7 @@
 //! allocate nothing.
 
 mod acts;
+mod proof;
 mod sims;
 
 use crate::{
@@ -227,20 +228,23 @@ fn finished<'a>(items: impl Iterator<Item = &'a Item>) -> Scene {
                 exit_code,
                 ..
             } => {
-                let passed = status == "completed"
-                    && matches!(exit_code, None | Some(0))
-                    && exit_speaks_for_all(command);
-                match for_command(command) {
-                    Scene::Testing => {
-                        tests.get_or_insert(passed);
+                let passed = status == "completed" && matches!(exit_code, None | Some(0));
+                match proof::steps(command) {
+                    Some(steps) => {
+                        if steps.tests {
+                            tests.get_or_insert(passed);
+                        }
+                        pushed |= passed && steps.ships;
                     }
-                    Scene::Shipping => pushed |= passed,
-                    _ => {}
+                    // Its exit hides what the tests did, and an older pass is no longer news.
+                    None if for_command(command) == Scene::Testing => {
+                        tests.get_or_insert(false);
+                    }
+                    None => {}
                 }
             }
-            // Codex reports a spawn as completed while the agent has only started.
             Item::AgentOperation { status, tool, .. } => {
-                workers |= status == "completed" && tool != "spawnAgent";
+                workers |= status == "completed" && !proof::is_codex_agent_call(tool);
             }
             _ => {}
         }
@@ -254,14 +258,6 @@ fn finished<'a>(items: impl Iterator<Item = &'a Item>) -> Scene {
     } else {
         Scene::Done
     }
-}
-
-/// Whether success of the whole command means every part of it succeeded. `cargo test | tail`
-/// and `cargo test; date` exit with zero when the tests fail.
-fn exit_speaks_for_all(command: &str) -> bool {
-    !command.trim_end().ends_with('&')
-        && !command.replace("&&", "").replace(">&", "").contains('&')
-        && !command.trim().contains(['|', ';', '\n'])
 }
 
 /// Claude, Codex, and OX MCP tool names. Anything unknown is the generic tool scene.

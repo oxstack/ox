@@ -11,10 +11,15 @@ pub struct Stash {
 }
 
 impl Stash {
-    /// Set `game` aside in `slot`. A finished or untouched run is not worth keeping, and
-    /// leaving one does not cost the player the run already set aside.
+    /// Set `game` aside in `slot`. A finished or untouched run is not worth keeping, even if
+    /// the agent interrupted it, and leaving one does not cost the player the run already set
+    /// aside. Nor does a run without a score replace one that has points.
     pub fn leave(slot: &mut Option<Self>, game: PocketGame, interrupted: bool) {
-        if !game.is_game_over() && (game.score() > 0 || interrupted) {
+        if game.is_game_over() || !game.is_started() {
+            return;
+        }
+        let scored = game.score() > 0;
+        if scored || (interrupted && slot.is_none_or(|kept| kept.game.score() == 0)) {
             *slot = Some(Self {
                 game,
                 remind: interrupted,
@@ -73,6 +78,32 @@ mod tests {
         back.input(GameInput::Up);
         assert!(back.is_running());
         assert!(slot.is_none());
+    }
+
+    #[test]
+    fn an_interrupted_game_without_a_score_never_costs_a_kept_run() {
+        let run = played();
+        let mut slot = None;
+        Stash::leave(&mut slot, run, false);
+        // Opened, and an approval arrived before the first move.
+        let mut untouched = PocketGame::new(CartridgeGame::Pong, 3);
+        untouched.pause(PauseReason::NeedsApproval);
+        Stash::leave(&mut slot, untouched, true);
+        // Played for a moment without scoring.
+        let mut scoreless = PocketGame::new(CartridgeGame::Snake, 3);
+        scoreless.input(GameInput::Up);
+        scoreless.tick(&mut BestScores::default());
+        scoreless.pause(PauseReason::NeedsApproval);
+        assert_eq!(scoreless.score(), 0);
+        Stash::leave(&mut slot, scoreless, true);
+        assert_eq!(slot.unwrap().game, run);
+        assert!(!slot.unwrap().remind);
+
+        let mut empty = None;
+        Stash::leave(&mut empty, untouched, true);
+        assert!(empty.is_none());
+        Stash::leave(&mut empty, scoreless, true);
+        assert_eq!(empty.unwrap().game.kind(), CartridgeGame::Snake);
     }
 
     #[test]

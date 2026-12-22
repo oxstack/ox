@@ -1465,7 +1465,7 @@ impl PocketGame {
 
     /// Whether a touch on the board plays, so a drag there should not scroll.
     pub fn takes_touch(&self) -> bool {
-        self.is_running() || self.is_ready() || self.takes_cheat()
+        self.is_running() || self.is_ready()
     }
 
     /// Opened and waiting for the first move.
@@ -1473,7 +1473,13 @@ impl PocketGame {
         !self.game_over && self.paused == Some(PauseReason::Ready)
     }
 
-    fn takes_cheat(&self) -> bool {
+    /// The player made a first move in this run.
+    pub const fn is_started(&self) -> bool {
+        self.to_beat.is_some()
+    }
+
+    /// Paused in a way that lets the direction keys enter the cheat code.
+    pub fn takes_cheat(&self) -> bool {
         !self.game_over
             && !self.golden
             && self.kind().uses_dpad()
@@ -1852,6 +1858,10 @@ mod tests {
         let mut snake = playing(CartridgeGame::Snake, 5);
         snake.pause(PauseReason::Manual);
         snake.input(GameInput::Up);
+        assert!(
+            snake.takes_cheat() && !snake.takes_touch(),
+            "a drag scrolls"
+        );
         let before = snake;
         enter(&mut snake);
         assert!(snake.is_golden() && !snake.is_running());

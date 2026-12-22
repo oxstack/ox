@@ -14430,6 +14430,7 @@ impl Mobile {
                             "completed" => ("DONE".into(), Tone::Success),
                             "failed" => ("FAILED".into(), Tone::Error),
                             "declined" => ("DECLINED".into(), Tone::Warning),
+                            "background" => ("IN BACKGROUND".into(), Tone::Muted),
                             status => (status.to_uppercase(), Tone::Muted),
                         }
                     };

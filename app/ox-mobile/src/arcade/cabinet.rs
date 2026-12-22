@@ -642,15 +642,22 @@ mod gpui_cabinet {
             let BoardLayout { cell, beside } =
                 board_layout(self.room.width.into(), self.room.height.into());
             let board = self.board(p, cell, cx);
-            // The controls keep their place when a waiting game starts.
-            let controls = (self.game.is_running() || self.game.is_ready()).then(|| {
-                column().gap(px(8.)).child(self.controls(p, cx)).child(
-                    div()
-                        .font_family(cx.theme().mono_font_family.clone())
-                        .text_xs()
-                        .text_color(rgb(p.muted))
-                        .child(self.game.kind().touch_hint()),
-                )
+            // The controls keep their place when a waiting game starts. A paused Snake keeps
+            // its arrows for the cheat code, because a drag on a paused board scrolls.
+            let plays = self.game.is_running() || self.game.is_ready();
+            let controls = (plays || self.game.takes_cheat()).then(|| {
+                column()
+                    .gap(px(8.))
+                    .child(self.controls(p, cx))
+                    .when(plays, |column| {
+                        column.child(
+                            div()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_xs()
+                                .text_color(rgb(p.muted))
+                                .child(self.game.kind().touch_hint()),
+                        )
+                    })
             });
             let banner = self.banner(p, cx);
             let card = arcade::card(p)
