@@ -2082,6 +2082,70 @@ where
 }
 
 #[cfg(test)]
+mod live_end_tests {
+    use super::*;
+    use crate::terminal_protocol::MAX_ROWS;
+    use tokio_tungstenite::tungstenite::protocol::Role;
+
+    /// What a host receives when the client asks for the live end, after
+    /// answering with `selected`.
+    async fn frames(selected: serde_json::Value, count: usize) -> Vec<serde_json::Value> {
+        let (client, host) = tokio::io::duplex(4096);
+        let mut host = WebSocketStream::from_raw_socket(host, Role::Server, None).await;
+        let (input, events) =
+            terminal_channels(WebSocketStream::from_raw_socket(client, Role::Client, None).await);
+        for frame in [
+            selected,
+            serde_json::json!({"type": "running", "running": true}),
+        ] {
+            host.send(Message::text(frame.to_string())).await.unwrap();
+        }
+        // The client has read the answer once the next event is out.
+        events.recv_async().await.unwrap();
+        input
+            .send_async(Input::ScrollToBottom {
+                scrolled_rows: u32::from(MAX_ROWS) + 5,
+            })
+            .await
+            .unwrap();
+        let mut frames = Vec::new();
+        while frames.len() < count {
+            let Message::Text(text) = host.next().await.unwrap().unwrap() else {
+                continue;
+            };
+            frames.push(serde_json::from_str(&text).unwrap());
+        }
+        frames
+    }
+
+    #[tokio::test]
+    async fn only_a_host_that_names_the_feature_gets_the_new_frame() {
+        let protocol = TERMINAL_PROTOCOLS[0];
+        let old = serde_json::json!({
+            "type": "selected",
+            "version": protocol.version,
+            "capability": protocol.capability,
+        });
+        let steps = frames(old.clone(), 2).await;
+        let rows: i64 = steps
+            .iter()
+            .map(|step| {
+                assert_eq!(step["type"], "scroll", "{step}");
+                step["rows"].as_i64().unwrap()
+            })
+            .sum();
+        assert_eq!(rows, i64::from(MAX_ROWS) + 5);
+
+        let mut new = old;
+        new["features"] = serde_json::json!(["scroll-to-bottom", "something-newer"]);
+        assert_eq!(
+            frames(new, 1).await,
+            [serde_json::json!({"type": "scroll_to_bottom"})]
+        );
+    }
+}
+
+#[cfg(test)]
 mod spare_nonce_tests {
     use super::SpareTerminalNonce;
     use std::sync::Mutex;

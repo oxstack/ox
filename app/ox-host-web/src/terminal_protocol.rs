@@ -1,7 +1,6 @@
 //! Reviewed actions and screen updates exchanged on the operator WebSocket.
 pub use ox_terminal_grid::{
-    CellWidth, ClientTheme, CursorShape, Grid, Position, Row, Selection, Underline,
-    smart_case,
+    CellWidth, ClientTheme, CursorShape, Grid, Position, Row, Selection, Underline, smart_case,
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -37,6 +36,7 @@ pub(crate) const TERMINAL_PROTOCOLS: &[ProtocolSelection] = &[ProtocolSelection 
 /// Input frames added after version 3 that this host understands, named in
 /// its `Selected` frame. A host closes the connection on an input frame it
 /// does not know, so a client sends one of these only after it was named.
+#[cfg(any(feature = "server", test))]
 pub(crate) const HOST_FEATURES: &[&str] = &[SCROLL_TO_BOTTOM];
 pub(crate) const SCROLL_TO_BOTTOM: &str = "scroll-to-bottom";
 
@@ -802,7 +802,9 @@ mod tests {
         };
         assert!(selected(r#"{"type":"selected","version":3,"capability":"c"}"#).is_empty());
         assert_eq!(
-            selected(r#"{"type":"selected","version":3,"capability":"c","features":["scroll-to-bottom","later"]}"#),
+            selected(
+                r#"{"type":"selected","version":3,"capability":"c","features":["scroll-to-bottom","later"]}"#
+            ),
             ["scroll-to-bottom", "later"]
         );
     }
