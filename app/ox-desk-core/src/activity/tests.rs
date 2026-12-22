@@ -212,7 +212,7 @@ fn every_state_has_its_own_fitting_acts_and_the_main_ones_vary() {
 #[test]
 fn only_the_finales_are_one_shot_and_waiting_only_blinks() {
     for scene in Scene::ALL {
-        let finale = matches!(scene, Scene::Done | Scene::GameOver | Scene::Stopped);
+        let finale = scene.is_success() || matches!(scene, Scene::GameOver | Scene::Stopped);
         assert_eq!(scene.one_shot().is_some(), finale, "{scene:?}");
     }
     assert_eq!(Scene::Waiting.tick_ms(), 500);
@@ -243,13 +243,61 @@ fn every_frame_of_every_act_stays_on_the_grid_and_is_a_handful_of_quads() {
             stage.step();
         }
     }
-    for kind in 0..BONUS_KINDS {
-        for frame in 0..8 {
-            let (_, count) =
-                paint(|r| draw_bonus(kind, frame, &mut |x, y, w, h, i| r(x, y, w, h, i)));
-            assert!(count > 0 && count <= 40, "bonus {kind} draws {count} rects");
-        }
+    for frame in 0..=u8::MAX {
+        let (_, count) = paint(|r| draw_one_up(frame, &mut |x, y, w, h, i| r(x, y, w, h, i)));
+        assert!(count > 0 && count <= 16, "1UP draws {count} rects");
     }
+}
+
+#[test]
+fn a_finale_shows_what_the_turn_finished_and_claims_nothing_it_cannot_prove() {
+    let ran = |text: &str, status: &str, exit: Option<i32>| Item::CommandExecution {
+        cwd: None,
+        command: text.into(),
+        status: status.into(),
+        aggregated_output: None,
+        exit_code: exit,
+    };
+    let agent = |tool: &str, status: &str| Item::AgentOperation {
+        tool: tool.into(),
+        status: status.into(),
+        sender_thread_id: "a".into(),
+        receiver_thread_ids: vec!["b".into()],
+    };
+    // Oldest first, as they happened.
+    let finale = |items: &[Item]| finished(items.iter().rev());
+    let pass = ran("cargo test -q 2>&1", "completed", Some(0));
+    let fail = ran("cargo test -q", "failed", Some(101));
+    assert_eq!(finale(&[]), Scene::Done);
+    assert_eq!(finale(&[fail.clone(), pass.clone()]), Scene::Cleared);
+    assert_eq!(finale(&[pass.clone(), fail.clone()]), Scene::Done);
+    // Claude reports success without an exit code.
+    assert_eq!(
+        finale(&[ran("cd app && cargo test", "completed", None)]),
+        Scene::Cleared
+    );
+    for hidden in [
+        "cargo test 2>&1 | tail -20",
+        "cargo test || true",
+        "cargo test; date",
+        "cargo test &",
+        "cargo test & wait",
+        "cargo test\necho done",
+    ] {
+        let run = ran(hidden, "completed", Some(0));
+        assert_eq!(finale(&[pass.clone(), run]), Scene::Done, "{hidden}");
+    }
+    assert_eq!(
+        finale(&[pass.clone(), ran("git push", "completed", Some(0))]),
+        Scene::Shipped
+    );
+    assert_eq!(
+        finale(&[pass, ran("git push", "failed", Some(1))]),
+        Scene::Cleared
+    );
+    assert_eq!(finale(&[agent("Review", "completed")]), Scene::Reunited);
+    assert_eq!(finale(&[agent("spawnAgent", "completed")]), Scene::Done);
+    assert_eq!(finale(&[agent("Review", "failed")]), Scene::Done);
 }
 
 #[test]
@@ -509,7 +557,7 @@ fn a_finale_always_plays_one_fresh_act_to_its_end() {
         for _ in 0..20 {
             stage.step();
         }
-        for finale in [Scene::Done, Scene::GameOver, Scene::Stopped] {
+        for finale in Scene::ALL.into_iter().filter(|s| s.one_shot().is_some()) {
             stage.set_scene(finale, seed);
             assert_eq!(stage.tick(), 0);
             let act = stage.act();
@@ -569,4 +617,16 @@ fn a_stage_is_small_plain_data() {
     plain::<Stage>();
     let bytes = std::mem::size_of::<Stage>();
     assert!(bytes <= 512, "a stage takes {bytes} bytes");
+}
+
+#[test]
+fn every_tenth_pet_earns_a_heart() {
+    let mut ox = Pet::default();
+    let hearts: Vec<usize> = (1..=30)
+        .filter(|_| {
+            ox.pet();
+            ox.heart()
+        })
+        .collect();
+    assert_eq!(hearts, [10, 20, 30]);
 }

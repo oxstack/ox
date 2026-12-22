@@ -29,7 +29,7 @@ pub enum Row {
     Tools(VecDeque<ItemKey>),
 }
 impl Row {
-    fn turn(&self) -> Option<&str> {
+    pub(crate) fn turn(&self) -> Option<&str> {
         match self {
             Self::Message(key) => Some(&key.turn),
             Self::Tools(keys) => keys.front().map(|key| key.turn.as_str()),
