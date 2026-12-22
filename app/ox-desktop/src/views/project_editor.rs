@@ -52,12 +52,17 @@ pub(crate) fn open(
     let bounds = Bounds::centered(None, size(px(560.), px(640.)), cx);
     let saved: Saved = Rc::new(saved);
     cx.open_window(
-        crate::chrome::window_options(
-            title.clone(),
-            bounds,
-            Some(size(px(360.), px(360.))),
-            Some("dev.ox.desktop"),
-        ),
+        WindowOptions {
+            // It belongs to the window it was opened from: tiling window managers
+            // float it and it stays in front.
+            kind: WindowKind::Floating,
+            ..crate::chrome::window_options(
+                title.clone(),
+                bounds,
+                Some(size(px(360.), px(360.))),
+                Some("dev.ox.desktop"),
+            )
+        },
         move |w, cx| {
             crate::appearance::observe_window(w);
             crate::chrome::observe_window(w);
@@ -77,6 +82,20 @@ struct Fields {
     days: Entity<InputState>,
     minutes: Entity<InputState>,
     per_parent: Entity<InputState>,
+}
+
+impl Fields {
+    fn all(&self) -> [&Entity<InputState>; 7] {
+        [
+            &self.default,
+            &self.os,
+            &self.named,
+            &self.background,
+            &self.days,
+            &self.minutes,
+            &self.per_parent,
+        ]
+    }
 }
 
 struct Editor {
@@ -105,6 +124,9 @@ struct Editor {
     confirming: Option<PathBuf>,
     /// Ask before such a removal; the setting that turns this off is in Settings.
     confirm_worktree_removal: bool,
+    /// The folders as the editor opened them.
+    opened_folders: Vec<PathBuf>,
+    _escape: Option<Subscription>,
     /// The rules as the editor opened them, to tell what this person changed.
     opened: Form,
     fields: Fields,
@@ -193,6 +215,8 @@ impl Editor {
                 .and_then(|p| p.new_session)
                 .unwrap_or_default(),
             creating: project.is_none(),
+            opened_folders: folders.clone(),
+            _escape: None,
             session: crate::defined::Session {
                 opened: project.clone(),
                 project,
@@ -215,7 +239,56 @@ impl Editor {
             saved,
         };
         editor.reload_worktrees(w, cx);
+        let name = editor.name.read(cx).focus_handle(cx);
+        w.on_next_frame(move |w, cx| name.focus(w, cx));
+        let window_id = w.window_handle().window_id();
+        let view = cx.weak_entity();
+        editor._escape = Some(cx.intercept_keystrokes(move |event, w, cx| {
+            if w.window_handle().window_id() != window_id
+                || w.default_prevented()
+                || event.keystroke.key != "escape"
+                || event.keystroke.modifiers != Modifiers::default()
+            {
+                return;
+            }
+            if view.update(cx, |s, cx| s.escape(w, cx)).unwrap_or(false) {
+                w.prevent_default();
+                cx.stop_propagation();
+            }
+        }));
         editor
+    }
+
+    /// Escape closes the window, unless that would lose something typed here or the
+    /// key belongs to an input method.
+    fn escape(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        let composing = [&self.name, &self.repository]
+            .into_iter()
+            .chain(self.fields.all())
+            .chain([&self.worktree_name])
+            .any(|field| field.update(cx, |f, cx| f.marked_text_range(w, cx).is_some()));
+        if composing || self.busy {
+            return false;
+        }
+        if self.edited(cx) {
+            self.error =
+                Some("Save this project, or close the window to discard the changes.".into());
+            cx.notify();
+        } else {
+            w.remove_window();
+        }
+        true
+    }
+
+    /// Whether anything here differs from what the window opened with.
+    fn edited(&self, cx: &App) -> bool {
+        let opened = self.session.opened.as_ref();
+        self.name.read(cx).value().trim() != opened.map_or("", |p| p.name.as_str())
+            || self.repository.read(cx).value().trim()
+                != opened.and_then(|p| p.repository.as_deref()).unwrap_or("")
+            || self.session.folders != self.opened_folders
+            || self.new_session != self.opened_new_session
+            || self.read_form(cx) != self.opened
     }
 
     /// The checkout whose repository holds this project's worktrees.

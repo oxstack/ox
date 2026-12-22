@@ -9,6 +9,7 @@ mod key_field;
 pub(crate) mod layout;
 mod memory;
 mod new_threads;
+mod notices;
 mod weather;
 pub(crate) use hosts::{HostDirectory, Hosts, ShowHostOrder, host_renamed};
 mod rail;
@@ -29,8 +30,10 @@ use gpui_component::WindowExt as _;
 use gpui_component::input::InputState;
 use gpui_component::scroll::ScrollableElement as _;
 use rail::{
-    rail_heading, settings_loading_text, settings_save_pill, settings_status_pill, visible_rail,
+    Activity, rail_heading, settings_loading_text, settings_pill, settings_status_pill,
+    visible_rail,
 };
+pub(crate) use rail::{RAIL_GROUPS, SearchField, page_title};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -40,6 +43,7 @@ pub(crate) enum Page {
     Remote,
     Accounts,
     Advanced,
+    About,
     Behavior,
     Notifications,
     Providers,
@@ -56,6 +60,18 @@ enum Section {
     Connection,
     Options,
     Models,
+}
+
+/// How much of the open Settings a fresh read replaces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Refresh {
+    /// Everything, drafts included: the first read.
+    All,
+    /// The page that was saved or whose draft was discarded. For Advanced,
+    /// whose text can change several forms, also every form without edits.
+    Page(Page),
+    /// Every form without edits.
+    KeepDrafts,
 }
 
 enum DiscoveredCatalog {
@@ -79,6 +95,16 @@ struct Legacy {
     fields: Fields,
     id: String,
     initial_model: String,
+}
+
+impl Legacy {
+    fn unsaved(&self, cx: &App) -> bool {
+        self.model.read(cx).value().trim() != self.initial_model
+            || !self
+                .fields
+                .patch(&[LEGACY], false, cx)
+                .is_ok_and(|p| p.is_empty())
+    }
 }
 
 pub(crate) struct ContinueSetup(pub Option<String>);
@@ -105,8 +131,15 @@ pub struct Preferences {
     /// and only while this Settings view's host is the one the workspace
     /// shows. A keystroke interceptor survives focus moving to a button or
     /// switch; the subscription ends with this view.
-    _key_interceptor: Subscription,
+    /// Dropped while Settings is closed with a draft and made again when it
+    /// reopens, so a parked view never takes Escape from the workbench.
+    key_interceptor: Option<Subscription>,
+    /// The host view that shows this Settings.
+    host: EntityId,
     about: Entity<about::About>,
+    /// How the host Settings is open on updates OX, once it answers.
+    update_status: Option<Result<ox_host_web::host_updates::Status, String>>,
+    updates_busy: bool,
     remote: Option<Entity<remote::Remote>>,
     advanced: Option<advanced::Advanced>,
     memory: Option<Entity<memory::Library>>,
@@ -116,14 +149,12 @@ pub struct Preferences {
     rail_filter: Entity<InputState>,
     search_target: Option<(rail::SearchField, ScrollAnchor)>,
     weather_coordinates: Entity<InputState>,
-    local_error: Option<(String, &'static str)>,
     remote_behavior: Option<Result<behavior::Behavior, String>>,
     missing_sandbox_tools: Option<Vec<&'static str>>,
     sandbox_probe_task: Option<Task<()>>,
     page: Page,
-    /// A page asked for while the first settings load was still running. It is
-    /// opened once that load lands, so a palette jump never shows the wrong
-    /// page or a blank one.
+    /// A page asked for while other work held the settings, opened once that
+    /// work ends, so a palette jump never shows the wrong page or a blank one.
     pending_page: Option<Page>,
     section: Section,
     selected: Option<usize>,
@@ -137,14 +168,18 @@ pub struct Preferences {
     /// The first settings read has not returned, so the page may show its
     /// loading line. Later reloads and saves never wipe the page.
     initial_loading: bool,
-    /// A background save or reload is in flight.
+    /// A background save, reload or test is in flight. One runs at a time.
     saving: bool,
+    /// What that work is, for the header's pill.
+    activity: Activity,
     /// The last background save succeeded and the SYNCING pill became SAVED.
     saved: bool,
+    /// Saves in flight that do not take the one background slot: notification,
+    /// overview and worktree choices written to this desktop's own state.
+    side_saves: usize,
     /// A starred-models autosave arrived while another save was running.
     resave: bool,
-    message: String,
-    error: bool,
+    notices: notices::Notices,
     loading_models: bool,
     scroll: ScrollHandle,
     search_revision: String,
@@ -187,42 +222,37 @@ impl Preferences {
         )
         .detach();
         let rail_filter = forms::input("", "Search settings…", window, cx);
-        cx.subscribe(
+        cx.subscribe_in(
             &rail_filter,
-            |_, _, _: &gpui_component::input::InputEvent, cx| cx.notify(),
+            window,
+            |s, _, event: &gpui_component::input::InputEvent, window, cx| {
+                if matches!(event, gpui_component::input::InputEvent::PressEnter { .. }) {
+                    s.open_first_match(window, cx);
+                }
+                cx.notify();
+            },
         )
         .detach();
         let focus = cx.focus_handle();
         focus.focus(window, cx);
-        let window_id = window.window_handle().window_id();
-        let weak = cx.weak_entity();
         let owner = workspace.clone();
-        let key_interceptor = cx.intercept_keystrokes(move |event, window, cx| {
-            if window.window_handle().window_id() != window_id
-                || window.default_prevented()
-                || event.keystroke.key != "escape"
-                || event.keystroke.modifiers != Modifiers::default()
-            {
-                return;
-            }
-            if let Some(workspace) = workspace.as_ref().and_then(WeakEntity::upgrade)
-                && workspace.read(cx).visible_host().map(Entity::entity_id) != Some(host)
-            {
-                return;
-            }
-            let close = !window.has_focused_input(cx)
-                && weak
-                    .read_with(cx, |view, cx| !view.text_input_focused(window, cx))
-                    .unwrap_or(false);
-            if close {
-                let _ = weak.update(cx, |_, cx| cx.emit(ClosePreferences));
-                window.prevent_default();
-                cx.stop_propagation();
-            }
-        });
+        let key_interceptor = Self::intercept_escape(host, workspace, window, cx);
         cx.observe_window_activation(window, |_, _, cx| cx.notify())
             .detach();
-        let host_list = cx.new(|cx| hosts::Hosts::new(window, cx));
+        let settings_of = link.remote().map(|host| host.id.clone());
+        let host_list = cx.new(|cx| {
+            let mut hosts = hosts::Hosts::new(window, cx);
+            hosts.settings_of = Some(settings_of);
+            hosts
+        });
+        cx.subscribe_in(
+            &host_list,
+            window,
+            |settings, _, open: &hosts::OpenSetting, window, cx| {
+                settings.open_search_field(open.0, window, cx)
+            },
+        )
+        .detach();
         cx.subscribe_in(
             &host_list,
             window,
@@ -237,10 +267,13 @@ impl Preferences {
             hosts: host_list,
             hosts_opened: false,
             focus,
-            _key_interceptor: key_interceptor,
+            key_interceptor: Some(key_interceptor),
+            host,
             advanced: None,
             memory: None,
             about: cx.new(about::About::new),
+            update_status: None,
+            updates_busy: false,
             remote: None,
             project,
             prefer_providers: false,
@@ -248,7 +281,6 @@ impl Preferences {
             rail_filter,
             search_target: None,
             weather_coordinates: forms::input("", "Latitude, longitude", window, cx),
-            local_error: None,
             remote_behavior: None,
             missing_sandbox_tools: None,
             sandbox_probe_task: None,
@@ -265,10 +297,11 @@ impl Preferences {
             keys: vec![],
             initial_loading: true,
             saving: false,
+            activity: Activity::Reading,
             saved: false,
+            side_saves: 0,
             resave: false,
-            message: String::new(),
-            error: false,
+            notices: Default::default(),
             loading_models: false,
             scroll: ScrollHandle::new(),
             search_revision: String::new(),
@@ -301,29 +334,92 @@ impl Preferences {
         })
         .detach();
         // All operations sharing `saving` notify the view on completion.
-        // Drain a queued star edit once, even after a provider test or reload.
+        // Drain a queued star edit once, even after a provider test or reload,
+        // then open the page that waited for the settings to be read.
         cx.observe_in(&cx.entity(), window, |s, _, window, cx| {
-            if !s.saving && std::mem::take(&mut s.resave) {
+            if s.saving {
+                return;
+            }
+            if std::mem::take(&mut s.resave) {
                 s.save_favorites(window, cx);
+            } else if !s.initial_loading
+                && let Some(page) = s.pending_page.take()
+            {
+                s.open_page(page, window, cx);
             }
         })
         .detach();
-        ui.reload(window, cx);
+        ui.load(Refresh::All, window, cx);
         ui.load_new_threads(cx);
         ui.refresh_sandbox_tools(cx);
         ui
     }
-    pub fn providers(
-        link: platform::HostLink,
-        project: PathBuf,
+    /// Escape closes Settings from any control that is not a text field. In
+    /// the rail's search it clears the words first, then returns to the page.
+    fn intercept_escape(
         host: EntityId,
         workspace: Option<WeakEntity<crate::app::Workspace>>,
-        window: &mut Window,
+        window: &Window,
         cx: &mut Context<Self>,
-    ) -> Self {
-        let mut view = Self::new(link, project, host, workspace, window, cx);
-        view.prefer_providers = true;
-        view
+    ) -> Subscription {
+        let window_id = window.window_handle().window_id();
+        let weak = cx.weak_entity();
+        cx.intercept_keystrokes(move |event, window, cx| {
+            if window.window_handle().window_id() != window_id
+                || window.default_prevented()
+                || event.keystroke.key != "escape"
+                || event.keystroke.modifiers != Modifiers::default()
+            {
+                return;
+            }
+            if let Some(workspace) = workspace.as_ref().and_then(WeakEntity::upgrade)
+                && workspace.read(cx).visible_host().map(Entity::entity_id) != Some(host)
+            {
+                return;
+            }
+            let handled = weak
+                .update(cx, |view, cx| view.escape(window, cx))
+                .unwrap_or(false);
+            if handled {
+                window.prevent_default();
+                cx.stop_propagation();
+            }
+        })
+    }
+
+    fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self
+            .rail_filter
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+        {
+            if self.rail_filter.update(cx, |field, cx| {
+                field.marked_text_range(window, cx).is_some()
+            }) {
+                return false;
+            }
+            if self.rail_filter.read(cx).value().is_empty() {
+                self.focus.focus(window, cx);
+            } else {
+                self.rail_filter
+                    .update(cx, |field, cx| field.set_value("", window, cx));
+            }
+            cx.notify();
+            return true;
+        }
+        if window.has_focused_input(cx) || self.text_input_focused(window, cx) {
+            return false;
+        }
+        cx.emit(ClosePreferences);
+        true
+    }
+
+    /// Move the keyboard to the rail's search.
+    pub(crate) fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let field = self.rail_filter.read(cx).focus_handle(cx);
+        field.focus(window, cx);
+        cx.notify();
     }
 
     pub(crate) fn open_session_on_phone(
@@ -403,6 +499,9 @@ impl Preferences {
     }
 
     fn goto(&mut self, page: Page, cx: &mut Context<Self>) {
+        if page != self.page {
+            self.notices.leave(self.page);
+        }
         self.pending_page = None;
         self.search_target = None;
         self.remote = (page == Page::Remote).then(|| {
@@ -434,11 +533,12 @@ impl Preferences {
                     hosts.select(Some(host), cx);
                 } else {
                     hosts.refresh_local_service(cx);
+                    hosts.load_values(cx);
                 }
-                hosts.search_startup = None;
+                hosts.search = None;
             });
         }
-        if matches!(page, Page::Accounts | Page::Behavior | Page::Sessions)
+        if matches!(page, Page::NewThreads | Page::Sessions | Page::About)
             && self.link.remote().is_some()
         {
             self.refresh_remote_behavior(cx);
@@ -446,21 +546,21 @@ impl Preferences {
         if page == Page::Sessions {
             self.refresh_sandbox_tools(cx);
         }
+        if page == Page::NewThreads {
+            self.load_starting_mode(cx);
+        }
+        if page == Page::About {
+            self.host_updates(ox_host_web::host_updates::Command::Status, cx);
+        }
         if page == Page::Favorites {
-            self.fetch_models(cx);
+            self.fetch_models(false, cx);
         }
         self.scroll.set_offset(point(px(0.), px(0.)));
         cx.notify();
     }
 
     fn rail_page_available(&self, page: Page) -> bool {
-        if page == Page::Legacy && self.legacy.is_none() {
-            return false;
-        }
-        if page == Page::NewThreads && !self.has_new_threads() {
-            return false;
-        }
-        true
+        page != Page::Legacy || self.legacy.is_some()
     }
 
     /// Settings closes on Escape from any focused control, but not while the
@@ -475,56 +575,138 @@ impl Preferences {
             .any(|key| key.input.read(cx).focus_handle(cx) == focused)
     }
 
-    pub(crate) fn worker_hosts(
-        link: platform::HostLink,
-        project: PathBuf,
-        host: EntityId,
-        workspace: Option<WeakEntity<crate::app::Workspace>>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let source = link.remote().cloned();
-        let mut view = Self::new(link, project, host, workspace, window, cx);
-        view.prefer_providers = true;
-        view.goto(Page::Hosts, cx);
-        view.hosts
+    /// Show this host's worker links on the Hosts page.
+    pub(crate) fn open_worker_hosts(&mut self, cx: &mut Context<Self>) {
+        self.prefer_providers = true;
+        self.goto(Page::Hosts, cx);
+        let source = self.link.remote().cloned();
+        self.hosts
             .update(cx, |hosts, cx| hosts.open_worker_links(source, cx));
-        view
+    }
+
+    /// Take the one slot for background work. The header names it.
+    fn begin(&mut self, activity: Activity, page: Page, cx: &mut Context<Self>) {
+        self.saving = true;
+        self.activity = activity;
+        self.saved = false;
+        self.notices.clear(page);
+        cx.notify();
     }
 
     fn report_local_error(
         &mut self,
+        page: Page,
         message: String,
         location: &'static str,
         cx: &mut Context<Self>,
     ) {
-        self.report(Err(message.clone()), "", cx);
-        self.local_error = Some((message, location));
+        self.saved = false;
+        self.notices.fail(page, message, Some(location));
+        cx.notify();
     }
 
-    fn report(&mut self, result: Result<(), String>, success: &str, cx: &mut Context<Self>) {
-        self.local_error = None;
+    /// Say how work on `page` ended, on that page.
+    fn report(
+        &mut self,
+        page: Page,
+        result: Result<(), String>,
+        success: &str,
+        cx: &mut Context<Self>,
+    ) {
         match result {
-            Ok(()) => {
-                self.message = success.into();
-                self.error = false
-            }
+            Ok(()) => self.notices.say(page, success),
             Err(e) => {
-                self.message = self
-                    .link
-                    .remote()
-                    .map_or_else(|| e.clone(), |host| format!("{} · {e}", host.name));
-                self.error = true;
                 self.saved = false;
+                self.notices.fail(page, self.host_message(e), None);
             }
         }
         cx.notify();
     }
-    fn reload(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+
+    /// A paired host's failure names the host.
+    fn host_message(&self, message: String) -> String {
+        match self.link.remote() {
+            Some(host) => format!("{} · {message}", host.name),
+            None => message,
+        }
+    }
+
+    /// Whether this page holds edits that are not saved.
+    fn unsaved(&self, page: Page, cx: &App) -> bool {
+        match page {
+            Page::Providers => self.registry.as_ref().is_some_and(
+                |r| !matches!(r.edit(cx), Ok(Edit::Providers { changes }) if changes.is_empty()),
+            ),
+            Page::Search => self.registry.as_ref().is_some_and(|r| {
+                !r.search
+                    .patch(&[SEARCH], false, cx)
+                    .is_ok_and(|p| p.is_empty())
+            }),
+            Page::Legacy => self
+                .legacy
+                .as_ref()
+                .is_some_and(|legacy| legacy.unsaved(cx)),
+            Page::Favorites => self.favorites != self.settings.favorites,
+            Page::Credentials => self.keys.iter().any(|k| !k.input.read(cx).is_empty()),
+            Page::Advanced => self.advanced.as_ref().is_some_and(|a| a.unsaved(cx)),
+            Page::Memory => self
+                .memory
+                .as_ref()
+                .is_some_and(|memory| memory.read(cx).unsaved(cx)),
+            Page::Hosts => self.hosts.read(cx).unsaved(cx),
+            _ => false,
+        }
+    }
+
+    /// Close Settings. Typed API keys are erased; every other unsaved edit
+    /// stays in this view. Returns whether it holds any, so the host keeps the
+    /// view for the next time Settings opens.
+    pub(crate) fn park(&mut self, cx: &mut Context<Self>) -> bool {
+        self.key_interceptor = None;
+        for key in &self.keys {
+            key.input.update(cx, |field, cx| drop(field.take(cx)));
+        }
+        // An invitation shown here belongs to the page that was open.
+        self.remote = None;
+        self.saving
+            || rail::RAIL_GROUPS
+                .iter()
+                .flat_map(|(_, entries)| *entries)
+                .any(|entry| self.unsaved(entry.page, cx))
+    }
+
+    /// Reopen a parked view on the page it was left on. Forms without edits
+    /// are read again; a draft keeps the revision it started from, so saving
+    /// it still notices a change made elsewhere meanwhile.
+    pub(crate) fn resume(&mut self, project: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.key_interceptor = Some(Self::intercept_escape(
+            self.host,
+            self.workspace.clone(),
+            window,
+            cx,
+        ));
+        if self.project != project {
+            self.project = project;
+            if !self.unsaved(Page::Memory, cx) {
+                self.memory = None;
+            }
+        }
+        self.focus.focus(window, cx);
+        match self.page {
+            Page::Memory => self.open_memory(window, cx),
+            page => self.goto(page, cx),
+        }
+        self.load(Refresh::KeepDrafts, window, cx);
+        self.load_new_threads(cx);
+    }
+
+    /// Read the settings files again.
+    fn load(&mut self, refresh: Refresh, w: &mut Window, cx: &mut Context<Self>) {
         if self.saving {
             return;
         }
         self.saving = true;
+        self.activity = Activity::Reading;
         self.saved = false;
         cx.notify();
         let link = self.link.clone();
@@ -544,10 +726,20 @@ impl Preferences {
                 }
                 match result {
                     Ok(data) => {
-                        s.conflict = None;
-                        s.install(data, None, w, cx);
+                        match refresh {
+                            Refresh::All => s.conflict = None,
+                            Refresh::Page(page) => {
+                                clear_conflict_for(&mut s.conflict, page);
+                                s.notices.clear(page);
+                            }
+                            Refresh::KeepDrafts => {}
+                        }
+                        s.install(data, refresh, w, cx);
                     }
-                    Err(e) => s.report(Err(e), "", cx),
+                    Err(e) => {
+                        s.notices.unreadable = Some(s.host_message(e));
+                        cx.notify();
+                    }
                 }
             });
         })
@@ -556,41 +748,27 @@ impl Preferences {
     fn install(
         &mut self,
         mut data: Settings,
-        page: Option<Page>,
+        refresh: Refresh,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let all = page.is_none();
-        let advanced = page == Some(Page::Advanced);
+        let all = refresh == Refresh::All;
+        let page = match refresh {
+            Refresh::Page(page) => Some(page),
+            Refresh::All | Refresh::KeepDrafts => None,
+        };
+        let advanced = refresh == Refresh::KeepDrafts || page == Some(Page::Advanced);
         // A text save can change several native forms at once. Refresh each clean
         // form and keep any unsaved native draft on its original revision.
-        let registry = self.registry.as_ref();
-        let providers = all
-            || page == Some(Page::Providers)
-            || advanced
-                && registry.is_none_or(
-                    |r| matches!(r.edit(cx), Ok(Edit::Providers { changes }) if changes.is_empty()),
-                );
-        let search = all
-            || page == Some(Page::Search)
-            || advanced
-                && registry.is_none_or(|r| {
-                    r.search
-                        .patch(&[SEARCH], false, cx)
-                        .is_ok_and(|p| p.is_empty())
-                });
+        let providers =
+            all || page == Some(Page::Providers) || advanced && !self.unsaved(Page::Providers, cx);
+        let search =
+            all || page == Some(Page::Search) || advanced && !self.unsaved(Page::Search, cx);
         let favorites = page == Some(Page::Favorites)
-            || !self.resave && (all || advanced && self.favorites == self.settings.favorites);
-        let legacy = all
-            || page == Some(Page::Legacy)
-            || advanced
-                && self.legacy.as_ref().is_none_or(|l| {
-                    l.model.read(cx).value().trim() == l.initial_model
-                        && l.fields
-                            .patch(&[LEGACY], false, cx)
-                            .is_ok_and(|p| p.is_empty())
-                });
-        let previous_selected_id = (providers && page == Some(Page::Providers))
+            || !self.resave && (all || advanced && !self.unsaved(Page::Favorites, cx));
+        let legacy =
+            all || page == Some(Page::Legacy) || advanced && !self.unsaved(Page::Legacy, cx);
+        let previous_selected_id = (providers && !all)
             .then(|| {
                 let idx = self.selected?;
                 let provider = self.registry.as_ref()?.providers.get(idx)?;
@@ -665,7 +843,10 @@ impl Preferences {
         } else {
             data.revisions.legacy = self.settings.revisions.legacy.clone()
         }
-        if !all && page != Some(Page::Credentials) {
+        if !matches!(
+            refresh,
+            Refresh::All | Refresh::KeepDrafts | Refresh::Page(Page::Credentials)
+        ) {
             data.revisions.keys = self.settings.revisions.keys.clone();
         }
         let mut old = std::mem::take(&mut self.keys);
@@ -678,23 +859,27 @@ impl Preferences {
                     .iter()
                     .position(|k| k.credential.name == c.name && k.credential.scope == c.scope)
                     .map(|i| old.remove(i).input)
-                    .unwrap_or_else(|| cx.new(key_field::KeyField::new)),
+                    .unwrap_or_else(|| {
+                        let field = cx.new(key_field::KeyField::new);
+                        cx.subscribe_in(&field, w, |s, field, _: &key_field::Submit, w, cx| {
+                            if let Some(i) = s.keys.iter().position(|k| k.input == *field) {
+                                s.key(i, false, w, cx);
+                            }
+                        })
+                        .detach();
+                        field
+                    }),
             })
             .collect();
         if all && data.api_provider.is_none() && !self.prefer_providers {
             self.goto(Page::Accounts, cx)
         }
-        let message = data.issues.join("\n");
-        self.error = !message.is_empty();
-        self.message = message;
+        self.notices.unreadable = (!data.issues.is_empty()).then(|| data.issues.join("\n"));
         self.settings = data;
         if let Some(index) = refresh_selected_models {
             self.maybe_discover_provider_models(index, cx);
         }
         cx.notify();
-        if let Some(page) = self.pending_page.take() {
-            self.open_page(page, w, cx);
-        }
     }
     fn submit(
         &mut self,
@@ -735,10 +920,7 @@ impl Preferences {
             Vec::new()
         };
         let link = self.link.clone();
-        self.saving = true;
-        self.saved = false;
-        self.message.clear();
-        cx.notify();
+        self.begin(Activity::Saving, page, cx);
         cx.spawn_in(w, async move |view, cx| {
             let (request, result) = cx.background_executor().spawn(async move {
                 let result = link.apply(&request);
@@ -759,7 +941,7 @@ impl Preferences {
                         // belongs to another page. Clearing it would make the
                         // untouched draft save against a stale revision.
                         clear_conflict_for(&mut s.conflict, page);
-                        s.install(data, Some(page), w, cx);
+                        s.install(data, Refresh::Page(page), w, cx);
                         if let Some(next) = after.filter(|_| s.page == page) {
                             if !saved_providers.is_empty() {
                                 s.credential_providers = saved_providers;
@@ -773,28 +955,29 @@ impl Preferences {
                             // A saved key may now unlock automatic model discovery.
                             s.discovered_models.clear();
                         }
-                        if !s.error {
+                        if s.notices.unreadable.is_none() {
                             s.saved = true;
                             if page == Page::Credentials {
                                 // A key write is worth naming; the SAVED pill already
                                 // covers a routine preference save without moving the form.
-                                s.report(Ok(()), "Credential updated.", cx);
-                            } else {
-                                s.message.clear();
-                                s.error = false;
+                                s.report(page, Ok(()), "Credential updated.", cx);
                             }
                         }
                     }
                     Ok(Err(revision)) => {
                         s.conflict = Some((page, revision));
-                        s.report(Err("Changed on disk. Your draft is still here. Save again to apply your edits to the new revision, or discard the draft and reload.".into()), "", cx);
+                        s.report(page, Err("Changed on disk. Your draft is still here. Save again to apply your edits to the new revision, or discard the draft and reload.".into()), "", cx);
                     }
-                    Err(message) => s.report(Err(message), "", cx),
+                    Err(message) => s.report(page, Err(message), "", cx),
                 }
             });
         }).detach();
     }
     fn restore_key(&self, request: Request, cx: &mut Context<Self>) {
+        // Settings closed meanwhile: a typed key does not outlive it.
+        if self.key_interceptor.is_none() {
+            return;
+        }
         if let Request::EditKey {
             name,
             scope,
@@ -884,7 +1067,7 @@ impl Preferences {
                     cx,
                 )
             }
-            Err(e) => self.report(Err(e), "", cx),
+            Err(e) => self.report(self.page, Err(e), "", cx),
         }
     }
     fn add_provider(
@@ -1168,11 +1351,17 @@ impl Preferences {
             return;
         };
         let Some(id) = provider.original.clone() else {
-            self.report(Err("Save this provider before testing.".into()), "", cx);
+            self.report(
+                Page::Providers,
+                Err("Save this provider before testing.".into()),
+                "",
+                cx,
+            );
             return;
         };
         if provider.is_dirty(cx) {
             self.report(
+                Page::Providers,
                 Err("Save your provider changes before testing.".into()),
                 "",
                 cx,
@@ -1187,12 +1376,11 @@ impl Preferences {
         let discovery_on = provider.discovery_enabled(cx);
         let link = self.link.clone();
         let continuing = self.credential_providers.contains(&id);
-        self.saving = true;
-        self.saved = false;
         self.tested_provider = None;
         self.detected_endpoints.remove(&id);
-        self.message.clear();
-        cx.notify();
+        // The keys page offers the test too: its result belongs there.
+        let page = self.page;
+        self.begin(Activity::Testing, page, cx);
         cx.spawn(async move |view, cx| {
             let (id, revision, probe_result, fallback_model) = cx
                 .background_executor()
@@ -1284,7 +1472,7 @@ impl Preferences {
                                     model_count_label(count)
                                 )
                             };
-                            s.report(Ok(()), &summary, cx);
+                            s.report(page, Ok(()), &summary, cx);
                         } else {
                             let notice = format!(
                                 "Saved endpoint did not respond, but found {} at {} ({}). Click \"Use detected endpoint\" to apply it.",
@@ -1293,16 +1481,18 @@ impl Preferences {
                                 endpoint::wire_label(&probe.wire_api),
                             );
                             s.detected_endpoints.insert(id, probe);
-                            s.report(Ok(()), &notice, cx);
+                            s.report(page, Ok(()), &notice, cx);
                         }
                     }
-                    Err(e) => s.report(Err(e), "", cx),
+                    Err(e) => s.report(page, Err(e), "", cx),
                 }
             });
         })
         .detach();
     }
-    fn fetch_models(&mut self, cx: &mut Context<Self>) {
+    /// Read the model catalog again. Opening Starred models does it quietly;
+    /// only an operator who pressed Refresh is told that it worked.
+    fn fetch_models(&mut self, announce: bool, cx: &mut Context<Self>) {
         if self.loading_models {
             return;
         }
@@ -1315,13 +1505,16 @@ impl Preferences {
                 .await;
             let _ = s.update(cx, |s, cx| {
                 s.loading_models = false;
+                cx.notify();
                 match result {
                     Ok(models) => {
                         s.settings.models =
                             ox_desk_core::ports::ox::merge_catalog(&s.settings.models, models);
-                        s.report(Ok(()), "Model catalog updated.", cx)
+                        if announce {
+                            s.report(Page::Favorites, Ok(()), "Model catalog updated.", cx);
+                        }
                     }
-                    Err(e) => s.report(Err(e), "", cx),
+                    Err(e) => s.report(Page::Favorites, Err(e), "", cx),
                 }
             });
         })
@@ -1386,6 +1579,7 @@ impl Preferences {
                             },
                         );
                         s.report(
+                            Page::Accounts,
                             result,
                             "Complete sign-in in the terminal, then return to your session.",
                             cx,
@@ -1428,7 +1622,12 @@ impl Preferences {
                                 )
                             },
                         );
-                        s.report(result, "Complete Claude Code sign-in in the terminal.", cx);
+                        s.report(
+                            Page::Accounts,
+                            result,
+                            "Complete Claude Code sign-in in the terminal.",
+                            cx,
+                        );
                     }),
                 ))),
             )
@@ -1459,14 +1658,15 @@ impl Preferences {
                                 )
                             },
                         );
-                        s.report(result, "Complete Antigravity sign-in in the terminal.", cx);
+                        s.report(
+                            Page::Accounts,
+                            result,
+                            "Complete Antigravity sign-in in the terminal.",
+                            cx,
+                        );
                     }),
                 ))),
             )
-            .child(self.agents_card(p, cx))
-            .when(self.link.remote().is_none(), |v| {
-                v.child(self.about.clone())
-            })
     }
     fn detected_endpoint_card(&self, id: &str, p: Palette, cx: &mut Context<Self>) -> Option<Div> {
         let probe = self.detected_endpoints.get(id)?;
@@ -2103,6 +2303,7 @@ impl Preferences {
                     s.selected = None;
                     s.model = None;
                     s.report(
+                        Page::Providers,
                         Ok(()),
                         "Provider removed from draft. Save changes to apply.",
                         cx,
@@ -2426,26 +2627,18 @@ impl Preferences {
         view
     }
     fn favorites_view(&self, p: Palette, cx: &mut Context<Self>) -> Div {
-        let mut view = div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(
-                div()
-                    .flex()
-                    .justify_between()
-                    .items_center()
-                    .child(layout::heading(
-                        p,
-                        format!("Starred models ({})", self.favorites.len()),
-                    )),
-            )
-            .child(
-                div()
-                    .text_size(p.text(Step::Ui))
-                    .text_color(rgb(p.muted))
-                    .child("Starred models appear first; any model can be used."),
-            );
+        let mut view = div().flex().flex_col().gap_3().child(
+            div()
+                .text_size(p.text(Step::Ui))
+                .text_color(rgb(p.muted))
+                .child("Starred models appear first; any model can be used."),
+        );
+        if self.favorites.is_empty() {
+            view = view.child(crate::kit::small(
+                p,
+                "No starred models yet. Star one below, or add an alias.",
+            ));
+        }
         for (i, alias) in self.favorites.iter().enumerate() {
             let mut actions = div().flex().gap_1();
             if i > 0 {
@@ -2509,7 +2702,7 @@ impl Preferences {
                     cx.listener(|s, _, w, cx| {
                         let alias = s.alias.read(cx).value().trim().to_owned();
                         if alias.is_empty() {
-                            s.report(Err("Enter a model alias.".into()), "", cx);
+                            s.report(Page::Favorites, Err("Enter a model alias.".into()), "", cx);
                             return;
                         }
                         if !s.favorites.contains(&alias) {
@@ -2525,7 +2718,7 @@ impl Preferences {
                 .flex()
                 .items_center()
                 .justify_between()
-                .child("Available models")
+                .child(layout::heading(p, "Available models"))
                 .child(crate::kit::button(
                     p,
                     "refresh-catalog",
@@ -2536,7 +2729,7 @@ impl Preferences {
                     },
                     false,
                     true,
-                    cx.listener(|s, _, _, cx| s.fetch_models(cx)),
+                    cx.listener(|s, _, _, cx| s.fetch_models(true, cx)),
                 )),
         );
         let filter = self.alias.read(cx).value().to_lowercase();
@@ -2550,6 +2743,20 @@ impl Preferences {
             .map(|(i, m)| (i, m.clone()))
             .collect();
         let total = matches.len();
+        if total == 0 && !self.loading_models {
+            view = view.child(crate::kit::small(
+                p,
+                if self.settings.models.is_empty() {
+                    "No catalog yet. Connect a provider, or add an alias above.".to_owned()
+                } else if filter.is_empty() {
+                    "Every model in the catalog is starred.".to_owned()
+                } else {
+                    format!(
+                        "No other model matches “{filter}”. Add it as an alias to use it anyway."
+                    )
+                },
+            ));
+        }
         for (i, alias) in matches.into_iter().take(50) {
             view = view.child(crate::kit::button(
                 p,
@@ -2708,6 +2915,7 @@ fn page_revision(
         Page::Hosts
         | Page::Remote
         | Page::Accounts
+        | Page::About
         | Page::Behavior
         | Page::Notifications
         | Page::Advanced
@@ -2760,7 +2968,48 @@ impl Preferences {
             .map(|(_, anchor)| anchor.clone())
     }
 
-    fn open_search_field(
+    /// The settings the rail's filter names, on pages this host offers.
+    /// Those whose own name has the words come before those found by keyword.
+    fn found_fields(&self, filter: &str) -> Vec<rail::SearchField> {
+        let mut found: Vec<_> = rail::SearchField::ALL
+            .into_iter()
+            .filter(|field| field.matches(filter) && field.offered())
+            .filter(|field| self.rail_page_available(field.page()))
+            .collect();
+        found.sort_by_key(|field| !field.named(filter));
+        found
+    }
+
+    /// Enter in the rail's filter opens the first row it lists.
+    fn open_first_match(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let filter = self.rail_filter.read(cx).value().to_lowercase();
+        if filter.trim().is_empty() {
+            return;
+        }
+        if let Some(field) = self.found_fields(&filter).first() {
+            self.open_search_field(*field, window, cx);
+        } else if let Some(entry) = rail::RAIL_GROUPS
+            .iter()
+            .flat_map(|(_, entries)| *entries)
+            .find(|entry| {
+                rail::rail_matches(**entry, &filter) && self.rail_page_available(entry.page)
+            })
+        {
+            self.open_page(entry.page, window, cx);
+            self.focus.focus(window, cx);
+        }
+    }
+
+    /// The work the header reports. The first read has its own line.
+    fn busy_with(&self) -> Option<Activity> {
+        if self.new_threads.busy || self.side_saves > 0 || self.updates_busy {
+            Some(Activity::Saving)
+        } else {
+            (self.saving && !self.initial_loading).then_some(self.activity)
+        }
+    }
+
+    pub(crate) fn open_search_field(
         &mut self,
         field: rail::SearchField,
         window: &mut Window,
@@ -2770,21 +3019,21 @@ impl Preferences {
         let anchor = ScrollAnchor::for_handle(self.scroll.clone());
         self.search_target = Some((field, anchor.clone()));
         match field {
-            rail::SearchField::Startup => self.hosts.update(cx, |hosts, cx| {
-                hosts.search_startup = Some(anchor.clone());
+            field if field.page() == Page::Hosts => self.hosts.update(cx, |hosts, cx| {
+                hosts.search = Some((field, anchor.clone()));
                 cx.notify();
             }),
-            rail::SearchField::PairPhone => {
+            field if field.page() == Page::Remote => {
                 if let Some(remote) = &self.remote {
                     remote.update(cx, |view, cx| {
-                        view.search_pairing = Some((anchor.clone(), true));
+                        view.search = Some((field, anchor.clone(), true));
                         cx.notify();
                     });
                 }
             }
             _ => {}
         }
-        if field != rail::SearchField::PairPhone {
+        if field.page() != Page::Remote {
             anchor.scroll_to(window, cx);
         }
         self.focus.focus(window, cx);
@@ -2793,10 +3042,10 @@ impl Preferences {
 
     fn scope_label(&self) -> String {
         match self.page {
-            Page::Notifications => "On this desktop".into(),
-            Page::Behavior => self.link.remote().map_or_else(
-                || "On this desktop".into(),
-                |host| format!("On this desktop · Host settings on {}", host.name),
+            Page::Notifications | Page::Behavior => "On this desktop".into(),
+            Page::About => self.link.remote().map_or_else(
+                || "This computer".into(),
+                |host| format!("This desktop · Host · {}", host.name),
             ),
             Page::Memory => self.link.remote().map_or_else(
                 || "On this computer · Project, host and global memory".into(),
@@ -2821,7 +3070,7 @@ impl Preferences {
                 |h| format!("Settings · {}", h.name),
             )
             .into();
-        let save_pill = settings_save_pill(p, self.saving && !self.initial_loading, self.saved);
+        let save_pill = settings_pill(p, self.busy_with(), self.unsaved(self.page, cx), self.saved);
         let top_bar = self.top_chrome.then(|| {
             let trailing = crate::chrome::trailing_controls(p, window, cx);
             let mut bar = crate::chrome::drag_strip("settings-titlebar", window, cx)
@@ -2887,34 +3136,61 @@ impl Preferences {
                 .border_color(rgb(p.line))
                 .child(title_row);
         }
-        if !self.message.is_empty() {
-            header = header
-                .when(self.top_chrome, |notice| {
-                    notice.px_5().py_2().border_b_1().border_color(rgb(p.line))
-                })
-                .child(if self.error {
-                    let local_error = self
-                        .local_error
-                        .as_ref()
-                        .filter(|(message, _)| *message == self.message);
-                    let local = local_error.is_some();
-                    let location = local_error.map_or_else(
-                        || format!("Desktop → Settings → {}", rail::page_title(self.page)),
-                        |(_, location)| (*location).to_owned(),
+        let notice = self.notices.get(self.page).cloned();
+        let unreadable = self.notices.unreadable.clone();
+        if notice.is_some() || unreadable.is_some() {
+            let mut banners = crate::kit::col().gap_2().when(self.top_chrome, |notice| {
+                notice.px_5().py_2().border_b_1().border_color(rgb(p.line))
+            });
+            if let Some(message) = unreadable {
+                banners = banners
+                    .child(crate::kit::error_banner_dismiss(
+                        p,
+                        ("settings-files-error", "Copy"),
+                        &message,
+                        ("Desktop → Settings → Read settings files", None),
+                        |_, report, _, cx| {
+                            cx.emit(SendSettingsError {
+                                report,
+                                local: false,
+                            })
+                        },
+                        "settings-files-error-dismiss",
+                        cx.listener(|s, _, _, cx| {
+                            s.notices.unreadable = None;
+                            cx.notify();
+                        }),
+                        cx,
+                    ))
+                    .child(crate::kit::row().child(crate::kit::button(
+                        p,
+                        "reload-settings",
+                        "Read again",
+                        false,
+                        !self.saving,
+                        cx.listener(|s, _, w, cx| s.load(Refresh::KeepDrafts, w, cx)),
+                    )));
+            }
+            if let Some(notice) = notice {
+                let page = self.page;
+                let dismiss = cx.listener(move |s, _: &ClickEvent, _, cx| {
+                    s.notices.clear(page);
+                    cx.notify();
+                });
+                banners = banners.child(if notice.error {
+                    let local = notice.local.is_some();
+                    let location = notice.local.map_or_else(
+                        || format!("Desktop → Settings → {}", rail::page_title(page)),
+                        str::to_owned,
                     );
                     crate::kit::error_banner_dismiss(
                         p,
                         ("settings-error", "Copy"),
-                        &self.message,
+                        &notice.text,
                         (&location, None),
                         move |_, report, _, cx| cx.emit(SendSettingsError { report, local }),
                         "settings-error-dismiss",
-                        cx.listener(|s, _, _, cx| {
-                            s.message.clear();
-                            s.error = false;
-                            s.local_error = None;
-                            cx.notify();
-                        }),
+                        dismiss,
                         cx,
                     )
                     .into_any_element()
@@ -2924,14 +3200,13 @@ impl Preferences {
                         "settings-notice",
                         "settings-notice-dismiss",
                         p.accent,
-                        self.message.clone(),
-                        cx.listener(|s, _, _, cx| {
-                            s.message.clear();
-                            cx.notify();
-                        }),
+                        notice.text,
+                        dismiss,
                     )
                     .into_any_element()
-                })
+                });
+            }
+            header = header.child(banners);
         }
         let filter = self.rail_filter.read(cx).value().to_lowercase();
         let groups = visible_rail(&filter, self.page, |page| self.rail_page_available(page));
@@ -2944,8 +3219,10 @@ impl Preferences {
             .flex_1()
             .overflow_y_scrollbar()
             .pt_2();
-        for field in rail::SearchField::ALL {
-            if field.matches(&filter) && self.rail_page_available(field.page()) {
+        let mut found = false;
+        for field in self.found_fields(&filter) {
+            found = true;
+            {
                 rail_list = rail_list.child(rail::nav_rail_item(
                     p,
                     SharedString::from(format!("settings-search-{}", field.label())),
@@ -2953,7 +3230,7 @@ impl Preferences {
                     self.search_target
                         .as_ref()
                         .is_some_and(|(target, _)| *target == field),
-                    true,
+                    None,
                     cx.listener(move |s, _, w, cx| s.open_search_field(field, w, cx)),
                 ));
             }
@@ -2961,12 +3238,20 @@ impl Preferences {
         for (group, items) in groups {
             rail_list = rail_list.child(rail_heading(p, group));
             for item in items {
+                found |= rail::rail_matches(item, &filter);
+                let mark = if self.notices.failed(item.page) {
+                    Some(("has a problem", p.error))
+                } else if self.unsaved(item.page, cx) {
+                    Some(("has unsaved changes", p.warning))
+                } else {
+                    None
+                };
                 let button = rail::nav_rail_item(
                     p,
                     item.title,
                     item.title,
                     item.page == self.page,
-                    true,
+                    mark,
                     cx.listener(move |s, _, w, cx| {
                         s.open_page(item.page, w, cx);
                     }),
@@ -2975,6 +3260,12 @@ impl Preferences {
                     button.track_focus(&self.favorites_nav_focus)
                 }));
             }
+        }
+        if !found {
+            rail_list = rail_list.child(crate::kit::small(
+                p,
+                format!("No other settings match “{}”.", filter.trim()),
+            ));
         }
         let rail = div()
             .flex()
@@ -3001,10 +3292,8 @@ impl Preferences {
                 Page::Remote => div().children(self.remote.clone()),
                 Page::Accounts => self.account_view(p, cx),
                 Page::Advanced => self.advanced_page(p, cx),
-                Page::Behavior => crate::kit::col()
-                    .gap_4()
-                    .child(layout::heading(p, "Appearance & input"))
-                    .child(self.behavior_page(p, cx)),
+                Page::Behavior => self.behavior_page(p, cx),
+                Page::About => self.about_page(p, cx),
                 Page::Notifications => self.notification_page(p, cx),
                 Page::Sessions => self.sessions_page(p, cx),
                 Page::NewThreads => self.new_threads_page(p, cx),
@@ -3013,11 +3302,7 @@ impl Preferences {
                 Page::Credentials => self.credentials_view(p, cx),
                 Page::Favorites => self.favorites_view(p, cx),
                 Page::Search => {
-                    let mut view = div()
-                        .flex()
-                        .flex_col()
-                        .gap_4()
-                        .child(layout::heading(p, "Web search"));
+                    let mut view = crate::kit::col().gap_4();
                     if let Some(registry) = &self.registry {
                         view = view
                             .child(registry.search.render(SEARCH, "brave", self.saving, p, cx))
@@ -3056,14 +3341,18 @@ impl Preferences {
                 }
             }
         };
-        if self.error && !self.initial_loading && self.page != Page::Advanced {
+        if self
+            .conflict
+            .as_ref()
+            .is_some_and(|(page, _)| *page == self.page)
+        {
             content = content.child(div().mt_4().child(crate::kit::button(
                 p,
-                "reload-settings",
-                "Discard drafts and reload",
+                "discard-settings-draft",
+                "Discard draft and reload",
                 false,
-                true,
-                cx.listener(|s, _, w, cx| s.reload(w, cx)),
+                !self.saving,
+                cx.listener(|s, _, w, cx| s.load(Refresh::Page(s.page), w, cx)),
             )));
         }
         let body = div()
@@ -3076,8 +3365,15 @@ impl Preferences {
             .child(
                 layout::measure()
                     .gap_3()
-                    .when(!self.initial_loading && self.page != Page::Hosts, |form| {
-                        form.child(crate::kit::small(p, self.scope_label()))
+                    .when(!self.initial_loading, |form| {
+                        form.child(
+                            crate::kit::col()
+                                .gap_1()
+                                .child(layout::heading(p, rail::page_title(self.page)))
+                                .when(self.page != Page::Hosts, |header| {
+                                    header.child(crate::kit::small(p, self.scope_label()))
+                                }),
+                        )
                     })
                     .child(content),
             );
