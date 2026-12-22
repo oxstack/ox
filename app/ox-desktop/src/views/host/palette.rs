@@ -54,30 +54,6 @@ impl Section {
     }
 }
 
-/// The keycap shown for a shortcut, e.g. `⌘B` on macOS or `Ctrl B` elsewhere.
-fn shortcut_label(key: &str) -> String {
-    if cfg!(target_os = "macos") {
-        format!("⌘{key}")
-    } else {
-        format!("Ctrl {key}")
-    }
-}
-
-fn keycap(p: Palette, label: &str) -> Div {
-    div()
-        .flex_shrink_0()
-        .px(px(6.))
-        .py(px(1.))
-        .rounded(px(4.))
-        .border_1()
-        .border_color(rgb(p.line_strong))
-        .bg(rgb(p.nav))
-        .font_family(crate::appearance::LABEL_FONT)
-        .text_size(p.text(Step::Label))
-        .text_color(rgb(p.muted))
-        .child(shortcut_label(label))
-}
-
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum Target {
     Fleet(crate::app::fleet::Destination),
@@ -89,6 +65,8 @@ enum Target {
         text: String,
     },
     Refresh,
+    /// A thread in the project shown now.
+    NewThreadHere,
     /// A thread in a folder the host makes for it, outside every project.
     NewThread,
     /// A new thread on a route chosen here instead of the default.
@@ -124,6 +102,14 @@ enum Target {
     Settings,
     /// Open one Settings page directly.
     SettingsPage(crate::preferences::Page),
+    /// Open Settings on one setting and mark it.
+    Setting(crate::preferences::SearchField),
+    CheckForUpdates,
+    Shortcuts,
+    Routines,
+    Inbox,
+    AllSessions,
+    Usage,
     /// View and session actions.
     ToggleSidebar,
     ToggleChanges,
@@ -141,7 +127,9 @@ impl Target {
         match self {
             Self::Fleet(_) | Self::Thread(..) | Self::Saved(..) => Section::Threads,
             Self::Project(..) | Self::Route(..) | Self::NewProject => Section::Projects,
-            Self::Settings | Self::SettingsPage(_) | Self::Memory => Section::Settings,
+            Self::Settings | Self::SettingsPage(_) | Self::Setting(_) | Self::Memory => {
+                Section::Settings
+            }
             Self::Section(section) => *section,
             _ => Section::Commands,
         }
@@ -160,14 +148,16 @@ impl Target {
         }
     }
 
-    fn shortcut(&self) -> Option<&'static str> {
+    fn shortcut(&self) -> Option<Command> {
         match self {
-            // ⌘, opens Settings; a page target is reached by moving inside it,
-            // so the keycap is not repeated on every subpage.
-            Self::Settings => Some(","),
-            Self::ToggleSidebar => Some("B"),
-            Self::ToggleChanges => Some("⇧D"),
-            Self::FindInTranscript => Some("F"),
+            // The shortcut opens Settings; a page target is reached by moving inside
+            // it, so the keycap is not repeated on every subpage.
+            Self::Settings => Some(Command::Settings),
+            Self::ToggleSidebar => Some(Command::Sidebar),
+            Self::ToggleChanges => Some(Command::Changes),
+            Self::FindInTranscript => Some(Command::Find),
+            Self::NewThreadHere => Some(Command::New),
+            Self::Shortcuts => Some(Command::Shortcuts),
             _ => None,
         }
     }
@@ -181,11 +171,13 @@ impl Target {
 struct Item {
     title: String,
     context: String,
+    /// More words that find this row, which it does not show.
+    keywords: &'static str,
     target: Target,
     online: bool,
     section: Section,
     icon: Option<Cartridge>,
-    shortcut: Option<&'static str>,
+    shortcut: Option<Command>,
     parent: Option<Target>,
     subordinate: bool,
     depth: usize,
@@ -237,6 +229,7 @@ impl Item {
         Self {
             title,
             context,
+            keywords: "",
             target,
             online,
             section,
@@ -253,6 +246,7 @@ impl Item {
         Self {
             title: section.title().into(),
             context: String::new(),
+            keywords: "",
             target: Target::Section(section),
             online: false,
             section,
@@ -389,65 +383,49 @@ fn grouped(
     rows
 }
 
-/// Settings itself and the pages the command palette can jump straight to.
-/// Pages that only exist on this computer are omitted while a remote host is
-/// in view, so every row the palette offers can actually open.
-fn settings_targets(remote: bool, new_threads: bool) -> Vec<(String, Target)> {
-    use crate::preferences::Page;
-    let mut targets = vec![
-        ("Open Settings".into(), Target::Settings),
-        (
-            "Settings · Accounts".into(),
-            Target::SettingsPage(Page::Accounts),
-        ),
-        ("Settings · Hosts".into(), Target::SettingsPage(Page::Hosts)),
-        (
-            "Settings · Providers & models".into(),
-            Target::SettingsPage(Page::Providers),
-        ),
-        (
-            "Settings · API keys".into(),
-            Target::SettingsPage(Page::Credentials),
-        ),
-        (
-            "Settings · Starred models".into(),
-            Target::SettingsPage(Page::Favorites),
-        ),
-        (
-            "Settings · Notifications".into(),
-            Target::SettingsPage(Page::Notifications),
-        ),
-    ];
-    if new_threads {
-        targets.push((
-            "Settings · New threads".into(),
-            Target::SettingsPage(Page::NewThreads),
-        ));
+/// Settings, its pages and, while searching, the single settings on them. The rail
+/// names them, so the palette and Settings agree. The legacy provider page exists
+/// only for a file Settings has to have read first, so it is left out.
+fn settings_items(searching: bool) -> Vec<Item> {
+    use crate::preferences::{Page, RAIL_GROUPS, SearchField, page_title};
+    let mut open = Item::new(
+        "Open Settings".into(),
+        "Every setting, by page".into(),
+        Target::Settings,
+        true,
+    );
+    open.keywords = "preferences options configuration";
+    let mut items = vec![open];
+    for (group, entries) in RAIL_GROUPS {
+        for entry in entries.iter().filter(|entry| entry.page != Page::Legacy) {
+            let mut item = Item::new(
+                entry.title.into(),
+                format!("Settings page · {group}"),
+                Target::SettingsPage(entry.page),
+                true,
+            );
+            item.keywords = entry.keywords;
+            items.push(item);
+        }
     }
-    targets.push((
-        "Settings · Advanced configuration".into(),
-        Target::SettingsPage(Page::Advanced),
-    ));
-    let _ = remote;
-    targets.extend([
-        (
-            "Settings · Remote access".into(),
-            Target::SettingsPage(Page::Remote),
-        ),
-        (
-            "Settings · Appearance & input".into(),
-            Target::SettingsPage(Page::Behavior),
-        ),
-        (
-            "Settings · Sessions".into(),
-            Target::SettingsPage(Page::Sessions),
-        ),
-        (
-            "Settings · Memory".into(),
-            Target::SettingsPage(Page::Memory),
-        ),
-    ]);
-    targets
+    if searching {
+        items.extend(
+            SearchField::ALL
+                .into_iter()
+                .filter(|field| field.offered())
+                .map(|field| {
+                    let mut item = Item::new(
+                        field.label().into(),
+                        format!("Setting · {}", page_title(field.page())),
+                        Target::Setting(field),
+                        true,
+                    );
+                    item.keywords = field.keywords();
+                    item
+                }),
+        );
+    }
+    items
 }
 #[derive(Default, PartialEq)]
 struct Sources {
@@ -465,7 +443,6 @@ pub(super) struct State {
     sources: Option<Sources>,
     requested: Option<String>,
     input: Entity<InputState>,
-    previous_focus: Option<FocusHandle>,
     rows: Vec<Item>,
     cursor: usize,
     scroll: UniformListScrollHandle,
@@ -506,11 +483,7 @@ impl Host {
                     return;
                 }
                 if toggle {
-                    if host.palette.is_some() {
-                        host.close_palette(window, cx);
-                    } else {
-                        host.show_palette(window, cx);
-                    }
+                    host.toggle_palette(window, cx);
                 } else if let Some(state) = &mut host.palette {
                     if state.input.update(cx, |field, cx| {
                         field.marked_text_range(window, cx).is_some()
@@ -534,6 +507,21 @@ impl Host {
                             cx.notify();
                         }
                     }
+                } else if host.shortcut_list.is_some()
+                    && (key.key == "escape" || binding == Some(Command::Shortcuts))
+                {
+                    host.toggle_shortcut_list(window, cx);
+                } else if host.covered()
+                    && host.preferences.is_some()
+                    && key.key == "escape"
+                    && key.modifiers == Modifiers::default()
+                {
+                    // Settings underneath listens for Esc as well, so close the
+                    // top layer here.
+                    host.close_top_overlay(window, cx);
+                } else if host.covered() && binding.is_none() {
+                    // A picker or a game takes its own keys.
+                    return;
                 } else if key.key == "escape"
                     && key.modifiers == Modifiers::default()
                     && host.panes[host.active].update(cx, |pane, cx| pane.close_find(window, cx))
@@ -543,9 +531,7 @@ impl Host {
                     && key.key == "escape"
                     && key.modifiers == Modifiers::default()
                 {
-                    host.sidebar_edit = None;
-                    window.focus(&host.list_focus, cx);
-                    cx.notify();
+                    host.cancel_sidebar_edit(window, cx);
                 } else if host.drawer_open
                     && key.key == "escape"
                     && key.modifiers == Modifiers::default()
@@ -573,11 +559,7 @@ impl Host {
         })
     }
     pub(super) fn palette_button(&self, cx: &mut Context<Self>) -> gpui_component::button::Button {
-        let shortcut = if cfg!(target_os = "macos") {
-            "⌘K"
-        } else {
-            "Ctrl K"
-        };
+        let shortcut = crate::keymap::label(Command::Palette);
         let p = Palette::get(cx);
         crate::kit::icon_button(
             p,
@@ -589,13 +571,20 @@ impl Host {
         .text_color(rgb(p.fg))
         .font_family(crate::appearance::LABEL_FONT)
     }
+    pub(super) fn toggle_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.is_some() {
+            self.close_palette(window, cx);
+        } else {
+            self.show_palette(window, cx);
+        }
+    }
     fn show_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_drawer(window, cx);
         if self.palette.is_some() {
             return;
         }
         self.panes[self.active].update(cx, |pane, _| pane.focus_editor_for = None);
-        let previous_focus = window.focused(cx);
+        self.begin_overlay(window, cx);
         let input = field(
             "",
             "Find threads, projects, routes or commands · @host",
@@ -648,7 +637,6 @@ impl Host {
             input,
             sources: None,
             requested: None,
-            previous_focus,
             rows: vec![],
             cursor: 0,
             scroll: Default::default(),
@@ -722,14 +710,11 @@ impl Host {
         }
     }
     fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(state) = self.palette.take() else {
+        if self.palette.take().is_none() {
             return;
-        };
-        if let Some(focus) = state.previous_focus {
-            window.focus(&focus, cx);
         }
         self.reset_palette_search(cx);
-        cx.notify();
+        self.end_overlay(window, cx);
     }
     fn open_launch_sheet(
         &mut self,
@@ -751,7 +736,7 @@ impl Host {
     fn palette_items(&self, query: &str, cx: &App) -> Vec<Item> {
         let active = self.panes[self.active].read(cx);
         let project = &active.project;
-        let mut items = Vec::new();
+        let mut items = settings_items(!query.is_empty());
         let mut add = |title: String, context: String, target: Target| {
             items.push(Item::new(title, context, target, true));
             items.len() - 1
@@ -766,20 +751,22 @@ impl Host {
             format!("Local shell · {}", project.display()),
             Target::LocalTerminal,
         );
-        for (title, target) in settings_targets(
-            self.link.remote().is_some(),
-            self.discovery
-                .defined
-                .as_ref()
-                .is_some_and(|d| d.thread_default),
-        ) {
-            add(title, "Settings".into(), target);
-        }
         if self.link.remote().is_none() {
             add(
                 "Open OX Memory".into(),
                 "Review saved project preferences and memories on this computer".into(),
                 Target::Memory,
+            );
+        }
+        if active
+            .store
+            .as_ref()
+            .is_some_and(|store| store.state() == &Connection::Ready)
+        {
+            add(
+                format!("New thread in {}", project_label(project)),
+                format!("In {} · {}", project.display(), active.route.label()),
+                Target::NewThreadHere,
             );
         }
         if let Some(defined) = &self.discovery.defined {
@@ -834,6 +821,40 @@ impl Host {
             "View · Pick the agent, model or billing route for the composer".into(),
             Target::ChooseModel,
         );
+        add(
+            "Keyboard shortcuts".into(),
+            "View · Every shortcut and what it does".into(),
+            Target::Shortcuts,
+        );
+        add(
+            "Usage".into(),
+            "View · Subscription limits and this session’s use".into(),
+            Target::Usage,
+        );
+        add(
+            "Routines".into(),
+            "Scheduled runs on this host".into(),
+            Target::Routines,
+        );
+        if self.workspace.is_some() {
+            add(
+                "Inbox".into(),
+                "Sessions on every host that need an answer".into(),
+                Target::Inbox,
+            );
+            add(
+                "Browse all sessions".into(),
+                "Every saved session on every host".into(),
+                Target::AllSessions,
+            );
+        }
+        if crate::updates::supported(cx) {
+            add(
+                "Check for updates".into(),
+                format!("OX {} on this computer", crate::version::VERSION),
+                Target::CheckForUpdates,
+            );
+        }
         if self.discovery.pending == 0 {
             add(
                 "Refresh sessions".into(),
@@ -1307,6 +1328,7 @@ impl Host {
         }
         for item in items {
             let score = search::rank(&query, &item.title, &item.context)
+                .max(search::keyword_rank(&query, &item.title, item.keywords))
                 .max(preview_matches.get(&item.target).copied())
                 .or_else(|| {
                     let Target::Thread(pane, ref id) = item.target else {
@@ -1409,6 +1431,54 @@ impl Host {
             Target::SettingsPage(page) => {
                 self.close_palette(window, cx);
                 self.show_settings_page(page, window, cx);
+            }
+            Target::Setting(field) => {
+                self.close_palette(window, cx);
+                if self.preferences.is_none() {
+                    self.show_settings(window, cx);
+                }
+                if let Some(view) = &self.preferences {
+                    view.update(cx, |view, cx| view.open_search_field(field, window, cx));
+                }
+            }
+            Target::CheckForUpdates => {
+                self.close_palette(window, cx);
+                crate::updates::check_now(cx);
+                self.show_settings_page(crate::preferences::Page::About, window, cx);
+            }
+            Target::Shortcuts => {
+                self.close_palette(window, cx);
+                self.shortcut(Command::Shortcuts, window, cx);
+            }
+            Target::Routines => {
+                self.close_palette(window, cx);
+                self.open_routines(None, window, cx);
+            }
+            Target::Usage => {
+                self.close_palette(window, cx);
+                self.reveal_sidebar(window, cx);
+                self.usage_open = true;
+                cx.notify();
+            }
+            Target::Inbox | Target::AllSessions => {
+                let inbox = matches!(target, Target::Inbox);
+                self.close_palette(window, cx);
+                if let Some(workspace) = self.workspace.clone() {
+                    // The page covers this view, so it opens after this update.
+                    window.defer(cx, move |window, cx| {
+                        let _ = workspace.update(cx, |ws, cx| {
+                            if inbox {
+                                ws.show_inbox(window, cx);
+                            } else {
+                                ws.browse_from_navigator(false, window, cx);
+                            }
+                        });
+                    });
+                }
+            }
+            Target::NewThreadHere => {
+                self.close_palette(window, cx);
+                self.request_active_draft(window, cx);
             }
             Target::ToggleSidebar => {
                 self.close_palette(window, cx);
@@ -1740,6 +1810,7 @@ impl Host {
                                                     return Some(
                                                         div()
                                                             .id(("palette-section", i))
+                                                            .w_full()
                                                             .h(px(44.))
                                                             .px_2()
                                                             .pt(px(14.))
@@ -1768,6 +1839,7 @@ impl Host {
                                                 }
                                                 let mut line = row()
                                                     .id(("palette-result", i))
+                                                    .w_full()
                                                     .h(px(44.))
                                                     .px_2()
                                                     .pl(px(8. + 12. * item.depth.min(8) as f32))
@@ -1776,8 +1848,29 @@ impl Host {
                                                     .rounded_sm()
                                                     .when(item.online, |d| d.cursor_pointer())
                                                     .when(!item.online, |d| d.opacity(0.55))
+                                                    // The keyboard row carries the accent edge; the
+                                                    // pointer moves it, so one row is marked at a time.
+                                                    .border_l_2()
+                                                    .border_color(if state.cursor == i {
+                                                        rgb(p.accent).into()
+                                                    } else {
+                                                        gpui::transparent_black()
+                                                    })
                                                     .when(state.cursor == i, |d| d.bg(rgb(p.hover)))
-                                                    .hover(|d| d.bg(rgb(p.hover)));
+                                                    .on_mouse_move(cx.listener(
+                                                        move |s, _, _, cx| {
+                                                            if let Some(state) = &mut s.palette
+                                                                && state.cursor != i
+                                                                && state
+                                                                    .rows
+                                                                    .get(i)
+                                                                    .is_some_and(Item::selectable)
+                                                            {
+                                                                state.cursor = i;
+                                                                cx.notify();
+                                                            }
+                                                        },
+                                                    ));
                                                 if let Some(icon) = item.icon {
                                                     line = line.child(crate::activity::cartridge(
                                                         p, icon, true,
@@ -1801,7 +1894,10 @@ impl Host {
                                                             ),
                                                     )
                                                     .when_some(shortcut, |row, key| {
-                                                        row.child(keycap(p, key))
+                                                        row.child(crate::kit::keycap(
+                                                            p,
+                                                            crate::keymap::label(key),
+                                                        ))
                                                     })
                                                     .on_click(cx.listener(move |s, _, w, cx| {
                                                         if let Some(state) = &mut s.palette {
@@ -1822,6 +1918,13 @@ impl Host {
                 ),
         )
     }
+}
+
+fn project_label(project: &std::path::Path) -> String {
+    project.file_name().map_or_else(
+        || project.display().to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    )
 }
 
 fn palette_command_choices(store: &ox_desk_core::store::Store) -> Vec<(String, String)> {
@@ -1917,6 +2020,48 @@ mod tests {
         ] {
             assert!(sections.contains(&section), "{section:?} has a header");
         }
+    }
+
+    #[test]
+    fn the_palette_offers_every_settings_page_and_finds_single_settings() {
+        use super::settings_items;
+        use crate::preferences::{Page, RAIL_GROUPS, SearchField};
+        let pages: Vec<_> = settings_items(false)
+            .into_iter()
+            .filter_map(|item| match item.target {
+                Target::SettingsPage(page) => Some(page),
+                _ => None,
+            })
+            .collect();
+        for (_, entries) in RAIL_GROUPS {
+            for entry in *entries {
+                assert_eq!(
+                    pages.contains(&entry.page),
+                    entry.page != Page::Legacy,
+                    "{}",
+                    entry.title
+                );
+            }
+        }
+        // A setting is found by its name and by words the page does not show.
+        let found = |query: &str| -> Vec<Target> {
+            settings_items(true)
+                .into_iter()
+                .filter(|item| {
+                    super::search::rank(query, &item.title, &item.context)
+                        .max(super::search::keyword_rank(
+                            query,
+                            &item.title,
+                            item.keywords,
+                        ))
+                        .is_some_and(|score| score > 0)
+                })
+                .map(|item| item.target)
+                .collect()
+        };
+        assert!(found("theme").contains(&Target::Setting(SearchField::Theme)));
+        assert!(found("yolo").contains(&Target::Setting(SearchField::StartingMode)));
+        assert!(found("updates").contains(&Target::SettingsPage(Page::About)));
     }
 
     #[test]

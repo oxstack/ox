@@ -500,7 +500,10 @@ impl Workbench {
                 p,
                 "stop-turn",
                 "",
-                format!("Stop · {}", stop_key()),
+                format!(
+                    "Stop · {}",
+                    crate::keymap::label(ox_desk_core::keys::Command::Stop)
+                ),
                 cx.listener(move |s, _, _, cx| {
                     if let Some(id) = stop_owner.clone() {
                         s.action(cx, DeskAction::Stop(id))
@@ -727,14 +730,6 @@ fn permission_value(mode: Access) -> String {
     match mode {
         Access::Default => "Ask before edits".to_owned(),
         other => other.label().to_owned(),
-    }
-}
-
-fn stop_key() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "⌘⇧X"
-    } else {
-        "Ctrl Shift X"
     }
 }
 

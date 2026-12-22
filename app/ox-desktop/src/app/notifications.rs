@@ -854,7 +854,7 @@ pub(super) fn listen(w: &Window, cx: &mut Context<Workspace>) {
                             view.show_thread(target.scope, Some(target.thread), None, w, cx)
                         });
                         s.set_active(None);
-                        s.settings = None;
+                        s.close_hosts(cx);
                         s.page = None;
                         cx.notify();
                     }

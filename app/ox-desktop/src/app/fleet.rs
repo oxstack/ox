@@ -2,7 +2,7 @@
 mod cache;
 pub(crate) mod tree;
 use crate::platform::{CatalogEvent, CatalogWatch, DiscoveredSession, HostLink};
-use gpui::*;
+use gpui::{prelude::FluentBuilder, *};
 use ox_desk_core::{
     host_protocol::{Scope, SessionView},
     store::{ThreadRow, replica},
@@ -1121,7 +1121,7 @@ impl super::Workspace {
                 self.select(host, w, cx);
             } else {
                 self.set_active(None);
-                self.settings = None;
+                self.close_hosts(cx);
                 self.page = None;
                 cx.notify();
             }
@@ -1187,7 +1187,7 @@ impl super::Workspace {
         if let Some(view) = host {
             view.update(cx, |host, cx| host.show_thread(scope, thread, row, w, cx));
             self.set_active(id);
-            self.settings = None;
+            self.close_hosts(cx);
             self.page = None;
             cx.notify();
         }
@@ -1267,6 +1267,36 @@ impl super::Workspace {
         });
         projected
     }
+    /// The session Enter opens on a page: the row the arrow keys are on, else the
+    /// first one that can open.
+    pub(super) fn page_target(&self, page: Page, cx: &App) -> Option<Destination> {
+        let rows = self.page_rows(page, cx);
+        let opens = |row: &&PaletteRow| row.online && row.eligible;
+        rows.get(self.page_row)
+            .filter(opens)
+            .filter(|_| self.page_row > 0)
+            .or_else(|| rows.iter().find(opens))
+            .map(|row| row.target.clone())
+    }
+
+    /// Move the page's keyboard row to the next one that can open.
+    pub(super) fn step_page_row(&mut self, down: bool, cx: &mut Context<Self>) {
+        let page = self
+            .page
+            .filter(|_| !self.searching)
+            .unwrap_or(Page::Sessions);
+        let rows = self.page_rows(page, cx);
+        let next = step_row(rows.iter().map(|r| r.online), self.page_row, down);
+        self.page_row = next;
+        let heading = rows
+            .iter()
+            .position(|row| row.detached)
+            .is_some_and(|start| next >= start);
+        self.page_scroll
+            .scroll_to_item(next + usize::from(heading), ScrollStrategy::Nearest);
+        cx.notify();
+    }
+
     pub(super) fn fleet_view(&self, page: Page, cx: &mut Context<Self>) -> impl IntoElement {
         use crate::{
             appearance::{Palette, Step},
@@ -1309,7 +1339,7 @@ impl super::Workspace {
                 uniform_list(
                     "fleet-session-results",
                     rows.len() + usize::from(detached.is_some()),
-                    cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
+                    cx.processor(move |s, range: std::ops::Range<usize>, _, cx| {
                         range
                             .map(|index| {
                                 if detached == Some(index) {
@@ -1319,8 +1349,9 @@ impl super::Workspace {
                                         .child(kit::small(p, "Workers without a visible lead"))
                                         .into_any_element();
                                 }
-                                let row = &rows[index
-                                    - usize::from(detached.is_some_and(|start| index > start))];
+                                let at = index
+                                    - usize::from(detached.is_some_and(|start| index > start));
+                                let row = &rows[at];
                                 let target = row.target.clone();
                                 kit::nav_row(
                                     ("fleet-result", index),
@@ -1331,6 +1362,7 @@ impl super::Workspace {
                                         s.open_destination(&target, w, cx)
                                     }),
                                 )
+                                .when(at == s.page_row, |row| row.bg(rgb(p.hover)))
                                 .child(
                                     kit::col()
                                         .pl(px(12. * row.depth.min(8) as f32))
@@ -1352,6 +1384,7 @@ impl super::Workspace {
                             .collect::<Vec<_>>()
                     }),
                 )
+                .track_scroll(&self.page_scroll)
                 .flex_1()
                 .min_h_0(),
             );
@@ -1360,10 +1393,35 @@ impl super::Workspace {
     }
 }
 
+/// The nearest row from `at` in one direction that can open, or `at` when there is none.
+fn step_row(opens: impl Iterator<Item = bool>, at: usize, down: bool) -> usize {
+    let mut open = opens
+        .enumerate()
+        .filter(|(_, opens)| *opens)
+        .map(|(i, _)| i);
+    if down {
+        open.find(|i| *i > at)
+    } else {
+        open.take_while(|i| *i < at).last()
+    }
+    .unwrap_or(at)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use ox_desk_core::store::Route;
+
+    #[::core::prelude::v1::test]
+    fn arrow_keys_skip_sessions_that_cannot_open() {
+        let online = [true, false, true, false];
+        let step = |at, down| step_row(online.into_iter(), at, down);
+        assert_eq!(step(0, true), 2);
+        assert_eq!(step(2, true), 2);
+        assert_eq!(step(2, false), 0);
+        assert_eq!(step(0, false), 0);
+    }
+
     fn palette_row(scope: Scope, id: &str) -> PaletteRow {
         PaletteRow {
             title: id.into(),

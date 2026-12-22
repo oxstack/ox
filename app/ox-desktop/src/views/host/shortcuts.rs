@@ -2,6 +2,76 @@ use super::*;
 use ox_desk_core::keys::Command;
 
 impl Host {
+    /// Run a command from the menu bar or from a page over the workbench.
+    pub(crate) fn run_command(
+        &mut self,
+        command: Command,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if command == Command::Palette {
+            self.toggle_palette(window, cx);
+        } else {
+            self.shortcut(command, window, cx);
+        }
+    }
+
+    /// Open a page of Settings from the menu bar.
+    pub(crate) fn open_settings_at(
+        &mut self,
+        page: Option<crate::preferences::Page>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match page {
+            Some(page) => self.show_settings_page(page, window, cx),
+            None if self.preferences.is_none() => self.show_settings(window, cx),
+            None => {}
+        }
+    }
+
+    pub(crate) fn new_project(&mut self, cx: &mut Context<Self>) {
+        self.open_project_editor(None, Vec::new(), cx);
+    }
+
+    fn step_fleet_row(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let host = self.link.remote().map(|host| host.id.clone());
+        let pane = self.panes[self.active].read(cx);
+        let selected = pane.store.as_ref().and_then(|store| store.selected());
+        let next = self.fleet_tree.step(
+            |target| {
+                target.host == host
+                    && target.thread.as_deref() == selected
+                    && target.scope.as_ref().is_some_and(|scope| {
+                        scope.project == pane.project && scope.route == pane.route
+                    })
+            },
+            forward,
+        );
+        let (Some((index, target)), Some(workspace)) = (next, self.workspace.clone()) else {
+            return;
+        };
+        let overview = self.fleet_tree.overview;
+        if let Some(ws) = workspace.upgrade().filter(|_| overview) {
+            ws.read(cx)
+                .overview_scroll
+                .scroll_to_item(index, ScrollStrategy::Nearest);
+        } else {
+            self.list_scroll
+                .scroll_to_item(index, ScrollStrategy::Nearest);
+        }
+        // Opening it can switch hosts, which updates this view.
+        window.defer(cx, move |window, cx| {
+            let _ = workspace.update(cx, |ws, cx| {
+                if overview {
+                    ws.open_overview_row(&target, window, cx);
+                } else {
+                    ws.open_destination(&target, window, cx);
+                }
+            });
+        });
+    }
+
     pub(super) fn shortcut(
         &mut self,
         key: Command,
@@ -25,8 +95,18 @@ impl Host {
                 }
             }
             Command::Sidebar => self.toggle_sidebar(window, cx),
+            Command::Shortcuts => self.toggle_shortcut_list(window, cx),
+            // In Settings, Find looks for a setting.
+            Command::Find if self.preferences.is_some() => {
+                if let Some(view) = &self.preferences {
+                    view.update(cx, |view, cx| view.focus_search(window, cx));
+                }
+            }
             _ if self.preferences.is_some() => return false,
-            Command::Previous | Command::Next if !self.fleet_tree.native => return false,
+            // All hosts lists other hosts' sessions too: the workspace opens them.
+            Command::Previous | Command::Next if !self.fleet_tree.native => {
+                self.step_fleet_row(key == Command::Next, window, cx)
+            }
             Command::Previous | Command::Next => {
                 self.index_catalog(cx);
                 let active = self.panes[self.active].read(cx);

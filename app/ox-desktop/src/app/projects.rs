@@ -124,13 +124,18 @@ fn preferred(
     choices.iter().position(available).unwrap_or(0)
 }
 impl Workspace {
-    pub(crate) fn browse_from_navigator(&mut self, projects: bool, cx: &mut Context<Self>) {
+    pub(crate) fn browse_from_navigator(
+        &mut self,
+        projects: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let page = if projects {
             super::fleet::Page::Projects
         } else {
             super::fleet::Page::Sessions
         };
-        self.show_fleet_page(page, cx);
+        self.show_fleet_page(page, window, cx);
     }
 
     fn project_key(&self, loc: &Checkout, cx: &App) -> Option<ProjectKey> {
@@ -542,7 +547,7 @@ impl Workspace {
         if let Some(view) = view {
             self.set_active(host);
             self.page = None;
-            self.settings = None;
+            self.close_hosts(cx);
             view.update(cx, |h, cx| h.new_project_draft(path, route, w, cx));
         }
     }
@@ -938,7 +943,7 @@ impl Workspace {
         if let Some(view) = view {
             self.set_active(host);
             self.page = None;
-            self.settings = None;
+            self.close_hosts(cx);
             view.update(cx, |h, cx| h.new_project_draft(path.clone(), route, w, cx));
             self.remember_project(&path, cx);
         } else if let Some(picker) = &mut self.chooser {

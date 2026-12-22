@@ -495,6 +495,11 @@ impl Host {
                     format!("New thread in {title}")
                 } else if needs_folder {
                     "Choose a folder for this project".to_owned()
+                } else if scratch_ready {
+                    format!(
+                        "New thread on {host_name}, outside a project · {} starts one in the project you are in",
+                        crate::keymap::label(ox_desk_core::keys::Command::New)
+                    )
                 } else {
                     format!("New thread on {host_name}")
                 }),
@@ -663,8 +668,8 @@ impl Host {
                     "browse-all-sessions",
                     "Browse all sessions",
                     true,
-                    move |_, _, cx| {
-                        let _ = workspace.update(cx, |s, cx| s.browse_from_navigator(false, cx));
+                    move |_, w, cx| {
+                        let _ = workspace.update(cx, |s, cx| s.browse_from_navigator(false, w, cx));
                     },
                 ))
             })
@@ -673,7 +678,12 @@ impl Host {
                 // would list them twice.
                 self.workspace.is_some()
                     && self.navigator.project.is_none()
-                    && !self.fleet_tree.overview,
+                    && !self.fleet_tree.overview
+                    // With this computer alone the tree has nothing to add.
+                    && (fleet
+                        || cx
+                            .try_global::<crate::preferences::HostDirectory>()
+                            .is_some_and(|hosts| !hosts.0.is_empty())),
                 |row| {
                     row.child(crate::kit::toolbar_button(
                         p,

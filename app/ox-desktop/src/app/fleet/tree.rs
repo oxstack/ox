@@ -181,7 +181,12 @@ impl Workspace {
                 .as_ref()
                 .and_then(|i| i.mode_policy)
                 .filter(|p| *p != ox_desk_core::host_policy::HostPolicy::FollowInterface);
-            let title = name.clone();
+            // The rest of the window calls this computer by that name, not by its own.
+            let title = if id.is_none() {
+                "This computer".to_owned()
+            } else {
+                name.clone()
+            };
             rows.push(TreeRow {
                 host: id.clone(),
                 registration: reg,
@@ -315,7 +320,12 @@ fn peer_projects(entry: &Entity<Inventory>, options: ProjectRows<'_>, cx: &App) 
             scope.route.runtime,
             thread.clone(),
         ));
-        if meta.is_some_and(|m| m.hidden) {
+        // A session that asks for something shows even after it was removed from the list.
+        let waits = inv
+            .projects
+            .get(&scope)
+            .is_some_and(|project| project.waiting.contains(&thread));
+        if meta.is_some_and(|m| m.hidden) && !waits {
             continue;
         }
         if let Some(custom) = meta.and_then(|m| m.custom_title.as_ref()) {
@@ -641,6 +651,59 @@ impl TreeRow {
             Action::HostHome => format!("overview-home-{reg:?}"),
         }
     }
+    /// A session row with its menu. Pinning, renaming and colours are kept by the
+    /// session's own host view, so they are not offered here.
+    fn session_menu(
+        &self,
+        target: Destination,
+        from_overview: bool,
+        owner: &WeakEntity<Workspace>,
+        button: gpui_component::button::Button,
+    ) -> AnyElement {
+        use gpui_component::menu::ContextMenuExt as _;
+        let (owner, title, online) = (owner.clone(), self.title.clone(), self.enabled);
+        div()
+            .id(SharedString::from(format!("menu-{}", self.id())))
+            .flex_1()
+            .min_w_0()
+            .child(button)
+            .context_menu(move |menu, _, _| {
+                let (ws, open) = (owner.clone(), target.clone());
+                let copy = |label: &'static str, text: Option<String>| {
+                    kit::menu_item(label)
+                        .disabled(text.is_none())
+                        .on_click(move |_, _, cx| {
+                            if let Some(text) = text.clone() {
+                                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                            }
+                        })
+                };
+                menu.item(
+                    kit::menu_item("Open")
+                        .disabled(!online)
+                        .on_click(move |_, w, cx| {
+                            let _ = ws.update(cx, |s, cx| {
+                                if from_overview {
+                                    s.open_overview_row(&open, w, cx);
+                                } else {
+                                    s.open_destination(&open, w, cx);
+                                }
+                            });
+                        }),
+                )
+                .separator()
+                .item(copy("Copy thread ID", target.thread.clone()))
+                .item(copy(
+                    "Copy project path",
+                    target
+                        .scope
+                        .as_ref()
+                        .map(|scope| scope.project.display().to_string()),
+                ))
+                .item(copy("Copy thread title", Some(title.clone())))
+            })
+            .into_any_element()
+    }
     pub(crate) fn render(
         &self,
         owner: &WeakEntity<Workspace>,
@@ -854,7 +917,12 @@ impl TreeRow {
             .w(width)
             .h(px(kit::ROW_HEIGHT))
             .px(px(kit::GUTTER))
-            .child(div().flex_1().min_w_0().child(button));
+            .child(match &self.action {
+                Action::Session(target) => {
+                    self.session_menu(target.clone(), from_overview, owner, button)
+                }
+                _ => div().flex_1().min_w_0().child(button).into_any_element(),
+            });
         if let Some(start) = self.new_project.clone() {
             let ws = owner.clone();
             row = row.child(kit::icon_button(
@@ -957,6 +1025,51 @@ mod tests {
             names(&studio, &choices),
             [ids[3].clone(), None, ids[2].clone(), studio]
         );
+    }
+
+    #[::core::prelude::v1::test]
+    fn next_and_previous_walk_the_sessions_of_every_host() {
+        let row = |thread: Option<&str>, enabled| TreeRow {
+            host: None,
+            registration: 7u64.into(),
+            title: String::new(),
+            detail: String::new(),
+            tooltip: String::new(),
+            action: thread.map_or(Action::Band, |id| {
+                Action::Session(Destination {
+                    host: None,
+                    registration: 7u64.into(),
+                    scope: None,
+                    thread: Some(id.into()),
+                })
+            }),
+            status: None,
+            policy: None,
+            muted: false,
+            enabled,
+            new_project: None,
+            depth: 0,
+            badge: None,
+        };
+        let tree = Tree {
+            rows: vec![
+                row(None, true),
+                row(Some("a"), true),
+                row(Some("offline"), false),
+                row(None, true),
+                row(Some("b"), true),
+            ],
+            ..Default::default()
+        };
+        let step = |shown: &str, forward| {
+            tree.step(|t| t.thread.as_deref() == Some(shown), forward)
+                .map(|(index, target)| (index, target.thread.unwrap()))
+        };
+        assert_eq!(step("a", true), Some((4, "b".into())));
+        assert_eq!(step("b", false), Some((1, "a".into())));
+        assert_eq!(step("b", true), None);
+        assert_eq!(step("elsewhere", true), Some((1, "a".into())));
+        assert_eq!(step("elsewhere", false), Some((4, "b".into())));
     }
 
     #[::core::prelude::v1::test]
@@ -1093,6 +1206,36 @@ pub(crate) struct Tree {
     pub native: bool,
     /// The rows are the All hosts overview.
     pub overview: bool,
+}
+impl Tree {
+    /// The session before or after the shown one, in the order of the rows. With
+    /// none of them shown, the first or the last.
+    pub(crate) fn step(
+        &self,
+        shown: impl Fn(&Destination) -> bool,
+        forward: bool,
+    ) -> Option<(usize, Destination)> {
+        let sessions: Vec<_> = self
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.enabled)
+            .filter_map(|(index, row)| match &row.action {
+                Action::Session(target) => Some((index, target)),
+                _ => None,
+            })
+            .collect();
+        let current = sessions.iter().position(|(_, target)| shown(target));
+        let next = match (current, forward) {
+            (None, true) => 0,
+            (None, false) => sessions.len().checked_sub(1)?,
+            (Some(at), true) => at + 1,
+            (Some(at), false) => at.checked_sub(1)?,
+        };
+        sessions
+            .get(next)
+            .map(|(index, target)| (*index, (*target).clone()))
+    }
 }
 impl Default for Tree {
     fn default() -> Self {

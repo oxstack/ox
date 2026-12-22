@@ -64,8 +64,29 @@ pub fn try_draw<T: 'static, R>(
 pub(crate) struct ClientOnly(pub bool);
 impl Global for ClientOnly {}
 
-struct MainWorkspace(WeakEntity<Workspace>);
+struct MainWorkspace(WeakEntity<Workspace>, AnyWindowHandle);
 impl Global for MainWorkspace {}
+
+/// Bring the main window forward and act on its workspace. Returns whether there is one.
+pub(crate) fn in_main_window(
+    cx: &mut App,
+    act: impl FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
+) -> bool {
+    let Some((workspace, window)) = cx
+        .try_global::<MainWorkspace>()
+        .and_then(|main| Some((main.0.upgrade()?, main.1)))
+    else {
+        return false;
+    };
+    // A menu can run this while the window is already being updated.
+    cx.defer(move |cx| {
+        let _ = window.update(cx, |_, window, cx| {
+            window.activate_window();
+            workspace.update(cx, |workspace, cx| act(workspace, window, cx));
+        });
+    });
+    true
+}
 
 type OpenTerminal =
     Box<dyn FnOnce(&mut Window, &mut Context<Workspace>) -> Entity<crate::terminal::Workspace>>;
@@ -122,6 +143,13 @@ pub struct Workspace {
     scoped_search: bool,
     searching: bool,
     search_return: Option<FocusHandle>,
+    /// Where the keyboard was before Hosts, Inbox, Projects or All sessions opened.
+    page_return: Option<FocusHandle>,
+    /// A Hosts page closed with a form still to finish.
+    parked_hosts: Option<Entity<crate::preferences::Hosts>>,
+    /// The row Enter opens on Inbox, All sessions and the search over every host.
+    page_row: usize,
+    page_scroll: UniformListScrollHandle,
     filter: Entity<gpui_component::input::InputState>,
     _failure: Subscription,
     _updates: Subscription,
@@ -141,10 +169,13 @@ impl Workspace {
             ));
         }
         let owner = cx.weak_entity();
-        cx.set_global(MainWorkspace(owner));
+        cx.set_global(MainWorkspace(owner, w.window_handle()));
         notifications::listen(w, cx);
         cx.observe_window_activation(w, |s, w, cx| {
             s.window_active = w.is_window_active();
+            if s.window_active {
+                crate::appearance::follow_system_motion(cx);
+            }
             // Returning to the window refreshes the overview's saved
             // history, as the Sessions and Inbox pages do when shown.
             if s.window_active && s.overview_shown(cx) {
@@ -184,14 +215,12 @@ impl Workspace {
                         .page
                         .filter(|_| !s.searching)
                         .unwrap_or(fleet::Page::Sessions);
-                    if let Some(target) = s
-                        .page_rows(page, cx)
-                        .iter()
-                        .find(|r| r.online && r.eligible)
-                        .map(|r| r.target.clone())
-                    {
+                    if let Some(target) = s.page_target(page, cx) {
                         s.open_destination(&target, w, cx);
                     }
+                } else if matches!(event, gpui_component::input::InputEvent::Change) {
+                    s.page_row = 0;
+                    s.page_scroll.scroll_to_item(0, ScrollStrategy::Top);
                 }
                 cx.notify();
             },
@@ -232,40 +261,18 @@ impl Workspace {
                 }
                 return;
             }
-            let toggle = bindings.iter().any(|(binding, cmd)| {
-                *cmd == ox_desk_core::keys::Command::Palette
-                    && binding.key == key.key
-                    && binding.modifiers == key.modifiers
-            });
-            let escape = key.modifiers == Modifiers::default() && key.key == "escape";
-            if !toggle && !escape {
-                return;
-            }
-            let _ = owner.update(cx, |s, cx| {
-                if s.terminal.is_some() || s.visible_host().is_some() || (!toggle && !s.searching) {
-                    return;
-                }
-                if s.searching {
-                    if s.filter
-                        .update(cx, |f, cx| f.marked_text_range(w, cx).is_some())
-                    {
-                        return;
-                    }
-                    s.searching = false;
-                    if let Some(focus) = s.search_return.take() {
-                        focus.focus(w, cx);
-                    }
-                } else {
-                    s.search_return = w.focused(cx);
-                    s.searching = true;
-                    s.ensure_library(None, cx);
-                    let field = s.filter.clone();
-                    w.on_next_frame(move |w, cx| field.read(cx).focus_handle(cx).focus(w, cx));
-                }
+            let command = bindings
+                .iter()
+                .find(|(binding, _)| binding.key == key.key && binding.modifiers == key.modifiers)
+                .map(|(_, command)| *command);
+            let plain = (key.modifiers == Modifiers::default()).then_some(key.key.as_str());
+            let used = owner
+                .update(cx, |s, cx| s.page_key(command, plain, w, cx))
+                .unwrap_or(false);
+            if used {
                 w.prevent_default();
                 cx.stop_propagation();
-                cx.notify();
-            });
+            }
         })
         .detach();
         let mut workspace = Self {
@@ -289,6 +296,10 @@ impl Workspace {
             scoped_search: false,
             searching: false,
             search_return: None,
+            page_return: None,
+            parked_hosts: None,
+            page_row: 0,
+            page_scroll: Default::default(),
             page: None,
             filter,
             local,
@@ -414,6 +425,18 @@ impl Workspace {
         true
     }
 
+    /// Return from the terminal view to what it covered.
+    fn close_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(terminal) = self.terminal.take() else {
+            return;
+        };
+        terminal.update(cx, |terminal, cx| terminal.remember_layout(cx));
+        if let Some(focus) = self.terminal_return.take() {
+            window.on_next_frame(move |w, cx| focus.focus(w, cx));
+        }
+        cx.notify();
+    }
+
     /// The host view the workbench shows once the Hosts page and the fleet
     /// pages are closed: the active host, or this computer.
     fn workbench_host(&self) -> Option<&Entity<Host>> {
@@ -447,7 +470,7 @@ impl Workspace {
                 let Some(view) = s.workbench_host().cloned() else {
                     return;
                 };
-                s.settings = None;
+                s.close_hosts(cx);
                 s.page = None;
                 s.chooser = None;
                 s.searching = false;
@@ -483,7 +506,7 @@ impl Workspace {
         self.chooser = None;
         self.searching = false;
         self.search_return = None;
-        self.settings = None;
+        self.close_hosts(cx);
         self.page = None;
         self.error = None;
         if self.hosts.contains_key(&host.id) {
@@ -543,7 +566,7 @@ impl Workspace {
         self.attach_host(&view, w, cx);
         self.hosts.insert(id.clone(), view);
         self.set_active(Some(id));
-        self.settings = None;
+        self.close_hosts(cx);
         cx.notify();
     }
 }
@@ -565,15 +588,7 @@ impl Render for Workspace {
                 "Back to workbench",
                 false,
                 true,
-                cx.listener(|workspace, _, w, cx| {
-                    if let Some(terminal) = workspace.terminal.take() {
-                        terminal.update(cx, |terminal, cx| terminal.remember_layout(cx));
-                    }
-                    if let Some(focus) = workspace.terminal_return.take() {
-                        w.on_next_frame(move |w, cx| focus.focus(w, cx));
-                    }
-                    cx.notify();
-                }),
+                cx.listener(|workspace, _, w, cx| workspace.close_terminal(w, cx)),
             )
             .into_any_element();
             return kit::col()
