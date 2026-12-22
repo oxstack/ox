@@ -594,6 +594,9 @@ impl Host {
         if self.palette.is_some() {
             return;
         }
+        // The palette opens under the cabinet otherwise. Closing it gives the keyboard back
+        // first, so the palette returns it to the composer and not to a game that is gone.
+        self.leave_cabinet(window, cx);
         self.panes[self.active].update(cx, |pane, _| pane.focus_editor_for = None);
         let previous_focus = window.focused(cx);
         let input = field(

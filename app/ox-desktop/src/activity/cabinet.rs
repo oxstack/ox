@@ -3,7 +3,8 @@
 //! Shares the exact zero-alloc `ox_desk_core::pocket_arcade` engine with OX
 //! Mobile: `< 256` bytes while open, `0` entities / `0` timers when closed,
 //! keyboard + mouse controls, `Esc` or click-outside dismiss, and auto-pause
-//! with score preserved when an approval arrives or a turn finishes.
+//! with score preserved when an approval arrives or a turn finishes. A run left
+//! unfinished is kept, whichever way the cabinet was closed.
 
 use crate::appearance::{Palette, Step};
 use crate::kit::{
@@ -12,6 +13,7 @@ use crate::kit::{
 use gpui::{prelude::*, *};
 use ox_desk_core::pocket_arcade::{
     BOARD_H, BOARD_W, BestScores, CartridgeGame, GameInput, Ink, PauseReason, PocketGame,
+    TurnStatus,
 };
 use std::{
     cell::Cell,
@@ -22,45 +24,11 @@ use std::{
 const CELL_PX: f32 = 8.;
 const BEST_SCORES_FILE: &str = "arcade-best.json";
 
-/// Live agent status mirrored into the Desktop Pocket Cabinet.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub enum TurnStatus {
-    #[default]
-    Idle,
-    Running(&'static str),
-    NeedsApproval,
-    Done,
-    Failed,
-}
-
-impl TurnStatus {
-    pub fn auto_pause_on_transition(&self, previous: &Self) -> Option<PauseReason> {
-        if self == previous {
-            return None;
-        }
-        match self {
-            Self::NeedsApproval => Some(PauseReason::NeedsApproval),
-            Self::Done if matches!(previous, Self::Running(_)) => Some(PauseReason::TurnDone),
-            Self::Failed if matches!(previous, Self::Running(_)) => Some(PauseReason::TurnFailed),
-            _ => None,
-        }
-    }
-
-    pub fn label(&self) -> &'static str {
-        match self {
-            Self::Idle => "POCKET ARCADE",
-            Self::Running(label) => label,
-            Self::NeedsApproval => "NEEDS YOU · INSERT COIN",
-            Self::Done => "DONE · HIGH SCORE",
-            Self::Failed => "GAME OVER · TURN FAILED",
-        }
-    }
-}
-
-/// Events emitted by the Desktop Pocket Cabinet to `Host`.
-pub enum CabinetEvent {
-    Close,
-    StashForApproval(PocketGame),
+/// The player left the cabinet, and with it this game.
+pub struct Left {
+    pub game: PocketGame,
+    /// The agent had paused the game, so offer to go back to it.
+    pub interrupted: bool,
 }
 
 /// Sidebar `OX` marquee secret easter egg:
@@ -116,10 +84,18 @@ fn load_best_scores() -> BestScores {
         .unwrap_or_default()
 }
 
-fn save_best_scores(best: BestScores) {
-    if let Some(dir) = ox_desk_core::desktop_behavior::directory() {
-        let _ = ox_desk_core::state_file::write_json(&dir.join(BEST_SCORES_FILE), &best.encode());
-    }
+/// Save over whatever is on disk now: another host's tab or another window may have set a
+/// record since this cabinet opened. Returns what was saved.
+fn save_best_scores(directory: &std::path::Path, best: BestScores) -> std::io::Result<BestScores> {
+    let path = directory.join(BEST_SCORES_FILE);
+    let saved = std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<String>(&bytes).ok())
+        .map(|raw| BestScores::parse(&raw))
+        .unwrap_or_default();
+    let merged = best.merge(saved);
+    ox_desk_core::state_file::write_json(&path, &merged.encode())?;
+    Ok(merged)
 }
 
 pub struct PocketCabinet {
@@ -132,7 +108,7 @@ pub struct PocketCabinet {
     board_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
 }
 
-impl EventEmitter<CabinetEvent> for PocketCabinet {}
+impl EventEmitter<Left> for PocketCabinet {}
 
 impl Focusable for PocketCabinet {
     fn focus_handle(&self, _: &App) -> FocusHandle {
@@ -155,7 +131,7 @@ impl PocketCabinet {
     }
 
     pub fn sync_turn_status(&mut self, status: TurnStatus, cx: &mut Context<Self>) {
-        let pause = status.auto_pause_on_transition(&self.status);
+        let pause = status.pause_on_change(self.status, self.game.pause_reason());
         let changed = self.status != status;
         self.status = status;
         if let Some(reason) = pause {
@@ -169,10 +145,40 @@ impl PocketCabinet {
     }
 
     fn flush_best(&mut self) {
-        if self.best != self.persisted_best {
-            self.persisted_best = self.best;
-            save_best_scores(self.best);
+        if self.best != self.persisted_best
+            && let Some(directory) = ox_desk_core::desktop_behavior::directory()
+            && let Ok(saved) = save_best_scores(&directory, self.best)
+        {
+            self.best = saved;
+            self.persisted_best = saved;
         }
+    }
+
+    /// The run as it stands, for the owner to keep when it takes the cabinet down.
+    pub fn left(&self) -> Left {
+        Left {
+            game: self.game,
+            interrupted: self
+                .game
+                .pause_reason()
+                .is_some_and(PauseReason::is_interruption),
+        }
+    }
+
+    fn leave(&mut self, cx: &mut Context<Self>) {
+        self.flush_best();
+        cx.emit(self.left());
+    }
+
+    fn play_again(&mut self, cx: &mut Context<Self>) {
+        self.game.restart();
+        self.tick = None;
+        cx.notify();
+    }
+
+    fn resume(&mut self, cx: &mut Context<Self>) {
+        self.game.resume();
+        cx.notify();
     }
 
     fn apply_pointer(&mut self, pos: Point<Pixels>, tap: bool, cx: &mut Context<Self>) {
@@ -191,8 +197,7 @@ impl PocketCabinet {
         let key = event.keystroke.key.as_str();
         match key {
             "escape" => {
-                self.flush_best();
-                cx.emit(CabinetEvent::Close);
+                self.leave(cx);
             }
             "left" | "a" => {
                 self.game.input(GameInput::Left);
@@ -211,13 +216,10 @@ impl PocketCabinet {
                 cx.notify();
             }
             "space" => {
-                if self.game.kind().uses_single_tap() || self.game.kind() == CartridgeGame::Invaders
-                {
-                    if self.game.is_running() {
-                        self.game.input(GameInput::Action);
-                    } else {
-                        self.game.toggle_pause();
-                    }
+                let acts = self.game.kind().uses_single_tap()
+                    || self.game.kind() == CartridgeGame::Invaders;
+                if acts && (self.game.is_running() || self.game.is_ready()) {
+                    self.game.input(GameInput::Action);
                 } else {
                     self.game.toggle_pause();
                 }
@@ -233,11 +235,7 @@ impl PocketCabinet {
                 }
                 cx.notify();
             }
-            "r" => {
-                self.game.restart();
-                self.tick = None;
-                cx.notify();
-            }
+            "r" => self.play_again(cx),
             "1" | "2" | "3" | "4" | "5" => {
                 let idx = (key.as_bytes()[0] - b'1') as usize;
                 if let Some(&kind) = CartridgeGame::ALL.get(idx) {
@@ -286,13 +284,18 @@ impl Render for PocketCabinet {
         let score = self.game.score();
         let best = self.best.get(kind);
         let new_best = self.game.new_best_active();
+        let best_frame = if p.motion {
+            self.game.new_best_frame()
+        } else {
+            u8::MAX
+        };
         let paused = self.game.pause_reason();
         let game_over = self.game.is_game_over();
-        let status_color = match &self.status {
-            TurnStatus::NeedsApproval => p.warning,
+        let status_color = match self.status {
+            TurnStatus::NeedsApproval | TurnStatus::Waiting(_) => p.warning,
             TurnStatus::Done | TurnStatus::Running(_) => p.success,
             TurnStatus::Failed => p.error,
-            TurnStatus::Idle => p.accent,
+            TurnStatus::Idle | TurnStatus::Ended => p.accent,
         };
 
         let game_snapshot = self.game;
@@ -309,6 +312,7 @@ impl Render for PocketCabinet {
             .border_color(rgb(match paused {
                 Some(PauseReason::NeedsApproval) => p.warning,
                 Some(PauseReason::TurnDone) => p.success,
+                Some(PauseReason::TurnFailed) => p.error,
                 _ if game_over => p.error,
                 _ => p.line_strong,
             }))
@@ -394,33 +398,14 @@ impl Render for PocketCabinet {
                             .text_color(rgb(p.error))
                             .child(format!("GAME OVER · SCORE {score}")),
                     )
-                    .child(
-                        row()
-                            .gap(px(SPACE_XS))
-                            .child(button(
-                                p,
-                                "desktop-cabinet-replay",
-                                "Play again",
-                                true,
-                                true,
-                                cx.listener(|cabinet, _, _, cx| {
-                                    cabinet.game.restart();
-                                    cabinet.tick = None;
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(button(
-                                p,
-                                "desktop-cabinet-over-close",
-                                "Close",
-                                false,
-                                true,
-                                cx.listener(|cabinet, _, _, cx| {
-                                    cabinet.flush_best();
-                                    cx.emit(CabinetEvent::Close);
-                                }),
-                            )),
-                    ),
+                    .child(button(
+                        p,
+                        "desktop-cabinet-replay",
+                        "Play again",
+                        true,
+                        true,
+                        cx.listener(|cabinet, _, _, cx| cabinet.play_again(cx)),
+                    )),
             )
         } else {
             paused.map(|reason| {
@@ -428,22 +413,36 @@ impl Render for PocketCabinet {
                     PauseReason::NeedsApproval => p.warning,
                     PauseReason::TurnDone => p.success,
                     PauseReason::TurnFailed => p.error,
-                    PauseReason::Manual | PauseReason::Background => p.accent,
+                    PauseReason::Ready
+                    | PauseReason::TurnEnded
+                    | PauseReason::Manual
+                    | PauseReason::Background => p.accent,
                 };
                 let mut actions = row().gap(px(SPACE_XS));
                 match reason {
+                    PauseReason::Ready => {
+                        actions = actions.child(button(
+                            p,
+                            "desktop-cabinet-start",
+                            "Start",
+                            true,
+                            true,
+                            cx.listener(|cabinet, _, _, cx| cabinet.resume(cx)),
+                        ));
+                    }
                     PauseReason::NeedsApproval => {
                         actions = actions
                             .child(button(
                                 p,
                                 "desktop-cabinet-review-ask",
-                                "Review approval",
+                                if matches!(self.status, TurnStatus::Waiting(_)) {
+                                    "Show request"
+                                } else {
+                                    "Review approval"
+                                },
                                 true,
                                 true,
-                                cx.listener(|cabinet, _, _, cx| {
-                                    cabinet.flush_best();
-                                    cx.emit(CabinetEvent::StashForApproval(cabinet.game));
-                                }),
+                                cx.listener(|cabinet, _, _, cx| cabinet.leave(cx)),
                             ))
                             .child(button(
                                 p,
@@ -451,13 +450,10 @@ impl Render for PocketCabinet {
                                 "Resume",
                                 false,
                                 true,
-                                cx.listener(|cabinet, _, _, cx| {
-                                    cabinet.game.resume();
-                                    cx.notify();
-                                }),
+                                cx.listener(|cabinet, _, _, cx| cabinet.resume(cx)),
                             ));
                     }
-                    PauseReason::TurnDone | PauseReason::TurnFailed => {
+                    PauseReason::TurnEnded | PauseReason::TurnDone | PauseReason::TurnFailed => {
                         actions = actions
                             .child(button(
                                 p,
@@ -465,10 +461,7 @@ impl Render for PocketCabinet {
                                 "Back to chat",
                                 true,
                                 true,
-                                cx.listener(|cabinet, _, _, cx| {
-                                    cabinet.flush_best();
-                                    cx.emit(CabinetEvent::Close);
-                                }),
+                                cx.listener(|cabinet, _, _, cx| cabinet.leave(cx)),
                             ))
                             .child(button(
                                 p,
@@ -476,10 +469,7 @@ impl Render for PocketCabinet {
                                 "Keep playing",
                                 false,
                                 true,
-                                cx.listener(|cabinet, _, _, cx| {
-                                    cabinet.game.resume();
-                                    cx.notify();
-                                }),
+                                cx.listener(|cabinet, _, _, cx| cabinet.resume(cx)),
                             ));
                     }
                     PauseReason::Manual | PauseReason::Background => {
@@ -490,10 +480,7 @@ impl Render for PocketCabinet {
                                 "Resume",
                                 true,
                                 true,
-                                cx.listener(|cabinet, _, _, cx| {
-                                    cabinet.game.resume();
-                                    cx.notify();
-                                }),
+                                cx.listener(|cabinet, _, _, cx| cabinet.resume(cx)),
                             ))
                             .child(button(
                                 p,
@@ -501,11 +488,7 @@ impl Render for PocketCabinet {
                                 "Restart",
                                 false,
                                 true,
-                                cx.listener(|cabinet, _, _, cx| {
-                                    cabinet.game.restart();
-                                    cabinet.tick = None;
-                                    cx.notify();
-                                }),
+                                cx.listener(|cabinet, _, _, cx| cabinet.play_again(cx)),
                             ));
                     }
                 }
@@ -524,7 +507,11 @@ impl Render for PocketCabinet {
                             .text_size(p.text(Step::Meta))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(tone))
-                            .child(format!("{} · {score}", reason.banner_label())),
+                            .child(if score == 0 && reason == PauseReason::Ready {
+                                reason.banner_label().to_owned()
+                            } else {
+                                format!("{} · SCORE {score}", reason.banner_label())
+                            }),
                     )
                     .child(actions)
             })
@@ -548,10 +535,7 @@ impl Render for PocketCabinet {
             }))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|cabinet, _, _, cx| {
-                    cabinet.flush_best();
-                    cx.emit(CabinetEvent::Close);
-                }),
+                cx.listener(|cabinet, _, _, cx| cabinet.leave(cx)),
             )
             .child(
                 col()
@@ -582,30 +566,28 @@ impl Render for PocketCabinet {
                             .child(
                                 row()
                                     .gap(px(SPACE_XS))
-                                    .child(button(
-                                        p,
-                                        "desktop-cabinet-pause",
-                                        if paused.is_some() { "Resume" } else { "Pause" },
-                                        false,
-                                        true,
-                                        cx.listener(|cabinet, _, _, cx| {
-                                            cabinet.game.toggle_pause();
-                                            if !cabinet.game.is_running() {
+                                    // The banner has the button that starts or resumes.
+                                    .when(paused.is_none() && !game_over, |controls| {
+                                        controls.child(button(
+                                            p,
+                                            "desktop-cabinet-pause",
+                                            "Pause",
+                                            false,
+                                            true,
+                                            cx.listener(|cabinet, _, _, cx| {
+                                                cabinet.game.pause(PauseReason::Manual);
                                                 cabinet.tick = None;
-                                            }
-                                            cx.notify();
-                                        }),
-                                    ))
+                                                cx.notify();
+                                            }),
+                                        ))
+                                    })
                                     .child(button(
                                         p,
                                         "desktop-cabinet-close",
                                         "Close",
                                         false,
                                         true,
-                                        cx.listener(|cabinet, _, _, cx| {
-                                            cabinet.flush_best();
-                                            cx.emit(CabinetEvent::Close);
-                                        }),
+                                        cx.listener(|cabinet, _, _, cx| cabinet.leave(cx)),
                                     )),
                             ),
                     )
@@ -615,6 +597,7 @@ impl Render for PocketCabinet {
                             .w_full()
                             .justify_between()
                             .items_center()
+                            .min_h(px(super::GRID.1 as f32 * 2.))
                             .child(
                                 div()
                                     .text_size(p.text(Step::Meta))
@@ -629,11 +612,17 @@ impl Render for PocketCabinet {
                             )
                             .when(new_best, |r| {
                                 r.child(
-                                    div()
-                                        .text_size(p.text(Step::Label))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(rgb(p.warning))
-                                        .child("NEW BEST!"),
+                                    row()
+                                        .gap(px(SPACE_XS))
+                                        .items_center()
+                                        .child(super::one_up(p, best_frame))
+                                        .child(
+                                            div()
+                                                .text_size(p.text(Step::Label))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(rgb(p.warning))
+                                                .child("NEW BEST!"),
+                                        ),
                                 )
                             }),
                     )
@@ -641,5 +630,28 @@ impl Render for PocketCabinet {
                     .children(pause_banner)
                     .child(small(p, kind.desktop_hint())),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BEST_SCORES_FILE, save_best_scores};
+    use ox_desk_core::pocket_arcade::BestScores;
+
+    #[test]
+    fn a_record_set_in_another_window_survives_this_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let ours = BestScores::parse("50,0,0,3,0");
+        // The other window saved after this one had read the file.
+        save_best_scores(dir.path(), BestScores::parse("10,0,0,40,2")).unwrap();
+        let merged = save_best_scores(dir.path(), ours).unwrap();
+        assert_eq!(merged, BestScores::parse("50,0,0,40,2"));
+        assert_eq!(
+            save_best_scores(dir.path(), BestScores::default()).unwrap(),
+            merged
+        );
+        // A failed write is reported, so the cabinet tries again instead of forgetting.
+        let not_a_folder = dir.path().join(BEST_SCORES_FILE);
+        assert!(save_best_scores(&not_a_folder, ours).is_err());
     }
 }
