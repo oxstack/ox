@@ -8,9 +8,7 @@ use crate::{
     arcade::{Palette, Tone},
     reconnect,
 };
-use gpui::{
-    AnyElement, IntoElement, ParentElement as _, Styled as _, prelude::FluentBuilder as _,
-};
+use gpui::{AnyElement, IntoElement, ParentElement as _, Styled as _, prelude::FluentBuilder as _};
 use gpui_component::Disableable as _;
 use ox_desk_core::usage::overview::ago;
 use std::{io, time::Instant};
