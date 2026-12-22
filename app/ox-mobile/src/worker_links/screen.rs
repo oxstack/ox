@@ -110,7 +110,7 @@ impl WorkerLinks {
                     .await
                     .map_err(|_| "Could not confirm the save. Refresh the link before retrying.")?;
                 let saved: HostUse = serde_json::from_value(reply["host_use"].clone()).map_err(
-                    |_| "Host use was refused. Check the note and refresh before retrying.",
+                    |_| "The host did not save this change. Check the note, refresh, then try again.",
                 )?;
                 Ok::<_, &'static str>((id, saved))
             })
@@ -131,7 +131,7 @@ impl WorkerLinks {
                         if view.host_use_editor.take().is_some() {
                             hide_keyboard_now();
                         }
-                        view.notice = Some("Host use saved.");
+                        view.notice = Some("Saved.");
                     }
                     Err(error) => view.error = Some(error),
                 }
@@ -557,25 +557,26 @@ fn host_use_controls(
     palette: Palette,
     cx: &mut Context<WorkerLinks>,
 ) -> gpui::Div {
-    let choices = [("Automatic", false), ("By name", true)].map(|(label, by_name)| {
-        let id = id.to_owned();
-        let before = setting.clone();
-        button((label, index), label)
-            .selected(setting.by_name == by_name)
-            .disabled(view.busy || setting.by_name == by_name)
-            .on_click(cx.listener(move |view, _, window, cx| {
-                let after = HostUse {
-                    by_name,
-                    ..before.clone()
-                };
-                view.save_host_use(id.clone(), before.clone(), after, window, cx);
-            }))
-    });
+    let choices =
+        [("Whenever it fits", false), ("Only when named", true)].map(|(label, by_name)| {
+            let id = id.to_owned();
+            let before = setting.clone();
+            button((label, index), label)
+                .selected(setting.by_name == by_name)
+                .disabled(view.busy || setting.by_name == by_name)
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    let after = HostUse {
+                        by_name,
+                        ..before.clone()
+                    };
+                    view.save_host_use(id.clone(), before.clone(), after, window, cx);
+                }))
+        });
     let mut controls = div()
         .flex()
         .flex_col()
         .gap_2()
-        .child(title("Host use", palette))
+        .child(title("When its agents use this host", palette))
         .child(div().flex().flex_wrap().gap_2().children(choices));
     if let Some(editor) = view
         .host_use_editor
@@ -1069,7 +1070,7 @@ impl Render for WorkerLinks {
             .child(
                 arcade::card(palette)
                     .child(div().text_sm().text_color(rgb(palette.muted)).child(
-                        "Pair this host with another OX host by clipboard invitation, or create a worker invitation for another host to link here. To let another host run commands here, create its code under Paired devices.",
+                        "Link two hosts so agents on one can start work on the other. To let a host run commands here, create its code under Paired devices.",
                     ))
                     .child(
                         button("add-worker-link", "Pair from clipboard")
@@ -1156,14 +1157,14 @@ impl Render for WorkerLinks {
                 )
             })
             .when_some(self.inventory.as_ref(), |view, inventory| {
-                view.child(arcade::section_rule(palette, "OUTGOING LINKS", cx))
+                view.child(arcade::section_rule(palette, "THIS HOST CAN USE", cx))
                     .when(inventory.outgoing.is_empty(), |view| {
                         view.child(
                             arcade::card(palette).child(
                                 div()
                                     .text_sm()
                                     .text_color(rgb(palette.muted))
-                                    .child("No outgoing worker links."),
+                                    .child("No linked hosts yet. Copy an invitation from another host, then tap Pair from clipboard."),
                             ),
                         )
                     })
@@ -1199,14 +1200,14 @@ impl Render for WorkerLinks {
                                 )
                             })
                     }))
-                    .child(arcade::section_rule(palette, "INCOMING LINKS", cx))
+                    .child(arcade::section_rule(palette, "CAN USE THIS HOST", cx))
                     .when(inventory.incoming.is_empty(), |view| {
                         view.child(
                             arcade::card(palette).child(
                                 div()
                                     .text_sm()
                                     .text_color(rgb(palette.muted))
-                                    .child("No incoming worker links."),
+                                    .child("No other host can start work here. Create an invitation to allow one."),
                             ),
                         )
                     })

@@ -127,10 +127,10 @@ fn invitation_notes(grants: Grants) -> String {
         out.push_str("It lets another OX host's agents open shells and run commands here as you, with no further prompt, like a saved SSH key. Every command is recorded in this host's host-commands.log. Turn it off later with ox host commands <device> off, or revoke the link.\n");
     }
     if grants.commands && !grants.worker {
-        out.push_str("That host cannot launch workers here; add --worker-host for that.\nOn the other host, paste it into Add host on OX Desktop, or into Settings → Hosts → Manage worker hosts.\n");
+        out.push_str("That host cannot launch workers here; add --worker-host for that.\nOn the other host, paste it into Add host on OX Desktop, or into Settings → Hosts → Worker links.\n");
     }
     if grants.worker {
-        out.push_str("It also lets another OX host launch workers here. The link starts with worker launches up to YOLO (subject to this host's mode policy), memory sync and session moves. Routine access is granted separately.\nTurn any of them off later in Worker host links, or with ox host moves <device> off and ox host memory-sync <device> off.\nOn the other host, paste it into Add host on OX Desktop, or into Settings → Hosts → Manage worker hosts.\n");
+        out.push_str("It also lets another OX host launch workers here. The link starts with worker launches up to YOLO (subject to this host's mode policy), memory sync and session moves. Routine access is granted separately.\nTurn any of them off later in Worker links, or with ox host moves <device> off and ox host memory-sync <device> off.\nOn the other host, paste it into Add host on OX Desktop, or into Settings → Hosts → Worker links.\n");
     }
     out.push_str("Scan this invitation with OX on your phone, or paste it into Add host on OX Desktop. It expires in five minutes.\n");
     out
