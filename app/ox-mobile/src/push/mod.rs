@@ -474,7 +474,7 @@ mod ios {
         AlertIntent, AlertKind, AlertTap, AuthorizationOptions, AuthorizationOutcome,
         AuthorizationSource, AuthorizationStatus, DeviceToken, PushError, PushEvent, State,
     };
-    use crate::approval_routing::TapHint;
+    use crate::approval_routing::{PairingHint, TapHint};
     use std::slice;
     use std::sync::{Mutex, MutexGuard, OnceLock};
 
@@ -501,6 +501,9 @@ mod ios {
         fn ox_ios_push_register_for_remote_notifications();
         fn ox_ios_push_open_settings();
         fn ox_ios_set_approval_notice(text: *const u8, length: usize);
+        fn ox_ios_push_set_visible_requests(lines: *const u8, length: usize);
+        fn ox_ios_push_remove_request(reference: *const u8, length: usize);
+        fn ox_ios_push_remove_requests_from(hint: *const u8, length: usize);
     }
 
     /// Ask UserNotifications to prompt, but only because a Rust caller asked.
@@ -548,6 +551,26 @@ mod ios {
     pub(crate) fn clear_approval_notice() {
         // SAFETY: The bridge accepts NULL to clear a notice awaiting activation.
         unsafe { ox_ios_set_approval_notice(std::ptr::null(), 0) };
+    }
+
+    /// The requests on screen, which need no banner of their own.
+    pub(crate) fn set_visible_requests(references: &[String]) {
+        let lines = references.join("\n");
+        // SAFETY: The bridge copies this valid UTF-8 slice synchronously.
+        unsafe { ox_ios_push_set_visible_requests(lines.as_ptr(), lines.len()) };
+    }
+
+    /// Take a request's alert off the lock screen and Notification Center.
+    pub(crate) fn remove_delivered_request(reference: &str) {
+        // SAFETY: The bridge copies this valid UTF-8 slice synchronously.
+        unsafe { ox_ios_push_remove_request(reference.as_ptr(), reference.len()) };
+    }
+
+    /// The same for every request alert that one paired host sent.
+    pub(crate) fn remove_delivered_requests_from(hint: &PairingHint) {
+        let hint = hint.as_str();
+        // SAFETY: The bridge copies this valid UTF-8 slice synchronously.
+        unsafe { ox_ios_push_remove_requests_from(hint.as_ptr(), hint.len()) };
     }
 
     /// A coalesced wakeup for the app's single push event consumer. The queue
@@ -654,7 +677,10 @@ mod ios {
 }
 
 #[cfg(target_os = "ios")]
-pub(crate) use ios::{clear_approval_notice, drain_controls, open_settings, show_approval_notice};
+pub(crate) use ios::{
+    clear_approval_notice, drain_controls, open_settings, remove_delivered_request,
+    remove_delivered_requests_from, set_visible_requests, show_approval_notice,
+};
 #[cfg(target_os = "ios")]
 pub use ios::{
     drain_events, drain_taps, event_wakeups, read_authorization_status,

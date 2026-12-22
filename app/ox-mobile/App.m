@@ -326,26 +326,14 @@ static void OXPresentPendingApprovalNotice(void) {
     }
     NSString *message = OXPendingApprovalNotice;
     OXPendingApprovalNotice = nil;
-    if (root.presentedViewController != nil) {
-        // Leave a native flow such as the camera or key prompt in place.
-        UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, message);
-        return;
-    }
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Approval alert"
-                                                                    message:message
-                                                             preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
-    void (^completion)(void) = nil;
+    // The app shows the same line in a banner with its own way forward, so
+    // UIKit only reads it out.
+    UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, message);
 #if TARGET_OS_SIMULATOR
     if ([NSProcessInfo.processInfo.arguments containsObject:@"--approval-notice-test"]) {
-        completion = ^{
-            if (root.presentedViewController == alert && alert.viewIfLoaded.window != nil) {
-                fputs("OX Mobile approval notice presented\n", stderr);
-            }
-        };
+        fputs("OX Mobile approval notice presented\n", stderr);
     }
 #endif
-    [root presentViewController:alert animated:!UIAccessibilityIsReduceMotionEnabled() completion:completion];
 }
 
 void ox_ios_set_approval_notice(const uint8_t *bytes, size_t length) {

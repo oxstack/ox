@@ -635,6 +635,24 @@ pub(crate) fn approval_pairing(
         .map(|(pairing, identity)| (pairing.into(), identity)))
 }
 
+/// The hint this host's alerts carry, if the pairing still has `identity`.
+#[cfg(any(target_os = "ios", test))]
+pub(crate) fn routing_hint(
+    storage: &mut impl Storage,
+    pairing: &str,
+    identity: &str,
+) -> io::Result<Option<PairingHint>> {
+    Ok(stored_envelope(storage)?
+        .hosts
+        .iter()
+        .find(|entry| {
+            entry.pairing == pairing && entry.credential_identity().as_deref() == Some(identity)
+        })
+        .and_then(Entry::routing_binding)
+        .filter(|binding| binding.identity == identity)
+        .map(|binding| binding.hint))
+}
+
 pub(crate) fn save_routing_hint(
     storage: &mut impl Storage,
     pairing: &str,
@@ -1597,6 +1615,8 @@ mod tests {
         assert!(!accepts_approval_tap(&mut storage, &one, &first, &routed).unwrap());
         save_routing_hint(&mut storage, &one, &first, Some(hint.clone())).unwrap();
         assert!(accepts_approval_tap(&mut storage, &one, &first, &routed).unwrap());
+        assert!(routing_hint(&mut storage, &one, &first).unwrap() == Some(hint.clone()));
+        assert!(routing_hint(&mut storage, &one, &second).unwrap().is_none());
 
         save(&mut storage, &two, cred(B, "second"), None).unwrap();
         assert!(!accepts_approval_tap(&mut storage, &one, &first, &TapHint::Legacy).unwrap());
