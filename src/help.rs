@@ -241,6 +241,10 @@ OX Desktop
   Advanced configuration  Edit the provider registry and favorites as text.
   Legacy Codex provider   Only with an older provider file.
 
+Phone (the OX app)
+  Settings has the same groups as OX Desktop: Host & Fleet, Accounts & Models,
+  Workspace and Advanced. What belongs to a host is saved on the connected host.
+
 Phone (the paired web app)
   Sessions → ••• → Settings
   Accounts                Sign in; Configure API provider.
