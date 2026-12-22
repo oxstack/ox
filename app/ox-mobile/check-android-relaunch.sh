@@ -165,6 +165,32 @@ fi
 printf 'OX Mobile ended PID %s with Back and relaunched as resumed PID %s with no crash.\n' \
   "$old_pid" "$new_pid"
 
+# On a nested screen Back stays in the app; at the root after it, it leaves.
+timeout 20 "$adb" logcat -c > /dev/null 2>&1 || true
+timeout "$launch_timeout" "$adb" shell am start -S -W -n "$component" \
+  --ez ox-nested-back-test true > "$artifacts/nested-back-launch.txt" 2>&1 \
+  || diagnose "The nested Back fixture did not launch."
+logged() {
+  timeout 15 "$adb" logcat -d -s ox-mobile:I 2>/dev/null | grep -F "$1" > /dev/null
+}
+wait_for "the nested screen to open" 30 logged 'OX Mobile opened a nested screen' \
+  || diagnose "The nested Back fixture did not open its screen."
+wait_for "the nested screen to be resumed, drawn and focused" 30 app_ready \
+  || diagnose "The nested Back fixture never became a visible resumed Activity."
+old_pid="$(package_pid)"
+timeout 20 "$adb" shell input keyevent KEYCODE_BACK > "$artifacts/nested-back.txt" 2>&1 \
+  || diagnose "Pressing Back on the nested screen failed."
+wait_for "Back to return inside the app" 15 logged 'OX Mobile went back inside the app' \
+  || diagnose "Back on a nested screen did not reach OX Mobile."
+if old_process_gone || ! top_resumed_is_app; then
+  diagnose "Back on a nested screen left OX Mobile."
+fi
+sleep 1
+timeout 20 "$adb" shell input keyevent KEYCODE_BACK >> "$artifacts/nested-back.txt" 2>&1 \
+  || diagnose "Pressing Back at the root failed."
+wait_for "the process to end after Back at the root" 30 old_process_gone \
+  || diagnose "Back at the root after a nested screen did not leave OX Mobile."
+
 # Use a separate debug launch after the ordinary Back/relaunch assertions.
 timeout "$launch_timeout" "$adb" shell am start -S -W -n "$component" \
   --ez ox-terminal-grid-test true > "$artifacts/terminal-grid-launch.txt" 2>&1 \

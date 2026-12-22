@@ -36,7 +36,7 @@ use ox_desk_core::{
 use std::{
     collections::{HashMap, HashSet},
     io,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// How long an unreachable or outdated host waits before it is asked again,
@@ -108,6 +108,7 @@ struct Built {
 struct BuildKey {
     activity: u64,
     revision: u64,
+    query: gpui::SharedString,
     minute: i64,
     pairing: Option<String>,
     host_name: Option<String>,
@@ -127,6 +128,8 @@ struct Feed {
     saved_read: bool,
     counts: Option<ActivityCounts>,
     note: Option<String>,
+    /// When the overview last stopped following it.
+    paused_at: Option<Instant>,
     task: Option<Task<()>>,
 }
 
@@ -137,6 +140,7 @@ impl Feed {
         self.task = None;
         self.sessions.pause(now_ms);
         self.connection = None;
+        self.paused_at = Some(Instant::now());
     }
 }
 
@@ -206,6 +210,17 @@ impl Mobile {
         pure::shows_overview(self.overview.prefs.scope(), self.known_hosts())
     }
 
+    /// Whether the Home list in front already shows its first row.
+    pub(super) fn home_at_top(&self) -> bool {
+        let list = if self.all_hosts_selected() {
+            &self.overview.list.list
+        } else {
+            self.projects_ui.home_scroll()
+        };
+        let top = list.logical_scroll_top();
+        top.item_ix == 0 && top.offset_in_item <= px(1.)
+    }
+
     pub(super) fn reveal_home_header(&mut self) {
         if self.all_hosts_selected() {
             self.overview.list.scroll_to_start();
@@ -233,6 +248,8 @@ impl Mobile {
             return None;
         }
         let view = entity.downgrade();
+        // Past a phone's width the picture stops growing instead of stretching.
+        let height = (window.viewport_size().width * 0.34).clamp(px(92.), px(140.));
         Some(
             arcade::home_scene::postcard(
                 Palette::get(cx),
@@ -250,7 +267,9 @@ impl Mobile {
                     });
                 },
             )
-            .h((window.viewport_size().width * 0.34).clamp(px(92.), px(140.))),
+            .h(height)
+            .max_w(height * 3.2)
+            .mx_auto(),
         )
     }
 
@@ -740,6 +759,7 @@ impl Mobile {
         let key = BuildKey {
             activity: self.projects_ui.activity_generation(),
             revision: self.overview.revision,
+            query: self.catalog.query.clone(),
             minute: now / 60_000,
             pairing: self.pairing.clone(),
             host_name: self.directory.host_name.clone(),
@@ -763,15 +783,89 @@ impl Mobile {
             return;
         }
         let hosts = self.overview_inputs();
-        let rows = pure::build(
-            &hosts,
-            &mut self.overview.order,
-            now,
-            self.overview.prefs.limits(),
-        );
+        let changed_query = self
+            .overview
+            .built
+            .as_ref()
+            .is_some_and(|built| built.key.query != key.query);
+        let rows = if key.query.trim().is_empty() {
+            pure::build(
+                &hosts,
+                &mut self.overview.order,
+                now,
+                self.overview.prefs.limits(),
+            )
+        } else {
+            let projects: Vec<_> = hosts
+                .iter()
+                .map(|host| self.host_projects(&host.pairing))
+                .collect();
+            pure::search(&hosts, &projects, &key.query, now)
+        };
         let keys = rows.iter().map(|row| row.key(&hosts)).collect();
         self.overview.list.replace(keys);
+        if changed_query {
+            self.overview.list.scroll_to_start();
+        }
         self.overview.built = Some(Built { key, hosts, rows });
+    }
+
+    /// The projects a host defines, as far as this phone knows them.
+    fn host_projects(&self, pairing: &str) -> &[Project] {
+        if self.pairing.as_deref() == Some(pairing) {
+            return self.defined();
+        }
+        self.overview
+            .feeds
+            .get(pairing)
+            .map_or(&[], |feed| feed.projects.as_slice())
+    }
+
+    /// What the Home tab's badge counts: the NEEDS YOU band while the overview
+    /// shows it. Elsewhere, the current host's live count and, with All hosts
+    /// selected, what the other included hosts last reported.
+    pub(super) fn home_badge(&self) -> usize {
+        if !self.all_hosts_selected() {
+            return self.current_host_waiting();
+        }
+        if self.screen == Screen::Projects
+            && let Some(built) = &self.overview.built
+            && built.key.query.trim().is_empty()
+        {
+            return match built.rows.first() {
+                Some(Row::NeedsYou(count)) => *count,
+                _ => 0,
+            };
+        }
+        let current = self
+            .pairing
+            .as_deref()
+            .filter(|pairing| self.overview.prefs.includes(pairing))
+            .map_or(0, |_| self.current_host_waiting());
+        self.hosts
+            .iter()
+            .filter(|host| {
+                !host.legacy
+                    && self.pairing.as_deref() != Some(host.pairing.as_str())
+                    && self.overview.prefs.includes(&host.pairing)
+            })
+            .map(|host| {
+                let listed = self.overview.feeds.get(&host.pairing).and_then(|feed| {
+                    let age = match (&feed.task, feed.paused_at) {
+                        (Some(_), _) => Duration::ZERO,
+                        (None, paused) => paused?.elapsed(),
+                    };
+                    Some((feed.sessions.waiting()?, age))
+                });
+                pure::badge_count(self.fleet_approvals(&host.pairing), listed)
+            })
+            .fold(current, |total, count| total + count)
+    }
+
+    fn current_host_waiting(&self) -> usize {
+        self.catalog
+            .approval_count()
+            .max(self.store().map_or(0, |store| store.asks().len()))
     }
 
     /// Home supplies the same launch controls below either list.
@@ -797,9 +891,10 @@ impl Mobile {
             let tools = self.home_tools(entity, window, cx);
             let scene = self.home_scene(entity, window, cx);
             return column()
-                .when(tools.is_some() || scene.is_some(), |header| header.pb_2())
+                .pb_2()
                 .children(scene)
                 .children(tools)
+                .child(self.catalog.search_bar(entity, window, cx))
                 .into_any_element();
         }
         let Some(built) = &self.overview.built else {
@@ -817,6 +912,10 @@ impl Mobile {
             Row::Drafts { host, count, edges } => {
                 self.overview_drafts(&hosts[*host], *count, *edges, entity, window, cx)
             }
+            Row::Search(found) => column()
+                .pb_2()
+                .child(note(pure::search_note(*found).to_owned(), palette))
+                .into_any_element(),
             Row::Empty => column()
                 .pb_2()
                 .child(note(
@@ -993,6 +1092,7 @@ impl Mobile {
             recent.scope.project.display(),
             recent.id
         );
+        let searching = !self.catalog.query.trim().is_empty();
         let badge = catalog::status_badge(row.status);
         let friendly = self.linked_lead_label(recent.parent.as_ref());
         let parent_label = friendly.as_deref().or(row.parent_label.as_deref());
@@ -1005,19 +1105,14 @@ impl Mobile {
                 None => parent,
             })
         } else {
-            row.band.then(|| {
-                let projects: &[Project] = if self.pairing.as_deref() == Some(host.pairing.as_str())
-                {
-                    self.defined()
-                } else {
-                    self.overview
-                        .feeds
-                        .get(&host.pairing)
-                        .map_or(&[] as &[Project], |feed| feed.projects.as_slice())
-                };
+            (row.band || searching).then(|| {
+                let projects = self.host_projects(&host.pairing);
                 let folder = defined::compact_path(&recent.scope.project);
                 let place = defined::owner_name(projects, &recent.scope.project)
                     .map_or(folder.clone(), |name| format!("{name} · {folder}"));
+                if !row.band {
+                    return place;
+                }
                 pure::band_detail(&host.name, row.lead.as_deref(), parent_label, &place)
             })
         };
@@ -1062,13 +1157,7 @@ impl Mobile {
                 cx.notify();
             }))
         });
-        let trailing = match badge {
-            Some((tone, text)) => arcade::status_pill(palette, tone, text, cx).into_any_element(),
-            None => small(pure::age(now_ms() / 1000 - recent.updated_at), palette)
-                .flex_shrink_0()
-                .font_family(cx.theme().mono_font_family.clone())
-                .into_any_element(),
-        };
+        let trailing = catalog::status_or_age(palette, row.status, recent.updated_at, cx);
         let title = div()
             .flex_1()
             .min_w_0()
@@ -1087,7 +1176,7 @@ impl Mobile {
             .min_w_0()
             .child(arcade::cartridge(palette, recent.cartridge(), true))
             .child(title)
-            .child(trailing);
+            .children(trailing);
         let open = div()
             .id(gpui::ElementId::from(gpui::SharedString::from(format!(
                 "all-hosts-open:{thread_key}"
@@ -1163,11 +1252,17 @@ impl Mobile {
         }
         // The scope changes only once that host is current: a failed switch
         // leaves the overview as it was.
-        self.open_paired_host(pairing, fleet::Destination::HostHome, window, cx);
+        let query = self.catalog.query.clone();
+        let destination = if query.trim().is_empty() {
+            fleet::Destination::HostHome
+        } else {
+            fleet::Destination::HostSearch(query)
+        };
+        self.open_paired_host(pairing, destination, window, cx);
     }
 
     /// Approvals waiting on new threads, on one host: Activity's Needs
-    /// approval list there, as Home's "N conversations need you" opens it.
+    /// you list there, as Home's "N conversations need you" opens it.
     fn overview_drafts(
         &self,
         host: &HostInput,
@@ -1195,7 +1290,7 @@ impl Mobile {
             .min_w_0()
             .active(move |style| style.bg(rgb(arcade::pressed_card_bg(palette))))
             .aria_label(format!(
-                "{label} on {}. Open the conversations that need approval.",
+                "{label} on {}. Open the conversations that need you.",
                 host.name
             ))
             .on_click(window.listener_for(entity, move |app, _, window, cx| {
@@ -1276,14 +1371,15 @@ impl Mobile {
         self.open_catalog_row(scope, id, window, cx);
     }
 
-    /// Refresh in the All hosts scope: the current host's projects, and the
-    /// other hosts that could not be read.
+    /// Refresh in either Home scope: the current host's projects and history,
+    /// its live list if that stopped, and in All hosts the other hosts that
+    /// could not be read.
     pub(super) fn refresh_all_hosts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.refresh_projects(window, cx);
+        if self.catalog.disconnected() {
+            self.retry_catalog(window, cx);
+        }
         if self.all_hosts_selected() {
-            if self.catalog.disconnected() {
-                self.retry_catalog(window, cx);
-            }
             self.retry_overview(window, cx);
         }
     }

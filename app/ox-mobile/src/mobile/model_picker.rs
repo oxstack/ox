@@ -371,7 +371,7 @@ pub(super) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
                 .items_center()
                 .gap_2()
                 .child(div().flex_1().min_w_0().child(keyboard_on_tap(
-                    Input::new(&app.model_search),
+                    Input::new(&app.model_search).min_h(px(arcade::TOUCH_TARGET)),
                     app.model_search.read(cx).focus_handle(cx),
                 )))
                 .when(!query.trim().is_empty(), |row| {

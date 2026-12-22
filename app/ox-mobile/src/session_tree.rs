@@ -1999,7 +1999,7 @@ mod tests {
         assert!(!all_rows[0].expanded);
         assert_eq!(all_rows[0].rollup.waiting, 1);
 
-        // Home's "Needs approval" shortcut switches Activity to Filter::NeedsApproval
+        // Home's "Needs you" shortcut switches Activity to Filter::NeedsApproval
         // (filtering = true). The explicit collapse is overridden so the waiting worker
         // is directly reachable under the idle lead anchor, and only the 1 waiting worker
         // counts as a matched pending conversation.

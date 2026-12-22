@@ -84,7 +84,9 @@ static void OXResumeFrames(void *context);
         [[UIScreenEdgePanGestureRecognizer alloc] initWithTarget:self action:@selector(handleEdgeBack:)];
     edgeBack.edges = UIRectEdgeLeft;
     edgeBack.cancelsTouchesInView = NO;
-    [container addGestureRecognizer:edgeBack];
+    // The content stops at the safe area. The swipe starts at the screen edge,
+    // which in landscape lies beside the content, not in it.
+    [self.view addGestureRecognizer:edgeBack];
     _composer = composer;
     [NSLayoutConstraint activateConstraints:@[
         [content.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor],

@@ -1,4 +1,4 @@
-//! Which active sessions the Activity tab draws, and in what order.
+//! Which sessions the Activity screen draws, and in what order.
 //!
 //! The screen keeps the filter chips, the sort choice and the search box as
 //! local state for the current catalog. This module is the pure part of that:
@@ -8,8 +8,9 @@
 //!
 //! The filter reads the host's signed `SessionView::status` and the catalog's
 //! waiting set, the same two facts the web catalog filters on: "Running" is a
-//! live turn that is not waiting on the user, and "Needs approval" is a thread
-//! the host lists in `request_threads`.
+//! live turn that is not waiting on the user, and "Needs you" is a thread the
+//! host lists in `request_threads`. "All" also lists the host's history, which
+//! carries neither fact.
 use ox_desk_core::host_protocol::Scope;
 
 /// The filter chips, in the order the screen draws them.
@@ -28,16 +29,16 @@ impl Filter {
         match self {
             Self::All => "All",
             Self::Running => "Running",
-            Self::NeedsApproval => "Needs approval",
+            Self::NeedsApproval => "Needs you",
         }
     }
 
     /// A name a screen reader can read without seeing the other chips.
     pub(crate) const fn accessibility_label(self) -> &'static str {
         match self {
-            Self::All => "Show all active sessions",
+            Self::All => "Show all sessions",
             Self::Running => "Show running sessions",
-            Self::NeedsApproval => "Show sessions that need approval",
+            Self::NeedsApproval => "Show sessions that need you",
         }
     }
 
@@ -113,7 +114,7 @@ pub(crate) fn order(rows: &mut [Row], sort: Sort) {
     });
 }
 
-/// How many waiting ids the "Needs approval" filter can draw: the catalog
+/// How many waiting ids the "Needs you" filter can draw: the catalog
 /// still lists the row and has not archived it. The filter visits only rows
 /// in the catalog, so a waiting id with no visible row (stale, or from a
 /// scope the host removed) is not counted either. Walks the host's waiting
@@ -132,12 +133,12 @@ pub(crate) fn visible_waiting<'a>(
 /// What the list says when it has no row to draw.
 pub(crate) fn empty_message(filter: Filter, searching: bool) -> &'static str {
     match (filter, searching) {
-        (Filter::All, false) => "No active sessions right now. Start one from Home.",
+        (Filter::All, false) => "No sessions on this host yet. Start one from Home.",
         (Filter::All, true) => "No sessions match this search.",
         (Filter::Running, false) => "No sessions are running right now.",
         (Filter::Running, true) => "No running sessions match this search.",
-        (Filter::NeedsApproval, false) => "No session needs approval right now.",
-        (Filter::NeedsApproval, true) => "No sessions that need approval match this search.",
+        (Filter::NeedsApproval, false) => "Nothing needs you right now.",
+        (Filter::NeedsApproval, true) => "No sessions that need you match this search.",
     }
 }
 
@@ -263,7 +264,7 @@ mod tests {
     fn empty_message_names_an_applied_filter() {
         assert_eq!(
             empty_message(Filter::All, false),
-            "No active sessions right now. Start one from Home."
+            "No sessions on this host yet. Start one from Home."
         );
         assert_eq!(
             empty_message(Filter::All, true),
@@ -279,18 +280,18 @@ mod tests {
         );
         assert_eq!(
             empty_message(Filter::NeedsApproval, false),
-            "No session needs approval right now."
+            "Nothing needs you right now."
         );
         assert_eq!(
             empty_message(Filter::NeedsApproval, true),
-            "No sessions that need approval match this search."
+            "No sessions that need you match this search."
         );
     }
 
     #[test]
     fn chips_have_a_visible_and_a_spoken_name() {
         let visible: Vec<_> = Filter::ALL.iter().map(|filter| filter.label()).collect();
-        assert_eq!(visible, ["All", "Running", "Needs approval"]);
+        assert_eq!(visible, ["All", "Running", "Needs you"]);
         let spoken: Vec<_> = Filter::ALL
             .iter()
             .map(|filter| filter.accessibility_label())
@@ -298,9 +299,9 @@ mod tests {
         assert_eq!(
             spoken,
             [
-                "Show all active sessions",
+                "Show all sessions",
                 "Show running sessions",
-                "Show sessions that need approval",
+                "Show sessions that need you",
             ]
         );
         let visible: Vec<_> = Sort::ALL.iter().map(|sort| sort.label()).collect();

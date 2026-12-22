@@ -216,6 +216,13 @@ pub(crate) const fn keyboard_pixels(hide: bool) -> [u16; 10] {
     ]
 }
 
+/// How much of its own ink a status pill mixes into the card, in percent. A
+/// light card needs less before the label drops under 4.5:1.
+#[allow(dead_code)]
+pub(crate) const fn pill_tint(p: Palette) -> u32 {
+    if p.light { 10 } else { 16 }
+}
+
 /// Pressed touch-down surface for tappable arcade cards.
 #[allow(dead_code)]
 pub(crate) const fn pressed_card_bg(p: Palette) -> u32 {
@@ -837,7 +844,7 @@ mod gpui_impl {
         cx: &App,
     ) -> Div {
         let color = tone.color(p);
-        let fill_color = mix(p.panel, color, 16);
+        let fill_color = mix(p.panel, color, pill_tint(p));
         div()
             .flex()
             .items_center()
@@ -1118,6 +1125,15 @@ mod gpui_impl {
             .border_color(rgb(p.accent_dim))
     }
 
+    /// The same key while it cannot be pressed: the bevel keeps its height, so
+    /// nothing moves, and loses its light.
+    pub(crate) fn disabled_keycap(button: Button, p: Palette) -> Button {
+        button
+            .h(px(PRIMARY_HEIGHT))
+            .border_b(px(KEYCAP_BEVEL))
+            .border_color(rgb(p.line))
+    }
+
     /// Recessed monospace well for shell commands, paths, and tool output.
     pub(crate) fn mono_well(p: Palette, cx: &App) -> Div {
         div()
@@ -1150,9 +1166,10 @@ mod gpui_impl {
 #[cfg(any(target_os = "ios", target_os = "android"))]
 #[allow(unused_imports)]
 pub(crate) use gpui_impl::{
-    apply_font_size, apply_theme, banner, banner_dismiss, card, cartridge, error_banner_dismiss,
-    eyebrow, flame, key_glyph, keyboard_glyph, marquee, mono_well, ox, primary_keycap,
-    refresh_motion, section_rule, selectable_card, status_pill, tab_icon, tappable_card,
+    apply_font_size, apply_theme, banner, banner_dismiss, card, cartridge, disabled_keycap,
+    error_banner_dismiss, eyebrow, flame, key_glyph, keyboard_glyph, marquee, mono_well, ox,
+    primary_keycap, refresh_motion, section_rule, selectable_card, status_pill, tab_icon,
+    tappable_card,
 };
 
 #[cfg(test)]
@@ -1210,6 +1227,10 @@ mod tests {
                 ("success", p.success),
                 ("error", p.error),
             ] {
+                assert!(
+                    contrast(token, mix(p.panel, token, pill_tint(p))) >= 4.5,
+                    "{mode} {name} on its own pill"
+                );
                 assert!(
                     contrast(token, p.bg) >= 4.5,
                     "{mode} {name}/bg contrast: {}",

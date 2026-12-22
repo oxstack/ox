@@ -875,7 +875,7 @@ impl Mobile {
             card = card
                 .child(div().text_sm().text_color(rgb(palette.fg)).child(label))
                 .child(keyboard_on_tap(
-                    Input::new(input),
+                    Input::new(input).min_h(px(arcade::TOUCH_TARGET)),
                     input.read(cx).focus_handle(cx),
                 ))
                 .child(
