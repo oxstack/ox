@@ -8,8 +8,16 @@
 //! - **Zero assets / zero heap per frame:** Rendering emits logical rectangles
 //!   on a `40×24` pixel grid using semantic `Ink` roles mapped directly to the
 //!   active OX Arcade or Omarchy palette.
+//! - **Nothing starts without the player:** A game opens on its first frame and
+//!   waits for a move.
 //! - **Auto-pause & keep score:** Turns finishing or asking for approval pause
 //!   the active game cleanly without losing board state or score.
+
+mod stash;
+mod turn;
+
+pub use stash::Stash;
+pub use turn::{TurnStatus, TurnView, TurnWatch};
 
 /// Logical pixel playfield dimensions (`40×24` cells).
 pub const BOARD_W: i32 = 40;
@@ -92,7 +100,7 @@ impl CartridgeGame {
             Self::Breakout => "Slide or tap ◀ ▶",
             Self::Pong => "Slide or tap ▲ ▼",
             Self::OxJump => "Tap anywhere to jump",
-            Self::Snake => "Use D-pad to steer",
+            Self::Snake => "Swipe or use the arrows",
             Self::Invaders => "Slide ◀ ▶ · auto-fire",
         }
     }
@@ -146,6 +154,15 @@ impl BestScores {
         }
     }
 
+    /// The higher score of each game, for when another window saved in between.
+    pub fn merge(self, other: Self) -> Self {
+        let mut merged = self;
+        for (slot, score) in merged.scores.iter_mut().zip(other.scores) {
+            *slot = (*slot).max(score);
+        }
+        merged
+    }
+
     /// Compact CSV encoding (e.g. `"42,5,180,14,95"`), guaranteed <= 29 bytes
     /// when scores are clamped to `0..=9999` so it fits in iOS's 32-byte preference buffer.
     pub fn encode(self) -> String {
@@ -170,8 +187,11 @@ impl BestScores {
 /// Why a game is currently paused (board state and score remain intact).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PauseReason {
+    /// Just opened: any move starts the game.
+    Ready,
     Manual,
     NeedsApproval,
+    TurnEnded,
     TurnDone,
     TurnFailed,
     Background,
@@ -180,12 +200,21 @@ pub enum PauseReason {
 impl PauseReason {
     pub const fn banner_label(self) -> &'static str {
         match self {
-            Self::Manual => "PAUSED · SCORE SAVED",
+            Self::Ready => "READY · PRESS START",
+            Self::Manual | Self::Background => "PAUSED",
             Self::NeedsApproval => "NEEDS YOU · GAME PAUSED",
-            Self::TurnDone => "TURN DONE · HIGH SCORE",
-            Self::TurnFailed => "TURN ENDED · GAME PAUSED",
-            Self::Background => "PAUSED · SCORE SAVED",
+            Self::TurnEnded => "TURN ENDED · GAME PAUSED",
+            Self::TurnDone => "TURN DONE · GAME PAUSED",
+            Self::TurnFailed => "TURN FAILED · GAME PAUSED",
         }
+    }
+
+    /// The agent paused the game, not the player.
+    pub const fn is_interruption(self) -> bool {
+        matches!(
+            self,
+            Self::NeedsApproval | Self::TurnEnded | Self::TurnDone | Self::TurnFailed
+        )
     }
 }
 
@@ -994,7 +1023,7 @@ impl SnakeState {
         }
     }
 
-    fn draw(&self, emit: &mut impl FnMut(i32, i32, i32, i32, Ink)) {
+    fn draw(&self, golden: bool, emit: &mut impl FnMut(i32, i32, i32, i32, Ink)) {
         // Crisp 1-cell border around the 38×22 arena.
         emit(0, 0, BOARD_W, 1, Ink::Line);
         emit(0, BOARD_H - 1, BOARD_W, 1, Ink::Line);
@@ -1025,12 +1054,22 @@ impl SnakeState {
             let (x, y) = self.body[idx];
             let ink = if i == 0 {
                 Ink::Fg
+            } else if golden {
+                Ink::Warning
             } else if i % 2 == 0 {
                 Ink::Success
             } else {
                 Ink::Accent
             };
             emit(1 + i32::from(x) * 2, 1 + i32::from(y) * 2, 2, 2, ink);
+        }
+        if golden {
+            // The head grows a pair of horns, clear of the wall it may be running along.
+            let (x, y) = self.body[usize::from(self.head)];
+            let (x, y) = (1 + i32::from(x) * 2, i32::from(y) * 2);
+            for horn in [x - 1, x + 2] {
+                emit(horn, y.max(1), 1, 1, Ink::Warning);
+            }
         }
     }
 }
@@ -1335,9 +1374,30 @@ pub struct PocketGame {
     score: u16,
     game_over: bool,
     paused: Option<PauseReason>,
+    /// The best score when the first move was made. None until then.
+    to_beat: Option<u16>,
+    beaten: bool,
     new_best_flash: u8,
+    /// How much of `CHEAT` has been entered on this pause.
+    cheat: u8,
+    golden: bool,
     seed: u32,
 }
+
+/// Entered in a paused Snake game, it turns the snake into a golden ox. Looks only.
+const CHEAT: [GameInput; 8] = [
+    GameInput::Up,
+    GameInput::Up,
+    GameInput::Down,
+    GameInput::Down,
+    GameInput::Left,
+    GameInput::Right,
+    GameInput::Left,
+    GameInput::Right,
+];
+
+/// Ticks the NEW BEST badge plays for.
+const NEW_BEST_TICKS: u8 = 20;
 
 impl PocketGame {
     pub fn new(kind: CartridgeGame, seed: u32) -> Self {
@@ -1352,8 +1412,12 @@ impl PocketGame {
             engine,
             score: 0,
             game_over: false,
-            paused: None,
+            paused: Some(PauseReason::Ready),
+            to_beat: None,
+            beaten: false,
             new_best_flash: 0,
+            cheat: 0,
+            golden: false,
             seed,
         }
     }
@@ -1384,13 +1448,45 @@ impl PocketGame {
         !self.game_over && self.paused.is_none()
     }
 
+    /// The run beat an earlier best a moment ago, or beat it and is over.
     pub const fn new_best_active(&self) -> bool {
-        self.new_best_flash > 0
+        self.new_best_flash > 0 || (self.beaten && self.game_over)
+    }
+
+    /// Frame of the badge for a new best: it plays while the game ticks and then holds still.
+    pub const fn new_best_frame(&self) -> u8 {
+        NEW_BEST_TICKS - self.new_best_flash
+    }
+
+    /// The cheat code was entered.
+    pub const fn is_golden(&self) -> bool {
+        self.golden
+    }
+
+    /// Whether a touch on the board plays, so a drag there should not scroll.
+    pub fn takes_touch(&self) -> bool {
+        self.is_running() || self.is_ready() || self.takes_cheat()
+    }
+
+    /// Opened and waiting for the first move.
+    pub fn is_ready(&self) -> bool {
+        !self.game_over && self.paused == Some(PauseReason::Ready)
+    }
+
+    fn takes_cheat(&self) -> bool {
+        !self.game_over
+            && !self.golden
+            && self.kind().uses_dpad()
+            && matches!(
+                self.paused,
+                Some(PauseReason::Manual | PauseReason::Background)
+            )
     }
 
     pub fn pause(&mut self, reason: PauseReason) {
         if !self.game_over {
             self.paused = Some(reason);
+            self.cheat = 0;
         }
     }
 
@@ -1404,14 +1500,17 @@ impl PocketGame {
         } else if self.paused.is_some() {
             self.paused = None;
         } else {
-            self.paused = Some(PauseReason::Manual);
+            self.pause(PauseReason::Manual);
         }
     }
 
+    /// Play again at once: the player knows the game by now.
     pub fn restart(&mut self) {
-        let kind = self.kind();
-        let next_seed = self.seed.wrapping_add(1);
-        *self = Self::new(kind, next_seed);
+        *self = Self {
+            paused: None,
+            golden: self.golden,
+            ..Self::new(self.kind(), self.seed.wrapping_add(1))
+        };
     }
 
     pub fn switch(&mut self, kind: CartridgeGame) {
@@ -1427,9 +1526,16 @@ impl PocketGame {
             }
             return;
         }
+        if self.takes_cheat() && input != GameInput::Action {
+            self.enter_cheat(input);
+            return;
+        }
         if self.paused == Some(PauseReason::Manual) && matches!(input, GameInput::Action) {
             self.paused = None;
             return;
+        }
+        if self.is_ready() {
+            self.paused = None;
         }
         if self.paused.is_some() {
             return;
@@ -1451,8 +1557,40 @@ impl PocketGame {
         }
     }
 
+    fn enter_cheat(&mut self, input: GameInput) {
+        if input == CHEAT[usize::from(self.cheat)] {
+            self.cheat += 1;
+        } else if !(input == GameInput::Up && self.cheat == 2) {
+            // A third Up still leaves two Ups to go on from.
+            self.cheat = u8::from(input == CHEAT[0]);
+        }
+        if usize::from(self.cheat) == CHEAT.len() {
+            self.cheat = 0;
+            self.golden = true;
+        }
+    }
+
+    /// A touch drag across the board, in points. Returns true once it was long enough to
+    /// steer, so the caller measures the next turn from there.
+    pub fn swipe(&mut self, dx: f32, dy: f32) -> bool {
+        const TURN: f32 = 18.;
+        if dx.abs().max(dy.abs()) < TURN {
+            return false;
+        }
+        self.input(match (dx.abs() >= dy.abs(), dx < 0., dy < 0.) {
+            (true, true, _) => GameInput::Left,
+            (true, false, _) => GameInput::Right,
+            (false, _, true) => GameInput::Up,
+            (false, _, false) => GameInput::Down,
+        });
+        true
+    }
+
     /// Map a normalized pointer position (`0.0..=1.0` along X and Y inside the playfield).
     pub fn pointer(&mut self, x_ratio: f32, y_ratio: f32, tap: bool) {
+        if tap && self.is_ready() {
+            self.paused = None;
+        }
         if self.game_over || self.paused.is_some() {
             return;
         }
@@ -1493,7 +1631,7 @@ impl PocketGame {
             return fb;
         }
         let kind = self.kind();
-        let prev_best = best.get(kind);
+        let to_beat = *self.to_beat.get_or_insert(best.get(kind));
         match &mut self.engine {
             Engine::Breakout(s) => s.tick(&mut self.score, &mut self.game_over, &mut fb),
             Engine::Pong(s) => s.tick(&mut self.score, &mut self.game_over, &mut fb),
@@ -1501,8 +1639,9 @@ impl PocketGame {
             Engine::Snake(s) => s.tick(&mut self.score, &mut self.game_over, &mut fb),
             Engine::Invaders(s) => s.tick(&mut self.score, &mut self.game_over, &mut fb),
         }
-        if best.record(kind, self.score) && prev_best > 0 && self.new_best_flash == 0 {
-            self.new_best_flash = 20;
+        if best.record(kind, self.score) && to_beat > 0 && !self.beaten {
+            self.beaten = true;
+            self.new_best_flash = NEW_BEST_TICKS;
             fb.new_best = true;
             fb.milestone = true;
         }
@@ -1515,7 +1654,7 @@ impl PocketGame {
             Engine::Breakout(s) => s.draw(emit),
             Engine::Pong(s) => s.draw(emit),
             Engine::OxJump(s) => s.draw(self.score, emit),
-            Engine::Snake(s) => s.draw(emit),
+            Engine::Snake(s) => s.draw(self.golden, emit),
             Engine::Invaders(s) => s.draw(emit),
         }
     }
@@ -1534,6 +1673,13 @@ pub const fn cartridge_for_thinking_variant(variant: u8) -> CartridgeGame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A game past its first move.
+    fn playing(kind: CartridgeGame, seed: u32) -> PocketGame {
+        let mut game = PocketGame::new(kind, seed);
+        game.resume();
+        game
+    }
 
     #[test]
     fn pocket_game_stays_under_256_bytes_on_the_stack() {
@@ -1566,7 +1712,7 @@ mod tests {
     #[test]
     fn every_cartridge_draws_within_board_bounds_and_ticks_cleanly() {
         for kind in CartridgeGame::ALL {
-            let mut game = PocketGame::new(kind, 42);
+            let mut game = playing(kind, 42);
             let mut best = BestScores::default();
             for step in 0..80 {
                 if step % 7 == 0 {
@@ -1590,7 +1736,7 @@ mod tests {
 
     #[test]
     fn auto_pause_freezes_simulation_and_preserves_score() {
-        let mut game = PocketGame::new(CartridgeGame::OxJump, 7);
+        let mut game = playing(CartridgeGame::OxJump, 7);
         let mut best = BestScores::default();
         for _ in 0..16 {
             game.tick(&mut best);
@@ -1618,7 +1764,7 @@ mod tests {
 
     #[test]
     fn snake_prevents_instant_180_degree_reversal() {
-        let mut game = PocketGame::new(CartridgeGame::Snake, 1);
+        let mut game = playing(CartridgeGame::Snake, 1);
         let mut best = BestScores::default();
         game.input(GameInput::Left); // moving Right initially
         game.tick(&mut best);
@@ -1631,5 +1777,105 @@ mod tests {
         assert_eq!(cartridge_for_thinking_variant(4), CartridgeGame::Breakout);
         assert_eq!(cartridge_for_thinking_variant(5), CartridgeGame::Snake);
         assert_eq!(cartridge_for_thinking_variant(0), CartridgeGame::OxJump);
+    }
+
+    #[test]
+    fn a_new_game_waits_for_the_first_move_and_play_again_does_not() {
+        let mut best = BestScores::default();
+        for kind in CartridgeGame::ALL {
+            let mut game = PocketGame::new(kind, 3);
+            let opening = game;
+            for _ in 0..200 {
+                game.tick(&mut best);
+            }
+            // Moving the mouse across the board is not a start.
+            game.pointer(0.9, 0.9, false);
+            assert_eq!(game, opening, "{kind:?} started by itself");
+            game.pointer(0.9, 0.5, true);
+            assert!(game.is_running(), "{kind:?} ignored a tap");
+
+            for input in [GameInput::Left, GameInput::Up, GameInput::Action] {
+                let mut game = PocketGame::new(kind, 3);
+                game.input(input);
+                assert!(game.is_running(), "{kind:?} ignored {input:?}");
+            }
+            game.restart();
+            assert!(game.is_running());
+            game.switch(kind);
+            assert_eq!(game.pause_reason(), Some(PauseReason::Ready));
+        }
+    }
+
+    #[test]
+    fn a_new_best_needs_an_earlier_one_and_is_announced_once() {
+        let announced = |mut best: BestScores| {
+            let mut game = playing(CartridgeGame::OxJump, 7);
+            let mut count = 0;
+            for _ in 0..4_000 {
+                if game.tick(&mut best).new_best {
+                    count += 1;
+                }
+                game.input(GameInput::Up);
+                if game.is_game_over() {
+                    break;
+                }
+            }
+            assert!(game.is_game_over() && game.score() > 3);
+            (count, game.new_best_active())
+        };
+        assert_eq!(announced(BestScores::default()), (0, false));
+        let mut earlier = BestScores::default();
+        earlier.record(CartridgeGame::OxJump, 2);
+        assert_eq!(announced(earlier), (1, true));
+    }
+
+    #[test]
+    fn swipes_steer_the_snake_and_a_short_one_does_nothing() {
+        let mut game = PocketGame::new(CartridgeGame::Snake, 1);
+        assert!(!game.swipe(4., -9.));
+        assert!(!game.is_running());
+        assert!(game.swipe(3., -30.));
+        assert!(game.is_running());
+        let Engine::Snake(snake) = game.engine else {
+            unreachable!()
+        };
+        assert_eq!(snake.next_dir, Dir::Up);
+    }
+
+    #[test]
+    fn the_cheat_code_works_only_in_a_paused_snake_game_and_changes_looks_only() {
+        let enter = |game: &mut PocketGame| {
+            for input in CHEAT {
+                game.input(input);
+            }
+        };
+        let mut snake = playing(CartridgeGame::Snake, 5);
+        snake.pause(PauseReason::Manual);
+        snake.input(GameInput::Up);
+        let before = snake;
+        enter(&mut snake);
+        assert!(snake.is_golden() && !snake.is_running());
+        assert_eq!((snake.engine, snake.score()), (before.engine, 0));
+        snake.restart();
+        assert!(snake.is_golden(), "Play again keeps the gold");
+        snake.draw(&mut |x, y, w, h, _| {
+            assert!(x >= 0 && y >= 0 && x + w <= BOARD_W && y + h <= BOARD_H);
+        });
+
+        let mut pong = playing(CartridgeGame::Pong, 5);
+        pong.pause(PauseReason::Manual);
+        enter(&mut pong);
+        assert!(!pong.is_golden());
+        let mut asked = playing(CartridgeGame::Snake, 5);
+        asked.pause(PauseReason::NeedsApproval);
+        enter(&mut asked);
+        assert!(!asked.is_golden());
+    }
+
+    #[test]
+    fn merged_best_scores_keep_the_higher_of_each_game() {
+        let ours = BestScores::parse("9,0,30,4,1");
+        let theirs = BestScores::parse("2,7,31,4,0");
+        assert_eq!(ours.merge(theirs), BestScores::parse("9,7,31,4,1"));
     }
 }
