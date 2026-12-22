@@ -83,17 +83,72 @@ pub fn moon_phase(unix_secs: f64) -> f32 {
     (age / SYNODIC) as f32
 }
 
+/// Today where the user is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LocalDay {
+    /// 1 to 12.
+    pub month: u8,
+    /// 1 to 31.
+    pub day: u8,
+    /// 1 to 366.
+    pub of_year: u16,
+}
+
+impl LocalDay {
+    pub fn now() -> Self {
+        let unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        #[cfg(unix)]
+        if let Some(tm) = local_time(unix) {
+            return Self {
+                month: (tm.tm_mon + 1) as u8,
+                day: tm.tm_mday as u8,
+                of_year: (tm.tm_yday + 1) as u16,
+            };
+        }
+        Self::from_unix_days(unix.div_euclid(86_400))
+    }
+
+    /// The Gregorian date of a day counted from 1970-01-01.
+    pub fn from_unix_days(days: i64) -> Self {
+        // Count years from March, so a leap day is the last day of its year.
+        let era_day = (days + 719_468).rem_euclid(146_097);
+        let year = (era_day - era_day / 1_460 + era_day / 36_524 - era_day / 146_096) / 365;
+        let from_march = era_day - (365 * year + year / 4 - year / 100);
+        let index = (5 * from_march + 2) / 153;
+        let month = if index < 10 { index + 3 } else { index - 9 };
+        // A year from March holds the leap day of the calendar year it ends in.
+        let leap = year % 4 == 0 && (year % 100 != 0 || year == 0);
+        let of_year = if from_march >= 306 {
+            from_march - 305
+        } else {
+            from_march + 60 + i64::from(leap)
+        };
+        Self {
+            month: month as u8,
+            day: (from_march - (153 * index + 2) / 5 + 1) as u8,
+            of_year: of_year as u16,
+        }
+    }
+}
+
 #[cfg(unix)]
-fn local_minutes_now(unix_secs: i64) -> f64 {
+fn local_time(unix_secs: i64) -> Option<libc::tm> {
     let time = unix_secs as libc::time_t;
     let mut tm = std::mem::MaybeUninit::<libc::tm>::zeroed();
-    // SAFETY: `localtime_r` initializes `tm` on success; we fall back to UTC minutes otherwise.
+    // SAFETY: both pointers are valid for the call, and `localtime_r` initializes `tm` when it
+    // returns a non-null pointer.
     let ptr = unsafe { libc::localtime_r(&time, tm.as_mut_ptr()) };
-    if ptr.is_null() {
-        return ((unix_secs.rem_euclid(86_400)) / 60) as f64;
-    }
-    let tm = unsafe { tm.assume_init() };
-    f64::from(tm.tm_hour * 60 + tm.tm_min)
+    (!ptr.is_null()).then(|| unsafe { tm.assume_init() })
+}
+
+#[cfg(unix)]
+fn local_minutes_now(unix_secs: i64) -> f64 {
+    local_time(unix_secs).map_or_else(
+        || ((unix_secs.rem_euclid(86_400)) / 60) as f64,
+        |tm| f64::from(tm.tm_hour * 60 + tm.tm_min),
+    )
 }
 
 #[cfg(not(unix))]
@@ -123,5 +178,29 @@ mod tests {
         // 2000-01-21 04:40 UTC was a full moon.
         let unix = 948_429_600.0;
         assert!((moon_phase(unix) - 0.5).abs() < 0.03);
+    }
+
+    #[test]
+    fn a_day_count_gives_the_calendar_date_and_the_day_of_the_year() {
+        let day = |month, day, of_year| LocalDay {
+            month,
+            day,
+            of_year,
+        };
+        for (days, expected) in [
+            (0, day(1, 1, 1)),
+            (-1, day(12, 31, 365)),
+            // 2000 is a leap year and 2100 is not.
+            (11_016, day(2, 29, 60)),
+            (11_017, day(3, 1, 61)),
+            (47_540, day(2, 28, 59)),
+            (47_541, day(3, 1, 60)),
+            // Day 256 falls on 13 September, or on the 12th in a leap year.
+            (20_709, day(9, 13, 256)),
+            (21_439, day(9, 12, 256)),
+            (20_818, day(12, 31, 365)),
+        ] {
+            assert_eq!(LocalDay::from_unix_days(days), expected, "{days}");
+        }
     }
 }

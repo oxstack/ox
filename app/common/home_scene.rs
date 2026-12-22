@@ -7,8 +7,8 @@ use gpui::{
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use ox_desk_core::{
-    home_scene::{self, HEIGHT, Hunt, Ink, WIDTH},
-    sky_clock::{ClockSky, SkyPhase},
+    home_scene::{self, Fleet, HEIGHT, Hunt, Ink, View, WIDTH},
+    sky_clock::SkyPhase,
 };
 
 // Keep highlights and shadows in the right order in both appearances.
@@ -68,19 +68,20 @@ pub(crate) fn mascot(p: Palette, hunt: Hunt) -> impl IntoElement {
 pub(crate) fn postcard(
     p: Palette,
     hunt: Hunt,
+    fleet: Fleet,
     on_tap: impl Fn(usize, &mut Window, &mut App) + 'static + Clone,
 ) -> Div {
     let scene = canvas(
         |_, _, _| (),
         move |b, _, window, _| {
-            let phase = ClockSky::now().phase;
+            let view = View::now(hunt, fleet);
             let (shadow, light, gold) = tones(p);
             let blue = if p.light {
                 mix(p.accent, light, 42)
             } else {
                 p.accent
             };
-            let (sky, horizon) = match phase {
+            let (sky, horizon) = match view.sky.phase {
                 SkyPhase::Night => (shadow, mix(shadow, blue, 42)),
                 SkyPhase::Day => (mix(shadow, blue, 78), blue),
                 SkyPhase::Dawn | SkyPhase::Dusk => (mix(shadow, blue, 60), gold),
@@ -91,7 +92,7 @@ pub(crate) fn postcard(
             let screen = mix(shadow, light, 10);
             let dx = f32::from(b.size.width) / WIDTH as f32;
             let dy = f32::from(b.size.height) / HEIGHT as f32;
-            home_scene::paint(phase, hunt, |x, y, w, h, ink| {
+            home_scene::paint(view, |x, y, w, h, ink| {
                 let color = match ink {
                     Ink::Sky => sky,
                     Ink::Horizon => horizon,
