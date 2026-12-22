@@ -809,7 +809,10 @@ impl Terminal {
                 self.notice(notice, window, cx);
                 !bell_only
             }
-            Event::Sessions { .. } | Event::Closed { .. } | Event::Unknown(_) => false,
+            Event::Sessions { .. }
+            | Event::Closed { .. }
+            | Event::Login { .. }
+            | Event::Unknown(_) => false,
         }
     }
 

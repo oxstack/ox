@@ -53,17 +53,38 @@ fn reported_ids(reply: serde_json::Value) -> Option<Vec<String>> {
     .then_some(ids)
 }
 
+/// Positions of the reported IDs that contain every word of the filter.
+fn matching(ids: &[String], filter: &str) -> Vec<usize> {
+    let filter = filter.to_lowercase();
+    let words: Vec<_> = filter.split_whitespace().collect();
+    ids.iter()
+        .enumerate()
+        .filter(|(_, id)| {
+            let id = id.to_lowercase();
+            words.iter().all(|word| id.contains(word))
+        })
+        .map(|(index, _)| index)
+        .collect()
+}
+
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod native {
-    use super::{Target, reported_ids};
+    use super::{Target, matching, reported_ids};
     use crate::arcade::{self, Palette};
+    use crate::keyboard_on_tap;
+    use crate::mobile::keyboard;
     use crate::mobile::scroll_rows::mobile_list;
     use crate::providers::{ProviderView, Providers, button, column};
     use gpui::{
-        AnyElement, App, AppContext as _, Context, Entity, IntoElement as _, ListAlignment,
-        ListState, ParentElement as _, Styled as _, Task, WeakEntity, Window, div, px, rgb,
+        AnyElement, App, AppContext as _, Context, Entity, Focusable as _, IntoElement as _,
+        ListAlignment, ListState, ParentElement as _, StatefulInteractiveElement as _, Styled as _,
+        Subscription, Task, WeakEntity, Window, div, prelude::FluentBuilder as _, px, rgb,
     };
-    use gpui_component::{ActiveTheme as _, Disableable as _, button::Button};
+    use gpui_component::{
+        ActiveTheme as _, Disableable as _,
+        button::Button,
+        input::{Input, InputEvent, InputState},
+    };
     use ox_host_web::client::{self, PairedClient};
     use std::io;
 
@@ -80,6 +101,10 @@ mod native {
         list: ListState,
         request: Option<Task<()>>,
         result: Option<ResultView>,
+        filter: Entity<InputState>,
+        /// Positions in the reported IDs that the filter leaves on the list.
+        shown: Vec<usize>,
+        _filter_events: Subscription,
     }
 
     impl Providers {
@@ -115,14 +140,8 @@ mod native {
                         let owner = cx.weak_entity();
                         let client = view.client.clone();
                         let target = target.clone();
-                        view.catalog = Some(cx.new(|_| Screen {
-                            owner,
-                            client,
-                            target,
-                            list: ListState::new(1, ListAlignment::Top, px(350.)),
-                            request: None,
-                            result: None,
-                        }));
+                        view.catalog =
+                            Some(cx.new(|cx| Screen::new(owner, client, target, window, cx)));
                         window.blur(cx);
                         cx.notify();
                     })),
@@ -131,6 +150,42 @@ mod native {
     }
 
     impl Screen {
+        fn new(
+            owner: WeakEntity<Providers>,
+            client: PairedClient,
+            target: Target,
+            window: &mut Window,
+            cx: &mut Context<Self>,
+        ) -> Self {
+            let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter models"));
+            let filter_events = cx.subscribe_in(&filter, window, |view, _, event, window, cx| {
+                keyboard(event, window, cx);
+                if matches!(event, InputEvent::Change) {
+                    view.show_matches(cx);
+                }
+                cx.notify();
+            });
+            Self {
+                owner,
+                client,
+                target,
+                list: ListState::new(1, ListAlignment::Top, px(350.)),
+                request: None,
+                result: None,
+                filter,
+                shown: Vec::new(),
+                _filter_events: filter_events,
+            }
+        }
+
+        fn show_matches(&mut self, cx: &Context<Self>) {
+            self.shown = match &self.result {
+                Some(ResultView::Ids(ids)) => matching(ids, &self.filter.read(cx).value()),
+                _ => Vec::new(),
+            };
+            self.list.reset(1 + self.shown.len());
+        }
+
         fn is_current(&self, cx: &Context<Self>) -> bool {
             self.owner.upgrade().is_some_and(|owner| {
                 let owner = owner.read(cx);
@@ -154,7 +209,7 @@ mod native {
                 return;
             }
             self.result = None;
-            self.list.reset(1);
+            self.show_matches(cx);
             let request = self.target.request();
             let client = self.client.clone();
             let lookup = cx.background_spawn(async move {
@@ -170,17 +225,13 @@ mod native {
                     if !this.is_current(cx) {
                         return;
                     }
-                    let (result, count) = match result {
-                        Ok(ids) if ids.is_empty() => (ResultView::Empty, 0),
-                        Ok(ids) => {
-                            let count = ids.len();
-                            (ResultView::Ids(ids), count)
-                        }
-                        Err(_) => (ResultView::Failed, 0),
-                    };
                     this.request = None;
-                    this.result = Some(result);
-                    this.list.reset(1 + count);
+                    this.result = Some(match result {
+                        Ok(ids) if ids.is_empty() => ResultView::Empty,
+                        Ok(ids) => ResultView::Ids(ids),
+                        Err(_) => ResultView::Failed,
+                    });
+                    this.show_matches(cx);
                     cx.notify();
                 });
             }));
@@ -190,9 +241,12 @@ mod native {
         fn row(&self, index: usize, screen: &Entity<Self>, cx: &App) -> AnyElement {
             if index > 0 {
                 if let Some(ResultView::Ids(ids)) = &self.result
-                    && let Some(id) = ids.get(index - 1)
+                    && let Some(id) = self
+                        .shown
+                        .get(index - 1)
+                        .and_then(|&position| ids.get(position))
                 {
-                    return wrapped(id.clone(), cx).py_1().into_any_element();
+                    return self.model_row(index, id, cx);
                 }
                 return div().into_any_element();
             }
@@ -203,7 +257,14 @@ mod native {
             let failed = matches!(self.result, Some(ResultView::Failed));
             let status = match &self.result {
                 Some(ResultView::Empty) => Some("No models reported.".to_owned()),
-                Some(ResultView::Ids(ids)) => Some(format!("Model IDs reported: {}", ids.len())),
+                Some(ResultView::Ids(ids)) if self.shown.is_empty() => {
+                    Some(format!("No match in {} reported models.", ids.len()))
+                }
+                Some(ResultView::Ids(ids)) => Some(format!(
+                    "{} of {} reported models. Tap one to add it to this provider.",
+                    self.shown.len(),
+                    ids.len()
+                )),
                 Some(ResultView::Failed) => Some(
                     "Could not discover models. Check the connection or refresh Providers before trying again."
                         .to_owned(),
@@ -265,6 +326,49 @@ mod native {
         }
     }
 
+    impl Screen {
+        fn model_row(&self, index: usize, id: &str, cx: &App) -> AnyElement {
+            let palette = Palette::get(cx);
+            let saved = self
+                .owner
+                .upgrade()
+                .is_some_and(|owner| owner.read(cx).has_static_model(&self.target.id, id));
+            let (owner, target, model) = (self.owner.clone(), self.target.clone(), id.to_owned());
+            div()
+                .pb_2()
+                .child(
+                    arcade::tappable_card(("reported-model", index), palette, false)
+                        .on_click(move |_, window, cx| {
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                            let _ = owner.update(cx, |view, cx| {
+                                view.open_reported_model(
+                                    &target.id,
+                                    &target.revision,
+                                    &model,
+                                    window,
+                                    cx,
+                                );
+                            });
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(wrapped(id.to_owned(), cx).flex_1())
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_sm()
+                                        .text_color(rgb(palette.accent))
+                                        .child(if saved { "Edit" } else { "Add" }),
+                                ),
+                        ),
+                )
+                .into_any_element()
+        }
+    }
+
     fn wrapped(text: String, cx: &App) -> gpui::Div {
         div()
             .w_full()
@@ -297,6 +401,12 @@ mod native {
                                 .on_click(cx.listener(|view, _, _, cx| view.back(cx))),
                         ),
                 )
+                .when(matches!(self.result, Some(ResultView::Ids(_))), |view| {
+                    view.child(keyboard_on_tap(
+                        Input::new(&self.filter),
+                        self.filter.read(cx).focus_handle(cx),
+                    ))
+                })
                 .child(mobile_list(self.list.clone(), move |index, _, cx| {
                     screen.upgrade().map_or_else(
                         || div().into_any_element(),
@@ -342,6 +452,15 @@ mod tests {
             let endpoints = BTreeMap::from([("saved".to_owned(), malformed.to_owned())]);
             assert!(Target::new("saved", "r1", &endpoints).is_none());
         }
+    }
+
+    #[test]
+    fn the_filter_keeps_ids_with_every_word_in_any_case() {
+        let ids = ["openai/GPT-5", "openai/gpt-5-mini", "qwen/qwen3-coder"].map(str::to_owned);
+        assert_eq!(matching(&ids, " "), [0, 1, 2]);
+        assert_eq!(matching(&ids, "gpt"), [0, 1]);
+        assert_eq!(matching(&ids, "mini OPENAI"), [1]);
+        assert!(matching(&ids, "claude").is_empty());
     }
 
     #[test]

@@ -153,14 +153,25 @@ enum History {
 
 /// Where the phone goes once the host has saved an edit.
 enum After {
-    /// Stay, with the open project's forms showing what the host saved.
-    Stay,
+    /// Stay, with the saved part of the open project's forms showing what the
+    /// host has now. The other parts keep what was typed.
+    Stay(Saved),
     /// Back to Home with a short notice.
     Home(String),
     /// Open the project the host created.
     Created,
     /// Show what the repair did, then read the list again.
     Repaired,
+}
+
+/// The form of the open project an edit saved.
+#[derive(Clone, Copy)]
+enum Saved {
+    Name,
+    Repository,
+    WorkerRules,
+    /// A choice that saves as it is tapped and has no form.
+    Choice,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -222,6 +233,8 @@ pub(super) struct ProjectsUi {
     /// Why the last removal failed; kept until the next removal, so the reload
     /// that follows a failure does not wipe the explanation.
     worktree_action_error: Option<String>,
+    /// The worktree just made here, offered as the place for a new thread.
+    worktree_created: Option<PathBuf>,
     confirming_worktree: Option<PathBuf>,
     /// When the host last answered with the Home on screen, while that saved
     /// copy is shown in place of the host's own replies.
@@ -624,6 +637,7 @@ impl Mobile {
         self.projects_ui.worktrees_for = None;
         self.projects_ui.worktree_error = None;
         self.projects_ui.worktree_action_error = None;
+        self.projects_ui.worktree_created = None;
         self.projects_ui.confirming_worktree = None;
         self.projects_ui.open = Some(id);
         self.projects_ui.rules_picker = None;
@@ -700,6 +714,7 @@ impl Mobile {
         let name = defined::normalize_worktree_name(&raw);
         self.projects_ui.confirming_worktree = None;
         self.projects_ui.worktree_action_error = None;
+        self.projects_ui.worktree_created = None;
         self.busy = true;
         window.blur(cx);
         let task = cx.background_spawn(async move { remote::new_worktree(client, source, name) });
@@ -708,7 +723,8 @@ impl Mobile {
             let _ = this.update_in(cx, |app, window, cx| {
                 app.busy = false;
                 match result {
-                    Ok(_) => {
+                    Ok(path) => {
+                        app.projects_ui.worktree_created = Some(path);
                         if let Some(field) = app.projects_ui.worktree_name.as_ref() {
                             field.set(String::new(), window, cx);
                         }
@@ -743,6 +759,7 @@ impl Mobile {
         };
         self.projects_ui.confirming_worktree = None;
         self.projects_ui.worktree_action_error = None;
+        self.projects_ui.worktree_created = None;
         self.busy = true;
         let task = cx
             .background_spawn(async move { remote::remove_worktree(client, source, path, force) });
@@ -794,6 +811,25 @@ impl Mobile {
         if let Some(error) = &self.projects_ui.worktree_error {
             card = card.child(note(error.clone(), palette));
         }
+        if let Some(path) = self.projects_ui.worktree_created.clone() {
+            card = card
+                .child(arcade::banner(
+                    palette,
+                    Tone::Success,
+                    "CREATED",
+                    format!("{} is ready.", projects::folder_name(&path)),
+                    cx,
+                ))
+                .child(
+                    button("worktree-created-thread", "New thread in it")
+                        .w_full()
+                        .disabled(busy)
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                            app.start_thread_in_folder(path.clone(), window, cx);
+                        })),
+                );
+        }
         let confirm_setting = crate::preferences::load_confirm_worktree_removal().confirms();
         for worktree in linked {
             let name = worktree
@@ -824,6 +860,7 @@ impl Mobile {
             let path = worktree.path.clone();
             let for_remove = path.clone();
             let for_force = path.clone();
+            let for_thread = path.clone();
             let row = row()
                 .flex_wrap()
                 .items_center()
@@ -837,6 +874,19 @@ impl Mobile {
                 )
                 .when(!confirming && !busy, |row| {
                     row.child(
+                        button(
+                            gpui::SharedString::from(format!("worktree-thread-{name}")),
+                            "New thread",
+                        )
+                        .accessibility_label(format!("New thread in {name}"))
+                        .on_click(cx.listener(
+                            move |app, _, window, cx| {
+                                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                app.start_thread_in_folder(for_thread.clone(), window, cx);
+                            },
+                        )),
+                    )
+                    .child(
                         button(
                             gpui::SharedString::from(format!("worktree-remove-{name}")),
                             "Remove",
@@ -913,6 +963,17 @@ impl Mobile {
                 cx,
             ),
         };
+        self.projects_ui.detail = Some(detail);
+        self.projects_ui.rules = Some(Self::rules_form(project, window, cx));
+        self.projects_ui.worktree_name = Some(Field::new(
+            "Optional name (creates ox/<name>)",
+            "",
+            window,
+            cx,
+        ));
+    }
+
+    fn rules_form(project: &Project, window: &mut Window, cx: &mut Context<Self>) -> RulesForm {
         let draft = RulesDraft::from_workers(project.workers.as_ref());
         let named = draft
             .named
@@ -924,7 +985,7 @@ impl Mobile {
                 )
             })
             .collect();
-        let rules = RulesForm {
+        RulesForm {
             project: project.id.clone(),
             placement_default: Field::new(
                 "Not set · host name or label:NAME",
@@ -950,15 +1011,38 @@ impl Mobile {
             named,
             opened: draft.clone(),
             draft,
-        };
-        self.projects_ui.detail = Some(detail);
-        self.projects_ui.rules = Some(rules);
-        self.projects_ui.worktree_name = Some(Field::new(
-            "Optional name (creates ox/<name>)",
-            "",
-            window,
-            cx,
-        ));
+        }
+    }
+
+    /// Show what the host saved in the one form that sent it.
+    fn show_saved(
+        &mut self,
+        saved: Saved,
+        project: &Project,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let detail = self
+            .projects_ui
+            .detail
+            .as_mut()
+            .filter(|detail| detail.project == project.id);
+        match (saved, detail) {
+            (Saved::Name, Some(detail)) => {
+                detail.opened_name.clone_from(&project.name);
+                detail.name.set(project.name.clone(), window, cx);
+            }
+            (Saved::Repository, Some(detail)) => {
+                detail.opened_repository.clone_from(&project.repository);
+                detail
+                    .repository
+                    .set(project.repository.clone().unwrap_or_default(), window, cx);
+            }
+            (Saved::WorkerRules, _) => {
+                self.projects_ui.rules = Some(Self::rules_form(project, window, cx));
+            }
+            (Saved::Choice, _) | (_, None) => {}
+        }
     }
 
     fn open_new_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1062,7 +1146,7 @@ impl Mobile {
         cx: &mut Context<Self>,
     ) {
         match after {
-            After::Stay => {
+            After::Stay(saved) => {
                 let open = self
                     .projects_ui
                     .open
@@ -1070,7 +1154,7 @@ impl Mobile {
                     .and_then(|id| self.find_project(&id).cloned());
                 match open {
                     Some(project) if self.screen == Screen::Project => {
-                        self.init_project_forms(&project, window, cx)
+                        self.show_saved(saved, &project, window, cx)
                     }
                     Some(_) => {}
                     None => self.navigate(Screen::Projects, window, cx),
@@ -1361,26 +1445,32 @@ impl Mobile {
                     })),
             ),
             Some(Pick::Project(id)) => {
-                let name = self
-                    .find_project(&id)
-                    .map_or_else(String::new, |p| p.name.clone());
+                let (name, present) = self.find_project(&id).map_or_else(Default::default, |p| {
+                    (p.name.clone(), p.folders.contains(&here))
+                });
+                let caption = if present {
+                    format!("Already in {name}")
+                } else {
+                    format!("Add this folder to {name}")
+                };
                 row().child(
-                    arcade::primary_keycap(
-                        button("add-picked-folder", format!("Add this folder to {name}")),
-                        palette,
-                    )
-                    .disabled(busy)
-                    .on_click(cx.listener(move |app, _, window, cx| {
-                        let edit = app
-                            .find_project(&id)
-                            .ok_or_else(|| "That project is no longer on the host.".to_owned())
-                            .and_then(|p| defined::add_folder(p, &here));
-                        app.send_edit(edit, After::Stay, window, cx);
-                        if app.screen == Screen::Folders {
-                            let id = id.clone();
-                            app.open_project_screen(id, window, cx);
-                        }
-                    })),
+                    arcade::primary_keycap(button("add-picked-folder", caption), palette)
+                        .disabled(busy || present)
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            let edit = app
+                                .find_project(&id)
+                                .ok_or_else(|| "That project is no longer on the host.".to_owned())
+                                .and_then(|p| defined::add_folder(p, &here));
+                            let refused = edit.is_err();
+                            app.send_edit(edit, After::Stay(Saved::Choice), window, cx);
+                            // Back to the settings that asked for the folder, with
+                            // everything typed there. A refusal stays here, where
+                            // another folder can be picked.
+                            if !refused && app.screen == Screen::Folders {
+                                app.projects_ui.show_settings = true;
+                                app.navigate(Screen::Project, window, cx);
+                            }
+                        })),
                 )
             }
             None => {
@@ -2529,6 +2619,18 @@ impl Mobile {
         let Some(folder) = project.folders.first().cloned() else {
             return;
         };
+        self.start_thread_in_folder(folder, window, cx);
+    }
+
+    /// Start a fresh draft in exactly this folder on the standard or default
+    /// route, or ask for the route first.
+    fn start_thread_in_folder(
+        &mut self,
+        folder: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.interrupt_tap();
         self.project = Some(folder);
         self.route_pick = RoutePick::NewThread;
         match self.new_thread_route() {
@@ -2864,7 +2966,12 @@ impl Mobile {
                                             .and_then(|p| defined::remove_folder(p, &remove));
                                         // Already gone: another device removed it.
                                         if let Some(edit) = edit.transpose() {
-                                            app.send_edit(edit, After::Stay, window, cx);
+                                            app.send_edit(
+                                                edit,
+                                                After::Stay(Saved::Choice),
+                                                window,
+                                                cx,
+                                            );
                                         }
                                     })),
                             ),
@@ -2898,7 +3005,7 @@ impl Mobile {
                                     };
                                     app.send_edit(
                                         Ok(defined::pin(&project, !pinned)),
-                                        After::Stay,
+                                        After::Stay(Saved::Choice),
                                         window,
                                         cx,
                                     );
@@ -3010,6 +3117,14 @@ impl Mobile {
                     })),
             );
         }
+        if let Some(folder) = project.folders.first().cloned() {
+            view = view.child(button("project-memory", "Memory").disabled(busy).on_click(
+                cx.listener(move |app, _, window, cx| {
+                    app.interrupt_tap();
+                    app.open_folder_memory(folder.clone(), window, cx);
+                }),
+            ));
+        }
         if several {
             let mut chips = row().flex_wrap().gap_2();
             for (index, folder) in project.folders.iter().enumerate() {
@@ -3067,7 +3182,7 @@ impl Mobile {
                                         )
                                     });
                                     if let Some(edit) = edit {
-                                        app.send_edit(edit, After::Stay, window, cx);
+                                        app.send_edit(edit, After::Stay(Saved::Name), window, cx);
                                     }
                                 })),
                         ),
@@ -3094,7 +3209,12 @@ impl Mobile {
                                         )
                                     });
                                     if let Some(edit) = edit {
-                                        app.send_edit(Ok(edit), After::Stay, window, cx);
+                                        app.send_edit(
+                                            Ok(edit),
+                                            After::Stay(Saved::Repository),
+                                            window,
+                                            cx,
+                                        );
                                     }
                                 })),
                         ),
@@ -3122,7 +3242,7 @@ impl Mobile {
                                                         &checkout_id,
                                                         SessionStart::Checkout,
                                                     )),
-                                                    After::Stay,
+                                                    After::Stay(Saved::Choice),
                                                     window,
                                                     cx,
                                                 );
@@ -3138,7 +3258,7 @@ impl Mobile {
                                                         &worktree_id,
                                                         SessionStart::Worktree,
                                                     )),
-                                                    After::Stay,
+                                                    After::Stay(Saved::Choice),
                                                     window,
                                                     cx,
                                                 );
@@ -3624,7 +3744,7 @@ impl Mobile {
                         .disabled(busy)
                         .on_click(cx.listener(move |app, _, window, cx| {
                             let edit = app.read_rules(&save_id, cx);
-                            app.send_edit(edit, After::Stay, window, cx);
+                            app.send_edit(edit, After::Stay(Saved::WorkerRules), window, cx);
                         })),
                 ),
             )

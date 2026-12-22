@@ -595,6 +595,7 @@ pub(crate) struct Mobile {
     hosts_back: Screen,
     catalog_back: Screen,
     worker_links_back: Screen,
+    provider_keys_back: Screen,
     /// True while a host switch or pairing request has already been sent and
     /// its reply is pending. The header Back is held for that wait so the
     /// screen the reply belongs to cannot be left underneath it.
@@ -1154,6 +1155,7 @@ impl Mobile {
             hosts_back: Screen::Projects,
             catalog_back: Screen::Projects,
             worker_links_back: Screen::Settings,
+            provider_keys_back: Screen::Settings,
             navigation_locked: false,
             origin: String::new(),
             host_connection: host_connection::Connection::default(),
@@ -1360,6 +1362,7 @@ impl Mobile {
                     broker.resume();
                 }
                 app.recovery.activated();
+                app.reconnect_login(window, cx);
                 match app.screen {
                     Screen::Projects => {
                         app.watch_home_routines(window, cx);
@@ -2721,9 +2724,8 @@ impl Mobile {
             )
         };
         if sign_in(self.screen) && self.screen != screen {
-            // Leaving the sign-in screen closes its operator socket, so the
-            // host reaps the process and no terminal output or pasted code
-            // outlives the view. Switching provider also cancels the old
+            // Leaving the sign-in screen ends the process on the host, so no
+            // terminal output or pasted code outlives the view. Switching provider also cancels the old
             // login before the new screen can start another.
             self.cancel_login(window, cx);
         }
@@ -3350,7 +3352,7 @@ impl Mobile {
         self.account = Account::default();
         self.damaged_pairing = None;
         self.terminal = None;
-        self.login = None;
+        self.cancel_login(window, cx);
         self.status = None;
         #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
         if self.client.is_some() {
@@ -7081,20 +7083,7 @@ impl Render for Mobile {
                         .on_click(cx.listener(move |app, _, window, cx| {
                             arcade::haptics::trigger(arcade::haptics::Haptic::Light);
                             app.interrupt_tap();
-                            if app.screen == Screen::Routines {
-                                app.routines_back(window, cx);
-                            } else if app.screen == Screen::Pair {
-                                app.leave_pair(window, cx);
-                            } else if app.screen == Screen::Project && app.projects_ui.show_settings
-                            {
-                                // Back steps out of Project Settings first, the
-                                // way the "Done" button does, so one Back never
-                                // skips the hub.
-                                app.projects_ui.show_settings = false;
-                                cx.notify();
-                            } else {
-                                app.navigate(back, window, cx);
-                            }
+                            app.go_back(back, window, cx);
                         })),
                 )
             })
@@ -8078,13 +8067,42 @@ impl Mobile {
         };
         arcade::haptics::trigger(arcade::haptics::Haptic::Light);
         self.interrupt_tap();
-        if self.screen == Screen::Routines {
-            self.routines_back(window, cx);
-        } else if self.screen == Screen::Pair {
-            self.leave_pair(window, cx);
-        } else {
-            self.navigate(back, window, cx);
+        self.go_back(back, window, cx);
+    }
+
+    /// One step back, the same from the Back button and from the edge swipe. A
+    /// form or catalog that covers part of a screen closes before the screen.
+    fn go_back(&mut self, back: Screen, window: &mut Window, cx: &mut Context<Self>) {
+        match self.screen {
+            Screen::Routines => return self.routines_back(window, cx),
+            Screen::Pair => return self.leave_pair(window, cx),
+            Screen::Project if self.projects_ui.show_settings => {
+                // As the "Done" button does, so one Back never skips the hub.
+                self.projects_ui.show_settings = false;
+                cx.notify();
+                return;
+            }
+            Screen::Providers => {
+                if self.providers.clone().is_some_and(|providers| {
+                    providers.update(cx, |providers, cx| providers.step_back(window, cx))
+                }) {
+                    return;
+                }
+            }
+            Screen::ProjectMemory => {
+                if self.project_memory.step_back() {
+                    window.blur(cx);
+                    cx.notify();
+                    return;
+                }
+            }
+            Screen::ProviderKeys if back == Screen::Providers => {
+                // The list is read again, so the card shows the key just saved.
+                return self.open_providers(window, cx);
+            }
+            _ => {}
         }
+        self.navigate(back, window, cx);
     }
 
     fn screen_back(&self, cx: &App) -> Option<Screen> {
@@ -8099,6 +8117,7 @@ impl Mobile {
             | Screen::MoveDestinations
             | Screen::LinkedWorkers => Some(Screen::Conversation),
             Screen::ProjectMemory => Some(self.project_memory.back_screen()),
+            Screen::ProviderKeys => Some(self.provider_keys_back),
             Screen::Pair => self.pair_back,
             Screen::Appearance => Some(self.appearance_back),
             Screen::TextSize => Some(self.text_size_back),
@@ -8174,11 +8193,30 @@ impl Mobile {
             Some(cx.new(|cx| crate::worker_links::WorkerLinks::new(client, window, cx)));
     }
 
-    fn open_provider_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Show the host's API keys. A provider that needs one names its variable,
+    /// and the prompt for that key opens as soon as the list is read.
+    fn open_provider_keys(
+        &mut self,
+        wanted: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(client) = self.client.clone() else {
             return;
         };
-        self.provider_keys = Some(cx.new(|cx| ProviderKeys::new(client, window, cx)));
+        self.provider_keys_back = if self.screen == Screen::Providers {
+            Screen::Providers
+        } else {
+            Screen::Settings
+        };
+        let keys = cx.new(|cx| ProviderKeys::new(client, wanted, window, cx));
+        cx.subscribe_in(
+            &keys,
+            window,
+            |app, _, _: &provider_keys::OpenProviders, window, cx| app.open_providers(window, cx),
+        )
+        .detach();
+        self.provider_keys = Some(keys);
         self.navigate(Screen::ProviderKeys, window, cx);
     }
 
@@ -10272,7 +10310,16 @@ impl Mobile {
         let Some(client) = self.client.clone() else {
             return;
         };
-        self.providers = Some(cx.new(|cx| crate::providers::Providers::new(client, window, cx)));
+        let providers = cx.new(|cx| crate::providers::Providers::new(client, window, cx));
+        cx.subscribe_in(
+            &providers,
+            window,
+            |app, _, key: &crate::providers::AddKey, window, cx| {
+                app.open_provider_keys(Some(key.0.clone()), window, cx)
+            },
+        )
+        .detach();
+        self.providers = Some(providers);
         self.navigate(Screen::Providers, window, cx);
     }
 
@@ -10731,7 +10778,7 @@ impl Mobile {
         let api_keys = if api_keys_enabled {
             api_keys.on_click(cx.listener(|app, _, window, cx| {
                 arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                app.open_provider_keys(window, cx);
+                app.open_provider_keys(None, window, cx);
             }))
         } else {
             api_keys

@@ -8,6 +8,7 @@ use ox_host_web::terminal_protocol::{
     OpenTerminal, antigravity_auth_code, antigravity_login_url, capture_login_url,
     claude_auth_code, claude_login_url, codex_device_url,
 };
+use std::time::Duration;
 
 /// Which stock subscription sign-in a login screen drives.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -15,6 +16,35 @@ pub(super) enum SignInRuntime {
     ChatGpt,
     Claude,
     Antigravity,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Outcome {
+    SignedIn,
+    /// The command succeeded, and the host cannot confirm the account.
+    Unconfirmed,
+    Failed,
+}
+
+/// The end of one sign-in, as the screen shows it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(super) struct SignInResult {
+    pub(super) outcome: Outcome,
+    pub(super) title: String,
+    pub(super) detail: Option<String>,
+}
+
+/// How long to wait before the given attempt to return to a sign-in, or `None`
+/// once the host has ended it. The phone waits as long as the host keeps the
+/// sign-in for it. The first attempt is immediate: the connection usually died
+/// while OX was suspended and works again the moment it is back.
+pub(super) fn reattach_delay(attempt: u32, away: Duration) -> Option<Duration> {
+    const KEPT_BY_HOST: Duration = Duration::from_secs(10 * 60);
+    (away < KEPT_BY_HOST).then(|| match attempt {
+        0 => Duration::ZERO,
+        1..=3 => Duration::from_secs(1 << (attempt - 1)),
+        _ => Duration::from_secs(8),
+    })
 }
 
 impl SignInRuntime {
@@ -63,6 +93,70 @@ impl SignInRuntime {
         }
     }
 
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::ChatGpt => "ChatGPT",
+            Self::Claude => "Claude",
+            Self::Antigravity => "Antigravity",
+        }
+    }
+
+    /// What a finished sign-in command achieved.
+    ///
+    /// `signed_in` is the host's account as read after the command ended. It
+    /// is `None` when the host could not say, and always for Antigravity,
+    /// whose account the host does not report. The command's own output was
+    /// discarded with it, so a failure names the exit status and what to check.
+    pub(super) fn result(
+        self,
+        exit: Option<i32>,
+        signed_in: Option<bool>,
+        host: &str,
+    ) -> SignInResult {
+        let name = self.name();
+        match (exit, signed_in) {
+            (Some(0), Some(true)) => SignInResult {
+                outcome: Outcome::SignedIn,
+                title: format!("Signed in to {name} on {host}."),
+                detail: None,
+            },
+            (Some(0), Some(false)) => SignInResult {
+                outcome: Outcome::Failed,
+                title: format!("{host} is still signed out of {name}."),
+                detail: Some("The sign-in command finished without saving an account.".into()),
+            },
+            (Some(0), None) => SignInResult {
+                outcome: Outcome::Unconfirmed,
+                title: format!("The {name} sign-in finished on {host}."),
+                detail: Some(
+                    match self {
+                        Self::Antigravity => "Start an Antigravity thread to check the account.",
+                        Self::ChatGpt | Self::Claude => {
+                            "The host did not say which account it saved."
+                        }
+                    }
+                    .into(),
+                ),
+            },
+            (code, _) => {
+                let mut detail = match code {
+                    Some(code) => format!("The sign-in command stopped with status {code}."),
+                    None => "The sign-in command was stopped before it finished.".to_owned(),
+                };
+                if self == Self::ChatGpt {
+                    detail.push_str(
+                        " Check that device sign-in is on in ChatGPT's security settings.",
+                    );
+                }
+                SignInResult {
+                    outcome: Outcome::Failed,
+                    title: format!("Could not sign in to {name} on {host}."),
+                    detail: Some(detail),
+                }
+            }
+        }
+    }
+
     /// The one printable line the provider accepts at its code prompt.
     pub(super) fn auth_code(self, text: &str) -> Option<&str> {
         match self {
@@ -88,6 +182,50 @@ mod tests {
         "&scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fuserinfo.email",
         "&state=fixture%2Bstate%2Fvalue",
     );
+
+    #[test]
+    fn only_a_saved_account_counts_as_signed_in() {
+        let claude = SignInRuntime::Claude;
+        let done = claude.result(Some(0), Some(true), "studio");
+        assert_eq!(done.outcome, Outcome::SignedIn);
+        assert_eq!(done.title, "Signed in to Claude on studio.");
+        let empty = claude.result(Some(0), Some(false), "studio");
+        assert_eq!(empty.outcome, Outcome::Failed);
+        assert_eq!(empty.title, "studio is still signed out of Claude.");
+        // The account from before a failed attempt is not this one's success.
+        for exit in [Some(1), None] {
+            assert_eq!(
+                claude.result(exit, Some(true), "studio").outcome,
+                Outcome::Failed
+            );
+        }
+    }
+
+    #[test]
+    fn antigravity_claims_only_that_its_command_finished() {
+        let done = SignInRuntime::Antigravity.result(Some(0), None, "studio");
+        assert_eq!(done.outcome, Outcome::Unconfirmed);
+        assert_eq!(done.title, "The Antigravity sign-in finished on studio.");
+    }
+
+    #[test]
+    fn a_failed_chatgpt_sign_in_names_the_status_and_the_setting_it_needs() {
+        let failed = SignInRuntime::ChatGpt.result(Some(3), Some(false), "studio");
+        let detail = failed.detail.unwrap();
+        assert!(detail.contains("status 3"), "{detail}");
+        assert!(detail.contains("device sign-in"), "{detail}");
+    }
+
+    #[test]
+    fn a_lost_sign_in_is_tried_at_once_and_until_the_host_lets_go() {
+        assert_eq!(reattach_delay(0, Duration::ZERO), Some(Duration::ZERO));
+        let seconds: Vec<_> = (1..6)
+            .map(|attempt| reattach_delay(attempt, Duration::ZERO).unwrap().as_secs())
+            .collect();
+        assert_eq!(seconds, [1, 2, 4, 8, 8]);
+        assert!(reattach_delay(0, Duration::from_secs(599)).is_some());
+        assert_eq!(reattach_delay(0, Duration::from_secs(600)), None);
+    }
 
     #[test]
     fn every_provider_opens_its_reviewed_preset() {

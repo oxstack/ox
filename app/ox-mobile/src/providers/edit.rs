@@ -10,9 +10,10 @@ use gpui::{
     Styled as _, Subscription, Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, Selectable as _, input::InputState, switch::Switch,
+    ActiveTheme as _, Disableable as _, Selectable as _, button::Button, input::InputState,
+    switch::Switch,
 };
-use ox_desk_core::settings_protocol::model::Key;
+use ox_desk_core::settings_protocol::{self as protocol, model::Key};
 use std::collections::BTreeMap;
 
 pub(super) struct Editor {
@@ -207,6 +208,47 @@ impl Providers {
             cx.notify();
             return;
         };
+        let request = match self.provider_edit(editor, cx) {
+            Ok(Some(request)) => request,
+            Ok(None) => {
+                cx.notify();
+                return;
+            }
+            Err(error) => {
+                self.message = Some(Message::error(error));
+                cx.notify();
+                return;
+            }
+        };
+        let origin = self.client.origin();
+        let notice = match self.changed_endpoint(editor, cx) {
+            Some(base_url) => {
+                format!(
+                    "Saved settings for {} on {origin}: {base_url}",
+                    editor.target.id
+                )
+            }
+            None => format!("Saved settings for {} on {origin}.", editor.target.id),
+        };
+        self.save_request(request, notice, SaveKind::ProviderEdit, window, cx);
+    }
+
+    fn changed_endpoint(&self, editor: &Editor, cx: &Context<Self>) -> Option<String> {
+        let provider = editor.target.current(&self.rows, &self.revision)?;
+        let base_url = editor
+            .base_url
+            .as_ref()
+            .map(|input| input.read(cx).value().to_string());
+        provider_edit::base_url_change(provider, base_url.as_deref())
+    }
+
+    /// The edit the form describes now. `Ok(None)` means there is nothing to
+    /// save, and an error says which value the host would refuse.
+    pub(super) fn provider_edit(
+        &self,
+        editor: &Editor,
+        cx: &Context<Self>,
+    ) -> Result<Option<protocol::Request>, String> {
         let name = editor
             .name
             .as_ref()
@@ -223,12 +265,8 @@ impl Providers {
             .models_url
             .as_ref()
             .map(|input| input.read(cx).value().to_string());
-        let Some(provider) = editor.target.current(&self.rows, &self.revision) else {
-            return;
-        };
-        let base_url_changed = provider_edit::base_url_change(provider, base_url.as_deref());
         let advanced = editor.adapter_draft(cx);
-        let request = match editor.target.request_edit(
+        editor.target.request_edit(
             &self.rows,
             &self.revision,
             provider_edit::EditDraft {
@@ -240,26 +278,26 @@ impl Providers {
                 models_url: models_url.as_deref(),
                 adapter: Some(&advanced),
             },
-        ) {
-            Ok(Some(request)) => request,
-            Ok(None) => {
-                cx.notify();
-                return;
-            }
-            Err(error) => {
-                self.message = Some(Message::error(error));
-                cx.notify();
-                return;
-            }
-        };
-        let origin = self.client.origin();
-        let notice = match base_url_changed.as_deref() {
-            Some(base_url) => {
-                format!("Saved settings for {} on {origin}: {base_url}", provider.id)
-            }
-            None => format!("Saved settings for {} on {origin}.", provider.id),
-        };
-        self.save_request(request, notice, SaveKind::ProviderEdit, window, cx);
+        )
+    }
+
+    pub(super) fn save_provider_button(&self, editor: &Editor, cx: &mut Context<Self>) -> Button {
+        let can_save = !self.busy && matches!(self.provider_edit(editor, cx), Ok(Some(_)));
+        button(
+            "save-provider",
+            if self.busy {
+                "Saving…"
+            } else if self.changed_endpoint(editor, cx).is_some() {
+                "Save endpoint"
+            } else {
+                "Save provider"
+            },
+        )
+        .disabled(!can_save)
+        .on_click(cx.listener(|this, _, window, cx| {
+            arcade::haptics::trigger(arcade::haptics::Haptic::Success);
+            this.save_provider(window, cx);
+        }))
     }
 
     pub(super) fn provider_edit_form(&self, editor: &Editor, cx: &mut Context<Self>) -> gpui::Div {
@@ -276,20 +314,8 @@ impl Providers {
                 cx,
             ));
         };
-        let name = editor
-            .name
-            .as_ref()
-            .map(|input| input.read(cx).value().to_string());
         let base_url = editor
             .base_url
-            .as_ref()
-            .map(|input| input.read(cx).value().to_string());
-        let env_key = editor
-            .env_key
-            .as_ref()
-            .map(|input| input.read(cx).value().to_string());
-        let models_url = editor
-            .models_url
             .as_ref()
             .map(|input| input.read(cx).value().to_string());
         let base_url_changed =
@@ -297,22 +323,6 @@ impl Providers {
         let base_url_valid = base_url
             .as_deref()
             .is_none_or(provider_edit::valid_base_url);
-        let draft = editor.adapter_draft(cx);
-        let edit_preview = editor.target.request_edit(
-            &self.rows,
-            &self.revision,
-            provider_edit::EditDraft {
-                name: name.as_deref(),
-                base_url: base_url.as_deref(),
-                wire_api: editor.wire_api.as_deref(),
-                env_key: env_key.as_deref(),
-                discovery: editor.discovery,
-                models_url: models_url.as_deref(),
-                adapter: Some(&draft),
-            },
-        );
-        let can_save = !self.busy && matches!(edit_preview, Ok(Some(_)));
-
         if let Some(input) = &editor.name {
             view = view.child(field("Display name", input, self.busy, cx));
         } else {
@@ -440,28 +450,6 @@ impl Providers {
                 )
             })
         })
-        .when_some(edit_preview.err(), |view, error| {
-            view.child(hint(error, cx))
-        })
-        .child(
-            arcade::primary_keycap(
-                button(
-                    "save-provider",
-                    if base_url_changed {
-                        "Save endpoint"
-                    } else {
-                        "Save provider"
-                    },
-                ),
-                palette,
-            )
-            .w_full()
-            .disabled(!can_save)
-            .on_click(cx.listener(|this, _, window, cx| {
-                arcade::haptics::trigger(arcade::haptics::Haptic::Success);
-                this.save_provider(window, cx);
-            })),
-        )
         .child(
             button("cancel-provider", "Cancel")
                 .w_full()
