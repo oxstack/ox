@@ -107,6 +107,8 @@ this phone. New hosts follow the ones you ordered, sorted by name.
 Tap the **OX** mark three times in three seconds to reveal a local-time
 sky and a star hunt. Tap the little ox for Pocket Arcade or **Hide** to
 tuck the scene away. Five quick taps on **OX** open the cabinet directly.
+A game waits for your first move. Slide on the board to play, or swipe in
+Snake. An unfinished run is kept until you close OX.
 
 On a host that stores projects, Home lists the projects defined on that host,
 not every folder it has seen. A project is a name, an optional GitHub

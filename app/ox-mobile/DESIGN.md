@@ -30,7 +30,8 @@ and build surfaces with the shared primitives in `src/arcade.rs`:
 | `arcade::eyebrow(palette, Tone::*, "LABEL", cx)` | Uppercase monospaced role/card eyebrow (`YOU`, `AGENT`, `PLAN`, `COMMAND`, `FILES`, `PROJECT`). |
 | `arcade::cartridge(palette, kind, vivid)` | 7×7 provider/worker icon (`arcade::cartridge_for_route(&route)` or `Cartridge::Worker`). |
 | `arcade::marquee(palette, hot, compact)` | Pixel OX cabinet marquee — root headers (`Home`) and the `Pair` hero only; never duplicate on the same screen. |
-| `arcade::runner::Runner` | Paints the shared `ox_desk_core::activity::Stage` at 8 fps, the same scenes as Desktop: Snake, Invaders, Breakout and Pong played continuously, plus reading, building, shell, test, worker, `INSERT COIN` and `HIGH SCORE` acts. Automatically pauses when inactive or when the phone or this app asks for reduced motion. |
+| `arcade::runner::PetOx` | The ox on an empty list. A tap makes it trot for a second, and every tenth earns a heart. It stands still otherwise, and always with reduced motion. |
+| `arcade::runner::Runner` | Paints the shared `ox_desk_core::activity::Stage` at 8 fps, the same scenes as Desktop: Snake, Invaders, Breakout and Pong played continuously, plus reading, building, shell, test, worker, `INSERT COIN` and finale acts. The sprite sits in a `44pt` touch target and opens Pocket Arcade. Automatically pauses when inactive or when the phone or this app asks for reduced motion. |
 
 ## 2. Semantic color roles (Dark & Light)
 
@@ -80,7 +81,9 @@ Inside a conversation, one **Workers** control counts active work. It shares the
 
 ## All hosts scope on Home
 
-The Home header has the OX mark, title and **More**. Three quick taps on the mark reveal the sky, star hunt and game mascot. **Hide** returns to a plain header. Five quick taps still open the cabinet. Keep these extras off the default screen.
+The Home header has the OX mark, title and **More**. Three quick taps on the mark reveal the sky, star hunt and game mascot. **Hide** returns to a plain header. Five quick taps still open the cabinet, on the run left in it if there is one. Keep these extras off the default screen. The sun or moon, stars and ridge keep to the gap between the title and the buttons, and only the sky tint is left when that gap is too narrow.
+
+Pocket Arcade stacks its board and controls. On a phone held sideways the controls stand beside the board, and on a tablet the board grows to `14pt` cells.
 
 **Hosts** is the only host picker on a paired Home. With two or more paired hosts, the first choice there is **All hosts**. It returns to the combined view without changing where new work starts. Opening a specific host switches to its own Home once the connection succeeds. Keep a fallback Hosts action during recovery if the tab bar is absent.
 
