@@ -8,7 +8,7 @@ use gpui::{
 use gpui_component::input::{Input, InputEvent, InputState};
 use ox_host_web::terminal_protocol::{
     CellWidth, CursorShape, Grid, Position, Row as GridRow, Selection, Underline, hyperlink_url,
-    web_links,
+    smart_case, web_links,
 };
 use std::{
     cell::RefCell,
@@ -24,6 +24,28 @@ struct TerminalFonts {
 }
 impl gpui::Global for TerminalFonts {}
 
+/// Monospace families that phones ship, the best one first.
+#[cfg(target_os = "ios")]
+const MOBILE_FONTS: &[&str] = &["Menlo", "Courier New"];
+#[cfg(target_os = "android")]
+const MOBILE_FONTS: &[&str] = &[
+    "Droid Sans Mono",
+    "Roboto Mono",
+    "Noto Sans Mono",
+    "DejaVu Sans Mono",
+];
+
+/// The families of [`MOBILE_FONTS`] this phone has.
+#[cfg(any(target_os = "ios", target_os = "android"))]
+pub(crate) fn mobile_fonts(cx: &App) -> Vec<&'static str> {
+    let installed = cx.text_system().all_font_names();
+    MOBILE_FONTS
+        .iter()
+        .copied()
+        .filter(|name| installed.iter().any(|family| family == name))
+        .collect()
+}
+
 fn load_terminal_fonts(cx: &mut App) {
     if cx.has_global::<TerminalFonts>() {
         return;
@@ -33,30 +55,14 @@ fn load_terminal_fonts(cx: &mut App) {
         Cow::Borrowed(include_bytes!("assets/SymbolsNerdFontMono-Regular.ttf").as_slice());
     let fonts = vec![symbols];
     #[cfg(any(target_os = "ios", target_os = "android"))]
-    let (fonts, mobile_family) = {
-        #[cfg(target_os = "ios")]
-        let preferred = ["Menlo", "Courier New"];
-        #[cfg(target_os = "android")]
-        let preferred = [
-            "Droid Sans Mono",
-            "Roboto Mono",
-            "Noto Sans Mono",
-            "DejaVu Sans Mono",
-        ];
-
-        let installed = cx.text_system().all_font_names();
-        match preferred
-            .into_iter()
-            .find(|name| installed.iter().any(|family| family == name))
-        {
-            Some(family) => (fonts, family),
-            None => {
-                let mut fonts = fonts;
-                fonts.push(Cow::Borrowed(include_bytes!(
-                    "assets/LiberationMono-Regular.ttf"
-                )));
-                (fonts, "Liberation Mono")
-            }
+    let (fonts, mobile_family) = match mobile_fonts(cx).first() {
+        Some(family) => (fonts, *family),
+        None => {
+            let mut fonts = fonts;
+            fonts.push(Cow::Borrowed(include_bytes!(
+                "assets/LiberationMono-Regular.ttf"
+            )));
+            (fonts, "Liberation Mono")
         }
     };
     let _ = cx.text_system().add_fonts(fonts);
@@ -236,41 +242,62 @@ impl Row {
             run_shapes: RefCell::new(HashMap::new()),
         }
     }
-    #[cfg(any(target_os = "ios", target_os = "android"))]
-    fn word_at(&self, position: Position) -> Selection {
-        let index = self
-            .cells
-            .partition_point(|cell| cell.columns.end <= position.column);
-        let Some(cell) = self.cells.get(index) else {
-            return Selection(position, position);
-        };
-        let is_word = |cell: &Cell| {
-            self.text[cell.bytes.clone()]
-                .chars()
-                .any(|character| !character.is_whitespace())
-        };
-        if !is_word(cell) {
-            return Selection(position, position);
-        }
-        let first = self.cells[..index]
-            .iter()
-            .rposition(|cell| !is_word(cell))
-            .map_or(0, |i| i + 1);
-        let last = self.cells[index + 1..]
-            .iter()
-            .position(|cell| !is_word(cell))
-            .map_or(self.cells.len() - 1, |i| index + i);
-        Selection(
-            Position {
-                column: self.cells[first].columns.start,
-                ..position
-            },
-            Position {
-                column: self.cells[last].columns.end - 1,
-                ..position
-            },
-        )
+}
+
+/// The run of non-blank cells around `position`. A soft-wrapped word continues
+/// on the next row, which is common for paths and URLs at phone widths.
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+fn word_at(rows: &[Rc<Row>], position: Position) -> Selection {
+    let blank = |row: &Row, cell: &Cell| row.text[cell.bytes.clone()].trim().is_empty();
+    // A wrap spacer has no text and stands between the halves of a wrapped word.
+    let ends_word = |row: &Row, cell: &Cell| blank(row, cell) && !cell.bytes.is_empty();
+    let row = &rows[position.row];
+    let index = row
+        .cells
+        .partition_point(|cell| cell.columns.end <= position.column);
+    if row.cells.get(index).is_none_or(|cell| blank(row, cell)) {
+        return Selection(position, position);
     }
+    let mut start = (position.row, index);
+    loop {
+        let (y, x) = start;
+        let previous = if x > 0 {
+            (y, x - 1)
+        } else if y > 0 && rows[y - 1].wrapped && !rows[y - 1].cells.is_empty() {
+            (y - 1, rows[y - 1].cells.len() - 1)
+        } else {
+            break;
+        };
+        if ends_word(&rows[previous.0], &rows[previous.0].cells[previous.1]) {
+            break;
+        }
+        start = previous;
+    }
+    let mut end = (position.row, index);
+    loop {
+        let (y, x) = end;
+        let next = if x + 1 < rows[y].cells.len() {
+            (y, x + 1)
+        } else if rows[y].wrapped && rows.get(y + 1).is_some_and(|row| !row.cells.is_empty()) {
+            (y + 1, 0)
+        } else {
+            break;
+        };
+        if ends_word(&rows[next.0], &rows[next.0].cells[next.1]) {
+            break;
+        }
+        end = next;
+    }
+    Selection(
+        Position {
+            row: start.0,
+            column: rows[start.0].cells[start.1].columns.start,
+        },
+        Position {
+            row: end.0,
+            column: rows[end.0].cells[end.1].columns.end - 1,
+        },
+    )
 }
 
 #[derive(Default)]
@@ -278,6 +305,12 @@ struct Gesture {
     selection: Option<Selection>,
     anchor: Option<Selection>,
     suppress_link: bool,
+    /// The tap being dispatched opened a link, so it means nothing else.
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    link_opened: bool,
+    /// Where the grid was painted, to place a tap and the selection's actions.
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    bounds: Bounds<Pixels>,
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     reported_buttons: Vec<gpui::MouseButton>,
 }
@@ -302,6 +335,8 @@ pub(crate) struct Display {
     font_family: Option<SharedString>,
     pointer: Option<PointerHandler>,
     blink_timer: Rc<std::cell::Cell<bool>>,
+    /// Text an input method is still composing, painted at the cursor.
+    composing: Option<SharedString>,
 }
 
 pub(crate) type PointerHandler = Rc<dyn Fn(ox_host_web::terminal_protocol::Pointer, &mut App)>;
@@ -325,6 +360,60 @@ impl Display {
         } else {
             (self.zoom + delta).clamp(-5, 8)
         };
+    }
+
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    pub(crate) fn with_zoom(zoom: i8) -> Self {
+        let mut display = Self::default();
+        display.zoom(zoom);
+        display
+    }
+
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    pub(crate) fn zoom_level(&self) -> i8 {
+        self.zoom
+    }
+
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    pub(crate) fn set_composing(&mut self, text: Option<SharedString>) {
+        self.composing = text;
+    }
+
+    /// Whether a finger is still choosing the selection.
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    pub(crate) fn selecting(&self) -> bool {
+        self.gesture.borrow().anchor.is_some()
+    }
+
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    pub(crate) fn take_link_opened(&self) -> bool {
+        std::mem::take(&mut self.gesture.borrow_mut().link_opened)
+    }
+
+    /// The first and last rows of a selection that still matches the screen.
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    pub(crate) fn selected_rows(&self, grid: &Grid) -> Option<(usize, usize)> {
+        self.gesture
+            .borrow()
+            .selection
+            .filter(|selection| self.selection_valid(*selection, grid))
+            .map(|Selection(start, end)| (start.row.min(end.row), start.row.max(end.row)))
+    }
+
+    /// The cell under a point in the window, as painted last.
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    pub(crate) fn cell_at(&self, point: gpui::Point<Pixels>) -> Option<Position> {
+        let bounds = self.gesture.borrow().bounds;
+        let (.., cell_size, _) = self.layout.as_ref()?;
+        let columns = self.rows.first()?.col_count;
+        if !bounds.contains(&point) {
+            return None;
+        }
+        let offset = point - bounds.origin;
+        Some(Position {
+            row: ((offset.y / cell_size.height) as usize).min(self.rows.len() - 1),
+            column: ((offset.x / cell_size.width) as usize).min(columns.checked_sub(1)?),
+        })
     }
 
     #[cfg(any(target_os = "ios", target_os = "android"))]
@@ -481,7 +570,7 @@ impl Display {
         if self.search.take().is_some() {
             return;
         }
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Find in viewport"));
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Find in terminal"));
         input.focus_handle(cx).focus(window, cx);
         cx.subscribe_in(&input, window, |_, _, event: &InputEvent, window, cx| {
             #[cfg(any(target_os = "ios", target_os = "android"))]
@@ -509,6 +598,11 @@ impl Display {
 
     pub(crate) fn search_field(&self) -> Option<Input> {
         self.search.as_ref().map(Input::new)
+    }
+
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    pub(crate) fn search_input(&self) -> Option<&Entity<InputState>> {
+        self.search.as_ref()
     }
 
     #[cfg(any(target_os = "ios", target_os = "android"))]
@@ -659,6 +753,10 @@ impl Display {
             flash,
             (motion && blinking).then(|| self.blink_timer.clone()),
             self.pointer.clone(),
+            self.composing.clone().map(|text| {
+                let row = self.rows.len().saturating_sub(1) as u16;
+                (grid.cursor.unwrap_or((row, 0)), text, cursor_colors[0])
+            }),
             move |cx| cx.notify(entity.entity_id()),
         )
     }
@@ -685,7 +783,8 @@ fn annotations(rows: &[Rc<Row>], query: &str) -> (Vec<Vec<Link>>, RowMatches) {
     let matches: Vec<_> = if query.is_empty() {
         Vec::new()
     } else {
-        text.match_indices(query)
+        smart_case(query, &text)
+            .match_indices(query)
             .map(|(start, found)| start..start + found.len())
             .collect()
     };
@@ -755,6 +854,15 @@ fn cell_bounds(cells: Size<Pixels>, y: usize, columns: &Range<usize>) -> Bounds<
     Bounds {
         origin: point(cells.width * columns.start, cells.height * y),
         size: size(cells.width * columns.len(), cells.height),
+    }
+}
+
+/// Room for composing text at the cursor, moved left when it would leave the grid.
+fn composing_bounds(cursor: Bounds<Pixels>, width: Pixels, grid: Pixels) -> Bounds<Pixels> {
+    let width = width.min(grid);
+    Bounds {
+        origin: point(cursor.origin.x.min(grid - width), cursor.origin.y),
+        size: size(width, cursor.size.height),
     }
 }
 
@@ -906,6 +1014,7 @@ fn render_grid(
     flash: bool,
     blink_timer: Option<Rc<std::cell::Cell<bool>>>,
     pointer: Option<PointerHandler>,
+    composing: Option<((u16, u16), SharedString, u32)>,
     notify: impl Fn(&mut App) + 'static,
 ) -> impl IntoElement {
     let mut view = div()
@@ -933,6 +1042,10 @@ fn render_grid(
                     .cursor(CursorStyle::PointingHand)
                     .on_click(move |event, _, cx| {
                         if event.is_keyboard() || !gesture.borrow().suppress_link {
+                            #[cfg(any(target_os = "ios", target_os = "android"))]
+                            {
+                                gesture.borrow_mut().link_opened = true;
+                            }
                             cx.open_url(url.as_str());
                         }
                     }),
@@ -946,6 +1059,10 @@ fn render_grid(
             |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
             move |bounds, hitbox, window, cx| {
                 let mask = window.content_mask().bounds;
+                #[cfg(any(target_os = "ios", target_os = "android"))]
+                {
+                    gesture.borrow_mut().bounds = bounds;
+                }
                 if let Some(timer) = &blink_timer
                     && window.is_window_active()
                     && !timer.replace(true)
@@ -1270,6 +1387,48 @@ fn render_grid(
                         );
                     }
                 }
+                if let Some(((row, column), text, foreground)) = &composing {
+                    let line = window.text_system().shape_line(
+                        text.clone(),
+                        font_size,
+                        &[TextRun {
+                            len: text.len(),
+                            font: font.clone(),
+                            color: rgb(*foreground).into(),
+                            background_color: None,
+                            underline: Some(UnderlineStyle {
+                                thickness: px(1.),
+                                color: Some(rgb(accent).into()),
+                                wavy: false,
+                            }),
+                            strikethrough: None,
+                        }],
+                        None,
+                    );
+                    let at = composing_bounds(
+                        cell_bounds(
+                            cell_size,
+                            usize::from(*row),
+                            &(usize::from(*column)..usize::from(*column) + 1),
+                        ),
+                        line.width(),
+                        cell_size.width * cols,
+                    ) + bounds.origin;
+                    window.paint_quad(fill(at, rgb(background)));
+                    window.with_content_mask(Some(gpui::ContentMask { bounds: at }), |window| {
+                        // A phrase wider than the grid keeps its end, where
+                        // the next letter goes, in view.
+                        let end = at.origin.x + at.size.width - line.width();
+                        let _ = line.paint(
+                            point(end, at.origin.y),
+                            cell_size.height,
+                            TextAlign::Left,
+                            None,
+                            window,
+                            cx,
+                        );
+                    });
+                }
             },
         )
         .absolute()
@@ -1451,8 +1610,7 @@ fn register_selection(
             let target = position(event.position);
             match event.phase {
                 TouchPhase::Started if hitbox.is_hovered_at(event.position, window) => {
-                    let row = &rows[target.row];
-                    let word = row.word_at(target);
+                    let word = word_at(&rows, target);
                     gesture.anchor = Some(word);
                     gesture.selection = Some(word);
                     window.prevent_default();
@@ -1469,7 +1627,11 @@ fn register_selection(
                     });
                     notify(cx);
                 }
-                TouchPhase::Ended | TouchPhase::Cancelled => gesture.anchor = None,
+                TouchPhase::Ended | TouchPhase::Cancelled if gesture.anchor.is_some() => {
+                    gesture.anchor = None;
+                    // The selection is final, so its actions can appear.
+                    notify(cx);
+                }
                 _ => {}
             }
         });
@@ -1493,6 +1655,59 @@ mod tests {
             true,
         );
         display
+    }
+
+    #[test]
+    fn a_word_continues_over_soft_wraps_and_stops_at_blanks() {
+        let grid: Grid = serde_json::from_str(
+            r#"{"size":[3,4],"cursor":null,"rows":[
+                {"w":true,"cells":[{"t":"a"},{},{"t":"/"},{"t":"x"}]},
+                {"cells":[{"t":"y"},{"t":"z"},{},{"t":"b"}]},
+                {"cells":[{"t":"c"},{},{},{}]}
+            ]}"#,
+        )
+        .unwrap();
+        let display = prepare(&grid);
+        let at = |row, column| Position { row, column };
+        let word = |position| {
+            let Selection(start, end) = word_at(&display.rows, position);
+            ((start.row, start.column), (end.row, end.column))
+        };
+        assert_eq!(word(at(0, 3)), ((0, 2), (1, 1)));
+        assert_eq!(word(at(1, 0)), ((0, 2), (1, 1)));
+        // A blank cell selects only itself, and a hard line break ends a word.
+        assert_eq!(word(at(0, 1)), ((0, 1), (0, 1)));
+        assert_eq!(word(at(1, 3)), ((1, 3), (1, 3)));
+        assert_eq!(word(at(2, 0)), ((2, 0), (2, 0)));
+    }
+
+    #[test]
+    fn highlighted_matches_use_smart_case() {
+        let grid: Grid = serde_json::from_str(
+            r#"{"size":[1,5],"cursor":null,"rows":[{"cells":[
+                {"t":"Ø"},{"t":"K"},{},{"t":"o"},{"t":"k"}
+            ]}]}"#,
+        )
+        .unwrap();
+        let rows = prepare(&grid).rows;
+        let found = |query| -> Vec<(usize, usize)> {
+            let (_, matches) = annotations(&rows, query);
+            matches[0].iter().map(|at| (at.start, at.end)).collect()
+        };
+        assert_eq!(found("øk"), [(0, 2)]);
+        assert_eq!(found("k"), [(1, 2), (4, 5)]);
+        assert_eq!(found("K"), [(1, 2)]);
+    }
+
+    #[test]
+    fn composing_text_stays_inside_the_grid() {
+        let cursor = cell_bounds(size(px(10.), px(20.)), 2, &(8..9));
+        let fits = composing_bounds(cursor, px(15.), px(100.));
+        assert_eq!(fits.origin, point(px(80.), px(40.)));
+        let shifted = composing_bounds(cursor, px(50.), px(100.));
+        assert_eq!(shifted.origin.x, px(50.));
+        let clipped = composing_bounds(cursor, px(400.), px(100.));
+        assert_eq!((clipped.origin.x, clipped.size.width), (px(0.), px(100.)));
     }
 
     #[test]

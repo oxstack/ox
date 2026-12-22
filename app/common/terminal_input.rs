@@ -49,6 +49,9 @@ fn terminal_key(
     alt: bool,
 ) -> TerminalKey {
     let m = key.modifiers;
+    // Option composes a symbol on a printable key. A named key such as an arrow
+    // has nothing to compose, so there it is Alt.
+    let named = key.key_char.is_none() && key.key.chars().nth(1).is_some();
     TerminalKey {
         name: key.key.clone(),
         // AppKit provides the composed symbol as text. For terminal Meta use
@@ -60,7 +63,7 @@ fn terminal_key(
         },
         shift: m.shift,
         control: m.control || control,
-        alt: alt || (m.alt && (!apple || option_as_alt)),
+        alt: alt || (m.alt && (!apple || option_as_alt || named)),
         repeat,
         additional_presses: 0,
     }
@@ -98,6 +101,21 @@ mod tests {
             assert!(meta.alt);
             assert!(terminal_key(&stroke, false, false, false, false, false).alt);
         }
+    }
+
+    #[test]
+    fn option_with_an_arrow_is_alt_on_apple_keyboards() {
+        let stroke = |name: &str| Keystroke {
+            key: name.into(),
+            key_char: None,
+            modifiers: gpui::Modifiers {
+                alt: true,
+                ..Default::default()
+            },
+        };
+        assert!(terminal_key(&stroke("left"), false, true, false, false, false).alt);
+        // A dead key waits for its letter and must not become Alt.
+        assert!(!terminal_key(&stroke("e"), false, true, false, false, false).alt);
     }
 
     #[test]
