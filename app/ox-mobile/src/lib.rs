@@ -36,6 +36,7 @@ mod composer_caret;
 mod composer_mentions;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod conversation_options;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod credentials;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
@@ -274,6 +275,8 @@ fn launch(cx: &mut App) {
     stacksafe::set_minimum_stack_size(MINIMUM_STACK);
     stacksafe::set_stack_allocation_size(STACK_SEGMENT);
     gpui_component::init(cx);
+    #[cfg(target_os = "android")]
+    arcade::install_bold_faces(cx);
     ox_host_web::iroh_link::set_key_source(endpoint_key);
     if let Ok(path) = storage::path("iroh-addresses.json") {
         ox_host_web::iroh_link::set_address_cache(path);
