@@ -2725,8 +2725,9 @@ impl Mobile {
         };
         if sign_in(self.screen) && self.screen != screen {
             // Leaving the sign-in screen ends the process on the host, so no
-            // terminal output or pasted code outlives the view. Switching provider also cancels the old
-            // login before the new screen can start another.
+            // terminal output or pasted code outlives the view. Switching
+            // provider also cancels the old login before the new screen can
+            // start another.
             self.cancel_login(window, cx);
         }
         // The connection status follows a live link. Leaving the screen closes
