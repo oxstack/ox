@@ -48,16 +48,17 @@ static UIColor *OXArcadeColor(uint32_t darkHex, uint32_t lightHex) {
     }];
 }
 
-static BOOL OXViewContainsFirstResponder(UIView *view) {
+static UIView *OXFirstResponder(UIView *view) {
     if (view.isFirstResponder) {
-        return YES;
+        return view;
     }
     for (UIView *subview in view.subviews) {
-        if (OXViewContainsFirstResponder(subview)) {
-            return YES;
+        UIView *responder = OXFirstResponder(subview);
+        if (responder != nil) {
+            return responder;
         }
     }
-    return NO;
+    return nil;
 }
 
 @interface ProbeViewController : UIViewController
@@ -243,7 +244,7 @@ static void OXResumeFrames(void *context) {
         if (!self.isFirstResponder
             && self.viewIfLoaded.window != nil
             && self.presentedViewController == nil
-            && !OXViewContainsFirstResponder(self.view)) {
+            && OXFirstResponder(self.view) == nil) {
             [self becomeFirstResponder];
         }
     } else if (!shortcuts && self.isFirstResponder) {
@@ -325,6 +326,14 @@ static void OXPresentPendingApprovalNotice(void);
     self.window = nil;
 }
 @end
+
+void ox_ios_reload_keyboard(void) {
+    // GPUI makes its text view first responder on a later turn of the queue.
+    dispatch_async(dispatch_get_main_queue(), ^{
+        ProbeAppDelegate *app = (ProbeAppDelegate *)UIApplication.sharedApplication.delegate;
+        [OXFirstResponder(app.mobileController.viewIfLoaded) reloadInputViews];
+    });
+}
 
 static void OXPresentPendingApprovalNotice(void) {
     if (OXPendingApprovalNotice == nil) {

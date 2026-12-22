@@ -50,6 +50,7 @@ use gpui_component::{
     switch::Switch,
     text::{TextView, TextViewState, TextViewStyle},
 };
+use gpui_mobile::KeyboardType;
 use ox_desk_core::worker_roster::{self, Counts as WorkerCounts};
 use ox_desk_core::{
     actions::Action,
@@ -872,7 +873,7 @@ impl Mobile {
                 }
             }),
             cx.subscribe_in(&address, window, |_, _, event, window, cx| {
-                keyboard(event, window, cx)
+                keyboard_for(KeyboardType::URL, event, window, cx)
             }),
             cx.subscribe_in(&code, window, |_, _, event, window, cx| {
                 keyboard(event, window, cx)
@@ -6526,6 +6527,8 @@ thread_local! {
     static KEYBOARD_ROOT_FOCUS: std::cell::RefCell<Option<gpui::FocusHandle>> =
         const { std::cell::RefCell::new(None) };
     static KEYBOARD_GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static KEYBOARD_TYPE: std::cell::Cell<KeyboardType> =
+        const { std::cell::Cell::new(KeyboardType::Default) };
 }
 
 fn next_keyboard_generation() -> u64 {
@@ -6547,8 +6550,29 @@ fn any_field_focused(window: &Window, cx: &App) -> bool {
 }
 
 pub(crate) fn show_keyboard() {
+    show_keyboard_for(KeyboardType::Default);
+}
+
+/// Bring back the keyboard of the field that already has focus.
+pub(crate) fn reopen_keyboard() {
+    show_keyboard_for(KEYBOARD_TYPE.with(std::cell::Cell::get));
+}
+
+fn show_keyboard_for(kind: KeyboardType) {
     next_keyboard_generation();
-    gpui_mobile::show_keyboard();
+    let previous = KEYBOARD_TYPE.with(|current| current.replace(kind));
+    gpui_mobile::show_keyboard_with_type(kind);
+    #[cfg(target_os = "ios")]
+    if previous != kind {
+        unsafe extern "C" {
+            fn ox_ios_reload_keyboard();
+        }
+        // Every field shares one UIKit view. While it stays the first
+        // responder, UIKit keeps the previous field's keys until told.
+        unsafe { ox_ios_reload_keyboard() };
+    }
+    #[cfg(not(target_os = "ios"))]
+    let _ = previous;
 }
 
 pub(crate) fn hide_keyboard_now() {
@@ -6572,8 +6596,19 @@ pub(crate) fn hide_keyboard_on_blur(window: &mut Window, cx: &mut App) {
 }
 
 pub(crate) fn keyboard(event: &InputEvent, window: &mut Window, cx: &mut App) {
+    keyboard_for(KeyboardType::Default, event, window, cx);
+}
+
+/// [`keyboard`] for a field whose content has a keyboard of its own, such as a
+/// number or an address.
+pub(crate) fn keyboard_for(
+    kind: KeyboardType,
+    event: &InputEvent,
+    window: &mut Window,
+    cx: &mut App,
+) {
     match event {
-        InputEvent::Focus => show_keyboard(),
+        InputEvent::Focus => show_keyboard_for(kind),
         InputEvent::Blur => hide_keyboard_on_blur(window, cx),
         _ => {}
     }

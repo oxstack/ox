@@ -887,7 +887,11 @@ in issue #89.
   and rotate with a draft present. Check the caret and composer visibility.
 - Try autocorrect, dictation, selection handles, replacement, paste, a
   composed emoji, and a multistage IME if available. Check that characters
-  arrive exactly once. The pinned mobile backend currently disables autocorrect.
+  arrive exactly once. Autocorrect works in the iPhone message box. The pinned
+  mobile backend turns it off in the other fields and clears its document after
+  each word, so capitalization cannot be enabled there either.
+- Copy in another app and paste into the message box, a settings field and a
+  terminal. Copy from each and from a selected answer, then paste in another app.
 - Try a hardware keyboard's arrows, Shift-selection, Cmd+C/V, Backspace,
   Return, and modified Return.
 - Scroll and fling the list, stop momentum with a tap, and try long press.
