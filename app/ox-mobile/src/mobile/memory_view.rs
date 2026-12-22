@@ -1,4 +1,4 @@
-use super::{Mobile, Screen, button, keyboard, scroll};
+use super::{Mobile, Screen, button, conversation_rows, keyboard, scroll};
 use crate::{
     arcade::{self, Palette, Tone},
     keyboard_on_tap,
@@ -886,12 +886,12 @@ impl Mobile {
                     view = view.children(filtered.into_iter().enumerate().map(|(index, entry)| {
                         let mut row = arcade::card(palette)
                             .gap(px(6.))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(rgb(palette.fg))
-                                    .child(entry.text.clone()),
-                            )
+                            .child(div().text_sm().text_color(rgb(palette.fg)).child(
+                                conversation_rows::selectable(
+                                    format!("memory-text-{index}"),
+                                    entry.text.clone(),
+                                ),
+                            ))
                             .child(
                                 div()
                                     .text_xs()

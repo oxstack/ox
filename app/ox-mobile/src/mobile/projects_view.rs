@@ -11,7 +11,7 @@ use super::{
 };
 use crate::{
     arcade::{self, Palette, Tone},
-    catalog,
+    catalog, code_copy,
     defined_projects::{self as defined, Recent, RecentRow, RulesDraft},
     keyboard_on_tap,
     launch_cache::{LaunchCache, SavedDirectory, SavedSupport},
@@ -835,6 +835,28 @@ impl Mobile {
                         .truncate()
                         .child(format!("{name} · {branch} · {state}")),
                 )
+                .when_some(worktree.branch.clone(), |row, branch| {
+                    let key = code_copy::scoped_key(
+                        "",
+                        "",
+                        "",
+                        &worktree.path.to_string_lossy(),
+                        None,
+                        &branch,
+                    );
+                    row.child(
+                        code_copy::quiet_copy(
+                            gpui::SharedString::from(format!("worktree-copy-{name}")),
+                            palette,
+                            &key,
+                            "Copy branch",
+                            "branch name",
+                        )
+                        .on_click(move |_, _, cx| {
+                            code_copy::copy_text(key.clone(), &branch, cx);
+                        }),
+                    )
+                })
                 .when(!confirming && !busy, |row| {
                     row.child(
                         button(
