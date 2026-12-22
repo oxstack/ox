@@ -277,10 +277,13 @@ alerts on.
 - Revocation is the host deleting the routing token. Nothing remains at the
   worker to revoke or to leak.
 - The host associates each routable session alert's random reference with
-  its recipient, exact route and thread in a bounded in-memory cache. The
-  address is available through a signed lookup by that same paired phone
-  while its enrollment is active and the reference is current. The worker
-  receives the reference without the route or thread.
+  its recipient, exact route and thread for seven days, because a
+  notification stays on the phone after its delivery deadline. The bounded
+  list is kept in an owner-only file in the host state directory, so it holds
+  project paths and thread IDs across a restart. The address is available
+  through a signed lookup by that same paired phone while its enrollment is
+  active, and the host drops a phone's addresses when it is unpaired. The
+  worker receives the reference without the route or thread.
 
 ### Live Activity completion
 

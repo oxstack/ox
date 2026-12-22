@@ -988,7 +988,7 @@ impl PairedClient {
                 } else if purpose == "terminal" {
                     "On the host, run ox host devices, then ox host terminal <device> on."
                 } else {
-                    "This desktop needs to pair again. Run ox host pair on the host."
+                    "This device needs to pair again. Run ox host pair on the host."
                 },
                 Duration::from_secs(12),
             )
