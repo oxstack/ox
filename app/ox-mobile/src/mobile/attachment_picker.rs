@@ -154,6 +154,34 @@ pub extern "system" fn Java_dev_ox_mobile_OXImagePickerActivity_nativeResult<'lo
     report(request as u64, status, result);
 }
 
+/// Starts reading an image from the clipboard and reports it like a picked
+/// one. False when the clipboard holds text or no image.
+#[cfg(target_os = "android")]
+fn read_copied_image(request: u64, budget: usize) -> bool {
+    use jni::objects::JValue;
+    gpui_mobile::android::jni::with_env(|env| {
+        let activity = gpui_mobile::android::jni::activity(env)?;
+        let class =
+            gpui_mobile::android::jni::find_app_class(env, "dev.ox.mobile.OXImagePickerActivity")?;
+        env.call_static_method(
+            &class,
+            jni::jni_str!("paste"),
+            jni::jni_sig!("(Landroid/app/Activity;JI)Z"),
+            &[
+                JValue::Object(&activity),
+                JValue::Long(request as i64),
+                JValue::Int(budget as i32),
+            ],
+        )
+        .and_then(|value| value.z())
+        .map_err(|error| {
+            env.exception_clear();
+            error.to_string()
+        })
+    })
+    .unwrap_or(false)
+}
+
 fn report(request: u64, status: i32, bytes: Option<Picked>) {
     let failed = "Could not read this attachment. Try choosing it again.";
     let result = match status {
@@ -267,6 +295,52 @@ impl Mobile {
         cx.notify();
     }
 
+    /// Attaches a copied image. False leaves Paste to the message box.
+    #[cfg(target_os = "android")]
+    pub(super) fn paste_image(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.can_attach_from_composer() {
+            return false;
+        }
+        let (Some(binding), Some(budget)) = (self.attachment_binding(), self.attachment_budget())
+        else {
+            return false;
+        };
+        let request = SERIAL.fetch_add(1, Ordering::Relaxed);
+        if !read_copied_image(request, budget) {
+            return false;
+        }
+        self.image_picker.pending = Some(Pending {
+            request,
+            binding: Some(binding),
+        });
+        self.clear_error();
+        cx.notify();
+        true
+    }
+
+    /// Attaches the image UIKit read for Paste in the native message box.
+    /// Empty bytes mean UIKit offered an image and then could not read it.
+    #[cfg(target_os = "ios")]
+    pub(super) fn paste_image(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
+        if !self.can_attach_from_composer() {
+            return;
+        }
+        let Some(binding) = self.attachment_binding() else {
+            return;
+        };
+        self.clear_error();
+        if bytes.is_empty() {
+            self.failure(
+                std::io::Error::other("Could not read the copied image. Try copying it again."),
+                cx,
+            );
+            return;
+        }
+        let request = SERIAL.fetch_add(1, Ordering::Relaxed);
+        self.attach_picked(request, binding, Picked { bytes, name: None }, cx);
+        cx.notify();
+    }
+
     pub(super) fn finish_image_pick(&mut self, event: Event, cx: &mut Context<Self>) {
         let Some(pending) = self.image_picker.pending.as_ref() else {
             return;
@@ -282,9 +356,6 @@ impl Mobile {
         else {
             return;
         };
-        let Some(budget) = self.attachment_budget() else {
-            return;
-        };
         let pick = match event.result {
             Ok(Some(pick)) => pick,
             Ok(None) => return,
@@ -293,16 +364,31 @@ impl Mobile {
                 return;
             }
         };
+        self.attach_picked(event.request, expected_binding, pick, cx);
+    }
+
+    fn attach_picked(
+        &mut self,
+        request: u64,
+        expected_binding: Binding,
+        pick: Picked,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(budget) = self.attachment_budget() else {
+            return;
+        };
         let store = self.store().expect("attachment budget requires a store");
         let inline_images = store.replica_can_attach_image(self.owner());
         let all_files = store.replica_can_attach_file(self.owner());
-        let request = pending.request;
         let pick_len = pick.bytes.len();
         let encode = cx.background_spawn(async move {
+            let name = pick
+                .name
+                .or_else(|| image_attachments::pasted_name(&pick.bytes));
             image_attachments::encode(
                 &pick.bytes,
                 budget,
-                pick.name.as_deref().filter(|_| all_files),
+                name.as_deref().filter(|_| all_files),
                 inline_images,
             )
         });

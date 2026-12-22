@@ -28,16 +28,15 @@ pub(crate) fn remaining(images: &[ImageInput]) -> usize {
     })
 }
 
-pub(crate) fn encode(
-    bytes: &[u8],
-    budget: usize,
-    document_name: Option<&str>,
-    inline_images: bool,
-) -> Result<ImageInput, &'static str> {
-    if bytes.len() > budget.min(MAX_BYTES) {
-        return Err("Choose up to 10 attachments totaling 24 MiB or less.");
-    }
-    let mime = match bytes {
+/// The name a pasted image is sent under when the host takes files and not
+/// inline images. The clipboard has none.
+pub(crate) fn pasted_name(bytes: &[u8]) -> Option<String> {
+    let extension = image_mime(bytes)?.strip_prefix("image/")?;
+    Some(format!("Pasted image.{extension}"))
+}
+
+fn image_mime(bytes: &[u8]) -> Option<&'static str> {
+    match bytes {
         [137, b'P', b'N', b'G', 13, 10, 26, 10, ..] => Some("image/png"),
         [255, 216, 255, ..] => Some("image/jpeg"),
         [b'G', b'I', b'F', b'8', b'7' | b'9', b'a', ..] => Some("image/gif"),
@@ -57,8 +56,19 @@ pub(crate) fn encode(
             ..,
         ] => Some("image/webp"),
         _ => None,
-    };
-    let Some(mime) = mime.filter(|_| inline_images) else {
+    }
+}
+
+pub(crate) fn encode(
+    bytes: &[u8],
+    budget: usize,
+    document_name: Option<&str>,
+    inline_images: bool,
+) -> Result<ImageInput, &'static str> {
+    if bytes.len() > budget.min(MAX_BYTES) {
+        return Err("Choose up to 10 attachments totaling 24 MiB or less.");
+    }
+    let Some(mime) = image_mime(bytes).filter(|_| inline_images) else {
         let name = document_name.ok_or("Choose a PNG, JPEG, GIF, or WebP image.")?;
         if !ox_desk_core::mentions::valid_upload_name(name) {
             return Err("Rename this file and choose it again.");
@@ -88,6 +98,22 @@ mod tests {
         assert!(
             matches!(doc, ImageInput::Document { name, data: encoded } if name == "Plan.pdf" && encoded.as_ref() == STANDARD.encode(data))
         );
+    }
+
+    #[test]
+    fn a_pasted_image_becomes_a_named_file_on_a_host_without_inline_images() {
+        let png = b"\x89PNG\r\n\x1a\nfixture";
+        let name = pasted_name(png);
+        assert_eq!(name.as_deref(), Some("Pasted image.png"));
+        assert!(matches!(
+            encode(png, png.len(), name.as_deref(), true),
+            Ok(ImageInput::Clipboard(..))
+        ));
+        assert!(matches!(
+            encode(png, png.len(), name.as_deref(), false),
+            Ok(ImageInput::Document { name, .. }) if name == "Pasted image.png"
+        ));
+        assert_eq!(pasted_name(b"<svg/>"), None);
     }
 
     #[test]

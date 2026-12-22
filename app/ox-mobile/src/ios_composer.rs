@@ -12,6 +12,9 @@ pub(crate) enum Action {
     Stop,
     Attach(crate::mobile::attachment_picker::Source),
     ReadTranscript,
+    /// The encoded image UIKit read from the clipboard, or nothing if it could
+    /// not be read.
+    PasteImage(Vec<u8>),
     /// The UIKit editor's selection together with the exact draft it sits in.
     /// `caret` is a collapsed insertion point in UTF-8 bytes, or `None` for a
     /// multi-character or otherwise unusable selection.
@@ -241,6 +244,30 @@ unsafe extern "C" fn ox_mobile_composer_selection(
                 epoch,
                 revision,
                 action: Action::Select { text, caret },
+            });
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ox_mobile_composer_paste_image(
+    epoch: u64,
+    revision: u64,
+    bytes: *const u8,
+    len: usize,
+) {
+    let image = if len == 0 || len > crate::image_attachments::MAX_BYTES {
+        Vec::new()
+    } else {
+        // UIKit owns these bytes and keeps them alive until we return.
+        unsafe { slice::from_raw_parts(bytes, len) }.to_vec()
+    };
+    EVENTS.with_borrow(|events| {
+        if let Some(sender) = events {
+            let _ = sender.send(Event {
+                epoch,
+                revision,
+                action: Action::PasteImage(image),
             });
         }
     });

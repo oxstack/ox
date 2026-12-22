@@ -19,7 +19,7 @@ import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
-/** Opens the system document picker and returns only the selected image bytes. */
+/** Returns the bytes of an attachment picked in the system document picker, or of a copied image. */
 public final class OXImagePickerActivity extends Activity {
     private static final String REQUEST = "dev.ox.mobile.IMAGE_REQUEST";
     private static final int PICK_IMAGE = 9402;
@@ -78,6 +78,32 @@ public final class OXImagePickerActivity extends Activity {
         });
     }
 
+    /** Reads a copied image the way a picked one is read. False means there is none. */
+    public static boolean paste(Activity activity, long id, int budget) {
+        Uri uri = OxClipboard.image(activity);
+        if (uri == null) return false;
+        ContentResolver resolver = activity.getApplicationContext().getContentResolver();
+        MAIN.post(() -> {
+            if (id == 0 || budget <= 0 || budget > MAX_BYTES || pending != null) {
+                nativeResult(id, FAILED, null, null);
+                return;
+            }
+            Request pasted = new Request(id, budget, false);
+            pasted.reading = true;
+            pending = pasted;
+            start(pasted, resolver, uri);
+        });
+        return true;
+    }
+
+    private static void start(Request selected, ContentResolver resolver, Uri uri) {
+        try {
+            READER.execute(() -> read(selected, resolver, uri));
+        } catch (RejectedExecutionException error) {
+            complete(selected, FAILED, null);
+        }
+    }
+
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -120,14 +146,8 @@ public final class OXImagePickerActivity extends Activity {
             return;
         }
 
-        Request selected = request;
-        selected.reading = true;
-        ContentResolver resolver = getApplicationContext().getContentResolver();
-        try {
-            READER.execute(() -> read(selected, resolver, uri));
-        } catch (RejectedExecutionException error) {
-            complete(selected, FAILED, null);
-        }
+        request.reading = true;
+        start(request, getApplicationContext().getContentResolver(), uri);
     }
 
     private static void read(Request selected, ContentResolver resolver, Uri uri) {
