@@ -30,6 +30,8 @@ use crate::{
     terminal::Terminal,
     turn_review, updates,
 };
+#[cfg(target_os = "android")]
+use gpui::EntityInputHandler as _;
 use gpui::{
     AnyElement, App, AppContext, ClickEvent, Context, Entity, Focusable as _,
     InteractiveElement as _, IntoElement, ListAlignment, ListState, MouseButton,
@@ -37,8 +39,6 @@ use gpui::{
     Styled as _, Subscription, Task, WeakEntity, Window, div, prelude::FluentBuilder, px, relative,
     rgb,
 };
-#[cfg(target_os = "android")]
-use gpui::{ClipboardItem, EntityInputHandler as _};
 #[cfg(target_os = "android")]
 use gpui_component::input::{Textarea, TextareaState};
 use gpui_component::{
@@ -3157,17 +3157,7 @@ impl Mobile {
 
     /// Read the system clipboard from an explicit user action.
     pub(crate) fn read_clipboard(cx: &gpui::App) -> Option<String> {
-        #[cfg(target_os = "android")]
-        {
-            let _ = cx;
-            // GPUI's Android store is in-process; the package reads the system
-            // clipboard a link was copied to.
-            gpui_mobile::packages::clipboard::get_text().ok().flatten()
-        }
-        #[cfg(target_os = "ios")]
-        {
-            cx.read_from_clipboard().and_then(|item| item.text())
-        }
+        cx.read_from_clipboard().and_then(|item| item.text())
     }
 
     fn sync_handoff_brokers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -13529,10 +13519,6 @@ impl Mobile {
                         )
                         .on_click(cx.listener(move |app, _, _, cx| {
                             let ok = turn_review::write_clipboard(&cmd_text);
-                            #[cfg(target_os = "android")]
-                            if ok {
-                                cx.write_to_clipboard(ClipboardItem::new_string(cmd_text.clone()));
-                            }
                             if ok {
                                 arcade::haptics::trigger(arcade::haptics::Haptic::Light);
                                 app.copied_ask_id = Some(ask_id.clone());
@@ -15427,11 +15413,6 @@ impl Mobile {
         let succeeded = turn_review::write_clipboard(text);
         if succeeded {
             arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-        }
-        // GPUI's Android editor reads its own clipboard store for in-app paste.
-        #[cfg(target_os = "android")]
-        if succeeded {
-            cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
         }
         state.record_copy(kind, succeeded);
         cx.notify();

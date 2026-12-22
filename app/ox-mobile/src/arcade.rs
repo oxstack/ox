@@ -1015,10 +1015,6 @@ mod gpui_impl {
                                     );
                                     return;
                                 }
-                                #[cfg(target_os = "android")]
-                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                    copy.clone(),
-                                ));
                                 haptics::trigger(haptics::Haptic::Light);
                                 let duration = Duration::from_millis(1_500);
                                 cx.set_global(ErrorCopy {

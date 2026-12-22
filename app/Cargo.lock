@@ -6021,6 +6021,7 @@ dependencies = [
  "base64 0.22.1",
  "core-foundation 0.10.0",
  "flume",
+ "futures-channel",
  "getrandom 0.3.4",
  "gpui-component",
  "gpui-kit-assets",

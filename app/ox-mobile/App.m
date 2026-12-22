@@ -8,6 +8,19 @@
 #import "Composer.h"
 #import "PushBridge.h"
 
+bool ox_ios_open_url(const uint8_t *bytes, size_t length) {
+    if (bytes == NULL || !NSThread.isMainThread) return false;
+    NSString *text = [[NSString alloc] initWithBytes:bytes length:length encoding:NSUTF8StringEncoding];
+    NSURL *url = text == nil ? nil : [NSURL URLWithString:text];
+    if (url == nil) return false;
+    [UIApplication.sharedApplication openURL:url options:@{} completionHandler:nil];
+    return true;
+}
+
+void ox_ios_clear_clipboard(void) {
+    UIPasteboard.generalPasteboard.items = @[];
+}
+
 bool ox_ios_copy_patch(const uint8_t *bytes, size_t length) {
     if (bytes == NULL || length == 0 || !NSThread.isMainThread) return false;
     @autoreleasepool {
@@ -94,8 +107,7 @@ static void OXResumeFrames(void *context);
     ]];
 
     gpui_ios_set_embedded();
-    gpui_ios_register_app();
-    gpui_ios_run_demo();
+    ox_ios_run_app();
     _gpuiWindow = gpui_ios_get_window();
     _gpuiController = (__bridge UIViewController *)gpui_ios_view_controller(_gpuiWindow);
     NSAssert(_gpuiWindow && _gpuiController, @"GPUI did not create an embedded window");

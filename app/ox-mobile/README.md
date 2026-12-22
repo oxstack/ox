@@ -1031,7 +1031,8 @@ Touch and hold terminal text, drag to extend the selection, then choose
 **Copy selection** in the menu. Pinch to zoom or change the font in **Display options**.
 Use **Find** to search the host’s scrollback. When the shell emits prompt
 marks, use **Previous prompt**, **Next prompt**, or select part of a command’s
-output and tap **Copy command output**. **New shell here** opens another
+output and tap **Copy command output**. A program can copy too; the terminal
+shows **Copied** for a moment when it does. **New shell here** opens another
 terminal in the working directory reported by the current shell.
 
 In a conversation, **Tools → Terminal in this conversation** opens a shell below the transcript in the agent's directory, and **Terminal** on a suggested shell command puts that command at its prompt. [Details](../README.md#open-a-terminal-in-the-conversation)

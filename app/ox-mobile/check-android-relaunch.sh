@@ -165,6 +165,16 @@ fi
 printf 'OX Mobile ended PID %s with Back and relaunched as resumed PID %s with no crash.\n' \
   "$old_pid" "$new_pid"
 
+timeout "$launch_timeout" "$adb" shell am start -S -W -n "$component" \
+  --ez ox-clipboard-test true > "$artifacts/clipboard-launch.txt" 2>&1 \
+  || diagnose "The clipboard check did not launch."
+clipboard_matched() {
+  timeout 15 "$adb" logcat -d -s ox-mobile:I 2>/dev/null \
+    | grep -F 'OX Mobile clipboard round trip matched' > /dev/null
+}
+wait_for "OX and the system clipboard to agree" 30 clipboard_matched \
+  || diagnose "OX Mobile did not copy to and paste from the Android clipboard."
+
 # Use a separate debug launch after the ordinary Back/relaunch assertions.
 timeout "$launch_timeout" "$adb" shell am start -S -W -n "$component" \
   --ez ox-terminal-grid-test true > "$artifacts/terminal-grid-launch.txt" 2>&1 \

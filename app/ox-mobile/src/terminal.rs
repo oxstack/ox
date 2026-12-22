@@ -182,6 +182,8 @@ pub(crate) struct Terminal {
     display: display::Display,
     show_display_controls: bool,
     copy_feedback: Option<Task<()>>,
+    /// Shows for a moment that a program copied something.
+    program_copied: Option<Task<()>>,
     error: Option<String>,
     size: Option<(u16, u16)>,
     scroll_remainder: f32,
@@ -405,6 +407,7 @@ impl Terminal {
             display: display::Display::default(),
             show_display_controls: false,
             copy_feedback: None,
+            program_copied: None,
             error: None,
             size: None,
             scroll_remainder: 0.,
@@ -564,6 +567,7 @@ impl Terminal {
         self.display = display::Display::default();
         self.show_display_controls = false;
         self.copy_feedback = None;
+        self.program_copied = None;
         self.error = None;
         self.phase = Phase::Connecting;
         self.size = None;
@@ -824,15 +828,12 @@ impl Terminal {
                 self.program_title = (!title.is_empty()).then_some(title)
             }
             TerminalNotice::CommandOutput { text } | TerminalNotice::ClipboardWrite { text } => {
-                cx.write_to_clipboard(ClipboardItem::new_string(text))
+                self.program_copy(text, cx)
             }
             TerminalNotice::ClipboardRead { id } => {
                 self.clipboard_request = Some(id);
                 self.expire_clipboard_request(id, cx);
-                if self.allow_clipboard_reads
-                    && self.focus.is_focused(window)
-                    && window.is_window_active()
-                {
+                if self.allow_clipboard_reads && self.in_use(window) {
                     self.clipboard_reply(true, cx);
                 }
             }
@@ -847,6 +848,41 @@ impl Terminal {
                 });
             }
         }
+    }
+
+    /// Whether the person has this terminal in front of them. Hiding the
+    /// software keyboard to read the output does not change that.
+    fn in_use(&self, window: &Window) -> bool {
+        self.visible && window.is_window_active()
+    }
+
+    fn program_copy(&mut self, text: String, cx: &mut Context<Self>) {
+        let cleared = text.is_empty();
+        let copied = crate::turn_review::write_clipboard(&text);
+        if !copied {
+            // Clears the clipboard, or keeps text the phone refused for OX.
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+        if cleared {
+            return;
+        }
+        if !copied {
+            self.notice = Some(
+                "The copied text is too large for other apps. You can still paste it in OX.".into(),
+            );
+            return;
+        }
+        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+        let timer = cx
+            .background_executor()
+            .timer(std::time::Duration::from_secs(2));
+        self.program_copied = Some(cx.spawn(async move |this, cx| {
+            timer.await;
+            let _ = this.update(cx, |terminal, cx| {
+                terminal.program_copied = None;
+                cx.notify();
+            });
+        }));
     }
 
     fn operate(&mut self, input: Input) -> bool {
@@ -956,6 +992,9 @@ impl Terminal {
     fn paste_clipboard(&mut self, cx: &mut Context<Self>) {
         if let Some(text) = input::clipboard(cx) {
             self.paste(text, false, cx);
+        } else {
+            self.notice = Some("No text to paste.".into());
+            cx.notify();
         }
     }
 
@@ -2153,7 +2192,7 @@ impl Render for Terminal {
             if self.theme != Some(theme) && self.operate(Input::Theme { theme }) {
                 self.theme = Some(theme);
             }
-            let focused = self.focus.is_focused(window) && window.is_window_active();
+            let focused = self.in_use(window);
             if self.focused != focused && self.operate(Input::Focus { focused }) {
                 self.focused = focused;
                 if focused {
@@ -2396,6 +2435,17 @@ impl Render for Terminal {
                                 })),
                             )
                         }),
+                )
+            })
+            .when(self.program_copied.is_some(), |view| {
+                view.child(
+                    div()
+                        .id("terminal-program-copied")
+                        .absolute()
+                        .top(px(8.))
+                        .right(px(8.))
+                        .role(gpui::Role::Status)
+                        .child(arcade::status_pill(palette, Tone::Success, "Copied", cx)),
                 )
             })
             .when(self.menu_open, |view| view.child(self.menu(palette, cx)))
