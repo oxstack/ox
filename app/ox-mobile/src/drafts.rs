@@ -21,6 +21,7 @@
 use ox_desk_core::{
     conversation_drafts::{self, DraftFile, SavedDraft, SavedRestore},
     host_protocol::Scope,
+    store::replica::UnconfirmedSend,
 };
 use std::{
     fs, io,
@@ -44,6 +45,8 @@ pub(crate) struct DraftKey {
     pub(crate) credential: String,
     pub(crate) scope: Scope,
 }
+
+type Saved = (Vec<SavedDraft>, Vec<SavedRestore>, Vec<UnconfirmedSend>);
 
 #[derive(Clone)]
 pub(crate) struct DraftStorage {
@@ -69,15 +72,17 @@ impl DraftStorage {
         Ok(storage)
     }
 
-    /// The saved composer texts and the host restore identities already
-    /// applied for `scope`, from one read of the file.
-    pub(crate) fn restore(&self, scope: &Scope) -> (Vec<SavedDraft>, Vec<SavedRestore>) {
+    /// The saved composer texts, the host restore identities already applied
+    /// and the sends the host never confirmed for `scope`, from one read of the
+    /// file.
+    pub(crate) fn restore(&self, scope: &Scope) -> Saved {
         match DraftFile::load(&self.path, &self.identity) {
             Ok(file) => (
                 file.for_scope(scope).collect(),
                 file.restored_for_scope(scope).collect(),
+                file.unconfirmed_for_scope(scope),
             ),
-            Err(_) => (vec![], vec![]),
+            Err(_) => Saved::default(),
         }
     }
 
@@ -86,21 +91,12 @@ impl DraftStorage {
         scope: &Scope,
         drafts: impl IntoIterator<Item = (Option<String>, String)>,
         restored: impl IntoIterator<Item = (String, String)>,
+        unconfirmed: impl IntoIterator<Item = UnconfirmedSend>,
     ) -> io::Result<()> {
         let mut file = DraftFile::load(&self.path, &self.identity)?;
         file.replace_scope(scope, drafts);
         file.replace_restored(scope, restored);
-        file.save(&self.path)?;
-        if let Err(error) = self.protect() {
-            let _ = conversation_drafts::remove(&self.path);
-            return Err(error);
-        }
-        Ok(())
-    }
-
-    pub(crate) fn remove(&self, scope: &Scope, thread: Option<&str>) -> io::Result<()> {
-        let mut file = DraftFile::load(&self.path, &self.identity)?;
-        file.remove(scope, thread);
+        file.replace_unconfirmed(scope, unconfirmed);
         file.save(&self.path)?;
         if let Err(error) = self.protect() {
             let _ = conversation_drafts::remove(&self.path);
@@ -187,10 +183,7 @@ enum DraftWriteOp {
         scope: Scope,
         drafts: Vec<(Option<String>, String)>,
         restored: Vec<(String, String)>,
-    },
-    Remove {
-        scope: Scope,
-        thread: Option<String>,
+        unconfirmed: Vec<UnconfirmedSend>,
     },
     Flush(flume::Sender<()>),
 }
@@ -220,11 +213,10 @@ impl DraftWriter {
                             scope,
                             drafts,
                             restored,
+                            unconfirmed,
                         } => {
-                            let _ = worker_storage.replace_scope(&scope, drafts, restored);
-                        }
-                        DraftWriteOp::Remove { scope, thread } => {
-                            let _ = worker_storage.remove(&scope, thread.as_deref());
+                            let _ =
+                                worker_storage.replace_scope(&scope, drafts, restored, unconfirmed);
                         }
                         DraftWriteOp::Flush(done) => {
                             let _ = done.send(());
@@ -245,32 +237,20 @@ impl DraftWriter {
         scope: Scope,
         drafts: Vec<(Option<String>, String)>,
         restored: Vec<(String, String)>,
+        unconfirmed: Vec<UnconfirmedSend>,
     ) {
         if let Some(tx) = &self.tx {
             let _ = tx.send(DraftWriteOp::ReplaceScope {
                 scope,
                 drafts,
                 restored,
+                unconfirmed,
             });
         } else {
-            let _ = self.storage.replace_scope(&scope, drafts, restored);
+            let _ = self
+                .storage
+                .replace_scope(&scope, drafts, restored, unconfirmed);
         }
-    }
-
-    pub(crate) fn remove(&self, scope: Scope, thread: Option<String>) {
-        if let Some(tx) = &self.tx {
-            let _ = tx.send(DraftWriteOp::Remove { scope, thread });
-        } else {
-            let _ = self.storage.remove(&scope, thread.as_deref());
-        }
-    }
-
-    /// Remove one persisted draft and wait until the deletion completes on disk.
-    /// Used before dispatching a send so a crash after the host accepts the prompt
-    /// cannot restore and duplicate it on relaunch.
-    pub(crate) fn remove_and_flush(&self, scope: Scope, thread: Option<String>) {
-        self.remove(scope, thread);
-        self.flush();
     }
 
     /// Wait until every previously enqueued write has finished on disk.
@@ -283,7 +263,7 @@ impl DraftWriter {
         }
     }
 
-    pub(crate) fn restore(&self, scope: &Scope) -> (Vec<SavedDraft>, Vec<SavedRestore>) {
+    pub(crate) fn restore(&self, scope: &Scope) -> Saved {
         self.flush();
         self.storage.restore(scope)
     }
@@ -389,7 +369,7 @@ mod tests {
 
     fn save_draft(storage: &DraftStorage, scope: &Scope, text: &str) {
         storage
-            .replace_scope(scope, [(None, text.to_owned())], [])
+            .replace_scope(scope, [(None, text.to_owned())], [], [])
             .unwrap();
     }
 
@@ -578,11 +558,11 @@ mod tests {
         let scope = scope("/p");
         DraftStorage::open_in(dir.path(), A, "identity-a")
             .unwrap()
-            .replace_scope(&scope, [(None, "a".into())], [])
+            .replace_scope(&scope, [(None, "a".into())], [], [])
             .unwrap();
         DraftStorage::open_in(dir.path(), B, "identity-b")
             .unwrap()
-            .replace_scope(&scope, [(None, "b".into())], [])
+            .replace_scope(&scope, [(None, "b".into())], [], [])
             .unwrap();
         DraftFile::empty("identity-a")
             .save(&dir.path().join(LEGACY_FILE))
@@ -634,7 +614,7 @@ mod tests {
         let storage = DraftStorage::open_in(dir.path(), A, "identity-a").unwrap();
         {
             let writer = DraftWriter::new(storage.clone());
-            writer.replace_scope(scope.clone(), vec![(None, "first".into())], vec![]);
+            writer.replace_scope(scope.clone(), vec![(None, "first".into())], vec![], vec![]);
             writer.replace_scope(
                 scope.clone(),
                 vec![
@@ -642,33 +622,50 @@ mod tests {
                     (Some("t1".into()), "thread draft".into()),
                 ],
                 vec![],
+                vec![],
             );
-            writer.remove(scope.clone(), None);
             writer.replace_scope(
                 scope.clone(),
                 vec![(Some("t1".into()), "final thread draft".into())],
+                vec![],
                 vec![],
             );
             // Dropping `writer` must flush every queued write before returning.
         }
         let reloaded = DraftStorage::open_in(dir.path(), A, "identity-a").unwrap();
-        let (drafts, _) = reloaded.restore(&scope);
+        let (drafts, _, _) = reloaded.restore(&scope);
         assert_eq!(drafts.len(), 1);
         assert_eq!(drafts[0].thread(), Some("t1"));
         assert_eq!(drafts[0].text(), "final thread draft");
+    }
 
-        // `remove_and_flush` persists the deletion before returning, so a direct
-        // read from disk immediately observes it without waiting for Drop.
-        let writer = DraftWriter::new(reloaded.clone());
+    #[test]
+    fn a_send_is_on_disk_before_the_host_can_answer_and_leaves_when_it_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let scope = scope("/work/sent");
+        let storage = DraftStorage::open_in(dir.path(), A, "identity-a").unwrap();
+        let writer = DraftWriter::new(storage.clone());
+        let send = UnconfirmedSend {
+            thread: Some("t1".into()),
+            text: "do not lose me".into(),
+            attachments: 0,
+            seen: 1,
+            after: None,
+        };
         writer.replace_scope(
             scope.clone(),
-            vec![(Some("t1".into()), "queued before send".into())],
+            vec![(Some("t1".into()), "do not lose me".into())],
+            vec![],
             vec![],
         );
-        writer.remove_and_flush(scope.clone(), Some("t1".into()));
-        let (on_disk_immediately, _) = reloaded.restore(&scope);
-        assert!(on_disk_immediately.is_empty());
-        let (after_remove, _) = writer.restore(&scope);
-        assert!(after_remove.is_empty());
+        writer.replace_scope(scope.clone(), vec![], vec![], vec![send.clone()]);
+        writer.flush();
+        // Another process reads the file: the message is known to be sent,
+        // and is not a draft to send again without a look.
+        let (drafts, _, unconfirmed) = storage.restore(&scope);
+        assert!(drafts.is_empty());
+        assert_eq!(unconfirmed, [send]);
+        writer.replace_scope(scope.clone(), vec![], vec![], vec![]);
+        assert!(writer.restore(&scope).2.is_empty());
     }
 }

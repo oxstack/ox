@@ -12,6 +12,7 @@ use crate::{
         Mobile, Screen, button, column, keyboard,
         scroll_rows::{ScrollRows, mobile_list},
     },
+    reconnect::{self, Backoff},
     remote::{self, CatalogEvent},
     session_tree::{self, FoldState, ParentLookup, Role, TreeCounts, TreeInput, TreeRow},
 };
@@ -29,7 +30,7 @@ use ox_desk_core::{
     live_catalog::LiveCatalogEvent,
 };
 use ox_host_web::client::PairedClient;
-use std::{cell::RefCell, collections::HashSet, io};
+use std::{cell::RefCell, collections::HashSet, io, time::Instant};
 
 pub(crate) use crate::defined_projects::Status as ProjectStatus;
 
@@ -94,6 +95,12 @@ pub(crate) struct Catalog {
     pinned_projects: Vec<(Project, ProjectStatus)>,
     watch: Option<remote::CatalogWatch>,
     startup: Option<Task<()>>,
+    backoff: Backoff,
+    /// Wakes the view when the next attempt is due.
+    retry_timer: Option<Task<()>>,
+    /// This watch follows an interruption, so its first rows keep the list's
+    /// folds as they are.
+    resuming: bool,
     pending: Option<PendingOpen>,
     dismissed_disconnect: Option<String>,
     _search: Subscription,
@@ -102,8 +109,19 @@ pub(crate) struct Catalog {
 enum State {
     Loading,
     Ready,
+    /// The link dropped a moment ago. The rows stay while it is opened again.
+    Reconnecting,
+    /// Attempts go on, but the host has been away too long for its rows.
     Disconnected(String),
     UpdateHost,
+    /// The host no longer knows this phone.
+    Refused,
+}
+
+impl State {
+    fn shows_rows(&self) -> bool {
+        matches!(self, Self::Ready | Self::Reconnecting)
+    }
 }
 
 impl Catalog {
@@ -140,6 +158,9 @@ impl Catalog {
             query: "".into(),
             watch: None,
             startup: None,
+            backoff: Backoff::default(),
+            retry_timer: None,
+            resuming: false,
             pending: None,
             dismissed_disconnect: None,
             _search: subscription,
@@ -320,7 +341,7 @@ impl Catalog {
     /// loading, disconnected, archived or no-longer-listed row never leaves a
     /// stale shortcut behind.
     pub(crate) fn visible_waiting_count(&self) -> usize {
-        if !matches!(self.state, State::Ready) {
+        if !self.state.shows_rows() {
             return 0;
         }
         self.live.draft_waiting.len()
@@ -343,6 +364,27 @@ impl Catalog {
                 .sum::<usize>()
     }
 
+    /// The waiting conversations besides the open one.
+    pub(crate) fn waiting_elsewhere(&self, scope: &Scope, thread: Option<&str>) -> usize {
+        let here = match thread {
+            Some(thread) => {
+                self.live
+                    .waiting
+                    .get(scope)
+                    .is_some_and(|ids| ids.contains(thread))
+                    && self
+                        .live
+                        .sessions
+                        .get(scope)
+                        .is_some_and(|sessions| sessions.contains_key(thread))
+                    && !self.archived_id(scope, thread)
+            }
+            None => self.live.draft_waiting.contains(scope),
+        };
+        self.visible_waiting_count()
+            .saturating_sub(usize::from(here))
+    }
+
     fn count_approvals(&self) -> usize {
         self.live.draft_waiting.len()
             + self
@@ -353,9 +395,16 @@ impl Catalog {
                 .sum::<usize>()
     }
 
-    /// Whether a catalog watch or startup handshake is currently active.
+    /// Whether a catalog watch is open, opening or due to open again.
     pub(crate) fn is_active(&self) -> bool {
-        self.watch.is_some() || self.startup.is_some()
+        self.watch.is_some()
+            || self.startup.is_some()
+            || self.backoff.wait(Instant::now()).is_some()
+    }
+
+    /// The host refused this phone; no attempt can change that.
+    pub(crate) fn refused(&self) -> bool {
+        matches!(self.state, State::Refused)
     }
 
     pub(crate) fn disconnected(&self) -> bool {
@@ -365,7 +414,7 @@ impl Catalog {
     /// The next lobby slot on this host. A thread waiting for approval
     /// still occupies a slot, even when it also reports a running turn.
     pub(crate) fn next_player(&self) -> Option<usize> {
-        if !matches!(self.state, State::Ready) {
+        if !self.state.shows_rows() {
             return None;
         }
         let occupied: usize = self
@@ -391,7 +440,7 @@ impl Catalog {
     /// to aggregate over the folders it owns.
     pub(crate) fn scope_statuses(&self) -> Vec<(&std::path::Path, ProjectStatus)> {
         let mut out = Vec::new();
-        if !matches!(self.state, State::Ready) {
+        if !self.state.shows_rows() {
             return out;
         }
         for (scope, ids) in &self.live.waiting {
@@ -420,7 +469,7 @@ impl Catalog {
     }
 
     pub(crate) fn recent(&self) -> Vec<crate::defined_projects::Recent> {
-        if !matches!(self.state, State::Ready) {
+        if !self.state.shows_rows() {
             return Vec::new();
         }
         self.live.recent()
@@ -429,7 +478,7 @@ impl Catalog {
     /// The rows listed now, for Home's saved copy. Empty until the host's
     /// catalog has arrived.
     pub(crate) fn live_rows(&self) -> Vec<(Scope, SessionView)> {
-        if !matches!(self.state, State::Ready) {
+        if !self.state.shows_rows() {
             return Vec::new();
         }
         self.live.rows()
@@ -461,7 +510,9 @@ impl Catalog {
     /// The ready list, taken just before `stop` forgets it, so the All hosts
     /// overview can keep showing the host the phone is switching away from.
     pub(crate) fn take_live(&mut self) -> Option<LiveSessions> {
-        self.is_ready().then(|| std::mem::take(&mut self.live))
+        self.state
+            .shows_rows()
+            .then(|| std::mem::take(&mut self.live))
     }
 
     /// Start a fresh watch, replacing any earlier one. The token makes every
@@ -473,14 +524,78 @@ impl Catalog {
         cx: &mut Context<Mobile>,
     ) {
         self.stop();
-        self.state = State::Loading;
-        self.dismissed_disconnect = None;
         self.clear_search(window, cx);
+        self.open_watch(client, window, cx);
+    }
+
+    /// Open the lost watch again when it is due, or wake up when it is. The
+    /// list, its search and its filters stay as they are.
+    pub(crate) fn drive(
+        &mut self,
+        client: PairedClient,
+        window: &mut Window,
+        cx: &mut Context<Mobile>,
+    ) {
+        let Some(wait) = self.backoff.wait(Instant::now()) else {
+            return;
+        };
+        if wait.is_zero() {
+            self.resuming = true;
+            self.open_watch(client, window, cx);
+        } else if self.retry_timer.is_none() {
+            self.retry_timer = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(wait).await;
+                let _ = this.update(cx, |app, cx| {
+                    app.catalog.retry_timer = None;
+                    cx.notify();
+                });
+            }));
+        }
+    }
+
+    /// The host said so to another request.
+    pub(crate) fn refuse(&mut self) {
+        self.stop();
+        self.state = State::Refused;
+    }
+
+    /// The app is not in front. The next activation starts over.
+    pub(crate) fn pause_retries(&mut self) {
+        self.retry_timer = None;
+    }
+
+    /// The app came back to the front: try a lost watch at once.
+    pub(crate) fn activated(&mut self) {
+        let now = Instant::now();
+        if self.disconnected() && !self.is_active() {
+            self.backoff.lost(now);
+        }
+        self.backoff.restart(now);
+    }
+
+    /// The watch is gone or could not be opened.
+    fn lost(&mut self, message: String) {
+        let _ = self.watch.take();
+        self.backoff.lost(Instant::now());
+        self.state = if self.backoff.exhausted() {
+            State::Disconnected(message)
+        } else if self.state.shows_rows() {
+            State::Reconnecting
+        } else if self.disconnected() {
+            // Coming back to the app started the attempts over. The rows are
+            // gone already, so the message stays until the host answers.
+            State::Disconnected(message)
+        } else {
+            State::Loading
+        };
+    }
+
+    fn open_watch(&mut self, client: PairedClient, window: &mut Window, cx: &mut Context<Mobile>) {
+        self.token = self.token.wrapping_add(1);
+        self.retry_timer = None;
+        self.backoff.started();
         let token = self.token;
-        let executor = cx.background_executor().clone();
-        let task = cx.background_spawn(async move {
-            remote::read_with_retry(executor, || remote::watch_catalog(client.clone())).await
-        });
+        let task = cx.background_spawn(async move { remote::watch_catalog(client) });
         self.startup = Some(cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |app, window, cx| {
@@ -499,6 +614,9 @@ impl Catalog {
         self.token = self.token.wrapping_add(1);
         let _ = self.startup.take();
         let _ = self.watch.take();
+        self.backoff = Backoff::default();
+        self.retry_timer = None;
+        self.resuming = false;
         self.pending = None;
         self.state = State::Loading;
         self.dismissed_disconnect = None;
@@ -575,11 +693,14 @@ impl Catalog {
         let watch = match result {
             Ok(watch) => watch,
             Err(error) => {
-                self.state = if error.kind() == io::ErrorKind::Unsupported {
-                    State::UpdateHost
-                } else {
-                    State::Disconnected(error.to_string())
-                };
+                match error.kind() {
+                    io::ErrorKind::Unsupported => self.state = State::UpdateHost,
+                    io::ErrorKind::PermissionDenied => self.state = State::Refused,
+                    kind if reconnect::transient(kind) => self.lost(error.to_string()),
+                    _ => self.state = State::Disconnected(error.to_string()),
+                }
+                self.data_revision = self.data_revision.wrapping_add(1);
+                self.invalidate_rows();
                 cx.notify();
                 return;
             }
@@ -593,10 +714,10 @@ impl Catalog {
                 let mut batch = vec![first];
                 batch.extend(incoming.try_iter().take(255));
                 if this
-                    .update_in(cx, |app, _, cx| {
+                    .update_in(cx, |app, window, cx| {
                         if app.catalog.receive(token, batch, cx) {
                             // The host's live rows are in: Home saves them for next time.
-                            app.catalog_arrived(cx);
+                            app.catalog_arrived(window, cx);
                         }
                     })
                     .is_err()
@@ -617,21 +738,25 @@ impl Catalog {
         }
         self.data_revision = self.data_revision.wrapping_add(1);
         self.invalidate_rows();
+        let mut ready = false;
         for event in batch {
             match event {
                 CatalogEvent::Disconnected(message) => {
-                    let _ = self.watch.take();
-                    self.state = State::Disconnected(message);
+                    self.lost(message);
+                    ready = false;
+                    break;
                 }
                 CatalogEvent::Live(event) => self.apply(*event),
                 // Activity applies a snapshot as it arrives, as before.
                 CatalogEvent::SnapshotComplete => {}
             }
+            ready = !self.is_ready();
         }
         self.approval_count = self.count_approvals();
-        let ready = matches!(self.state, State::Loading);
         if ready {
             self.state = State::Ready;
+            self.backoff.opened(Instant::now());
+            self.resuming = false;
             self.dismissed_disconnect = None;
         }
         cx.notify();
@@ -650,13 +775,17 @@ impl Catalog {
 
     #[cfg(all(target_os = "ios", target_abi = "sim"))]
     pub(crate) fn disconnect_fixture_watch(&mut self, cx: &mut Context<Mobile>) {
+        // A host away for longer than the first attempts.
+        for _ in 0..3 {
+            self.backoff.started();
+        }
         self.ended(self.token, cx);
     }
 
     fn ended(&mut self, token: u64, cx: &mut Context<Mobile>) {
-        if token == self.token && matches!(self.state, State::Loading | State::Ready) {
-            let _ = self.watch.take();
-            self.state = State::Disconnected("The host stopped sending active sessions.".into());
+        // A `Disconnected` event has already released the watch it ended.
+        if token == self.token && (self.watch.is_some() || self.is_ready()) {
+            self.lost("The host stopped sending active sessions.".into());
             self.data_revision = self.data_revision.wrapping_add(1);
             self.invalidate_rows();
         }
@@ -664,7 +793,7 @@ impl Catalog {
     }
 
     fn apply(&mut self, event: LiveCatalogEvent) {
-        if self.live.apply(event) {
+        if self.live.apply(event) && !self.resuming {
             self.fold.clear();
         }
     }
@@ -696,7 +825,7 @@ impl Catalog {
                     )
                 })
                 .collect();
-            let (display_rows, counts) = if matches!(self.state, State::Ready) {
+            let (display_rows, counts) = if self.state.shows_rows() {
                 self.rows(projects, history)
             } else {
                 (Vec::new(), TreeCounts::default())
@@ -896,14 +1025,17 @@ impl Catalog {
                     cx,
                 ));
             }
+            State::Refused => {
+                view = view.child(entity.read(cx).refused_card(entity, window, cx));
+            }
             State::Disconnected(message) => {
                 if self.dismissed_disconnect.as_deref() != Some(message.as_str()) {
                     let dismissed = message.clone();
                     view = view.child(arcade::banner_dismiss(
                         palette,
-                        Tone::Error,
-                        "DISCONNECTED",
-                        format!("Active sessions are not updating. {message}"),
+                        Tone::Muted,
+                        "OFFLINE",
+                        format!("Active sessions are not updating. OX keeps trying. {message}"),
                         "dismiss-catalog-disconnected",
                         window.listener_for(entity, move |app, _, _, cx| {
                             app.catalog.dismissed_disconnect = Some(dismissed.clone());
@@ -913,7 +1045,15 @@ impl Catalog {
                     ));
                 }
             }
-            State::Ready => {
+            State::Ready | State::Reconnecting => {
+                if !self.is_ready() {
+                    view = view.child(arcade::status_pill(
+                        palette,
+                        Tone::Muted,
+                        "RECONNECTING…",
+                        cx,
+                    ));
+                }
                 let rows = &self.display_rows;
                 // Keep the chips on screen while they are what empties the
                 // list, so the user can switch back.

@@ -175,6 +175,23 @@ fn report(request: u64, status: i32, bytes: Option<Picked>) {
 pub(super) struct Picker {
     pending: Option<Pending>,
     encoding: Option<(u64, gpui::Task<()>)>,
+    /// Chosen or prepared while the host could not be reached. It is added
+    /// once the same conversation can take attachments again.
+    held: Option<Held>,
+}
+
+enum Held {
+    Picked(Pending, Picked),
+    Encoded(Binding, usize, ImageInput),
+}
+
+impl Held {
+    fn binding(&self) -> Option<&Binding> {
+        match self {
+            Self::Picked(pending, _) => pending.binding.as_ref(),
+            Self::Encoded(binding, ..) => Some(binding),
+        }
+    }
 }
 
 struct Pending {
@@ -190,8 +207,9 @@ struct Binding {
 }
 
 impl Picker {
+    /// An attachment is on its way into the composer.
     pub(super) fn is_encoding(&self) -> bool {
-        self.encoding.is_some()
+        self.encoding.is_some() || self.held.is_some()
     }
 
     pub(super) fn invalidate(&mut self) {
@@ -200,6 +218,7 @@ impl Picker {
             pending.binding = None;
         }
         self.encoding = None;
+        self.held = None;
     }
 }
 
@@ -235,7 +254,7 @@ impl Mobile {
     pub(super) fn can_attach_from_composer(&self) -> bool {
         self.attachment_binding().is_some()
             && self.image_picker.pending.is_none()
-            && self.image_picker.encoding.is_none()
+            && !self.image_picker.is_encoding()
             && self.attachment_budget().is_some_and(|budget| budget > 0)
     }
 
@@ -251,7 +270,7 @@ impl Mobile {
         let Some(budget) = self.attachment_budget().filter(|budget| *budget > 0) else {
             return;
         };
-        if self.image_picker.pending.is_some() || self.image_picker.encoding.is_some() {
+        if self.image_picker.pending.is_some() || self.image_picker.is_encoding() {
             return;
         }
         let store = self.store().expect("attachment budget requires a store");
@@ -276,22 +295,44 @@ impl Mobile {
         }
         let pending = self.image_picker.pending.take().unwrap();
         cx.notify();
-        let Some(expected_binding) = pending
-            .binding
-            .filter(|binding| self.attachment_binding().as_ref() == Some(binding))
-        else {
+        if pending.binding.is_none() || pending.binding != self.attachment_binding() {
+            return;
+        }
+        match event.result {
+            Ok(Some(pick)) => self.prepare_pick(pending, pick, cx),
+            Ok(None) => {}
+            Err(message) => self.failure(std::io::Error::other(message), cx),
+        }
+    }
+
+    /// Add what was held while the host was away, once it can be added. The
+    /// choice is dropped if the user has moved to another conversation.
+    pub(super) fn release_held_attachment(&mut self, cx: &mut Context<Self>) {
+        let Some(held) = self.image_picker.held.as_ref() else {
+            return;
+        };
+        if held.binding() != self.attachment_binding().as_ref() {
+            self.image_picker.held = None;
+            cx.notify();
+        } else if self.attachment_budget().is_some() {
+            match self.image_picker.held.take() {
+                Some(Held::Picked(pending, pick)) => self.prepare_pick(pending, pick, cx),
+                Some(Held::Encoded(binding, len, image)) => {
+                    self.attach_encoded(binding, len, image, cx);
+                }
+                None => {}
+            }
+        }
+    }
+
+    fn prepare_pick(&mut self, pending: Pending, pick: Picked, cx: &mut Context<Self>) {
+        let Some(expected_binding) = pending.binding.clone() else {
             return;
         };
         let Some(budget) = self.attachment_budget() else {
+            self.image_picker.held = Some(Held::Picked(pending, pick));
+            cx.notify();
             return;
-        };
-        let pick = match event.result {
-            Ok(Some(pick)) => pick,
-            Ok(None) => return,
-            Err(message) => {
-                self.failure(std::io::Error::other(message), cx);
-                return;
-            }
         };
         let store = self.store().expect("attachment budget requires a store");
         let inline_images = store.replica_can_attach_image(self.owner());
@@ -323,24 +364,7 @@ impl Mobile {
                     return;
                 }
                 match encoded {
-                    Ok(image) => {
-                        let owner = app.owner().map(str::to_owned);
-                        let accepted = app.attachment_budget().is_some_and(|remaining| {
-                            remaining >= pick_len
-                                && app.store().is_some_and(|store| match &image {
-                                    ImageInput::Clipboard(..) => {
-                                        store.replica_can_attach_image(owner.as_deref())
-                                    }
-                                    ImageInput::Document { .. } => {
-                                        store.replica_can_attach_file(owner.as_deref())
-                                    }
-                                    ImageInput::File(_) => false,
-                                })
-                        });
-                        if accepted && let Some(store) = app.store_mut() {
-                            store.attach_image(owner.as_deref(), image);
-                        }
-                    }
+                    Ok(image) => app.attach_encoded(expected_binding, pick_len, image, cx),
                     Err(message) => app.failure(std::io::Error::other(message), cx),
                 }
                 cx.notify();
@@ -349,13 +373,38 @@ impl Mobile {
         self.image_picker.encoding = Some((request, task));
     }
 
+    fn attach_encoded(
+        &mut self,
+        binding: Binding,
+        pick_len: usize,
+        image: ImageInput,
+        cx: &mut Context<Self>,
+    ) {
+        cx.notify();
+        let Some(remaining) = self.attachment_budget() else {
+            self.image_picker.held = Some(Held::Encoded(binding, pick_len, image));
+            return;
+        };
+        let owner = binding.owner.as_deref();
+        let accepted = remaining >= pick_len
+            && self.store().is_some_and(|store| match &image {
+                ImageInput::Clipboard(..) => store.replica_can_attach_image(owner),
+                ImageInput::Document { .. } => store.replica_can_attach_file(owner),
+                ImageInput::File(_) => false,
+            });
+        if accepted && let Some(store) = self.store_mut() {
+            store.attach_image(owner, image);
+        }
+    }
+
     pub(super) fn attachment_controls(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let binding = self.attachment_binding()?;
         let store = self.store()?;
         let owner = binding.owner.as_deref();
         let images = store.draft_images(owner);
         let budget = self.attachment_budget();
-        if budget.is_none() && images.is_empty() {
+        let held = self.image_picker.held.is_some();
+        if budget.is_none() && images.is_empty() && !held {
             return None;
         }
         let picker_open = self.image_picker.pending.is_some();
@@ -364,7 +413,7 @@ impl Mobile {
         // The native iOS composer and Android composer row host the photo
         // attach control right next to the message box; keep this area focused
         // on attached image chips, picker feedback, and model warnings.
-        if images.is_empty() && !picker_open && !encoding && warning.is_none() {
+        if images.is_empty() && !picker_open && !encoding && !held && warning.is_none() {
             return None;
         }
         let p = Palette::get(cx);
@@ -460,6 +509,15 @@ impl Mobile {
                         Tone::Accent,
                         "ATTACHMENT",
                         "Preparing attachment…",
+                        cx,
+                    ))
+                })
+                .when(held, |view| {
+                    view.child(arcade::banner(
+                        p,
+                        Tone::Muted,
+                        "ATTACHMENT",
+                        "Your attachment is added when the host is back.",
                         cx,
                     ))
                 })

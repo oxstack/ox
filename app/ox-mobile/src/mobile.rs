@@ -59,7 +59,10 @@ use ox_desk_core::{
     origin::{LinkedWorkerSummary, linked_worker_roster},
     runtime::{RequestId, Route},
     slash::{self, Suggestion},
-    store::{Connection, Store, ThreadRow, replica::ReplicaDrafts},
+    store::{
+        Connection, Store, ThreadRow,
+        replica::{ReplicaDrafts, StopState},
+    },
     transcript::{
         Entry, ItemKey, Row, Transcript,
         item::{FileChange, Item, reasoning_parts},
@@ -76,6 +79,7 @@ use std::{
 };
 
 use crate::{
+    ask_arrival::AskArrival,
     devices,
     drafts::{DraftKey, DraftStorage, DraftWriter},
     file_change,
@@ -104,8 +108,11 @@ use ox_host_web::{
 const SIGN_IN_TO_RUNTIME: &str = "Sign in to this runtime on the OX host, then reconnect.";
 
 mod all_hosts;
+#[cfg(target_os = "ios")]
+mod delivered_alerts;
 mod fleet;
 mod host_push;
+mod link_recovery;
 mod linked_worker;
 mod memory_view;
 mod older_history;
@@ -377,6 +384,9 @@ struct HandoffForm {
     _discover_task: Option<Task<()>>,
 }
 
+/// The conversation an ask belongs to and its questions.
+type Asked = (Option<String>, Vec<ox_desk_core::asks::Question>);
+
 /// Key-transfer review and explicit send state.
 ///
 /// One request is outstanding at a time. `generation` is bumped whenever the
@@ -554,6 +564,8 @@ pub(crate) struct Mobile {
     image_picker: attachment_picker::Picker,
     _image_picker_events: Task<()>,
     question_fields: Option<(ReviewedAsk, Vec<Entity<InputState>>)>,
+    /// What `question_fields` answers, to know the same ask after a reconnect.
+    question_asked: Option<Asked>,
     question_subscriptions: Vec<Subscription>,
     session_actions: session_actions::SessionActions,
     access_picker: access_picker::AccessPicker,
@@ -704,6 +716,13 @@ pub(crate) struct Mobile {
     request: Option<Task<()>>,
     events: Option<Task<()>>,
     recovery: Recovery,
+    ask_arrival: AskArrival,
+    #[cfg(target_os = "ios")]
+    delivered_alerts: delivered_alerts::DeliveredAlerts,
+    /// Wakes the view when the next attempt to reach the host is due.
+    recovery_timer: Option<Task<()>>,
+    /// When the open session last heard from its host, in Unix milliseconds.
+    host_seen: Option<i64>,
     #[cfg(all(target_os = "ios", feature = "live-activity"))]
     preview: Option<crate::live_activity::Preview<PreviewKey>>,
     #[cfg(all(target_os = "ios", feature = "live-activity"))]
@@ -742,6 +761,9 @@ pub(crate) struct Mobile {
     opened_ask: Option<tap::OpenedAsk>,
     #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
     tap_task: Option<Task<()>>,
+    /// The last alert tapped, for "Try again".
+    #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+    tap_again: Option<tap::Again>,
     #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
     recovering_tap_startup: bool,
     #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
@@ -1121,6 +1143,7 @@ impl Mobile {
             image_picker: attachment_picker::Picker::default(),
             _image_picker_events: image_picker_events,
             question_fields: None,
+            question_asked: None,
             question_subscriptions: Vec::new(),
             session_actions: session_actions::SessionActions::default(),
             access_picker: access_picker::AccessPicker::default(),
@@ -1223,6 +1246,11 @@ impl Mobile {
             request: None,
             events: None,
             recovery: Recovery::default(),
+            ask_arrival: AskArrival::default(),
+            #[cfg(target_os = "ios")]
+            delivered_alerts: delivered_alerts::DeliveredAlerts::default(),
+            recovery_timer: None,
+            host_seen: None,
             #[cfg(all(target_os = "ios", feature = "live-activity"))]
             preview: None,
             #[cfg(all(target_os = "ios", feature = "live-activity"))]
@@ -1256,6 +1284,8 @@ impl Mobile {
             opened_ask: None,
             #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
             tap_task: None,
+            #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+            tap_again: None,
             #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
             recovering_tap_startup: false,
             #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
@@ -1350,7 +1380,7 @@ impl Mobile {
                 for broker in app.handoff_brokers.values() {
                     broker.resume();
                 }
-                app.recovery.activated();
+                app.recovery.activated(Instant::now());
                 match app.screen {
                     Screen::Projects => {
                         app.watch_home_routines(window, cx);
@@ -1359,13 +1389,9 @@ impl Mobile {
                     Screen::Hosts => app.watch_fleet(window, cx),
                     _ => {}
                 }
-                if matches!(
-                    app.screen,
-                    Screen::Projects | Screen::Project | Screen::Catalog
-                ) && app.catalog.disconnected()
-                {
-                    app.retry_catalog(window, cx);
-                }
+                // A link closed in the background is opened again by the next
+                // frame; Home reads what it still lacks once it is back.
+                app.catalog.activated();
                 app.warm_session_link_if_picking(cx);
                 #[cfg(all(target_os = "ios", feature = "live-activity"))]
                 app.start_live_activity_refresh(window, cx, true);
@@ -1546,7 +1572,8 @@ impl Mobile {
         };
         let drafts = session.store.unsent_drafts();
         let restored = session.store.applied_restores();
-        storage.replace_scope(scope.clone(), drafts, restored);
+        let unconfirmed = session.store.unconfirmed_sends();
+        storage.replace_scope(scope.clone(), drafts, restored, unconfirmed);
     }
 
     fn flush_drafts(&mut self) {
@@ -1583,12 +1610,13 @@ impl Mobile {
         let Some(storage) = &self.draft_storage else {
             return;
         };
-        let (drafts, restored) = storage.restore(scope);
+        let (drafts, restored, unconfirmed) = storage.restore(scope);
         for draft in drafts {
             if store.draft(draft.thread()).is_empty() {
                 store.edit(draft.thread(), draft.text().to_owned());
             }
         }
+        store.restore_unconfirmed_sends(unconfirmed);
         // Before the first host snapshot is drained, remember which host
         // restores this pairing already reviewed. Editing or clearing the text
         // keeps its marker, so the snapshot cannot put the same text back.
@@ -1599,15 +1627,26 @@ impl Mobile {
         );
     }
 
-    /// Clear this composer from private storage before a send is queued. A
-    /// crash after the host may have taken the prompt then cannot rehydrate it.
-    /// Draft writes are best effort: if the phone storage refuses this write,
-    /// the send still happens and a relaunch can restore that prompt.
-    fn clear_persisted_draft(&self, owner: Option<&str>) {
-        let (Some(storage), Some(scope)) = (&self.draft_storage, &self.scope) else {
+    /// Move this composer from the saved drafts to the saved sends before it
+    /// is queued. If the process dies before the host answers, the next one
+    /// shows the message as unconfirmed, unless the conversation holds it.
+    /// Writes are best effort: the send still happens if the phone refuses one.
+    fn persist_send(&self, owner: Option<&str>) {
+        let (Some(storage), Some(scope), Some(session)) =
+            (&self.draft_storage, &self.scope, &self.session)
+        else {
             return;
         };
-        storage.remove_and_flush(scope.clone(), owner.map(str::to_owned));
+        let store = &session.store;
+        let mut drafts = store.unsent_drafts();
+        drafts.retain(|(thread, _)| thread.as_deref() != owner);
+        let mut unconfirmed = store.unconfirmed_sends();
+        // A message that came back unconfirmed is sent again as itself.
+        unconfirmed
+            .retain(|send| send.thread.as_deref() != owner || send.text != store.draft(owner));
+        unconfirmed.extend(store.send_record(owner));
+        storage.replace_scope(scope.clone(), drafts, store.applied_restores(), unconfirmed);
+        storage.flush();
     }
 
     pub(crate) fn owner(&self) -> Option<&str> {
@@ -2580,12 +2619,13 @@ impl Mobile {
             self.cabinet = None;
             self.cabinet_sub = None;
         }
-        if self.recovery == Recovery::Opening
-            && !matches!(screen, Screen::Sessions | Screen::Conversation)
-        {
+        if self.recovery.is_opening() && !link_recovery::shows_session(screen) {
             self.request = None;
             self.busy = false;
-            self.recovery = Recovery::Interrupted;
+            self.recovery.abandoned(Instant::now());
+        }
+        if link_recovery::shows_session(screen) && !link_recovery::shows_session(from) {
+            self.recovery.activated(Instant::now());
         }
         self.session_actions.navigate();
         self.access_picker.navigate();
@@ -3328,6 +3368,7 @@ impl Mobile {
             self.opened_ask = None;
         }
         self.question_fields = None;
+        self.question_asked = None;
         self.question_subscriptions.clear();
         // Host settings, the handoff form and the process list belong to the
         // host being left, and a status read still in flight must not fill
@@ -3668,8 +3709,14 @@ impl Mobile {
                         let revoked = error.kind() == io::ErrorKind::PermissionDenied;
                         if revoked {
                             app.forget_saved_home();
+                            app.catalog.refuse();
                         }
-                        if app.screen == Screen::Projects || revoked {
+                        // The saved copy's own line says that the host did not
+                        // answer, and the live list keeps asking.
+                        let away = crate::reconnect::transient(error.kind())
+                            && app.projects_ui.saved_at().is_some();
+                        // Home's own card says that this phone must pair again.
+                        if app.screen == Screen::Projects && !away && !revoked {
                             app.failure(error, cx);
                         }
                     }
@@ -3844,16 +3891,16 @@ impl Mobile {
         let binding = client.local_pairing_id().to_owned();
         let source_epoch = self.pairing_epoch;
         self.busy = true;
-        if !switching_for_tap && !matches!(&intent, SessionOpen::LinkedWorker(_)) {
+        let recovering = matches!(intent, SessionOpen::Recover);
+        // An attempt nobody asked for leaves what is on screen alone.
+        if !recovering && !switching_for_tap && !matches!(&intent, SessionOpen::LinkedWorker(_)) {
             self.error = None;
         }
         let from_catalog = matches!(&intent, SessionOpen::Catalog(_));
-        let recovering = matches!(intent, SessionOpen::Recover);
         // A replica whose link closed continues from where it stopped.
         let resume = recovering
             .then(|| self.store().and_then(Store::resume_point))
             .flatten();
-        let executor = cx.background_executor().clone();
         let subscribing = scope.clone();
         let target = match &intent {
             SessionOpen::Moved(opening) => {
@@ -3888,11 +3935,8 @@ impl Mobile {
                     .map(|subscription| (subscription, None));
             }
             if recovering {
-                return remote::read_with_retry(executor, || {
-                    remote::resubscribe(&client, subscribing.clone(), resume.clone())
-                })
-                .await
-                .map(|subscription| (subscription, None));
+                return remote::resubscribe(&client, subscribing, resume)
+                    .map(|subscription| (subscription, None));
             }
             if let Some((origin, thread)) = invitation_task {
                 return remote::subscribe_invitation(&client, &origin, subscribing, thread)
@@ -4011,7 +4055,8 @@ impl Mobile {
                     Ok(connection) => connection,
                     Err(error) => {
                         if recovering {
-                            app.recovery = Recovery::Offline;
+                            app.recovery_failed(error, window, cx);
+                            return;
                         }
                         if worker.is_some() {
                             app.linked_worker_unavailable(cx);
@@ -4262,6 +4307,7 @@ impl Mobile {
                         app.restore_persisted_drafts(&resolved, &mut session.store);
                     }
                     app.question_fields = None;
+                    app.question_asked = None;
                     app.question_subscriptions.clear();
                     app.turn_review = None;
                     // The memory screen read the previous scope's project.
@@ -4275,7 +4321,9 @@ impl Mobile {
                         != 0
                 });
                 app.events = None;
-                app.image_picker.invalidate();
+                if !reconnecting {
+                    app.image_picker.invalidate();
+                }
                 if app.scope.as_ref() != Some(&resolved) {
                     app.markdown_cache.borrow_mut().clear();
                     app.sessions_list.replace(Vec::new());
@@ -4286,11 +4334,10 @@ impl Mobile {
                     app.sessions_counts = TreeCounts::default();
                 }
                 app.sessions_signature = None;
-                app.recovery = if recovering {
-                    Recovery::Reopened
-                } else {
-                    Recovery::Attached
-                };
+                if !recovering {
+                    app.recovery = Recovery::default();
+                }
+                app.recovery.opened(Instant::now());
                 let pending_report = match &intent {
                     SessionOpen::ErrorReport(report) => {
                         Some(report.prompt(None, session.host_info.as_ref()))
@@ -4305,8 +4352,17 @@ impl Mobile {
                     app.schedule_draft_save(window, cx);
                 }
                 // The subscription this form sent through is gone. Its reply
-                // cannot arrive on the new one, so the form must not act.
-                app.handoff = None;
+                // cannot arrive on the new one, so a sent request is unknown.
+                // A form not sent yet is still the user's.
+                if !reconnecting {
+                    app.handoff = None;
+                } else if app
+                    .handoff
+                    .as_ref()
+                    .is_some_and(|form| form.request_id.is_some())
+                {
+                    app.finish_handoff(handoff::Reply::Unknown, window, cx);
+                }
                 app.worker_connection_replaced();
                 // A destination review belongs to the connection that read it.
                 app.move_destinations.close();
@@ -4492,6 +4548,12 @@ impl Mobile {
         let transport_closed = events
             .iter()
             .any(|event| matches!(event, ox_desk_core::links::LinkEvent::Closed { .. }));
+        if events
+            .iter()
+            .any(|event| matches!(event, ox_desk_core::links::LinkEvent::Host(_)))
+        {
+            self.host_seen = Some(projects_view::now_millis());
+        }
         self.apply_move_control_reply(&events);
         let was_opening = self.store().is_some_and(Store::opening_thread);
         let old_selection = self.store().and_then(Store::selected).map(str::to_owned);
@@ -4508,6 +4570,7 @@ impl Mobile {
                 .find_map(|event| move_destinations::reply(id, event))
         });
         let worker_reply = self.worker_reply(&events);
+        let unconfirmed = self.store().map(Store::unconfirmed_sends);
         let (draft_changed, replaced_active) = match self.store_mut() {
             Some(store) => {
                 let changed = store.drain(events, Instant::now());
@@ -4547,7 +4610,7 @@ impl Mobile {
                 .store()
                 .is_some_and(|store| matches!(store.state(), Connection::Closed(_)))
         {
-            self.recovery.transport_closed();
+            self.recovery.transport_closed(Instant::now());
         }
         if let Some(reply) = handoff_reply {
             self.finish_handoff(reply, window, cx);
@@ -4588,7 +4651,8 @@ impl Mobile {
             #[cfg(target_os = "ios")]
             self.continue_new_conversation(window, cx);
         }
-        if draft_changed {
+        // The host confirmed a send, or its connection closed before it could.
+        if draft_changed || self.store().map(Store::unconfirmed_sends) != unconfirmed {
             self.flush_drafts();
         }
         let owner = self.owner().map(str::to_owned);
@@ -4598,6 +4662,8 @@ impl Mobile {
                 .reconcile(&session.store, scope.as_ref(), owner.as_deref());
         }
         self.refresh_conversation(window, cx);
+        self.release_held_attachment(cx);
+        self.feel_new_ask();
         #[cfg(target_os = "android")]
         self.publish_native_transcript();
         if from_catalog {
@@ -4676,11 +4742,49 @@ impl Mobile {
         )
     }
 
+    /// The same shortcut inside a conversation, for the others. An alert is
+    /// easily missed while OX itself is open.
+    fn needs_you_elsewhere(
+        &self,
+        entity: &Entity<Self>,
+        window: &Window,
+    ) -> Option<impl IntoElement> {
+        if self.screen != Screen::Conversation || self.navigation_locked {
+            return None;
+        }
+        let count = self
+            .catalog
+            .waiting_elsewhere(self.scope.as_ref()?, self.owner());
+        let label = match count {
+            0 => return None,
+            1 => "1 other conversation needs you".to_owned(),
+            count => format!("{count} other conversations need you"),
+        };
+        Some(
+            button("conversation-needs-you", label)
+                .w_full()
+                .flex_shrink_0()
+                .min_h(px(arcade::TOUCH_TARGET))
+                .disabled(self.busy)
+                .on_click(window.listener_for(entity, |app, _, window, cx| {
+                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                    app.open_needs_approval(window, cx);
+                    if app.screen == Screen::Catalog {
+                        app.catalog_back = Screen::Conversation;
+                    }
+                })),
+        )
+    }
+
     fn catalog_reconnect_action(
         &self,
         entity: &Entity<Self>,
         window: &Window,
+        cx: &App,
     ) -> Option<AnyElement> {
+        if self.catalog.refused() {
+            return Some(self.refused_card(entity, window, cx));
+        }
         self.catalog.disconnected().then(|| {
             button("reconnect-live-sessions", "Reconnect live sessions")
                 .w_full()
@@ -4947,20 +5051,44 @@ impl Mobile {
             .filter(|ask| !ask.questions.is_empty())
             .and_then(|ask| {
                 self.reviewed_ask(&ask.id)
-                    .map(|review| (review, ask.questions.clone()))
+                    .map(|review| (review, (ask.thread.clone(), ask.questions.clone())))
             });
+        // A closed link clears the asks but not what the user has typed.
+        if current.is_none()
+            && self
+                .store()
+                .is_some_and(|store| store.state() != &Connection::Ready)
+        {
+            return;
+        }
         if current.as_ref().map(|(review, _)| review)
             == self.question_fields.as_ref().map(|(review, _)| review)
         {
             return;
         }
         self.question_subscriptions.clear();
-        self.question_fields = current.map(|(review, questions)| {
+        let asked = current.as_ref().map(|(_, asked)| asked.clone());
+        // A new connection gives the same ask another review token.
+        let same = asked.is_some() && asked == self.question_asked;
+        let kept: Vec<_> = self
+            .question_fields
+            .take()
+            .filter(|(before, _)| {
+                same && current
+                    .as_ref()
+                    .is_some_and(|(review, _)| review.id == before.id)
+            })
+            .map(|(_, fields)| fields.iter().map(|field| field.read(cx).value()).collect())
+            .unwrap_or_default();
+        self.question_asked = asked;
+        self.question_fields = current.map(|(review, (_, questions))| {
             let fields: Vec<_> = questions
                 .iter()
-                .map(|question| {
+                .enumerate()
+                .map(|(index, question)| {
                     cx.new(|cx| {
                         InputState::new(window, cx)
+                            .default_value(kept.get(index).cloned().unwrap_or_default())
                             .placeholder(
                                 if question.is_other
                                     && question.options.as_ref().is_some_and(|q| !q.is_empty())
@@ -4983,6 +5111,30 @@ impl Mobile {
                 }));
             (review, fields)
         });
+    }
+
+    /// A request that stops the conversation on screen is felt, as a finished
+    /// turn is. A game in front has its own signal.
+    fn feel_new_ask(&mut self) {
+        if self.screen != Screen::Conversation {
+            self.ask_arrival.clear();
+            return;
+        }
+        let Some(store) = self
+            .store()
+            .filter(|store| store.state() == &Connection::Ready)
+        else {
+            return;
+        };
+        let owner = self.owner().map(str::to_owned);
+        let ask = store
+            .asks()
+            .iter()
+            .find(|ask| ask.thread == owner)
+            .map(|ask| format!("{:?}", ask.id));
+        if self.ask_arrival.observe(owner.as_deref(), ask) && self.cabinet.is_none() {
+            arcade::haptics::trigger(arcade::haptics::Haptic::Warning);
+        }
     }
 
     fn reviewed_ask(&self, id: &RequestId) -> Option<ReviewedAsk> {
@@ -5489,11 +5641,11 @@ impl Mobile {
                 return;
             }
             Some(_) => {
-                self.clear_persisted_draft(owner.as_deref());
+                self.persist_send(owner.as_deref());
                 Action::ExecuteCommand(owner)
             }
             None => {
-                self.clear_persisted_draft(owner.as_deref());
+                self.persist_send(owner.as_deref());
                 Action::Submit(owner)
             }
         };
@@ -6184,6 +6336,7 @@ impl Mobile {
             }
         };
         let identity = client.local_pairing_id().to_owned();
+        self.tap_again = Some(tap::Again::new(kind, reference, hint));
         let generation = self.tap.begin(reference, &identity, kind);
         self.opening_cross_host_tap = destination
             .as_ref()
@@ -6242,6 +6395,39 @@ impl Mobile {
                 window,
                 cx,
             );
+        }
+    }
+
+    /// Follow the alert whose host did not answer once more. It opens for
+    /// review only, whatever its first tap asked for.
+    fn follow_tap_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(again) = self.tap_again.clone() else {
+            return;
+        };
+        self.follow_notification(
+            again.kind,
+            &again.reference,
+            &again.hint,
+            AlertIntent::Default,
+            window,
+            cx,
+        );
+        // Following it counts as the one automatic attempt.
+        if let Some(next) = &mut self.tap_again {
+            next.take_automatic(Some(tap::Notice::Offline));
+        }
+    }
+
+    /// The host answers again: open what the user already asked for.
+    fn retry_tap_when_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let notice = self.tap.notice();
+        if self.tap.phase().is_none()
+            && self
+                .tap_again
+                .as_mut()
+                .is_some_and(|again| again.take_automatic(notice))
+        {
+            self.follow_tap_again(window, cx);
         }
     }
 
@@ -6803,17 +6989,12 @@ async fn send_review(
 impl Render for Mobile {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_inline_terminal(window, cx);
-        let session_visible = matches!(self.screen, Screen::Sessions | Screen::Conversation);
-        if session_visible
-            && self.recovery == Recovery::Interrupted
-            && window.is_window_active()
-            && !self.busy
-            && let Some(scope) = self.scope.clone()
-        {
-            self.recovery = Recovery::Opening;
-            self.connect(scope, SessionOpen::Recover, window, cx);
-        }
-        let restoring_session = session_visible && self.recovery.in_progress();
+        self.drive_recovery(window, cx);
+        self.drive_catalog(window, cx);
+        #[cfg(target_os = "ios")]
+        self.follow_delivered_alerts();
+        let restoring_session = matches!(self.screen, Screen::Sessions | Screen::Conversation)
+            && self.recovery.in_progress();
         #[cfg(target_os = "ios")]
         self.sync_native_composer();
         #[cfg(target_os = "android")]
@@ -7004,14 +7185,24 @@ impl Render for Mobile {
                         Connection::Closed(_) | Connection::SignInRequired
                     )
                 });
-                let status = scene::status_label(has_ask, active_turn, ended);
+                // Without a link nothing is known to have ended.
+                let link_status = if self.recovery.detached() {
+                    Some("OFFLINE")
+                } else {
+                    owner
+                        .and_then(|id| store?.stop_state(id))
+                        .filter(|stop| *stop == StopState::Sent && !has_ask)
+                        .map(|_| "STOPPING")
+                };
+                let status =
+                    link_status.unwrap_or_else(|| scene::status_label(has_ask, active_turn, ended));
                 let status_tone = match status {
                     "NEEDS YOU" => Tone::Warning,
                     "LIVE" => Tone::Success,
                     "ENDED" => Tone::Error,
                     _ => Tone::Muted,
                 };
-                let label = if has_ask {
+                let label = if has_ask || link_status.is_some() {
                     status
                 } else {
                     activity.map_or(status, |(scene, _)| scene.label())
@@ -7268,6 +7459,11 @@ impl Render for Mobile {
         };
         #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
         let tap_notice = self.tap.notice().map(tap::Notice::text);
+        #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+        let tap_retry =
+            self.tap_again.is_some() && self.tap.notice().is_some_and(tap::Notice::can_retry);
+        #[cfg(not(any(target_os = "ios", all(target_os = "android", feature = "android-fcm"))))]
+        let tap_retry = false;
         #[cfg(not(any(target_os = "ios", all(target_os = "android", feature = "android-fcm"))))]
         let tap_notice: Option<&'static str> = None;
         let padding = px(12.);
@@ -7398,6 +7594,24 @@ impl Render for Mobile {
                             }),
                             cx,
                         ))
+                        .when(tap_retry, |root| {
+                            root.child(button("retry-tapped-alert", "Try again").w_full().on_click(
+                                cx.listener(|app, _, _window, cx| {
+                                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                    #[cfg(any(
+                                        target_os = "ios",
+                                        all(target_os = "android", feature = "android-fcm")
+                                    ))]
+                                    app.follow_tap_again(_window, cx);
+                                    #[cfg(not(any(
+                                        target_os = "ios",
+                                        all(target_os = "android", feature = "android-fcm")
+                                    )))]
+                                    let _ = app;
+                                    cx.notify();
+                                }),
+                            ))
+                        })
                     })
                     .when_some(self.open_note.as_ref(), |root, note| {
                         root.child(
@@ -7444,6 +7658,7 @@ impl Render for Mobile {
                             )
                         },
                     )
+                    .children(self.child_connection(&cx.entity(), window, cx))
                     .when_some(self.error.as_ref(), |root, error| {
                         root.child(arcade::error_banner_dismiss(
                             palette,
@@ -8389,9 +8604,9 @@ impl Mobile {
                             app.open_browse(window, cx)
                         }))),
             )
-            .children(self.saved_home_note(cx))
+            .children(self.saved_home_note(entity, window, cx))
             .children(self.needs_you_action(entity, window))
-            .children(self.catalog_reconnect_action(entity, window))
+            .children(self.catalog_reconnect_action(entity, window, cx))
             .when(self.browsing_unavailable, |view| {
                 view.child(arcade::banner(
                     palette,
@@ -12121,95 +12336,6 @@ impl Mobile {
         view
     }
 
-    fn connection(&self, entity: &Entity<Self>, window: &Window, cx: &App) -> AnyElement {
-        let palette = Palette::get(cx);
-        let banner = match self.store().map(Store::state) {
-            Some(Connection::Connecting) => {
-                return arcade::banner(
-                    palette,
-                    Tone::Accent,
-                    "CONNECTING",
-                    "Connecting to the host…",
-                    cx,
-                )
-                .into_any_element();
-            }
-            Some(Connection::SignInRequired) => (!self.dismissed_sign_in).then(|| {
-                arcade::banner_dismiss(
-                    palette,
-                    Tone::Warning,
-                    "SIGN IN",
-                    SIGN_IN_TO_RUNTIME,
-                    "dismiss-connection-sign-in",
-                    window.listener_for(entity, |app, _, _, cx| {
-                        app.dismissed_sign_in = true;
-                        cx.notify();
-                    }),
-                    cx,
-                )
-            }),
-            Some(Connection::Closed(reason)) => {
-                (self.dismissed_connection_error.as_deref() != Some(reason.as_str())).then(|| {
-                    let dismissed = reason.clone();
-                    arcade::banner_dismiss(
-                        palette,
-                        Tone::Error,
-                        "DISCONNECTED",
-                        reason.clone(),
-                        "dismiss-connection-closed",
-                        window.listener_for(entity, move |app, _, _, cx| {
-                            app.dismissed_connection_error = Some(dismissed.clone());
-                            cx.notify();
-                        }),
-                        cx,
-                    )
-                })
-            }
-            _ => return div().into_any_element(),
-        };
-        column()
-            .flex_shrink_0()
-            .children(banner)
-            .child(
-                button(
-                    "reconnect",
-                    if self.busy {
-                        "Reconnecting…"
-                    } else {
-                        "Reconnect"
-                    },
-                )
-                .w_full()
-                .disabled(self.busy)
-                .on_click(window.listener_for(entity, |app, _, window, cx| {
-                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                    app.dismissed_connection_error = None;
-                    app.dismissed_sign_in = false;
-                    app.interrupt_tap();
-                    if let Some(scope) = app.scope.clone() {
-                        app.connect_scope(scope, window, cx);
-                    }
-                })),
-            )
-            .when(
-                self.screen == Screen::Conversation
-                    && self.terminal_project().is_some()
-                    && self.client.is_some(),
-                |view| {
-                    view.child(
-                        button("connection-terminal", "Open project terminal")
-                            .w_full()
-                            .min_h(px(arcade::TOUCH_TARGET))
-                            .disabled(self.busy)
-                            .on_click(window.listener_for(entity, |app, _, window, cx| {
-                                app.open_project_terminal(window, cx);
-                            })),
-                    )
-                },
-            )
-            .into_any_element()
-    }
-
     fn worker_binding(&self) -> Option<crate::session_usage::Binding> {
         Some(crate::session_usage::Binding::new(
             self.client.as_ref()?.local_pairing_id().to_owned(),
@@ -13065,6 +13191,7 @@ impl Mobile {
             .flex_1()
             .min_h_0()
             .child(header_card)
+            .children(self.needs_you_elsewhere(&cx.entity(), window))
             .when_some(self.find_match_bar(cx), |view, bar| view.child(bar))
             .when_some(tools_drawer, |view, drawer| view.child(drawer))
             .when_some(session_messages, |view, messages| {

@@ -1924,8 +1924,8 @@ impl Mobile {
         let palette = Palette::get(cx);
         let mut view = column()
             .pb_2()
-            .children(self.saved_home_note(cx))
-            .children(self.catalog_reconnect_action(entity, window))
+            .children(self.saved_home_note(entity, window, cx))
+            .children(self.catalog_reconnect_action(entity, window, cx))
             .child(self.file_health(entity, window, cx));
         if self.directory.defined.is_none() {
             return view.child(arcade::card(palette).child(note("Loading projects…", palette)));
@@ -3713,7 +3713,7 @@ fn restored_directory(saved: SavedDirectory) -> remote::Directory {
     }
 }
 
-fn now_millis() -> i64 {
+pub(super) fn now_millis() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| since.as_millis() as i64)
@@ -3841,9 +3841,29 @@ impl Mobile {
 
     /// The host's catalog is in for the first time since this host was
     /// adopted: save Home with its rows.
-    pub(crate) fn catalog_arrived(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn catalog_arrived(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !std::mem::replace(&mut self.projects_ui.catalog_saved, true) {
             self.save_home_soon(cx);
+        } else if self.directory.support.projects {
+            // Back after an interruption: a session that ended meanwhile is
+            // no longer live and is not in the history read before it.
+            self.projects_ui.history_fresh = false;
+        }
+        self.read_missing_home(window, cx);
+        #[cfg(target_os = "ios")]
+        self.clear_settled_alerts(cx);
+        #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+        self.retry_tap_when_back(window, cx);
+    }
+
+    /// The host answers. Read the parts of Home that failed while it did not.
+    pub(super) fn read_missing_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ui = &self.projects_ui;
+        if !ui.directory_fresh {
+            // Its arrival reads the history too.
+            self.refresh_projects(window, cx);
+        } else if !ui.history_fresh && !matches!(ui.history_state, History::Loading) {
+            self.load_history(window, cx);
         }
     }
 
@@ -3869,7 +3889,12 @@ impl Mobile {
     }
 
     /// The line that says Home is a saved copy, while it is one.
-    pub(super) fn saved_home_note(&self, cx: &App) -> Option<gpui::Div> {
+    pub(super) fn saved_home_note(
+        &self,
+        entity: &gpui::Entity<Self>,
+        window: &Window,
+        cx: &App,
+    ) -> Option<gpui::Div> {
         let saved_at = self.projects_ui.saved_at?;
         let palette = Palette::get(cx);
         let age = ox_desk_core::usage::overview::ago((now_millis() - saved_at) / 1000);
@@ -3887,11 +3912,25 @@ impl Mobile {
             History::Loading => Reply::Waiting,
             _ => Reply::Failed,
         };
+        let failed = directory != Reply::Waiting
+            && history != Reply::Waiting
+            && (directory == Reply::Failed || history == Reply::Failed);
         let text = crate::launch_cache::note(&age, directory, history);
         Some(
             row()
                 .child(arcade::status_pill(palette, Tone::Muted, "SAVED", cx))
-                .child(div().flex_1().min_w(px(160.)).child(note(text, palette))),
+                .child(div().flex_1().min_w(px(160.)).child(note(text, palette)))
+                .when(failed, |row| {
+                    row.child(
+                        button("retry-saved-home", "Retry").on_click(window.listener_for(
+                            entity,
+                            |app, _, window, cx| {
+                                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                app.read_missing_home(window, cx);
+                            },
+                        )),
+                    )
+                }),
         )
     }
 }
