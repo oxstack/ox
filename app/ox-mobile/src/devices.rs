@@ -4,6 +4,7 @@ use crate::{
     keyboard_on_tap,
     mobile::{Mobile, button, column, keyboard, scroll},
     pairing_expiry,
+    settings_ui::HostFacts,
 };
 use gpui::{
     AppContext as _, Context, Entity, Focusable as _, FontWeight, IntoElement, ParentElement as _,
@@ -106,6 +107,12 @@ impl Devices {
         self.resume = None;
         self.invitation.leave();
         self.close_rename();
+    }
+
+    /// Show the host's reply, and count it for the row on Settings.
+    fn show(&mut self, reply: Reply, facts: &mut HostFacts) {
+        facts.devices = Some((reply.devices.len(), reply.pending.len()));
+        self.snapshot = Some(reply);
     }
 
     fn close_rename(&mut self) {
@@ -281,7 +288,7 @@ fn perform(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mobile>, acti
                     if renamed {
                         app.devices.close_rename();
                     }
-                    app.devices.snapshot = Some(reply);
+                    app.devices.show(reply, &mut app.settings_ui.facts);
                     app.devices.notice = notice;
                     poll_window(app, window, cx);
                 }
@@ -371,7 +378,7 @@ fn poll_window(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mobile>) 
             }
             match result {
                 Ok(reply) => {
-                    app.devices.snapshot = Some(reply);
+                    app.devices.show(reply, &mut app.settings_ui.facts);
                     poll_window(app, window, cx);
                 }
                 Err(_) => {

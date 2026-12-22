@@ -520,6 +520,16 @@ void ox_ios_haptic(uint8_t kind) {
     }
 }
 
+size_t ox_ios_app_build(uint8_t *buffer, size_t capacity) {
+    @autoreleasepool {
+        NSString *value = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleVersion"];
+        NSData *bytes = [value dataUsingEncoding:NSUTF8StringEncoding];
+        if (bytes.length == 0 || bytes.length > capacity) return 0;
+        memcpy(buffer, bytes.bytes, bytes.length);
+        return bytes.length;
+    }
+}
+
 // UIDevice exposes a generic name when the user-assigned name is private.
 size_t ox_ios_device_identity(bool version, uint8_t *buffer, size_t capacity) {
     @autoreleasepool {

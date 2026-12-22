@@ -35,6 +35,52 @@ impl Confirm {
 #[derive(Default)]
 pub(crate) struct SettingsUi {
     pub(crate) remove_paired_host: Confirm,
+    #[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
+    pub(crate) facts: HostFacts,
+}
+
+/// Counts the Settings rows show, from the replies the sign-in status already
+/// asks the host for. A count the host did not report stays unknown.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct HostFacts {
+    /// Paired devices, and requests waiting for an answer.
+    pub(crate) devices: Option<(usize, usize)>,
+    pub(crate) providers: Option<usize>,
+    /// Destinations with a key, saved on the host or set in its environment.
+    pub(crate) api_keys: Option<usize>,
+}
+
+impl HostFacts {
+    /// Read the counts from a `devices` reply and a `read_rows` snapshot.
+    pub(crate) fn read(devices: &serde_json::Value, rows: Option<&serde_json::Value>) -> Self {
+        let count = |value: &serde_json::Value| value.as_array().map(Vec::len);
+        let paired = count(&devices["devices"]);
+        let hosts = count(&devices["worker_hosts"]).unwrap_or(0);
+        Self {
+            devices: paired.map(|n| (n + hosts, count(&devices["pending"]).unwrap_or(0))),
+            providers: rows.and_then(|rows| count(&rows["registry"]["providers"])),
+            api_keys: rows.and_then(|rows| {
+                let keys = rows["credentials"].as_array()?;
+                Some(
+                    keys.iter()
+                        .filter(|key| {
+                            ["saved", "environment"]
+                                .iter()
+                                .any(|place| key[*place].as_bool() == Some(true))
+                        })
+                        .count(),
+                )
+            }),
+        }
+    }
+
+    /// Take what a newer read reports and keep the rest, so a host that is
+    /// briefly out of reach does not blank the rows.
+    pub(crate) fn update(&mut self, newer: Self) {
+        self.devices = newer.devices.or(self.devices);
+        self.providers = newer.providers.or(self.providers);
+        self.api_keys = newer.api_keys.or(self.api_keys);
+    }
 }
 
 /// What the host actually told us about one agent account. The Settings row
@@ -68,18 +114,24 @@ pub(crate) fn account_status(state: &AccountState) -> (&'static str, Tone) {
     }
 }
 
-pub(crate) fn running_summary(count: Option<usize>) -> String {
+/// What a row says before its first reply: a read that is out, or what the row
+/// opens when the host has not answered.
+fn unread(reading: bool, otherwise: &str) -> String {
+    if reading { "…" } else { otherwise }.to_owned()
+}
+
+pub(crate) fn running_summary(count: Option<usize>, reading: bool) -> String {
     match count {
-        None => "No process list read yet".to_owned(),
+        None => unread(reading, "See and end agent processes"),
         Some(0) => "No running processes".to_owned(),
         Some(1) => "1 running process".to_owned(),
         Some(n) => format!("{n} running processes"),
     }
 }
 
-pub(crate) fn devices_summary(paired: Option<usize>, pending: usize) -> String {
-    let Some(paired) = paired else {
-        return "Review this phone's pairings".to_owned();
+pub(crate) fn devices_summary(devices: Option<(usize, usize)>, reading: bool) -> String {
+    let Some((paired, pending)) = devices else {
+        return unread(reading, "Phones and computers that can open this host");
     };
     let mut summary = format!(
         "{paired} paired {}",
@@ -94,11 +146,21 @@ pub(crate) fn devices_summary(paired: Option<usize>, pending: usize) -> String {
     summary
 }
 
-pub(crate) fn routes_summary(routes: usize) -> String {
-    match routes {
-        0 => "No routes reported".to_owned(),
-        1 => "1 route available".to_owned(),
-        n => format!("{n} routes available"),
+pub(crate) fn providers_summary(providers: Option<usize>, reading: bool) -> String {
+    match providers {
+        None => unread(reading, "API providers and their models"),
+        Some(0) => "No API providers yet".to_owned(),
+        Some(1) => "1 provider".to_owned(),
+        Some(n) => format!("{n} providers"),
+    }
+}
+
+pub(crate) fn api_keys_summary(keys: Option<usize>, reading: bool) -> String {
+    match keys {
+        None => unread(reading, "Provider keys stored on the host"),
+        Some(0) => "No keys on the host yet".to_owned(),
+        Some(1) => "1 key on the host".to_owned(),
+        Some(n) => format!("{n} keys on the host"),
     }
 }
 
@@ -118,14 +180,38 @@ pub(crate) fn web_search_summary(enabled: Option<bool>) -> String {
     }
 }
 
-pub(crate) fn updates_summary(installed: Option<&str>, busy: bool, scheduled: bool) -> String {
-    if busy {
-        return "Checking the host…".to_owned();
-    }
+pub(crate) fn updates_summary(installed: Option<&str>, reading: bool, scheduled: bool) -> String {
     match (installed, scheduled) {
         (Some(version), true) => format!("v{version} · update when idle"),
         (Some(version), false) => format!("Installed v{version}"),
-        (None, _) => "Check for host updates".to_owned(),
+        (None, _) => unread(reading, "Check for host updates"),
+    }
+}
+
+/// "1.4.0 (212)", or just the part the installed package names.
+pub(crate) fn installed_version(version: &str, build: &str) -> String {
+    match (version.trim(), build.trim()) {
+        (version, "") => version.to_owned(),
+        ("", build) => format!("build {build}"),
+        (version, build) => format!("{version} ({build})"),
+    }
+}
+
+/// The text About copies: what a bug report needs to name both ends.
+pub(crate) fn about_details(app: &str, platform: &str, host: Option<&str>) -> String {
+    let mut text = format!("OX Mobile {} for {platform}", version_or_unknown(app));
+    if let Some(host) = host {
+        text.push_str(&format!("\nOX host {host}"));
+    }
+    text
+}
+
+pub(crate) fn version_or_unknown(version: &str) -> &str {
+    let version = version.trim();
+    if version.is_empty() {
+        "version unknown"
+    } else {
+        version
     }
 }
 
@@ -260,17 +346,20 @@ mod tests {
 
     #[test]
     fn disclosure_summaries_are_short_and_count_correctly() {
-        assert_eq!(running_summary(None), "No process list read yet");
-        assert_eq!(running_summary(Some(0)), "No running processes");
-        assert_eq!(running_summary(Some(1)), "1 running process");
-        assert_eq!(running_summary(Some(3)), "3 running processes");
-        assert_eq!(devices_summary(None, 0), "Review this phone's pairings");
-        assert_eq!(devices_summary(Some(1), 0), "1 paired device");
+        assert_eq!(running_summary(None, true), "…");
+        assert_eq!(running_summary(None, false), "See and end agent processes");
+        assert_eq!(running_summary(Some(0), true), "No running processes");
+        assert_eq!(running_summary(Some(1), false), "1 running process");
+        assert_eq!(running_summary(Some(3), false), "3 running processes");
+        assert_eq!(devices_summary(None, true), "…");
+        assert_eq!(devices_summary(Some((1, 0)), false), "1 paired device");
         assert_eq!(
-            devices_summary(Some(3), 2),
+            devices_summary(Some((3, 2)), true),
             "3 paired devices · 2 pending requests"
         );
-        assert_eq!(routes_summary(1), "1 route available");
+        assert_eq!(providers_summary(Some(1), false), "1 provider");
+        assert_eq!(api_keys_summary(Some(0), false), "No keys on the host yet");
+        assert_eq!(api_keys_summary(Some(2), false), "2 keys on the host");
         assert_eq!(starred_summary(2), "2 starred models");
         assert_eq!(web_search_summary(None), "Brave Search for agents");
         assert_eq!(web_search_summary(Some(false)), "Off");
@@ -283,5 +372,62 @@ mod tests {
             updates_summary(Some("1.2.3"), false, true),
             "v1.2.3 · update when idle"
         );
+        // A version already known stays on the row while it is read again.
+        assert_eq!(
+            updates_summary(Some("1.2.3"), true, false),
+            "Installed v1.2.3"
+        );
+        assert_eq!(updates_summary(None, true, false), "…");
+    }
+
+    #[test]
+    fn host_facts_count_what_the_host_reported_and_survive_a_failed_read() {
+        let devices = serde_json::json!({
+            "devices": [{"id": "a"}, {"id": "b"}],
+            "worker_hosts": [{"id": "c"}],
+            "pending": [{"id": "d"}],
+        });
+        let rows = serde_json::json!({
+            "registry": {"providers": [{"id": "one"}, {"id": "two"}]},
+            "credentials": [
+                {"name": "A", "saved": true, "environment": false},
+                {"name": "B", "saved": false, "environment": true},
+                {"name": "C", "saved": false, "environment": false},
+            ],
+        });
+        let mut facts = HostFacts::read(&devices, Some(&rows));
+        let full = HostFacts {
+            devices: Some((3, 1)),
+            providers: Some(2),
+            api_keys: Some(2),
+        };
+        assert_eq!(facts, full);
+        // The account snapshot failed: keep its last counts.
+        facts.update(HostFacts::read(&serde_json::json!({"devices": []}), None));
+        assert_eq!(
+            facts,
+            HostFacts {
+                devices: Some((0, 0)),
+                ..full
+            }
+        );
+        assert_eq!(
+            HostFacts::read(&serde_json::json!({}), None),
+            HostFacts::default()
+        );
+    }
+
+    #[test]
+    fn about_names_both_ends() {
+        assert_eq!(
+            about_details(&installed_version("1.4.0", "212"), "iOS", Some("2.0.1")),
+            "OX Mobile 1.4.0 (212) for iOS\nOX host 2.0.1"
+        );
+        assert_eq!(
+            about_details("", "Android", None),
+            "OX Mobile version unknown for Android"
+        );
+        assert_eq!(installed_version("1.4.0", ""), "1.4.0");
+        assert_eq!(installed_version("", "7"), "build 7");
     }
 }

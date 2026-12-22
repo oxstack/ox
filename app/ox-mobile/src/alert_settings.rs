@@ -32,6 +32,20 @@ impl Event {
         Self::Failed,
     ];
 
+    /// The kinds a phone can choose from. Without session alerts only an open
+    /// request is sent, so a choice about a finished session would do nothing.
+    #[cfg_attr(
+        not(all(target_os = "android", feature = "android-fcm")),
+        allow(dead_code)
+    )]
+    pub(crate) fn offered(session_alerts: bool) -> &'static [Self] {
+        if session_alerts {
+            &Self::ALL
+        } else {
+            &[Self::Approval, Self::Question]
+        }
+    }
+
     /// The host's name for it in `push_preferences`.
     pub(crate) fn key(self) -> &'static str {
         match self {
@@ -376,6 +390,12 @@ pub(crate) fn offer_due(host_ready: bool, has_chosen: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_kinds_the_host_can_send_are_offered() {
+        assert_eq!(Event::offered(true), Event::ALL);
+        assert_eq!(Event::offered(false), [Event::Approval, Event::Question]);
+    }
 
     #[test]
     fn requests_use_the_hosts_names() {

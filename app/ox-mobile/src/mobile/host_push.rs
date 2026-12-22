@@ -206,7 +206,7 @@ impl Mobile {
                 div()
                     .text_sm()
                     .text_color(rgb(p.muted))
-                    .child("Controls whether this host sends push alerts to paired phones and which relay it uses."),
+                    .child("Whether this host sends push alerts and which relay it uses. Applies to every paired phone."),
             );
 
         if let Some(service) = state.current.clone() {

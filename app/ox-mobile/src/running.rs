@@ -86,6 +86,11 @@ impl Running {
         self.processes = Some(processes);
     }
 
+    /// Whether a reply is still out, for the row on Settings.
+    pub(crate) fn reading(&self) -> bool {
+        self.request.is_some()
+    }
+
     /// Stop waiting for a reply. The next load starts from the host again.
     pub(crate) fn cancel(&mut self) {
         self.request = None;
@@ -134,6 +139,7 @@ pub(crate) fn refresh(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mo
                 return;
             }
             app.running.busy = false;
+            app.running.request = None;
             match result {
                 Ok(processes) => {
                     app.running.note = None;
@@ -145,6 +151,34 @@ pub(crate) fn refresh(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mo
         });
     }));
     cx.notify();
+}
+
+/// Count the processes for the Settings row. Unlike [`refresh`], a host that
+/// cannot answer leaves the last count and says nothing.
+pub(crate) fn read_quietly(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mobile>) {
+    let Some(client) = app
+        .client
+        .clone()
+        .filter(|_| !app.running.busy && !app.running.ending)
+    else {
+        return;
+    };
+    let origin = app.origin.clone();
+    let generation = app.running.generation;
+    let task = cx.background_spawn(async move { remote::processes(client) });
+    app.running.request = Some(cx.spawn_in(window, async move |view, cx| {
+        let result = task.await;
+        let _ = view.update_in(cx, |app, _, cx| {
+            if app.origin != origin || app.running.generation != generation {
+                return;
+            }
+            app.running.request = None;
+            if let Ok(processes) = result {
+                app.running.set_processes(processes);
+            }
+            cx.notify();
+        });
+    }));
 }
 
 /// Keep one request in flight until the host answers, including across a

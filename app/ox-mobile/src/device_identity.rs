@@ -1,11 +1,36 @@
 use ox_host_web::devices::{ClientIdentity, pairing_label, platform};
 
+/// The installed app's version and build, as the store or the package names
+/// them. Empty when the phone does not say.
+pub(crate) fn installed() -> &'static str {
+    static INSTALLED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    INSTALLED.get_or_init(|| {
+        let (_, version) = native_details();
+        crate::settings_ui::installed_version(&version, &native_build())
+    })
+}
+
 pub(crate) fn local() -> (String, ClientIdentity) {
     let (name, version) = native_details();
     (
         pairing_label(&name, "Phone"),
         ClientIdentity::new(Some(platform()), Some(&version)),
     )
+}
+
+#[cfg(target_os = "ios")]
+fn native_build() -> String {
+    unsafe extern "C" {
+        fn ox_ios_app_build(buffer: *mut u8, capacity: usize) -> usize;
+    }
+    let mut bytes = [0; 64];
+    let length = unsafe { ox_ios_app_build(bytes.as_mut_ptr(), bytes.len()) };
+    String::from_utf8_lossy(&bytes[..length]).into_owned()
+}
+
+#[cfg(target_os = "android")]
+fn native_build() -> String {
+    crate::native_pairing::app_build().unwrap_or_default()
 }
 
 #[cfg(target_os = "ios")]

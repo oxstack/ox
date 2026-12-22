@@ -3,6 +3,7 @@
 
 use ox_desk_core::{
     desktop_behavior::{Behavior, WorkerApprovals},
+    host_policy::HostPolicy,
     modes::Level,
     runtime::{Access, Runtime},
 };
@@ -105,6 +106,43 @@ pub(crate) fn idle_minutes_choices(b: Behavior) -> [(&'static str, Behavior); 3]
     ]
 }
 
+/// The Agents & sessions row: how new sessions start and when idle ones end.
+/// `None` until the host reported at least one of them.
+pub(crate) fn sessions_summary(
+    policy: Option<HostPolicy>,
+    behavior: Option<Behavior>,
+) -> Option<String> {
+    let start = match policy {
+        // Without the host's own policy the per-agent choices may not apply.
+        None => None,
+        Some(HostPolicy::FollowInterface) => behavior.map(|b| {
+            let chosen = [
+                b.claude_start,
+                b.codex_start,
+                b.antigravity_start,
+                b.opencode_start,
+                b.oxa_start,
+            ];
+            if chosen.iter().all(Option::is_none) {
+                "Same as terminal"
+            } else {
+                "Set per agent"
+            }
+        }),
+        Some(policy) => Some(policy.label().trim_start_matches("Default: ")),
+    };
+    let idle = behavior.map(|b| match b.idle_minutes {
+        0 => "idle never ends".to_owned(),
+        minutes if minutes % 60 == 0 => format!("idle {} h", minutes / 60),
+        minutes => format!("idle {minutes} min"),
+    });
+    match (start, idle) {
+        (Some(start), Some(idle)) => Some(format!("{start} · {idle}")),
+        (Some(start), None) => Some(start.to_owned()),
+        (None, idle) => idle,
+    }
+}
+
 /// Host automatic session naming choices, matching Desktop's
 /// `Settings › Appearance & input › Automatic session titles`.
 pub(crate) fn automatic_titles_choices(b: Behavior) -> [(&'static str, Behavior); 2] {
@@ -145,6 +183,40 @@ pub(crate) fn terminal_worker_ceiling_choices(b: Behavior) -> [(&'static str, Le
 mod tests {
     use super::*;
     use ox_desk_core::desktop_behavior;
+
+    #[test]
+    fn the_sessions_summary_names_the_start_that_applies() {
+        let base = Behavior::default();
+        let follow = Some(HostPolicy::FollowInterface);
+        let summary = |policy, behavior| sessions_summary(policy, behavior);
+        assert_eq!(
+            summary(follow, Some(base)).as_deref(),
+            Some("Same as terminal · idle 30 min")
+        );
+        let chosen = Behavior {
+            codex_start: Some(Access::Yolo),
+            idle_minutes: 120,
+            ..base
+        };
+        assert_eq!(
+            summary(follow, Some(chosen)).as_deref(),
+            Some("Set per agent · idle 2 h")
+        );
+        // A fixed host policy starts new sessions whatever the agents say.
+        assert_eq!(
+            summary(
+                Some(HostPolicy::AlwaysRead),
+                Some(Behavior {
+                    idle_minutes: 0,
+                    ..chosen
+                })
+            )
+            .as_deref(),
+            Some("Read · idle never ends")
+        );
+        assert_eq!(summary(None, Some(chosen)).as_deref(), Some("idle 2 h"));
+        assert_eq!(summary(None, None), None);
+    }
 
     #[test]
     fn idle_minutes_choices_round_trip_without_altering_other_fields() {

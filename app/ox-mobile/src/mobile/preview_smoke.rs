@@ -177,7 +177,12 @@ impl Mobile {
             .unwrap();
             loop {
                 executor.timer(Duration::from_millis(100)).await;
-                let disabled = app.update_in(cx, |app, _, _| {
+                let disabled = app.update_in(cx, |app, _, cx| {
+                    // The switch is below the first screenful. Bring it into
+                    // view; it is tapped once a frame shows it.
+                    if TAP.get().is_some() {
+                        app.scroll_settings_by(60., cx);
+                    }
                     TAP.get().is_none() && !app.preview_access.busy() && app.preview_access.status.is_some_and(|state| !state.enabled())
                 }).unwrap();
                 if disabled { break }
