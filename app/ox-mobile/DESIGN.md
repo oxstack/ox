@@ -72,6 +72,17 @@ and always pair color with visible text.
 - **Restraint:** No scanlines, glow, gradients over content, blurred drop shadows, or
   sentence-length pixel labels. Keep uppercase monospaced labels to 1–4 words.
 
+## Terminal input
+
+- The terminal screen asks for the keyboard when tapped and keeps it while the
+  user scrolls. Actions on a selection sit beside it, never only in the menu.
+- Put the keys an agent's menus need first in the key row: a narrow phone shows
+  about five. **Aa**, **•••** and the keyboard key stay pinned at its end.
+- The compose line is the platform's own text field with correction, on iPhone
+  the UIKit composer below the GPUI view. Direct typing turns correction and
+  smart punctuation off. Keep the switch between them one tap away.
+- While the user types in a small space, give it to the rows around the prompt.
+
 ## Session hierarchy
 
 Home, Activity and each project hub follow the [shared lead and worker rules](../../docs/design-system.md#leads-and-workers-in-session-lists). Tapping the lead opens the conversation. Its separate worker disclosure expands the nested rows and keeps the lead in place. A worker search result includes its lead even when only the child's title matches.

@@ -15,6 +15,8 @@ void gpui_ios_layout_view(void *window);
 bool gpui_ios_request_frame(void *window);
 void gpui_ios_set_frame_waker(void *window, void (*waker)(void *context), void *context);
 void gpui_ios_handle_key_event(void *window, uint32_t key_code, uint32_t modifiers, bool down);
+// `text` is an NSString that the call only reads.
+void gpui_ios_handle_text_input(void *window, void *text);
 bool ox_mobile_terminal_shortcuts_active(void);
 bool ox_mobile_terminal_software_keyboard_active(void);
 void gpui_ios_did_become_active(void *app);
@@ -46,7 +48,7 @@ typedef struct {
 } OXComposerSuggestion;
 
 void ox_ios_show_composer(uint64_t epoch, uint64_t revision, bool visible,
-                          bool conversation, bool can_submit, bool running, bool enter_sends,
+                          bool conversation, bool terminal, bool can_submit, bool running, bool enter_sends,
                           bool attachments, bool can_attach, bool can_read_transcript,
                           const uint8_t *text, size_t text_len,
                           const OXComposerSuggestion *suggestions, size_t suggestion_count);
@@ -70,6 +72,9 @@ void ox_mobile_composer_event(uint64_t epoch, uint64_t revision, uint32_t action
 // Hide the native composer's keyboard, keeping its draft. Rust calls it when a
 // pan scrolls the GPUI content, as a scroll view with on-drag dismissal would.
 void ox_ios_composer_end_editing(void);
+
+// Give the native composer the keyboard, now or as soon as it is shown.
+void ox_ios_composer_begin_editing(void);
 
 // The phone's light or dark appearance changed while OX Mobile is on screen.
 // Rust re-reads it on its own turn, and only acts on the System choice.

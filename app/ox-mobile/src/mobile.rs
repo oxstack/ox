@@ -27,7 +27,7 @@ use crate::{
     remote::{self, Directory, Folders, PairedHost, Session},
     route_picker, running,
     settings_ui::{self, SettingsUi},
-    terminal::Terminal,
+    terminal::{Terminal, TerminalEvent},
     turn_review, updates,
 };
 use gpui::{
@@ -285,6 +285,8 @@ enum ComposerOwner {
     Probe,
     Gallery,
     Conversation(Option<Scope>, Option<String>, Option<String>),
+    /// The compose line of the terminal on screen.
+    Terminal(gpui::Entity<Terminal>),
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -1351,6 +1353,9 @@ impl Mobile {
                     broker.resume();
                 }
                 app.recovery.activated();
+                if let Some(terminal) = app.shown_terminal() {
+                    terminal.update(cx, |terminal, cx| terminal.activated(window, cx));
+                }
                 match app.screen {
                     Screen::Projects => {
                         app.watch_home_routines(window, cx);
@@ -2165,24 +2170,31 @@ impl Mobile {
     }
 
     #[cfg(target_os = "ios")]
-    fn current_composer_owner(&self) -> ComposerOwner {
+    fn current_composer_owner(&self, cx: &App) -> ComposerOwner {
+        // The sheet carries its own editor; the message composer would cover
+        // it and its draft stays in the store until the sheet closes.
+        let covered = self.screen == Screen::Conversation
+            && (self.cabinet.is_some()
+                || self
+                    .session_actions
+                    .thread()
+                    .is_some_and(|thread| self.owner() == Some(thread))
+                || self.access_picker.belongs_to(self.owner())
+                || self.file_preview.is_open());
+        if covered {
+            return ComposerOwner::Hidden;
+        }
+        if let Some(terminal) = self.shown_terminal() {
+            return if terminal.read(cx).composer().is_some() {
+                ComposerOwner::Terminal(terminal)
+            } else {
+                ComposerOwner::Hidden
+            };
+        }
         if self.inline_terminal_is_current() {
             return ComposerOwner::Hidden;
         }
         match self.screen {
-            // The sheet carries its own editor; the message composer would cover
-            // it and its draft stays in the store until the sheet closes.
-            Screen::Conversation
-                if self.cabinet.is_some()
-                    || self
-                        .session_actions
-                        .thread()
-                        .is_some_and(|thread| self.owner() == Some(thread))
-                    || self.access_picker.belongs_to(self.owner())
-                    || self.file_preview.is_open() =>
-            {
-                ComposerOwner::Hidden
-            }
             Screen::Conversation => ComposerOwner::Conversation(
                 self.scope.clone(),
                 self.owner().map(str::to_owned),
@@ -2201,8 +2213,8 @@ impl Mobile {
     }
 
     #[cfg(target_os = "ios")]
-    fn sync_native_composer(&mut self) {
-        let owner = self.current_composer_owner();
+    fn sync_native_composer(&mut self, cx: &App) {
+        let owner = self.current_composer_owner(cx);
         if owner != self.composer_owner {
             self.image_picker.invalidate();
             self.composer_epoch += 1;
@@ -2226,12 +2238,23 @@ impl Mobile {
             }
             ComposerOwner::Probe => (true, false, false, false, false, self.probe_text.as_str()),
             ComposerOwner::Gallery => (true, true, true, false, false, ""),
+            ComposerOwner::Terminal(terminal) => {
+                let terminal = terminal.read(cx);
+                (
+                    true,
+                    true,
+                    terminal.can_send_draft(),
+                    false,
+                    false,
+                    terminal.composer().unwrap_or_default(),
+                )
+            }
             ComposerOwner::Hidden => (false, false, false, false, false, ""),
         };
         let can_attach = match &self.composer_owner {
             ComposerOwner::Conversation(..) => self.can_attach_from_composer(),
             ComposerOwner::Gallery => true,
-            ComposerOwner::Probe | ComposerOwner::Hidden => false,
+            ComposerOwner::Terminal(_) | ComposerOwner::Probe | ComposerOwner::Hidden => false,
         };
         let can_read_transcript = matches!(self.composer_owner, ComposerOwner::Conversation(..))
             && self
@@ -2240,7 +2263,8 @@ impl Mobile {
                 .is_some();
         // The phone editor runs below the GPUI view, so UIKit draws the
         // command and file list above it. The input test has neither.
-        let suggestions = if conversation && self.screen == Screen::Conversation {
+        let terminal = matches!(self.composer_owner, ComposerOwner::Terminal(_));
+        let suggestions = if conversation && !terminal && self.screen == Screen::Conversation {
             self.ios_suggestions(text, self.caret_in(text))
         } else {
             Vec::new()
@@ -2251,6 +2275,7 @@ impl Mobile {
             ios_composer::Controls {
                 visible,
                 conversation,
+                terminal,
                 can_submit,
                 running,
                 enter_sends: conversation && self.enter_key == EnterKey::Send,
@@ -2272,12 +2297,26 @@ impl Mobile {
     ) {
         use ios_composer::Action as NativeAction;
         if event.epoch != self.composer_epoch
-            || self.composer_owner != self.current_composer_owner()
+            || self.composer_owner != self.current_composer_owner(cx)
         {
             return;
         }
 
         self.composer_revision = event.revision;
+        if let ComposerOwner::Terminal(terminal) = &self.composer_owner {
+            terminal
+                .clone()
+                .update(cx, |terminal, cx| match event.action {
+                    NativeAction::Edit(text) => terminal.composer_edited(text),
+                    NativeAction::Submit(text) => terminal.composer_sent(text, window, cx),
+                    NativeAction::Focus => terminal.composer_focused(window, cx),
+                    NativeAction::Return => terminal.composer_key("enter", cx),
+                    NativeAction::Backspace => terminal.composer_key("backspace", cx),
+                    _ => {}
+                });
+            cx.notify();
+            return;
+        }
         match event.action {
             NativeAction::Edit(text) => {
                 if self.screen == Screen::InputTest {
@@ -2409,7 +2448,7 @@ impl Mobile {
         self.schedule_draft_save(window, cx);
         // This is the same visible conversation. Keep accepting edits already
         // sent by UIKit while the host was assigning its new thread ID.
-        self.composer_owner = self.current_composer_owner();
+        self.composer_owner = self.current_composer_owner(cx);
     }
 
     pub(crate) fn failure(&mut self, error: io::Error, cx: &mut Context<Self>) {
@@ -5051,6 +5090,39 @@ impl Mobile {
             .or(self.project.as_ref())
     }
 
+    /// The terminal on screen: the full-screen one, or the one in a conversation.
+    fn shown_terminal(&self) -> Option<gpui::Entity<Terminal>> {
+        match self.screen {
+            Screen::Terminal => self.host_terminal.clone(),
+            Screen::Conversation => self.visible_terminal(),
+            _ => None,
+        }
+    }
+
+    fn set_host_terminal(
+        &mut self,
+        terminal: gpui::Entity<Terminal>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.subscribe_in(
+            &terminal,
+            window,
+            |app, terminal, event, window, cx| match event {
+                // Closed from its menu: there is nothing left to look at.
+                TerminalEvent::Closed
+                    if app.screen == Screen::Terminal
+                        && app.host_terminal.as_ref() == Some(terminal) =>
+                {
+                    app.navigate(app.host_terminal_back, window, cx);
+                }
+                TerminalEvent::Closed => {}
+            },
+        )
+        .detach();
+        self.host_terminal = Some(terminal);
+    }
+
     fn open_project_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy || !matches!(self.screen, Screen::Sessions | Screen::Conversation) {
             return;
@@ -5063,7 +5135,8 @@ impl Mobile {
             );
             return;
         };
-        self.host_terminal = Some(cx.new(|cx| Terminal::new_project(client, project, window, cx)));
+        let terminal = cx.new(|cx| Terminal::new_project(client, project, window, cx));
+        self.set_host_terminal(terminal, window, cx);
         self.host_terminal_back = self.screen;
         self.navigate(Screen::Terminal, window, cx);
     }
@@ -5096,7 +5169,8 @@ impl Mobile {
         cx: &mut Context<Self>,
     ) {
         let host = self.origin.clone();
-        self.host_terminal = Some(cx.new(|cx| Terminal::new_host(client, host, window, cx)));
+        let terminal = cx.new(|cx| Terminal::new_host(client, host, window, cx));
+        self.set_host_terminal(terminal, window, cx);
         self.host_terminal_back = back;
         self.navigate(Screen::Terminal, window, cx);
     }
@@ -5146,10 +5220,9 @@ impl Mobile {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.host_terminal =
-            Some(cx.new(|cx| {
-                Terminal::new_session(client, scope, thread, initial_command, window, cx)
-            }));
+        let terminal =
+            cx.new(|cx| Terminal::new_session(client, scope, thread, initial_command, window, cx));
+        self.set_host_terminal(terminal, window, cx);
         self.host_terminal_back = self.screen;
         self.navigate(Screen::Terminal, window, cx);
     }
@@ -6561,6 +6634,16 @@ pub(crate) fn show_keyboard() {
     gpui_mobile::show_keyboard();
 }
 
+#[cfg(target_os = "ios")]
+pub(crate) fn begin_native_editing() {
+    ios_keyboard::begin_editing();
+}
+
+#[cfg(target_os = "ios")]
+pub(crate) fn end_native_editing() {
+    ios_keyboard::end_editing();
+}
+
 pub(crate) fn hide_keyboard_now() {
     next_keyboard_generation();
     gpui_mobile::hide_keyboard();
@@ -6623,6 +6706,13 @@ fn platform_is_dark() -> bool {
 mod ios_keyboard {
     unsafe extern "C" {
         fn ox_ios_composer_end_editing();
+        fn ox_ios_composer_begin_editing();
+    }
+
+    pub(super) fn begin_editing() {
+        // The composer may only be shown by this turn's render, so UIKit
+        // takes the keyboard once both have happened.
+        unsafe { ox_ios_composer_begin_editing() }
     }
 
     pub(super) fn end_editing() {
@@ -6815,7 +6905,7 @@ impl Render for Mobile {
         }
         let restoring_session = session_visible && self.recovery.in_progress();
         #[cfg(target_os = "ios")]
-        self.sync_native_composer();
+        self.sync_native_composer(cx);
         #[cfg(target_os = "android")]
         {
             self.sync_native_transcript_entry();
@@ -6973,12 +7063,30 @@ impl Render for Mobile {
         let narrow_large_text = window.viewport_size().width < px(380.)
             && cx.theme().font_size >= px(TextSize::Largest.base_font_px());
         let separate_title = narrow_large_text && (show_marquee || back.is_some());
+        // A second header line, unless the terminal needs its height.
+        let terminal_context = self
+            .host_terminal
+            .as_ref()
+            .filter(|_| {
+                self.screen == Screen::Terminal && self.height_above_keyboard(window) >= px(480.)
+            })
+            .and_then(|terminal| terminal.read(cx).header_context());
         let title = div()
             .min_w_0()
             .text_lg()
             .font_weight(gpui::FontWeight::SEMIBOLD)
             .text_color(rgb(palette.fg))
-            .child(title);
+            .child(title)
+            .when_some(terminal_context, |title, context| {
+                title.child(
+                    div()
+                        .truncate()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::NORMAL)
+                        .text_color(rgb(palette.muted))
+                        .child(context),
+                )
+            });
         let (inline_title, below_controls) = if separate_title {
             (None, Some(title))
         } else {
@@ -7364,7 +7472,7 @@ impl Render for Mobile {
             .text_color(rgb(palette.fg))
             // A tap that no field or button claims focuses the screen itself.
             .track_focus(&self.root_focus)
-            .child(self.keyboard_drag_dismissal())
+            .child(self.keyboard_drag_dismissal(cx))
             .child(header_bar)
             .when_some(activity_strip, |root, strip| root.child(strip))
             .child(
@@ -7688,16 +7796,24 @@ impl Mobile {
 
     /// Listens to every scroll before the scrolled element does, so a vertical
     /// finger pan hides the keyboard even when a nested list consumes it.
-    fn keyboard_drag_dismissal(&self) -> impl IntoElement {
+    fn keyboard_drag_dismissal(&self, cx: &App) -> impl IntoElement + use<> {
+        let terminal_well = self
+            .shown_terminal()
+            .map(|terminal| terminal.read(cx).well());
         #[cfg(target_os = "android")]
         let keyboard_px = self.keyboard_px;
         gpui::canvas(
             |_, _, _| {},
             move |_, _, window, _| {
+                let terminal_well = terminal_well.clone();
                 window.on_mouse_event(move |event: &gpui::ScrollEvent, phase, window, cx| {
                     if phase != gpui::DispatchPhase::Capture {
                         return;
                     }
+                    // Reading back in a terminal is part of typing into it.
+                    let in_terminal = terminal_well
+                        .as_ref()
+                        .is_some_and(|well| well.get().contains(&event.position));
                     #[cfg(target_os = "android")]
                     let keyboard_visible = keyboard_px > 0;
                     // Read now: the native composer's keyboard changes without a render.
@@ -7705,7 +7821,7 @@ impl Mobile {
                     let keyboard_visible = gpui_mobile::keyboard_height() > 0.0;
                     let delta = event.delta.pixel_delta(px(16.));
                     if crate::keyboard_dismiss::scroll_dismisses(
-                        keyboard_visible,
+                        keyboard_visible && !in_terminal,
                         event.source == gpui::ScrollSource::Touch,
                         matches!(
                             event.touch_phase,
@@ -7721,6 +7837,15 @@ impl Mobile {
         )
         .absolute()
         .size_0()
+    }
+
+    /// The height left for content while the keyboard is up. The iPhone's GPUI
+    /// view ends at the keyboard; Android's window goes on behind it.
+    fn height_above_keyboard(&self, window: &Window) -> gpui::Pixels {
+        let height = window.viewport_size().height;
+        #[cfg(target_os = "android")]
+        let height = height - px(self.keyboard_px as f32 / window.scale_factor());
+        height
     }
 
     fn terminal_inline_dismiss(&self, window: &Window, cx: &App) -> bool {
@@ -10755,29 +10880,11 @@ impl Mobile {
             app.open_all_hosts_settings(window, cx);
         }));
 
-        let confirm_paste = preferences::confirm_multiline_terminal_paste();
         let app_card = arcade::card(palette)
             .child(self.text_size_button(cx).w_full())
             .child(self.appearance_button(cx).w_full())
             .child(self.reduce_motion_setting("settings-reduce-motion", cx))
             .child(self.enter_key_button(cx).w_full())
-            .child(
-                button(
-                    "terminal-multiline-paste-setting",
-                    if confirm_paste {
-                        "Unbracketed multiline paste · Confirm"
-                    } else {
-                        "Unbracketed multiline paste · Paste immediately"
-                    },
-                )
-                .w_full()
-                .on_click(cx.listener(move |app, _, _, cx| {
-                    app.error = preferences::save_confirm_multiline_terminal_paste(!confirm_paste)
-                        .err()
-                        .map(|_| "Could not save the terminal paste setting.".into());
-                    cx.notify();
-                })),
-            )
             .child({
                 let confirm = preferences::load_confirm_worktree_removal();
                 button(
@@ -10996,6 +11103,7 @@ impl Mobile {
             .child(memory_row)
             .child(all_hosts_row)
             .child(app_card)
+            .child(self.terminal_settings(palette, cx))
             .children(android_alert_controls)
             .children(notification_controls)
             .children(self.host_push_service_controls(cx))
@@ -15724,6 +15832,7 @@ mod preview_access;
 pub(crate) mod preview_smoke;
 mod session_actions;
 mod session_details;
+mod terminal_settings;
 mod usage;
 
 mod move_controls;

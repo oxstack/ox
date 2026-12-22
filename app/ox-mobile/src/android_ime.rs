@@ -6,7 +6,10 @@
 //! zero-sized view to the window and reports `WindowInsets.Type.ime()` from
 //! there, so the composer stays above the keyboard without an idle timer.
 
-use std::sync::Mutex;
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 
 use jni::objects::JValue;
 use jni::{jni_sig, jni_str};
@@ -38,6 +41,22 @@ extern "system" fn Java_dev_gpui_mobile_GpuiInputActivity_oxTerminalFocused(
             .expect("terminal focus lock")
             .is_some(),
     )
+}
+
+// The compose line above the keyboard, which wants correction and capitals.
+static PROSE_FOCUSED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_prose_focus(focused: bool) {
+    PROSE_FOCUSED.store(focused, Ordering::Relaxed);
+}
+
+/// Called by the Android IME proxy on the UI thread.
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_gpui_mobile_GpuiInputActivity_oxProseFocused(
+    _env: *mut jni::sys::JNIEnv,
+    _class: jni::sys::jclass,
+) -> jni::sys::jboolean {
+    jni::sys::jboolean::from(PROSE_FOCUSED.load(Ordering::Relaxed))
 }
 
 struct TerminalPinch {

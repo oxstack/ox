@@ -1016,23 +1016,51 @@ environment either way. `AppAttest.m` and `src/relay_vouch.rs` are the client;
 ## Open a terminal
 
 Tap **Host terminal** to start the host’s configured shell or resume a
-running terminal. **Project terminal** opens it in the project. The terminal fills the
-screen; the header shows the connection state and a **⋯** menu with
-**Paste**, **Copy selection**, **Display options** and **Close terminal**.
-One scrolling key row sits above the keyboard, or at the bottom while it is
-hidden: esc, tab, shift-tab, sticky ctrl and alt, ^C, return, backspace,
-arrows, common shell symbols and paste. The keyboard key at its end shows or
-hides the system keyboard. **•••** swaps the keyboard for a key panel with
-control keys, home/end/page keys, more symbols and F1–F12; **ABC** brings the
-keyboard back. The app asks before pasting multiple lines when bracketed
-paste is off. **Back** detaches and **Close terminal** ends the process.
+running terminal. **Project terminal** opens it in the project. The list of
+running terminals names each by its title, kind and directory. The terminal
+fills the screen; the header shows the connection state, the directory and a
+**⋯** menu with the actions below. **Back** detaches and **Close terminal**
+ends the process.
 
-Touch and hold terminal text, drag to extend the selection, then choose
-**Copy selection** in the menu. Pinch to zoom or change the font in **Display options**.
-Use **Find** to search the host’s scrollback. When the shell emits prompt
-marks, use **Previous prompt**, **Next prompt**, or select part of a command’s
+Tap the screen to open the keyboard. Scrolling back leaves it open, and
+**Live** returns to the prompt. When a program reads the mouse, the tap is also
+a click for it.
+
+One scrolling key row sits above the keyboard, or at the bottom while it is
+hidden: esc, up, down, sticky ctrl, tab, left, right, ^C, slash, shift-tab,
+sticky alt, more shell symbols, paste, return and backspace. Hold an arrow or
+backspace to repeat it. Three keys stay at its end:
+
+- **Aa** switches between the compose line and direct typing.
+- **•••** swaps the keyboard for a key panel with control keys, home/end/page
+  keys, more symbols and F1–F12; **ABC** brings the keyboard back.
+- The keyboard key shows or hides the system keyboard.
+
+The compose line is a text field with autocorrect and an editable draft. Send
+pastes the draft and presses Enter; **Insert draft** in the menu pastes it
+without Enter. Return and, on iPhone, Backspace in an empty compose line go to
+the program, and the key row always does. It is on for agent sessions and off
+for shells, and OX remembers the last choice for each. With direct typing every
+key reaches the program at once, which its own completion menus need.
+
+A connected keyboard’s arrows, Escape, Tab, page keys and Control keys work in
+the terminal, on iPhone also while the on-screen keyboard is hidden.
+
+Touch and hold terminal text and drag to extend the selection. **Copy**,
+**Select all** and **Paste** appear beside it. The menu has **Find in
+terminal**, which searches the host’s scrollback upwards from the newest output
+and ignores case until you type a capital letter. When the shell emits prompt
+marks, use **Prompt up** and **Prompt down**, or select part of a command’s
 output and tap **Copy command output**. **New shell here** opens another
 terminal in the working directory reported by the current shell.
+
+Pinch to zoom, or use the menu. The text size, font, compose line and the
+question before pasting lines that may run are also in **Settings → Workspace**.
+The app pastes them without asking by default.
+
+When the connection drops, for example while the phone sleeps, OX opens it
+again as soon as the app is in front. It tries once and then offers
+**Reconnect**. With device protection on it always waits for your tap.
 
 In a conversation, **Tools → Terminal in this conversation** opens a shell below the transcript in the agent's directory, and **Terminal** on a suggested shell command puts that command at its prompt. [Details](../README.md#open-a-terminal-in-the-conversation)
 

@@ -163,6 +163,8 @@ compile_error!("paired-terminal-smoke is for simulator and debug builds only");
 #[path = "../../common/terminal_view.rs"]
 mod terminal_grid_view;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
+mod terminal_touch;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
 mod transcript_find;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod updates;
