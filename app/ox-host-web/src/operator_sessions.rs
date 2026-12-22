@@ -10,7 +10,10 @@ use std::{
 use tokio::sync::watch;
 
 #[derive(Clone, Default)]
-pub(crate) struct Registry(Arc<Mutex<BTreeMap<String, Arc<Session>>>>);
+pub(crate) struct Registry {
+    sessions: Arc<Mutex<BTreeMap<String, Arc<Session>>>>,
+    pub(super) logins: super::logins::Logins,
+}
 
 pub(super) struct Session {
     pub(super) info: Option<TerminalSession>,
@@ -209,7 +212,7 @@ impl Registry {
     ) -> Arc<Session> {
         let session = Arc::new(session);
         if let Some(info) = &session.info {
-            self.0
+            self.sessions
                 .lock()
                 .unwrap()
                 .insert(info.id.clone(), session.clone());
@@ -230,7 +233,7 @@ impl Registry {
             }
             active.close();
             if let Some(info) = &active.info {
-                registry.0.lock().unwrap().remove(&info.id);
+                registry.sessions.lock().unwrap().remove(&info.id);
             }
             active.changed.send_replace(());
             // The native handoff is returned only after the PTY supervisor reaps it.
@@ -240,7 +243,7 @@ impl Registry {
     }
 
     pub(super) fn list(&self) -> Vec<TerminalSession> {
-        self.0
+        self.sessions
             .lock()
             .unwrap()
             .values()
@@ -250,7 +253,7 @@ impl Registry {
     }
 
     pub(super) fn get(&self, id: &str) -> Option<Arc<Session>> {
-        self.0
+        self.sessions
             .lock()
             .unwrap()
             .get(id)

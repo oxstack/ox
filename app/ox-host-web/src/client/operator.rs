@@ -45,7 +45,8 @@ impl RemoteViewport {
 
 /// One connection to `/api/operator`, opened with a signed terminal proof.
 ///
-/// Dropping this value detaches a running session. Provider login ends with its connection.
+/// Dropping this value detaches a running session. A provider sign-in ends with
+/// its connection unless the host named it with [`Event::Login`].
 pub struct Operator {
     input: flume::Sender<Input>,
     events: flume::Receiver<Event>,

@@ -1258,7 +1258,8 @@ impl PairedClient {
         Ok((socket, since))
     }
 
-    /// Dropping the input detaches from a host-owned session and ends a provider login.
+    /// Dropping the input detaches from a host-owned session and ends a
+    /// provider login, unless it was opened with [`PairedClient::keep_login`].
     pub async fn terminal(
         &self,
         request: OpenTerminal,
@@ -1271,10 +1272,16 @@ impl PairedClient {
         request: OpenTerminal,
         theme: Option<ClientTheme>,
     ) -> io::Result<(flume::Sender<Input>, flume::Receiver<Event>)> {
-        let request = serde_json::to_string(&VersionedOpenTerminal {
-            protocols: Offers::with_theme(theme),
-            request,
-        })?;
+        self.terminal_with_offers(request, Offers::with_theme(theme))
+            .await
+    }
+
+    async fn terminal_with_offers(
+        &self,
+        request: OpenTerminal,
+        protocols: Offers,
+    ) -> io::Result<(flume::Sender<Input>, flume::Receiver<Event>)> {
+        let request = serde_json::to_string(&VersionedOpenTerminal { protocols, request })?;
         // The host reads the signed request after the upgrade (it waits five
         // seconds, as for the session socket), so the challenge round trip
         // overlaps the dial and the upgrade instead of preceding them.
@@ -1326,6 +1333,20 @@ impl PairedClient {
     ) -> io::Result<Operator> {
         let review = operator_review(&request);
         let (input, events) = self.terminal_with_theme(request, theme).await?;
+        Ok(Operator::with_review(input, events, review))
+    }
+
+    /// Start a provider sign-in, or attach to one again, on a connection the
+    /// sign-in may outlive. The host names it with [`Event::Login`]; attach
+    /// with [`OpenTerminal::Attach`] and that ID. A host from before this
+    /// sends no ID and ends the sign-in with the connection.
+    pub async fn keep_login(&self, request: OpenTerminal) -> io::Result<Operator> {
+        let review = operator_review(&request);
+        let offers = Offers {
+            keep_login: true,
+            ..Offers::with_theme(None)
+        };
+        let (input, events) = self.terminal_with_offers(request, offers).await?;
         Ok(Operator::with_review(input, events, review))
     }
 
@@ -2015,6 +2036,7 @@ where
                             Control::Sessions { sessions } => Event::Sessions { sessions },
                             Control::Notice { notice } => Event::Notice { notice },
                             Control::Closed { closed } => Event::Closed { closed },
+                            Control::Login { login } => Event::Login { login },
                             Control::Unknown => Event::Unknown(serde::de::IgnoredAny),
                             Control::Selected { .. } => break,
                         }

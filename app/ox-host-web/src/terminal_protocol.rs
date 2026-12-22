@@ -49,6 +49,11 @@ pub(crate) struct Offers {
     /// `Control::Review` on launch presets when host confirmation is off.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub immediate_start: bool,
+    /// The client can attach to its provider sign-in again after its socket
+    /// closes, so the host keeps the process for it. A client that does not
+    /// offer this would leave the process behind.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_login: bool,
 }
 
 impl Offers {
@@ -61,6 +66,7 @@ impl Offers {
         Self {
             theme,
             immediate_start: true,
+            keep_login: false,
             versions: TERMINAL_PROTOCOLS
                 .iter()
                 .map(|protocol| protocol.version)
@@ -617,6 +623,11 @@ pub(crate) enum Control {
     Sessions {
         sessions: Vec<TerminalSession>,
     },
+    /// The ID that attaches to this provider sign-in again. Sent only to a
+    /// client that offers `keep_login`.
+    Login {
+        login: String,
+    },
     Notice {
         notice: TerminalNotice,
     },
@@ -660,7 +671,10 @@ pub enum Event {
     Closed {
         closed: bool,
     },
-
+    /// This provider sign-in can be attached to again with this ID.
+    Login {
+        login: String,
+    },
     Error {
         error: String,
     },
@@ -715,6 +729,26 @@ mod tests {
         assert!(session.matches(&OpenTerminal::Shell {
             project: "/workspace".into(),
         }));
+    }
+
+    #[test]
+    fn keeping_a_login_is_offered_only_by_a_client_that_can_return_to_it() {
+        // An older client says nothing, and its sign-in ends with its socket.
+        let older: Offers =
+            serde_json::from_value(json!({"versions": [3], "capabilities": []})).unwrap();
+        assert!(!older.keep_login);
+        // Clients that did not ask send the bytes they always sent.
+        let plain = serde_json::to_value(Offers::local()).unwrap();
+        assert!(plain.get("keep_login").is_none());
+        let kept = Offers {
+            keep_login: true,
+            ..Offers::local()
+        };
+        assert_eq!(serde_json::to_value(kept).unwrap()["keep_login"], true);
+        assert!(matches!(
+            serde_json::from_str::<Control>(r#"{"type":"login","login":"id"}"#).unwrap(),
+            Control::Login { login } if login == "id"
+        ));
     }
 
     #[test]
