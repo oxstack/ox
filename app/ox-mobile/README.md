@@ -178,7 +178,9 @@ away. A button still does what it says, and the keyboard stays. While a field
 has the keyboard, a **Done** bar sits right above it. On iPhone the message
 composer is a native text view with its own **Done** bar. Putting the keyboard
 away keeps what was typed and never sends it. Android's Back and the
-keyboard's own action key work as before. The pairing form and the API key
+keyboard's own action key put it away too. With the keyboard closed, Back
+closes the open sheet or game first and then returns to the screen before.
+At Home it leaves the app. The pairing form and the API key
 prompt on Android are system dialogs and keep the system's behaviour.
 
 ## Try a live conversation
@@ -189,7 +191,8 @@ prompt on Android are system dialogs and keep the system's behaviour.
    host by its key from any network. The connection is encrypted end to end,
    goes directly when the networks allow, and otherwise passes through a
    relay that cannot read it.
-2. On the phone, scan the QR code or paste the invitation. For a pairing
+2. On the phone, scan the QR code, or copy the invitation and tap **Paste
+   invitation**. For a pairing
    window (`ox host pair --window`), enter the host's `iroh://` address
    instead, then accept the pending request on the host.
    **Paired hosts** shows each host's name, set with `ox host name`, with the
@@ -1070,7 +1073,7 @@ program received both input steps through the PTY.
 
 ## Send selected keys to another host
 
-Run `ox host pair` on the destination and copy its full pairing link. On the phone,
+Run `ox host pair` on the destination and copy its full invitation link. On the phone,
 open **Host settings → Review key transfer** on the source host and tap
 **Pair from clipboard**. The source host pairs with the destination.
 You can also choose a destination it already knows.
