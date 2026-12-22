@@ -59,7 +59,7 @@ impl Mobile {
     /// Request the page before the loaded rows, once. `retry` is the user's tap
     /// after a failure.
     pub(super) fn load_older(&mut self, retry: bool, cx: &mut Context<Self>) {
-        if self.screen != Screen::Conversation {
+        if !matches!(self.screen, Screen::Conversation | Screen::FindTranscript) {
             return;
         }
         let Some(owner) = self.owner().map(str::to_owned) else {

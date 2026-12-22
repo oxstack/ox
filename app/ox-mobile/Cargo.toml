@@ -46,6 +46,7 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 [target.'cfg(any(target_os = "ios", target_os = "android"))'.dependencies]
 gpui.workspace = true
 gpui-component.workspace = true
+gpui-base.workspace = true
 gpui-kit-assets = "=0.10.0"
 # Sizes the heap stack segments that GPUI's `stacker` feature switches to.
 stacksafe = "1"

@@ -87,12 +87,15 @@ mod gpui_gallery {
     use super::GalleryScene;
     use crate::{
         arcade::{self, Palette, Tone},
-        mobile::{button, column, scroll},
+        code_copy,
+        mobile::{button, column, conversation_rows as rows, scroll},
     };
     use gpui::{App, FontWeight, IntoElement, ParentElement as _, Styled as _, div, px, rgb};
     use gpui_component::{ActiveTheme as _, Selectable as _, button::ButtonVariants as _};
     use ox_desk_core::cartridge::Cartridge;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    const COMMAND: &str = "cargo test --locked -p ox-mobile";
 
     static LOGGED: AtomicBool = AtomicBool::new(false);
 
@@ -273,54 +276,44 @@ mod gpui_gallery {
                             .child(button("gal-find", "Find")),
                     ),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_shrink_0()
-                    .overflow_hidden()
-                    .rounded(px(arcade::CARD_RADIUS))
-                    .bg(rgb(p.panel))
-                    .border_1()
-                    .border_color(rgb(p.line))
-                    .child(div().w(px(3.)).flex_shrink_0().bg(rgb(p.accent)))
-                    .child(
-                        column()
-                            .flex_1()
-                            .min_w_0()
-                            .pl(px(9.))
-                            .pr(px(12.))
-                            .py(px(10.))
-                            .child(arcade::eyebrow(p, Tone::Accent, "YOU", cx))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(rgb(p.fg))
-                                    .child("Run the mobile test suite and verify dark + light contrast."),
-                            ),
-                    ),
-            )
+            .child(rows::prompt_card(
+                p,
+                "gallery",
+                "YOU",
+                "Run the mobile test suite and verify dark + light contrast.",
+                Some(
+                    code_copy::quiet_copy("gal-copy-prompt", p, "gal-prompt", "Copy", "message")
+                        .into_any_element(),
+                ),
+                None,
+                cx,
+            ))
             .child(
                 arcade::card(p)
                     .child(arcade::eyebrow(p, Tone::Success, "AGENT", cx))
                     .child(
                         div()
-                            .text_sm()
                             .text_color(rgb(p.fg))
                             .child("All 342 host tests pass. Ready to run the full iOS simulator check on the host."),
-                    ),
+                    )
+                    .child(rows::copy_footer(code_copy::quiet_copy(
+                        "gal-copy-reply",
+                        p,
+                        "gal-reply",
+                        "Copy",
+                        "message",
+                    ))),
             )
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .flex_shrink_0()
-                    .overflow_hidden()
                     .rounded(px(arcade::CARD_RADIUS))
                     .bg(rgb(p.panel))
                     .border_1()
                     .border_color(rgb(p.warning))
-                    .child(div().w(px(3.)).flex_shrink_0().bg(rgb(p.warning)))
+                    .child(arcade::stripe(p.warning))
                     .child(
                         column()
                             .flex_1()
@@ -342,13 +335,25 @@ mod gpui_gallery {
                             )
                             .child(
                                 arcade::mono_well(p, cx)
-                                    .child("cargo test --locked -p ox-mobile"),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .justify_end()
-                                    .child(button("gal-copy-cmd", "Copy command")),
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(arcade::eyebrow(p, Tone::Muted, "COMMAND", cx))
+                                            .child(code_copy::copy_pill(
+                                                "gal-copy-cmd",
+                                                p,
+                                                p.nav,
+                                                "gal-command".into(),
+                                                COMMAND.into(),
+                                                "command",
+                                                false,
+                                                cx,
+                                            )),
+                                    )
+                                    .child(COMMAND),
                             )
                             .child(arcade::primary_keycap(
                                 button("gal-allow", "Allow once"),
@@ -360,6 +365,26 @@ mod gpui_gallery {
                                     .h(px(arcade::PRIMARY_HEIGHT)),
                             ),
                     ),
+            )
+            .child(
+                arcade::card(p)
+                    .child(arcade::eyebrow(p, Tone::Warning, "WHICH CHECK FIRST?", cx))
+                    .child(rows::option_row(
+                        p,
+                        "gal-option-simulator",
+                        "Simulator check",
+                        "Runs the whole app. Takes longer.",
+                        true,
+                        false,
+                    ))
+                    .child(rows::option_row(
+                        p,
+                        "gal-option-unit",
+                        "Unit tests only",
+                        "Skips the screens.",
+                        false,
+                        false,
+                    )),
             )
     }
 

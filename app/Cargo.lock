@@ -6022,6 +6022,7 @@ dependencies = [
  "core-foundation 0.10.0",
  "flume",
  "getrandom 0.3.4",
+ "gpui-base",
  "gpui-component",
  "gpui-kit-assets",
  "gpui-mobile",

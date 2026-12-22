@@ -12,6 +12,8 @@ iroh = { version = "1.7", default-features = false, features = ["tls-ring-ml-kem
 gpui = { package = "gpui-pre", version = "=0.3.12", features = ["profiler", "stacker"] }
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.12", features = ["font-kit", "wayland", "x11"] }
 gpui-component = { version = "=0.10.0", features = ["tree-sitter-bash", "tree-sitter-rust", "tree-sitter-python"] }
+# Selectable plain text. gpui-component already pulls in this exact version.
+gpui-base = "=0.10.0"
 gpui-mobile = { git = "https://github.com/itsbalamurali/gpui-mobile", rev = "5f6afdb570ac2d14f239c8b1e81e483392e9afdd", default-features = false }
 
 [profile.dev]
