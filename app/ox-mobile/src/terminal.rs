@@ -1,8 +1,7 @@
 //! A live shell or reviewed native session on the paired host.
 use crate::{
     arcade::{self, Palette, Tone},
-    remote,
-    terminal_commit::{self, Commit},
+    remote, terminal_commit,
     terminal_spelling::{self, Spelling},
     terminal_touch::{self, Kind, Reattach, Scrollback},
 };
@@ -1402,16 +1401,11 @@ impl Terminal {
                 .grid
                 .as_ref()
                 .is_some_and(|grid| grid.presentation.bracketed_paste);
-            for commit in terminal_commit::plan(text, self.runtime, bracketed) {
-                let sent = match commit {
-                    Commit::Keys(keys) => self.send_keys(keys),
-                    Commit::Paste(text) => self.type_input(Input::Paste { text: text.into() }),
-                    Commit::Return => self.send_keys("\r"),
-                };
-                if !sent {
-                    break;
-                }
+            let frames = terminal_commit::frames(text, self.runtime, bracketed);
+            for frame in &frames {
+                self.follow_typing(frame);
             }
+            self.send_typed(|operator| operator.commit(frames));
         }
         cx.notify();
     }

@@ -1,9 +1,30 @@
 //! How text the keyboard commits at once reaches the program.
 use ox_desk_core::runtime::Runtime;
+use ox_host_web::terminal_protocol::Input;
 use unicode_segmentation::UnicodeSegmentation;
 
+/// The most parts one commit is sent in. The queue has room for 64 frames and
+/// takes all parts or none.
+const MAX_PARTS: usize = 16;
+
+/// The input for what the keyboard committed. Text with very many lines, such
+/// as a clipboard suggestion, goes as keys in one frame.
+pub(crate) fn frames(text: &str, runtime: Option<Runtime>, bracketed: bool) -> Vec<Input> {
+    let commits = plan(text, runtime, bracketed);
+    if commits.len() > MAX_PARTS {
+        let text = text.replace("\r\n", "\r").replace('\n', "\r");
+        return vec![Input::Keys { text }];
+    }
+    let input = |commit| match commit {
+        Commit::Keys(keys) => Input::Keys { text: keys.into() },
+        Commit::Paste(text) => Input::Paste { text: text.into() },
+        Commit::Return => Input::Keys { text: "\r".into() },
+    };
+    commits.into_iter().map(input).collect()
+}
+
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Commit<'a> {
+enum Commit<'a> {
     Keys(&'a str),
     Paste(&'a str),
     Return,
@@ -16,7 +37,7 @@ pub(crate) enum Commit<'a> {
 /// adds a line instead of sending. Single characters always stay keys, so
 /// menus, `/` and `@` answer each one. OpenCode can put the next key before a
 /// paste, so it gets keys.
-pub(crate) fn plan(text: &str, runtime: Option<Runtime>, bracketed: bool) -> Vec<Commit<'_>> {
+fn plan(text: &str, runtime: Option<Runtime>, bracketed: bool) -> Vec<Commit<'_>> {
     let pastes = bracketed && matches!(runtime, Some(Runtime::Claude | Runtime::Codex));
     let mut commits = Vec::new();
     let mut rest = text;
@@ -104,5 +125,25 @@ mod tests {
         for text in ["a\tb", "\x1b[A", "ab\x7f"] {
             assert_eq!(plan(text, Some(Runtime::Claude), true), [Keys(text)]);
         }
+    }
+
+    #[test]
+    fn a_commit_never_needs_more_frames_than_the_queue_holds() {
+        let codex = Some(Runtime::Codex);
+        let sent = |text: &str| serde_json::to_value(frames(text, codex, true)).unwrap();
+        assert_eq!(
+            sent("one\nb"),
+            serde_json::json!([
+                {"type": "paste", "text": "one"},
+                {"type": "keys", "text": "\r"},
+                {"type": "keys", "text": "b"},
+            ])
+        );
+        assert_eq!(frames(&"ab\n".repeat(8), codex, true).len(), MAX_PARTS);
+        let lines = "ab\r\ncd\n".repeat(50);
+        assert_eq!(
+            sent(&lines),
+            serde_json::json!([{"type": "keys", "text": "ab\rcd\r".repeat(50)}])
+        );
     }
 }

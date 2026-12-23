@@ -167,14 +167,28 @@ impl Operator {
         ])
     }
 
+    /// Send what the keyboard committed at once, as several frames. Like
+    /// [`Self::paste_and_enter`], a queue without room for all takes none.
+    pub fn commit(&self, frames: Vec<Input>) -> io::Result<()> {
+        self.gate.lock().unwrap().started()?;
+        if !frames.iter().all(Input::fits_frame) {
+            return Err(refused("Terminal input exceeds the operator frame size."));
+        }
+        self.send(frames)
+    }
+
     /// Queue every frame or none. The gate stays locked, so no other input can
     /// take the room or land between them.
-    fn send<const N: usize>(&self, frames: [Input; N]) -> io::Result<()> {
+    fn send(
+        &self,
+        frames: impl IntoIterator<Item = Input, IntoIter: ExactSizeIterator>,
+    ) -> io::Result<()> {
+        let frames = frames.into_iter();
         let gate = self.gate.lock().unwrap();
         gate.started()?;
         if let Some(capacity) = self.input.capacity()
             && !self.input.is_disconnected()
-            && capacity.saturating_sub(self.input.len()) < N
+            && capacity.saturating_sub(self.input.len()) < frames.len()
         {
             return Err(queue_full());
         }
@@ -398,6 +412,28 @@ mod tests {
             [Input::Paste { text }, Input::Key { event }]
                 if text == "cargo test" && event.name == "enter"
         ));
+    }
+
+    #[test]
+    fn a_keyboard_commit_is_queued_whole_or_not_at_all() {
+        let (operator, host, frames) = fixture();
+        running(&operator, &host, &frames);
+        for _ in 0..62 {
+            operator.keys("x").unwrap();
+        }
+        let keys = |text: &str| Input::Keys { text: text.into() };
+        let commit = || vec![keys("one"), keys("\r"), keys("two")];
+        let error = operator.commit(commit()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(frames.len(), 62);
+        // One part that does not fit a frame holds back the others too.
+        frames.try_recv().unwrap();
+        let long = "x".repeat(MAX_KEY_BYTES + 1);
+        assert!(operator.commit(vec![keys("one"), keys(&long)]).is_err());
+        assert_eq!(frames.len(), 61);
+        operator.commit(commit()).unwrap();
+        let sent = serde_json::to_value(frames.drain().skip(61).collect::<Vec<_>>());
+        assert_eq!(sent.unwrap(), serde_json::to_value(commit()).unwrap());
     }
 
     #[test]
