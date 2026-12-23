@@ -2889,15 +2889,13 @@ impl Terminal {
                         terminal.key(event, window, cx);
                     }
                 }))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(crate::keyboard_on_tap(Textarea::new(&state), focus)),
-                )
+                .child(div().flex_1().min_w_0().child(crate::keyboard_on_tap(
+                    Textarea::new(&state).min_h(px(arcade::PRIMARY_HEIGHT)),
+                    focus,
+                )))
                 .child(
                     arcade::primary_keycap(button("terminal-compose-send", "Send"), palette)
-                        .min_h(px(48.))
+                        .min_h(px(arcade::PRIMARY_HEIGHT))
                         .disabled(empty || self.pending_paste.is_some())
                         .accessibility_label("Send to the terminal and press Enter")
                         .on_click(cx.listener(|terminal, _, window, cx| {
