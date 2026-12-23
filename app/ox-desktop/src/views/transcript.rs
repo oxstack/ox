@@ -64,15 +64,19 @@ fn tool_context_menu(
 /// the window. The list only learns where it is once the row has been laid out.
 fn reveal_once(pending: std::rc::Rc<std::cell::Cell<bool>>) -> impl IntoElement {
     canvas(
-        move |bounds, window, _| {
+        move |mut bounds, window, _| {
             if pending.take() {
+                // In a window with less room than the tool call, its start shows: the match
+                // is near the top of the box.
+                let room = window.content_mask().bounds.size.height;
+                bounds.size.height = bounds.size.height.min(room);
                 window.request_autoscroll(bounds);
             }
         },
         |_, _, _, _| {},
     )
     .absolute()
-    .size_full()
+    .inset_0()
 }
 
 /// How far the view sits above the bottom, in pixels (0 when pinned to it).

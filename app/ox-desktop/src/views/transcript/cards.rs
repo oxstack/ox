@@ -943,6 +943,12 @@ fn diff_tints(
     .inset_0()
 }
 
+/// Holds text that does not wrap, in a flex row. It is as wide as the longest line, so the box
+/// around it can scroll sideways; a plain block would end at the edge of that box.
+fn unwrapped() -> Div {
+    div().relative().flex_none().min_w_full()
+}
+
 /// How a tool's output takes part in the transcript around it.
 pub(super) struct Output<'a> {
     /// Its row in the transcript and its place in the row, for copying in reading order.
@@ -991,13 +997,20 @@ pub(super) fn detail(
         .min_w_0()
         .max_h(px(190.))
         .overflow_scroll()
-        .when_some(shown.found, |output, scroll| output.track_scroll(&scroll.0))
+        .when_some(shown.found, |output, scroll| {
+            output.track_scroll(&scroll.handle)
+        })
         .bg(rgb(p.nav))
         .rounded_md()
         .p_2()
         .font_family(mono.clone())
         .text_size(p.text(Step::Ui))
         .line_height(line_height);
+    // The first match is the one Find scrolled the box to.
+    let reveal = |text: &selectable::SelectableLines, marks: &[(Range<usize>, HighlightStyle)]| {
+        let (found, _) = marks.first()?;
+        Some(shown.found?.reveal(text.layout()?, found.clone()))
+    };
     let title = if grouped {
         format!(
             "{} · {} · {}",
@@ -1077,34 +1090,43 @@ pub(super) fn detail(
                 diff_color(&detail.text[range.clone()], p)
                     .map(|ink| (range.clone(), HighlightStyle::color(rgb(ink).into())))
             });
-            let highlights: Vec<_> = combine_highlights(ink, marks(&detail.text)).collect();
+            let marks = marks(&detail.text);
+            let highlights: Vec<_> = combine_highlights(ink, marks.clone()).collect();
+            let text = selectable::text(
+                ("tool-diff-text", index),
+                SharedString::from(Arc::clone(&detail.text)),
+                order,
+                highlights,
+            );
+            let reveal = reveal(&text, &marks);
             output_box
                 .whitespace_nowrap()
+                .flex()
+                .items_start()
                 .child(
-                    div()
-                        .relative()
-                        .min_w_full()
+                    unwrapped()
                         .px(px(4.))
                         .child(diff_tints(&detail, line_height, add_bg, del_bg))
-                        .child(selectable::text(
-                            ("tool-diff-text", index),
-                            SharedString::from(Arc::clone(&detail.text)),
-                            order,
-                            highlights,
-                        )),
+                        .child(text)
+                        .children(reveal),
                 )
                 .into_any_element()
         } else {
             output_box
                 .when(!is_diff, |output| {
-                    output.whitespace_nowrap().child(
-                        selectable::text(
-                            ("tool-output-text", index),
-                            SharedString::from(Arc::clone(&detail.text)),
-                            order,
-                            marks(&detail.text),
-                        ),
-                    )
+                    let marks = marks(&detail.text);
+                    let text = selectable::text(
+                        ("tool-output-text", index),
+                        SharedString::from(Arc::clone(&detail.text)),
+                        order,
+                        marks.clone(),
+                    );
+                    let reveal = reveal(&text, &marks);
+                    output
+                        .whitespace_nowrap()
+                        .flex()
+                        .items_start()
+                        .child(unwrapped().child(text).children(reveal))
                 })
                 .when(is_diff, |output| {
                     let mut lines = selectable::Lines::new(("tool-diff-text", index), order);

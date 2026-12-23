@@ -105,6 +105,13 @@ pub struct SelectableLines {
     content: AnyElement,
 }
 
+impl SelectableLines {
+    /// Where the first line, or the whole of a single run, was laid out.
+    pub fn layout(&self) -> Option<TextLayout> {
+        self.lines.first().map(|(_, layout)| layout.clone())
+    }
+}
+
 impl IntoElement for SelectableLines {
     type Element = Self;
 

@@ -26,20 +26,66 @@ use std::{
 };
 
 /// Moves the box of the tool output that Find stopped at.
-#[derive(Default)]
-pub(super) struct OutputScroll(pub(super) ScrollHandle);
+#[derive(Clone, Default)]
+pub(super) struct OutputScroll {
+    pub(super) handle: ScrollHandle,
+    /// Where the match is along its line is only known once the text has been laid out.
+    sideways: Rc<Cell<bool>>,
+}
 
 impl OutputScroll {
     fn to_line(line: usize, height: Pixels) -> Self {
         let scroll = ScrollHandle::new();
         let above = line.saturating_sub(CONTEXT_LINES);
         scroll.set_offset(point(px(0.), -height * above as f32));
-        Self(scroll)
+        Self {
+            handle: scroll,
+            sideways: Rc::new(Cell::new(true)),
+        }
+    }
+
+    /// Placed after the text: scrolls its box sideways, once, to `found`.
+    pub(super) fn reveal(&self, text: TextLayout, found: Range<usize>) -> impl IntoElement + use<> {
+        let Self { handle, sideways } = self.clone();
+        canvas(
+            move |_, window, _| {
+                if !sideways.take() {
+                    return;
+                }
+                let (Some(start), Some(end)) = (
+                    text.position_for_index(found.start),
+                    text.position_for_index(found.end),
+                ) else {
+                    return;
+                };
+                let left = text.bounds().left();
+                let x = sideways_offset(start.x - left, end.x - left, handle.bounds().size.width);
+                if x != handle.offset().x {
+                    handle.set_offset(point(x, handle.offset().y));
+                    // This frame already placed the text.
+                    window.on_next_frame(|window, _| window.refresh());
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+    }
+}
+
+/// How far to move a line so that a match from `left` to `right` shows in a box `width` wide:
+/// not at all when it already does, and otherwise with some of the line before it.
+fn sideways_offset(left: Pixels, right: Pixels, width: Pixels) -> Pixels {
+    if right + MATCH_MARGIN <= width {
+        px(0.)
+    } else {
+        (width / 3. - left).min(px(0.))
     }
 }
 
 /// Lines kept above a match in a tool's output.
 const CONTEXT_LINES: usize = 2;
+/// Room for the output box's padding and a little text after a match.
+const MATCH_MARGIN: Pixels = px(24.);
 /// More highlights than anyone reads would only slow the row down.
 const MARK_LIMIT: usize = 1000;
 
@@ -442,7 +488,16 @@ impl Workbench {
             // A list that follows its end would go straight back there. It follows again once
             // the reader is at the end.
             view.list.pause_following_tail();
-            view.list.scroll_to_reveal_item(*index);
+            if matches!(t.row(*index), Some(Row::Tools(_))) {
+                // From its top, so that a tall last row does not put the list at its end, where
+                // it would follow again and leave the tool call above the view.
+                view.list.scroll_to(ListOffset {
+                    item_ix: *index,
+                    offset_in_item: px(0.),
+                });
+            } else {
+                view.list.scroll_to_reveal_item(*index);
+            }
         }
         cx.notify();
     }
@@ -540,8 +595,20 @@ pub(super) fn find_bar(
 
 #[cfg(test)]
 mod tests {
-    use super::{code_blocks, message_text, nearest, occurrences};
+    use super::{code_blocks, message_text, nearest, occurrences, sideways_offset};
+    use gpui::px;
     use ox_desk_core::transcript::item::Content;
+
+    #[test]
+    fn a_match_past_the_edge_of_the_output_is_scrolled_into_the_box() {
+        let offset = |left, right| sideways_offset(px(left), px(right), px(300.));
+        assert_eq!(offset(10., 60.), px(0.));
+        assert_eq!(offset(1000., 1050.), px(-900.));
+        // Cut by the edge, and longer than the box: its start shows.
+        assert_eq!(offset(270., 320.), px(-170.));
+        assert_eq!(offset(1000., 2000.), px(-900.));
+        assert_eq!(offset(0., 2000.), px(0.));
+    }
 
     #[test]
     fn matches_ignore_case_and_name_the_original_bytes() {
