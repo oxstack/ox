@@ -443,7 +443,7 @@ pub struct Workbench {
     pub(super) keys: super::composer_keys::ComposerKeys,
     pub(super) pasted_images: super::composer_attachments::PastedImages,
     /// The attachment shown larger above the composer.
-    pub(super) attachment_preview: Option<ox_desk_core::mentions::ImageInput>,
+    pub(super) attachment_preview: Option<super::composer_attachments::OpenAttachment>,
     pub(super) image_work: HashMap<Option<String>, usize>,
     pub(super) pending_command: Option<(Option<String>, String)>,
     pub(super) connecting: bool,
@@ -2036,6 +2036,23 @@ impl Workbench {
         let terminal_owns_input = self.sync_inline_terminal_focus(window, cx);
         let composer = (!source_reserved && !terminal_owns_input)
             .then(|| self.composer((detail_width - gutter * 2.).min(measure), window, cx));
+        // A sent picture can be opened while a terminal has the composer's place.
+        let picture = if composer.is_none() {
+            self.sync_attachments(cx);
+            // The terminal keeps most of the height.
+            let height = (window.viewport_size().height * 0.2).min(px(360.));
+            self.attachment_preview(height, cx).map(|picture| {
+                div()
+                    .p(px(SPACE_M))
+                    .rounded(px(crate::kit::OVERLAY_RADIUS))
+                    .border_1()
+                    .border_color(rgb(p.line_strong))
+                    .bg(rgb(p.panel))
+                    .child(picture)
+            })
+        } else {
+            None
+        };
         use crate::platform::restore_probe::{self, Milestone};
         if self.front
             && let Some(store) = &self.store
@@ -2576,6 +2593,7 @@ impl Workbench {
                         .children(move_panel)
                         .children(asks)
                         .children(composer)
+                        .children(picture)
                         .children(usage);
                     if ready {
                         view.child(self.empty_state(p, dock, window.viewport_size().height, cx))

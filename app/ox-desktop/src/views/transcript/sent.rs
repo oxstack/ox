@@ -69,7 +69,8 @@ pub(super) fn attachments(
                     .file_name()
                     .map_or((*path).into(), |name| name.to_string_lossy())
                     .into_owned();
-                let source = picture(path, folder).map(ImageSource::from);
+                let picture = picture(path, folder);
+                let source = picture.clone().map(ImageSource::from);
                 let target = PathBuf::from(path);
                 chip.child(
                     Button::new(SharedString::from(format!("sent-file-{index}-{place}")))
@@ -79,8 +80,13 @@ pub(super) fn attachments(
                         .p(px(crate::kit::SPACE_XS))
                         .accessibility_label(format!("Preview {name}"))
                         .tooltip((*path).to_owned())
-                        .on_click(cx.listener(move |s, _, window, cx| {
-                            s.preview_path(&target, None, window, cx)
+                        // The file preview shows no picture format but PNG, and says when a
+                        // file is gone.
+                        .on_click(cx.listener(move |s, _, window, cx| match &picture {
+                            Some(picture) if picture.is_file() => {
+                                s.preview_sent_picture(picture.clone(), cx)
+                            }
+                            _ => s.preview_path(&target, None, window, cx),
                         }))
                         .child(attachment_face(p, source, name, String::new())),
                 )

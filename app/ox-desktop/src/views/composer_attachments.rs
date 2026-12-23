@@ -65,6 +65,24 @@ impl PastedImages {
     }
 }
 
+/// The attachment shown larger above the composer.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct OpenAttachment {
+    input: ImageInput,
+    /// The conversation it was sent in, or none for one in the draft.
+    sent_in: Option<String>,
+}
+
+impl OpenAttachment {
+    /// Whether what it belongs to is still on screen.
+    fn is_current(&self, selected: Option<&str>, draft: &[ImageInput]) -> bool {
+        match &self.sent_in {
+            Some(thread) => selected == Some(thread),
+            None => draft.contains(&self.input),
+        }
+    }
+}
+
 fn decode(mime: &str, data: &str) -> Option<Image> {
     let encoded = data.split_once(',').map_or(data, |(_, encoded)| encoded);
     let bytes = STANDARD.decode(encoded).ok()?;
@@ -156,18 +174,39 @@ fn chip(p: Palette, open: Button, remove: Button) -> Div {
 impl Workbench {
     /// Bring the pasted pictures and the open preview in line with the draft on screen.
     pub(super) fn sync_attachments(&mut self, cx: &mut App) {
+        let selected = self.store.as_ref().and_then(|store| store.selected());
         let draft = self
             .store
             .as_ref()
-            .map_or(&[][..], |store| store.draft_images(store.selected()));
+            .map_or(&[][..], |store| store.draft_images(selected));
         self.pasted_images.sync(draft, cx);
         if self
             .attachment_preview
             .as_ref()
-            .is_some_and(|shown| !draft.contains(shown))
+            .is_some_and(|shown| !shown.is_current(selected, draft))
         {
             self.attachment_preview = None;
         }
+    }
+
+    /// Show `attachment` larger, or close it when it is already shown.
+    fn toggle_attachment_preview(&mut self, attachment: OpenAttachment, cx: &mut Context<Self>) {
+        self.attachment_preview =
+            (self.attachment_preview.as_ref() != Some(&attachment)).then_some(attachment);
+        cx.notify();
+    }
+
+    /// Show a picture on this computer that a message in the selected conversation carried.
+    pub(super) fn preview_sent_picture(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let selected = self.store.as_ref().and_then(|store| store.selected());
+        let Some(thread) = selected.map(str::to_owned) else {
+            return;
+        };
+        let attachment = OpenAttachment {
+            input: ImageInput::File(path),
+            sent_in: Some(thread),
+        };
+        self.toggle_attachment_preview(attachment, cx);
     }
 
     pub(super) fn close_attachment_preview(&mut self, cx: &mut Context<Self>) -> bool {
@@ -183,7 +222,7 @@ impl Workbench {
         height: Pixels,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
-        let input = self.attachment_preview.as_ref()?;
+        let input = &self.attachment_preview.as_ref()?.input;
         let source = self.pasted_images.source(input)?;
         let p = Palette::get(cx);
         Some(
@@ -208,7 +247,11 @@ impl Workbench {
                     gpui::img(source)
                         .w_full()
                         .h(height)
-                        .object_fit(ObjectFit::ScaleDown),
+                        .object_fit(ObjectFit::ScaleDown)
+                        .with_fallback(move || {
+                            crate::kit::small(p, "This picture could not be opened.")
+                                .into_any_element()
+                        }),
                 ),
         )
     }
@@ -227,7 +270,10 @@ impl Workbench {
             let name = image_name(input);
             let size = image_size_label(input, &self.file_size_cache);
             let source = self.pasted_images.source(input);
-            let shown = input.clone();
+            let shown = OpenAttachment {
+                input: input.clone(),
+                sent_in: None,
+            };
             let target = owner.clone();
             let removed = input.clone();
             let id = ElementId::from(("attached-image", index));
@@ -239,11 +285,7 @@ impl Workbench {
                 .accessibility_label(label.clone())
                 .disabled(source.is_none())
                 .on_click(cx.listener(move |s, _, _, cx| {
-                    s.attachment_preview = match s.attachment_preview.take() {
-                        Some(open) if open == shown => None,
-                        _ => Some(shown.clone()),
-                    };
-                    cx.notify();
+                    s.toggle_attachment_preview(shown.clone(), cx);
                 }))
                 .child(attachment_face(p, source, name.clone(), size));
             let remove = crate::kit::icon_button(
@@ -331,7 +373,7 @@ impl crate::kit::file_drop::FileDrop for Workbench {
 
 #[cfg(test)]
 mod tests {
-    use super::{ImageFormat, PathBuf, decode, tagged_path};
+    use super::{ImageFormat, ImageInput, OpenAttachment, PathBuf, decode, tagged_path};
     use base64::{Engine, engine::general_purpose::STANDARD};
 
     #[test]
@@ -341,6 +383,22 @@ mod tests {
             tagged_path(&ox_desk_core::mentions::tag("my docs/a \"b\".md")),
             PathBuf::from("my docs/a \"b\".md")
         );
+    }
+
+    #[test]
+    fn a_picture_closes_with_the_draft_or_conversation_it_belongs_to() {
+        let input = ImageInput::File("/work/a.webp".into());
+        let draft = std::slice::from_ref(&input);
+        let open = |sent_in: Option<&str>| OpenAttachment {
+            input: input.clone(),
+            sent_in: sent_in.map(str::to_owned),
+        };
+        assert!(open(None).is_current(Some("one"), draft));
+        assert!(!open(None).is_current(Some("one"), &[]));
+        // Sending clears the draft, and a sent picture does not depend on it.
+        assert!(open(Some("one")).is_current(Some("one"), &[]));
+        assert!(!open(Some("one")).is_current(Some("two"), draft));
+        assert!(!open(Some("one")).is_current(None, draft));
     }
 
     #[test]
