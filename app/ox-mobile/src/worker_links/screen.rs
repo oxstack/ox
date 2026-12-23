@@ -390,10 +390,6 @@ impl WorkerLinks {
                 match result {
                     Ok(url) => {
                         let copied = crate::turn_review::write_clipboard(&url);
-                        #[cfg(target_os = "android")]
-                        if copied {
-                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(url.clone()));
-                        }
                         view.invitation = Some(url);
                         view.notice = Some(if copied {
                             "Worker host invitation copied to clipboard."
@@ -1097,12 +1093,6 @@ impl Render for WorkerLinks {
                                     .w_full()
                                     .on_click(cx.listener(move |view, _, _, cx| {
                                         let copied = crate::turn_review::write_clipboard(&copy);
-                                        #[cfg(target_os = "android")]
-                                        if copied {
-                                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                                copy.clone(),
-                                            ));
-                                        }
                                         view.notice = Some(if copied {
                                             "Worker host invitation copied to clipboard."
                                         } else {

@@ -183,6 +183,36 @@ rotate 1
 capture pair-landscape
 rotate 0
 
+# TalkBack and UiAutomator read the same tree. Each dump connects as a client
+# and leaves again, so the second one also covers a field that was empty for the
+# previous client, and the text arrives as a hardware keyboard would send it.
+tree="$artifacts/accessibility.xml"
+exposes() {
+  timeout 30 "$adb" shell uiautomator dump /data/local/tmp/ox-tree.xml > /dev/null 2>&1 || return 1
+  timeout 10 "$adb" exec-out cat /data/local/tmp/ox-tree.xml > "$tree" || return 1
+  grep -Fq "$1" "$tree"
+}
+wait_for "the pairing form to reach accessibility clients" 60 exposes 'content-desc="Pair with host"' \
+  || diagnose "Android accessibility clients cannot see OX Mobile's controls."
+read -r field_x field_y < <(python3 - "$tree" <<'PY'
+import re, sys, xml.etree.ElementTree as ET
+nodes = {node.get("content-desc"): node for node in ET.parse(sys.argv[1]).iter("node")}
+field = nodes["Host address or link"]
+# A screen reader must not speak the pairing code, and must say a switch is one.
+assert nodes["Pairing code"].get("password") == "true", "the pairing code is not a password field"
+assert nodes["Reduce motion"].get("checkable") == "true", "Reduce motion is not a switch"
+left, top, right, bottom = map(int, re.findall(r"\d+", field.get("bounds")))
+print((left + right) // 2, (top + bottom) // 2)
+PY
+) || diagnose "The pairing fields or the Reduce motion switch are not exposed as they should be."
+timeout 20 "$adb" shell input tap "$field_x" "$field_y"
+sleep 1
+timeout 20 "$adb" shell input text ox-fixture
+wait_for "typed text to reach accessibility clients" 60 exposes 'text="ox-fixture"' \
+  || diagnose "Text typed in the host field did not reach accessibility clients."
+[[ "$(package_pid)" == "$new_pid" ]] \
+  || diagnose "OX Mobile restarted while an accessibility client read it."
+
 # On a nested screen Back stays in the app; at the root after it, it leaves.
 timeout 20 "$adb" logcat -c > /dev/null 2>&1 || true
 timeout "$launch_timeout" "$adb" shell am start -S -W -n "$component" \
