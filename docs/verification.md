@@ -234,6 +234,10 @@ checker offers the fix, and the script taps it, undoes it and compares the
 prompt with what the model received. No CI job runs it, and there is no such
 check on iPhone.
 
+On a busy machine Android's "System UI isn't responding" dialog can cover the
+app and take the tap. Turn such dialogs off on the emulator first:
+`adb shell settings put global hide_error_dialogs 1`.
+
 ```sh
 PYTHONPATH=app/tests:app/ox-host-web/tests python3 app/ox-mobile/tests/fixtures/agent_terminal.py \
   app/target/debug/ox-host target/debug/ox "$(command -v claude)" /path/to/artifacts
