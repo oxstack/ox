@@ -64,7 +64,7 @@ The setting shows **On** after the host confirms enrollment. If permission is
 off, **Open iOS Settings** takes you to the app's system settings. **Turn off**
 saves your choice on the phone and updates the current host. Use **Check
 again** after reconnecting if an update could not reach the host. Once alerts
-are on, **Approval actions** lets this phone show **Allow once** and **Deny**
+are on, **Allow and Deny buttons** lets this phone show **Allow once** and **Deny**
 on eligible approval alerts. It is off by default. The switch appears when the
 paired host supports it and sends through the built-in OX relay. This first
 release does not verify approval-action delivery for a self-operated relay or
@@ -278,13 +278,20 @@ On iPhone, open the attachment menu and choose **Photos** for a screenshot or **
 
 ## Sign in to ChatGPT from the phone
 
-**Settings → Sign in with ChatGPT** opens the host's stock
+**Settings → ChatGPT** opens the host's stock
 `ox login chatgpt --device-auth` terminal: the phone shows the reviewed
 command and folder, starts nothing until you tap Run, then shows the printed
 device page and one-time code. After a tap it opens only
 `https://auth.openai.com/codex/device` in the system browser. The app keeps
 the terminal output in memory only while the process runs, discards it when
-the process exits, and then reads the host's saved account again.
+the process exits, and then reads the host's saved account again. The result
+is that account: a command that fails, or ends without saving one, says so.
+
+The phone may suspend OX while the browser is in front. The host keeps the
+sign-in for the same device for ten minutes after the connection drops, and OX
+attaches to it again when you return, with the page and the code field as they
+were. Leaving the screen ends it at once. A host from before this ends the
+sign-in with the connection; OX then says so and offers **Try again**.
 
 The device needs terminal access: allow it in **OX Desktop → Settings →
 Remote access**, or on a headless host run `ox host devices` and then
@@ -292,7 +299,7 @@ Remote access**, or on a headless host run `ox host devices` and then
 the ChatGPT account's security settings or workspace permissions. A general
 terminal is a later change.
 
-**Settings → Sign in with Claude** does the same for the host's stock
+**Settings → Claude** does the same for the host's stock
 `ox login claude`: review the command, tap Run, then open only the official
 Claude sign-in page the terminal printed. The phone accepts the same page as
 the browser operator. It uses HTTPS with a `/oauth/` path on `claude.ai`,
@@ -303,7 +310,7 @@ back and when the sign-in restarts. The terminal output, sign-in page and
 pasted code stay in memory only while the process runs and are discarded when
 it exits.
 
-**Settings → Sign in with Google** runs the host's `agy acp --login`.
+**Settings → Antigravity** runs the host's `agy acp --login`.
 After the host captures the complete Google sign-in link, tap to open it in
 your browser. Paste the authorization code into the masked field. The app
 clears the code when you send it, leave the screen, or restart sign-in.
@@ -759,17 +766,16 @@ that the enrolled client supports actions before selecting the format.
 
 ### Opt-in approval alerts in Android Settings
 
-The pilot adds an **Approval alerts** card to Host settings. It reads the
+The pilot adds a **Notifications** card to Settings. It reads the
 paired host's signed `native_push_status` action and enables **Turn on** only
 when the host reports `disabled`, `pending` or `enabled`; a host without the
 action or without `mobile-push-relay.json` never gets a working toggle. The
 card is compiled only with the `android-fcm` Cargo feature, so the normal APK
 has no such control and no Firebase class on its source path.
 
-On Android 12 or later, once alerts are active, **Enable approval buttons**
+On Android 12 or later, once alerts are active, **Allow and Deny buttons**
 opts this host pairing into lock-screen actions. The host confirms the mode
-through the Firebase relay before sending buttons. **Turn off approval
-buttons** keeps ordinary tap-through alerts. A button from an older
+through the Firebase relay before sending buttons. Turning it off keeps ordinary tap-through alerts. A button from an older
 notification opens review if the pairing no longer has confirmed button delivery.
 
 Turning on is the only path that asks Android 13+ for
@@ -1071,7 +1077,7 @@ program received both input steps through the PTY.
 ## Send selected keys to another host
 
 Run `ox host pair` on the destination and copy its full pairing link. On the phone,
-open **Host settings → Review key transfer** on the source host and tap
+open **Settings → Send API keys** on the source host and tap
 **Pair from clipboard**. The source host pairs with the destination.
 You can also choose a destination it already knows.
 
@@ -1081,9 +1087,9 @@ The originals stay on this host. People with access to the destination’s
 key store can use the copies.
 
 On iPhone, transfer requires Face ID or your device passcode by default. Use
-**Require Face ID or passcode for key transfer** in Host settings to change
-this preference after verifying the device owner. On Android, enable
-**Require device lock for key transfer** to verify the device owner before
+**Require Face ID or passcode to send API keys** under **Settings → Device
+unlock** to change this preference after verifying the device owner. On Android, enable
+**Require device lock to send API keys** to verify the device owner before
 sending selected keys.
 
 ## Link a worker host

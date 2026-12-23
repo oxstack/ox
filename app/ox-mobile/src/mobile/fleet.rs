@@ -592,7 +592,7 @@ impl Mobile {
                 }
                 if let Some(next) = routines.next_by_routine.values().min() {
                     rows.push(note(
-                        format!("Next routine · {}", super::routines::format_time(*next)),
+                        format!("Next routine · {}", crate::routine_times::local(*next)),
                         palette,
                     ));
                 }

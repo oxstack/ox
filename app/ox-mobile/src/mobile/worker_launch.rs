@@ -360,8 +360,16 @@ impl Mobile {
     }
 
     pub(super) fn worker_launch_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        column()
+            .flex_1()
+            .min_h_0()
+            .child(self.worker_launch_body(cx))
+            .children(self.worker_launch_footer(cx))
+    }
+
+    fn worker_launch_body(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let p = Palette::get(cx);
-        let mut view = scroll("worker-launch");
+        let view = scroll("worker-launch");
         let Some(form) = self
             .worker_form
             .as_ref()
@@ -437,29 +445,6 @@ impl Mobile {
                     )
                 });
         }
-        if let Some(error) = &form.error {
-            view = view.child(arcade::error_banner_dismiss(
-                p,
-                ("worker-error", "Worker error"),
-                error,
-                (
-                    "Mobile → Start worker",
-                    self.scope.as_ref().map(|scope| scope.project.clone()),
-                ),
-                !self.busy,
-                (
-                    "dismiss-worker-error",
-                    Box::new(
-                        |app: &mut Mobile, _: &mut Window, _: &mut Context<Mobile>| {
-                            if let Some(form) = app.worker_form.as_mut() {
-                                form.error = None;
-                            }
-                        },
-                    ),
-                ),
-                cx,
-            ));
-        }
         if let Some(linked) = &form.linked {
             return view.child(self.linked_placement_screen(form, linked, cx));
         }
@@ -475,7 +460,6 @@ impl Mobile {
         let offered: Vec<Route> = worker_launch::routes(&self.directory.routes)
             .cloned()
             .collect();
-        let local_route_offered = offered.iter().any(|candidate| candidate == route);
         let on_pick: RouteCallback = Rc::new(|app, picked, _, cx| {
             if let Some(form) = app.editable_worker_form() {
                 if let ModeRequest::Level(level) = form.permission {
@@ -610,15 +594,61 @@ impl Mobile {
                 }),
         )
         .child(self.worker_options_card(form, route, cx))
-        .child(
-            arcade::primary_keycap(button("submit-worker", "Start worker"), p)
-                .disabled(
-                    !local_route_offered
-                        || self.ready_worker_parent().is_none()
-                        || form.task.read(cx).value().trim().is_empty(),
-                )
-                .on_click(cx.listener(|app, _, window, cx| app.submit_worker(None, window, cx))),
-        )
+    }
+
+    /// Why the worker did not start, and Start itself, below the form so a
+    /// failure shows next to the button that asked for it. A worker for another
+    /// host has its own Start, beside the destination it names.
+    fn worker_launch_footer(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        let p = Palette::get(cx);
+        let form = self.worker_form.as_ref().filter(|form| {
+            form.submission.is_none() && self.worker_binding().as_ref() == Some(&form.binding)
+        })?;
+        let route = form.local_route.as_ref().filter(|_| form.linked.is_none());
+        if form.error.is_none() && route.is_none() {
+            return None;
+        }
+        let mut footer = column().pt_2();
+        if let Some(error) = &form.error {
+            footer = footer.child(arcade::error_banner_dismiss(
+                p,
+                ("worker-error", "Worker error"),
+                error,
+                (
+                    "Mobile → Start worker",
+                    self.scope.as_ref().map(|scope| scope.project.clone()),
+                ),
+                !self.busy,
+                (
+                    "dismiss-worker-error",
+                    Box::new(
+                        |app: &mut Mobile, _: &mut Window, _: &mut Context<Mobile>| {
+                            if let Some(form) = app.worker_form.as_mut() {
+                                form.error = None;
+                            }
+                        },
+                    ),
+                ),
+                cx,
+            ));
+        }
+        if let Some(route) = route {
+            let offered =
+                worker_launch::routes(&self.directory.routes).any(|candidate| candidate == route);
+            footer = footer.child(
+                arcade::primary_keycap(button("submit-worker", "Start worker"), p)
+                    .w_full()
+                    .disabled(
+                        !offered
+                            || self.ready_worker_parent().is_none()
+                            || form.task.read(cx).value().trim().is_empty(),
+                    )
+                    .on_click(
+                        cx.listener(|app, _, window, cx| app.submit_worker(None, window, cx)),
+                    ),
+            );
+        }
+        Some(footer)
     }
 
     pub(super) fn worker_options_card(

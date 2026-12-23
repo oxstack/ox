@@ -76,6 +76,11 @@ Choose **Every X hours** in the routine editor, or set the schedule in the CLI:
 }
 ```
 
+The editors in OX Desktop and on the phone start a new calendar routine in the
+timezone of the device it is written on, and show upcoming and past runs in that
+device's local time. Change the timezone if the routine should follow another
+place, such as a host that runs somewhere else.
+
 Intervals use elapsed hours on a fixed grid starting at the Unix epoch, so
 daylight saving changes leave the spacing intact. An hourly routine runs on
 the hour. Saving or resuming a routine starts with the next slot. After a
@@ -171,7 +176,7 @@ An agent can use `list_ox_routines` to discover routines in its workspace,
 `recover_ox_routine_run` require write access in the project. The routine's agent mode must fit within the caller's
 verified permissions.
 
-On the owner, enable **Routine access** for the sending host in Worker host
+On the owner, enable **Routine access** for the sending host in Worker
 links, or use `ox host routine-access DEVICE on`. The sending host can then
 name that owner with the CLI's `--host HOST` option or the MCP tool's `host`
 argument. For agent calls, register the repository on both hosts so OX can

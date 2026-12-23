@@ -132,7 +132,7 @@ pub(crate) fn host_note(workers: bool, commands: bool, this_has_terminal: bool) 
     match (workers, commands) {
         (false, false) => "Choose at least one: start workers or run commands.",
         (_, true) => {
-            "Run commands lets agents on that host open shells here and run commands as you, with no further prompt, like a saved SSH key. This host records every command; turn it off or revoke the link under Worker hosts at any time."
+            "Run commands lets agents on that host open shells here and run commands as you, with no further prompt, like a saved SSH key. This host records every command; turn it off or revoke the link under Worker links at any time."
         }
         (true, false) if !this_has_terminal => {
             "Only a phone with terminal access on this host can let another host run commands here."

@@ -3,7 +3,7 @@ use crate::arcade::{self, Palette};
 use gpui::{
     AppContext as _, Context, Entity, ParentElement as _, Styled as _, Subscription, Window,
 };
-use gpui_component::{Disableable as _, input::InputState};
+use gpui_component::{Disableable as _, button::Button, input::InputState};
 use ox_desk_core::settings_protocol::{
     Request,
     model::{Cell, Changes, Edit, Key, Legacy},
@@ -146,6 +146,21 @@ impl Providers {
         })
     }
 
+    pub(super) fn save_legacy_button(&self, editor: &Editor, cx: &mut Context<Self>) -> Button {
+        let disabled =
+            self.busy || !self.legacy_is_current(editor) || editor.changes(cx).is_empty();
+        button(
+            "save-legacy",
+            if self.busy {
+                "Saving…"
+            } else {
+                "Save changes"
+            },
+        )
+        .disabled(disabled)
+        .on_click(cx.listener(|this, _, window, cx| this.save_legacy(window, cx)))
+    }
+
     pub(super) fn legacy_form(&self, editor: &Editor, cx: &mut Context<Self>) -> gpui::Div {
         let current = self.legacy_is_current(editor);
         let disabled = self.busy || !current;
@@ -166,22 +181,6 @@ impl Providers {
             ));
         }
         view.child(
-            arcade::primary_keycap(
-                button(
-                    "save-legacy",
-                    if self.busy {
-                        "Saving…"
-                    } else {
-                        "Save changes"
-                    },
-                )
-                .w_full(),
-                palette,
-            )
-            .disabled(disabled || editor.changes(cx).is_empty())
-            .on_click(cx.listener(|this, _, window, cx| this.save_legacy(window, cx))),
-        )
-        .child(
             button("close-legacy", "Close")
                 .w_full()
                 .disabled(self.busy)

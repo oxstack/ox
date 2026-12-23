@@ -17,13 +17,15 @@ use ox_pty::{
 use serde::Deserialize;
 use std::{
     path::{Path, PathBuf},
-    sync::atomic::Ordering,
+    sync::{Arc, atomic::Ordering},
     time::Duration,
 };
 use tokio::{io::BufReader, net::UnixStream, sync::watch, time::timeout};
 
 #[path = "operator_effects.rs"]
 mod effects;
+#[path = "operator_logins.rs"]
+mod logins;
 #[path = "operator_sessions.rs"]
 mod sessions;
 pub(crate) use sessions::Registry;
@@ -482,6 +484,12 @@ async fn serve(app: App, grant: Grant, mut ws: Transport, request: Request) {
             .await;
         return;
     }
+    let keep_login = grant.is_some()
+        && request.protocols.keep_login
+        && matches!(
+            request.preset,
+            Preset::CodexLogin | Preset::ClaudeLogin | Preset::AntigravityLogin
+        );
     let confirm_terminal_start = app.state.lock().unwrap().confirm_terminal_start();
     let review_required = approval.is_some()
         || (grant.is_some() && (confirm_terminal_start || !request.protocols.immediate_start));
@@ -622,7 +630,7 @@ async fn serve(app: App, grant: Grant, mut ws: Transport, request: Request) {
         lease.process(screen.clone(), events.clone());
     }
     let probe = pty.activity_probe();
-    activity.attach(std::sync::Arc::new(move || {
+    activity.attach(Arc::new(move || {
         probe.is_busy(std::time::Duration::from_secs(15))
     }));
     let session = app.terminals.publish(
@@ -635,7 +643,7 @@ async fn serve(app: App, grant: Grant, mut ws: Transport, request: Request) {
     let effects_app = app.clone();
     // The PTY keeps the effect queue open, so the loop must not keep the
     // session alive.
-    let replies = std::sync::Arc::downgrade(&session);
+    let replies = Arc::downgrade(&session);
     let _effects = tokio::spawn(async move {
         active_effects
             .watch(&effects_app, effects, |bytes| {
@@ -648,6 +656,11 @@ async fn serve(app: App, grant: Grant, mut ws: Transport, request: Request) {
             })
             .await;
     });
+    if keep_login {
+        let login = app.terminals.logins.keep(&grant, session);
+        attach_login(&app, &grant, &mut ws, login, attachment, &mut revoked).await;
+        return;
+    }
     attach(
         &app,
         &grant,
@@ -655,6 +668,7 @@ async fn serve(app: App, grant: Grant, mut ws: Transport, request: Request) {
         &session,
         attachment,
         notices,
+        None,
         &mut revoked,
     )
     .await;
@@ -731,6 +745,32 @@ async fn send_unprompted(session: &Session, bytes: Vec<u8>) {
     }
 }
 
+/// Serve a kept sign-in on one socket, then hold it for its device.
+async fn attach_login(
+    app: &App,
+    grant: &Grant,
+    ws: &mut Transport,
+    login: Arc<logins::Login>,
+    attachment: effects::Attachment,
+    revoked: &mut watch::Receiver<u64>,
+) {
+    let number = login.attached();
+    let notices = attachment.subscribe();
+    attach(
+        app,
+        grant,
+        ws,
+        &login.session,
+        attachment,
+        notices,
+        Some(&login.id),
+        revoked,
+    )
+    .await;
+    app.terminals.logins.detach(app, login, number);
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn attach(
     app: &App,
     grant: &Grant,
@@ -738,6 +778,7 @@ async fn attach(
     session: &Session,
     attachment: effects::Attachment,
     mut notices: tokio::sync::broadcast::Receiver<effects::Notice>,
+    login: Option<&str>,
     revoked: &mut watch::Receiver<u64>,
 ) {
     let screen = &session.screen;
@@ -909,7 +950,7 @@ async fn attach(
                                 continue;
                             }
                             Ok(Input::Find { query, backwards }) if query.len() <= MAX_KEY_BYTES => {
-                                let screen = std::sync::Arc::clone(screen);
+                                let screen = Arc::clone(screen);
                                 let found = tokio::task::spawn_blocking(move || {
                                     screen
                                         .lock()
@@ -1029,6 +1070,8 @@ async fn attach(
                     if !ws.send(Control::Running { running: true }).await { break; }
                     if let Some(info) = session.info()
                         && !ws.send(Control::Session { session: info }).await { break; }
+                    if let Some(login) = login
+                        && !ws.send(Control::Login { login: login.to_owned() }).await { break; }
                     announced_running = true;
                 }
                 let frame = frame.encode();
@@ -1087,6 +1130,19 @@ async fn manage(
             .await;
         }
         (Preset::Attach | Preset::Close, Some(id)) if allowed(app, grant) => {
+            if let Some(login) = app.terminals.logins.get(&id, grant) {
+                if matches!(request.preset, Preset::Attach) {
+                    let attachment = login
+                        .session
+                        .effects
+                        .attach(grant.as_ref().map(|(device, _)| device.as_str()));
+                    attach_login(app, grant, ws, login, attachment, revoked).await;
+                } else {
+                    app.terminals.logins.end(&login);
+                    ws.send(Control::Closed { closed: true }).await;
+                }
+                return;
+            }
             let Some(session) = app.terminals.get(&id) else {
                 ws.send_error("That terminal session has ended or is unavailable.")
                     .await;
@@ -1110,7 +1166,7 @@ async fn manage(
                     .effects
                     .attach(grant.as_ref().map(|(device, _)| device.as_str()));
                 let notices = attachment.subscribe();
-                attach(app, grant, ws, &session, attachment, notices, revoked).await;
+                attach(app, grant, ws, &session, attachment, notices, None, revoked).await;
             } else {
                 let mut updates = session.changed.subscribe();
                 session.close();
@@ -1136,7 +1192,7 @@ mod tests {
     use crate::terminal_protocol::{
         Event, MAX_COLS, MAX_ROWS, OpenTerminal, VersionedOpenTerminal,
     };
-    use std::sync::{Arc, Mutex};
+    use std::sync::Mutex;
     use tokio_tungstenite::{WebSocketStream, tungstenite::protocol::Role};
 
     type Socket = (flume::Sender<Input>, flume::Receiver<Event>);
@@ -1718,6 +1774,168 @@ mod tests {
         while !matches!(event(&mut socket).await, Event::Exit { exit: Some(0) }) {}
     }
 
+    /// One signed request from a device the test already paired.
+    async fn connect_as(app: &App, grant: &Grant, request: OpenTerminal) -> Socket {
+        let (client, server) = UnixStream::pair().unwrap();
+        let open = serde_json::to_string(&VersionedOpenTerminal {
+            protocols: Offers {
+                keep_login: true,
+                ..Offers::local()
+            },
+            request,
+        })
+        .unwrap();
+        let ws = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+        tokio::spawn(serve(
+            app.clone(),
+            grant.clone(),
+            Transport::Local(ws),
+            serde_json::from_str(&open).unwrap(),
+        ));
+        crate::client::terminal_channels_for(
+            WebSocketStream::from_raw_socket(client, Role::Client, None).await,
+            true,
+        )
+    }
+
+    /// A shell script standing in for a provider's sign-in command.
+    fn keep_script(
+        app: &App,
+        owner: &Grant,
+        path: &std::path::Path,
+        script: &str,
+    ) -> Arc<logins::Login> {
+        let effects = effects::Effects::default();
+        let (pty, screen, events) = Terminal::start(
+            path.into(),
+            TerminalCommand {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), script.into()],
+            },
+            Box::new(|| Ok(())),
+            (24, 80),
+        )
+        .unwrap();
+        let activity = crate::host_updates::TERMINALS.enter_starting().unwrap();
+        let session = app.terminals.publish(
+            Session::new(None, pty, screen, effects),
+            events,
+            None,
+            activity,
+        );
+        app.terminals.logins.keep(owner, session)
+    }
+
+    #[tokio::test]
+    async fn returning_to_a_login_survives_a_connection_that_drops_before_it_shows() {
+        let (_directory, path, app) = app();
+        let phone = signed_grant(&app, "phone");
+        let login = keep_script(&app, &phone, &path, "echo OPEN_THE_PAGE; read code");
+        // The socket upgraded, then dropped before the host's first frame.
+        let (client, server) = UnixStream::pair().unwrap();
+        let dropped = crate::client::terminal_channels_for(
+            WebSocketStream::from_raw_socket(client, Role::Client, None).await,
+            true,
+        );
+        drop(server);
+        assert!(
+            timeout(Duration::from_secs(5), dropped.1.recv_async())
+                .await
+                .unwrap()
+                .is_err(),
+            "a lost connection is not the host's refusal"
+        );
+        let mut again = connect_as(
+            &app,
+            &phone,
+            OpenTerminal::Attach {
+                session: login.id.clone(),
+            },
+        )
+        .await;
+        wait_for_line(&mut again, "OPEN_THE_PAGE").await;
+    }
+
+    #[tokio::test]
+    async fn leaving_before_the_login_has_its_id_still_ends_it() {
+        let (_directory, path, app) = app();
+        let phone = signed_grant(&app, "phone");
+        let login = keep_script(&app, &phone, &path, "read code");
+        let (input, events) = connect_as(
+            &app,
+            &phone,
+            OpenTerminal::Attach {
+                session: login.id.clone(),
+            },
+        )
+        .await;
+        // Nothing the host sent has been read, so the client has no ID.
+        crate::client::Operator::with_review(input, events, true)
+            .end()
+            .await;
+        assert!(login.session.pty.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_kept_login_is_there_again_for_its_own_device() {
+        let (_directory, path, app) = app();
+        let phone = signed_grant(&app, "phone");
+        let start = |script: &str| keep_script(&app, &phone, &path, script);
+        let login = start("echo OPEN_THE_PAGE; read code; echo SIGNED_IN_$code");
+        let attach = || OpenTerminal::Attach {
+            session: login.id.clone(),
+        };
+
+        let mut first = connect_as(&app, &phone, attach()).await;
+        loop {
+            if let Event::Login { login: id } = event(&mut first).await {
+                assert_eq!(id, login.id);
+                break;
+            }
+        }
+        wait_for_line(&mut first, "OPEN_THE_PAGE").await;
+        // The shells other devices can open do not include a sign-in.
+        assert!(list(&app).await.is_empty());
+        drop(first);
+
+        let stranger = signed_grant(&app, "stranger");
+        let refused = connect_as(&app, &stranger, attach()).await;
+        assert!(matches!(
+            timeout(Duration::from_secs(5), refused.1.recv_async())
+                .await
+                .unwrap(),
+            Ok(Event::Error { .. })
+        ));
+
+        // The page is still on the screen, and the prompt still takes the code.
+        let mut again = connect_as(&app, &phone, attach()).await;
+        wait_for_line(&mut again, "OPEN_THE_PAGE").await;
+        keys(&mut again, "42\r").await;
+        wait_for_line(&mut again, "SIGNED_IN_42").await;
+        while !matches!(event(&mut again).await, Event::Exit { exit: Some(0) }) {}
+
+        // The provider can finish while the phone is away. Its result waits.
+        let mut late = connect_as(&app, &phone, attach()).await;
+        while !matches!(event(&mut late).await, Event::Exit { exit: Some(0) }) {}
+
+        // Cancelling away from the screen ends the process.
+        let cancelled = start("read code");
+        let mut close = connect_as(
+            &app,
+            &phone,
+            OpenTerminal::Close {
+                session: cancelled.id.clone(),
+            },
+        )
+        .await;
+        assert!(matches!(
+            event(&mut close).await,
+            Event::Closed { closed: true }
+        ));
+        assert!(app.terminals.logins.get(&cancelled.id, &phone).is_none());
+        assert!(cancelled.session.pty.lock().unwrap().is_none());
+    }
+
     #[tokio::test]
     async fn trailing_input_after_pty_exit_still_delivers_final_viewport_and_exit() {
         let (_directory, path, app) = app();
@@ -1782,6 +2000,7 @@ mod tests {
                     &session,
                     attachment,
                     notices,
+                    None,
                     &mut revoked,
                 )
                 .await;

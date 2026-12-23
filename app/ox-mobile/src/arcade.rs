@@ -104,6 +104,18 @@ impl Palette {
         mix(self.muted, self.nav, 30)
     }
 
+    /// The track of a switch that is off, and the thumb of every switch. The
+    /// thumb sits on the accent when the switch is on, so one colour has to
+    /// stand out from both tracks.
+    #[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
+    pub(crate) const fn switch(self) -> (u32, u32) {
+        if self.light {
+            (0x8490b5, 0xffffff)
+        } else {
+            (0x686c8c, 0x12131f)
+        }
+    }
+
     /// Best high-contrast ink (`#12131f` or `#ffffff`) on top of `surface`.
     pub(crate) fn on_color(surface: u32) -> u32 {
         let dark = 0x12131f;
@@ -420,8 +432,9 @@ mod gpui_impl {
             c.progress_bar = rgb(palette.accent).into();
             c.slider_bar = rgb(palette.accent).into();
             c.slider_thumb = rgb(palette.fg).into();
-            c.switch = rgb(palette.line_strong).into();
-            c.switch_thumb = rgb(palette.fg).into();
+            let (switch_off, switch_thumb) = palette.switch();
+            c.switch = rgb(switch_off).into();
+            c.switch_thumb = rgb(switch_thumb).into();
             c.scrollbar = rgb(palette.nav).into();
             c.scrollbar_thumb = rgb(palette.line_strong).into();
             c.scrollbar_thumb_hover = rgb(palette.accent).into();
@@ -1221,6 +1234,18 @@ mod tests {
                     contrast(Palette::on_color(token), token)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_switch_shows_its_thumb_and_its_state() {
+        for light in [false, true] {
+            let p = Palette::house(light);
+            let (off, thumb) = p.switch();
+            assert!(contrast(thumb, off) >= 3.0, "thumb on the off track");
+            assert!(contrast(thumb, p.accent) >= 3.0, "thumb on the on track");
+            assert!(contrast(off, p.accent) >= 1.9, "on and off tracks");
+            assert!(contrast(off, p.panel) >= 2.5, "off track on a card");
         }
     }
 

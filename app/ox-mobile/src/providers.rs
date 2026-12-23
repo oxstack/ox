@@ -18,9 +18,9 @@ use crate::{
     },
 };
 use gpui::{
-    AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Task, Window, div, prelude::FluentBuilder as _, px, rgb,
+    AppContext as _, Context, Entity, EventEmitter, Focusable as _, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Task, Window, div, prelude::FluentBuilder as _, px, rgb,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Selectable as _,
@@ -36,7 +36,7 @@ use ox_desk_core::{
     },
 };
 use ox_host_web::client::{self, PairedClient};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
 mod catalog;
@@ -73,7 +73,22 @@ pub(crate) struct Providers {
     connection_test: Option<ConnectionTest>,
     catalog_endpoints: BTreeMap<String, String>,
     catalog: Option<Entity<catalog::Screen>>,
+    /// Key variables the host has a value for. The values stay there.
+    keys_set: BTreeSet<String>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// The person wants to enter the key held by this environment variable.
+pub(crate) struct AddKey(pub(crate) String);
+
+impl EventEmitter<AddKey> for Providers {}
+
+/// Which entry the model form opens: one the host saved, or a new one that may
+/// start from an ID the provider reported.
+#[derive(Clone, Copy)]
+enum ModelEntry<'a> {
+    Saved(&'a str),
+    New(&'a str),
 }
 
 enum ModelTarget {
@@ -97,7 +112,8 @@ struct ModelEditor {
 }
 
 enum SaveKind {
-    Add,
+    /// Carries the new provider's key variable.
+    Add(Option<String>),
     ProviderEdit,
     Model,
     Legacy,
@@ -107,6 +123,8 @@ enum SaveKind {
 struct Message {
     success: bool,
     text: SharedString,
+    /// The key variable of a provider that was just added.
+    key: Option<String>,
 }
 
 impl Message {
@@ -114,6 +132,7 @@ impl Message {
         Self {
             success: true,
             text: text.into(),
+            key: None,
         }
     }
 
@@ -121,6 +140,7 @@ impl Message {
         Self {
             success: false,
             text: text.into(),
+            key: None,
         }
     }
 }
@@ -185,13 +205,15 @@ impl Providers {
             connection_test: None,
             catalog_endpoints: BTreeMap::new(),
             catalog: None,
+            keys_set: BTreeSet::new(),
             _subscriptions: subscriptions,
         };
         view.load(window, cx);
         view
     }
 
-    fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Read what the host reports. Everything typed here stays.
+    pub(crate) fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
             return;
         }
@@ -219,6 +241,19 @@ impl Providers {
                         this.registry_readable = snapshot.registry.is_some();
                         this.rows = provider_setup::providers(&snapshot);
                         this.catalog_endpoints = snapshot.provider_catalog_endpoints;
+                        this.keys_set = snapshot
+                            .credentials
+                            .into_iter()
+                            .filter(|key| key.configured && (key.saved || key.environment))
+                            .map(|key| key.name)
+                            .collect();
+                        // The new provider has the key this message asked for.
+                        this.message.take_if(|message| {
+                            message
+                                .key
+                                .as_ref()
+                                .is_some_and(|key| this.keys_set.contains(key))
+                        });
                         if !snapshot.lossless_input_modalities
                             && let Some(editor) = &mut this.model_editor
                         {
@@ -291,8 +326,8 @@ impl Providers {
             && !self.presets.is_empty()
     }
 
-    fn clear_preset_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.can_use_presets() || self.draft(cx).is_empty() {
+    fn clear_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || self.draft(cx).is_empty() {
             return;
         }
         self.clear_form(window, cx);
@@ -315,14 +350,16 @@ impl Providers {
             }
         };
         let notice = format!("Added provider {} on the host.", add.id.trim());
-        self.save_request(request, notice, SaveKind::Add, window, cx);
+        let key = add.env_key.trim();
+        let key = (!key.is_empty()).then(|| key.to_owned());
+        self.save_request(request, notice, SaveKind::Add(key), window, cx);
     }
 
     fn begin_model(
         &mut self,
         provider: &str,
         revision: &str,
-        id: Option<&str>,
+        entry: ModelEntry<'_>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -339,8 +376,8 @@ impl Providers {
         let Some(row) = self.rows.iter().find(|row| row.id == provider) else {
             return;
         };
-        let target = match id {
-            Some(id) => {
+        let target = match entry {
+            ModelEntry::Saved(id) => {
                 let Some(model) = row
                     .models
                     .iter()
@@ -350,9 +387,11 @@ impl Providers {
                 };
                 ModelTarget::Existing(model.clone())
             }
-            None => ModelTarget::New(
-                cx.new(|cx| InputState::new(window, cx).placeholder("Upstream model ID")),
-            ),
+            ModelEntry::New(id) => ModelTarget::New(cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("Upstream model ID")
+                    .default_value(id.to_owned())
+            })),
         };
         let name = cx.new(|cx| InputState::new(window, cx).placeholder("Model display name"));
         let context = cx.new(|cx| InputState::new(window, cx).placeholder("e.g. 131072"));
@@ -431,6 +470,57 @@ impl Providers {
         self.message = None;
         window.blur(cx);
         cx.notify();
+    }
+
+    /// Close the form or catalog that covers the provider list. Returns whether
+    /// there was one, so Back leaves the screen only from the list itself.
+    pub(crate) fn step_back(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        // An edit already on its way to the host still owns its form.
+        let covered = self.catalog.take().is_some()
+            || (!self.busy
+                && (self.model_editor.take().is_some()
+                    || self.provider_editor.take().is_some()
+                    || self.legacy_editor.take().is_some()));
+        if covered {
+            self.message = None;
+            window.blur(cx);
+            cx.notify();
+        }
+        covered
+    }
+
+    /// Open the form for a model the provider reported: the entry the host
+    /// already saved for it, or a new one with its ID filled in.
+    fn open_reported_model(
+        &mut self,
+        provider: &str,
+        revision: &str,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.catalog = None;
+        let saved = self.has_static_model(provider, id);
+        let entry = if saved {
+            ModelEntry::Saved(id)
+        } else {
+            ModelEntry::New(id)
+        };
+        self.begin_model(provider, revision, entry, window, cx);
+        if self.model_editor.is_none() {
+            self.message = Some(Message::error(
+                "The provider list changed. Refresh it, then open the catalog again.",
+            ));
+        }
+        cx.notify();
+    }
+
+    fn has_static_model(&self, provider: &str, id: &str) -> bool {
+        self.rows
+            .iter()
+            .filter(|row| row.id == provider)
+            .flat_map(|row| &row.models)
+            .any(|model| model.id.as_deref() == Some(id))
     }
 
     fn save_model(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -566,7 +656,12 @@ impl Providers {
                     Ok(Outcome::Applied) => {
                         this.message = Some(Message::success(notice));
                         match kind {
-                            SaveKind::Add => this.clear_form(window, cx),
+                            SaveKind::Add(key) => {
+                                if let Some(message) = &mut this.message {
+                                    message.key = key;
+                                }
+                                this.clear_form(window, cx);
+                            }
                             SaveKind::ProviderEdit => {
                                 window.blur(cx);
                                 this.provider_editor = None;
@@ -587,7 +682,7 @@ impl Providers {
                         match kind {
                             SaveKind::ProviderEdit => this.provider_editor = None,
                             SaveKind::Model => this.model_editor = None,
-                            SaveKind::Add | SaveKind::Legacy | SaveKind::RemoveProvider => {}
+                            SaveKind::Add(_) | SaveKind::Legacy | SaveKind::RemoveProvider => {}
                         }
                         if matches!(kind, SaveKind::ProviderEdit | SaveKind::Model | SaveKind::RemoveProvider) {
                             this.loaded = false;
@@ -786,7 +881,6 @@ impl Providers {
         };
         let stale = self.revision != editor.revision;
         let fields_disabled = self.busy || stale;
-        let error = self.message.as_ref().filter(|message| !message.success);
         let removable = match &editor.target {
             ModelTarget::Existing(model) if self.model_removal_request(editor).is_some() => {
                 Some(model.clone())
@@ -842,28 +936,6 @@ impl Providers {
             .when(id_input.is_none(), |form| {
                 form.child(self.model_reasoning_levels(editor, fields_disabled, cx))
             })
-            .when_some(error, |form, message| {
-                form.child(arcade::banner_dismiss(
-                    Palette::get(cx),
-                    Tone::Error,
-                    "MODEL SETTINGS",
-                    message.text.clone(),
-                    "dismiss-model-settings-error",
-                    cx.listener(|this, _, _, cx| {
-                        this.message = None;
-                        cx.notify();
-                    }),
-                    cx,
-                ))
-            })
-            .child(
-                arcade::primary_keycap(
-                    button("save-static-model", "Save model settings").w_full(),
-                    palette,
-                )
-                .disabled(fields_disabled)
-                .on_click(cx.listener(|this, _, window, cx| this.save_model(window, cx))),
-            )
             .child(
                 button(
                     "cancel-static-model",
@@ -1092,11 +1164,8 @@ impl Providers {
 
     fn form(&self, busy: bool, cx: &mut Context<Self>) -> gpui::Div {
         let palette = Palette::get(cx);
-        let required = !self.id.read(cx).value().trim().is_empty()
-            && !self.base_url.read(cx).value().trim().is_empty()
-            && (self.discovery || !self.model_id.read(cx).value().trim().is_empty());
         let has_presets = !self.presets.is_empty();
-        let draft_empty = has_presets && self.draft(cx).is_empty();
+        let draft_empty = self.draft(cx).is_empty();
         let mut protocols = div().flex().flex_wrap().gap_2();
         for (index, wire) in WIRE_CHOICES.into_iter().enumerate() {
             let selected = self.wire.unwrap_or("responses") == wire;
@@ -1204,33 +1273,14 @@ impl Providers {
                 busy,
                 cx,
             ))
-            .child(
-                arcade::primary_keycap(
-                    button(
-                        "save-provider",
-                        if busy && !self.testing_connection() {
-                            "Saving…"
-                        } else {
-                            "Save provider on this host"
-                        },
-                    ),
-                    palette,
-                )
-                .w_full()
-                .disabled(busy || !required)
-                .on_click(cx.listener(|this, _, window, cx| {
-                    arcade::haptics::trigger(arcade::haptics::Haptic::Success);
-                    this.save(window, cx);
-                })),
-            )
-            .when(has_presets && !draft_empty, |form| {
+            .when(!draft_empty, |form| {
                 form.child(
                     button("clear-provider-form", "Clear form")
                         .w_full()
                         .disabled(busy)
                         .on_click(cx.listener(|this, _, window, cx| {
                             arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                            this.clear_preset_draft(window, cx);
+                            this.clear_draft(window, cx);
                         })),
                 )
             })
@@ -1245,6 +1295,115 @@ impl Providers {
     }
 }
 
+impl Providers {
+    /// The Save of the form on screen. The list has one only while the form
+    /// for a new provider holds something.
+    fn save_button(&self, cx: &mut Context<Self>) -> Option<Button> {
+        if !self.loaded || self.catalog.is_some() {
+            return None;
+        }
+        let saving = self.busy && !self.testing_connection();
+        if let Some(editor) = &self.legacy_editor {
+            return Some(self.save_legacy_button(editor, cx));
+        }
+        if let Some(editor) = &self.provider_editor {
+            return Some(self.save_provider_button(editor, cx));
+        }
+        if !self.registry_readable {
+            return None;
+        }
+        if let Some(editor) = &self.model_editor {
+            return Some(
+                button(
+                    "save-static-model",
+                    if saving {
+                        "Saving…"
+                    } else {
+                        "Save model settings"
+                    },
+                )
+                .disabled(self.busy || self.revision != editor.revision)
+                .on_click(cx.listener(|this, _, window, cx| this.save_model(window, cx))),
+            );
+        }
+        let draft = self.draft(cx);
+        if draft.is_empty() {
+            return None;
+        }
+        let complete = !draft.id.trim().is_empty()
+            && !draft.base_url.trim().is_empty()
+            && (draft.discovery || !draft.model_id.trim().is_empty());
+        Some(
+            button(
+                "save-provider",
+                if saving {
+                    "Saving…"
+                } else {
+                    "Save provider on this host"
+                },
+            )
+            .disabled(self.busy || !complete)
+            .on_click(cx.listener(|this, _, window, cx| {
+                arcade::haptics::trigger(arcade::haptics::Haptic::Success);
+                this.save(window, cx);
+            })),
+        )
+    }
+
+    /// What the host answered, next to the button that asked it. The forms are
+    /// longer than the screen, so both stay outside the part that scrolls.
+    fn footer(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        let palette = Palette::get(cx);
+        let save = self.save_button(cx);
+        let error = self
+            .provider_editor
+            .as_ref()
+            .and_then(|editor| self.provider_edit(editor, cx).err());
+        if self.message.is_none() && save.is_none() {
+            return None;
+        }
+        Some(
+            column()
+                .pt_2()
+                .when_some(self.message.as_ref(), |footer, message| {
+                    let (tone, heading) = if message.success {
+                        (Tone::Success, "UPDATED")
+                    } else {
+                        (Tone::Error, "PROVIDER ERROR")
+                    };
+                    footer
+                        .child(arcade::banner_dismiss(
+                            palette,
+                            tone,
+                            heading,
+                            message.text.clone(),
+                            "dismiss-providers-message",
+                            cx.listener(|this, _, _, cx| {
+                                this.message = None;
+                                cx.notify();
+                            }),
+                            cx,
+                        ))
+                        .when_some(message.key.clone(), |footer, key| {
+                            footer.child(
+                                button("add-new-provider-key", "Add its API key")
+                                    .w_full()
+                                    .disabled(self.busy)
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                        cx.emit(AddKey(key.clone()));
+                                    })),
+                            )
+                        })
+                })
+                .when_some(error, |footer, error| footer.child(hint(error, cx)))
+                .when_some(save, |footer, save| {
+                    footer.child(arcade::primary_keycap(save, palette).w_full())
+                }),
+        )
+    }
+}
+
 fn wire_label(wire: &str) -> &'static str {
     match wire {
         "responses" => "Responses",
@@ -1256,6 +1415,25 @@ fn wire_label(wire: &str) -> &'static str {
 
 impl Render for Providers {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(editor) = &self.provider_editor
+            && let Some(field) = self.focused_provider_field(editor, window, cx)
+        {
+            return column()
+                .flex_1()
+                .min_h_0()
+                .child(scroll("focused-provider-field").child(field));
+        }
+        let body = self.body(cx);
+        column()
+            .flex_1()
+            .min_h_0()
+            .child(body)
+            .children(self.footer(cx))
+    }
+}
+
+impl Providers {
+    fn body(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         if let Some(catalog) = &self.catalog {
             return column()
                 .id("provider-catalog")
@@ -1263,19 +1441,8 @@ impl Render for Providers {
                 .min_h_0()
                 .child(catalog.clone());
         }
-        if let Some(editor) = &self.provider_editor
-            && let Some(field) = self.focused_provider_field(editor, window, cx)
-        {
-            return scroll("focused-provider-field").child(field);
-        }
         let palette = Palette::get(cx);
         let busy = self.busy;
-        let message = self.message.as_ref().filter(|message| {
-            message.success
-                || self.model_editor.is_none()
-                || !self.loaded
-                || !self.registry_readable
-        });
         let editing_provider = self.provider_editor.is_some();
         let mut view = scroll(if editing_provider {
             "provider-edit"
@@ -1309,28 +1476,6 @@ impl Render for Providers {
                     ),
             );
         }
-        view = view.when_some(message, |view, message| {
-            view.child(arcade::banner_dismiss(
-                palette,
-                if message.success {
-                    Tone::Success
-                } else {
-                    Tone::Error
-                },
-                if message.success {
-                    "UPDATED"
-                } else {
-                    "PROVIDER ERROR"
-                },
-                message.text.clone(),
-                "dismiss-providers-message",
-                cx.listener(|this, _, _, cx| {
-                    this.message = None;
-                    cx.notify();
-                }),
-                cx,
-            ))
-        });
         if !self.loaded {
             if busy {
                 view = view.child(arcade::banner(
@@ -1409,11 +1554,17 @@ fn card(provider: &ProviderView, view: &Providers, cx: &mut Context<Providers>) 
         .clone()
         .unwrap_or_else(|| "private value retained on the host".to_owned());
     let wire = provider.wire_api.as_deref().unwrap_or("responses");
-    let env_key = provider
+    let key = provider
         .env_key
         .as_deref()
-        .map(|name| format!("Key env: {name}"))
-        .unwrap_or_else(|| "No key environment variable".to_owned());
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    let key_set = key.is_some_and(|name| view.keys_set.contains(name));
+    let key_status = match key {
+        Some(name) if key_set => format!("Key set on the host: {name}"),
+        Some(name) => format!("No key on the host for {name}"),
+        None => "No key variable set. Edit the provider to add one if it needs a key.".to_owned(),
+    };
     let mut card = arcade::card(palette)
         .child(
             div()
@@ -1448,7 +1599,7 @@ fn card(provider: &ProviderView, view: &Providers, cx: &mut Context<Providers>) 
                 .text_color(rgb(palette.muted))
                 .child(format!("{} · {endpoint}", provider.id)),
         )
-        .child(hint(env_key, cx));
+        .child(hint(key_status, cx));
     if provider.models.is_empty() {
         card = card.child(hint("No static models listed", cx));
     } else {
@@ -1467,7 +1618,7 @@ fn card(provider: &ProviderView, view: &Providers, cx: &mut Context<Providers>) 
                     .disabled(busy || revision.is_empty())
                     .on_click(cx.listener(move |this, _, window, cx| {
                         arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                        this.begin_model(&provider, &revision, Some(&id), window, cx);
+                        this.begin_model(&provider, &revision, ModelEntry::Saved(&id), window, cx);
                     })),
                 );
             } else {
@@ -1506,6 +1657,23 @@ fn card(provider: &ProviderView, view: &Providers, cx: &mut Context<Providers>) 
             })),
         );
     }
+    if let Some(name) = key.map(str::to_owned) {
+        actions = actions.child(
+            button(
+                SharedString::from(format!("provider-key-{}", provider.id)),
+                if key_set {
+                    "Replace API key"
+                } else {
+                    "Add API key"
+                },
+            )
+            .disabled(busy)
+            .on_click(cx.listener(move |_, _, _, cx| {
+                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                cx.emit(AddKey(name.clone()));
+            })),
+        );
+    }
     actions = actions
         .child(
             button(
@@ -1516,7 +1684,7 @@ fn card(provider: &ProviderView, view: &Providers, cx: &mut Context<Providers>) 
             .disabled(busy || add_revision.is_empty())
             .on_click(cx.listener(move |view, _, window, cx| {
                 arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                view.begin_model(&add_id, &add_revision, None, window, cx);
+                view.begin_model(&add_id, &add_revision, ModelEntry::New(""), window, cx);
             })),
         )
         .children(view.catalog_entry(provider, cx))

@@ -1,18 +1,27 @@
-use super::{Mobile, Screen, button, column, projects_view::Field, scroll};
-use crate::arcade::{self, Palette, Tone};
+use super::{MarkdownLayout, Mobile, Screen, button, column, projects_view::Field, scroll};
+use crate::{
+    arcade::{self, Palette, Tone},
+    code_copy,
+    routine_drafts::{DraftKey, RoutineDrafts, SaveAnswer},
+    routine_times::local as format_time,
+};
 use gpui::{
     App, AppContext as _, Context, Entity, Focusable as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div,
-    prelude::FluentBuilder, rgb,
+    prelude::FluentBuilder, px, rgb,
 };
 use gpui_component::{
     Disableable as _, Selectable as _,
     input::{Textarea, TextareaState},
 };
-use ox_desk_core::{host_protocol::Scope, routines::*};
+use ox_desk_core::{host_protocol::Scope, routines::*, transcript::ItemKey};
 use ox_host_web::client;
 use serde_json::json;
-use std::{io, time::Duration};
+use std::{
+    hash::{Hash as _, Hasher as _},
+    io,
+    time::Duration,
+};
 
 mod editor;
 mod tools;
@@ -59,6 +68,9 @@ pub(super) struct Routines {
     owner_unavailable: bool,
     detail: Option<RoutineResponse>,
     draft: Option<Draft>,
+    /// Edits left with Back or by opening something else, until they are
+    /// saved, discarded or the host is removed.
+    drafts: RoutineDrafts<Draft>,
     emit_form: Option<EmitForm>,
     webhook_form: Option<WebhookForm>,
     preview: Vec<i64>,
@@ -66,12 +78,36 @@ pub(super) struct Routines {
     error: Option<String>,
     notice: Option<&'static str>,
     generation: u64,
+    /// The generation `request` was sent with. Leaving the screen moves
+    /// `generation` on while the request stays.
+    request_generation: u64,
     request_read_only: bool,
     request: Option<Task<()>>,
     poll: Option<Task<()>>,
 }
 
 impl Routines {
+    /// Start over for another project or host. Unsaved edits stay, and so does
+    /// the wait for a save: its answer decides whether the edit is unsaved.
+    pub(super) fn reset(&mut self) {
+        let drafts = std::mem::take(&mut self.drafts);
+        if !self.request_read_only
+            && let Some(request) = self.request.take()
+        {
+            request.detach();
+        }
+        *self = Self {
+            drafts,
+            generation: self.generation.wrapping_add(1),
+            ..Self::default()
+        };
+    }
+
+    /// Drop the unsaved edits of a pairing that was removed.
+    pub(super) fn forget_drafts(&mut self, pairing: &str) {
+        self.drafts.forget_pairing(pairing);
+    }
+
     pub(super) fn title(&self) -> &'static str {
         match self.page {
             Page::List => "Routines",
@@ -127,13 +163,13 @@ impl Mobile {
             return;
         }
         light_tap();
+        self.keep_routine_draft(cx);
         if project != self.routines.project {
-            self.routines = Routines::default();
+            self.routines.reset();
         }
         self.routines.from_hosts = self.screen == Screen::Hosts;
         self.routines.project = project;
         self.routines.page = Page::List;
-        self.routines.draft = None;
         self.routines.emit_form = None;
         self.routines.webhook_form = None;
         self.navigate(Screen::Routines, window, cx);
@@ -147,11 +183,10 @@ impl Mobile {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.routines = Routines {
-            from_hosts,
-            page: run.map_or(Page::List, |(routine, run)| Page::Run { routine, run }),
-            ..Routines::default()
-        };
+        self.keep_routine_draft(cx);
+        self.routines.reset();
+        self.routines.from_hosts = from_hosts;
+        self.routines.page = run.map_or(Page::List, |(routine, run)| Page::Run { routine, run });
         self.navigate(Screen::Routines, window, cx);
         self.refresh_routines(window, cx);
     }
@@ -175,7 +210,7 @@ impl Mobile {
         self.routines.preview_for = None;
         self.routines.error = None;
         self.routines.notice = None;
-        self.routines.draft = None;
+        self.keep_routine_draft(cx);
         self.routines.emit_form = None;
         self.routines.webhook_form = None;
         match &self.routines.page {
@@ -226,6 +261,9 @@ impl Mobile {
         cx: &mut Context<Self>,
     ) {
         let read_only = matches!(outcome, Outcome::List | Outcome::Detail | Outcome::Preview);
+        let saving = matches!(outcome, Outcome::Save)
+            .then(|| self.open_routine_key())
+            .flatten();
         if self.routines.request.is_some() {
             if read_only && self.routines.request_read_only {
                 self.routines.request = None;
@@ -234,12 +272,22 @@ impl Mobile {
                 return;
             }
         }
+        if saving
+            .as_ref()
+            .is_some_and(|key| self.routines.drafts.saving(key))
+        {
+            return;
+        }
         let Some(client) = self.client.clone() else {
             return;
         };
         let pairing = client.local_pairing_id().to_owned();
         self.routines.generation = self.routines.generation.wrapping_add(1);
         let generation = self.routines.generation;
+        self.routines.request_generation = generation;
+        if let Some(key) = &saving {
+            self.routines.drafts.save_sent(key.clone());
+        }
         self.routines.request_read_only = read_only;
         self.routines.poll = None;
         self.routines.error = None;
@@ -257,6 +305,16 @@ impl Mobile {
         self.routines.request = Some(cx.spawn_in(window, async move |view, cx| {
             let result = task.await;
             let _ = view.update_in(cx, |app, window, cx| {
+                // The edit may have been left, or its host closed, while it was
+                // being saved. Once the host has it, it is no longer unsaved.
+                if let Some(key) = &saving {
+                    let answer = match &result {
+                        Ok(reply) if reply.error.is_none() => SaveAnswer::Saved,
+                        Ok(_) => SaveAnswer::Refused,
+                        Err(_) => SaveAnswer::Unknown,
+                    };
+                    app.routines.drafts.save_answered(key, answer);
+                }
                 if app
                     .client
                     .as_ref()
@@ -266,8 +324,26 @@ impl Mobile {
                 }
                 if app.routines.generation != generation {
                     if !read_only {
-                        app.routines.request = None;
-                        app.routines.request_read_only = false;
+                        // Another project's list may have its own request now.
+                        let current = app.routines.request_generation == generation;
+                        if current {
+                            app.routines.request = None;
+                            app.routines.request_read_only = false;
+                        }
+                        // Navigation left the form itself in place.
+                        if let Some(key) = &saving
+                            && app.routines.draft.is_some()
+                            && app.open_routine_key().as_ref() == Some(key)
+                        {
+                            match result {
+                                Ok(reply) => {
+                                    app.receive_routines(reply, Outcome::Save, window, cx);
+                                }
+                                Err(error) => app.routines.error = Some(error.to_string()),
+                            }
+                            cx.notify();
+                            return;
+                        }
                         if app.screen == Screen::Routines {
                             match result {
                                 Ok(_) => {
@@ -278,9 +354,11 @@ impl Mobile {
                                         app.refresh_routines(window, cx);
                                     }
                                 }
-                                Err(error) => {
+                                Err(error) if current => {
                                     app.routines.error = Some(error.to_string());
                                 }
+                                // The kept edit says its save has no answer.
+                                Err(_) => {}
                             }
                             cx.notify();
                         }
@@ -439,8 +517,10 @@ impl Mobile {
             Page::Emit => self.routine_emit_screen(palette, cx),
             Page::Webhook => self.routine_webhook_screen(palette, cx),
         };
+        let editing = matches!(state.page, Page::Edit { .. });
         let mut header = column();
-        if let Some(error) = &state.error {
+        // The editor shows its error beside Save, where the tap was.
+        if let Some(error) = state.error.as_ref().filter(|_| !editing) {
             header = header.child(arcade::banner_dismiss(
                 palette,
                 Tone::Warning,
@@ -478,7 +558,7 @@ impl Mobile {
             ));
         }
         // Keep the editor and history on screen while their requests are in flight.
-        if state.request.is_some() {
+        if state.request.is_some() && !editing {
             header = header.child(note("Contacting the host…", palette));
         }
         body = body.pb_2();
@@ -490,7 +570,14 @@ impl Mobile {
             Page::Emit => "routine-emit-scroll",
             Page::Webhook => "routine-webhook-scroll",
         };
-        scroll(id).child(header).child(body)
+        column()
+            .flex_1()
+            .child(scroll(id).child(header).child(body))
+            .children(
+                editing
+                    .then(|| self.routine_editor_footer(palette, cx))
+                    .flatten(),
+            )
     }
 
     fn routine_list(&self, palette: Palette, cx: &mut Context<Self>) -> gpui::Div {
@@ -525,11 +612,23 @@ impl Mobile {
                 .child(
                     actions()
                         .child(
-                            arcade::primary_keycap(button("add-routine", "New routine"), palette)
-                                .disabled(busy || reply.is_none())
-                                .on_click(cx.listener(|app, _, window, cx| {
+                            arcade::primary_keycap(
+                                button(
+                                    "add-routine",
+                                    if self.has_kept_draft(None) {
+                                        "Continue new routine"
+                                    } else {
+                                        "New routine"
+                                    },
+                                ),
+                                palette,
+                            )
+                            .disabled(busy || reply.is_none())
+                            .on_click(cx.listener(
+                                |app, _, window, cx| {
                                     app.edit_routine(None, window, cx);
-                                })),
+                                },
+                            )),
                         )
                         .child(
                             button("emit-routine-event", "Emit event")
@@ -715,7 +814,18 @@ impl Mobile {
                     )),
             )
             .child(arcade::section_rule(palette, "INSTRUCTIONS", cx))
-            .child(arcade::card(palette).child(definition.instructions.clone()))
+            .child(
+                arcade::card(palette)
+                    .child(self.routine_copy(
+                        "copy-routine-instructions",
+                        &definition.id,
+                        &definition.instructions,
+                        "instructions",
+                        palette,
+                        cx,
+                    ))
+                    .child(definition.instructions.clone()),
+            )
             .child(
                 actions()
                     .when(!definition.archived, |row| {
@@ -735,11 +845,20 @@ impl Mobile {
                                 })),
                         )
                         .child(
-                            button("routine-edit", "Edit")
-                                .disabled(busy)
-                                .on_click(cx.listener(move |app, _, window, cx| {
+                            button(
+                                "routine-edit",
+                                if self.has_kept_draft(Some(&definition.id)) {
+                                    "Continue editing"
+                                } else {
+                                    "Edit"
+                                },
+                            )
+                            .disabled(busy)
+                            .on_click(cx.listener(
+                                move |app, _, window, cx| {
                                     app.edit_routine(Some(edit.clone()), window, cx);
-                                })),
+                                },
+                            )),
                         )
                         .child(
                             button("routine-toggle", prefix)
@@ -812,26 +931,6 @@ impl Mobile {
         }
         view
     }
-}
-
-pub(super) fn format_time(seconds: i64) -> String {
-    // Display an unambiguous timestamp even when viewing a host in another zone.
-    let timestamp = seconds as libc::time_t;
-    let mut calendar = std::mem::MaybeUninit::<libc::tm>::uninit();
-    // SAFETY: Both pointers refer to live values. gmtime_r initializes calendar on success.
-    if unsafe { libc::gmtime_r(&timestamp, calendar.as_mut_ptr()) }.is_null() {
-        return "Time unavailable".into();
-    }
-    // SAFETY: gmtime_r returned a nonnull value and initialized the calendar.
-    let calendar = unsafe { calendar.assume_init() };
-    format!(
-        "{:04}-{:02}-{:02} {:02}:{:02} UTC",
-        calendar.tm_year + 1900,
-        calendar.tm_mon + 1,
-        calendar.tm_mday,
-        calendar.tm_hour,
-        calendar.tm_min,
-    )
 }
 
 impl Mobile {
@@ -1020,7 +1119,18 @@ impl Mobile {
         if let Some(output) = &run.output {
             view = view
                 .child(arcade::section_rule(palette, "OUTPUT", cx))
-                .child(arcade::card(palette).child(output.clone()));
+                .child(
+                    arcade::card(palette)
+                        .child(self.routine_copy(
+                            "copy-routine-output",
+                            &run.id,
+                            output,
+                            "output",
+                            palette,
+                            cx,
+                        ))
+                        .child(self.routine_markdown(run, output, cx)),
+                );
         }
         if !run.attempts.is_empty() {
             view = view.child(arcade::section_rule(palette, "ATTEMPTS", cx));
@@ -1060,6 +1170,55 @@ impl Mobile {
             view = view.child(card);
         }
         view
+    }
+
+    /// The run's result as the agent wrote it, with links, tables and code. The
+    /// parsed view is cached by run, so a refresh only parses new text.
+    fn routine_markdown(
+        &self,
+        run: &RoutineRun,
+        output: &str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let mut hasher = std::hash::DefaultHasher::new();
+        output.hash(&mut hasher);
+        self.conversation_markdown(
+            &ItemKey {
+                turn: "routine-run".into(),
+                item: run.id.clone(),
+            },
+            hasher.finish(),
+            output,
+            cx.weak_entity(),
+            run.folder.clone().unwrap_or_default(),
+            MarkdownLayout {
+                following_tail: false,
+                doc_height: px(480.),
+            },
+            cx,
+        )
+    }
+
+    fn routine_copy(
+        &self,
+        id: &'static str,
+        owner: &str,
+        text: &str,
+        name: &'static str,
+        palette: Palette,
+        cx: &App,
+    ) -> gpui::Div {
+        let key = code_copy::scoped_key(&self.origin, owner, id, name, None, text);
+        div().flex().justify_end().child(code_copy::copy_pill(
+            id,
+            palette,
+            palette.panel,
+            key,
+            text.to_owned().into(),
+            name,
+            false,
+            cx,
+        ))
     }
 
     fn routine_thread_button(
@@ -1132,27 +1291,9 @@ fn route_caption(route: &RoutineRoute) -> String {
 }
 
 fn trigger_caption(definition: &RoutineDefinition, next: Option<i64>) -> String {
-    let calendar = definition.schedule.as_ref().map(|schedule| {
-        let clock =
-            |name, hour, minute| format!("{name} at {hour:02}:{minute:02} {}", schedule.timezone);
-        let mut timing = match schedule.time {
-            RoutineTime::Interval { hours } => format!("Every {hours} h"),
-            RoutineTime::Once { hour, minute, .. } => clock("Once", hour, minute),
-            RoutineTime::Daily { hour, minute } => clock("Daily", hour, minute),
-            RoutineTime::Weekly { hour, minute, .. } => clock("Weekly", hour, minute),
-        };
-        if let Some(time) = next {
-            timing.push_str(&format!(" · Next {}", format_time(time)));
-        }
-        timing
-    });
-    let event = definition
-        .event
-        .as_ref()
-        .map(|event| format!("{} / {}", event.source, event.name));
-    match (calendar, event) {
-        (Some(calendar), Some(event)) => format!("{calendar} · {event}"),
-        (Some(trigger), None) | (None, Some(trigger)) => trigger,
-        (None, None) => "Run on demand".into(),
+    let trigger = definition.trigger();
+    match next.filter(|_| definition.schedule.is_some()) {
+        Some(time) => format!("{trigger} · Next {}", format_time(time)),
+        None => trigger,
     }
 }

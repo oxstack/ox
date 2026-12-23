@@ -20,10 +20,10 @@ use crate::key_transfer;
 use crate::native_transcript;
 use crate::preferences::{self, Appearance, ReduceMotion, TextSize};
 use crate::{
-    catalog, catalog_rows, code_copy, composer_mentions, destination_review, handoff,
+    about, catalog, catalog_rows, code_copy, composer_mentions, destination_review, handoff,
     host_connection, keyboard_on_tap, move_destinations, move_open, move_status,
     probe::Probe,
-    provider_keys::ProviderKeys,
+    provider_keys::{self, ProviderKeys},
     remote::{self, Directory, Folders, PairedHost, Session},
     route_picker, running,
     settings_ui::{self, SettingsUi},
@@ -92,6 +92,8 @@ use crate::push;
 use crate::push::{AlertIntent, AlertKind};
 #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
 use crate::tap::{self, Phase as TapPhase, Resolution as TapResolution, Taps};
+#[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+mod alert_choices;
 pub(crate) mod attachment_picker;
 #[cfg(target_os = "ios")]
 mod notifications;
@@ -166,6 +168,8 @@ pub(crate) enum Screen {
     Devices,
     Updates,
     HostDetails,
+    /// Settings › Agents & sessions.
+    AgentsSessions,
     AdvancedConfiguration,
     Running,
     Claude,
@@ -178,6 +182,8 @@ pub(crate) enum Screen {
     ArcadeGallery,
     ProviderKeys,
     WebSearch,
+    /// Settings › About OX Mobile.
+    About,
 }
 
 /// What the Routes screen chooses a route for.
@@ -469,6 +475,8 @@ pub(crate) struct Mobile {
     screen: Screen,
     #[cfg(all(target_os = "ios", target_abi = "sim"))]
     settings_test: bool,
+    /// Where Settings was scrolled to, so Back from a row returns to it.
+    settings_scroll: gpui::ScrollHandle,
     #[cfg(all(target_os = "ios", target_abi = "sim"))]
     stack_stress: bool,
     /// This phone's choice, applied to the GPUI theme and the native surfaces.
@@ -587,6 +595,7 @@ pub(crate) struct Mobile {
     hosts_back: Screen,
     catalog_back: Screen,
     worker_links_back: Screen,
+    provider_keys_back: Screen,
     /// True while a host switch or pairing request has already been sent and
     /// its reply is pending. The header Back is held for that wait so the
     /// screen the reply belongs to cannot be left underneath it.
@@ -631,7 +640,7 @@ pub(crate) struct Mobile {
     favorites_task: Option<Task<()>>,
     /// Inline confirmation state for Settings rows. The rows themselves stay in
     /// `settings_screen`, so nothing else has to know about it.
-    settings_ui: SettingsUi,
+    pub(super) settings_ui: SettingsUi,
     browsing_unavailable: bool,
     project: Option<PathBuf>,
     pub(crate) scope: Option<Scope>,
@@ -1054,6 +1063,7 @@ impl Mobile {
             screen: Screen::Pair,
             #[cfg(all(target_os = "ios", target_abi = "sim"))]
             settings_test: false,
+            settings_scroll: gpui::ScrollHandle::new(),
             #[cfg(all(target_os = "ios", target_abi = "sim"))]
             stack_stress: false,
             appearance,
@@ -1145,6 +1155,7 @@ impl Mobile {
             hosts_back: Screen::Projects,
             catalog_back: Screen::Projects,
             worker_links_back: Screen::Settings,
+            provider_keys_back: Screen::Settings,
             navigation_locked: false,
             origin: String::new(),
             host_connection: host_connection::Connection::default(),
@@ -1351,6 +1362,7 @@ impl Mobile {
                     broker.resume();
                 }
                 app.recovery.activated();
+                app.reconnect_login(window, cx);
                 match app.screen {
                     Screen::Projects => {
                         app.watch_home_routines(window, cx);
@@ -2701,8 +2713,9 @@ impl Mobile {
         }
         Self::dismiss_keyboard(window, cx);
         // The provider screen holds the paired client it was opened for.
-        // Leaving it drops the wait and the form.
-        if self.screen == Screen::Providers && screen != Screen::Providers {
+        // Leaving it drops the wait and the form. Its key prompt is a step
+        // within it, so a half-typed provider is still there on Back.
+        if !matches!(screen, Screen::Providers | Screen::ProviderKeys) {
             self.providers = None;
         }
         let sign_in = |screen| {
@@ -2712,10 +2725,10 @@ impl Mobile {
             )
         };
         if sign_in(self.screen) && self.screen != screen {
-            // Leaving the sign-in screen closes its operator socket, so the
-            // host reaps the process and no terminal output or pasted code
-            // outlives the view. Switching provider also cancels the old
-            // login before the new screen can start another.
+            // Leaving the sign-in screen ends the process on the host, so no
+            // terminal output or pasted code outlives the view. Switching
+            // provider also cancels the old login before the new screen can
+            // start another.
             self.cancel_login(window, cx);
         }
         // The connection status follows a live link. Leaving the screen closes
@@ -2731,9 +2744,10 @@ impl Mobile {
         if self.screen == Screen::HostDetails && screen != Screen::HostDetails {
             self.details.cancel();
         }
-        if matches!(self.screen, Screen::Settings | Screen::HostDetails)
-            && !matches!(screen, Screen::Settings | Screen::HostDetails)
-        {
+        if self.screen == Screen::AgentsSessions && screen != Screen::AgentsSessions {
+            self.details.leave_sessions();
+        }
+        if self.screen == Screen::Settings && screen != Screen::Settings {
             self.details.leave_service();
         }
         // The process list is a snapshot too. A reply for the screen that was
@@ -2846,6 +2860,7 @@ impl Mobile {
             host_details::service::refresh_in_background(self, window, cx);
             self.refresh_preview_access(window, cx);
             self.refresh_host_push(window, cx);
+            self.refresh_settings_rows(window, cx);
         }
         if leaving_project_memory && screen == Screen::Conversation {
             self.refresh_conversation(window, cx);
@@ -3228,8 +3243,9 @@ impl Mobile {
         if self.screen == Screen::Settings {
             self.refresh_preview_access(window, cx);
         }
-        if matches!(self.screen, Screen::Settings | Screen::HostDetails) {
+        if self.screen == Screen::Settings {
             host_details::service::read_if_needed(self, window, cx);
+            self.refresh_settings_rows(window, cx);
         }
         #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
         {
@@ -3289,6 +3305,8 @@ impl Mobile {
         self.cancel_invitation_open();
         self.open_note = None;
         self.settings_ui.remove_paired_host.cancel();
+        self.settings_ui.facts = settings_ui::HostFacts::default();
+        self.reset_settings_scroll();
         self.flush_drafts();
         self.draft_save = None;
         self.draft_storage = None;
@@ -3336,7 +3354,7 @@ impl Mobile {
         self.account = Account::default();
         self.damaged_pairing = None;
         self.terminal = None;
-        self.login = None;
+        self.cancel_login(window, cx);
         self.status = None;
         #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
         if self.client.is_some() {
@@ -3351,7 +3369,8 @@ impl Mobile {
             self.alerts = android_alerts::Alerts::default();
         }
         self.running.reset();
-        self.routines = routines::Routines::default();
+        self.keep_routine_draft(cx);
+        self.routines.reset();
         self.project_memory.reset();
         self.updates.reset();
         self.devices = devices::Devices::default();
@@ -5996,6 +6015,7 @@ impl Mobile {
                         // Only this host's drafts go; the other hosts keep theirs.
                         app.inline_terminals.retain(|key, _| key.pairing != removed);
                         app.drafts.retain(|key, _| key.pairing != removed);
+                        app.routines.forget_drafts(&removed);
                         let _ = DraftStorage::clear_pairing(&removed);
                         crate::launch_cache::clear_pairing(&removed);
                         app.hosts.retain(|host| host.pairing != removed);
@@ -6869,10 +6889,11 @@ impl Render for Mobile {
             Screen::Settings => "Settings",
             Screen::Connection => "Host connection",
             Screen::ChatGpt => "Sign in to ChatGPT",
-            Screen::KeyTransfer => "Review key transfer",
+            Screen::KeyTransfer => "Send API keys",
             Screen::Devices => "Paired devices",
             Screen::Updates => "Host updates",
             Screen::HostDetails => "Host details",
+            Screen::AgentsSessions => "Agents & sessions",
             Screen::AdvancedConfiguration => "Advanced configuration",
             Screen::Running => "Running processes",
             Screen::Claude => "Sign in to Claude Code",
@@ -6884,6 +6905,7 @@ impl Render for Mobile {
                 .map_or("OX Arcade", arcade::gallery::GalleryScene::title),
             Screen::ProviderKeys => "API keys",
             Screen::WebSearch => "Web search",
+            Screen::About => "About OX Mobile",
         }
         .to_owned();
         let title = if self.screen == Screen::Projects
@@ -7063,20 +7085,7 @@ impl Render for Mobile {
                         .on_click(cx.listener(move |app, _, window, cx| {
                             arcade::haptics::trigger(arcade::haptics::Haptic::Light);
                             app.interrupt_tap();
-                            if app.screen == Screen::Routines {
-                                app.routines_back(window, cx);
-                            } else if app.screen == Screen::Pair {
-                                app.leave_pair(window, cx);
-                            } else if app.screen == Screen::Project && app.projects_ui.show_settings
-                            {
-                                // Back steps out of Project Settings first, the
-                                // way the "Done" button does, so one Back never
-                                // skips the hub.
-                                app.projects_ui.show_settings = false;
-                                cx.notify();
-                            } else {
-                                app.navigate(back, window, cx);
-                            }
+                            app.go_back(back, window, cx);
                         })),
                 )
             })
@@ -7148,8 +7157,8 @@ impl Render for Mobile {
             .when(show_header_settings, |header| {
                 let settings =
                     button("settings", "Settings").on_click(cx.listener(|app, _, window, cx| {
+                        app.reset_settings_scroll();
                         app.navigate(Screen::Settings, window, cx);
-                        app.refresh_sign_in_status(window, cx);
                     }));
                 #[cfg(all(target_os = "ios", target_abi = "sim"))]
                 if self.settings_test {
@@ -7219,6 +7228,8 @@ impl Render for Mobile {
             Screen::Devices => devices::screen(self, cx).into_any_element(),
             Screen::Updates => updates::screen(self, cx).into_any_element(),
             Screen::HostDetails => host_details::screen(self, cx).into_any_element(),
+            Screen::AgentsSessions => host_details::sessions_screen(self, cx).into_any_element(),
+            Screen::About => about::screen(self, cx).into_any_element(),
             Screen::AdvancedConfiguration => self
                 .advanced_configuration
                 .clone()
@@ -8015,8 +8026,8 @@ impl Mobile {
                         {
                             arcade::haptics::trigger(arcade::haptics::Haptic::Light);
                             app.interrupt_tap();
+                            app.reset_settings_scroll();
                             app.navigate(Screen::Settings, window, cx);
-                            app.refresh_sign_in_status(window, cx);
                         }
                     })),
                 ),
@@ -8058,13 +8069,42 @@ impl Mobile {
         };
         arcade::haptics::trigger(arcade::haptics::Haptic::Light);
         self.interrupt_tap();
-        if self.screen == Screen::Routines {
-            self.routines_back(window, cx);
-        } else if self.screen == Screen::Pair {
-            self.leave_pair(window, cx);
-        } else {
-            self.navigate(back, window, cx);
+        self.go_back(back, window, cx);
+    }
+
+    /// One step back, the same from the Back button and from the edge swipe. A
+    /// form or catalog that covers part of a screen closes before the screen.
+    fn go_back(&mut self, back: Screen, window: &mut Window, cx: &mut Context<Self>) {
+        match self.screen {
+            Screen::Routines => return self.routines_back(window, cx),
+            Screen::Pair => return self.leave_pair(window, cx),
+            Screen::Project if self.projects_ui.show_settings => {
+                // As the "Done" button does, so one Back never skips the hub.
+                self.projects_ui.show_settings = false;
+                cx.notify();
+                return;
+            }
+            Screen::Providers => {
+                if self.providers.clone().is_some_and(|providers| {
+                    providers.update(cx, |providers, cx| providers.step_back(window, cx))
+                }) {
+                    return;
+                }
+            }
+            Screen::ProjectMemory => {
+                if self.project_memory.step_back() {
+                    window.blur(cx);
+                    cx.notify();
+                    return;
+                }
+            }
+            Screen::ProviderKeys if back == Screen::Providers => {
+                // The same list and form, read again to show the key just saved.
+                return self.open_providers(window, cx);
+            }
+            _ => {}
         }
+        self.navigate(back, window, cx);
     }
 
     fn screen_back(&self, cx: &App) -> Option<Screen> {
@@ -8079,6 +8119,7 @@ impl Mobile {
             | Screen::MoveDestinations
             | Screen::LinkedWorkers => Some(Screen::Conversation),
             Screen::ProjectMemory => Some(self.project_memory.back_screen()),
+            Screen::ProviderKeys => Some(self.provider_keys_back),
             Screen::Pair => self.pair_back,
             Screen::Appearance => Some(self.appearance_back),
             Screen::TextSize => Some(self.text_size_back),
@@ -8119,12 +8160,13 @@ impl Mobile {
             | Screen::Devices
             | Screen::Updates
             | Screen::HostDetails
+            | Screen::AgentsSessions
             | Screen::Running
             | Screen::Claude
             | Screen::Antigravity
             | Screen::Providers
-            | Screen::ProviderKeys
-            | Screen::WebSearch => Some(Screen::Settings),
+            | Screen::WebSearch
+            | Screen::About => Some(Screen::Settings),
             Screen::InputTest => Some(self.before_test),
             Screen::ArcadeGallery => match self.gallery_scene {
                 Some(arcade::gallery::GalleryScene::Projects) => None,
@@ -8153,11 +8195,30 @@ impl Mobile {
             Some(cx.new(|cx| crate::worker_links::WorkerLinks::new(client, window, cx)));
     }
 
-    fn open_provider_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Show the host's API keys. A provider that needs one names its variable,
+    /// and the prompt for that key opens as soon as the list is read.
+    fn open_provider_keys(
+        &mut self,
+        wanted: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(client) = self.client.clone() else {
             return;
         };
-        self.provider_keys = Some(cx.new(|cx| ProviderKeys::new(client, window, cx)));
+        self.provider_keys_back = if self.screen == Screen::Providers {
+            Screen::Providers
+        } else {
+            Screen::Settings
+        };
+        let keys = cx.new(|cx| ProviderKeys::new(client, wanted, window, cx));
+        cx.subscribe_in(
+            &keys,
+            window,
+            |app, _, _: &provider_keys::OpenProviders, window, cx| app.open_providers(window, cx),
+        )
+        .detach();
+        self.provider_keys = Some(keys);
         self.navigate(Screen::ProviderKeys, window, cx);
     }
 
@@ -8511,11 +8572,13 @@ impl Mobile {
             "open-text-size",
             format!("Text size · {}", self.text_size.label()),
         )
-        .on_click(cx.listener(|app, _, window, cx| {
-            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-            app.text_size_back = app.screen;
-            app.navigate(Screen::TextSize, window, cx);
-        }))
+        .on_click(cx.listener(|app, _, window, cx| app.open_text_size(window, cx)))
+    }
+
+    fn open_text_size(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+        self.text_size_back = self.screen;
+        self.navigate(Screen::TextSize, window, cx);
     }
 
     fn appearance_button(&self, cx: &mut Context<Self>) -> Button {
@@ -8523,11 +8586,13 @@ impl Mobile {
             "open-appearance",
             format!("Appearance · {}", self.appearance.label()),
         )
-        .on_click(cx.listener(|app, _, window, cx| {
-            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-            app.appearance_back = app.screen;
-            app.navigate(Screen::Appearance, window, cx);
-        }))
+        .on_click(cx.listener(|app, _, window, cx| app.open_appearance(window, cx)))
+    }
+
+    fn open_appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+        self.appearance_back = self.screen;
+        self.navigate(Screen::Appearance, window, cx);
     }
 
     /// A switch whose on state means motion is reduced, either by this phone
@@ -8717,18 +8782,25 @@ impl Mobile {
         cx.notify();
     }
 
-    fn enter_key_button(&self, cx: &mut Context<Self>) -> Button {
-        let short = match self.enter_key {
+    fn enter_key_label(&self) -> &'static str {
+        match self.enter_key {
             EnterKey::NewLine => "New line",
             EnterKey::Send => "Send",
-        };
-        button("open-enter-key", format!("Hardware Enter key · {short}")).on_click(cx.listener(
-            |app, _, window, cx| {
-                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                app.enter_key_back = app.screen;
-                app.navigate(Screen::EnterKey, window, cx);
-            },
-        ))
+        }
+    }
+
+    fn enter_key_button(&self, cx: &mut Context<Self>) -> Button {
+        button(
+            "open-enter-key",
+            format!("Hardware Enter key · {}", self.enter_key_label()),
+        )
+        .on_click(cx.listener(|app, _, window, cx| app.open_enter_key(window, cx)))
+    }
+
+    fn open_enter_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+        self.enter_key_back = self.screen;
+        self.navigate(Screen::EnterKey, window, cx);
     }
 
     fn enter_key_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -9468,31 +9540,31 @@ impl Mobile {
 
     /// Settings' "New threads" entry: the host's default harness and provider.
     /// Hidden on a host that does not store one.
-    fn new_threads_setting(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+    fn new_threads_setting(&self, cx: &mut Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
         let summary = crate::new_thread_route::default_summary(
             self.directory.support.new_thread_route,
             self.directory.new_thread_route.as_ref(),
             &self.directory.routes,
         )?;
-        let palette = Palette::get(cx);
-        Some(
-            arcade::card(palette)
-                .child(arcade::eyebrow(palette, Tone::Accent, "NEW THREADS", cx))
-                .child(div().text_sm().text_color(rgb(palette.fg)).child(summary))
-                .child(
-                    div().flex().flex_wrap().items_center().gap_2().child(
-                        button("new-threads-default", "Choose default")
-                            .disabled(self.busy)
-                            .accessibility_label(
-                                "Choose the default harness and provider for new threads",
-                            )
-                            .on_click(cx.listener(|app, _, window, cx| {
-                                app.route_pick = RoutePick::Default;
-                                app.navigate(Screen::Routes, window, cx);
-                            })),
-                    ),
-                ),
-        )
+        let enabled = !self.busy;
+        let row = Self::settings_disclosure(
+            "new-threads-default",
+            "New threads",
+            summary,
+            None,
+            enabled,
+            Palette::get(cx),
+            cx,
+        );
+        Some(if enabled {
+            row.on_click(cx.listener(|app, _, window, cx| {
+                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                app.route_pick = RoutePick::Default;
+                app.navigate(Screen::Routes, window, cx);
+            }))
+        } else {
+            row
+        })
     }
 
     /// The header's harness and provider control where main's Model button is
@@ -10237,10 +10309,26 @@ impl Mobile {
     }
 
     fn open_providers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.screen == Screen::ProviderKeys
+            && let Some(providers) = self.providers.clone()
+        {
+            providers.update(cx, |providers, cx| providers.load(window, cx));
+            self.navigate(Screen::Providers, window, cx);
+            return;
+        }
         let Some(client) = self.client.clone() else {
             return;
         };
-        self.providers = Some(cx.new(|cx| crate::providers::Providers::new(client, window, cx)));
+        let providers = cx.new(|cx| crate::providers::Providers::new(client, window, cx));
+        cx.subscribe_in(
+            &providers,
+            window,
+            |app, _, key: &crate::providers::AddKey, window, cx| {
+                app.open_provider_keys(Some(key.0.clone()), window, cx)
+            },
+        )
+        .detach();
+        self.providers = Some(providers);
         self.navigate(Screen::Providers, window, cx);
     }
 
@@ -10307,12 +10395,16 @@ impl Mobile {
 
     fn settings_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::get(cx);
+        let connected = self.client.is_some();
+        // Notifications are set up per paired host, so they need one open.
         #[cfg(all(target_os = "android", feature = "android-fcm"))]
-        let android_alert_controls = Some(self.android_alerts_controls(cx).into_any_element());
+        let android_alert_controls =
+            connected.then(|| self.android_alerts_controls(cx).into_any_element());
         #[cfg(not(all(target_os = "android", feature = "android-fcm")))]
         let android_alert_controls: Option<AnyElement> = None;
         #[cfg(target_os = "ios")]
-        let notification_controls = Some(self.notification_controls(cx).into_any_element());
+        let notification_controls =
+            connected.then(|| self.notification_controls(cx).into_any_element());
         #[cfg(not(target_os = "ios"))]
         let notification_controls: Option<AnyElement> = None;
         let terminal_pairing = self
@@ -10327,18 +10419,16 @@ impl Mobile {
             .unwrap_or(self.origin.as_str())
             .to_owned();
         let busy = self.busy;
-        let connected = self.client.is_some();
         let running_count = self.running.process_count();
-        let (devices_paired, devices_pending) =
-            self.devices.snapshot.as_ref().map_or((None, 0), |reply| {
-                (Some(reply.devices.len()), reply.pending.len())
-            });
+        let facts = &self.settings_ui.facts;
+        let reading_facts = self.status.is_some();
+        let devices_pending = facts.devices.map_or(0, |(_, pending)| pending);
         let updates_subtitle = settings_ui::updates_summary(
             self.updates
                 .status
                 .as_ref()
                 .map(|status| status.installed.as_str()),
-            self.updates.busy,
+            self.updates.reading(),
             self.updates
                 .status
                 .as_ref()
@@ -10350,9 +10440,10 @@ impl Mobile {
             .as_ref()
             .is_some_and(|status| status.scheduled)
             .then_some(("PENDING", Tone::Warning));
-        let routes_subtitle = settings_ui::routes_summary(self.directory.routes.len());
+        let providers_subtitle = settings_ui::providers_summary(facts.providers, reading_facts);
+        let api_keys_subtitle = settings_ui::api_keys_summary(facts.api_keys, reading_facts);
         let starred_subtitle = settings_ui::starred_summary(self.favorite_models.len());
-        let devices_subtitle = settings_ui::devices_summary(devices_paired, devices_pending);
+        let devices_subtitle = settings_ui::devices_summary(facts.devices, reading_facts);
         let devices_pill = (devices_pending > 0).then_some(("PENDING", Tone::Warning));
         let running_pill = running_count
             .filter(|count| *count > 0)
@@ -10399,9 +10490,13 @@ impl Mobile {
                                     .truncate()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(rgb(palette.fg))
-                                    .child(host_label.clone()),
+                                    .child(if connected {
+                                        host_label.clone()
+                                    } else {
+                                        "No host open".to_owned()
+                                    }),
                             )
-                            .when(host_label != self.origin, |row| {
+                            .when(connected && host_label != self.origin, |row| {
                                 row.child(
                                     div()
                                         .min_w_0()
@@ -10413,19 +10508,20 @@ impl Mobile {
                                 )
                             }),
                     )
-                    .child(arcade::status_pill(
-                        palette,
-                        if connected { Tone::Accent } else { Tone::Error },
-                        if connected { "HOST" } else { "OFFLINE" },
-                        cx,
-                    ))
+                    .when(connected, |row| {
+                        row.child(arcade::status_pill(palette, Tone::Accent, "HOST", cx))
+                    })
                     .child(
                         div()
                             .flex_shrink_0()
                             .font_family(cx.theme().mono_font_family.clone())
                             .text_sm()
                             .text_color(rgb(palette.muted))
-                            .child("Switch ›"),
+                            .child(if connected {
+                                "Switch ›"
+                            } else {
+                                "Choose a host ›"
+                            }),
                     ),
             );
 
@@ -10466,10 +10562,24 @@ impl Mobile {
             app.navigate(Screen::Connection, window, cx);
             host_connection::refresh(app, window, cx);
         }));
+        let sessions_row = Self::settings_disclosure(
+            "settings-agents-sessions",
+            "Agents & sessions",
+            self.details.sessions_summary(),
+            None,
+            true,
+            palette,
+            cx,
+        )
+        .on_click(cx.listener(|app, _, window, cx| {
+            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+            app.navigate(Screen::AgentsSessions, window, cx);
+            host_details::refresh_sessions(app, window, cx);
+        }));
         let running_row = Self::settings_disclosure(
             "settings-running",
             "Running processes",
-            settings_ui::running_summary(running_count),
+            settings_ui::running_summary(running_count, self.running.reading()),
             running_pill,
             true,
             palette,
@@ -10512,7 +10622,7 @@ impl Mobile {
         let worker_links = Self::settings_disclosure(
             "settings-worker-links",
             "Worker links",
-            "Hosts this phone can start workers on",
+            "Hosts that share work with this one",
             None,
             worker_links_enabled,
             palette,
@@ -10614,7 +10724,7 @@ impl Mobile {
         let providers = Self::settings_disclosure(
             "settings-providers",
             "Providers",
-            routes_subtitle,
+            providers_subtitle,
             None,
             providers_enabled,
             palette,
@@ -10671,7 +10781,7 @@ impl Mobile {
         let api_keys = Self::settings_disclosure(
             "settings-api-keys",
             "API keys",
-            "Provider keys stored on the host",
+            api_keys_subtitle,
             None,
             api_keys_enabled,
             palette,
@@ -10680,15 +10790,15 @@ impl Mobile {
         let api_keys = if api_keys_enabled {
             api_keys.on_click(cx.listener(|app, _, window, cx| {
                 arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                app.open_provider_keys(window, cx);
+                app.open_provider_keys(None, window, cx);
             }))
         } else {
             api_keys
         };
         let key_transfer = Self::settings_disclosure(
             "settings-key-transfer",
-            "Review key transfer",
-            "Move provider keys to this host",
+            "Send API keys",
+            "Copy keys from this host to another host",
             None,
             connected,
             palette,
@@ -10755,104 +10865,133 @@ impl Mobile {
             app.open_all_hosts_settings(window, cx);
         }));
 
+        let text_size_row = Self::settings_disclosure(
+            "open-text-size",
+            "Text size",
+            self.text_size.label(),
+            None,
+            true,
+            palette,
+            cx,
+        )
+        .on_click(cx.listener(|app, _, window, cx| app.open_text_size(window, cx)));
+        let appearance_row = Self::settings_disclosure(
+            "open-appearance",
+            "Appearance",
+            self.appearance.label(),
+            None,
+            true,
+            palette,
+            cx,
+        )
+        .on_click(cx.listener(|app, _, window, cx| app.open_appearance(window, cx)));
+        let enter_key_row = Self::settings_disclosure(
+            "open-enter-key",
+            "Hardware Enter key",
+            self.enter_key_label(),
+            None,
+            true,
+            palette,
+            cx,
+        )
+        .on_click(cx.listener(|app, _, window, cx| app.open_enter_key(window, cx)));
+        let motion_card =
+            arcade::card(palette).child(self.reduce_motion_setting("settings-reduce-motion", cx));
         let confirm_paste = preferences::confirm_multiline_terminal_paste();
-        let app_card = arcade::card(palette)
-            .child(self.text_size_button(cx).w_full())
-            .child(self.appearance_button(cx).w_full())
-            .child(self.reduce_motion_setting("settings-reduce-motion", cx))
-            .child(self.enter_key_button(cx).w_full())
-            .child(
-                button(
-                    "terminal-multiline-paste-setting",
-                    if confirm_paste {
-                        "Unbracketed multiline paste · Confirm"
-                    } else {
-                        "Unbracketed multiline paste · Paste immediately"
-                    },
-                )
+        let paste_card = Self::settings_switch(
+            "terminal-multiline-paste-setting",
+            "Ask before pasting several lines",
+            "Only when the program in the terminal would run each line as it arrives.",
+            confirm_paste,
+            false,
+            palette,
+            cx.listener(move |app, _: &bool, _, cx| {
+                app.error = preferences::save_confirm_multiline_terminal_paste(!confirm_paste)
+                    .err()
+                    .map(|_| "Could not save the terminal paste setting.".into());
+                cx.notify();
+            }),
+        );
+        let worktree_confirm = preferences::load_confirm_worktree_removal();
+        let worktree_card = Self::settings_switch(
+            "worktree-confirm-setting",
+            "Ask before removing a worktree with local files",
+            "Turn off to remove the folder and the files git does not track in one tap.",
+            worktree_confirm.confirms(),
+            false,
+            palette,
+            cx.listener(move |app, _: &bool, _, cx| {
+                let next = if worktree_confirm.confirms() {
+                    preferences::ConfirmWorktreeRemoval::Immediate
+                } else {
+                    preferences::ConfirmWorktreeRemoval::Confirm
+                };
+                app.error = preferences::save_confirm_worktree_removal(next)
+                    .err()
+                    .map(|_| "Could not save the worktree removal setting.".into());
+                cx.notify();
+            }),
+        );
+        let input_test = cfg!(debug_assertions).then(|| {
+            button("settings-input-test", "Input test")
                 .w_full()
-                .on_click(cx.listener(move |app, _, _, cx| {
-                    app.error = preferences::save_confirm_multiline_terminal_paste(!confirm_paste)
-                        .err()
-                        .map(|_| "Could not save the terminal paste setting.".into());
-                    cx.notify();
-                })),
-            )
-            .child({
-                let confirm = preferences::load_confirm_worktree_removal();
-                button(
-                    "worktree-confirm-setting",
-                    if confirm.confirms() {
-                        "Remove worktree with local files · Ask first"
-                    } else {
-                        "Remove worktree with local files · Remove immediately"
-                    },
-                )
-                .w_full()
-                .on_click(cx.listener(move |app, _, _, cx| {
-                    let next = if confirm.confirms() {
-                        preferences::ConfirmWorktreeRemoval::Immediate
-                    } else {
-                        preferences::ConfirmWorktreeRemoval::Confirm
-                    };
-                    app.error = preferences::save_confirm_worktree_removal(next)
-                        .err()
-                        .map(|_| "Could not save the worktree removal setting.".into());
-                    cx.notify();
-                }))
-            })
-            .when(cfg!(debug_assertions), |card| {
-                card.child(
-                    button("settings-input-test", "Input test")
-                        .w_full()
-                        .on_click(cx.listener(|app, _, window, cx| app.open_probe(window, cx))),
-                )
-            });
+                .on_click(cx.listener(|app, _, window, cx| app.open_probe(window, cx)))
+        });
 
+        let unlock_busy = self.device_protection_request.is_some();
+        let unlock_switch = |protection: device_auth::Protection,
+                             id: &'static str,
+                             label: String,
+                             cx: &mut Context<Self>| {
+            div()
+                .flex()
+                .items_center()
+                .min_h(px(arcade::TOUCH_TARGET))
+                .child(
+                    Switch::new(id)
+                        .label(label)
+                        .checked(protection.required())
+                        .disabled(unlock_busy)
+                        .on_change(cx.listener(move |app, required: &bool, window, cx| {
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                            app.change_device_protection(protection, *required, window, cx);
+                        })),
+                )
+        };
         let security_controls = arcade::card(palette)
+            .child(arcade::eyebrow(palette, Tone::Accent, "DEVICE UNLOCK", cx))
+            .child(unlock_switch(
+                device_auth::Protection::Terminal,
+                "terminal-protection",
+                format!("Require {} for terminal", device_auth::METHOD),
+                cx,
+            ))
+            .child(unlock_switch(
+                device_auth::Protection::KeyTransfer,
+                "key-transfer-protection",
+                format!("Require {} to send API keys", device_auth::METHOD),
+                cx,
+            ))
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .min_h(px(arcade::TOUCH_TARGET))
-                    .child(
-                        Switch::new("terminal-protection")
-                            .label(format!("Require {} for terminal", device_auth::METHOD))
-                            .checked(device_auth::Protection::Terminal.required())
-                            .disabled(self.device_protection_request.is_some())
-                            .on_change(cx.listener(|app, required: &bool, window, cx| {
-                                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                                app.change_device_protection(
-                                    device_auth::Protection::Terminal,
-                                    *required,
-                                    window,
-                                    cx,
-                                );
-                            })),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .min_h(px(arcade::TOUCH_TARGET))
-                    .child(
-                        Switch::new("key-transfer-protection")
-                            .label(format!("Require {} for key transfer", device_auth::METHOD))
-                            .checked(device_auth::Protection::KeyTransfer.required())
-                            .disabled(self.device_protection_request.is_some())
-                            .on_change(cx.listener(|app, required: &bool, window, cx| {
-                                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                                app.change_device_protection(
-                                    device_auth::Protection::KeyTransfer,
-                                    *required,
-                                    window,
-                                    cx,
-                                );
-                            })),
-                    ),
-            )
-            .into_any_element();
+                    .text_xs()
+                    .text_color(rgb(palette.muted))
+                    .child("Asks before opening a terminal or copying keys. It does not lock the rest of the app."),
+            );
+
+        let about_row = Self::settings_disclosure(
+            "settings-about",
+            "About OX Mobile",
+            about::summary(),
+            None,
+            true,
+            palette,
+            cx,
+        )
+        .on_click(cx.listener(|app, _, window, cx| {
+            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+            app.navigate(Screen::About, window, cx);
+        }));
 
         let confirm_removal = self.confirm_host_removal.confirms();
         let next_confirm = if confirm_removal {
@@ -10947,63 +11086,156 @@ impl Mobile {
         // Keep each section a flat child of the scroll container so iOS stays
         // well within the main-thread stack budget while scrolling. Rows are
         // direct children, never nested inside a second card.
-        scroll("host-settings")
-            .child(switch_host)
-            .child(arcade::section_rule(palette, "HOST & FLEET", cx))
-            .child(self.outside_preview_setting(cx))
-            .child(host_details::service::settings_card(self, cx))
-            .child(host_details_row)
-            .child(host_connection_row)
-            .child(running_row)
-            .child(updates_row)
-            .child(paired_devices)
-            .child(worker_links)
-            .child(host_terminal)
-            .child(arcade::section_rule(palette, "ACCOUNTS & MODELS", cx))
-            .child(chatgpt_row)
-            .child(claude_row)
-            .child(antigravity_row)
-            .child(
-                button("refresh-sign-ins", "Refresh")
-                    .w_full()
-                    .accessibility_label("Refresh the host's saved agent accounts")
-                    .on_click(cx.listener(|app, _, window, cx| {
-                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                        app.refresh_sign_in_status(window, cx)
-                    })),
-            )
-            .when_some(account_error, |view, error| {
-                view.child(arcade::banner_dismiss(
+        let mut view = scroll("host-settings")
+            .track_scroll(&self.settings_scroll)
+            .child(switch_host);
+        if connected {
+            view = view
+                .child(arcade::section_rule(palette, "HOST & FLEET", cx))
+                .child(host_details_row)
+                .child(host_connection_row)
+                .child(sessions_row)
+                .child(running_row)
+                .child(updates_row)
+                .child(paired_devices)
+                .child(worker_links)
+                .child(host_terminal)
+                .child(self.outside_preview_setting(cx))
+                .child(host_details::service::settings_card(self, cx))
+                .child(arcade::section_rule(palette, "ACCOUNTS & MODELS", cx))
+                .child(chatgpt_row)
+                .child(claude_row)
+                .child(antigravity_row)
+                .child(
+                    button("refresh-sign-ins", "Refresh")
+                        .w_full()
+                        .accessibility_label("Refresh the host's saved agent accounts")
+                        .on_click(cx.listener(|app, _, window, cx| {
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                            app.refresh_sign_in_status(window, cx)
+                        })),
+                )
+                .when_some(account_error, |view, error| {
+                    view.child(arcade::banner_dismiss(
+                        palette,
+                        Tone::Error,
+                        "ACCOUNT",
+                        error,
+                        "dismiss-account-error",
+                        cx.listener(|app, _, _, cx| {
+                            app.clear_account_error();
+                            cx.notify();
+                        }),
+                        cx,
+                    ))
+                })
+                .child(providers)
+                .child(starred_models)
+                .child(web_search)
+                .child(api_keys)
+                .child(key_transfer);
+        }
+        view = view.child(arcade::section_rule(palette, "WORKSPACE", cx));
+        // The same group holds settings the host owns and settings only this
+        // phone has, so each part says where it applies.
+        if connected {
+            view = view
+                .child(arcade::eyebrow(
                     palette,
-                    Tone::Error,
-                    "ACCOUNT",
-                    error,
-                    "dismiss-account-error",
-                    cx.listener(|app, _, _, cx| {
-                        app.clear_account_error();
-                        cx.notify();
-                    }),
+                    Tone::Muted,
+                    // An address instead of a name would wrap over three lines.
+                    if host_label == self.origin {
+                        "ON THIS HOST".to_owned()
+                    } else {
+                        format!("ON {}", host_label.to_uppercase())
+                    },
                     cx,
                 ))
-            })
-            .child(providers)
-            .child(starred_models)
-            .child(web_search)
-            .child(api_keys)
-            .child(key_transfer)
-            .child(arcade::section_rule(palette, "WORKSPACE", cx))
-            .children(self.new_threads_setting(cx))
-            .child(memory_row)
-            .child(all_hosts_row)
-            .child(app_card)
+                .children(self.new_threads_setting(cx))
+                .child(memory_row)
+                .children(self.host_push_service_controls(cx))
+                .child(arcade::eyebrow(palette, Tone::Muted, "ON THIS PHONE", cx));
+        }
+        view = view
             .children(android_alert_controls)
             .children(notification_controls)
-            .children(self.host_push_service_controls(cx))
-            .child(arcade::section_rule(palette, "ADVANCED", cx))
+            .child(all_hosts_row)
+            .child(text_size_row)
+            .child(appearance_row)
+            .child(motion_card)
+            .child(enter_key_row)
+            .child(paste_card)
+            .child(worktree_card)
             .child(security_controls)
-            .child(advanced)
-            .child(confirm_removal_row)
-            .child(danger_card)
+            .children(input_test)
+            .child(arcade::section_rule(palette, "ADVANCED", cx));
+        if connected {
+            view = view.child(advanced);
+        }
+        view.child(confirm_removal_row)
+            .when(connected, |view| view.child(danger_card))
+            .child(about_row)
+    }
+
+    /// Go to the top the next time Settings draws. Back from one of its rows
+    /// does not call this, so the row that was tapped is still in view.
+    fn reset_settings_scroll(&self) {
+        self.settings_scroll.set_offset(gpui::point(px(0.), px(0.)));
+    }
+
+    #[cfg(all(
+        feature = "paired-terminal-smoke",
+        any(
+            all(target_os = "ios", target_abi = "sim"),
+            all(target_os = "android", debug_assertions)
+        )
+    ))]
+    fn scroll_settings_by(&self, distance: f32, cx: &mut Context<Self>) {
+        let mut offset = self.settings_scroll.offset();
+        offset.y -= px(distance);
+        self.settings_scroll.set_offset(offset);
+        cx.notify();
+    }
+
+    /// Read what the Settings rows summarize, without touching the screens
+    /// behind them: no busy state, no error and no polling.
+    fn refresh_settings_rows(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_sign_in_status(window, cx);
+        host_details::refresh_sessions_summary(self, window, cx);
+        updates::read_quietly(self, window, cx);
+        running::read_quietly(self, window, cx);
+    }
+
+    /// One on/off setting: the switch and what it does.
+    fn settings_switch(
+        id: &'static str,
+        title: &'static str,
+        caption: &'static str,
+        checked: bool,
+        disabled: bool,
+        palette: Palette,
+        on_change: impl Fn(&bool, &mut Window, &mut App) + 'static,
+    ) -> gpui::Div {
+        arcade::card(palette)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .min_h(px(arcade::TOUCH_TARGET))
+                    .child(
+                        Switch::new(id)
+                            .label(title)
+                            .checked(checked)
+                            .disabled(disabled)
+                            .on_change(on_change),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(palette.muted))
+                    .child(caption),
+            )
     }
 
     fn change_device_protection(
@@ -11762,45 +11994,47 @@ impl Mobile {
         let sending = self.key_transfer.sending;
         let stale = self.key_transfer.stale;
         let blocked = self.key_transfer.blocked();
-        let mut view =
-            scroll("key-transfer").child(
-                arcade::card(palette)
-                    .child(div().text_sm().text_color(rgb(palette.muted)).child(
-                        "Choose a destination to review which keys are available for transfer.",
-                    ))
-                    .child(
-                        button(
-                            "pair-key-destination",
-                            if self.key_transfer.pairing_destination {
-                                "Pairing destination…"
-                            } else {
-                                "Pair from clipboard"
-                            },
-                        )
-                        .w_full()
-                        .disabled(blocked)
-                        .on_click(cx.listener(|app, _, window, cx| {
-                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                            app.pair_key_destination(window, cx);
-                        })),
+        let mut view = scroll("key-transfer").child(
+            arcade::card(palette)
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(palette.muted))
+                        .child("Choose the host to send keys to, then pick the keys."),
+                )
+                .child(
+                    button(
+                        "pair-key-destination",
+                        if self.key_transfer.pairing_destination {
+                            "Pairing destination…"
+                        } else {
+                            "Pair from clipboard"
+                        },
                     )
-                    .child(
-                        button(
-                            "refresh-key-destinations",
-                            if busy && self.key_transfer.selected.is_none() {
-                                "Refreshing…"
-                            } else {
-                                "Refresh destinations"
-                            },
-                        )
-                        .w_full()
-                        .disabled(blocked)
-                        .on_click(cx.listener(|app, _, window, cx| {
-                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                            app.refresh_key_destinations(window, cx);
-                        })),
-                    ),
-            );
+                    .w_full()
+                    .disabled(blocked)
+                    .on_click(cx.listener(|app, _, window, cx| {
+                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                        app.pair_key_destination(window, cx);
+                    })),
+                )
+                .child(
+                    button(
+                        "refresh-key-destinations",
+                        if busy && self.key_transfer.selected.is_none() {
+                            "Refreshing…"
+                        } else {
+                            "Refresh destinations"
+                        },
+                    )
+                    .w_full()
+                    .disabled(blocked)
+                    .on_click(cx.listener(|app, _, window, cx| {
+                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                        app.refresh_key_destinations(window, cx);
+                    })),
+                ),
+        );
 
         if let Some(error) = &self.key_transfer.pair_error {
             view = view.child(arcade::banner_dismiss(

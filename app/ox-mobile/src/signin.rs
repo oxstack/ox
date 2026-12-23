@@ -1,8 +1,8 @@
-use super::{Mobile, button, scroll};
+use super::{Mobile, Screen, button, scroll};
 use crate::{
     arcade::{self, Palette, Tone},
     keyboard_on_tap, remote,
-    signin_policy::SignInRuntime,
+    signin_policy::{Outcome, Reattach, SignInResult, SignInRuntime},
     turn_review,
 };
 #[cfg(target_os = "android")]
@@ -17,10 +17,10 @@ use gpui_component::{
     input::{Input, InputEvent, InputState},
 };
 use ox_host_web::{
-    client::Operator,
-    terminal_protocol::{Event, codex_device_code},
+    client::{Operator, PairedClient},
+    terminal_protocol::{Event, OpenTerminal, codex_device_code},
 };
-use std::{io, path::PathBuf, sync::Arc};
+use std::{cell::Cell, io, path::PathBuf, rc::Rc, sync::Arc, time::Instant};
 
 /// The host's saved agent accounts, read from the `ReadRows` snapshot.
 #[derive(Default)]
@@ -42,9 +42,23 @@ pub(super) struct TerminalAccess {
 /// value only mirrors the frames it sends: the screen text, the sign-in page
 /// and a pasted code stay in memory while the process runs and are discarded
 /// when it exits. Nothing here is written to disk or to a log.
+///
+/// The provider's page opens in another app, and the phone may suspend OX
+/// there. The host keeps the process for a while, so a lost connection leaves
+/// this value as it is and attaches to the same process again.
 pub(super) struct SubscriptionLogin {
     runtime: SignInRuntime,
     phase: LoginPhase,
+    client: PairedClient,
+    /// The host's ID for this sign-in. An older host sends none and ends the
+    /// process with the connection.
+    kept: Option<String>,
+    /// Set while the connection to a kept sign-in is lost.
+    reattach: Option<Reattach>,
+    /// Set when the person leaves before the opening connection is ready.
+    abandoned: Rc<Cell<bool>>,
+    result: Option<SignInResult>,
+    exit: Option<i32>,
     operator: Option<Arc<Operator>>,
     review: Option<(String, PathBuf)>,
     screen: String,
@@ -52,7 +66,6 @@ pub(super) struct SubscriptionLogin {
     device_code: Option<String>,
     code: Option<Entity<InputState>>,
     code_error: Option<String>,
-    summary: Option<String>,
     // The tasks and the input subscription are held only so dropping this
     // value cancels them.
     _code_events: Option<Subscription>,
@@ -67,15 +80,28 @@ enum LoginPhase {
     Review,
     Starting,
     Running,
-    Finished,
-    Failed,
+    Reconnecting,
+    /// The command succeeded and the host is reading the account it saved.
+    Checking,
+    Ended,
 }
 
 impl SubscriptionLogin {
-    fn opening(runtime: SignInRuntime, window: &mut Window, cx: &mut Context<Mobile>) -> Self {
+    fn opening(
+        runtime: SignInRuntime,
+        client: PairedClient,
+        window: &mut Window,
+        cx: &mut Context<Mobile>,
+    ) -> Self {
         let mut login = Self {
             runtime,
             phase: LoginPhase::Opening,
+            client,
+            kept: None,
+            reattach: None,
+            abandoned: Rc::default(),
+            result: None,
+            exit: None,
             operator: None,
             review: None,
             screen: String::new(),
@@ -83,7 +109,6 @@ impl SubscriptionLogin {
             device_code: None,
             code: None,
             code_error: None,
-            summary: None,
             _code_events: None,
             _opening: None,
             _events: None,
@@ -130,6 +155,25 @@ impl SubscriptionLogin {
         }
     }
 
+    fn fail(&mut self, title: String, window: &mut Window, cx: &mut Context<Mobile>) {
+        self.end(
+            SignInResult {
+                outcome: Outcome::Failed,
+                title,
+                detail: None,
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn end(&mut self, result: SignInResult, window: &mut Window, cx: &mut Context<Mobile>) {
+        self.forget_output(window, cx);
+        self.phase = LoginPhase::Ended;
+        self.kept = None;
+        self.result = Some(result);
+    }
+
     /// Keep the first official page the terminal showed. Later frames may
     /// scroll it away, and the host may hand over the complete line before
     /// terminal wrapping split it on screen. Antigravity accepts only that
@@ -165,10 +209,12 @@ impl Mobile {
         let task = cx.background_spawn(async move { remote::sign_in_status(client) });
         self.status = Some(cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
-            let _ = this.update_in(cx, |app, _, cx| {
+            let _ = this.update_in(cx, |app, window, cx| {
+                app.status = None;
                 app.account.loaded = true;
                 match result {
                     Ok(status) => {
+                        app.settings_ui.facts.update(status.facts);
                         app.account.value = status.account;
                         app.account.claude = status.claude;
                         app.web_search_enabled = status.web_search_enabled;
@@ -180,6 +226,7 @@ impl Mobile {
                     }
                     Err(error) => app.account.error = Some(error.to_string()),
                 }
+                app.login_account_read(window, cx);
                 cx.notify();
             });
         }));
@@ -194,7 +241,8 @@ impl Mobile {
         let task = cx.background_spawn(async move { remote::saved_accounts(client) });
         self.status = Some(cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
-            let _ = this.update_in(cx, |app, _, cx| {
+            let _ = this.update_in(cx, |app, window, cx| {
+                app.status = None;
                 app.account.loaded = true;
                 match result {
                     Ok(accounts) => {
@@ -205,6 +253,7 @@ impl Mobile {
                     }
                     Err(error) => app.account.error = Some(error.to_string()),
                 }
+                app.login_account_read(window, cx);
                 cx.notify();
             });
         }));
@@ -231,10 +280,18 @@ impl Mobile {
         };
         self.error = None;
         let request = runtime.request();
+        let mut login = SubscriptionLogin::opening(runtime, client.clone(), window, cx);
+        let abandoned = login.abandoned.clone();
         let task = cx.background_spawn(async move { remote::login(client, request) });
-        let mut login = SubscriptionLogin::opening(runtime, window, cx);
         login._opening = Some(cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
+            if abandoned.get() {
+                if let Ok(operator) = result {
+                    cx.background_spawn(async move { remote::abandon_login(&operator) })
+                        .await;
+                }
+                return;
+            }
             let _ = this.update_in(cx, |app, window, cx| app.login_opened(result, window, cx));
         }));
         self.login = Some(login);
@@ -251,9 +308,7 @@ impl Mobile {
             Ok(operator) => Arc::new(operator),
             Err(error) => {
                 if let Some(login) = self.login.as_mut() {
-                    login.forget_output(window, cx);
-                    login.phase = LoginPhase::Failed;
-                    login.summary = Some(error.to_string());
+                    login.fail(error.to_string(), window, cx);
                 }
                 cx.notify();
                 return;
@@ -262,7 +317,9 @@ impl Mobile {
         let Some(login) = self.login.as_mut() else {
             return;
         };
-        login.phase = LoginPhase::WaitingForReview;
+        if login.phase == LoginPhase::Opening {
+            login.phase = LoginPhase::WaitingForReview;
+        }
         login.operator = Some(operator.clone());
         let events = cx.spawn_in(window, async move |this, cx| {
             while let Some(event) = operator.next().await {
@@ -286,93 +343,183 @@ impl Mobile {
     }
 
     fn login_event(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
-        let ended = {
-            let Some(login) = self.login.as_mut() else {
-                return;
-            };
-            match event {
-                Event::Review { review, cwd, .. } => {
-                    login.review = Some((review, cwd));
-                    login.phase = LoginPhase::Review;
-                    false
-                }
-                Event::Running { running: true } => {
-                    if matches!(
-                        login.phase,
-                        LoginPhase::WaitingForReview | LoginPhase::Review | LoginPhase::Starting
-                    ) {
-                        login.phase = LoginPhase::Running;
-                    }
-                    false
-                }
-                Event::Running { running: false } => false,
-                Event::Viewport(viewport) => {
-                    // The host's output stays in this view only. The app opens
-                    // just the official page these parsers accept, never a URL
-                    // it guesses at. Antigravity has no screen fallback and its
-                    // raw screen is dropped because it may echo a pasted code.
-                    let screen = viewport.grid.contents();
-                    login.capture_url(viewport.login_url.as_deref(), &screen);
-                    if login.runtime == SignInRuntime::ChatGpt
-                        && login.sign_in_url.is_some()
-                        && let Some(code) = codex_device_code(&screen)
-                    {
-                        login.device_code = Some(code.to_owned());
-                    }
-                    if login.runtime.shows_terminal_output() {
-                        login.screen = screen;
-                    }
-                    false
-                }
-                Event::Error { error } => {
-                    login.forget_output(window, cx);
-                    login.phase = LoginPhase::Failed;
-                    login.summary = Some(error);
-                    true
-                }
-                Event::Exit { exit } => {
-                    login.forget_output(window, cx);
-                    login.phase = LoginPhase::Finished;
-                    login.summary = Some(match exit {
-                        Some(code) => {
-                            format!("The host's sign-in terminal exited with status {code}.")
-                        }
-                        None => "The host's sign-in terminal exited.".to_owned(),
-                    });
-                    true
-                }
-                Event::Session { .. }
-                | Event::Sessions { .. }
-                | Event::Closed { .. }
-                | Event::Notice { .. }
-                | Event::Unknown(_) => false,
-            }
+        let Some(login) = self.login.as_mut() else {
+            return;
         };
+        let mut ended = false;
+        match event {
+            Event::Review { review, cwd, .. } => {
+                login.review = Some((review, cwd));
+                login.phase = LoginPhase::Review;
+            }
+            Event::Running { running: true } => {
+                if matches!(
+                    login.phase,
+                    LoginPhase::WaitingForReview
+                        | LoginPhase::Review
+                        | LoginPhase::Starting
+                        | LoginPhase::Reconnecting
+                ) {
+                    login.phase = LoginPhase::Running;
+                    login.reattach = None;
+                }
+            }
+            Event::Login { login: id } => login.kept = Some(id),
+            Event::Viewport(viewport) => {
+                // The host's output stays in this view only. The app opens
+                // just the official page these parsers accept, never a URL
+                // it guesses at. Antigravity has no screen fallback and its
+                // raw screen is dropped because it may echo a pasted code.
+                let screen = viewport.grid.contents();
+                login.capture_url(viewport.login_url.as_deref(), &screen);
+                if login.runtime == SignInRuntime::ChatGpt
+                    && login.sign_in_url.is_some()
+                    && let Some(code) = codex_device_code(&screen)
+                {
+                    login.device_code = Some(code.to_owned());
+                }
+                if login.runtime.shows_terminal_output() {
+                    login.screen = screen;
+                }
+            }
+            Event::Error { error } => {
+                // The host restarted or let the sign-in go while the phone was
+                // away. Its reason speaks of a terminal nobody opened here.
+                let error = if login.phase == LoginPhase::Reconnecting {
+                    "The host no longer has this sign-in. Start it again.".to_owned()
+                } else {
+                    error
+                };
+                login.fail(error, window, cx);
+                ended = true;
+            }
+            Event::Exit { exit } => {
+                login.forget_output(window, cx);
+                login.kept = None;
+                login.exit = exit;
+                login.phase = LoginPhase::Checking;
+                ended = true;
+            }
+            Event::Running { running: false }
+            | Event::Session { .. }
+            | Event::Sessions { .. }
+            | Event::Closed { .. }
+            | Event::Notice { .. }
+            | Event::Unknown(_) => {}
+        }
         if ended {
             self.refresh_accounts(window, cx);
         }
         cx.notify();
     }
 
-    fn login_disconnected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let ended = {
-            let Some(login) = self.login.as_mut() else {
-                return;
-            };
-            if matches!(login.phase, LoginPhase::Finished | LoginPhase::Failed) {
-                false
-            } else {
-                login.forget_output(window, cx);
-                login.phase = LoginPhase::Failed;
-                login.summary =
-                    Some("The host closed the sign-in terminal before it exited.".to_owned());
-                true
-            }
+    /// The account the host reports once the command has ended decides what
+    /// the sign-in achieved.
+    fn login_account_read(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let host = self.home_host_name();
+        let account = &self.account;
+        let Some(login) = self
+            .login
+            .as_mut()
+            .filter(|login| login.phase == LoginPhase::Checking)
+        else {
+            return;
         };
-        if ended {
+        let signed_in = match login.runtime {
+            _ if account.error.is_some() => None,
+            SignInRuntime::ChatGpt => Some(account.value.is_some()),
+            SignInRuntime::Claude => Some(account.claude),
+            SignInRuntime::Antigravity => None,
+        };
+        let result = login.runtime.result(login.exit, signed_in, &host);
+        login.end(result, window, cx);
+    }
+
+    /// The connection ended before the command did. A host that keeps the
+    /// sign-in still has the process, its page and its code prompt.
+    fn login_disconnected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(login) = self.login.as_mut() else {
+            return;
+        };
+        if matches!(login.phase, LoginPhase::Checking | LoginPhase::Ended) {
+            return;
+        }
+        login.operator = None;
+        if login.kept.is_some() {
+            login.phase = LoginPhase::Reconnecting;
+            login
+                .reattach
+                .get_or_insert_with(|| Reattach::lost(Instant::now()));
+            self.attach_login(window, cx);
+        } else {
+            login.fail(
+                "The sign-in stopped when OX lost its connection to the host. This can happen while the browser is open. Updating the host lets it wait for you."
+                    .to_owned(),
+                window,
+                cx,
+            );
             self.refresh_accounts(window, cx);
         }
         cx.notify();
+    }
+
+    /// Try a lost sign-in again at once, now that the app is in front.
+    pub(super) fn reconnect_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(reattach) = self
+            .login
+            .as_mut()
+            .filter(|login| login.operator.is_none())
+            .and_then(|login| login.reattach.as_mut())
+        {
+            reattach.retry_now();
+            self.attach_login(window, cx);
+        }
+    }
+
+    /// Attach to the kept sign-in again.
+    fn attach_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(login) = self
+            .login
+            .as_mut()
+            .filter(|login| login.phase == LoginPhase::Reconnecting && login.operator.is_none())
+        else {
+            return;
+        };
+        let Some(session) = login.kept.clone() else {
+            return;
+        };
+        let client = login.client.clone();
+        login._opening = Some(cx.spawn_in(window, async move |this, cx| {
+            // The count stays with the sign-in: a connection that opens and
+            // drops again continues it instead of starting over.
+            while let Ok(Some(delay)) = this.update(cx, |app, _| {
+                app.login.as_mut()?.reattach.as_mut()?.next(Instant::now())
+            }) {
+                cx.background_executor().timer(delay).await;
+                let (client, session) = (client.clone(), session.clone());
+                let attached = cx
+                    .background_spawn(async move {
+                        remote::login(client, OpenTerminal::Attach { session })
+                    })
+                    .await;
+                if attached.is_ok() {
+                    let _ = this
+                        .update_in(cx, |app, window, cx| app.login_opened(attached, window, cx));
+                    return;
+                }
+            }
+            let _ = this.update_in(cx, |app, window, cx| {
+                if let Some(login) = app.login.as_mut() {
+                    login.fail(
+                        "The host could not be reached in time, so it ended the sign-in."
+                            .to_owned(),
+                        window,
+                        cx,
+                    );
+                }
+                cx.notify();
+            });
+        }));
     }
 
     fn run_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -384,20 +531,35 @@ impl Mobile {
         };
         match operator.run() {
             Ok(()) => login.phase = LoginPhase::Starting,
-            Err(error) => {
-                login.forget_output(window, cx);
-                login.phase = LoginPhase::Failed;
-                login.summary = Some(error.to_string());
-            }
+            Err(error) => login.fail(error.to_string(), window, cx),
         }
         cx.notify();
     }
 
     pub(super) fn cancel_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(login) = self.login.as_mut() {
+        if let Some(mut login) = self.login.take() {
+            let operator = login.operator.take();
             login.forget_output(window, cx);
+            // The host would keep the process for this phone. Nobody returns
+            // to a sign-in that was left, so end it now; the host does the same
+            // later if this does not arrive.
+            if let Some(kept) = login.kept.take() {
+                let client = login.client.clone();
+                cx.background_spawn(async move {
+                    let _ = remote::end_login(client, kept);
+                })
+                .detach();
+            } else if let Some(operator) = operator {
+                // The host has not named the sign-in yet, and may be starting it.
+                cx.background_spawn(async move { remote::abandon_login(&operator) })
+                    .detach();
+            } else if login.phase == LoginPhase::Opening
+                && let Some(opening) = login._opening.take()
+            {
+                login.abandoned.set(true);
+                opening.detach();
+            }
         }
-        self.login = None;
         cx.notify();
     }
 
@@ -732,8 +894,32 @@ impl Mobile {
                     }
                 },
             ),
-            LoginPhase::Finished => (Tone::Success, "DONE", "The sign-in terminal has ended."),
-            LoginPhase::Failed => (Tone::Error, "ENDED", "The sign-in terminal has ended."),
+            LoginPhase::Reconnecting => (
+                Tone::Warning,
+                "RECONNECTING",
+                "The sign-in is still open on the host. Reconnecting…",
+            ),
+            LoginPhase::Checking => (
+                Tone::Accent,
+                "CHECKING",
+                "Checking the account on the host…",
+            ),
+            LoginPhase::Ended => match &login.result {
+                Some(result) => (
+                    match result.outcome {
+                        Outcome::SignedIn => Tone::Success,
+                        Outcome::Unconfirmed => Tone::Accent,
+                        Outcome::Failed => Tone::Error,
+                    },
+                    match result.outcome {
+                        Outcome::SignedIn => "SIGNED IN",
+                        Outcome::Unconfirmed => "FINISHED",
+                        Outcome::Failed => "NOT SIGNED IN",
+                    },
+                    result.title.as_str(),
+                ),
+                None => (Tone::Error, "ENDED", "The sign-in has ended."),
+            },
         };
         let mut card = arcade::card(palette)
             .child(
@@ -750,7 +936,7 @@ impl Mobile {
                 div()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(rgb(palette.fg))
-                    .child(state),
+                    .child(state.to_owned()),
             );
         if let Some((command, cwd)) = &login.review {
             card = card.child(
@@ -842,7 +1028,7 @@ impl Mobile {
                 .child(terminal_output("claude-terminal", screen, palette, cx));
         }
         let asks_for_code = login.runtime.asks_for_code()
-            && login.phase == LoginPhase::Running
+            && matches!(login.phase, LoginPhase::Running | LoginPhase::Reconnecting)
             && login.code.is_some();
         if let Some(url) = &login.sign_in_url {
             let target = url.clone();
@@ -863,7 +1049,8 @@ impl Mobile {
         }
         if asks_for_code && let Some(input) = &login.code {
             let value = input.read(cx).value();
-            let ready = login.runtime.auth_code(&value).is_some();
+            let ready =
+                login.phase == LoginPhase::Running && login.runtime.auth_code(&value).is_some();
             let (label, send_id) = match login.runtime {
                 SignInRuntime::Antigravity => {
                     ("Paste the code Google shows.", "send-antigravity-code")
@@ -904,15 +1091,14 @@ impl Mobile {
                 ));
             }
         }
-        if let Some(summary) = &login.summary {
-            card = card.child(
-                div()
-                    .text_sm()
-                    .text_color(rgb(palette.muted))
-                    .child(summary.clone()),
-            );
+        if let Some(detail) = login
+            .result
+            .as_ref()
+            .and_then(|result| result.detail.clone())
+        {
+            card = card.child(div().text_sm().text_color(rgb(palette.muted)).child(detail));
         }
-        if matches!(login.phase, LoginPhase::Finished | LoginPhase::Failed) {
+        if let Some(result) = &login.result {
             let (retry_id, close_id) = match runtime {
                 SignInRuntime::ChatGpt => ("retry-chatgpt-login", "close-chatgpt-login"),
                 SignInRuntime::Claude => ("retry-claude-login", "close-claude-login"),
@@ -920,27 +1106,36 @@ impl Mobile {
                     ("retry-antigravity-login", "close-antigravity-login")
                 }
             };
+            let failed = result.outcome == Outcome::Failed;
+            let retry = button(retry_id, if failed { "Try again" } else { "Sign in again" })
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    arcade::haptics::trigger(arcade::haptics::Haptic::Medium);
+                    app.cancel_login(window, cx);
+                    app.open_login(runtime, window, cx);
+                }));
+            let close = button(close_id, if failed { "Close" } else { "Done" }).on_click(
+                cx.listener(move |app, _, window, cx| {
+                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                    if failed {
+                        app.cancel_login(window, cx);
+                    } else {
+                        app.navigate(Screen::Settings, window, cx);
+                    }
+                }),
+            );
+            let (primary, secondary) = if failed {
+                (retry, close)
+            } else {
+                (close, retry)
+            };
             card = card.child(
                 div()
                     .flex()
                     .flex_wrap()
                     .items_center()
                     .gap_2()
-                    .child(
-                        arcade::primary_keycap(button(retry_id, "Sign in again"), palette)
-                            .flex_1()
-                            .on_click(cx.listener(move |app, _, window, cx| {
-                                arcade::haptics::trigger(arcade::haptics::Haptic::Medium);
-                                app.cancel_login(window, cx);
-                                app.open_login(runtime, window, cx);
-                            })),
-                    )
-                    .child(button(close_id, "Close").on_click(cx.listener(
-                        |app, _, window, cx| {
-                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                            app.cancel_login(window, cx);
-                        },
-                    ))),
+                    .child(arcade::primary_keycap(primary, palette).flex_1())
+                    .child(secondary),
             );
         }
         view.child(card)

@@ -372,6 +372,9 @@ you call it done.
   limit of 60, so it is not a limit to rely on.
 - **Keep simctl captures within the check's deadline.** In #688 two 45 s screenshots outlasted a 60 s pixel check while the final diagnostic showed the correct preview.
 - **Choose the iOS simulator across all installed runtimes.** Xcode can list a Duo-only image last. Its shorter display left Home's final alignment row offscreen (#690).
+- **On Android, do not call Java while GPUI draws.** It draws on a stack
+  segment from the heap and every JNI call there throws, so #731's About
+  screen said the version was unknown. Read before drawing or on a thread.
 - **OX Mobile on Android draws with the fonts gpui-mobile loads** (Roboto,
   Noto Sans, Droid Sans) and the terminal fonts. None has `⇤`, `↵` or `⌫`,
   which iOS draws from its own fallback fonts. Use ASCII or a pixel glyph.

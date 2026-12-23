@@ -3,6 +3,8 @@
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod arcade;
 
+#[cfg(any(target_os = "ios", target_os = "android"))]
+mod about;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod all_hosts;
 
@@ -124,6 +126,10 @@ mod remote;
 mod rotation;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod route_picker;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod routine_drafts;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod routine_times;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod routine_tools;
 #[cfg(any(target_os = "ios", target_os = "android"))]

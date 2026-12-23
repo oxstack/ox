@@ -56,6 +56,7 @@ pub(crate) struct Details {
     generation: u64,
     request: Option<Task<()>>,
     confirm_terminal: Option<bool>,
+    confirm_generation: u64,
     confirm_terminal_busy: bool,
     confirm_terminal_error: Option<String>,
     confirm_terminal_request: Option<Task<()>>,
@@ -80,6 +81,7 @@ impl Details {
             generation: 0,
             request: None,
             confirm_terminal: None,
+            confirm_generation: 0,
             confirm_terminal_busy: false,
             confirm_terminal_error: None,
             confirm_terminal_request: None,
@@ -104,12 +106,30 @@ impl Details {
 
     /// Stop waiting for a reply. The next read starts from the host again.
     pub(crate) fn cancel(&mut self) {
-        self.policy.cancel();
         self.request = None;
         self.pending = None;
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    /// Leave Agents & sessions. The host's last values stay for its row on
+    /// Settings; a late reply is dropped.
+    pub(crate) fn leave_sessions(&mut self) {
+        self.policy.leave();
         self.confirm_terminal_request = None;
         self.confirm_terminal_busy = false;
-        self.generation = self.generation.wrapping_add(1);
+        self.confirm_terminal_error = None;
+        self.confirm_generation = self.confirm_generation.wrapping_add(1);
+    }
+
+    /// How new sessions start and when idle ones end, for the Settings row.
+    pub(crate) fn sessions_summary(&self) -> String {
+        self.policy.summary().unwrap_or_else(|| {
+            if self.policy.reading() {
+                "…".to_owned()
+            } else {
+                "How agents start, ask and end".to_owned()
+            }
+        })
     }
 
     /// Stop waiting for a background-host reply when leaving Settings and Host details,
@@ -121,6 +141,8 @@ impl Details {
     /// Forget everything shown for the previous host, including its draft.
     pub(crate) fn reset(&mut self, window: &mut Window, cx: &mut Context<Mobile>) {
         self.cancel();
+        self.leave_sessions();
+        self.policy.reset();
         self.service.reset();
         self.before = None;
         self.loaded = false;
@@ -128,7 +150,6 @@ impl Details {
         self.save_error = None;
         self.notice = None;
         self.confirm_terminal = None;
-        self.confirm_terminal_error = None;
         self.fill(&HostProfile::default(), window, cx);
     }
 
@@ -196,14 +217,14 @@ fn sync_confirm_terminal(
     app.details.confirm_terminal_busy = true;
     app.details.confirm_terminal_error = None;
     let origin = app.origin.clone();
-    let generation = app.details.generation;
+    let generation = app.details.confirm_generation;
     let task = cx.background_spawn(async move {
         client::runtime()?.block_on(confirm_terminal_request(client, enabled))
     });
     app.details.confirm_terminal_request = Some(cx.spawn_in(window, async move |view, cx| {
         let result = task.await;
         let _ = view.update_in(cx, |app, _, cx| {
-            if app.origin != origin || app.details.generation != generation {
+            if app.origin != origin || app.details.confirm_generation != generation {
                 return;
             }
             app.details.confirm_terminal_busy = false;
@@ -217,14 +238,26 @@ fn sync_confirm_terminal(
     cx.notify();
 }
 
-pub(crate) fn refresh(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mobile>) {
-    if app.details.policy.needs_initial_read() {
-        policy::read(app, window, cx);
-    }
-    if app.details.service.needs_initial_read() {
-        service::read(app, window, cx);
-    }
+/// Read how new sessions start for the Settings row, keeping the values shown.
+pub(crate) fn refresh_sessions_summary(
+    app: &mut Mobile,
+    window: &mut Window,
+    cx: &mut Context<Mobile>,
+) {
+    policy::read(app, window, cx);
+}
+
+/// Read everything Agents & sessions shows.
+pub(crate) fn refresh_sessions(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mobile>) {
+    policy::read(app, window, cx);
     sync_confirm_terminal(app, None, window, cx);
+}
+
+pub(crate) fn sessions_screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement {
+    policy::screen(app, cx)
+}
+
+pub(crate) fn refresh(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mobile>) {
     let Some(client) = app.client.clone().filter(|_| app.details.pending.is_none()) else {
         return;
     };
@@ -440,12 +473,9 @@ pub(crate) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
                         }),
                 )
         })
-        .child(service::controls(app, cx))
-        .child(confirm_terminal_controls(app, cx))
-        .child(policy::controls(app, cx))
 }
 
-fn confirm_terminal_controls(app: &Mobile, cx: &mut Context<Mobile>) -> gpui::Div {
+fn confirm_terminal_card(app: &Mobile, cx: &mut Context<Mobile>) -> gpui::Div {
     let palette = Palette::get(cx);
     let busy = app.details.confirm_terminal_busy;
     let checked = app.details.confirm_terminal.unwrap_or(false);
@@ -481,12 +511,7 @@ fn confirm_terminal_controls(app: &Mobile, cx: &mut Context<Mobile>) -> gpui::Di
             cx,
         ));
     }
-    div()
-        .flex()
-        .flex_col()
-        .gap_2()
-        .child(section("Remote terminals", cx))
-        .child(card)
+    card
 }
 
 fn section(title: &'static str, cx: &mut Context<Mobile>) -> gpui::Div {
