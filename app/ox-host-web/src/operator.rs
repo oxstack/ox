@@ -1216,6 +1216,17 @@ mod tests {
 
     type Socket = (flume::Sender<Input>, flume::Receiver<Event>);
 
+    #[test]
+    fn clients_offer_corrections_exactly_where_the_host_takes_them() {
+        for runtime in ox_desk_core::runtime::Runtime::ALL {
+            assert_eq!(
+                correctable(runtime).is_some(),
+                crate::terminal_protocol::corrects_words(runtime),
+                "{runtime:?}"
+            );
+        }
+    }
+
     fn signed_grant(app: &App, request: &str) -> Grant {
         use crate::{admin, state::Purpose};
         use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};

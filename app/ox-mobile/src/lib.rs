@@ -165,6 +165,9 @@ mod terminal_commit;
 #[path = "../../common/terminal_view.rs"]
 mod terminal_grid_view;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
+#[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
+mod terminal_spelling;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
 mod terminal_touch;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod transcript_find;

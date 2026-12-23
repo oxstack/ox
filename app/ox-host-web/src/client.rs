@@ -2085,6 +2085,8 @@ where
                             operator::ViewportAction::Show(viewport) => {
                                 Event::Viewport(crate::terminal_protocol::Viewport {
                                     scrolled_back,
+                                    replaces_text: replaces_text
+                                        .load(std::sync::atomic::Ordering::Relaxed),
                                     ..viewport
                                 })
                             }
@@ -2249,10 +2251,11 @@ mod live_end_tests {
         }
     }
 
-    /// Where each viewport says it is, from a host that answers with
-    /// `features` and then scrolls away from the live end.
-    async fn positions(features: &[&str], scrolls: bool) -> Vec<Option<bool>> {
-        use crate::terminal_protocol::{MIN_COLS, MIN_ROWS, Viewport, WireViewport};
+    /// Where each viewport says it is, and whether the host replaces text, from
+    /// a host that answers with `features` and then scrolls away from the live
+    /// end.
+    async fn positions(features: &[&str], scrolls: bool) -> Vec<(Option<bool>, bool)> {
+        use crate::terminal_protocol::{MIN_COLS, MIN_ROWS, WireViewport};
         use ox_terminal_grid::{Cell, Grid, Row, ViewportUpdate};
 
         let (client, host) = tokio::io::duplex(1 << 16);
@@ -2294,10 +2297,8 @@ mod live_end_tests {
         }
         let mut positions = Vec::new();
         while positions.len() < 2 {
-            if let Event::Viewport(Viewport { scrolled_back, .. }) =
-                events.recv_async().await.unwrap()
-            {
-                positions.push(scrolled_back);
+            if let Event::Viewport(viewport) = events.recv_async().await.unwrap() {
+                positions.push((viewport.scrolled_back, viewport.replaces_text));
             }
         }
         positions
@@ -2306,8 +2307,9 @@ mod live_end_tests {
     #[tokio::test]
     async fn a_viewport_says_where_it_is_when_the_host_does() {
         let new = positions(&["scroll-to-bottom"], true).await;
-        assert_eq!(new, [Some(false), Some(true)]);
-        assert_eq!(positions(&[], false).await, [None, None]);
+        assert_eq!(new, [(Some(false), false), (Some(true), false)]);
+        assert_eq!(positions(&[], false).await, [(None, false); 2]);
+        assert_eq!(positions(&["replace-text"], false).await, [(None, true); 2]);
     }
 }
 

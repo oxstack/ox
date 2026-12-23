@@ -11,16 +11,14 @@ use std::{
     sync::Mutex,
     time::{Duration, Instant},
 };
-use unicode_segmentation::UnicodeSegmentation;
+
+#[path = "../../common/terminal_record.rs"]
+mod record;
+use record::{MAX_TYPED_PASTE, MAX_WORD, Record, Unfit};
 
 /// How long the prompt may take to show the typed word, and then the new one.
 /// The tests start processes on busy machines, so they wait longer.
 const SETTLE: Duration = Duration::from_millis(if cfg!(test) { 3000 } else { 250 });
-/// The longest word or tail a correction may replace, in characters.
-const MAX_WORD: usize = 64;
-const MAX_RECORD: usize = 256;
-/// The longest paste that still counts as typing, in bytes.
-const MAX_TYPED_PASTE: usize = 256;
 /// How many typed characters the screen has to show, without blanks.
 const COMPARED: usize = 16;
 /// How many rows of the prompt are read, counted from the cursor.
@@ -222,56 +220,7 @@ impl Drop for Replace {
     }
 }
 
-/// What was typed since the last point the host was sure of.
-struct Record {
-    text: String,
-    /// `text` begins where the prompt was empty.
-    fresh: bool,
-    /// The prompt began with `/` or `!`. OpenCode does not show the `!`.
-    command: bool,
-}
-
 impl Record {
-    fn new() -> Self {
-        Self {
-            text: String::new(),
-            fresh: true,
-            command: false,
-        }
-    }
-
-    fn forget(&mut self) {
-        self.text.clear();
-        self.fresh = false;
-    }
-
-    fn append(&mut self, text: &str) {
-        self.command |= self.text.is_empty() && text.starts_with(['/', '!']);
-        self.text.push_str(text);
-        if let Some(excess) = self.text.chars().count().checked_sub(MAX_RECORD + 1) {
-            let cut = self.text.char_indices().nth(excess + 1);
-            self.text.drain(..cut.map_or(self.text.len(), |(at, _)| at));
-            self.fresh = false;
-        }
-    }
-
-    fn erase(&mut self, presses: usize) {
-        for _ in 0..presses {
-            let Some((at, last)) = self.text.grapheme_indices(true).next_back() else {
-                return self.forget();
-            };
-            // Programs disagree on how much of a longer cluster one press takes.
-            if last.chars().count() != 1 {
-                return self.forget();
-            }
-            let command = matches!(last, "/" | "!");
-            self.text.truncate(at);
-            if command && self.text.is_empty() {
-                self.command = false;
-            }
-        }
-    }
-
     /// The last characters the screen has to show, without blanks.
     fn compared(&self) -> Vec<char> {
         let mut tail: Vec<_> = (self.text.chars().rev())
@@ -281,25 +230,14 @@ impl Record {
         tail.reverse();
         tail
     }
+}
 
-    /// Whether `old` is the text typed last, and starts with a whole word.
-    fn admits(&self, old: &str) -> Result<(), RefuseReason> {
-        if self.command {
-            return Err(RefuseReason::Command);
-        }
-        let word = old.split(char::is_whitespace).next().unwrap_or_default();
-        let word = word.trim_end_matches(['.', ',', '?', '!']);
-        if !word.contains(char::is_alphabetic)
-            || !(word.chars()).all(|c| c.is_alphabetic() || matches!(c, '\'' | '’'))
-            || !(old.graphemes(true)).all(|cluster| cluster.chars().count() == 1)
-        {
-            return Err(RefuseReason::Word);
-        }
-        let before = self.text.strip_suffix(old).ok_or(RefuseReason::Record)?;
-        match before.chars().next_back() {
-            Some(character) if character.is_whitespace() => Ok(()),
-            None if self.fresh => Ok(()),
-            _ => Err(RefuseReason::Record),
+impl From<Unfit> for RefuseReason {
+    fn from(unfit: Unfit) -> Self {
+        match unfit {
+            Unfit::Command => Self::Command,
+            Unfit::Word => Self::Word,
+            Unfit::Record => Self::Record,
         }
     }
 }
@@ -627,7 +565,7 @@ impl Corrector {
         if self.paused {
             return Err(RefuseReason::Paused);
         }
-        self.record.admits(&replace.old)
+        Ok(self.record.admits(&replace.old)?)
     }
 
     fn prompt(&self, screen: &Mutex<Screen>) -> Option<Prompt> {

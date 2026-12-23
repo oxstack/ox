@@ -47,6 +47,19 @@ static BOOL OXViewContainsFirstResponder(UIView *view) {
     return NO;
 }
 
+static UIView *OXFirstResponder(UIView *view) {
+    if (view.isFirstResponder) {
+        return view;
+    }
+    for (UIView *subview in view.subviews) {
+        UIView *found = OXFirstResponder(subview);
+        if (found) {
+            return found;
+        }
+    }
+    return nil;
+}
+
 static UIView *OXFindView(UIView *view, Class kind) {
     if ([view isKindOfClass:kind]) {
         return view;
@@ -580,6 +593,60 @@ size_t ox_ios_preference_read(const char *key, char *value, size_t capacity) {
 void ox_ios_preference_write(const char *key, const char *value) {
     [[NSUserDefaults standardUserDefaults] setObject:[NSString stringWithUTF8String:value]
                                               forKey:[NSString stringWithUTF8String:key]];
+}
+
+// The spell checker's language for the keyboard in use, or nil when the phone
+// has none for it, as with emoji and dictation.
+static NSString *OXSpellingLanguage(void) {
+    ProbeAppDelegate *app = (ProbeAppDelegate *)UIApplication.sharedApplication.delegate;
+    UIView *input = OXFirstResponder(app.mobileController.viewIfLoaded);
+    NSString *keyboard = input.textInputMode.primaryLanguage;
+    if (keyboard.length == 0) {
+        return nil;
+    }
+    keyboard = [keyboard stringByReplacingOccurrencesOfString:@"-" withString:@"_"];
+    NSString *language = [keyboard componentsSeparatedByString:@"_"].firstObject;
+    NSString *related = nil;
+    for (NSString *available in UITextChecker.availableLanguages) {
+        if ([available caseInsensitiveCompare:keyboard] == NSOrderedSame) {
+            return available;
+        }
+        if (!related && [[available componentsSeparatedByString:@"_"].firstObject
+                            caseInsensitiveCompare:language] == NSOrderedSame) {
+            related = available;
+        }
+    }
+    return related;
+}
+
+// The phone's best fix for one misspelled word, for the Rust client. Writes
+// UTF-8 and returns its length, or 0 when there is nothing to offer.
+size_t ox_ios_spelling_suggestion(const char *word, char *fix, size_t capacity) {
+    NSString *text = [NSString stringWithUTF8String:word];
+    NSString *language = OXSpellingLanguage();
+    if (text.length == 0 || !language) {
+        return 0;
+    }
+    static UITextChecker *checker;
+    if (!checker) {
+        checker = [UITextChecker new];
+    }
+    NSRange whole = NSMakeRange(0, text.length);
+    NSRange found = [checker rangeOfMisspelledWordInString:text
+                                                     range:whole
+                                                startingAt:0
+                                                      wrap:NO
+                                                  language:language];
+    if (!NSEqualRanges(found, whole)) {
+        return 0;
+    }
+    NSString *guess = [checker guessesForWordRange:whole inString:text language:language].firstObject;
+    NSData *data = [guess dataUsingEncoding:NSUTF8StringEncoding];
+    if (data.length == 0 || data.length > capacity) {
+        return 0;
+    }
+    memcpy(fix, data.bytes, data.length);
+    return data.length;
 }
 
 // Phone-local appearance for the Rust client. UIKit draws the safe-area strips

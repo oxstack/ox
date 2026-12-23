@@ -121,6 +121,18 @@ pub struct Viewport {
     /// Whether the grid shows history above the live end. `None` from a host
     /// without [`SCROLL_TO_BOTTOM`], which does not say.
     pub scrolled_back: Option<bool>,
+    /// Whether the host takes [`Input::Replace`].
+    pub replaces_text: bool,
+}
+
+/// The agents whose prompt takes a corrected word on a host with
+/// [`REPLACE_TEXT`].
+pub fn corrects_words(runtime: ox_desk_core::runtime::Runtime) -> bool {
+    use ox_desk_core::runtime::Runtime;
+    match runtime {
+        Runtime::Claude | Runtime::Codex | Runtime::OpenCode => true,
+        Runtime::Antigravity | Runtime::Oxa => false,
+    }
 }
 
 pub fn size_allowed(rows: u16, cols: u16) -> bool {

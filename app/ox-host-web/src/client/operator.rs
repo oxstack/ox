@@ -34,6 +34,7 @@ impl RemoteViewport {
                 echo: frame.echo,
                 login_url: frame.login_url,
                 scrolled_back: None,
+                replaces_text: false,
             })
         } else if self.awaiting_full {
             ViewportAction::Wait

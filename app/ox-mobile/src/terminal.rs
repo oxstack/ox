@@ -3,6 +3,7 @@ use crate::{
     arcade::{self, Palette, Tone},
     remote,
     terminal_commit::{self, Commit},
+    terminal_spelling::{self, Spelling},
     terminal_touch::{self, Kind, Reattach, Scrollback},
 };
 #[cfg(target_os = "android")]
@@ -21,13 +22,13 @@ use gpui_component::{
     button::{Button, ButtonVariants as _},
     input::InputEvent,
 };
-use ox_desk_core::host_protocol::Scope;
+use ox_desk_core::{host_protocol::Scope, runtime::Runtime};
 use ox_host_web::{
     client::{Operator, PairedClient},
     terminal_protocol::{
         CLIPBOARD_ANSWER_TIME, ClientTheme, Event, Grid, Input, MAX_COLS, MAX_ROWS, MIN_COLS,
         MIN_ROWS, OpenTerminal, Pointer, PointerAction, PointerButton, TerminalKey, TerminalNotice,
-        TerminalSession, prompt_text,
+        TerminalSession, TerminalTarget, corrects_words, prompt_text,
     },
 };
 use std::{
@@ -244,6 +245,20 @@ pub(crate) struct Terminal {
     find_enter: Option<Subscription>,
     find_missed: bool,
     copy_feedback: Option<Task<()>>,
+    /// The agent that runs here, when this is an agent's session.
+    runtime: Option<Runtime>,
+    /// The user wants fixes for misspelled words.
+    suggests: bool,
+    /// The host can replace a word in the prompt.
+    replaces_text: bool,
+    spelling: Spelling,
+    spelling_check: Option<Task<()>>,
+    /// Says for a moment that a fix was refused.
+    spelling_refused: Option<Task<()>>,
+    /// The word whose actions are open, after holding its chip.
+    spelling_actions: Option<String>,
+    #[cfg(feature = "paired-terminal-smoke")]
+    fix_place: Rc<Cell<Bounds<Pixels>>>,
     error: Option<String>,
     size: Option<(u16, u16)>,
     scroll_remainder: f32,
@@ -454,6 +469,11 @@ impl Terminal {
             crate::mobile::end_native_editing();
             terminal.set_composing(None);
             terminal.key_repeat = None;
+            terminal.forget_typing();
+            #[cfg(target_os = "android")]
+            if terminal.suggests {
+                terminal_spelling::release();
+            }
             crate::mobile::hide_keyboard_on_blur(window, cx);
             cx.notify();
         });
@@ -508,6 +528,15 @@ impl Terminal {
             find_enter: None,
             find_missed: false,
             copy_feedback: None,
+            runtime: None,
+            suggests: crate::preferences::terminal_spelling(),
+            replaces_text: false,
+            spelling: Spelling::new(crate::preferences::terminal_ignored_words()),
+            spelling_check: None,
+            spelling_refused: None,
+            spelling_actions: None,
+            #[cfg(feature = "paired-terminal-smoke")]
+            fix_place: Rc::default(),
             error: None,
             size: None,
             scroll_remainder: 0.,
@@ -655,6 +684,23 @@ impl Terminal {
         cx.notify();
     }
 
+    /// The chip, the actions open above it, and the chip's centre in pixels.
+    #[cfg(feature = "paired-terminal-smoke")]
+    pub(crate) fn smoke_fix(&self, scale: f32) -> serde_json::Value {
+        let center = self.fix_place.get().center();
+        let chip = self
+            .offers_fixes()
+            .then(|| self.spelling.chip(|| self.screen_text()))
+            .flatten();
+        serde_json::json!({
+            "slot": self.offers_fixes(),
+            "chip": chip.as_ref().map(|chip| chip.label()),
+            "ready": chip.is_some_and(|chip| chip.ready),
+            "refused": self.spelling_refused.is_some(),
+            "at": [(f32::from(center.x) * scale) as i32, (f32::from(center.y) * scale) as i32],
+        })
+    }
+
     #[cfg(feature = "paired-terminal-smoke")]
     pub(crate) fn smoke_outcome(&self) -> Option<Result<(), String>> {
         match self.phase {
@@ -708,6 +754,11 @@ impl Terminal {
             OpenTerminal::Attach { session } => Some(session.clone()),
             _ => None,
         };
+        self.runtime = match &request {
+            OpenTerminal::NativeSession { scope, .. } => Some(scope.route.runtime),
+            _ => None,
+        };
+        self.replaces_text = false;
         self.grid = None;
         self.grid_sequence = 0;
         self.key_panel = false;
@@ -751,6 +802,8 @@ impl Terminal {
         self.closed_by_user = false;
         self.set_composing(None);
         self.key_repeat = None;
+        self.forget_typing();
+        self.spelling.reset();
         self.error = None;
         self.phase = Phase::Connecting;
         self.size = None;
@@ -979,6 +1032,7 @@ impl Terminal {
                 self.scrollback
                     .observe(viewport.scrolled_back, viewport.grid.cursor.is_some());
                 self.grid = Some(viewport.grid);
+                self.replaces_text = viewport.replaces_text;
                 self.flush_insert(false, cx);
                 true
             }
@@ -1012,6 +1066,10 @@ impl Terminal {
                     self.kind = kind;
                     self.compose = crate::preferences::terminal_composes(kind);
                 }
+                self.runtime = match session.target {
+                    TerminalTarget::NativeSession { scope, .. } => Some(scope.route.runtime),
+                    _ => None,
+                };
                 self.session = Some(session.id);
                 self.program_title = session.title;
                 self.directory = Some(session.working_directory.unwrap_or(session.cwd));
@@ -1055,8 +1113,11 @@ impl Terminal {
                     self.scrollback.jump();
                 }
             }
-            // This app does not ask for replacements yet.
-            TerminalNotice::Replaced { .. } => {}
+            TerminalNotice::Replaced { id, outcome } => {
+                if self.spelling.replaced(id, &outcome) {
+                    self.show_refused_fix(cx);
+                }
+            }
             TerminalNotice::Notification { title, body } => {
                 self.notice = Some(if title.is_empty() {
                     body
@@ -1068,7 +1129,74 @@ impl Terminal {
     }
 
     fn operate(&mut self, input: Input) -> bool {
+        self.follow_typing(&input);
         self.send_input(|operator| operator.operate(input))
+    }
+
+    /// Whether this terminal offers fixes for misspelled words.
+    fn offers_fixes(&self) -> bool {
+        self.suggests
+            && self.replaces_text
+            && !self.compose
+            && self.runtime.is_some_and(corrects_words)
+    }
+
+    /// Keep up with what this phone types, only while fixes are offered.
+    fn follow_typing(&mut self, input: &Input) {
+        if self.offers_fixes() {
+            let bracketed = self
+                .grid
+                .as_ref()
+                .is_some_and(|grid| grid.presentation.bracketed_paste);
+            self.spelling.follow(input, bracketed);
+        } else {
+            self.spelling.forget();
+        }
+    }
+
+    fn forget_typing(&mut self) {
+        self.spelling.forget();
+        self.spelling_check = None;
+        self.spelling_actions = None;
+    }
+
+    /// Ask about the word that just ended, after its keys are on their way.
+    fn check_spelling(&mut self, cx: &mut Context<Self>) {
+        let Some(check) = self.spelling.take_check() else {
+            return;
+        };
+        self.spelling_check = Some(cx.spawn(async move |this, cx| {
+            let id = check.id;
+            let fix = terminal_spelling::suggestion(check).await;
+            let _ = this.update(cx, |terminal, cx| {
+                if terminal.spelling.answer(id, fix) {
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    fn tap_fix(&mut self, cx: &mut Context<Self>) {
+        self.spelling_actions = None;
+        if let Some(replace) = self.spelling.tap() {
+            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+            if !self.type_input(replace) {
+                self.spelling.reset();
+            }
+        }
+        cx.notify();
+    }
+
+    fn show_refused_fix(&mut self, cx: &mut Context<Self>) {
+        let timer = cx.background_executor().timer(Duration::from_secs(3));
+        self.spelling_refused = Some(cx.spawn(async move |this, cx| {
+            timer.await;
+            let _ = this.update(cx, |terminal, cx| {
+                terminal.spelling_refused = None;
+                cx.notify();
+            });
+        }));
+        cx.notify();
     }
 
     /// Drops the consent prompt once the host no longer accepts its answer.
@@ -1177,7 +1305,7 @@ impl Terminal {
     fn send_key(&mut self, mut key: TerminalKey) {
         key.control |= self.sticky_control;
         key.alt |= self.sticky_alt;
-        if self.type_input(|operator| operator.key(key)) {
+        if self.type_input(Input::Key { event: key }) {
             self.sticky_control = false;
             self.sticky_alt = false;
         }
@@ -1211,7 +1339,7 @@ impl Terminal {
     }
 
     fn send_paste(&mut self, text: &str, from: PasteFrom) -> bool {
-        if !self.type_input(|operator| operator.paste(text)) {
+        if !self.type_input(Input::Paste { text: text.into() }) {
             return false;
         }
         match from {
@@ -1220,11 +1348,11 @@ impl Terminal {
             PasteFrom::Draft { enter: true } => {
                 // Enter follows the text as its own key, and a held Control or
                 // Alt still waits for the next key the user presses.
-                self.type_input(|operator| {
-                    operator.key(TerminalKey {
+                self.type_input(Input::Key {
+                    event: TerminalKey {
                         name: "enter".into(),
                         ..Default::default()
-                    })
+                    },
                 });
             }
         }
@@ -1273,18 +1401,14 @@ impl Terminal {
         {
             self.send_key(key);
         } else {
-            let runtime = match &self.request {
-                OpenTerminal::NativeSession { scope, .. } => Some(scope.route.runtime),
-                _ => None,
-            };
             let bracketed = self
                 .grid
                 .as_ref()
                 .is_some_and(|grid| grid.presentation.bracketed_paste);
-            for commit in terminal_commit::plan(text, runtime, bracketed) {
+            for commit in terminal_commit::plan(text, self.runtime, bracketed) {
                 let sent = match commit {
                     Commit::Keys(keys) => self.send_keys(keys),
-                    Commit::Paste(text) => self.type_input(|operator| operator.paste(text)),
+                    Commit::Paste(text) => self.type_input(Input::Paste { text: text.into() }),
                     Commit::Return => self.send_keys("\r"),
                 };
                 if !sent {
@@ -1397,6 +1521,14 @@ impl Terminal {
                         .clamp(-(MAX_ROWS as i16), MAX_ROWS as i16);
                     if rows != 0 && operator.scroll(rows).is_ok() {
                         terminal.scroll_remainder -= f32::from(rows);
+                        if terminal
+                            .grid
+                            .as_ref()
+                            .is_some_and(|grid| grid.presentation.mouse_tracking)
+                        {
+                            // The program gets the wheel.
+                            terminal.spelling.forget();
+                        }
                         terminal.scrollback.scroll(rows);
                         terminal.display.clear_selection();
                         cx.notify();
@@ -1479,6 +1611,7 @@ impl Terminal {
             .child(screen)
             .children(actions)
             .children(live)
+            .children(self.fix_actions(palette, cx))
     }
 
     /// How far the grid moves up to keep the prompt above the keyboard.
@@ -1501,6 +1634,10 @@ impl Terminal {
     /// for a program that reads the mouse; otherwise it asks for the keyboard.
     fn tap(&mut self, at: gpui::Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         let opened_link = self.display.take_link_opened();
+        if self.spelling_actions.take().is_some() {
+            cx.notify();
+            return;
+        }
         let selected = self
             .grid
             .as_ref()
@@ -1625,8 +1762,8 @@ impl Terminal {
         }
     }
 
-    /// The way back to the prompt after scrolling up, or word that the
-    /// selection was copied, in the same corner.
+    /// The way back to the prompt after scrolling up, or word of what just
+    /// happened, in the same corner.
     fn live_button(
         &self,
         palette: Palette,
@@ -1639,11 +1776,16 @@ impl Terminal {
             .right(px(8.))
             .flex()
             .occlude();
-        if self.copy_feedback.is_some() && !self.can_copy() {
+        let said = if self.spelling_refused.is_some() {
+            Some("Prompt changed, nothing sent.")
+        } else {
+            (self.copy_feedback.is_some() && !self.can_copy()).then_some("Copied")
+        };
+        if let Some(said) = said {
             return Some(
                 corner.child(
                     div()
-                        .id("terminal-copied")
+                        .id("terminal-feedback")
                         .role(gpui::Role::Status)
                         .px(px(12.))
                         .py(px(8.))
@@ -1652,7 +1794,7 @@ impl Terminal {
                         .border_1()
                         .border_color(rgb(palette.line_strong))
                         .text_sm()
-                        .child("Copied"),
+                        .child(said),
                 ),
             );
         }
@@ -1884,13 +2026,20 @@ impl Terminal {
     }
 
     fn send_keys(&mut self, keys: &str) -> bool {
-        self.type_input(|operator| operator.keys(keys))
+        self.type_input(Input::Keys { text: keys.into() })
     }
 
     /// Send what the user typed or pasted. The host follows it to the live end,
     /// and a selection made before it no longer matters.
-    fn type_input(&mut self, send: impl FnOnce(&Operator) -> io::Result<()>) -> bool {
-        let sent = self.send_input(send);
+    fn type_input(&mut self, input: Input) -> bool {
+        self.follow_typing(&input);
+        self.spelling_actions = None;
+        let sent = self.send_input(|operator| match input {
+            Input::Keys { text } => operator.keys(&text),
+            Input::Key { event } => operator.key(event),
+            Input::Paste { text } => operator.paste(&text),
+            input => operator.operate(input),
+        });
         if sent {
             self.display.clear_selection();
             self.scrollback.reset();
@@ -1907,6 +2056,9 @@ impl Terminal {
             return false;
         };
         self.error = send(operator).err().map(|error| error.to_string());
+        if self.error.is_some() {
+            self.spelling.forget();
+        }
         self.error.is_none()
     }
 
@@ -2209,7 +2361,14 @@ impl Terminal {
         .when(selected, |key| key.border_color(rgb(palette.accent)))
         .when(
             matches!(key.action, Action::Key(key) if key.repeats()),
-            |cap| cap.child(hold_to_repeat(key.action, cx)),
+            |cap| {
+                // Press the key again until the finger lifts.
+                cap.child(on_hold(
+                    move |terminal, cx| terminal.repeat_key(key.action, cx),
+                    |terminal| terminal.key_repeat = None,
+                    cx,
+                ))
+            },
         )
         .accessibility_label(accessible)
         .on_click(cx.listener(move |terminal, _, _, cx| terminal.soft_key(key.action, cx)))
@@ -2285,6 +2444,10 @@ impl Terminal {
                         ))
                     }),
             )
+            // Its place is kept while fixes are on, so that a chip moves no key.
+            .when(self.offers_fixes(), |row| {
+                row.child(self.fix_slot(palette, window, cx))
+            })
             .child(
                 keycap("terminal-compose", palette, cx)
                     .label("Aa")
@@ -2326,6 +2489,181 @@ impl Terminal {
                         terminal.toggle_keyboard(window, cx);
                     })),
             )
+    }
+
+    /// The chip that fixes the word typed last, or undoes that.
+    fn fix_slot(
+        &self,
+        palette: Palette,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        const PADDING: f32 = 6.;
+        let width = terminal_spelling::slot_width(f32::from(window.viewport_size().width));
+        // Two lines have to fit the height of a key, whatever the text size.
+        let font_size = window.rem_size().as_f32().min(16.) * 0.8;
+        let slot = div()
+            .id("terminal-fix-slot")
+            .w(px(width))
+            .h(px(arcade::TOUCH_TARGET))
+            .relative()
+            .flex_shrink_0();
+        #[cfg(feature = "paired-terminal-smoke")]
+        let slot = {
+            let place = self.fix_place.clone();
+            slot.child(
+                canvas(move |bounds, _, _| place.set(bounds), |_, _, _, _| {})
+                    .absolute()
+                    .inset_0(),
+            )
+        };
+        let Some(chip) = self.spelling.chip(|| self.screen_text()) else {
+            return slot;
+        };
+        let (word, instead) = (chip.word.to_owned(), chip.instead.to_owned());
+        let label = chip.label();
+        let typed = chip.typed().to_owned();
+        // A mono glyph is 0.6 em wide and the arrow takes about three.
+        let columns = (width - 2. * PADDING - 2.) / (font_size * 0.6);
+        let one_line = (word.chars().count() + instead.chars().count()) as f32 + 4. <= columns;
+        let line = || div().max_w_full().min_w_0().truncate();
+        let old = line().text_color(rgb(palette.muted)).child(word);
+        let new = line().text_color(rgb(palette.fg)).child(instead);
+        let arrow = || {
+            div()
+                .flex_shrink_0()
+                .text_color(rgb(palette.muted))
+                .child("->")
+        };
+        let content = div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .max_w_full()
+            .min_w_0()
+            .text_size(px(font_size))
+            .line_height(relative(1.25));
+        let content = if chip.undo {
+            content.child("undo")
+        } else if one_line {
+            content.gap(px(4.)).child(old).child(arrow()).child(new)
+        } else {
+            content.flex_col().child(old).child(
+                div()
+                    .flex()
+                    .max_w_full()
+                    .min_w_0()
+                    .gap(px(4.))
+                    .child(arrow())
+                    .child(new),
+            )
+        };
+        slot.child(
+            keycap("terminal-fix", palette, cx)
+                .w_full()
+                .h(px(arcade::TOUCH_TARGET))
+                .px(px(PADDING))
+                .overflow_hidden()
+                .disabled(!chip.ready)
+                .child(content)
+                .child(on_hold(
+                    move |terminal, cx| {
+                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                        terminal.spelling_actions = Some(typed.clone());
+                        cx.notify();
+                    },
+                    |_| {},
+                    cx,
+                ))
+                .accessibility_label(label)
+                .on_click(cx.listener(|terminal, _, _, cx| terminal.tap_fix(cx))),
+        )
+    }
+
+    /// The text on the screen, a line for each row.
+    fn screen_text(&self) -> String {
+        let mut text = String::new();
+        for row in self.grid.iter().flat_map(|grid| &grid.rows) {
+            for cell in &row.cells {
+                text.push_str(if cell.text.is_empty() {
+                    " "
+                } else {
+                    &cell.text
+                });
+            }
+            text.push('\n');
+        }
+        text
+    }
+
+    /// What else to do about a fix, above its chip after holding it.
+    fn fix_actions(
+        &self,
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let word = self.spelling_actions.clone()?;
+        Some(
+            div()
+                .absolute()
+                .bottom(px(4.))
+                .left_0()
+                .right_0()
+                .flex()
+                .justify_end()
+                .child(
+                    div()
+                        .id("terminal-fix-actions")
+                        .flex()
+                        .flex_wrap()
+                        .justify_end()
+                        .gap_1()
+                        .p(px(4.))
+                        .rounded(px(arcade::CONTROL_RADIUS))
+                        .bg(rgb(palette.panel))
+                        .border_1()
+                        .border_color(rgb(palette.line_strong))
+                        .occlude()
+                        .on_any_mouse_down(|_, window, _| window.prevent_default())
+                        .child(
+                            button("terminal-fix-ignore", "Ignore this word")
+                                .accessibility_label(format!("Never offer a fix for {word}"))
+                                .on_click(cx.listener(move |terminal, _, _, cx| {
+                                    terminal.spelling_actions = None;
+                                    let words = terminal.spelling.ignore(&word);
+                                    if crate::preferences::save_terminal_ignored_words(&words)
+                                        .is_err()
+                                    {
+                                        terminal.notice = Some(
+                                            "The word is ignored until this terminal closes. It could not be saved."
+                                                .into(),
+                                        );
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            button("terminal-fix-off", "Turn off")
+                                .accessibility_label("Turn off spelling in agent terminals")
+                                .on_click(cx.listener(|terminal, _, _, cx| {
+                                    terminal.spelling_actions = None;
+                                    if crate::preferences::save_terminal_spelling(false).is_err() {
+                                        terminal.notice =
+                                            Some("The spelling choice could not be saved.".into());
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            button("terminal-fix-close", "Close")
+                                .ghost()
+                                .on_click(cx.listener(|terminal, _, _, cx| {
+                                    terminal.spelling_actions = None;
+                                    cx.notify();
+                                })),
+                        ),
+                ),
+        )
     }
 
     /// Extended keys in the system keyboard's place, at the keyboard's height.
@@ -2951,9 +3289,13 @@ fn soft_key_event(key: soft_keys::Key) -> TerminalKey {
     }
 }
 
-/// Claims a long press on the key it covers and presses the key until the
-/// finger lifts. A claimed press is no tap, so the key does not also click.
-fn hold_to_repeat(action: Action, cx: &mut Context<Terminal>) -> impl IntoElement + use<> {
+/// Claims a long press on the key it covers, until the finger lifts. A claimed
+/// press is no tap, so the key does not also click.
+fn on_hold<S, E>(started: S, ended: E, cx: &mut Context<Terminal>) -> impl IntoElement + use<S, E>
+where
+    S: Fn(&mut Terminal, &mut Context<Terminal>) + 'static,
+    E: Fn(&mut Terminal) + 'static,
+{
     let terminal = cx.entity().downgrade();
     canvas(
         |bounds, window, _| window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal),
@@ -2966,10 +3308,10 @@ fn hold_to_repeat(action: Action, cx: &mut Context<Terminal>) -> impl IntoElemen
                     gpui::TouchPhase::Started if hitbox.is_hovered_at(event.position, window) => {
                         window.prevent_default();
                         cx.stop_propagation();
-                        let _ = terminal.update(cx, |terminal, cx| terminal.repeat_key(action, cx));
+                        let _ = terminal.update(cx, |terminal, cx| started(terminal, cx));
                     }
                     gpui::TouchPhase::Ended | gpui::TouchPhase::Cancelled => {
-                        let _ = terminal.update(cx, |terminal, _| terminal.key_repeat = None);
+                        let _ = terminal.update(cx, |terminal, _| ended(terminal));
                     }
                     _ => {}
                 }
@@ -3001,8 +3343,9 @@ fn button(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>) -> But
 }
 
 // The native keyboard keeps marked text in its own composition buffer and the
-// terminal shows a copy of it at the cursor. The program receives commits only,
-// and OX keeps no history of what was typed.
+// terminal shows a copy of it at the cursor. The program receives commits only.
+// OX keeps no history of what was typed, except the end of the prompt in memory
+// while the user has fixes for misspelled words turned on.
 //
 // Both keyboards ask how much text lies before the caret: Android to count the
 // characters it deletes, iOS to decide whether a held Backspace has anything
@@ -3102,9 +3445,7 @@ impl EntityInputHandler for Terminal {
                         });
                     }
                 }
-                if !events.is_empty()
-                    && self.type_input(|operator| operator.operate(Input::KeySequence { events }))
-                {
+                if !events.is_empty() && self.type_input(Input::KeySequence { events }) {
                     self.sticky_control = false;
                     self.sticky_alt = false;
                 }
@@ -3160,6 +3501,11 @@ impl Render for Terminal {
             arcade::haptics::trigger(arcade::haptics::Haptic::Light);
         }
         self.selecting = selecting;
+        self.suggests = crate::preferences::terminal_spelling();
+        if !self.offers_fixes() {
+            self.forget_typing();
+        }
+        self.check_spelling(cx);
         if self.phase == Phase::Running {
             let theme = client_theme(palette);
             if self.theme != Some(theme) && self.operate(Input::Theme { theme }) {

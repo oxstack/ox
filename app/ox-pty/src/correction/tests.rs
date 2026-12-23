@@ -232,11 +232,11 @@ fn a_short_single_line_paste_is_typing_only_with_bracketed_paste() {
 #[test]
 fn the_record_keeps_the_last_characters_and_forgets_where_it_began() {
     let mut bench = Bench::new();
-    bench.keys(&"å".repeat(MAX_RECORD));
+    bench.keys(&"å".repeat(record::MAX_RECORD));
     assert!(bench.corrector.record.fresh);
     bench.keys("bc");
     let Record { text, fresh, .. } = &bench.corrector.record;
-    assert_eq!(text.chars().count(), MAX_RECORD);
+    assert_eq!(text.chars().count(), record::MAX_RECORD);
     assert!(text.ends_with("åbc") && !fresh);
 }
 
