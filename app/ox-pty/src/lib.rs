@@ -183,6 +183,11 @@ impl Screen {
         self.engine.find_history(query, backwards)
     }
 
+    /// Whether the viewport shows history above the live end.
+    pub fn scrolled_back(&self) -> io::Result<bool> {
+        self.engine.scrolled_back()
+    }
+
     pub fn scroll_to_bottom(&mut self) -> io::Result<()> {
         self.engine.scroll(None)
     }

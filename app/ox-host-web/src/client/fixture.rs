@@ -270,7 +270,9 @@ fn native_desktop() {
         };
         assert!(matches!(
             serde_json::from_str::<Control>(&selection).unwrap(),
-            Control::Selected { version: 3, capability } if capability == "zstd-binary-viewport-rich-delta"
+            Control::Selected { version: 3, capability, features }
+                if capability == "zstd-binary-viewport-rich-delta"
+                    && features == ["scroll-to-bottom"]
         ));
         let Message::Text(running) = frame(&mut socket).await else {
             panic!("expected terminal startup");
@@ -438,6 +440,34 @@ fn native_desktop() {
         match next_typed(&operator) {
             Event::Viewport(viewport) if viewport.grid.contents().contains("SCROLL-ORIGIN") => {
                 assert!(!viewport.grid.contents().contains("KEYS-READY"));
+                assert_eq!(viewport.scrolled_back, Some(true));
+                break;
+            }
+            Event::Exit { .. } | Event::Error { .. } => panic!("terminal exited during scrollback"),
+            _ => {}
+        }
+    }
+    // The live end is reachable without typing, which the reader below would see.
+    operator
+        .operate(Input::ScrollToBottom { scrolled_rows: 0 })
+        .unwrap();
+    loop {
+        match next_typed(&operator) {
+            Event::Viewport(viewport) if viewport.grid.contents().contains("KEYS-READY") => {
+                assert!(!viewport.grid.contents().contains("SCROLL-ORIGIN"));
+                assert_eq!(viewport.scrolled_back, Some(false));
+                break;
+            }
+            Event::Exit { .. } | Event::Error { .. } => panic!("terminal exited during input"),
+            _ => {}
+        }
+    }
+    operator.scroll(-36).unwrap();
+    loop {
+        match next_typed(&operator) {
+            Event::Viewport(viewport) if viewport.grid.contents().contains("SCROLL-ORIGIN") => {
+                assert!(!viewport.grid.contents().contains("KEYS-READY"));
+                assert_eq!(viewport.scrolled_back, Some(true));
                 break;
             }
             Event::Exit { .. } | Event::Error { .. } => panic!("terminal exited during scrollback"),
@@ -449,6 +479,7 @@ fn native_desktop() {
         match next_typed(&operator) {
             Event::Viewport(viewport) if viewport.grid.contents().contains("KEYS-READY") => {
                 assert!(!viewport.grid.contents().contains("SCROLL-ORIGIN"));
+                assert_eq!(viewport.scrolled_back, Some(false));
                 break;
             }
             Event::Exit { .. } | Event::Error { .. } => panic!("terminal exited during input"),

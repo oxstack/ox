@@ -3,7 +3,7 @@ use super::{Mobile, ReviewedAsk, Screen, button};
 use crate::{arcade, terminal::Terminal};
 use gpui::{
     AnyElement, AppContext as _, Context, InteractiveElement as _, IntoElement, ParentElement as _,
-    Pixels, Styled as _, Window, div, px,
+    Pixels, Styled as _, Window, div, prelude::FluentBuilder as _, px,
 };
 use ox_desk_core::{asks::Ask, host_protocol::Scope};
 use ox_host_web::{terminal_command::approved_sudo, terminal_protocol::OpenTerminal};
@@ -41,6 +41,14 @@ impl Mobile {
             .filter(|key| self.composer_over_inline_terminal.as_ref() != Some(key))
             .and_then(|key| self.inline_terminals.get(&key))
             .is_some_and(|terminal| terminal.read(cx).is_terminal_focused(window))
+    }
+
+    /// The terminal shown in the open conversation, unless something covers it.
+    pub(super) fn visible_terminal(&self) -> Option<gpui::Entity<Terminal>> {
+        let key = self.inline_terminal_key()?;
+        (self.visible_inline_terminal.as_ref() == Some(&key))
+            .then(|| self.inline_terminals.get(&key).cloned())
+            .flatten()
     }
 
     pub(super) fn inline_shell_is_current(&self, cx: &gpui::App) -> bool {
@@ -274,8 +282,13 @@ impl Mobile {
     ) -> Option<AnyElement> {
         let key = self.inline_terminal_key()?;
         let terminal = self.inline_terminals.get(&key)?;
-        let height: Pixels = px((window.viewport_size().height.as_f32() * 0.58).clamp(210., 470.));
         let showing_composer = self.composer_over_inline_terminal.as_ref() == Some(&key);
+        let above_keyboard = self.height_above_keyboard(window);
+        let typing = above_keyboard < px(560.) && terminal.read(cx).is_typing(window);
+        let height: Pixels = px(crate::terminal_touch::inline_height(
+            above_keyboard.as_f32(),
+            typing,
+        ));
         let toggle_key = key.clone();
         let actions = div()
             .flex()
@@ -319,6 +332,10 @@ impl Mobile {
         } else {
             card.h(height).min_h_0().child(terminal.clone())
         };
-        Some(card.child(actions).into_any_element())
+        // The keyboard leaves room for the prompt or for these, not for both.
+        Some(
+            card.when(!typing, |card| card.child(actions))
+                .into_any_element(),
+        )
     }
 }

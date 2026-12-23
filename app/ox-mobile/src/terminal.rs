@@ -2,35 +2,44 @@
 use crate::{
     arcade::{self, Palette, Tone},
     remote,
+    terminal_touch::{self, Kind, Reattach, Scrollback},
 };
+#[cfg(target_os = "android")]
+use gpui::{AppContext as _, Entity};
 use gpui::{
-    Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, FocusHandle,
-    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Pixels, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
-    TextInputAction, TextInputConfiguration, UTF16Selection, Window, canvas, div,
-    prelude::FluentBuilder, px, relative, rgb, size,
+    Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, EventEmitter,
+    FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Pixels,
+    Render, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
+    Task, TextInputAction, TextInputConfiguration, UTF16Selection, Window, canvas, div,
+    linear_color_stop, linear_gradient, prelude::FluentBuilder, px, relative, rgb, size,
 };
+#[cfg(target_os = "android")]
+use gpui_component::input::{Textarea, TextareaState};
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Selectable as _,
     button::{Button, ButtonVariants as _},
+    input::InputEvent,
 };
 use ox_desk_core::host_protocol::Scope;
 use ox_host_web::{
     client::{Operator, PairedClient},
     terminal_protocol::{
         CLIPBOARD_ANSWER_TIME, ClientTheme, Event, Grid, Input, MAX_COLS, MAX_ROWS, MIN_COLS,
-        MIN_ROWS, OpenTerminal, TerminalKey, TerminalNotice, TerminalSession,
-        normalize_keyboard_text, prompt_text,
+        MIN_ROWS, OpenTerminal, Pointer, PointerAction, PointerButton, TerminalKey, TerminalNotice,
+        TerminalSession, normalize_keyboard_text, prompt_text,
     },
 };
 use std::{
+    cell::Cell,
     io,
     ops::Range,
     path::PathBuf,
+    rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use crate::terminal_grid_view as display;
@@ -88,6 +97,7 @@ fn set_keyboard_focus(focus: &FocusHandle, software_keyboard: Option<bool>) {
     #[cfg(target_os = "android")]
     {
         let _ = software_keyboard;
+        crate::android_ime::set_prose_focus(false);
         crate::android_ime::set_terminal_focus(focus);
     }
     #[cfg(target_os = "ios")]
@@ -125,6 +135,34 @@ use soft_keys::{Action, SoftKey};
 /// Used for the key panel until the system keyboard has reported its height.
 const DEFAULT_PANEL_HEIGHT: f32 = 260.;
 
+/// Between two presses of a held key: about the rate of a hardware keyboard.
+const KEY_REPEAT: Duration = Duration::from_millis(60);
+
+/// The well's padding and border around the grid.
+const WELL_INSET_X: f32 = 13.;
+const WELL_INSET_Y: f32 = 9.;
+
+pub(crate) enum TerminalEvent {
+    /// The user closed the terminal from its menu and it has ended.
+    Closed,
+}
+
+/// Text waiting for the user's answer about a multi-line paste.
+struct PendingPaste {
+    text: String,
+    from: PasteFrom,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PasteFrom {
+    /// The clipboard, or a command suggested in the conversation.
+    Elsewhere,
+    /// The reviewed command card.
+    Review,
+    /// The compose line. `enter` runs it once it is pasted.
+    Draft { enter: bool },
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Connecting,
@@ -155,15 +193,30 @@ pub(crate) struct Terminal {
     context: String,
     focus: FocusHandle,
     copied_command: Option<Review>,
+    kind: Kind,
+    /// Text is written in the compose line and sent whole, instead of key by key.
+    compose: bool,
+    /// The compose line's text. Its editor is UIKit's, below the GPUI view.
+    #[cfg(target_os = "ios")]
+    draft: String,
+    /// The compose line, created when it first opens.
+    #[cfg(target_os = "android")]
+    editor: Option<Editor>,
+    /// Text an input method is still composing. It is shown at the cursor and
+    /// reaches the program when it is committed.
+    composing: Option<String>,
     /// The extended key panel takes the system keyboard's place.
     key_panel: bool,
+    /// Presses a held key again until the finger lifts.
+    key_repeat: Option<Task<()>>,
+    key_scroll: ScrollHandle,
     /// The last height of the system keyboard, for the key panel.
     keyboard_height: Option<Pixels>,
     keyboard_was_visible: bool,
     menu_open: bool,
     sticky_control: bool,
     sticky_alt: bool,
-    pending_paste: Option<(String, bool)>,
+    pending_paste: Option<PendingPaste>,
     clipboard_request: Option<u64>,
     /// Clears `clipboard_request` when the host stops accepting its answer.
     /// Replacing it cancels the timer of an earlier request or connection.
@@ -173,6 +226,7 @@ pub(crate) struct Terminal {
     focused: bool,
     visible: bool,
     program_title: Option<String>,
+    directory: Option<PathBuf>,
     notice: Option<String>,
     operator: Option<Arc<Operator>>,
     phase: Phase,
@@ -180,7 +234,14 @@ pub(crate) struct Terminal {
     grid: Option<Grid>,
     grid_sequence: u64,
     display: display::Display,
-    show_display_controls: bool,
+    /// The terminal well as painted last, shared with the screen's own scroll
+    /// handler: a pan that starts in it scrolls the terminal and nothing else.
+    well: Rc<Cell<Bounds<Pixels>>>,
+    /// A long press is choosing the selection.
+    selecting: bool,
+    scrollback: Scrollback,
+    find_enter: Option<Subscription>,
+    find_missed: bool,
     copy_feedback: Option<Task<()>>,
     error: Option<String>,
     size: Option<(u16, u16)>,
@@ -197,9 +258,25 @@ pub(crate) struct Terminal {
     insert_deadline: Option<Task<()>>,
     /// Set once the user ends the shell, even before it has connected.
     closing: Arc<AtomicBool>,
+    /// The user chose Close terminal and the host has not ended it yet.
+    closed_by_user: bool,
+    reattach: Reattach,
+    /// The connection is being opened again behind the last screen.
+    resuming: bool,
+    /// The keyboard was up when the connection dropped.
+    resume_keyboard: bool,
     _focus: Subscription,
     _blur: Subscription,
 }
+
+#[cfg(target_os = "android")]
+struct Editor {
+    state: Entity<TextareaState>,
+    focus: FocusHandle,
+    _events: Subscription,
+}
+
+impl EventEmitter<TerminalEvent> for Terminal {}
 
 /// How long a shell gets to announce bracketed paste before text is typed as is.
 const PROMPT_WAIT: std::time::Duration = std::time::Duration::from_millis(1200);
@@ -321,9 +398,12 @@ impl Terminal {
             bracketed,
             &text,
         ) {
-            self.pending_paste = Some((text, false));
+            self.pending_paste = Some(PendingPaste {
+                text,
+                from: PasteFrom::Elsewhere,
+            });
         } else {
-            self.send_paste(&text, false);
+            self.send_paste(&text, PasteFrom::Elsewhere);
         }
         cx.notify();
     }
@@ -369,11 +449,19 @@ impl Terminal {
         });
         let blur = cx.on_focus_out(&focus, window, |terminal, _, window, cx| {
             clear_keyboard_focus(&terminal.focus);
+            #[cfg(target_os = "ios")]
+            crate::mobile::end_native_editing();
+            terminal.set_composing(None);
+            terminal.key_repeat = None;
             crate::mobile::hide_keyboard_on_blur(window, cx);
             cx.notify();
         });
         #[cfg(target_os = "android")]
         let pinch = Some(Self::watch_pinch(&focus, window, cx));
+        let kind = match &request {
+            OpenTerminal::NativeSession { .. } => Kind::Agent,
+            _ => Kind::Shell,
+        };
         let mut terminal = Self {
             client,
             request,
@@ -382,7 +470,16 @@ impl Terminal {
             context,
             focus,
             copied_command,
+            kind,
+            compose: crate::preferences::terminal_composes(kind),
+            #[cfg(target_os = "ios")]
+            draft: String::new(),
+            #[cfg(target_os = "android")]
+            editor: None,
+            composing: None,
             key_panel: false,
+            key_repeat: None,
+            key_scroll: ScrollHandle::new(),
             keyboard_height: None,
             keyboard_was_visible: false,
             menu_open: false,
@@ -396,14 +493,19 @@ impl Terminal {
             focused: false,
             visible: true,
             program_title: None,
+            directory: None,
             notice: None,
             operator: None,
             phase: Phase::Connecting,
             review: None,
             grid: None,
             grid_sequence: 0,
-            display: display::Display::default(),
-            show_display_controls: false,
+            display: display::Display::with_zoom(crate::preferences::terminal_zoom()),
+            well: Rc::default(),
+            selecting: false,
+            scrollback: Scrollback::default(),
+            find_enter: None,
+            find_missed: false,
             copy_feedback: None,
             error: None,
             size: None,
@@ -417,6 +519,10 @@ impl Terminal {
             insert: None,
             insert_deadline: None,
             closing: Arc::default(),
+            closed_by_user: false,
+            reattach: Reattach::default(),
+            resuming: false,
+            resume_keyboard: false,
             _focus: focus_in,
             _blur: blur,
         };
@@ -463,17 +569,62 @@ impl Terminal {
                 self.operate(Input::Focus { focused: false });
                 self.focused = false;
             }
+        } else {
+            self.reattach_if_dropped(window, cx);
         }
         cx.notify();
     }
 
+    /// The app is in front again: a connection that died meanwhile comes back.
+    pub(crate) fn activated(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reattach.activated();
+        self.reattach_if_dropped(window, cx);
+    }
+
+    fn reattach_if_dropped(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(session) = self.session.clone().filter(|_| {
+            self.visible && !matches!(self.request, OpenTerminal::ReviewedApproval { .. })
+        }) else {
+            return false;
+        };
+        if !self.reattach.take(
+            window.is_window_active(),
+            crate::device_auth::Protection::Terminal.required(),
+        ) {
+            return false;
+        }
+        self.resuming = true;
+        self.connect(OpenTerminal::Attach { session }, false, window, cx);
+        true
+    }
+
+    /// Where the terminal was painted. A pan that starts there is its own.
+    pub(crate) fn well(&self) -> Rc<Cell<Bounds<Pixels>>> {
+        self.well.clone()
+    }
+
+    /// The terminal or its compose line holds the keyboard.
     pub(crate) fn is_terminal_focused(&self, window: &Window) -> bool {
+        #[cfg(target_os = "android")]
+        if self
+            .editor
+            .as_ref()
+            .is_some_and(|editor| editor.focus.is_focused(window))
+        {
+            return true;
+        }
         self.focus.is_focused(window)
     }
 
+    /// The keyboard is up for this terminal.
+    pub(crate) fn is_typing(&self, window: &Window) -> bool {
+        Self::system_keyboard_height(window).is_some() && self.is_terminal_focused(window)
+    }
+
     fn blur_keyboard(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let focused = self.is_terminal_focused(window);
         clear_keyboard_focus(&self.focus);
-        if self.focus.is_focused(window) {
+        if focused {
             crate::mobile::Mobile::dismiss_keyboard(window, cx);
         }
     }
@@ -488,6 +639,19 @@ impl Terminal {
     #[cfg(feature = "paired-terminal-smoke")]
     pub(crate) fn smoke_grid(&self) -> Option<&Grid> {
         self.grid.as_ref()
+    }
+
+    /// Open the compose line with a draft and leave the focus on the program.
+    #[cfg(feature = "paired-terminal-smoke")]
+    pub(crate) fn smoke_compose(
+        &mut self,
+        draft: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.compose = true;
+        self.set_draft(draft, window, cx);
+        cx.notify();
     }
 
     #[cfg(feature = "paired-terminal-smoke")]
@@ -539,31 +703,53 @@ impl Terminal {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.opening = None;
-        self.pump = None;
         self.session = match &request {
             OpenTerminal::Attach { session } => Some(session.clone()),
             _ => None,
         };
-        self.available.clear();
-        self.operator = None;
-        self.review = None;
         self.grid = None;
         self.grid_sequence = 0;
         self.key_panel = false;
-        self.menu_open = false;
         self.sticky_control = false;
         self.sticky_alt = false;
+        self.program_title = None;
+        self.directory = None;
+        self.display = display::Display::with_zoom(crate::preferences::terminal_zoom());
+        self.selecting = false;
+        self.scrollback.reset();
+        self.find_enter = None;
+        self.find_missed = false;
+        self.copy_feedback = None;
+        self.resuming = false;
+        self.resume_keyboard = false;
+        self.reattach.finished();
+        self.connect(request, choose, window, cx);
+    }
+
+    /// Connect to `request`. The last screen, the draft and the zoom stay, so
+    /// that a dropped connection comes back to where it was.
+    fn connect(
+        &mut self,
+        request: OpenTerminal,
+        choose: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.opening = None;
+        self.pump = None;
+        self.available.clear();
+        self.operator = None;
+        self.review = None;
+        self.menu_open = false;
         self.pending_paste = None;
         self.clipboard_request = None;
         self.clipboard_expiry = None;
         self.allow_clipboard_reads = false;
-        self.program_title = None;
         self.notice = None;
         self.focused = false;
-        self.display = display::Display::default();
-        self.show_display_controls = false;
-        self.copy_feedback = None;
+        self.closed_by_user = false;
+        self.set_composing(None);
+        self.key_repeat = None;
         self.error = None;
         self.phase = Phase::Connecting;
         self.size = None;
@@ -691,7 +877,14 @@ impl Terminal {
             Ok(operator) => Arc::new(operator),
             Err(error) => {
                 self.error = Some(error.to_string());
-                self.phase = Phase::Failed;
+                // The terminal still runs on the host after a failed attempt
+                // to get back to it.
+                self.phase = if std::mem::take(&mut self.resuming) {
+                    Phase::Closed
+                } else {
+                    Phase::Failed
+                };
+                self.blur_keyboard(window, cx);
                 cx.notify();
                 return;
             }
@@ -758,9 +951,13 @@ impl Terminal {
             Event::Running { running: true } => {
                 self.review = None;
                 self.phase = Phase::Running;
+                self.reattach.connected(Instant::now());
+                let resumed = std::mem::take(&mut self.resuming);
+                let keyboard = std::mem::take(&mut self.resume_keyboard);
                 if self.visible {
-                    if self.inline {
-                        self.show_system_keyboard(window, cx);
+                    // Coming back leaves the keyboard as it was.
+                    if if resumed { keyboard } else { self.inline } {
+                        self.show_input(window, cx);
                     } else {
                         self.focus_keyboard(window, cx);
                     }
@@ -778,6 +975,8 @@ impl Terminal {
             Event::Running { running: false } => false,
             Event::Viewport(viewport) => {
                 self.grid_sequence = viewport.sequence;
+                self.scrollback
+                    .observe(viewport.scrolled_back, viewport.grid.cursor.is_some());
                 self.grid = Some(viewport.grid);
                 self.flush_insert(false, cx);
                 true
@@ -788,6 +987,8 @@ impl Terminal {
                 self.session = None;
                 self.operator = None;
                 self.phase = Phase::Failed;
+                self.resuming = false;
+                self.reattach.finished();
                 self.blur_keyboard(window, cx);
                 true
             }
@@ -796,12 +997,23 @@ impl Terminal {
                 self.pending_paste = None;
                 self.operator = None;
                 self.phase = Phase::Exited(exit);
+                self.resuming = false;
+                self.reattach.finished();
                 self.blur_keyboard(window, cx);
+                if std::mem::take(&mut self.closed_by_user) && !self.inline {
+                    cx.emit(TerminalEvent::Closed);
+                }
                 true
             }
             Event::Session { session } => {
+                let kind = Kind::of(&session.target);
+                if self.kind != kind {
+                    self.kind = kind;
+                    self.compose = crate::preferences::terminal_composes(kind);
+                }
                 self.session = Some(session.id);
                 self.program_title = session.title;
+                self.directory = Some(session.working_directory.unwrap_or(session.cwd));
                 true
             }
             Event::Notice { notice } => {
@@ -830,14 +1042,17 @@ impl Terminal {
                 self.clipboard_request = Some(id);
                 self.expire_clipboard_request(id, cx);
                 if self.allow_clipboard_reads
-                    && self.focus.is_focused(window)
+                    && self.is_terminal_focused(window)
                     && window.is_window_active()
                 {
                     self.clipboard_reply(true, cx);
                 }
             }
             TerminalNotice::SearchResult { found } => {
-                self.notice = (!found).then(|| "No match in scrollback.".to_owned());
+                self.find_missed = !found;
+                if found {
+                    self.scrollback.jump();
+                }
             }
             TerminalNotice::Notification { title, body } => {
                 self.notice = Some(if title.is_empty() {
@@ -885,10 +1100,21 @@ impl Terminal {
         self.pending_paste = None;
         self.clipboard_request = None;
         self.clipboard_expiry = None;
-        self.blur_keyboard(window, cx);
+        self.key_repeat = None;
         if !matches!(self.phase, Phase::Exited(_) | Phase::Failed) {
             self.phase = Phase::Closed;
+            self.resuming = false;
+            if !self.closed_by_user {
+                self.resume_keyboard |= self.is_typing(window);
+                self.reattach.dropped(Instant::now());
+                if self.reattach_if_dropped(window, cx) {
+                    return;
+                }
+            } else if !self.inline {
+                cx.emit(TerminalEvent::Closed);
+            }
         }
+        self.blur_keyboard(window, cx);
         cx.notify();
     }
 
@@ -916,9 +1142,11 @@ impl Terminal {
 
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if event.keystroke.modifiers.platform && event.keystroke.key == "f" {
-            self.show_display_controls = true;
-            self.display.toggle_search(window, cx);
-            cx.notify();
+            if self.display.search_open() {
+                self.close_find(window, cx);
+            } else {
+                self.open_find(window, cx);
+            }
             cx.stop_propagation();
             return;
         }
@@ -928,8 +1156,7 @@ impl Terminal {
             return;
         }
         if let Some(delta) = display::Display::zoom_shortcut(event) {
-            self.display.zoom(delta);
-            cx.notify();
+            self.zoom(delta, cx);
             cx.stop_propagation();
             return;
         }
@@ -947,7 +1174,7 @@ impl Terminal {
     fn send_key(&mut self, mut key: TerminalKey) {
         key.control |= self.sticky_control;
         key.alt |= self.sticky_alt;
-        if self.send_input(|operator| operator.key(key)) {
+        if self.type_input(|operator| operator.key(key)) {
             self.sticky_control = false;
             self.sticky_alt = false;
         }
@@ -955,14 +1182,16 @@ impl Terminal {
 
     fn paste_clipboard(&mut self, cx: &mut Context<Self>) {
         if let Some(text) = input::clipboard(cx) {
-            self.paste(text, false, cx);
+            self.paste(text, PasteFrom::Elsewhere, cx);
         }
     }
 
-    fn paste(&mut self, text: String, from_review: bool, cx: &mut Context<Self>) {
+    /// Whether the text was sent now, rather than held for the user's answer.
+    fn paste(&mut self, text: String, from: PasteFrom, cx: &mut Context<Self>) -> bool {
         if self.phase != Phase::Running || self.operator.is_none() {
-            return;
+            return false;
         }
+        cx.notify();
         if input::confirm_paste(
             crate::preferences::confirm_multiline_terminal_paste(),
             self.grid
@@ -970,53 +1199,85 @@ impl Terminal {
                 .is_some_and(|grid| grid.presentation.bracketed_paste),
             &text,
         ) {
-            self.pending_paste = Some((text, from_review));
+            self.pending_paste = Some(PendingPaste { text, from });
+            false
         } else {
             self.pending_paste = None;
-            self.send_paste(&text, from_review);
+            self.send_paste(&text, from)
         }
-        cx.notify();
     }
 
-    fn send_paste(&mut self, text: &str, from_review: bool) {
-        if self.send_input(|operator| operator.paste(text)) && from_review {
+    fn send_paste(&mut self, text: &str, from: PasteFrom) -> bool {
+        // Enter follows a draft as its own key, and a held Control or Alt still
+        // waits for the next key the user presses.
+        let sent = self.type_input(|operator| match from {
+            PasteFrom::Draft { enter: true } => operator.paste_and_enter(text),
+            _ => operator.paste(text),
+        });
+        if sent && matches!(from, PasteFrom::Review) {
             self.copied_command = None;
         }
+        sent
+    }
+
+    /// Send the compose line: paste its text and, unless the user wants to go
+    /// on at the prompt, press Enter. The draft stays in the line until it is
+    /// sent, so a dropped connection or a refused paste cannot lose it.
+    fn send_draft(&mut self, enter: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.draft_to_send(cx);
+        if text.trim().is_empty() || self.pending_paste.is_some() {
+            return;
+        }
+        if self.paste(text, PasteFrom::Draft { enter }, cx) {
+            self.set_draft("", window, cx);
+        }
+    }
+
+    /// The draft without the line breaks at its end, which would run it early.
+    fn draft_to_send(&self, cx: &gpui::App) -> String {
+        self.draft(cx).trim_end_matches(['\n', '\r']).to_owned()
+    }
+
+    fn answer_paste(&mut self, send: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(paste) = self.pending_paste.take() else {
+            return;
+        };
+        if send
+            && self.send_paste(&paste.text, paste.from)
+            && matches!(paste.from, PasteFrom::Draft { .. })
+            // What was written while the question was open is a new draft.
+            && self.draft_to_send(cx) == paste.text
+        {
+            self.set_draft("", window, cx);
+        }
+        cx.notify();
     }
 
     fn commit_text(&mut self, text: &str, cx: &mut Context<Self>) {
         if text.is_empty() {
             return;
         }
-        if self.sticky_control || self.sticky_alt {
-            let special = match text {
-                "\r" | "\n" | "\r\n" => Some("enter"),
-                "\t" => Some("tab"),
-                "\x08" | "\x7f" => Some("backspace"),
-                _ => None,
-            };
-            if let Some(name) = special {
-                self.send_key(TerminalKey {
-                    name: name.into(),
-                    ..Default::default()
-                });
-                cx.notify();
-                return;
-            }
-            if text.chars().count() == 1 && !text.starts_with(char::is_control) {
-                self.send_key(TerminalKey {
-                    name: text.to_lowercase(),
-                    text: Some(text.into()),
-                    shift: text.starts_with(char::is_uppercase),
-                    ..Default::default()
-                });
-                cx.notify();
-                return;
-            }
+        if (self.sticky_control || self.sticky_alt)
+            && let Some(key) = terminal_touch::sticky_key(text)
+        {
+            self.send_key(key);
+        } else {
+            self.send_keys(&normalize_keyboard_text(text));
         }
-        if self.send_keys(&normalize_keyboard_text(text)) {
-            self.sticky_control = false;
-            self.sticky_alt = false;
+        cx.notify();
+    }
+
+    fn set_composing(&mut self, text: Option<String>) {
+        self.display.set_composing(text.clone().map(Into::into));
+        self.composing = text;
+    }
+
+    fn zoom(&mut self, delta: i8, cx: &mut Context<Self>) {
+        let before = self.display.zoom_level();
+        self.display.zoom(delta);
+        let zoom = self.display.zoom_level();
+        if zoom != before && crate::preferences::save_terminal_zoom(zoom).is_err() {
+            self.notice = Some("The text size could not be saved for the next terminal.".into());
         }
         cx.notify();
     }
@@ -1033,9 +1294,8 @@ impl Terminal {
         self.pinch_remainder += delta;
         let zoom = (self.pinch_remainder / step).trunc().clamp(-4., 4.) as i8;
         if zoom != 0 {
-            self.display.zoom(zoom);
+            self.zoom(zoom, cx);
             self.pinch_remainder -= f32::from(zoom) * step;
-            cx.notify();
         }
     }
 
@@ -1055,8 +1315,12 @@ impl Terminal {
         #[cfg(target_os = "android")]
         let pinch_focus = self.focus.clone();
         let running = self.phase == Phase::Running;
+        let well = self.well.clone();
+        let shift = self.grid_shift(line);
+        let actions = self.selection_actions(shift, line, palette, cx);
+        let live = self.live_button(palette, cx);
 
-        arcade::mono_well(palette, cx)
+        let screen = arcade::mono_well(palette, cx)
             .id("terminal-screen")
             .relative()
             .flex_1()
@@ -1067,6 +1331,17 @@ impl Terminal {
             .overflow_x_scroll()
             .role(gpui::Role::Terminal)
             .aria_label("Terminal screen")
+            // The screen has no focus of its own to take: without this a tap
+            // or a link would take it from the keyboard and close it.
+            .capture_any_mouse_down(cx.listener(|terminal, _, window, _| {
+                window.prevent_default();
+                terminal.display.take_link_opened();
+            }))
+            .on_click(
+                cx.listener(|terminal, event: &gpui::ClickEvent, window, cx| {
+                    terminal.tap(event.position(), window, cx);
+                }),
+            )
             .on_pinch(cx.listener(|terminal, event: &gpui::PinchEvent, _, cx| {
                 let delta = if event.phase == gpui::TouchPhase::Moved {
                     event.delta
@@ -1094,6 +1369,7 @@ impl Terminal {
                         .clamp(-(MAX_ROWS as i16), MAX_ROWS as i16);
                     if rows != 0 && operator.scroll(rows).is_ok() {
                         terminal.scroll_remainder -= f32::from(rows);
+                        terminal.scrollback.scroll(rows);
                         terminal.display.clear_selection();
                         cx.notify();
                     }
@@ -1103,6 +1379,13 @@ impl Terminal {
             .child(
                 canvas(
                     move |bounds, window, cx| {
+                        if well.replace(bounds).size != bounds.size {
+                            // The rows in view depend on the height.
+                            let this = this.clone();
+                            window.defer(cx, move |_, cx| {
+                                let _ = this.update(cx, |_, cx| cx.notify());
+                            });
+                        }
                         #[cfg(target_os = "android")]
                         crate::android_ime::set_terminal_pinch_area(
                             &pinch_focus,
@@ -1112,11 +1395,10 @@ impl Terminal {
                         if !running {
                             return;
                         }
-                        // The well has 12pt horizontal, 8pt vertical padding and a 1pt border.
-                        let rows =
-                            (f32::from(bounds.size.height - px(18.)) / f32::from(line)) as u16;
-                        let cols =
-                            (f32::from(bounds.size.width - px(26.)) / f32::from(width)) as u16;
+                        let rows = ((f32::from(bounds.size.height) - 2. * WELL_INSET_Y)
+                            / f32::from(line)) as u16;
+                        let cols = ((f32::from(bounds.size.width) - 2. * WELL_INSET_X)
+                            / f32::from(width)) as u16;
                         let desired = (
                             rows.clamp(MIN_ROWS, MAX_ROWS),
                             cols.clamp(MIN_COLS, MAX_COLS),
@@ -1146,16 +1428,233 @@ impl Terminal {
                 .size_full(),
             )
             .children(self.grid.as_ref().map(|grid| {
-                self.display.view(
-                    grid,
-                    [palette.fg, palette.nav, palette.accent],
-                    font,
-                    font_size,
-                    size(width, line),
-                    palette.motion,
-                    cx,
-                )
-            }))
+                div()
+                    .flex_shrink_0()
+                    .mt(px(-shift))
+                    .when(self.resuming, |view| view.opacity(0.6))
+                    .child(self.display.view(
+                        grid,
+                        [palette.fg, palette.nav, palette.accent],
+                        font,
+                        font_size,
+                        size(width, line),
+                        palette.motion,
+                        cx,
+                    ))
+            }));
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .child(screen)
+            .children(actions)
+            .children(live)
+    }
+
+    /// How far the grid moves up to keep the prompt above the keyboard.
+    fn grid_shift(&self, line: Pixels) -> f32 {
+        let Some(grid) = &self.grid else {
+            return 0.;
+        };
+        terminal_touch::grid_shift(
+            grid.cursor.map(|(row, _)| usize::from(row)),
+            grid.rows
+                .iter()
+                .rposition(|row| row.cells.iter().any(|cell| !cell.text.trim().is_empty())),
+            self.scrollback.reading_history(),
+            f32::from(line),
+            f32::from(self.well.get().size.height) - 2. * WELL_INSET_Y,
+        )
+    }
+
+    /// A tap on the screen. It clears a selection, opens a link, or is a click
+    /// for a program that reads the mouse; otherwise it asks for the keyboard.
+    fn tap(&mut self, at: gpui::Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let opened_link = self.display.take_link_opened();
+        let selected = self
+            .grid
+            .as_ref()
+            .is_some_and(|grid| self.display.selected_rows(grid).is_some());
+        if selected {
+            self.display.clear_selection();
+            cx.notify();
+            return;
+        }
+        if opened_link || self.phase != Phase::Running {
+            return;
+        }
+        if self
+            .grid
+            .as_ref()
+            .is_some_and(|grid| grid.presentation.mouse_tracking)
+            && let Some(cell) = self.display.cell_at(at)
+        {
+            for (action, pressed) in [
+                (PointerAction::Press, true),
+                (PointerAction::Release, false),
+            ] {
+                self.operate(Input::Mouse {
+                    pointer: Pointer {
+                        row: cell.row as u16,
+                        column: cell.column as u16,
+                        action,
+                        button: Some(PointerButton::Left),
+                        pressed,
+                        shift: false,
+                        control: false,
+                        alt: false,
+                        platform: false,
+                    },
+                });
+            }
+        }
+        if !self.key_panel {
+            self.show_input(window, cx);
+        }
+    }
+
+    /// Copy and the other things to do with a selection, right beside it.
+    fn selection_actions(
+        &self,
+        shift: f32,
+        line: Pixels,
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        const PADDING: f32 = 4.;
+        let grid = self.grid.as_ref()?;
+        let selected = self
+            .display
+            .selected_rows(grid)
+            .filter(|_| !self.display.selecting() && self.can_copy());
+        let line = f32::from(line);
+        let row_top = |row: usize| WELL_INSET_Y + row as f32 * line - shift;
+        let (first, last) = selected?;
+        let top = terminal_touch::selection_bar_top(
+            row_top(first),
+            row_top(last + 1),
+            arcade::TOUCH_TARGET + 2. * (PADDING + 1.),
+            f32::from(self.well.get().size.height),
+        );
+        Some(
+            div()
+                .absolute()
+                .top(px(top))
+                .left_0()
+                .right_0()
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .id("terminal-selection-actions")
+                        .flex()
+                        .gap_1()
+                        .p(px(PADDING))
+                        .rounded(px(arcade::CONTROL_RADIUS))
+                        .bg(rgb(palette.panel))
+                        .border_1()
+                        .border_color(rgb(palette.line_strong))
+                        .occlude()
+                        // Its buttons act on the selection, not on the focus.
+                        .on_any_mouse_down(|_, window, _| window.prevent_default())
+                        .child(
+                            button("terminal-selection-copy", "Copy").on_click(cx.listener(
+                                |terminal, _, _, cx| {
+                                    terminal.copy_selection(cx);
+                                    terminal.display.clear_selection();
+                                },
+                            )),
+                        )
+                        .child(
+                            button("terminal-selection-all", "Select all")
+                                .ghost()
+                                .accessibility_label("Select everything on screen")
+                                .on_click(cx.listener(|terminal, _, _, cx| {
+                                    terminal.select_all(cx);
+                                })),
+                        )
+                        .when(self.phase == Phase::Running, |bar| {
+                            bar.child(
+                                button("terminal-selection-paste", "Paste")
+                                    .ghost()
+                                    .on_click(cx.listener(|terminal, _, _, cx| {
+                                        terminal.display.clear_selection();
+                                        terminal.paste_clipboard(cx);
+                                        cx.notify();
+                                    })),
+                            )
+                        }),
+                ),
+        )
+    }
+
+    fn select_all(&mut self, cx: &mut Context<Self>) {
+        if let Some(grid) = &self.grid {
+            self.display.select_all(grid);
+            cx.notify();
+        }
+    }
+
+    /// The way back to the prompt after scrolling up, or word that the
+    /// selection was copied, in the same corner.
+    fn live_button(
+        &self,
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let grid = self.grid.as_ref()?;
+        let corner = div()
+            .absolute()
+            .bottom(px(8.))
+            .right(px(8.))
+            .flex()
+            .occlude();
+        if self.copy_feedback.is_some() && !self.can_copy() {
+            return Some(
+                corner.child(
+                    div()
+                        .id("terminal-copied")
+                        .role(gpui::Role::Status)
+                        .px(px(12.))
+                        .py(px(8.))
+                        .rounded(px(arcade::CONTROL_RADIUS))
+                        .bg(rgb(palette.panel))
+                        .border_1()
+                        .border_color(rgb(palette.line_strong))
+                        .text_sm()
+                        .child("Copied"),
+                ),
+            );
+        }
+        (self.phase == Phase::Running
+            && self
+                .scrollback
+                .offers_live(grid.cursor.is_some(), grid.presentation.mouse_tracking))
+        .then(|| {
+            corner.child(
+                keycap("terminal-live", palette, cx)
+                    .gap(px(6.))
+                    .bg(rgb(palette.panel))
+                    .child(arcade::key_glyph(
+                        palette.fg,
+                        soft_keys::Glyph::Down.pixels(),
+                    ))
+                    .child("Live")
+                    .accessibility_label("Return to the live end of the terminal")
+                    .on_click(cx.listener(|terminal, _, _, cx| {
+                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                        let scrolled_rows = terminal.scrollback.rows();
+                        if terminal.operate(Input::ScrollToBottom { scrolled_rows }) {
+                            terminal.scrollback.return_to_live();
+                            terminal.scroll_remainder = 0.;
+                            terminal.display.clear_selection();
+                        }
+                        cx.notify();
+                    })),
+            )
+        })
     }
 
     fn copy_selection(&mut self, cx: &mut Context<Self>) {
@@ -1176,189 +1675,178 @@ impl Terminal {
         cx.notify();
     }
 
-    /// Find, font, prompt jumps and zoom, opened from the terminal menu.
-    fn display_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let can_copy = self.can_copy();
-        div()
-            .id("terminal-display-controls")
-            .flex()
-            .flex_col()
-            .flex_shrink_0()
-            .gap_1()
-            .max_h(relative(0.4))
-            .overflow_y_scroll()
-            .when(self.show_display_controls, |view| {
-                view.child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap_1()
-                        .child(
-                            button("terminal-display-done", "Done")
-                                .accessibility_label("Close display options")
-                                .on_click(cx.listener(|terminal, _, window, cx| {
-                                    terminal.close_display_controls(window, cx);
-                                })),
-                        )
-                        .child(
-                            button(
-                                "terminal-find",
-                                if self.display.search_open() {
-                                    "Close find"
-                                } else {
-                                    "Find"
-                                },
-                            )
-                            .on_click(cx.listener(
-                                |terminal, _, window, cx| {
-                                    terminal.display.toggle_search(window, cx);
-                                    if terminal.display.search_open() {
-                                        terminal.key_panel = false;
-                                        crate::mobile::show_keyboard();
-                                    } else {
-                                        crate::mobile::Mobile::dismiss_keyboard(window, cx);
-                                    }
-                                    cx.notify();
-                                },
-                            )),
-                        )
-                        .when(self.session.is_some(), |controls| {
-                            controls.child(button("terminal-new-here", "New shell here").on_click(
-                                cx.listener(|terminal, _, window, cx| {
-                                    if let Some(session) = terminal.session.clone() {
-                                        terminal.open_target(
-                                            OpenTerminal::ShellFrom { session },
-                                            false,
-                                            window,
-                                            cx,
-                                        );
-                                    }
-                                }),
-                            ))
-                        })
-                        .child(
-                            button(
-                                "terminal-font",
-                                if self.display.font_field().is_some() {
-                                    "Cancel font"
-                                } else {
-                                    "Font"
-                                },
-                            )
-                            .on_click(cx.listener(
-                                |terminal, _, window, cx| {
-                                    terminal.display.toggle_font_field(window, cx);
-                                    if terminal.display.font_field().is_some() {
-                                        terminal.key_panel = false;
-                                        crate::mobile::show_keyboard();
-                                    } else {
-                                        crate::mobile::Mobile::dismiss_keyboard(window, cx);
-                                    }
-                                    cx.notify();
-                                },
-                            )),
-                        )
-                        .children(
-                            [
-                                ("terminal-prev-prompt", "Previous prompt", true),
-                                ("terminal-next-prompt", "Next prompt", false),
-                            ]
-                            .map(|(id, label, backwards)| {
-                                button(id, label).on_click(cx.listener(
-                                    move |terminal, _, _, cx| {
-                                        terminal.operate(Input::JumpPrompt { backwards });
-                                        cx.notify();
-                                    },
-                                ))
-                            }),
-                        )
-                        .child(
-                            button("terminal-copy-command-output", "Copy command output")
-                                .disabled(!can_copy)
-                                .on_click(cx.listener(|terminal, _, _, cx| {
-                                    if let Some(position) = terminal.display.selection_origin() {
-                                        terminal.operate(Input::CopyCommandOutput {
-                                            sequence: terminal.grid_sequence,
-                                            row: position.row as u16,
-                                            column: position.column as u16,
-                                        });
-                                        cx.notify();
-                                    }
-                                })),
-                        )
-                        .child(button("terminal-select-all", "Select viewport").on_click(
-                            cx.listener(|terminal, _, _, cx| {
-                                if let Some(grid) = &terminal.grid {
-                                    terminal.display.select_all(grid);
-                                    cx.notify();
-                                }
-                            }),
-                        ))
-                        .children(
-                            [
-                                ("terminal-zoom-out", "Zoom out", -1),
-                                ("terminal-zoom-reset", "Reset zoom", 0),
-                                ("terminal-zoom-in", "Zoom in", 1),
-                            ]
-                            .map(|(id, label, delta)| {
-                                button(id, label).on_click(cx.listener(
-                                    move |terminal, _, _, cx| {
-                                        terminal.display.zoom(delta);
-                                        cx.notify();
-                                    },
-                                ))
-                            }),
-                        ),
-                )
-                .children(
-                    self.display
-                        .search_field()
-                        .zip(self.display.search_focus(cx))
-                        .map(|(field, focus)| {
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .gap_1()
-                                .child(crate::keyboard_on_tap(field, focus))
-                                .children(
-                                    [
-                                        ("terminal-prev-match", "Previous match", true),
-                                        ("terminal-next-match", "Next match", false),
-                                    ]
-                                    .map(
-                                        |(id, label, backwards)| {
-                                            button(id, label).on_click(cx.listener(
-                                                move |terminal, _, _, cx| {
-                                                    if let Some(query) = terminal.display.query(cx)
-                                                    {
-                                                        terminal.operate(Input::Find {
-                                                            query: query.to_string(),
-                                                            backwards,
-                                                        });
-                                                        cx.notify();
-                                                    }
-                                                },
-                                            ))
-                                        },
-                                    ),
-                                )
-                        }),
-                )
-                .when_some(
-                    self.display.font_field().zip(self.display.font_focus(cx)),
-                    |view, (field, focus)| {
-                        view.child(crate::keyboard_on_tap(field, focus)).child(
-                            button("terminal-apply-font", "Apply font").on_click(cx.listener(
-                                |terminal, _, window, cx| {
-                                    terminal.display.apply_font(cx);
-                                    crate::mobile::Mobile::dismiss_keyboard(window, cx);
-                                    cx.notify();
-                                },
-                            )),
-                        )
-                    },
-                )
+    fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu_open = false;
+        self.key_panel = false;
+        if self.display.font_field().is_some() {
+            self.display.toggle_font_field(window, cx);
+        }
+        if !self.display.search_open() {
+            self.display.toggle_search(window, cx);
+        }
+        self.find_missed = false;
+        self.find_enter = self.display.search_input().cloned().map(|field| {
+            cx.subscribe_in(&field, window, |terminal, _, event: &InputEvent, _, cx| {
+                match event {
+                    // The newest output is the likely place, so go up from it.
+                    InputEvent::PressEnter { shift, .. } => terminal.find(!shift, cx),
+                    InputEvent::Change => terminal.find_missed = false,
+                    _ => {}
+                }
             })
+        });
+        crate::mobile::show_keyboard();
+        cx.notify();
+    }
+
+    fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.display.search_open() {
+            self.display.toggle_search(window, cx);
+        }
+        self.find_enter = None;
+        self.find_missed = false;
+        crate::mobile::Mobile::dismiss_keyboard(window, cx);
+        cx.notify();
+    }
+
+    fn find(&mut self, backwards: bool, cx: &mut Context<Self>) {
+        let Some(query) = self.display.query(cx) else {
+            return;
+        };
+        self.find_missed = false;
+        if self.operate(Input::Find {
+            query: query.to_string(),
+            backwards,
+        }) {
+            self.display.clear_selection();
+        }
+        cx.notify();
+    }
+
+    fn jump_prompt(&mut self, backwards: bool, cx: &mut Context<Self>) {
+        if self.operate(Input::JumpPrompt { backwards }) {
+            self.scrollback.jump();
+            self.display.clear_selection();
+        }
+        cx.notify();
+    }
+
+    /// Find's own row, so that the results it moves to stay in view.
+    fn find_bar(
+        &self,
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let (field, focus) = self
+            .display
+            .search_field()
+            .zip(self.display.search_focus(cx))?;
+        Some(
+            div()
+                .id("terminal-find-bar")
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap_1()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(crate::keyboard_on_tap(field, focus)),
+                )
+                .when(self.find_missed, |bar| {
+                    bar.child(
+                        div()
+                            .id("terminal-find-missed")
+                            .role(gpui::Role::Status)
+                            .flex_shrink_0()
+                            .text_sm()
+                            .text_color(rgb(palette.muted))
+                            .child("No match"),
+                    )
+                })
+                .children(
+                    [
+                        (
+                            "terminal-prev-match",
+                            soft_keys::Glyph::Up,
+                            "Previous match",
+                            true,
+                        ),
+                        (
+                            "terminal-next-match",
+                            soft_keys::Glyph::Down,
+                            "Next match",
+                            false,
+                        ),
+                    ]
+                    .map(|(id, glyph, label, backwards)| {
+                        keycap(id, palette, cx)
+                            .child(arcade::key_glyph(palette.fg, glyph.pixels()))
+                            .accessibility_label(label)
+                            .on_click(cx.listener(move |terminal, _, _, cx| {
+                                terminal.find(backwards, cx);
+                            }))
+                    }),
+                )
+                .child(
+                    button("terminal-find-done", "Done")
+                        .ghost()
+                        .accessibility_label("Close find")
+                        .on_click(cx.listener(|terminal, _, window, cx| {
+                            terminal.close_find(window, cx);
+                        })),
+                ),
+        )
+    }
+
+    fn open_font(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu_open = false;
+        self.key_panel = false;
+        if self.display.search_open() {
+            self.close_find(window, cx);
+        }
+        if self.display.font_field().is_none() {
+            self.display.toggle_font_field(window, cx);
+        }
+        crate::mobile::show_keyboard();
+        cx.notify();
+    }
+
+    fn font_bar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let (field, focus) = self.display.font_field().zip(self.display.font_focus(cx))?;
+        Some(
+            div()
+                .id("terminal-font-bar")
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap_1()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(crate::keyboard_on_tap(field, focus)),
+                )
+                .child(
+                    button("terminal-apply-font", "Apply")
+                        .accessibility_label("Use this terminal font")
+                        .on_click(cx.listener(|terminal, _, window, cx| {
+                            terminal.display.apply_font(cx);
+                            crate::mobile::Mobile::dismiss_keyboard(window, cx);
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    button("terminal-font-cancel", "Cancel")
+                        .ghost()
+                        .on_click(cx.listener(|terminal, _, window, cx| {
+                            terminal.display.toggle_font_field(window, cx);
+                            crate::mobile::Mobile::dismiss_keyboard(window, cx);
+                            cx.notify();
+                        })),
+                ),
+        )
     }
 
     fn can_copy(&self) -> bool {
@@ -1367,23 +1855,20 @@ impl Terminal {
             .is_some_and(|grid| self.display.selected_text(grid).is_some())
     }
 
-    fn close_display_controls(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.show_display_controls = false;
-        let editing = self.display.search_open() || self.display.font_field().is_some();
-        if self.display.search_open() {
-            self.display.toggle_search(window, cx);
-        }
-        if self.display.font_field().is_some() {
-            self.display.toggle_font_field(window, cx);
-        }
-        if editing {
-            crate::mobile::Mobile::dismiss_keyboard(window, cx);
-        }
-        cx.notify();
+    fn send_keys(&mut self, keys: &str) -> bool {
+        self.type_input(|operator| operator.keys(keys))
     }
 
-    fn send_keys(&mut self, keys: &str) -> bool {
-        self.send_input(|operator| operator.keys(keys))
+    /// Send what the user typed or pasted. The host follows it to the live end,
+    /// and a selection made before it no longer matters.
+    fn type_input(&mut self, send: impl FnOnce(&Operator) -> io::Result<()>) -> bool {
+        let sent = self.send_input(send);
+        if sent {
+            self.display.clear_selection();
+            self.scrollback.reset();
+            self.scroll_remainder = 0.;
+        }
+        sent
     }
 
     fn send_input(&mut self, send: impl FnOnce(&Operator) -> io::Result<()>) -> bool {
@@ -1394,10 +1879,6 @@ impl Terminal {
             return false;
         };
         self.error = send(operator).err().map(|error| error.to_string());
-        if self.error.is_none() {
-            self.display.clear_selection();
-            self.scroll_remainder = 0.;
-        }
         self.error.is_none()
     }
 
@@ -1406,6 +1887,7 @@ impl Terminal {
             && matches!(self.phase, Phase::Running | Phase::Starting)
         {
             self.error = operator.close().err().map(|error| error.to_string());
+            self.closed_by_user = self.error.is_none();
             cx.notify();
             return;
         }
@@ -1416,11 +1898,19 @@ impl Terminal {
         self.review = None;
         self.pending_paste = None;
         self.phase = Phase::Closed;
+        self.resuming = false;
+        self.reattach.finished();
         cx.notify();
     }
 
     fn reconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open(self.session.clone(), self.session.is_none(), window, cx);
+        let exited = matches!(self.phase, Phase::Exited(_));
+        self.open(
+            self.session.clone(),
+            self.session.is_none() && !exited,
+            window,
+            cx,
+        );
     }
 
     fn status(&self) -> (SharedString, bool) {
@@ -1429,6 +1919,7 @@ impl Terminal {
                 "Choose a running terminal or start a new one.".into(),
                 false,
             ),
+            Phase::Connecting if self.resuming => ("Reconnecting…".into(), false),
             Phase::Connecting => ("Verifying terminal access…".into(), false),
             Phase::Review => ("Review before running.".into(), false),
             Phase::Starting => ("Starting…".into(), false),
@@ -1451,12 +1942,17 @@ impl Terminal {
             .overflow_y_scroll()
             .children(self.available.iter().enumerate().map(|(index, session)| {
                 let id = session.id.clone();
+                let (title, place) = terminal_touch::session_label(session);
                 arcade::tappable_card(("resume-terminal", index), palette, false)
-                    .child(format!(
-                        "Terminal {} · {}",
-                        index + 1,
-                        session.cwd.display()
-                    ))
+                    .child(div().min_w_0().truncate().child(title))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .text_color(rgb(palette.muted))
+                            .child(place),
+                    )
                     .on_click(cx.listener(move |terminal, _, window, cx| {
                         terminal.open(Some(id.clone()), false, window, cx);
                     }))
@@ -1488,7 +1984,7 @@ impl Terminal {
                         )
                         .on_click(cx.listener(|terminal, _, _, cx| {
                             if let Some(review) = terminal.copied_command.clone() {
-                                terminal.paste(review.command, true, cx);
+                                terminal.paste(review.command, PasteFrom::Review, cx);
                             }
                             cx.notify();
                         })),
@@ -1531,7 +2027,8 @@ impl Terminal {
             if self.key_panel && !self.keyboard_was_visible {
                 self.key_panel = false;
             }
-        } else if self.keyboard_was_visible && self.focus.is_focused(window) {
+        } else if self.keyboard_was_visible && self.is_terminal_focused(window) {
+            #[cfg(target_os = "ios")]
             set_keyboard_focus(&self.focus, Some(false));
         }
         self.keyboard_was_visible = height.is_some();
@@ -1545,6 +2042,15 @@ impl Terminal {
             .map_or(DEFAULT_PANEL_HEIGHT, f32::from)
             .clamp(180., most.max(180.));
         px(height)
+    }
+
+    /// Bring up the keyboard for the way this terminal takes text.
+    fn show_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.compose {
+            self.edit_draft(window, cx);
+        } else {
+            self.show_system_keyboard(window, cx);
+        }
     }
 
     fn show_system_keyboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1562,47 +2068,95 @@ impl Terminal {
     fn toggle_key_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         arcade::haptics::trigger(arcade::haptics::Haptic::Light);
         if self.key_panel {
-            self.show_system_keyboard(window, cx);
+            self.show_input(window, cx);
             return;
         }
         self.key_panel = true;
+        self.set_composing(None);
         self.focus.focus(window, cx);
         if self.focus.is_focused(window) {
             set_keyboard_focus(&self.focus, Some(false));
         }
+        #[cfg(target_os = "ios")]
+        crate::mobile::end_native_editing();
         crate::mobile::hide_keyboard_now();
         cx.notify();
     }
 
     fn toggle_keyboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-        let keyboard_up =
-            Self::system_keyboard_height(window).is_some() && self.focus.is_focused(window);
-        if keyboard_up || self.key_panel {
-            self.key_panel = false;
+        let keyboard_up = self.is_typing(window);
+        if !keyboard_up && !self.key_panel {
+            self.show_input(window, cx);
+            return;
+        }
+        self.key_panel = false;
+        #[cfg(target_os = "ios")]
+        {
+            // The terminal keeps the focus, so a hardware keyboard goes on
+            // working without the one on screen.
+            self.set_composing(None);
+            set_keyboard_focus(&self.focus, Some(false));
+            crate::mobile::end_native_editing();
+            crate::mobile::hide_keyboard_now();
+        }
+        #[cfg(target_os = "android")]
+        {
             clear_keyboard_focus(&self.focus);
             crate::mobile::Mobile::dismiss_keyboard(window, cx);
-            cx.notify();
-        } else {
-            self.show_system_keyboard(window, cx);
         }
+        cx.notify();
+    }
+
+    /// Switch between the compose line and direct typing for this kind of
+    /// terminal. A draft waits for the compose line to come back.
+    fn toggle_compose(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+        let keyboard_up = self.is_typing(window);
+        self.compose = !self.compose;
+        self.set_composing(None);
+        if crate::preferences::save_terminal_composes(self.kind, self.compose).is_err() {
+            self.notice = Some("The input choice could not be saved for the next terminal.".into());
+        }
+        if keyboard_up || self.compose && !self.key_panel {
+            self.show_input(window, cx);
+        } else if !self.compose {
+            self.focus_keyboard(window, cx);
+        }
+        cx.notify();
     }
 
     fn soft_key(&mut self, action: Action, cx: &mut Context<Self>) {
         arcade::haptics::trigger(arcade::haptics::Haptic::Light);
         match action {
-            Action::Key(key) => self.send_key(TerminalKey {
-                name: key.name.into(),
-                shift: key.shift,
-                control: key.control,
-                ..Default::default()
-            }),
+            Action::Key(key) => self.send_key(soft_key_event(key)),
             Action::Text(text) => self.commit_text(text, cx),
             Action::StickyControl => self.sticky_control = !self.sticky_control,
             Action::StickyAlt => self.sticky_alt = !self.sticky_alt,
             Action::Paste => self.paste_clipboard(cx),
         }
         cx.notify();
+    }
+
+    /// Press a held key until the finger lifts.
+    fn repeat_key(&mut self, action: Action, cx: &mut Context<Self>) {
+        self.soft_key(action, cx);
+        let Action::Key(key) = action else {
+            return;
+        };
+        self.key_repeat = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(KEY_REPEAT).await;
+                let sent = this.update(cx, |terminal, cx| {
+                    terminal.send_key(soft_key_event(key));
+                    cx.notify();
+                    terminal.phase == Phase::Running && terminal.error.is_none()
+                });
+                if !sent.unwrap_or(false) {
+                    break;
+                }
+            }
+        }));
     }
 
     fn soft_key_button(
@@ -1625,6 +2179,10 @@ impl Terminal {
         }
         .selected(selected)
         .when(selected, |key| key.border_color(rgb(palette.accent)))
+        .when(
+            matches!(key.action, Action::Key(key) if key.repeats()),
+            |cap| cap.child(hold_to_repeat(key.action, cx)),
+        )
         .accessibility_label(accessible)
         .on_click(cx.listener(move |terminal, _, _, cx| terminal.soft_key(key.action, cx)))
     }
@@ -1640,7 +2198,8 @@ impl Terminal {
     ) -> impl IntoElement {
         let input_focus = self.focus.clone();
         let input_target = cx.entity();
-        let dismiss = keyboard_up && self.focus.is_focused(window);
+        let dismiss = keyboard_up && self.is_terminal_focused(window);
+        let more = self.key_scroll.max_offset().x + self.key_scroll.offset().x > px(1.);
         div()
             .relative()
             .flex()
@@ -1648,6 +2207,8 @@ impl Terminal {
             .items_center()
             .gap_1()
             .track_focus(&self.focus)
+            // A tap between two keys leaves the focus with the compose line.
+            .on_any_mouse_down(|_, window, _| window.prevent_default())
             .capture_key_down(cx.listener(Self::key))
             .child(
                 canvas(
@@ -1665,17 +2226,50 @@ impl Terminal {
             )
             .child(
                 div()
-                    .id("terminal-accessory")
+                    .relative()
                     .flex()
                     .flex_1()
                     .min_w_0()
-                    .gap_1()
-                    .overflow_x_scroll()
-                    .children(
-                        soft_keys::ACCESSORY
-                            .iter()
-                            .map(|key| self.soft_key_button(key, palette, cx)),
-                    ),
+                    .child(
+                        div()
+                            .id("terminal-accessory")
+                            .flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .overflow_x_scroll()
+                            .track_scroll(&self.key_scroll)
+                            .children(
+                                soft_keys::ACCESSORY
+                                    .iter()
+                                    .map(|key| self.soft_key_button(key, palette, cx)),
+                            ),
+                    )
+                    // The row goes on past its edge.
+                    .when(more, |row| {
+                        let edge = gpui::Hsla::from(rgb(palette.bg));
+                        row.child(div().absolute().top_0().bottom_0().right_0().w(px(28.)).bg(
+                            linear_gradient(
+                                90.,
+                                linear_color_stop(edge.opacity(0.), 0.),
+                                linear_color_stop(edge, 1.),
+                            ),
+                        ))
+                    }),
+            )
+            .child(
+                keycap("terminal-compose", palette, cx)
+                    .label("Aa")
+                    .selected(self.compose)
+                    .when(self.compose, |key| key.border_color(rgb(palette.accent)))
+                    .accessibility_label(if self.compose {
+                        "Compose line on. Switch to direct typing"
+                    } else {
+                        "Compose line off. Write with autocorrect"
+                    })
+                    .on_click(cx.listener(|terminal, _, window, cx| {
+                        terminal.toggle_compose(window, cx);
+                    })),
             )
             .child(
                 keycap("terminal-more-keys", palette, cx)
@@ -1735,7 +2329,7 @@ impl Terminal {
                         .accessibility_label("Show system keyboard")
                         .on_click(cx.listener(|terminal, _, window, cx| {
                             arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                            terminal.show_system_keyboard(window, cx);
+                            terminal.show_input(window, cx);
                         })),
                 ),
             )
@@ -1758,6 +2352,7 @@ impl Terminal {
     fn phase_label(&self) -> (&'static str, Tone) {
         match self.phase {
             Phase::Choosing => ("CHOOSE", Tone::Muted),
+            Phase::Connecting if self.resuming => ("RECONNECTING", Tone::Accent),
             Phase::Connecting => ("CONNECTING", Tone::Accent),
             Phase::Review => ("REVIEW", Tone::Warning),
             Phase::Starting => ("STARTING", Tone::Accent),
@@ -1774,6 +2369,15 @@ impl Terminal {
             .as_deref()
             .filter(|title| !title.is_empty())
             .unwrap_or(self.title())
+    }
+
+    /// Where the running terminal is, for a second line in the header.
+    pub(crate) fn header_context(&self) -> Option<String> {
+        if self.phase != Phase::Running && !self.resuming {
+            return None;
+        }
+        let directory = self.directory.as_ref()?.display().to_string();
+        Some(terminal_touch::path_tail(&directory))
     }
 
     /// The connection state and the terminal menu, for the screen header.
@@ -1827,12 +2431,19 @@ impl Terminal {
             )
     }
 
-    /// Paste, copy, display options and closing: actions, not keys.
+    /// Actions on the text, on the view and on the terminal itself: not keys.
     fn menu(&self, palette: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let running = self.phase == Phase::Running;
-        let closable = running;
+        let can_copy = self.can_copy();
+        let has_draft = self.compose && !self.draft(cx).trim().is_empty();
         let item =
             |id: &'static str, label: &'static str| button(id, label).w_full().flex_shrink_0();
+        let section = |label: &'static str| {
+            arcade::eyebrow(palette, Tone::Muted, label, cx)
+                .flex_shrink_0()
+                .pt(px(4.))
+        };
+        let pair = || div().flex().flex_shrink_0().gap_1();
         // The terminal body can be shorter than the menu, as on a landscape
         // phone with the keyboard up. The frame spans the body; the card
         // stays no taller than it and scrolls, so every action stays reachable.
@@ -1841,7 +2452,7 @@ impl Terminal {
             .top(px(4.))
             .bottom(px(4.))
             .right_0()
-            .w(px(260.))
+            .w(px(280.))
             .max_w_full()
             .flex()
             .flex_col();
@@ -1854,6 +2465,9 @@ impl Terminal {
             .p(px(8.))
             .border_color(rgb(palette.line_strong))
             .occlude()
+            .when(self.grid.is_some() || running, |menu| {
+                menu.child(section("EDIT"))
+            })
             .when(running, |menu| {
                 menu.child(item("terminal-menu-paste", "Paste").on_click(cx.listener(
                     |terminal, _, _, cx| {
@@ -1863,70 +2477,168 @@ impl Terminal {
                     },
                 )))
             })
-            .when(self.grid.is_some(), |menu| {
+            .when(running && has_draft, |menu| {
                 menu.child(
-                    item(
-                        "terminal-copy-selection",
-                        if self.copy_feedback.is_some() {
-                            "Copied ✓"
-                        } else {
-                            "Copy selection"
-                        },
-                    )
-                    .disabled(!self.can_copy())
-                    // The menu stays open to show "Copied ✓".
-                    .on_click(cx.listener(|terminal, _, _, cx| terminal.copy_selection(cx))),
-                )
-                .child(
-                    item(
-                        "terminal-display-options",
-                        if self.show_display_controls {
-                            "Close display options"
-                        } else {
-                            "Display options"
-                        },
-                    )
-                    .on_click(cx.listener(|terminal, _, window, cx| {
-                        terminal.menu_open = false;
-                        if terminal.show_display_controls {
-                            terminal.close_display_controls(window, cx);
-                        } else {
-                            terminal.show_display_controls = true;
+                    item("terminal-insert-draft", "Insert draft")
+                        .accessibility_label("Place the draft at the prompt without Enter")
+                        .on_click(cx.listener(|terminal, _, window, cx| {
+                            terminal.menu_open = false;
+                            terminal.send_draft(false, window, cx);
                             cx.notify();
-                        }
-                    })),
+                        })),
                 )
             })
-            .when(running && self.allow_clipboard_reads, |menu| {
+            .when(self.grid.is_some(), |menu| {
                 menu.child(
-                    item("terminal-revoke-clipboard", "Ask before clipboard reads").on_click(
-                        cx.listener(|terminal, _, _, cx| {
-                            terminal.allow_clipboard_reads = false;
-                            terminal.menu_open = false;
-                            cx.notify();
+                    pair()
+                        .child(
+                            button(
+                                "terminal-copy-selection",
+                                if self.copy_feedback.is_some() {
+                                    "Copied ✓"
+                                } else {
+                                    "Copy"
+                                },
+                            )
+                            .flex_1()
+                            .accessibility_label("Copy selection")
+                            .disabled(!can_copy)
+                            // The menu stays open to show "Copied ✓".
+                            .on_click(
+                                cx.listener(|terminal, _, _, cx| terminal.copy_selection(cx)),
+                            ),
+                        )
+                        .child(
+                            button("terminal-select-all", "Select all")
+                                .flex_1()
+                                .accessibility_label("Select everything on screen")
+                                .on_click(cx.listener(|terminal, _, _, cx| {
+                                    terminal.menu_open = false;
+                                    terminal.select_all(cx);
+                                })),
+                        ),
+                )
+            })
+            .when(running, |menu| {
+                menu.child(
+                    item("terminal-copy-command-output", "Copy command output")
+                        .disabled(!can_copy)
+                        .on_click(cx.listener(|terminal, _, _, cx| {
+                            if let Some(position) = terminal.display.selection_origin() {
+                                terminal.menu_open = false;
+                                terminal.operate(Input::CopyCommandOutput {
+                                    sequence: terminal.grid_sequence,
+                                    row: position.row as u16,
+                                    column: position.column as u16,
+                                });
+                                cx.notify();
+                            }
+                        })),
+                )
+                .when(!can_copy, |menu| {
+                    menu.child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(8.))
+                            .text_sm()
+                            .text_color(rgb(palette.muted))
+                            .child("Hold a word in the output to copy all of it."),
+                    )
+                })
+                .child(section("FIND"))
+                .child(item("terminal-find", "Find in terminal").on_click(
+                    cx.listener(|terminal, _, window, cx| terminal.open_find(window, cx)),
+                ))
+                .child(
+                    pair().children(
+                        [
+                            ("terminal-prev-prompt", "Prompt up", "Previous prompt", true),
+                            ("terminal-next-prompt", "Prompt down", "Next prompt", false),
+                        ]
+                        .map(|(id, label, accessible, backwards)| {
+                            button(id, label)
+                                .flex_1()
+                                .accessibility_label(accessible)
+                                .on_click(cx.listener(move |terminal, _, _, cx| {
+                                    terminal.jump_prompt(backwards, cx);
+                                }))
                         }),
                     ),
                 )
             })
-            .when(closable, |menu| {
-                menu.child(
-                    item("terminal-disconnect", "Close terminal")
-                        .danger()
-                        .accessibility_label("End the terminal process")
-                        .on_click(cx.listener(|terminal, _, window, cx| {
-                            arcade::haptics::trigger(arcade::haptics::Haptic::Warning);
-                            terminal.menu_open = false;
-                            terminal.close(window, cx);
-                        })),
+            .when(self.grid.is_some(), |menu| {
+                menu.child(section("VIEW")).child(
+                    pair()
+                        .children(
+                            [
+                                ("terminal-zoom-out", "−", "Smaller text", -1),
+                                ("terminal-zoom-reset", "Size", "Default text size", 0),
+                                ("terminal-zoom-in", "+", "Larger text", 1),
+                            ]
+                            .map(|(id, label, accessible, delta)| {
+                                button(id, label)
+                                    .flex_1()
+                                    .accessibility_label(accessible)
+                                    .on_click(cx.listener(move |terminal, _, _, cx| {
+                                        terminal.zoom(delta, cx);
+                                    }))
+                            }),
+                        )
+                        .child(
+                            button("terminal-font", "Font")
+                                .flex_1()
+                                .accessibility_label("Terminal font")
+                                .on_click(cx.listener(|terminal, _, window, cx| {
+                                    terminal.open_font(window, cx);
+                                })),
+                        ),
                 )
             })
+            .when(running, |menu| {
+                menu.child(section("SESSION"))
+                    .when(self.session.is_some(), |menu| {
+                        menu.child(item("terminal-new-here", "New shell here").on_click(
+                            cx.listener(|terminal, _, window, cx| {
+                                if let Some(session) = terminal.session.clone() {
+                                    terminal.menu_open = false;
+                                    terminal.open_target(
+                                        OpenTerminal::ShellFrom { session },
+                                        false,
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            }),
+                        ))
+                    })
+                    .when(self.allow_clipboard_reads, |menu| {
+                        menu.child(
+                            item("terminal-revoke-clipboard", "Ask before clipboard reads")
+                                .on_click(cx.listener(|terminal, _, _, cx| {
+                                    terminal.allow_clipboard_reads = false;
+                                    terminal.menu_open = false;
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .child(
+                        item("terminal-disconnect", "Close terminal")
+                            .danger()
+                            .accessibility_label("End the terminal process")
+                            .on_click(cx.listener(|terminal, _, window, cx| {
+                                arcade::haptics::trigger(arcade::haptics::Haptic::Warning);
+                                terminal.menu_open = false;
+                                terminal.close(window, cx);
+                            })),
+                    )
+            })
             .child(
-                item("terminal-menu-close", "Close menu").on_click(cx.listener(
-                    |terminal, _, _, cx| {
+                item("terminal-menu-close", "Close menu")
+                    .ghost()
+                    .on_click(cx.listener(|terminal, _, _, cx| {
                         terminal.menu_open = false;
                         cx.notify();
-                    },
-                )),
+                    })),
             );
         frame.child(card)
     }
@@ -1980,17 +2692,268 @@ impl Terminal {
     }
 }
 
+/// The compose line on iPhone: a UIKit editor below the GPUI view, which
+/// `Mobile` presents and reports from. The terminal keeps the GPUI focus.
+#[cfg(target_os = "ios")]
+impl Terminal {
+    /// The draft to present, while this terminal takes text through it.
+    pub(crate) fn composer(&self) -> Option<&str> {
+        (self.compose && (self.phase == Phase::Running || self.resuming))
+            .then_some(self.draft.as_str())
+    }
+
+    pub(crate) fn can_send_draft(&self) -> bool {
+        self.phase == Phase::Running && self.pending_paste.is_none()
+    }
+
+    fn draft(&self, _: &gpui::App) -> String {
+        self.draft.clone()
+    }
+
+    fn set_draft(&mut self, text: &str, _: &mut Window, _: &mut Context<Self>) {
+        self.draft = text.to_owned();
+    }
+
+    fn edit_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer_focused(window, cx);
+        crate::mobile::begin_native_editing();
+    }
+
+    /// The editor has the keyboard. The terminal takes the GPUI focus with it,
+    /// so the key row and a hardware keyboard's Escape act on this program.
+    pub(crate) fn composer_focused(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.key_panel = false;
+        self.focus.focus(window, cx);
+        if self.focus.is_focused(window) {
+            set_keyboard_focus(&self.focus, Some(false));
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn composer_edited(&mut self, text: String) {
+        self.draft = text;
+    }
+
+    pub(crate) fn composer_sent(
+        &mut self,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.draft = text;
+        self.send_draft(true, window, cx);
+        cx.notify();
+    }
+
+    /// Return or Backspace in an empty compose line is for the program.
+    pub(crate) fn composer_key(&mut self, name: &str, cx: &mut Context<Self>) {
+        self.send_key(TerminalKey {
+            name: name.into(),
+            ..Default::default()
+        });
+        cx.notify();
+    }
+}
+
+/// The compose line on Android: a GPUI text area with its own focus.
+#[cfg(target_os = "android")]
+impl Terminal {
+    fn draft(&self, cx: &gpui::App) -> String {
+        self.editor
+            .as_ref()
+            .map(|editor| editor.state.read(cx).value().to_string())
+            .unwrap_or_default()
+    }
+
+    fn set_draft(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let state = self.editor(window, cx).state.clone();
+        state.update(cx, |state, cx| state.set_value(text.to_owned(), window, cx));
+    }
+
+    fn editor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> &Editor {
+        if self.editor.is_none() {
+            use gpui::Focusable as _;
+            let enter = crate::preferences::load_enter_key();
+            let state = cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .submit_on_enter(enter == crate::preferences::EnterKey::Send)
+                    .input_action(TextInputAction::Enter)
+                    .auto_grow(1, 5)
+                    .placeholder("Write to the terminal")
+            });
+            let focus = state.focus_handle(cx);
+            let events = cx.subscribe_in(&state, window, Self::editor_event);
+            self.editor = Some(Editor {
+                state,
+                focus,
+                _events: events,
+            });
+        }
+        self.editor.as_ref().expect("the editor was just created")
+    }
+
+    fn editor_event(
+        &mut self,
+        _: &Entity<TextareaState>,
+        event: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            InputEvent::Focus => {
+                self.key_panel = false;
+                // Before the keyboard asks what kind of field this is.
+                crate::android_ime::set_prose_focus(true);
+            }
+            InputEvent::Blur => crate::android_ime::set_prose_focus(false),
+            InputEvent::Change if self.draft(cx) == "\n" => {
+                // Return in an empty compose line is for the program.
+                self.set_draft("", window, cx);
+                self.composer_enter(cx);
+            }
+            InputEvent::PressEnter {
+                secondary: false,
+                shift: false,
+            } if crate::preferences::load_enter_key() == crate::preferences::EnterKey::Send => {
+                if self.draft(cx).trim().is_empty() {
+                    self.composer_enter(cx);
+                } else {
+                    self.send_draft(true, window, cx);
+                }
+            }
+            _ => {}
+        }
+        crate::mobile::keyboard(event, window, cx);
+        cx.notify();
+    }
+
+    fn composer_enter(&mut self, cx: &mut Context<Self>) {
+        self.send_key(TerminalKey {
+            name: "enter".into(),
+            ..Default::default()
+        });
+        cx.notify();
+    }
+
+    fn edit_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.key_panel = false;
+        let focus = self.editor(window, cx).focus.clone();
+        if focus.is_focused(window) {
+            // Android's Back hid the keyboard and left the focus.
+            crate::mobile::show_keyboard();
+        } else {
+            focus.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn compose_row(
+        &mut self,
+        palette: Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        if !self.compose {
+            return None;
+        }
+        let editor = self.editor(window, cx);
+        let (state, focus) = (editor.state.clone(), editor.focus.clone());
+        let empty = state.read(cx).value().trim().is_empty();
+        Some(
+            div()
+                .id("terminal-compose-line")
+                .flex()
+                .flex_shrink_0()
+                .items_end()
+                .gap_1()
+                // The field takes its own taps. One beside it or on Send while
+                // that is off would otherwise close the keyboard.
+                .on_any_mouse_down(|_, window, _| window.prevent_default())
+                // A hardware keyboard's Escape, and its arrows while there is
+                // no draft to move in, are for the program.
+                .capture_key_down(cx.listener(|terminal, event: &KeyDownEvent, window, cx| {
+                    let draft_empty = terminal.draft(cx).is_empty();
+                    if terminal_touch::passes_compose_line(
+                        &event.keystroke.key,
+                        event.keystroke.modifiers.control,
+                        draft_empty,
+                    ) {
+                        terminal.key(event, window, cx);
+                    }
+                }))
+                .child(div().flex_1().min_w_0().child(crate::keyboard_on_tap(
+                    Textarea::new(&state).min_h(px(arcade::PRIMARY_HEIGHT)),
+                    focus,
+                )))
+                .child(
+                    arcade::primary_keycap(button("terminal-compose-send", "Send"), palette)
+                        .min_h(px(arcade::PRIMARY_HEIGHT))
+                        .disabled(empty || self.pending_paste.is_some())
+                        .accessibility_label("Send to the terminal and press Enter")
+                        .on_click(cx.listener(|terminal, _, window, cx| {
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                            terminal.send_draft(true, window, cx);
+                        })),
+                ),
+        )
+    }
+}
+
 impl Drop for Terminal {
     fn drop(&mut self) {
         #[cfg(target_os = "android")]
-        crate::android_ime::clear_terminal_pinch(&self.focus);
+        {
+            crate::android_ime::clear_terminal_pinch(&self.focus);
+            if self.editor.is_some() {
+                crate::android_ime::set_prose_focus(false);
+            }
+        }
         clear_keyboard_focus(&self.focus);
     }
+}
+
+fn soft_key_event(key: soft_keys::Key) -> TerminalKey {
+    TerminalKey {
+        name: key.name.into(),
+        shift: key.shift,
+        control: key.control,
+        ..Default::default()
+    }
+}
+
+/// Claims a long press on the key it covers and presses the key until the
+/// finger lifts. A claimed press is no tap, so the key does not also click.
+fn hold_to_repeat(action: Action, cx: &mut Context<Terminal>) -> impl IntoElement + use<> {
+    let terminal = cx.entity().downgrade();
+    canvas(
+        |bounds, window, _| window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal),
+        move |_, hitbox, window, _| {
+            window.on_mouse_event(move |event: &gpui::LongPressEvent, phase, window, cx| {
+                if phase != gpui::DispatchPhase::Bubble {
+                    return;
+                }
+                match event.phase {
+                    gpui::TouchPhase::Started if hitbox.is_hovered_at(event.position, window) => {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        let _ = terminal.update(cx, |terminal, cx| terminal.repeat_key(action, cx));
+                    }
+                    gpui::TouchPhase::Ended | gpui::TouchPhase::Cancelled => {
+                        let _ = terminal.update(cx, |terminal, _| terminal.key_repeat = None);
+                    }
+                    _ => {}
+                }
+            });
+        },
+    )
+    .absolute()
+    .inset_0()
 }
 
 /// A small terminal key cap with a crisp bottom bevel.
 fn keycap(id: &'static str, palette: Palette, cx: &gpui::App) -> Button {
     Button::new(id)
+        .relative()
         .min_h(px(arcade::TOUCH_TARGET))
         .min_w(px(40.))
         .px(px(8.))
@@ -2007,9 +2970,14 @@ fn button(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>) -> But
         .flex_shrink_0()
 }
 
-// The native keyboard keeps marked text in its own composition buffer. The
-// terminal only receives commits, with no local copy of its input or history.
-const ANDROID_SURROUNDING_TEXT: usize = 128;
+// The native keyboard keeps marked text in its own composition buffer and the
+// terminal shows a copy of it at the cursor. The program receives commits only,
+// and OX keeps no history of what was typed.
+//
+// Both keyboards ask how much text lies before the caret: Android to count the
+// characters it deletes, iOS to decide whether a held Backspace has anything
+// left to repeat for. This caret stands in the middle of that many characters.
+const SURROUNDING_TEXT: usize = 128;
 
 impl EntityInputHandler for Terminal {
     fn text_for_range(
@@ -2023,7 +2991,7 @@ impl EntityInputHandler for Terminal {
         // Place placeholders around the caret so it can count Backspace and
         // Delete without exposing PTY input.
         (cfg!(target_os = "android") && range == (0..usize::MAX))
-            .then(|| " ".repeat(ANDROID_SURROUNDING_TEXT * 2))
+            .then(|| " ".repeat(SURROUNDING_TEXT * 2))
     }
 
     fn selected_text_range(
@@ -2032,31 +3000,36 @@ impl EntityInputHandler for Terminal {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        let caret = if cfg!(target_os = "android") {
-            ANDROID_SURROUNDING_TEXT
-        } else {
-            0
-        };
         Some(UTF16Selection {
-            range: caret..caret,
+            range: SURROUNDING_TEXT..SURROUNDING_TEXT,
             reversed: false,
         })
     }
 
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
-        None
+        self.composing
+            .as_ref()
+            .map(|text| SURROUNDING_TEXT..SURROUNDING_TEXT + text.encode_utf16().count())
     }
 
-    fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {}
+    /// The keyboard accepts the composition as it stands.
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = self.composing.take() {
+            self.set_composing(None);
+            self.commit_text(&text, cx);
+        }
+    }
 
     fn replace_and_mark_text_in_range(
         &mut self,
         _: Option<Range<usize>>,
-        _: &str,
+        text: &str,
         _: Option<Range<usize>>,
         _: &mut Window,
-        _: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) {
+        self.set_composing((!text.is_empty()).then(|| text.to_owned()));
+        cx.notify();
     }
 
     fn replace_text_in_range(
@@ -2066,13 +3039,17 @@ impl EntityInputHandler for Terminal {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.composing.is_some() {
+            self.set_composing(None);
+            cx.notify();
+        }
         if cfg!(target_os = "android") && text.is_empty() {
             if let Some(range) = range {
-                let backspaces = ANDROID_SURROUNDING_TEXT.saturating_sub(range.start);
+                let backspaces = SURROUNDING_TEXT.saturating_sub(range.start);
                 let deletes = range
                     .end
-                    .saturating_sub(ANDROID_SURROUNDING_TEXT)
-                    .min(ANDROID_SURROUNDING_TEXT);
+                    .saturating_sub(SURROUNDING_TEXT)
+                    .min(SURROUNDING_TEXT);
                 let mut events = Vec::with_capacity(3);
                 for (name, mut presses) in [("backspace", backspaces), ("delete", deletes)] {
                     if presses == 0 {
@@ -2096,7 +3073,7 @@ impl EntityInputHandler for Terminal {
                     }
                 }
                 if !events.is_empty()
-                    && self.send_input(|operator| operator.operate(Input::KeySequence { events }))
+                    && self.type_input(|operator| operator.operate(Input::KeySequence { events }))
                 {
                     self.sticky_control = false;
                     self.sticky_alt = false;
@@ -2148,12 +3125,17 @@ impl EntityInputHandler for Terminal {
 impl Render for Terminal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::get(cx);
+        let selecting = self.display.selecting();
+        if selecting && !self.selecting {
+            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+        }
+        self.selecting = selecting;
         if self.phase == Phase::Running {
             let theme = client_theme(palette);
             if self.theme != Some(theme) && self.operate(Input::Theme { theme }) {
                 self.theme = Some(theme);
             }
-            let focused = self.focus.is_focused(window) && window.is_window_active();
+            let focused = self.is_terminal_focused(window) && window.is_window_active();
             if self.focused != focused && self.operate(Input::Focus { focused }) {
                 self.focused = focused;
                 if focused {
@@ -2287,20 +3269,14 @@ impl Render for Terminal {
                                         palette,
                                     )
                                     .on_click(cx.listener(
-                                        |terminal, _, _, cx| {
-                                            if let Some((text, from_review)) =
-                                                terminal.pending_paste.take()
-                                            {
-                                                terminal.send_paste(&text, from_review);
-                                            }
-                                            cx.notify();
+                                        |terminal, _, window, cx| {
+                                            terminal.answer_paste(true, window, cx);
                                         },
                                     )),
                                 )
                                 .child(button("terminal-cancel-paste", "Cancel").on_click(
-                                    cx.listener(|terminal, _, _, cx| {
-                                        terminal.pending_paste = None;
-                                        cx.notify();
+                                    cx.listener(|terminal, _, window, cx| {
+                                        terminal.answer_paste(false, window, cx);
                                     }),
                                 )),
                         ),
@@ -2314,9 +3290,8 @@ impl Render for Terminal {
                         .overflow_y_scroll(),
                 )
             })
-            .when(self.grid.is_some() && self.show_display_controls, |view| {
-                view.child(self.display_controls(cx))
-            })
+            .children(self.find_bar(palette, cx))
+            .children(self.font_bar(cx))
             .when(!reviewing && self.phase != Phase::Choosing, |view| {
                 view.child(self.screen(palette, window, cx))
                     .when_some(
@@ -2327,8 +3302,14 @@ impl Render for Terminal {
                             view.child(self.copied_command_review(command, palette, cx))
                         },
                     )
-                    .when(running, |view| {
-                        view.child(self.accessory_row(keyboard_up, palette, window, cx))
+                    // Coming back from a dropped connection keeps the keys, and
+                    // with them the keyboard, in place.
+                    .when(running || self.resuming, |view| {
+                        let view = view
+                            .child(self.accessory_row(keyboard_up, palette, window, cx));
+                        #[cfg(target_os = "android")]
+                        let view = view.children(self.compose_row(palette, window, cx));
+                        view
                             .when(self.key_panel, |view| {
                                 view.child(self.key_panel_view(palette, window, cx))
                             })
@@ -2384,12 +3365,16 @@ impl Render for Terminal {
                             )
                         })
                         .when(reconnect, |row| {
+                            let (label, accessible) = terminal_touch::restart_label(
+                                matches!(self.phase, Phase::Exited(_)),
+                                self.session.is_some(),
+                            );
                             row.child(
                                 arcade::primary_keycap(
-                                    button("terminal-reconnect", "Reconnect"),
+                                    button("terminal-reconnect", label),
                                     palette,
                                 )
-                                .accessibility_label("Reconnect to the host terminal")
+                                .accessibility_label(accessible)
                                 .on_click(cx.listener(|terminal, _, window, cx| {
                                     arcade::haptics::trigger(arcade::haptics::Haptic::Medium);
                                     terminal.reconnect(window, cx);
