@@ -8,7 +8,7 @@ use ox_host_web::terminal_protocol::{
     OpenTerminal, antigravity_auth_code, antigravity_login_url, capture_login_url,
     claude_auth_code, claude_login_url, codex_device_url,
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Which stock subscription sign-in a login screen drives.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -38,13 +38,44 @@ pub(super) struct SignInResult {
 /// once the host has ended it. The phone waits as long as the host keeps the
 /// sign-in for it. The first attempt is immediate: the connection usually died
 /// while OX was suspended and works again the moment it is back.
-pub(super) fn reattach_delay(attempt: u32, away: Duration) -> Option<Duration> {
+fn reattach_delay(attempt: u32, away: Duration) -> Option<Duration> {
     const KEPT_BY_HOST: Duration = Duration::from_secs(10 * 60);
     (away < KEPT_BY_HOST).then(|| match attempt {
         0 => Duration::ZERO,
         1..=3 => Duration::from_secs(1 << (attempt - 1)),
         _ => Duration::from_secs(8),
     })
+}
+
+/// The attempts to return to one sign-in the host keeps. Only the host's own
+/// screen counts as back: a connection that opens and drops before it is one
+/// more failed attempt.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Reattach {
+    since: Instant,
+    attempt: u32,
+}
+
+impl Reattach {
+    pub(super) fn lost(now: Instant) -> Self {
+        Self {
+            since: now,
+            attempt: 0,
+        }
+    }
+
+    /// How long to wait before the next attempt, or `None` once the host has
+    /// ended the sign-in.
+    pub(super) fn next(&mut self, now: Instant) -> Option<Duration> {
+        let delay = reattach_delay(self.attempt, now.saturating_duration_since(self.since))?;
+        self.attempt += 1;
+        Some(delay)
+    }
+
+    /// OX is in front again, so the next attempt does not sit out an old delay.
+    pub(super) fn retry_now(&mut self) {
+        self.attempt = 0;
+    }
 }
 
 impl SignInRuntime {
@@ -225,6 +256,20 @@ mod tests {
         assert_eq!(seconds, [1, 2, 4, 8, 8]);
         assert!(reattach_delay(0, Duration::from_secs(599)).is_some());
         assert_eq!(reattach_delay(0, Duration::from_secs(600)), None);
+    }
+
+    #[test]
+    fn a_connection_that_drops_before_the_sign_in_shows_does_not_restart_the_wait() {
+        let lost = Instant::now();
+        let mut reattach = Reattach::lost(lost);
+        let seconds: Vec<_> = (0..5)
+            .map(|_| reattach.next(lost).unwrap().as_secs())
+            .collect();
+        assert_eq!(seconds, [0, 1, 2, 4, 8]);
+        reattach.retry_now();
+        assert_eq!(reattach.next(lost), Some(Duration::ZERO));
+        // Coming back to the front does not extend the host's lease.
+        assert_eq!(reattach.next(lost + Duration::from_secs(600)), None);
     }
 
     #[test]

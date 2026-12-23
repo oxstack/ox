@@ -7,7 +7,7 @@ use crate::terminal_protocol::{
     TerminalKey, Viewport, WireViewport, scroll_allowed, size_allowed,
 };
 use ox_terminal_grid::{ViewportState, ViewportUpdate};
-use std::{io, sync::Mutex};
+use std::{io, sync::Mutex, time::Duration};
 
 #[derive(Default)]
 pub(super) struct RemoteViewport {
@@ -129,7 +129,6 @@ impl Operator {
         Ok(())
     }
 
-    /// End the PTY explicitly and continue receiving until the host reports its exit.
     /// Send a bounded UI operation for an active terminal.
     pub fn operate(&self, input: Input) -> io::Result<()> {
         self.gate.lock().unwrap().started()?;
@@ -139,8 +138,22 @@ impl Operator {
         self.input.try_send(input).map_err(queue_error)
     }
 
+    /// End the PTY explicitly and continue receiving until the host reports its exit.
     pub fn close(&self) -> io::Result<()> {
         self.input.try_send(Input::Close).map_err(queue_error)
+    }
+
+    /// End the PTY and wait until the host has. Dropping this value right after
+    /// [`Operator::close`] can close the socket before the request is sent. A
+    /// host still waiting for the review starts nothing. A dead connection
+    /// cannot carry the request, so the wait is bounded.
+    pub async fn end(&self) {
+        if self.close().is_ok() {
+            let _ = tokio::time::timeout(Duration::from_secs(10), async {
+                while self.next().await.is_some() {}
+            })
+            .await;
+        }
     }
 
     /// Send a single bounded frame of committed keyboard text.

@@ -1792,36 +1792,95 @@ mod tests {
             Transport::Local(ws),
             serde_json::from_str(&open).unwrap(),
         ));
-        crate::client::terminal_channels(
+        crate::client::terminal_channels_for(
             WebSocketStream::from_raw_socket(client, Role::Client, None).await,
+            true,
         )
+    }
+
+    /// A shell script standing in for a provider's sign-in command.
+    fn keep_script(
+        app: &App,
+        owner: &Grant,
+        path: &std::path::Path,
+        script: &str,
+    ) -> Arc<logins::Login> {
+        let effects = effects::Effects::default();
+        let (pty, screen, events) = Terminal::start(
+            path.into(),
+            TerminalCommand {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), script.into()],
+            },
+            Box::new(|| Ok(())),
+            (24, 80),
+        )
+        .unwrap();
+        let activity = crate::host_updates::TERMINALS.enter_starting().unwrap();
+        let session = app.terminals.publish(
+            Session::new(None, pty, screen, effects),
+            events,
+            None,
+            activity,
+        );
+        app.terminals.logins.keep(owner, session)
+    }
+
+    #[tokio::test]
+    async fn returning_to_a_login_survives_a_connection_that_drops_before_it_shows() {
+        let (_directory, path, app) = app();
+        let phone = signed_grant(&app, "phone");
+        let login = keep_script(&app, &phone, &path, "echo OPEN_THE_PAGE; read code");
+        // The socket upgraded, then dropped before the host's first frame.
+        let (client, server) = UnixStream::pair().unwrap();
+        let dropped = crate::client::terminal_channels_for(
+            WebSocketStream::from_raw_socket(client, Role::Client, None).await,
+            true,
+        );
+        drop(server);
+        assert!(
+            timeout(Duration::from_secs(5), dropped.1.recv_async())
+                .await
+                .unwrap()
+                .is_err(),
+            "a lost connection is not the host's refusal"
+        );
+        let mut again = connect_as(
+            &app,
+            &phone,
+            OpenTerminal::Attach {
+                session: login.id.clone(),
+            },
+        )
+        .await;
+        wait_for_line(&mut again, "OPEN_THE_PAGE").await;
+    }
+
+    #[tokio::test]
+    async fn leaving_before_the_login_has_its_id_still_ends_it() {
+        let (_directory, path, app) = app();
+        let phone = signed_grant(&app, "phone");
+        let login = keep_script(&app, &phone, &path, "read code");
+        let (input, events) = connect_as(
+            &app,
+            &phone,
+            OpenTerminal::Attach {
+                session: login.id.clone(),
+            },
+        )
+        .await;
+        // Nothing the host sent has been read, so the client has no ID.
+        crate::client::Operator::with_review(input, events, true)
+            .end()
+            .await;
+        assert!(login.session.pty.lock().unwrap().is_none());
     }
 
     #[tokio::test]
     async fn a_kept_login_is_there_again_for_its_own_device() {
         let (_directory, path, app) = app();
         let phone = signed_grant(&app, "phone");
-        let start = |script: &str| {
-            let effects = effects::Effects::default();
-            let (pty, screen, events) = Terminal::start(
-                path.clone(),
-                TerminalCommand {
-                    program: "/bin/sh".into(),
-                    args: vec!["-c".into(), script.into()],
-                },
-                Box::new(|| Ok(())),
-                (24, 80),
-            )
-            .unwrap();
-            let activity = crate::host_updates::TERMINALS.enter_starting().unwrap();
-            let session = app.terminals.publish(
-                Session::new(None, pty, screen, effects),
-                events,
-                None,
-                activity,
-            );
-            app.terminals.logins.keep(&phone, session)
-        };
+        let start = |script: &str| keep_script(&app, &phone, &path, script);
         let login = start("echo OPEN_THE_PAGE; read code; echo SIGNED_IN_$code");
         let attach = || OpenTerminal::Attach {
             session: login.id.clone(),

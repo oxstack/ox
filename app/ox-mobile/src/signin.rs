@@ -2,7 +2,7 @@ use super::{Mobile, Screen, button, scroll};
 use crate::{
     arcade::{self, Palette, Tone},
     keyboard_on_tap, remote,
-    signin_policy::{Outcome, SignInResult, SignInRuntime, reattach_delay},
+    signin_policy::{Outcome, Reattach, SignInResult, SignInRuntime},
     turn_review,
 };
 #[cfg(target_os = "android")]
@@ -20,7 +20,7 @@ use ox_host_web::{
     client::{Operator, PairedClient},
     terminal_protocol::{Event, OpenTerminal, codex_device_code},
 };
-use std::{io, path::PathBuf, sync::Arc, time::Instant};
+use std::{cell::Cell, io, path::PathBuf, rc::Rc, sync::Arc, time::Instant};
 
 /// The host's saved agent accounts, read from the `ReadRows` snapshot.
 #[derive(Default)]
@@ -53,7 +53,10 @@ pub(super) struct SubscriptionLogin {
     /// The host's ID for this sign-in. An older host sends none and ends the
     /// process with the connection.
     kept: Option<String>,
-    disconnected: Option<Instant>,
+    /// Set while the connection to a kept sign-in is lost.
+    reattach: Option<Reattach>,
+    /// Set when the person leaves before the opening connection is ready.
+    abandoned: Rc<Cell<bool>>,
     result: Option<SignInResult>,
     exit: Option<i32>,
     operator: Option<Arc<Operator>>,
@@ -95,7 +98,8 @@ impl SubscriptionLogin {
             phase: LoginPhase::Opening,
             client,
             kept: None,
-            disconnected: None,
+            reattach: None,
+            abandoned: Rc::default(),
             result: None,
             exit: None,
             operator: None,
@@ -277,9 +281,17 @@ impl Mobile {
         self.error = None;
         let request = runtime.request();
         let mut login = SubscriptionLogin::opening(runtime, client.clone(), window, cx);
+        let abandoned = login.abandoned.clone();
         let task = cx.background_spawn(async move { remote::login(client, request) });
         login._opening = Some(cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
+            if abandoned.get() {
+                if let Ok(operator) = result {
+                    cx.background_spawn(async move { remote::abandon_login(&operator) })
+                        .await;
+                }
+                return;
+            }
             let _ = this.update_in(cx, |app, window, cx| app.login_opened(result, window, cx));
         }));
         self.login = Some(login);
@@ -349,7 +361,7 @@ impl Mobile {
                         | LoginPhase::Reconnecting
                 ) {
                     login.phase = LoginPhase::Running;
-                    login.disconnected = None;
+                    login.reattach = None;
                 }
             }
             Event::Login { login: id } => login.kept = Some(id),
@@ -435,8 +447,10 @@ impl Mobile {
         login.operator = None;
         if login.kept.is_some() {
             login.phase = LoginPhase::Reconnecting;
-            login.disconnected.get_or_insert_with(Instant::now);
-            self.reconnect_login(window, cx);
+            login
+                .reattach
+                .get_or_insert_with(|| Reattach::lost(Instant::now()));
+            self.attach_login(window, cx);
         } else {
             login.fail(
                 "The sign-in stopped when OX lost its connection to the host. This can happen while the browser is open. Updating the host lets it wait for you."
@@ -449,9 +463,21 @@ impl Mobile {
         cx.notify();
     }
 
-    /// Attach to the kept sign-in again. Also called when the app returns to
-    /// the front, so the first attempt does not sit out an old delay.
+    /// Try a lost sign-in again at once, now that the app is in front.
     pub(super) fn reconnect_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(reattach) = self
+            .login
+            .as_mut()
+            .filter(|login| login.operator.is_none())
+            .and_then(|login| login.reattach.as_mut())
+        {
+            reattach.retry_now();
+            self.attach_login(window, cx);
+        }
+    }
+
+    /// Attach to the kept sign-in again.
+    fn attach_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(login) = self
             .login
             .as_mut()
@@ -459,13 +485,16 @@ impl Mobile {
         else {
             return;
         };
-        let (Some(session), Some(since)) = (login.kept.clone(), login.disconnected) else {
+        let Some(session) = login.kept.clone() else {
             return;
         };
         let client = login.client.clone();
         login._opening = Some(cx.spawn_in(window, async move |this, cx| {
-            let mut attempt = 0;
-            while let Some(delay) = reattach_delay(attempt, since.elapsed()) {
+            // The count stays with the sign-in: a connection that opens and
+            // drops again continues it instead of starting over.
+            while let Ok(Some(delay)) = this.update(cx, |app, _| {
+                app.login.as_mut()?.reattach.as_mut()?.next(Instant::now())
+            }) {
                 cx.background_executor().timer(delay).await;
                 let (client, session) = (client.clone(), session.clone());
                 let attached = cx
@@ -478,7 +507,6 @@ impl Mobile {
                         .update_in(cx, |app, window, cx| app.login_opened(attached, window, cx));
                     return;
                 }
-                attempt += 1;
             }
             let _ = this.update_in(cx, |app, window, cx| {
                 if let Some(login) = app.login.as_mut() {
@@ -510,6 +538,7 @@ impl Mobile {
 
     pub(super) fn cancel_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(mut login) = self.login.take() {
+            let operator = login.operator.take();
             login.forget_output(window, cx);
             // The host would keep the process for this phone. Nobody returns
             // to a sign-in that was left, so end it now; the host does the same
@@ -520,6 +549,15 @@ impl Mobile {
                     let _ = remote::end_login(client, kept);
                 })
                 .detach();
+            } else if let Some(operator) = operator {
+                // The host has not named the sign-in yet, and may be starting it.
+                cx.background_spawn(async move { remote::abandon_login(&operator) })
+                    .detach();
+            } else if login.phase == LoginPhase::Opening
+                && let Some(opening) = login._opening.take()
+            {
+                login.abandoned.set(true);
+                opening.detach();
             }
         }
         cx.notify();

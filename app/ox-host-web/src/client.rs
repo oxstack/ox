@@ -1281,6 +1281,7 @@ impl PairedClient {
         request: OpenTerminal,
         protocols: Offers,
     ) -> io::Result<(flume::Sender<Input>, flume::Receiver<Event>)> {
+        let returning = protocols.keep_login && matches!(request, OpenTerminal::Attach { .. });
         let request = serde_json::to_string(&VersionedOpenTerminal { protocols, request })?;
         // The host reads the signed request after the upgrade (it waits five
         // seconds, as for the session socket), so the challenge round trip
@@ -1298,7 +1299,7 @@ impl PairedClient {
             .await?;
         guard.disarm();
         let socket = ready.send().await?;
-        Ok(terminal_channels(socket))
+        Ok(terminal_channels_for(socket, returning))
     }
 
     pub async fn list_terminals(
@@ -1340,6 +1341,9 @@ impl PairedClient {
     /// sign-in may outlive. The host names it with [`Event::Login`]; attach
     /// with [`OpenTerminal::Attach`] and that ID. A host from before this
     /// sends no ID and ends the sign-in with the connection.
+    ///
+    /// An attachment that is lost before the host answers just ends. An
+    /// [`Event::Error`] on one is the host's own refusal.
     pub async fn keep_login(&self, request: OpenTerminal) -> io::Result<Operator> {
         let review = operator_review(&request);
         let offers = Offers {
@@ -1956,6 +1960,19 @@ pub(crate) fn terminal_channels<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    terminal_channels_for(socket, false)
+}
+
+/// `returning` is a client that attaches to its own sign-in again and retries
+/// until it is back. A socket that closes before the host answered is one more
+/// lost connection to it, so it gets no error that reads like a refusal.
+pub(crate) fn terminal_channels_for<S>(
+    socket: WebSocketStream<S>,
+    returning: bool,
+) -> (flume::Sender<Input>, flume::Receiver<Event>)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     let (keys, input) = flume::bounded::<Input>(64);
     let (updates, events) = flume::bounded(8);
     // Recovery does not enqueue behind user input or keep its owner alive.
@@ -2071,7 +2088,7 @@ where
                 );
                 updates.send_async(event).await.map_err(io::Error::other)?;
             }
-            if !started {
+            if !started && !returning {
                 let _ = updates
                     .send_async(Event::Error {
                         error: "The host closed the terminal before startup. Check that OX on the host and this device are both up to date.".into(),
