@@ -187,7 +187,7 @@ fn report(request: u64, status: i32, bytes: Option<Picked>) {
     let result = match status {
         0 => bytes.map(Some).ok_or(failed),
         1 => Ok(None),
-        2 => Err("Choose up to 10 attachments totaling 24 MiB or less."),
+        2 => Err(image_attachments::LIMIT_MESSAGE),
         _ => Err(failed),
     };
     if let Some(sender) = EVENTS
@@ -319,9 +319,12 @@ impl Mobile {
     }
 
     /// Attaches the image UIKit read for Paste in the native message box.
-    /// Empty bytes mean UIKit offered an image and then could not read it.
     #[cfg(target_os = "ios")]
-    pub(super) fn paste_image(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
+    pub(super) fn paste_image(
+        &mut self,
+        image: Result<Vec<u8>, &'static str>,
+        cx: &mut Context<Self>,
+    ) {
         if !self.can_attach_from_composer() {
             return;
         }
@@ -329,13 +332,13 @@ impl Mobile {
             return;
         };
         self.clear_error();
-        if bytes.is_empty() {
-            self.failure(
-                std::io::Error::other("Could not read the copied image. Try copying it again."),
-                cx,
-            );
-            return;
-        }
+        let bytes = match image {
+            Ok(bytes) => bytes,
+            Err(message) => {
+                self.failure(std::io::Error::other(message), cx);
+                return;
+            }
+        };
         let request = SERIAL.fetch_add(1, Ordering::Relaxed);
         self.attach_picked(request, binding, Picked { bytes, name: None }, cx);
         cx.notify();

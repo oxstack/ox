@@ -2353,8 +2353,8 @@ impl Mobile {
             NativeAction::Attach(source) if self.screen == Screen::Conversation => {
                 self.pick_image(source, window, cx);
             }
-            NativeAction::PasteImage(bytes) if self.screen == Screen::Conversation => {
-                self.paste_image(bytes, cx);
+            NativeAction::PasteImage(image) if self.screen == Screen::Conversation => {
+                self.paste_image(image, cx);
             }
             NativeAction::ReadTranscript if self.screen == Screen::Conversation => {
                 if let Some(store) = self.store()

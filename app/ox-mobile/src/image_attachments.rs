@@ -5,6 +5,8 @@ pub(crate) use ox_desk_core::mentions::{
     MAX_UPLOAD_BYTES as MAX_BYTES, MAX_UPLOAD_FILES as MAX_IMAGES,
 };
 
+pub(crate) const LIMIT_MESSAGE: &str = "Choose up to 10 attachments totaling 24 MiB or less.";
+
 pub(crate) fn remaining(images: &[ImageInput]) -> usize {
     if images.len() >= MAX_IMAGES {
         return 0;
@@ -66,7 +68,7 @@ pub(crate) fn encode(
     inline_images: bool,
 ) -> Result<ImageInput, &'static str> {
     if bytes.len() > budget.min(MAX_BYTES) {
-        return Err("Choose up to 10 attachments totaling 24 MiB or less.");
+        return Err(LIMIT_MESSAGE);
     }
     let Some(mime) = image_mime(bytes).filter(|_| inline_images) else {
         let name = document_name.ok_or("Choose a PNG, JPEG, GIF, or WebP image.")?;

@@ -10,10 +10,11 @@
 
 use futures_channel::oneshot;
 use gpui::{
-    Action, ActivityGuard, AnyWindowHandle, BackgroundExecutor, ClipboardItem, CursorStyle,
-    ForegroundExecutor, Keymap, Menu, MenuItem, PathPromptOptions, Platform, PlatformDisplay,
-    PlatformGestures, PlatformInfo, PlatformKeyboardLayout, PlatformKeyboardMapper,
-    PlatformTextSystem, PlatformWindow, Result, Task, ThermalState, WindowAppearance, WindowParams,
+    Action, ActivityGuard, AnyWindowHandle, BackgroundExecutor, ClipboardEntry, ClipboardItem,
+    CursorStyle, ForegroundExecutor, Keymap, Menu, MenuItem, PathPromptOptions, Platform,
+    PlatformDisplay, PlatformGestures, PlatformInfo, PlatformKeyboardLayout,
+    PlatformKeyboardMapper, PlatformTextSystem, PlatformWindow, Result, Task, ThermalState,
+    WindowAppearance, WindowParams,
 };
 use std::{
     ffi::OsString,
@@ -36,6 +37,19 @@ impl MobilePlatform {
             refused: Default::default(),
         })
     }
+}
+
+/// The text an item copies. GPUI reports an empty string as no text, but a
+/// terminal program copies one to clear the clipboard.
+fn copied_text(item: &ClipboardItem) -> Option<String> {
+    item.text().or_else(|| {
+        let entries = item.entries();
+        let cleared = !entries.is_empty()
+            && entries
+                .iter()
+                .all(|entry| matches!(entry, ClipboardEntry::String(_)));
+        cleared.then(String::new)
+    })
 }
 
 /// Puts text on the system clipboard. Empty text clears it, which a terminal
@@ -103,14 +117,14 @@ fn clip_stamp() -> i64 {
 impl Platform for MobilePlatform {
     #[cfg(target_os = "ios")]
     fn write_to_clipboard(&self, item: ClipboardItem) {
-        if let Some(text) = item.text() {
+        if let Some(text) = copied_text(&item) {
             write_text(&text);
         }
     }
 
     #[cfg(target_os = "android")]
     fn write_to_clipboard(&self, item: ClipboardItem) {
-        let Some(text) = item.text() else {
+        let Some(text) = copied_text(&item) else {
             return;
         };
         if write_text(&text) {

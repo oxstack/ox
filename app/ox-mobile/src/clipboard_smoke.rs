@@ -63,6 +63,16 @@ fn check(cx: &App) {
         report("clipboard check failed: oversized text did not stay in OX");
         return;
     }
+    // The large text above is still OX's own copy on Android.
+    cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
+    let left = [
+        system_text(cx),
+        cx.read_from_clipboard().and_then(|item| item.text()),
+    ];
+    if left.iter().flatten().any(|text| !text.is_empty()) {
+        report("clipboard check failed: copying nothing did not clear the clipboard");
+        return;
+    }
     report("clipboard round trip matched");
 }
 
@@ -88,6 +98,11 @@ fn oversized_text_stays_in_ox(cx: &App) -> bool {
     // Clip timestamps count milliseconds.
     std::thread::sleep(Duration::from_millis(5));
     // Another app's copy goes to the system clipboard without passing GPUI.
-    gpui_mobile::packages::clipboard::set_text("newer").is_ok()
-        && pasted().as_deref() == Some("newer")
+    if gpui_mobile::packages::clipboard::set_text("newer").is_err()
+        || pasted().as_deref() != Some("newer")
+    {
+        return false;
+    }
+    cx.write_to_clipboard(ClipboardItem::new_string(large.clone()));
+    pasted().as_deref() == Some(large.as_str())
 }

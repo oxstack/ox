@@ -12,9 +12,8 @@ pub(crate) enum Action {
     Stop,
     Attach(crate::mobile::attachment_picker::Source),
     ReadTranscript,
-    /// The encoded image UIKit read from the clipboard, or nothing if it could
-    /// not be read.
-    PasteImage(Vec<u8>),
+    /// The encoded image UIKit read from the clipboard, or why there is none.
+    PasteImage(Result<Vec<u8>, &'static str>),
     /// The UIKit editor's selection together with the exact draft it sits in.
     /// `caret` is a collapsed insertion point in UTF-8 bytes, or `None` for a
     /// multi-character or otherwise unusable selection.
@@ -256,11 +255,13 @@ unsafe extern "C" fn ox_mobile_composer_paste_image(
     bytes: *const u8,
     len: usize,
 ) {
-    let image = if len == 0 || len > crate::image_attachments::MAX_BYTES {
-        Vec::new()
+    let image = if len == 0 {
+        Err("Could not read the copied image. Try copying it again.")
+    } else if len > crate::image_attachments::MAX_BYTES {
+        Err(crate::image_attachments::LIMIT_MESSAGE)
     } else {
         // UIKit owns these bytes and keeps them alive until we return.
-        unsafe { slice::from_raw_parts(bytes, len) }.to_vec()
+        Ok(unsafe { slice::from_raw_parts(bytes, len) }.to_vec())
     };
     EVENTS.with_borrow(|events| {
         if let Some(sender) = events {
