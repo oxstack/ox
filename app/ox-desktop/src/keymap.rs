@@ -19,3 +19,8 @@ pub fn bindings(cx: &App) -> Vec<(Keystroke, Command)> {
         })
         .collect()
 }
+
+/// The keys for `command`, as this platform writes them.
+pub fn label(command: Command) -> String {
+    command.keys(cfg!(target_os = "macos"))
+}

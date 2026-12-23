@@ -241,7 +241,7 @@ impl Workbench {
                 {
                     panel=panel.child(button(p,"install-runtime",label,true,true,cx.listener(move|s,_,w,cx|{
                         match platform::onboarding::repair(&s.project,&args){
-                            Ok(())=>{s.awaiting_login=true;s.launch_error=Some(format!("Finish installing {name} in the terminal, then return here."));s.poll_ready(w,cx);}
+                            Ok(())=>{s.awaiting_login=true;s.setup_started(format!("Finish installing {name} in the terminal, then return here."));s.poll_ready(w,cx);}
                             Err(e)=>s.launch_error=Some(e),
                         }
                         cx.notify()
@@ -348,6 +348,19 @@ impl Workbench {
                 }),
             ));
         }
+        if let Some(notice) = self.launch_notice.clone() {
+            panel = panel.child(crate::kit::banner_tone_dismiss(
+                p,
+                "onboarding-notice",
+                "onboarding-notice-dismiss",
+                p.accent,
+                notice,
+                cx.listener(|s, _, _, cx| {
+                    s.launch_notice = None;
+                    cx.notify();
+                }),
+            ));
+        }
         col()
             .size_full()
             .items_center()
@@ -356,6 +369,18 @@ impl Workbench {
             .bg(rgb(p.bg))
             .text_color(rgb(p.fg))
             .child(panel)
+    }
+    /// An install or a sign-in runs elsewhere now: say what to do next, and drop what
+    /// an earlier attempt said. The version that is too old still names its page.
+    fn setup_started(&mut self, next: String) {
+        self.launch_notice = Some(next);
+        if !self
+            .launch_error
+            .as_ref()
+            .is_some_and(|error| error.contains("older than the required"))
+        {
+            self.launch_error = None;
+        }
     }
     /// While an install or sign-in finishes elsewhere, reconnect by itself once the CLI turns
     /// ready. Checks are file lookups only. Stops on success, when waiting ends, or after 10 min.
@@ -404,18 +429,16 @@ impl Workbench {
             let result = login.await;
             let _ = view.update(cx, |s, cx| {
                 if s.awaiting_login {
-                    s.launch_error = Some(match result {
-                        Ok(()) => {
-                            format!(
-                                "Finish signing in with {}, then return to this window.",
-                                runtime.name()
-                            )
-                        }
+                    match result {
+                        Ok(()) => s.setup_started(format!(
+                            "Finish signing in with {}, then return to this window.",
+                            runtime.name()
+                        )),
                         Err(error) => {
                             s.awaiting_login = false;
-                            error
+                            s.launch_error = Some(error);
                         }
-                    });
+                    }
                     cx.notify();
                 }
             });

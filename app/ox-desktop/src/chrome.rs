@@ -27,8 +27,63 @@ actions!(
         MinimizeWindow,
         ZoomWindow,
         ToggleFullScreen,
+        About,
+        OpenSettings,
+        CheckForUpdates,
+        NewThread,
+        NewProject,
+        CommandPalette,
+        ToggleSidebar,
+        ToggleChanges,
+        FindInTranscript,
+        NextThread,
+        PreviousThread,
+        KeyboardShortcuts,
+        Documentation,
     ]
 );
+
+const DOCUMENTATION: &str = "https://github.com/oxstack/ox/tree/main/docs";
+
+/// The menu bar's commands. They act on the main window, wherever the keyboard is.
+/// The shortcuts stay with the window that handles them: a second binding here would
+/// run a command twice.
+fn install_menu_commands(cx: &mut App) {
+    use crate::{app::in_main_window, preferences::Page};
+    use ox_desk_core::keys::Command;
+    fn run(cx: &mut App, command: Command) {
+        in_main_window(cx, move |workspace, window, cx| {
+            workspace.run_command(command, window, cx)
+        });
+    }
+    fn settings(cx: &mut App, page: Option<Page>) {
+        in_main_window(cx, move |workspace, window, cx| {
+            workspace.in_workbench(window, cx, move |host, window, cx| {
+                host.open_settings_at(page, window, cx)
+            })
+        });
+    }
+    cx.on_action(|_: &About, cx| settings(cx, Some(Page::About)));
+    cx.on_action(|_: &OpenSettings, cx| settings(cx, None));
+    cx.on_action(|_: &CheckForUpdates, cx| {
+        crate::updates::check_now(cx);
+        settings(cx, Some(Page::About));
+    });
+    cx.on_action(|_: &NewThread, cx| run(cx, Command::New));
+    cx.on_action(|_: &NewProject, cx| {
+        in_main_window(cx, |workspace, window, cx| {
+            workspace.in_workbench(window, cx, |host, _, cx| host.new_project(cx))
+        });
+    });
+    cx.on_action(|_: &CommandPalette, cx| run(cx, Command::Palette));
+    cx.on_action(|_: &ToggleSidebar, cx| run(cx, Command::Sidebar));
+    cx.on_action(|_: &ToggleChanges, cx| run(cx, Command::Changes));
+    cx.on_action(|_: &FindInTranscript, cx| run(cx, Command::Find));
+    cx.on_action(|_: &NextThread, cx| run(cx, Command::Next));
+    cx.on_action(|_: &PreviousThread, cx| run(cx, Command::Previous));
+    cx.on_action(|_: &KeyboardShortcuts, cx| run(cx, Command::Shortcuts));
+    cx.on_action(|_: &Documentation, cx| cx.open_url(DOCUMENTATION));
+}
 
 /// Standard native window options for every OX Desktop window.
 ///
@@ -98,6 +153,7 @@ pub fn install_app_menus(cx: &mut App) {
     });
 
     if cfg!(target_os = "macos") {
+        install_menu_commands(cx);
         cx.bind_keys([
             KeyBinding::new("cmd-q", Quit, None),
             KeyBinding::new("cmd-h", Hide, None),
@@ -111,6 +167,11 @@ pub fn install_app_menus(cx: &mut App) {
                 name: "OX Desktop".into(),
                 disabled: false,
                 items: vec![
+                    MenuItem::action("About OX Desktop", About),
+                    MenuItem::action("Check for Updates…", CheckForUpdates),
+                    MenuItem::separator(),
+                    MenuItem::action("Settings…", OpenSettings),
+                    MenuItem::separator(),
                     MenuItem::os_submenu("Services", SystemMenuType::Services),
                     MenuItem::separator(),
                     MenuItem::action("Hide OX Desktop", Hide),
@@ -118,6 +179,14 @@ pub fn install_app_menus(cx: &mut App) {
                     MenuItem::action("Show All", ShowAll),
                     MenuItem::separator(),
                     MenuItem::action("Quit OX Desktop", Quit),
+                ],
+            },
+            Menu {
+                name: "File".into(),
+                disabled: false,
+                items: vec![
+                    MenuItem::action("New Thread", NewThread),
+                    MenuItem::action("New Project…", NewProject),
                 ],
             },
             Menu {
@@ -138,6 +207,20 @@ pub fn install_app_menus(cx: &mut App) {
                 ],
             },
             Menu {
+                name: "View".into(),
+                disabled: false,
+                items: vec![
+                    MenuItem::action("Command Palette…", CommandPalette),
+                    MenuItem::action("Find in Transcript…", FindInTranscript),
+                    MenuItem::separator(),
+                    MenuItem::action("Show or Hide Sidebar", ToggleSidebar),
+                    MenuItem::action("Show or Hide Changes & Plan", ToggleChanges),
+                    MenuItem::separator(),
+                    MenuItem::action("Next Thread", NextThread),
+                    MenuItem::action("Previous Thread", PreviousThread),
+                ],
+            },
+            Menu {
                 name: "Window".into(),
                 disabled: false,
                 items: vec![
@@ -147,6 +230,14 @@ pub fn install_app_menus(cx: &mut App) {
                     MenuItem::action("Enter Full Screen", ToggleFullScreen),
                     MenuItem::separator(),
                     MenuItem::action("Close Window", CloseWindow),
+                ],
+            },
+            Menu {
+                name: "Help".into(),
+                disabled: false,
+                items: vec![
+                    MenuItem::action("Keyboard Shortcuts", KeyboardShortcuts),
+                    MenuItem::action("OX Documentation", Documentation),
                 ],
             },
         ]);

@@ -854,8 +854,7 @@ pub(super) fn listen(w: &Window, cx: &mut Context<Workspace>) {
                             view.show_thread(target.scope, Some(target.thread), None, w, cx)
                         });
                         s.set_active(None);
-                        s.settings = None;
-                        s.page = None;
+                        s.show_workbench(cx);
                         cx.notify();
                     }
                 } else {

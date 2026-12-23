@@ -681,7 +681,7 @@ impl Workbench {
                 col()
                     .gap_2()
                     .child(format!("This file is outside the workspace on {}.", preview.host_label))
-                    .child(small(p, "Paired devices will be able to preview other files on this host. Change this in Settings → Hosts → File previews."))
+                    .child(small(p, "Paired devices will be able to preview other files on this host. Change this in Settings → Hosts → Previews outside workspaces."))
                     .child(row().child(allow))
                     .when_some(save_error.as_ref(), |section, err| {
                         section.child(crate::platform::layout_probe::mark_element(

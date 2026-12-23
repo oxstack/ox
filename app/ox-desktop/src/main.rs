@@ -94,74 +94,125 @@ fn run(args: impl Iterator<Item = std::ffi::OsString>, background: bool) {
             std::process::exit(2);
         }
     };
-    gpui_platform::application()
-        .with_assets(gpui_kit_assets::Assets)
-        .run(move |cx| {
-            #[cfg(target_os = "macos")]
-            platform::set_application_icon();
-            cx.set_app_identity("dev.ox.desktop", "OX Desktop");
-            app::notifications::init(cx);
-            app::overview::init(cx);
-            gpui_component::init(cx);
-            chrome::install_app_menus(cx);
-            appearance::init(cx);
-            sky::start(cx);
-            cx.set_global(app::ClientOnly(client_only));
-            cx.set_global(preferences::HostDirectory::new(
-                platform::hosts::list().unwrap_or_default(),
-            ));
-            updates::start(smoke, cx);
-            workspace_state::finish_writes(cx);
-            let layouts = views::host::layout::SavedLayouts::load();
-            let bounds = Bounds::centered(None, layouts.for_project(&project).window_size(), cx);
-            // Let AppKit finish its launch notification before creating the first NSWindow.
-            cx.spawn(async move |cx| -> gpui::Result<()> {
-                cx.open_window(
-                    WindowOptions {
-                        focus: !background,
-                        ..chrome::window_options(
-                            "OX Desktop",
-                            bounds,
-                            Some(size(px(360.), px(480.))),
-                            Some("dev.ox.desktop"),
-                        )
-                    },
-                    |window, cx| {
-                        appearance::observe_window(window);
-                        chrome::observe_window(window);
-                        let view = (!client_only).then(|| {
-                            cx.new(|cx| {
-                                views::host::Host::new(
-                                    platform::HostLink::Local,
-                                    None,
-                                    project,
-                                    layouts,
-                                    smoke.then_some(started),
-                                    stats,
-                                    window,
-                                    cx,
-                                )
-                            })
-                        });
-                        let workspace =
-                            cx.new(|cx| app::Workspace::new(view, restore_host, window, cx));
-                        cx.new(|cx| Root::new(workspace, window, cx))
-                    },
-                )?;
-                if !background {
-                    cx.update(|cx| cx.activate(true));
-                }
-                Ok(())
-            })
-            .detach_and_log_err(cx);
-            cx.on_window_closed(|cx, window| {
-                platform::layout_probe::forget(window);
-                if cx.windows().is_empty() {
-                    cx.quit()
-                }
-            })
-            .detach();
+    let application = gpui_platform::application().with_assets(gpui_kit_assets::Assets);
+    // The Dock icon was clicked while the main window is closed and another window keeps
+    // OX running. With the main window open, macOS brings it forward by itself.
+    application.on_reopen(move |cx| {
+        if app::in_main_window(cx, |_, _, _| ()) {
+            return;
+        }
+        let project = if client_only {
+            Ok(PathBuf::new())
+        } else {
+            startup_project(None)
+        };
+        let opened = project.and_then(|project| {
+            MainWindow {
+                project,
+                client_only,
+                restore_host: true,
+                started: None,
+                stats: false,
+                focus: true,
+            }
+            .open(cx)
+            .map_err(|error| error.to_string())
         });
+        if let Err(message) = opened {
+            eprintln!("ox-desktop: {message}");
+        }
+    });
+    application.run(move |cx| {
+        #[cfg(target_os = "macos")]
+        platform::set_application_icon();
+        cx.set_app_identity("dev.ox.desktop", "OX Desktop");
+        app::notifications::init(cx);
+        app::overview::init(cx);
+        gpui_component::init(cx);
+        chrome::install_app_menus(cx);
+        appearance::init(cx);
+        sky::start(cx);
+        cx.set_global(app::ClientOnly(client_only));
+        cx.set_global(preferences::HostDirectory::new(
+            platform::hosts::list().unwrap_or_default(),
+        ));
+        updates::start(smoke, cx);
+        workspace_state::finish_writes(cx);
+        let window = MainWindow {
+            project,
+            client_only,
+            restore_host,
+            started: smoke.then_some(started),
+            stats,
+            focus: !background,
+        };
+        // Let AppKit finish its launch notification before creating the first NSWindow.
+        cx.spawn(async move |cx| -> gpui::Result<()> {
+            cx.update(|cx| window.open(cx))?;
+            if !background {
+                cx.update(|cx| cx.activate(true));
+            }
+            Ok(())
+        })
+        .detach_and_log_err(cx);
+        cx.on_window_closed(|cx, window| {
+            platform::layout_probe::forget(window);
+            if cx.windows().is_empty() {
+                cx.quit()
+            }
+        })
+        .detach();
+    });
+}
+
+/// The window with the workbench, as it opens at start and again from the Dock.
+struct MainWindow {
+    project: PathBuf,
+    client_only: bool,
+    restore_host: bool,
+    /// When the process started, for the smoke run that measures the first frame.
+    started: Option<std::time::Instant>,
+    stats: bool,
+    focus: bool,
+}
+impl MainWindow {
+    fn open(self, cx: &mut App) -> gpui::Result<()> {
+        let layouts = views::host::layout::SavedLayouts::load();
+        let bounds = Bounds::centered(None, layouts.for_project(&self.project).window_size(), cx);
+        cx.open_window(
+            WindowOptions {
+                focus: self.focus,
+                ..chrome::window_options(
+                    "OX Desktop",
+                    bounds,
+                    Some(size(px(360.), px(480.))),
+                    Some("dev.ox.desktop"),
+                )
+            },
+            |window, cx| {
+                appearance::observe_window(window);
+                chrome::observe_window(window);
+                let view = (!self.client_only).then(|| {
+                    cx.new(|cx| {
+                        views::host::Host::new(
+                            platform::HostLink::Local,
+                            None,
+                            self.project,
+                            layouts,
+                            self.started,
+                            self.stats,
+                            window,
+                            cx,
+                        )
+                    })
+                });
+                let workspace =
+                    cx.new(|cx| app::Workspace::new(view, self.restore_host, window, cx));
+                cx.new(|cx| Root::new(workspace, window, cx))
+            },
+        )?;
+        Ok(())
+    }
 }
 
 fn startup_project(explicit: Option<PathBuf>) -> Result<PathBuf, String> {

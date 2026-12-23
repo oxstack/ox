@@ -168,11 +168,18 @@ impl PocketCabinet {
         }
     }
 
-    fn flush_best(&mut self) {
+    pub fn flush_best(&mut self) {
         if self.best != self.persisted_best {
             self.persisted_best = self.best;
             save_best_scores(self.best);
         }
+    }
+
+    /// The game, paused and saved, to continue later.
+    pub fn set_aside(&mut self) -> PocketGame {
+        self.flush_best();
+        self.game.pause(PauseReason::Manual);
+        self.game
     }
 
     fn apply_pointer(&mut self, pos: Point<Pixels>, tap: bool, cx: &mut Context<Self>) {

@@ -368,6 +368,9 @@ pub(in crate::views) enum DeferredRowAction {
     FindInTranscript,
 }
 
+/// The width of Changes & plan until it is dragged.
+const REVIEW_WIDTH: u32 = 360;
+
 pub struct Workbench {
     pub(super) workspace: Option<WeakEntity<crate::app::Workspace>>,
     pub(super) handoff_pending: Option<String>,
@@ -459,7 +462,10 @@ pub struct Workbench {
         HashMap<ox_desk_core::runtime::RequestId, Vec<super::ask_sheet::AnswerField>>,
     pub(super) fire: Option<Entity<activity::Runner>>,
     pub(super) runner: Option<Entity<activity::Runner>>,
-    pub(super) mascot_frame: u8,
+    /// Where the ox is on its trot across the empty state, while it runs.
+    pub(super) trot: Option<u8>,
+    pub(super) mascot_clicks: u8,
+    pub(super) _trot: Task<()>,
     /// The selected thread's running turn at the last render, to notice it ending.
     last_turn: Option<(String, String)>,
     /// A just-ended turn's one-shot scene, kept until it has been seen once.
@@ -640,7 +646,7 @@ impl Workbench {
             browser_preview: None,
             file_preview: None,
             file_preview_generation: 0,
-            review_width: 360,
+            review_width: REVIEW_WIDTH,
             pane_width: window.viewport_size().width,
             session_tools_open: false,
             top_chrome: false,
@@ -701,7 +707,9 @@ impl Workbench {
             approval_focus: cx.focus_handle(),
             visible_request: None,
             focused_ask: None,
-            mascot_frame: 0,
+            trot: None,
+            mascot_clicks: 0,
+            _trot: Task::ready(()),
             focus_editor_for: None,
             editors: HashMap::new(),
             editor_order: VecDeque::new(),
@@ -791,6 +799,7 @@ impl Workbench {
                             }
                             s.pending_command = None;
                             s.launch_error = None;
+                            s.launch_notice = None;
                             if let Err(e) = store.search(s.query.clone()) {
                                 s.launch_error = Some(e.to_string());
                             }
@@ -1091,6 +1100,7 @@ impl Workbench {
         }
         self.connecting = true;
         self.launch_error = None;
+        self.launch_notice = None;
         self.dismissed_connection_error = None;
         self.dismissed_sign_in = false;
         // A replica whose link closed continues from where it stopped.
@@ -1120,6 +1130,7 @@ impl Workbench {
         };
         self.connecting = true;
         self.launch_error = None;
+        self.launch_notice = None;
         self.dismissed_connection_error = None;
         self.dismissed_sign_in = false;
         let timer = cx.background_executor().timer(delay);
@@ -2649,8 +2660,13 @@ impl Workbench {
                             )
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(|s, _, _, cx| {
-                                    s.resizing_review = true;
+                                cx.listener(|s, event: &MouseDownEvent, _, cx| {
+                                    // Double-click returns to the usual width.
+                                    s.resizing_review = event.click_count < 2;
+                                    if !s.resizing_review {
+                                        s.review_width = REVIEW_WIDTH;
+                                        s.review_layout_changed(cx);
+                                    }
                                     cx.notify();
                                 }),
                             ),

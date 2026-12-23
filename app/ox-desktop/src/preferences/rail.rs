@@ -2,51 +2,12 @@
 //! status the header shows while a background save runs.
 use super::Page;
 use crate::appearance::{Palette, Step};
-use crate::kit::{CONTROL_RADIUS, ICON_SIZE, SPACE_S};
+use crate::kit::{CHOICE_HEIGHT, CONTROL_RADIUS, SPACE_S};
 use gpui::{prelude::*, *};
-use gpui_component::{
-    Disableable,
-    button::{Button, ButtonVariants},
-};
+use gpui_component::button::Button;
 
-/// A segmented choice with one height for every state. The selected item is a
-/// raised surface with an accent border; the others stay quiet. Unlike a pair of
-/// primary and secondary buttons, selecting one does not move the row by 4 px.
-pub(super) const SEGMENTED_HEIGHT: f32 = ICON_SIZE;
-
-fn segmented_background(p: Palette, selected: bool) -> Option<Rgba> {
-    selected.then(|| rgb(p.raised))
-}
-
-fn segmented_border(p: Palette, selected: bool) -> u32 {
-    if selected { p.accent } else { p.line }
-}
-
-pub(super) fn segmented_button(
-    p: Palette,
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    selected: bool,
-    enabled: bool,
-    click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> Button {
-    let (id, label) = (id.into(), label.into());
-    let button = Button::new(id.clone())
-        .ghost()
-        .label(label.clone())
-        .h(px(SEGMENTED_HEIGHT))
-        .px(px(SPACE_S + 2.))
-        .rounded(px(CONTROL_RADIUS))
-        .border_1()
-        .border_color(rgb(segmented_border(p, selected)))
-        .when_some(segmented_background(p, selected), |b, bg| b.bg(bg))
-        .text_color(rgb(if selected { p.fg } else { p.muted }))
-        .when(selected, |b| b.font_weight(FontWeight::MEDIUM))
-        .disabled(!enabled)
-        .tab_stop(enabled)
-        .on_click(click);
-    crate::platform::layout_probe::mark(button, &id, &label, enabled)
-}
+/// One option of a settings choice: the same control everywhere in the app.
+pub(super) use crate::kit::choice_button as segmented_button;
 
 /// A fixed-width rail item: full width, selected with a raised surface and an
 /// accent keyline on its leading edge.
@@ -55,11 +16,15 @@ pub(super) fn nav_rail_item(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     selected: bool,
-    enabled: bool,
+    mark: Option<(&'static str, u32)>,
     click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Button {
     let (id, label) = (id.into(), label.into());
-    crate::kit::nav_row(id, label.clone(), SEGMENTED_HEIGHT, enabled, click)
+    let spoken = match mark {
+        Some((state, _)) => format!("{label}, {state}").into(),
+        None => label.clone(),
+    };
+    crate::kit::nav_row(id, spoken, CHOICE_HEIGHT, true, click)
         .px(px(SPACE_S + 2.))
         .flex_shrink_0()
         .border_l_2()
@@ -68,25 +33,38 @@ pub(super) fn nav_rail_item(
         } else {
             transparent_black()
         })
-        .when_some(segmented_background(p, selected), |b, bg| b.bg(bg))
+        .when_some(selected.then(|| rgb(p.raised)), |b, bg| b.bg(bg))
         .text_color(rgb(if selected { p.fg } else { p.muted }))
         .when(selected, |b| b.font_weight(FontWeight::MEDIUM))
         .child(
-            div()
+            crate::kit::row()
                 .w_full()
                 .min_w_0()
-                .truncate()
-                .text_size(p.text(Step::Ui))
-                .child(label),
+                .gap(px(SPACE_S))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(p.text(Step::Ui))
+                        .child(label),
+                )
+                .children(mark.map(|(_, color)| {
+                    div()
+                        .size(px(6.))
+                        .flex_shrink_0()
+                        .rounded(px(1.))
+                        .bg(rgb(color))
+                })),
         )
 }
 
 /// One entry in the fixed Settings rail, with words that find it in the filter.
 #[derive(Clone, Copy)]
-pub(super) struct RailEntry {
-    pub(super) page: Page,
-    pub(super) title: &'static str,
-    pub(super) keywords: &'static str,
+pub(crate) struct RailEntry {
+    pub(crate) page: Page,
+    pub(crate) title: &'static str,
+    pub(crate) keywords: &'static str,
 }
 
 const fn rail(page: Page, title: &'static str, keywords: &'static str) -> RailEntry {
@@ -97,24 +75,29 @@ const fn rail(page: Page, title: &'static str, keywords: &'static str) -> RailEn
     }
 }
 
-pub(super) const RAIL_GROUPS: &[(&str, &[RailEntry])] = &[
+pub(crate) const RAIL_GROUPS: &[(&str, &[RailEntry])] = &[
     (
         "HOST & FLEET",
         &[
             rail(
                 Page::Hosts,
                 "Hosts",
-                "hosts fleet pairing computers headless background login service install file previews outside workspace",
+                "hosts fleet pairing computers headless background login service install file previews outside workspace name labels worker links push alerts sandbox revoke forget api keys send",
             ),
             rail(
                 Page::Remote,
                 "Remote access",
-                "remote phone access headless background login service install",
+                "remote phone access headless background login service install relay pair invitation devices revoke expiry terminal qr",
             ),
             rail(
                 Page::Sessions,
                 "Sessions",
-                "sessions idle processes workers",
+                "sessions idle timeout processes workers ceiling limits sandbox titles",
+            ),
+            rail(
+                Page::About,
+                "Updates & about",
+                "updates about version release channel path cli command credits",
             ),
         ],
     ),
@@ -124,7 +107,7 @@ pub(super) const RAIL_GROUPS: &[(&str, &[RailEntry])] = &[
             rail(
                 Page::Accounts,
                 "Accounts",
-                "accounts sign in chatgpt claude antigravity agents",
+                "accounts sign in chatgpt claude antigravity subscription",
             ),
             rail(
                 Page::Providers,
@@ -150,10 +133,18 @@ pub(super) const RAIL_GROUPS: &[(&str, &[RailEntry])] = &[
             rail(
                 Page::Behavior,
                 "Appearance & input",
-                "appearance theme text size input weather idle timeout updates titles motion animation font ceiling enter terminal option alt multiline paste all hosts overview sidebar scope recent window rows order reorder sort",
+                "appearance theme text size input weather motion animation font enter terminal option alt multiline paste worktree removal all hosts overview sidebar scope recent window rows order reorder sort",
             ),
-            rail(Page::Notifications, "Notifications", "notifications alerts"),
-            rail(Page::NewThreads, "New threads", "new threads default route"),
+            rail(
+                Page::Notifications,
+                "Notifications",
+                "notifications alerts lock screen titles details",
+            ),
+            rail(
+                Page::NewThreads,
+                "New threads",
+                "new threads default route model starting mode permission approval yolo auto-review read only workspace worker requests",
+            ),
             rail(Page::Memory, "Memory", "memory project"),
         ],
     ),
@@ -174,7 +165,7 @@ pub(super) const RAIL_GROUPS: &[(&str, &[RailEntry])] = &[
     ),
 ];
 
-pub(super) fn page_title(page: Page) -> &'static str {
+pub(crate) fn page_title(page: Page) -> &'static str {
     RAIL_GROUPS
         .iter()
         .flat_map(|(_, entries)| *entries)
@@ -182,62 +173,247 @@ pub(super) fn page_title(page: Page) -> &'static str {
         .map_or("Settings", |entry| entry.title)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum SearchField {
+/// One setting the filter finds by name. Choosing it opens the page and marks
+/// the field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum SearchField {
+    SendMessages,
+    OptionKey,
+    MultilinePaste,
+    WorktreeRemoval,
+    Theme,
     Font,
-    PairPhone,
-    Startup,
-    DefaultRoute,
+    Motion,
     AllHosts,
+    Weather,
+    PairPhone,
+    PairedDevices,
+    Relay,
+    PairingExpiry,
+    WorkerLinks,
+    FilePreviews,
+    HostName,
+    Startup,
+    PushAlerts,
+    IdleSessions,
+    SessionTitles,
+    WorkerCeiling,
+    Updates,
+    CommandLine,
+    StartingMode,
+    DefaultRoute,
+    WorkerRequests,
 }
 
 impl SearchField {
-    pub(super) const ALL: [Self; 5] = [
+    pub(crate) const ALL: [Self; 26] = [
+        Self::SendMessages,
+        Self::OptionKey,
+        Self::MultilinePaste,
+        Self::WorktreeRemoval,
+        Self::Theme,
         Self::Font,
-        Self::PairPhone,
-        Self::Startup,
-        Self::DefaultRoute,
+        Self::Motion,
         Self::AllHosts,
+        Self::Weather,
+        Self::PairPhone,
+        Self::PairedDevices,
+        Self::Relay,
+        Self::PairingExpiry,
+        Self::WorkerLinks,
+        Self::FilePreviews,
+        Self::HostName,
+        Self::Startup,
+        Self::PushAlerts,
+        Self::IdleSessions,
+        Self::SessionTitles,
+        Self::WorkerCeiling,
+        Self::Updates,
+        Self::CommandLine,
+        Self::StartingMode,
+        Self::DefaultRoute,
+        Self::WorkerRequests,
     ];
 
-    pub(super) fn label(self) -> &'static str {
+    /// The name the page shows, the page, and other words that find it.
+    const fn entry(self) -> (&'static str, Page, &'static str) {
         match self {
-            Self::Font => "Text size",
-            Self::PairPhone => "Pair a device",
-            Self::Startup => "Start at login",
-            Self::DefaultRoute => "Default model",
-            Self::AllHosts => "All hosts overview",
+            Self::SendMessages => (
+                "Send messages",
+                Page::Behavior,
+                "enter return shift newline composer key",
+            ),
+            Self::OptionKey => (
+                "Terminal Option key",
+                Page::Behavior,
+                "alt meta compose keyboard",
+            ),
+            Self::MultilinePaste => (
+                "Unbracketed multiline paste",
+                Page::Behavior,
+                "terminal confirm clipboard",
+            ),
+            Self::WorktreeRemoval => (
+                "Remove a worktree holding local files",
+                Page::Behavior,
+                "ask first removal confirm delete checkout",
+            ),
+            Self::Theme => (
+                "Theme",
+                Page::Behavior,
+                "light dark color appearance system",
+            ),
+            Self::Font => ("Text size", Page::Behavior, "font larger smaller zoom"),
+            Self::Motion => ("Animation", Page::Behavior, "reduce motion"),
+            Self::AllHosts => (
+                "All hosts overview",
+                Page::Behavior,
+                "sidebar scope recent window rows order reorder sort",
+            ),
+            Self::Weather => (
+                "Live weather",
+                Page::Behavior,
+                "forecast location coordinates timezone",
+            ),
+            Self::PairPhone => ("Pair a device", Page::Remote, "phone scan qr code"),
+            Self::PairedDevices => ("Paired devices", Page::Remote, "revoke unpair rename"),
+            Self::Relay => ("Relay", Page::Remote, "iroh connection server"),
+            Self::PairingExpiry => ("Pairing expiry", Page::Remote, "expire days unused"),
+            Self::WorkerLinks => ("Worker links", Page::Hosts, "delegate remote workers grant"),
+            Self::FilePreviews => (
+                "Previews outside workspaces",
+                Page::Hosts,
+                "file image html",
+            ),
+            Self::HostName => ("Host name and labels", Page::Hosts, "rename computer"),
+            Self::Startup => (
+                "Start at login",
+                Page::Hosts,
+                "background host launch boot automatically",
+            ),
+            Self::PushAlerts => (
+                "Phone push alerts",
+                Page::Hosts,
+                "notifications apns service",
+            ),
+            Self::IdleSessions => (
+                "End idle sessions",
+                Page::Sessions,
+                "timeout minutes hours reaper never",
+            ),
+            Self::SessionTitles => (
+                "Automatic session titles",
+                Page::Sessions,
+                "generate names thread",
+            ),
+            Self::WorkerCeiling => (
+                "Terminal worker permission ceiling",
+                Page::Sessions,
+                "limit yolo maximum",
+            ),
+            Self::Updates => (
+                "OX updates",
+                Page::About,
+                "automatic manual install version channel stable dev",
+            ),
+            Self::CommandLine => ("The ox command", Page::About, "path terminal cli shell"),
+            Self::StartingMode => (
+                "Starting mode",
+                Page::NewThreads,
+                "default permission approval yolo auto-review read only write",
+            ),
+            Self::DefaultRoute => ("Default model", Page::NewThreads, "route new thread"),
+            Self::WorkerRequests => (
+                "Worker requests",
+                Page::NewThreads,
+                "parent agent answers approvals",
+            ),
         }
     }
 
-    pub(super) fn page(self) -> Page {
-        match self {
-            Self::Font => Page::Behavior,
-            Self::PairPhone => Page::Remote,
-            Self::Startup => Page::Hosts,
-            Self::DefaultRoute => Page::NewThreads,
-            Self::AllHosts => Page::Behavior,
-        }
+    pub(crate) fn label(self) -> &'static str {
+        self.entry().0
+    }
+
+    pub(crate) fn page(self) -> Page {
+        self.entry().1
+    }
+
+    pub(crate) fn keywords(self) -> &'static str {
+        self.entry().2
+    }
+
+    /// Whether this computer shows the setting at all.
+    pub(crate) fn offered(self) -> bool {
+        self != Self::OptionKey || cfg!(target_os = "macos")
     }
 
     pub(super) fn matches(self, filter: &str) -> bool {
-        let keywords = match self {
-            Self::Font => "text size font larger smaller",
-            Self::PairPhone => "pair phone device scan qr code",
-            Self::Startup => "start at login background host launch boot automatically",
-            Self::DefaultRoute => "default model route new thread",
-            Self::AllHosts => {
-                "all hosts overview sidebar scope recent idle window rows order reorder sort"
-            }
-        };
+        let (label, _, keywords) = self.entry();
+        let label = label.to_lowercase();
         !filter.trim().is_empty()
             && filter
                 .split_whitespace()
-                .all(|word| keywords.contains(word))
+                .all(|word| label.contains(word) || keywords.contains(word))
     }
 }
 
-fn rail_matches(item: RailEntry, filter: &str) -> bool {
+/// Something the filter finds: a page, or one setting on a page.
+#[derive(Clone, Copy)]
+pub(super) enum Hit {
+    Page(RailEntry),
+    Field(SearchField),
+}
+
+impl Hit {
+    pub(super) fn is_page(self, page: Page) -> bool {
+        matches!(self, Self::Page(entry) if entry.page == page)
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Page(entry) => entry.title,
+            Self::Field(field) => field.label(),
+        }
+    }
+
+    /// Lower comes first: the name itself, then names with every word, then what
+    /// only other words find. A page wins by name; a setting is the closer answer
+    /// to another word.
+    fn rank(self, filter: &str) -> u8 {
+        let title = self.title().to_lowercase();
+        let page = matches!(self, Self::Page(_));
+        if title == filter.trim() {
+            u8::from(!page)
+        } else if filter.split_whitespace().all(|word| title.contains(word)) {
+            2 + u8::from(!page)
+        } else {
+            4 + u8::from(page)
+        }
+    }
+}
+
+/// Every page and setting a lowercase filter finds, best first. The rail lists
+/// them in this order and Enter opens the first.
+pub(super) fn search(filter: &str, available: impl Fn(Page) -> bool) -> Vec<Hit> {
+    if filter.trim().is_empty() {
+        return vec![];
+    }
+    let pages = RAIL_GROUPS
+        .iter()
+        .flat_map(|(_, entries)| *entries)
+        .filter(|entry| rail_matches(**entry, filter) && available(entry.page))
+        .map(|entry| Hit::Page(*entry));
+    let fields = SearchField::ALL
+        .into_iter()
+        .filter(|field| field.matches(filter) && field.offered() && available(field.page()))
+        .map(Hit::Field);
+    let mut found: Vec<_> = pages.chain(fields).collect();
+    found.sort_by_key(|hit| hit.rank(filter));
+    found
+}
+
+pub(super) fn rail_matches(item: RailEntry, filter: &str) -> bool {
     let title = item.title.to_lowercase();
     filter
         .split_whitespace()
@@ -269,13 +445,31 @@ pub(super) fn settings_loading_text(initial_loading: bool) -> Option<&'static st
     initial_loading.then_some("Loading settings…")
 }
 
-pub(super) fn settings_save_pill(
+/// What the background work the header's pill reports is doing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Activity {
+    Reading,
+    Saving,
+    Testing,
+}
+
+/// The header's one status: work in flight, then a page with edits still to
+/// save, then the last save.
+pub(super) fn settings_pill(
     p: Palette,
-    saving: bool,
+    activity: Option<Activity>,
+    unsaved: bool,
     saved: bool,
 ) -> Option<(&'static str, u32)> {
-    if saving {
-        Some(("SYNCING", p.warning))
+    if let Some(activity) = activity {
+        let label = match activity {
+            Activity::Reading => "LOADING",
+            Activity::Saving => "SYNCING",
+            Activity::Testing => "TESTING",
+        };
+        Some((label, p.warning))
+    } else if unsaved {
+        Some(("UNSAVED", p.warning))
     } else if saved {
         Some(("SAVED", p.success))
     } else {
@@ -337,7 +531,10 @@ pub(super) fn settings_status_pill(p: Palette, label: &'static str, color: u32) 
 
 #[cfg(test)]
 mod tests {
-    use super::{Page, RailEntry, settings_loading_text, settings_save_pill, visible_rail};
+    use super::{
+        Activity, Hit, Page, RailEntry, SearchField, page_title, search, settings_loading_text,
+        settings_pill, visible_rail,
+    };
 
     fn all(_: Page) -> bool {
         true
@@ -365,7 +562,6 @@ mod tests {
 
     #[test]
     fn task_language_finds_the_field_and_its_settings_page() {
-        use super::SearchField;
         for (query, field, page) in [
             ("font", SearchField::Font, Page::Behavior),
             ("pair phone", SearchField::PairPhone, Page::Remote),
@@ -376,13 +572,21 @@ mod tests {
             ("reorder", SearchField::AllHosts, Page::Behavior),
             ("sort hosts", SearchField::AllHosts, Page::Behavior),
             ("host order", SearchField::AllHosts, Page::Behavior),
+            ("idle sessions", SearchField::IdleSessions, Page::Sessions),
+            ("worktree", SearchField::WorktreeRemoval, Page::Behavior),
+            ("starting mode", SearchField::StartingMode, Page::NewThreads),
+            ("ox updates", SearchField::Updates, Page::About),
+            ("relay", SearchField::Relay, Page::Remote),
+            ("revoke", SearchField::PairedDevices, Page::Remote),
+            ("reduce motion", SearchField::Motion, Page::Behavior),
         ] {
             assert_eq!(
                 SearchField::ALL
                     .into_iter()
                     .filter(|f| f.matches(query))
                     .count(),
-                1
+                1,
+                "{query}"
             );
             assert!(field.matches(query));
             assert_eq!(field.page(), page);
@@ -400,7 +604,7 @@ mod tests {
         );
         assert_eq!(
             item_titles(&groups),
-            "Hosts | Remote access | Sessions | Accounts | Providers & models | API keys | \
+            "Hosts | Remote access | Sessions | Updates & about | Accounts | Providers & models | API keys | \
              Starred models | Web search | Appearance & input | Notifications | New threads | \
              Memory | Advanced configuration | Legacy Codex provider"
         );
@@ -443,8 +647,65 @@ mod tests {
         let p = crate::appearance::Palette::house(false);
         assert!(settings_loading_text(true).is_some());
         assert!(settings_loading_text(false).is_none());
-        assert!(settings_save_pill(p, false, false).is_none());
-        assert_eq!(settings_save_pill(p, true, false).unwrap().0, "SYNCING");
-        assert_eq!(settings_save_pill(p, false, true).unwrap().0, "SAVED");
+        assert!(settings_pill(p, None, false, false).is_none());
+        let label =
+            |activity, unsaved, saved| settings_pill(p, activity, unsaved, saved).unwrap().0;
+        assert_eq!(label(Some(Activity::Saving), true, false), "SYNCING");
+        assert_eq!(label(Some(Activity::Reading), false, false), "LOADING");
+        assert_eq!(label(None, true, true), "UNSAVED");
+        assert_eq!(label(None, false, true), "SAVED");
+    }
+
+    #[test]
+    fn every_setting_the_filter_names_lives_on_a_page_the_rail_lists() {
+        for (i, field) in SearchField::ALL.into_iter().enumerate() {
+            assert_ne!(page_title(field.page()), "Settings", "{field:?}");
+            assert!(field.matches(&field.label().to_lowercase()), "{field:?}");
+            assert!(!SearchField::ALL[..i].contains(&field), "{field:?} twice");
+        }
+    }
+
+    #[test]
+    fn the_name_typed_is_the_first_answer() {
+        let titles = |query: &str| {
+            search(query, all)
+                .into_iter()
+                .map(Hit::title)
+                .collect::<Vec<_>>()
+        };
+        let first = |query: &str| titles(query)[0];
+        // Pages by name, before settings that share the word.
+        assert_eq!(titles("hosts")[..2], ["Hosts", "All hosts overview"]);
+        assert_eq!(
+            titles("notifications"),
+            ["Notifications", "Phone push alerts"]
+        );
+        assert_eq!(first("sessions"), "Sessions");
+        assert_eq!(first("updates"), "Updates & about");
+        // Settings by name, and by words only their keywords have.
+        assert_eq!(first("starting mode"), "Starting mode");
+        assert_eq!(first("theme"), "Theme");
+        assert_eq!(first("font"), "Text size");
+        assert_eq!(first("brave"), "Web search");
+        assert!(titles("  ").is_empty());
+        assert!(titles("no such setting").is_empty());
+        assert!(
+            !search("legacy", without_legacy)
+                .iter()
+                .any(|hit| hit.is_page(Page::Legacy))
+        );
+    }
+
+    #[test]
+    fn moved_settings_are_found_only_where_they_are() {
+        let page = |query: &str| {
+            item_titles(&visible_rail(query, Page::Legacy, |page| {
+                page != Page::Legacy
+            }))
+        };
+        assert_eq!(page("updates"), "Updates & about");
+        assert_eq!(page("idle"), "Sessions");
+        assert_eq!(page("yolo"), "New threads");
+        assert_eq!(page("worktree"), "Appearance & input");
     }
 }

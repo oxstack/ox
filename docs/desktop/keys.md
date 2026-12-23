@@ -14,11 +14,30 @@ Use these shortcuts in the active OX Desktop window. Request shortcuts act on th
 | Ctrl+B | Cmd+B | Show or hide the project sidebar |
 | Ctrl+Shift+D | Cmd+Shift+D | Show or hide the current thread’s changes and plan |
 | Ctrl+, | Cmd+, | Open or close Settings |
+| Ctrl+/ | Cmd+/ | Show or hide the list of keyboard shortcuts |
 | Ctrl+Alt+1 | Cmd+Alt+1 | Choose the first response shown for the visible request |
 | Ctrl+Alt+2 | Cmd+Alt+2 | Choose the second response shown for the visible request |
 | Ctrl+Alt+3 | Cmd+Alt+3 | Choose the third response shown for the visible request |
 | Ctrl+Alt+4 | Cmd+Alt+4 | Choose the fourth response shown for the visible request |
 | Ctrl+Alt+Enter | Cmd+Alt+Enter | Submit the filled answers for the visible questionnaire |
+
+## Thread list
+
+These keys act on the selected thread while the sidebar’s thread list has the focus.
+
+| Key | Action |
+| --- | --- |
+| ↑ ↓ or K J | Select the previous or next thread |
+| Home End | Select the first or last thread |
+| P | Pin or unpin the thread |
+| U | Mark the thread read or unread |
+| C | Change the thread’s colour |
+| R or F2 | Rename the thread |
+| / | Search the list |
+
+## Lists, pages and the composer
+
+Esc closes what is open and returns to where you were. On the Hosts, Inbox, Projects and All sessions pages it returns to the session.
 
 In the command palette, use ↑ and ↓ to select a result, Enter to open it, and Esc to return to your previous focus.
 

@@ -4,6 +4,10 @@ use crate::appearance::Step;
 use gpui::{prelude::*, *};
 use ox_desk_core::settings_protocol::model::Secret;
 
+/// Enter in the field: save the key.
+pub struct Submit;
+impl EventEmitter<Submit> for KeyField {}
+
 pub struct KeyField {
     focus: FocusHandle,
     value: Secret,
@@ -16,6 +20,9 @@ impl KeyField {
             value: Secret::default(),
             selected: false,
         }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.value.expose().is_empty()
     }
     pub fn take(&mut self, cx: &mut Context<Self>) -> Secret {
         self.selected = false;
@@ -73,6 +80,14 @@ impl KeyField {
             }))
             .on_key_down(cx.listener(|s, e: &KeyDownEvent, _, cx| {
                 let k = &e.keystroke;
+                // Enter arrives with a newline as its text, which no key holds.
+                if k.key == "enter" {
+                    if !s.is_empty() {
+                        cx.emit(Submit);
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
                 if k.modifiers.platform || k.modifiers.control {
                     match k.key.as_ref() {
                         "a" => s.selected = true,
@@ -80,7 +95,7 @@ impl KeyField {
                             if let Some(mut pasted) =
                                 cx.read_from_clipboard().and_then(|i| i.text())
                             {
-                                s.insert(&pasted);
+                                s.insert(pasted.trim());
                                 // SAFETY: erase this temporary owned clipboard copy before dropping it.
                                 unsafe {
                                     for b in pasted.as_mut_vec() {

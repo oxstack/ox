@@ -8,6 +8,7 @@ use discovery::{Discovery, Location, Scope};
 pub(super) use discovery::{ParentLink, WorkerIndex, WorkerRow};
 pub(crate) mod layout;
 mod navigator;
+mod overlays;
 mod palette;
 mod shortcuts;
 mod subscriptions;
@@ -183,6 +184,17 @@ fn new_route_gate(
 impl EventEmitter<crate::app::fleet::EnsureInventory> for Host {}
 impl EventEmitter<crate::app::projects::NewProjectSession> for Host {}
 impl EventEmitter<crate::app::projects::UsedProject> for Host {}
+
+/// A thread taken off the sidebar list, and what the list held about it.
+struct Removed {
+    key: ThreadMetaKey,
+    title: String,
+    before: crate::sidebar_state::ThreadMeta,
+    /// Takes the offer away again.
+    _expires: Task<()>,
+}
+/// How long Undo stays after a thread is removed from the list.
+const UNDO_FOR: std::time::Duration = std::time::Duration::from_secs(12);
 impl EventEmitter<crate::app::fleet::Destination> for Host {}
 pub struct Host {
     pub(crate) workspace: Option<WeakEntity<crate::app::Workspace>>,
@@ -198,6 +210,11 @@ pub struct Host {
     cabinet_seed: u32,
     marquee_egg: activity::cabinet::MarqueeEasterEgg,
     marquee_shimmer_task: Option<Task<()>>,
+    /// The keyboard shortcut list, while it is open.
+    shortcut_list: Option<FocusHandle>,
+    /// Where the keyboard was before a picker, the palette, a game or the shortcut
+    /// list opened.
+    before_overlay: Option<FocusHandle>,
     /// The open picker is the AGENT picker (the composer's choices), not the all-models list.
     agent_picker: bool,
     /// Runtime the all-models picker routes to. Claude Code is offered only when aliases exist,
@@ -212,10 +229,16 @@ pub struct Host {
     saved_layouts: layout::SavedLayouts,
     sidebar: SidebarState,
     sidebar_edit: Option<SidebarInlineEdit>,
+    /// The thread last removed from the list, while Undo is offered.
+    removed: Option<Removed>,
+    /// The Usage popover, which the command palette opens too.
+    usage_open: bool,
     filter: Entity<gpui_component::input::InputState>,
     filter_task: Option<Task<()>>,
     recent: LastWorkspace,
     preferences: Option<Entity<crate::preferences::Preferences>>,
+    /// Settings closed with edits that are not saved, shown again when it reopens.
+    parked_preferences: Option<Entity<crate::preferences::Preferences>>,
     before_settings: Option<FocusHandle>,
     workers: Entity<WorkerIndex>,
     panes: Vec<Entity<Workbench>>,
@@ -368,6 +391,8 @@ impl Host {
             saved_layouts,
             sidebar: SidebarState::load(&link.state_file("sidebar.json")),
             sidebar_edit: None,
+            removed: None,
+            usage_open: false,
             _palette_keys: Self::palette_keys(window, cx),
             model_picker: None,
             cabinet: None,
@@ -375,6 +400,8 @@ impl Host {
             cabinet_seed: 1,
             marquee_egg: activity::cabinet::MarqueeEasterEgg::default(),
             marquee_shimmer_task: None,
+            shortcut_list: None,
+            before_overlay: None,
             agent_picker: false,
             model_runtime: Runtime::Codex,
             filter,
@@ -386,6 +413,7 @@ impl Host {
             _probe: probe,
             recent,
             preferences: None,
+            parked_preferences: None,
             before_settings: None,
             workers,
             panes: vec![pane],
@@ -640,6 +668,7 @@ impl Host {
     /// Open the searchable picker over every model. Settings lists only starred discovered
     /// models, so the full catalog comes from the same request the Favorites page refreshes with.
     fn open_all_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.begin_overlay(window, cx);
         let active = self.panes[self.active].read(cx).route.runtime;
         let project = self.panes[self.active].read(cx).project.clone();
         self.model_runtime = if !active.supports_api()
@@ -668,24 +697,25 @@ impl Host {
             window,
             |s: &mut Host, _, event: &ModelPickerEvent, window, cx| match event {
                 ModelPickerEvent::Choose(alias) => {
-                    s.model_picker = None;
+                    s.close_picker(window, cx);
                     let project = s.panes[s.active].read(cx).project.clone();
                     let route = s
                         .model_runtime
                         .route(Some(model_picker::bare(alias).to_owned()));
                     s.open(project, route, window, cx);
+                    // The keyboard follows to the session the choice opened.
+                    s.focus_selection(cx);
                 }
                 ModelPickerEvent::Starred(favorites) => s.favorite_models = favorites.clone(),
                 ModelPickerEvent::HandOff(_) => {}
                 ModelPickerEvent::AddProvider => {
-                    s.model_picker = None;
+                    s.close_picker(window, cx);
                     let pane = s.panes[s.active].clone();
                     s.open_providers(&pane, window, cx);
                 }
-                ModelPickerEvent::Close => s.model_picker = None,
+                ModelPickerEvent::Close => s.close_picker(window, cx),
             },
         );
-        self.agent_picker = false;
         self.model_picker = Some((picker.clone(), subscription));
         picker.update(cx, |p, cx| p.set_loading(true, cx));
         let link = self.link.clone();
@@ -711,11 +741,11 @@ impl Host {
     }
     /// The AGENT picker: the composer's model choices, shown over the window.
     fn open_agent_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.model_picker.take().is_some() && self.agent_picker {
-            self.agent_picker = false;
-            cx.notify();
+        if self.model_picker.is_some() && self.agent_picker {
+            self.close_picker(window, cx);
             return;
         }
+        self.begin_overlay(window, cx);
         let pane = self.panes[self.active].clone();
         let (entries, runtime, project, owner) = {
             let workbench = pane.read(cx);
@@ -742,8 +772,7 @@ impl Host {
             move |s: &mut Host, picker, event: &ModelPickerEvent, window, cx| match event {
                 ModelPickerEvent::Choose(id) => {
                     let runtime = picker.read(cx).runtime();
-                    s.model_picker = None;
-                    s.agent_picker = false;
+                    s.close_picker(window, cx);
                     let id = id.clone();
                     let owner = owner.clone();
                     s.panes[s.active]
@@ -753,16 +782,11 @@ impl Host {
                 ModelPickerEvent::Starred(favorites) => s.favorite_models = favorites.clone(),
                 ModelPickerEvent::HandOff(_) => {}
                 ModelPickerEvent::AddProvider => {
-                    s.model_picker = None;
-                    s.agent_picker = false;
+                    s.close_picker(window, cx);
                     let pane = s.panes[s.active].clone();
                     s.open_providers(&pane, window, cx);
                 }
-                ModelPickerEvent::Close => {
-                    s.model_picker = None;
-                    s.agent_picker = false;
-                    cx.notify();
-                }
+                ModelPickerEvent::Close => s.close_picker(window, cx),
             },
         );
         self.agent_picker = true;
@@ -847,10 +871,7 @@ impl Host {
                 .pt(px(72.))
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|s, _, _, cx| {
-                        s.model_picker = None;
-                        cx.notify();
-                    }),
+                    cx.listener(|s, _, w, cx| s.close_picker(w, cx)),
                 )
                 .child(
                     div()
@@ -1015,9 +1036,42 @@ impl Host {
         cx.notify();
     }
 
+    /// Take Settings off the workbench. One with edits still to save is kept.
+    fn put_settings_away(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(view) = self.preferences.take() else {
+            return false;
+        };
+        if view.update(cx, |view, cx| view.park(cx)) {
+            self.parked_preferences = Some(view);
+        }
+        true
+    }
+
+    /// Settings for this host: the one closed with edits, or a new one.
+    fn settings_view(
+        &mut self,
+        project: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<crate::preferences::Preferences> {
+        if let Some(view) = self.parked_preferences.take() {
+            view.update(cx, |view, cx| view.resume(project, window, cx));
+            return view;
+        }
+        let host = cx.entity().entity_id();
+        let workspace = self.workspace.clone();
+        let link = self.link.clone();
+        let view = cx.new(|cx| {
+            crate::preferences::Preferences::new(link, project, host, workspace, window, cx)
+        });
+        Self::listen_for_settings_continue(&view, window, cx);
+        Self::listen_for_settings_close(&view, window, cx);
+        view
+    }
+
     fn show_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_drawer(window, cx);
-        if self.preferences.take().is_some() {
+        if self.put_settings_away(cx) {
             if let Some(previous) = self.before_settings.take() {
                 window.focus(&previous, cx);
             }
@@ -1025,15 +1079,7 @@ impl Host {
         } else {
             let project = self.panes[self.active].read(cx).project.clone();
             self.before_settings = window.focused(cx);
-            let host = cx.entity().entity_id();
-            let workspace = self.workspace.clone();
-            let link = self.link.clone();
-            let view = cx.new(|cx| {
-                crate::preferences::Preferences::new(link, project, host, workspace, window, cx)
-            });
-            Self::listen_for_settings_continue(&view, window, cx);
-            Self::listen_for_settings_close(&view, window, cx);
-            self.preferences = Some(view);
+            self.preferences = Some(self.settings_view(project, window, cx));
         }
         let front = self.preferences.is_none();
         self.panes[self.active].update(cx, |p, cx| p.set_front_in(front, window, cx));
@@ -1162,6 +1208,17 @@ impl Host {
         let usage = gpui_component::popover::Popover::new("sidebar-usage")
             .anchor(Anchor::BottomLeft)
             .trigger(self.usage_trigger(p))
+            .open(self.usage_open)
+            .on_open_change({
+                let host = host.clone();
+                move |open, _, cx| {
+                    let open = *open;
+                    let _ = host.update(cx, |s, cx| {
+                        s.usage_open = open;
+                        cx.notify();
+                    });
+                }
+            })
             .content(move |_, window, cx| {
                 let subscriptions = host
                     .read_with(cx, |view, _| view.subscription_overview(p, host.clone()))
@@ -1476,6 +1533,7 @@ impl Host {
                                 pane.adopt_new_draft(text, images, cx);
                             }
                         });
+                        s.focus_selection(cx);
                     }
                     Err(message) => {
                         if !same_route && let Some((text, images)) = carried {
@@ -1501,17 +1559,12 @@ impl Host {
             window,
             |s, owner, _: &super::worker_sheet::OpenWorkerHosts, window, cx| {
                 let project = owner.read(cx).project.clone();
-                s.before_settings = window.focused(cx);
+                if !s.put_settings_away(cx) {
+                    s.before_settings = window.focused(cx);
+                }
                 owner.update(cx, |p, cx| p.set_front(false, cx));
-                let host = cx.entity().entity_id();
-                let workspace = s.workspace.clone();
-                let link = s.link.clone();
-                let view = cx.new(|cx| {
-                    crate::preferences::Preferences::worker_hosts(
-                        link, project, host, workspace, window, cx,
-                    )
-                });
-                Self::listen_for_settings_close(&view, window, cx);
+                let view = s.settings_view(project, window, cx);
+                view.update(cx, |view, cx| view.open_worker_hosts(cx));
                 s.preferences = Some(view);
                 cx.notify();
             },
@@ -1651,21 +1704,20 @@ impl Host {
         cx: &mut Context<Self>,
     ) {
         let project = owner.read(cx).project.clone();
+        if !self.put_settings_away(cx) {
+            self.before_settings = window.focused(cx);
+        }
         owner.update(cx, |p, cx| p.set_front(false, cx));
-        let host = cx.entity().entity_id();
-        let workspace = self.workspace.clone();
-        let link = self.link.clone();
-        let view = cx.new(|cx| {
-            crate::preferences::Preferences::providers(link, project, host, workspace, window, cx)
+        let view = self.settings_view(project, window, cx);
+        view.update(cx, |view, cx| {
+            view.open_page(crate::preferences::Page::Providers, window, cx)
         });
-        Self::listen_for_settings_continue(&view, window, cx);
-        Self::listen_for_settings_close(&view, window, cx);
         self.preferences = Some(view);
         cx.notify();
     }
     fn switch(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.close_drawer(window, cx);
-        if self.preferences.take().is_some() {
+        if self.put_settings_away(cx) {
             self.before_settings = None;
             self.route_refresh = Self::refresh_routes(self.link.clone(), window, cx);
             self.panes[self.active].update(cx, |p, cx| p.set_front_in(true, window, cx));
@@ -1969,6 +2021,69 @@ impl Host {
         cx.notify();
     }
 
+    fn remove_from_list(&mut self, key: ThreadMetaKey, title: String, cx: &mut Context<Self>) {
+        let title = self
+            .sidebar
+            .thread(&key)
+            .and_then(|meta| meta.custom_title.clone())
+            .unwrap_or(title);
+        let before = self.sidebar.remove_thread(&key);
+        self.removed = Some(Removed {
+            key,
+            title,
+            before,
+            _expires: cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(UNDO_FOR).await;
+                let _ = this.update(cx, |s, cx| {
+                    s.removed = None;
+                    cx.notify();
+                });
+            }),
+        });
+        self.save_sidebar(cx);
+    }
+
+    /// Offered below the list right after a thread was removed from it.
+    fn removal_notice(&self, p: Palette, cx: &mut Context<Self>) -> Option<Div> {
+        let removed = self.removed.as_ref()?;
+        Some(
+            row()
+                .px(px(crate::kit::GUTTER))
+                .py(px(SPACE_XS))
+                .gap(px(SPACE_S))
+                .child(
+                    small(p, format!("Removed “{}”", removed.title))
+                        .flex_1()
+                        .min_w_0()
+                        .truncate(),
+                )
+                .child(crate::kit::toolbar_button(
+                    p,
+                    "undo-remove",
+                    "Undo",
+                    true,
+                    cx.listener(|s, _, _, cx| {
+                        if let Some(removed) = s.removed.take() {
+                            s.sidebar.restore_thread(&removed.key, removed.before);
+                            s.save_sidebar(cx);
+                        }
+                    }),
+                )),
+        )
+    }
+
+    /// Whether the sidebar list has a row for this thread now. All hosts, a filter
+    /// or a folded project can leave it out.
+    fn lists_thread(&self, key: &ThreadMetaKey, cx: &App) -> bool {
+        self.fleet_tree.native
+            && self.catalog.iter().any(|entry| {
+                self.located_entry(entry, cx)
+                    .is_some_and(|(row, project, scope)| {
+                        row.id == key.id && project == key.project && scope.runtime == key.runtime
+                    })
+            })
+    }
+
     fn begin_new_section(
         &mut self,
         move_thread: Option<(ThreadMetaKey, ThreadRow, bool)>,
@@ -2039,6 +2154,7 @@ impl Host {
             } => {
                 let name = input.read(cx).value().trim().to_owned();
                 if name.is_empty() {
+                    window.focus(&self.list_focus, cx);
                     cx.notify();
                     return;
                 }
@@ -2086,7 +2202,7 @@ impl Host {
                 }
             }
         }
-        let _ = window;
+        window.focus(&self.list_focus, cx);
     }
 
     fn search(&mut self, query: String, cx: &mut Context<Self>) {
@@ -2161,6 +2277,13 @@ impl Host {
             .as_ref()
             .is_some_and(|store| store.state() == &Connection::Ready)
         {
+            self.message = Some(format!(
+                "{} is not connected in {}, so a new thread cannot start there yet. New thread in the sidebar starts one outside this project.",
+                pane.route.label(),
+                pane.project.display(),
+            ));
+            self.reveal_sidebar(w, cx);
+            cx.notify();
             return;
         }
         self.new_thread_in(Some(pane.project.clone()), None, w, cx);
@@ -2768,6 +2891,7 @@ impl Host {
         scope: Scope,
         row: ThreadRow,
         pinned: bool,
+        hidden: bool,
         thread_color: Option<AccentColor>,
         thread_section: Option<String>,
         sections: Vec<(String, String)>,
@@ -3048,16 +3172,22 @@ impl Host {
                 },
             ));
         }
-        let host_hide = host;
-        let key_hide = key;
-        menu.item(
-            crate::kit::menu_item("Remove from list").on_click(move |_, _, cx| {
-                let _ = host_hide.update(cx, |s, cx| {
-                    s.sidebar.set_hidden(&key_hide, true);
+        let label = if hidden {
+            "Put back in list"
+        } else {
+            "Remove from list"
+        };
+        let title = row.title().to_owned();
+        menu.item(crate::kit::menu_item(label).on_click(move |_, _, cx| {
+            let _ = host.update(cx, |s, cx| {
+                if hidden {
+                    s.sidebar.set_hidden(&key, false);
                     s.save_sidebar(cx);
-                });
-            }),
-        )
+                } else {
+                    s.remove_from_list(key.clone(), title.clone(), cx);
+                }
+            });
+        }))
     }
 
     fn navigation_rows(
@@ -3737,10 +3867,7 @@ impl Host {
                             "cancel-row-rename",
                             "×",
                             "Cancel rename",
-                            cx.listener(|s, _, _, cx| {
-                                s.sidebar_edit = None;
-                                cx.notify();
-                            }),
+                            cx.listener(|s, _, w, cx| s.cancel_sidebar_edit(w, cx)),
                         ))
                         .into_any_element(),
                 );
@@ -3748,6 +3875,7 @@ impl Host {
             }
             let meta = self.sidebar.thread(&meta_key);
             let pinned = meta.and_then(|m| m.pinned_at).is_some();
+            let hidden = meta.is_some_and(|m| m.hidden);
             let thread_color = meta.and_then(|m| m.color);
             let owner = self
                 .defined_owner(&project)
@@ -4006,6 +4134,7 @@ impl Host {
                         scope,
                         row_for_menu.clone(),
                         pinned,
+                        hidden,
                         thread_color,
                         thread_section.clone(),
                         sections.clone(),
@@ -4514,15 +4643,19 @@ impl Host {
         let gutter = px(crate::kit::GUTTER);
         let section_editor = match &self.sidebar_edit {
             Some(SidebarInlineEdit::NewSection { input, .. })
-            | Some(SidebarInlineEdit::RenameSection { input, .. }) => Some(input.clone()),
+            | Some(SidebarInlineEdit::RenameSection { input, .. }) => {
+                Some((input.clone(), "section"))
+            }
+            // The thread's own row holds the field while the list shows it.
+            Some(SidebarInlineEdit::RenameThread { key, input, .. })
+                if !self.lists_thread(key, cx) =>
+            {
+                Some((input.clone(), "thread"))
+            }
             _ => None,
         };
         let radii = gpui_component::window_corner_radii(window, cx);
-        let sidebar_toggle_key = if cfg!(target_os = "macos") {
-            "⌘B"
-        } else {
-            "Ctrl B"
-        };
+        let sidebar_toggle_key = crate::keymap::label(ox_desk_core::keys::Command::Sidebar);
         let hide_sidebar_button = inline.then(|| {
             crate::kit::icon(
                 p,
@@ -4693,7 +4826,7 @@ impl Host {
                     },
                 )))
             })
-            .when_some(section_editor, |sidebar, input| {
+            .when_some(section_editor, |sidebar, (input, name)| {
                 sidebar.child(
                     row()
                         .pt(px(SPACE_S))
@@ -4704,18 +4837,15 @@ impl Host {
                             p,
                             "save-section-name",
                             "✓",
-                            "Save section",
+                            format!("Save {name} name"),
                             cx.listener(|s, _, w, cx| s.commit_sidebar_edit(w, cx)),
                         ))
                         .child(crate::kit::icon_button(
                             p,
                             "cancel-section-name",
                             "×",
-                            "Cancel section edit",
-                            cx.listener(|s, _, _, cx| {
-                                s.sidebar_edit = None;
-                                cx.notify();
-                            }),
+                            format!("Cancel {name} rename"),
+                            cx.listener(|s, _, w, cx| s.cancel_sidebar_edit(w, cx)),
                         )),
                 )
             })
@@ -4864,6 +4994,7 @@ impl Host {
                         )
                     }),
             )
+            .children(self.removal_notice(p, cx))
             .child(self.navigator_footer(p, cx))
             .child(self.running.clone())
             .child(self.sidebar_footer(p, running_count, running_open, window, cx))
@@ -5020,6 +5151,7 @@ impl Host {
             .children(self.palette_overlay(cx))
             .children(self.model_overlay(cx))
             .children(self.cabinet_overlay(cx))
+            .children(self.shortcut_overlay(window, cx))
     }
 }
 
@@ -5031,10 +5163,10 @@ impl Host {
         cx: &mut Context<Self>,
     ) {
         if self.cabinet.is_some() {
-            self.cabinet = None;
-            cx.notify();
+            self.close_cabinet(window, cx);
             return;
         }
+        self.begin_overlay(window, cx);
         let status = self
             .panes
             .get(self.active)
@@ -5050,17 +5182,14 @@ impl Host {
         let entity = cx.new(|cx| activity::cabinet::PocketCabinet::new(game, status, cx));
         let focus = entity.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
-        let sub = cx.subscribe(
+        let sub = cx.subscribe_in(
             &entity,
-            |s, _, event: &activity::cabinet::CabinetEvent, cx| match event {
-                activity::cabinet::CabinetEvent::Close => {
-                    s.cabinet = None;
-                    cx.notify();
-                }
+            window,
+            |s, _, event: &activity::cabinet::CabinetEvent, window, cx| match event {
+                activity::cabinet::CabinetEvent::Close => s.close_cabinet(window, cx),
                 activity::cabinet::CabinetEvent::StashForApproval(paused) => {
                     s.stashed_cabinet = Some(*paused);
-                    s.cabinet = None;
-                    cx.notify();
+                    s.close_cabinet(window, cx);
                 }
             },
         );

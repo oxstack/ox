@@ -121,7 +121,7 @@ impl Hosts {
             Ok(invite.url)
         }, |s, url, cx| {
             cx.write_to_clipboard(ClipboardItem::new_string(url));
-            s.notice = "Invitation copied. Paste it in Worker host links on the sending host within five minutes. The new link starts with worker launches, memory sync and session moves on; turn any off below once it pairs.".into();
+            s.notice = "Invitation copied. Paste it in Worker links on the sending host within five minutes. The new link starts with worker launches, memory sync and session moves on; turn any off below once it pairs.".into();
         });
     }
     fn save_host_use(
@@ -571,7 +571,7 @@ impl Hosts {
             return section.child(overview::setting(
                 p,
                 "worker-links",
-                "Worker hosts",
+                "Worker links",
                 "Manage",
                 !self.busy,
                 cx.listener(|s, _, _, cx| s.link_action(Action::WorkerLinks, cx)),

@@ -17,6 +17,8 @@ gpui_platform.workspace = true
 ox-desk-core = { path = "../ox-desk-core" }
 ox-memory = { path = "../ox-memory" }
 gpui-component.workspace = true
+# The part of gpui-component that reads the system's Reduce Motion setting; no new crate in the tree.
+gpui-base = "=0.10.0"
 # The default icon bundle gpui-component draws (lucide subset); no new crate in the tree.
 gpui-kit-assets = "=0.10.0"
 flume = { version = "0.12", default-features = false, features = ["async"] }

@@ -1,3 +1,4 @@
+use super::rail::SearchField;
 use crate::appearance::Step;
 use crate::{
     appearance::Palette,
@@ -40,7 +41,9 @@ pub(super) struct Remote {
     /// Device whose terminal grant awaits a second click.
     confirm_grant: Option<String>,
     owner: WeakEntity<super::Preferences>,
-    pub(super) search_pairing: Option<(ScrollAnchor, bool)>,
+    /// The setting Settings' filter found here, and whether it still has to
+    /// be scrolled to.
+    pub(super) search: Option<(SearchField, ScrollAnchor, bool)>,
     /// Who the next invitation is for, and what a device invitation adds.
     audience: Audience,
     terminal: bool,
@@ -70,7 +73,7 @@ impl Remote {
             expiry: None,
             invitation_expired: false,
             confirm_grant: None,
-            search_pairing: None,
+            search: None,
             audience: Audience::Device,
             terminal: false,
             host_workers: true,
@@ -261,15 +264,23 @@ impl Remote {
             .child(text.into())
     }
     fn section(p: Palette, title: &'static str) -> Div {
-        div().text_size(p.text(Step::Title)).child(title)
+        super::layout::section(p, title)
+    }
+    fn target(&self, p: Palette, field: SearchField, control: Div) -> impl IntoElement + use<> {
+        let anchor = self
+            .search
+            .as_ref()
+            .filter(|(target, _, _)| *target == field)
+            .map(|(_, anchor, _)| anchor.clone());
+        super::layout::search_target(p, anchor, control)
     }
     /// The invitation controls: what it grants, and the button that makes it.
     fn invitation(&self, p: Palette, pair: Option<&Pairing>, cx: &Context<Self>) -> Div {
         let can_grant_terminal = self.self_has_terminal();
         let audience = self.audience();
-        let mut choices = div().flex().flex_wrap().gap_2().items_center();
-        if self.session.is_none() {
-            choices = choices.child("This invitation is for");
+        let shown = self.qr.as_ref().zip(pair);
+        let choices = self.session.is_none().then(|| {
+            let mut choices = crate::kit::row().flex_wrap().gap_1();
             for (id, choice) in [
                 ("remote-audience-device", Audience::Device),
                 ("remote-audience-host", Audience::Host),
@@ -286,15 +297,13 @@ impl Remote {
                     }),
                 ));
             }
-        }
+            choices
+        });
         let optional = (audience == Audience::Device && can_grant_terminal).then(|| {
-            div()
-                .flex()
-                .flex_wrap()
-                .gap_2()
-                .items_center()
-                .child("Optional")
-                .child(crate::kit::choice_button(
+            super::layout::field(
+                p,
+                "Optional",
+                crate::kit::row().child(crate::kit::choice_button(
                     p,
                     "remote-grant-terminal",
                     if self.terminal {
@@ -308,16 +317,14 @@ impl Remote {
                         s.terminal = !s.terminal;
                         cx.notify();
                     }),
-                ))
+                )),
+            )
         });
         // A host link may start workers here, run commands here, or both.
         let link = (audience == Audience::Host).then(|| {
-            div()
-                .flex()
+            let choices = crate::kit::row()
                 .flex_wrap()
-                .gap_2()
-                .items_center()
-                .child("Its agents may")
+                .gap_1()
                 .child(crate::kit::choice_button(
                     p,
                     "remote-host-workers",
@@ -347,7 +354,8 @@ impl Remote {
                         s.host_commands = !s.host_commands;
                         cx.notify();
                     }),
-                ))
+                ));
+            super::layout::field(p, "Its agents may", choices)
         });
         let grants = self.grants();
         div()
@@ -355,16 +363,9 @@ impl Remote {
             .flex_col()
             .gap_2()
             .child(super::layout::section(p, "Pair a device or host"))
-            .when_some(self.qr.as_ref().zip(pair), |form, (image, pair)| {
-                form.child(self.pairing_code(p, image, pair))
-            })
-            .when(self.invitation_expired, |form| {
-                form.child(Self::note(
-                    p,
-                    "Invitation expired. Create another to pair a device.",
-                ))
-            })
-            .child(choices)
+            .children(
+                choices.map(|choices| super::layout::field(p, "This invitation is for", choices)),
+            )
             .child(Self::note(p, audience.includes()))
             .children(optional)
             .children(link)
@@ -376,10 +377,10 @@ impl Remote {
             .child(button(
                 p,
                 "remote-pair",
-                if self.session.is_some() {
-                    "Pair phone and open session"
-                } else {
-                    audience.action()
+                match (&self.session, &shown) {
+                    (_, Some(_)) => "New invitation",
+                    (Some(_), None) => "Pair phone and open session",
+                    (None, None) => audience.action(),
                 },
                 true,
                 !self.busy && grants.is_some(),
@@ -389,6 +390,15 @@ impl Remote {
                     }
                 }),
             ))
+            .when_some(shown, |form, (image, pair)| {
+                form.child(self.pairing_code(p, image, pair))
+            })
+            .when(self.invitation_expired, |form| {
+                form.child(Self::note(
+                    p,
+                    "Invitation expired. Create another to pair a device.",
+                ))
+            })
     }
     fn pairing_code(&self, p: Palette, image: &Arc<Image>, pair: &Pairing) -> Div {
         let url = pair.url.clone();
@@ -410,13 +420,13 @@ impl Remote {
             .child(if self.session.is_some() {
                 "Scan in OX on your phone to pair and open this session."
             } else {
-                "Scan in OX on your phone, or paste the invitation link in Pair host on your desktop."
+                "Scan in OX on your phone, or paste the invitation link in Pair a host on your desktop."
             })
             .when_some(pair.short_code.as_ref().filter(|_| self.session.is_none()), |col, code| {
                 col.child(format!("Desktop pairing code · {code}"))
             })
             .child(Self::note(p, granted(pair.grants)))
-            .child(Self::note(p, "Each role can use this invitation once. It expires in five minutes."))
+            .child(Self::note(p, "It expires in five minutes. Each role can use it once."))
             .child(button(
                 p,
                 "remote-copy-link",
@@ -475,7 +485,7 @@ impl Remote {
         let chosen = status.chosen();
         let current_url = status.url.clone().unwrap_or_default();
         let current_gate = status.gate.clone().unwrap_or_default();
-        let mut choices = div().flex().flex_wrap().gap_2();
+        let mut choices = crate::kit::row().flex_wrap().gap_1();
         for (index, choice) in RelayChoice::ALL.into_iter().enumerate() {
             let selected =
                 choice == chosen || (choice == RelayChoice::Own && self.own_relay.is_some());
@@ -530,12 +540,11 @@ impl Remote {
             .flex()
             .flex_col()
             .gap_2()
-            .child(Self::section(p, "Relay"))
+            .child(super::layout::field(p, "Relay", choices))
             .child(Self::note(
                 p,
                 "Used only when a device cannot reach this computer directly.",
             ))
-            .child(choices)
             .child(Self::note(p, status.summary(now)));
         if let Some(form) = &self.own_relay {
             let url = form.url.clone();
@@ -849,7 +858,7 @@ fn pairing_expiry_summary(days: Option<u32>) -> String {
             )
         }
         Some(days) => format!(
-            "Unused phone and desktop pairings expire after {days} days of inactivity. Worker host links are unaffected."
+            "Unused phone and desktop pairings expire after {days} days of inactivity. Worker links are unaffected."
         ),
         None => "Phone and desktop pairings stay active until you revoke them.".into(),
     }
@@ -953,7 +962,6 @@ impl Render for Remote {
             .flex()
             .flex_col()
             .gap_3()
-            .child(div().text_size(p.text(Step::Title)).child("Remote access"))
             .child(Self::note(p, TRANSPORT));
         if let Some(msg) = self.message.as_ref() {
             view = view.child(crate::kit::error_banner_dismiss(
@@ -1012,15 +1020,10 @@ impl Render for Remote {
             }
         }
         let address = host.iroh.clone().filter(|_| host.enabled);
-        let mut toggle = div()
-            .flex()
+        let mut toggle = crate::kit::row()
             .flex_wrap()
             .gap_2()
-            .items_center()
-            .child(format!(
-                "Remote access by host key · {}",
-                if host.enabled { "On" } else { "Off" }
-            ));
+            .child(if host.enabled { "On" } else { "Off" });
         if self.link.remote().is_none() {
             toggle = if host.enabled {
                 toggle.child(self.action(
@@ -1041,20 +1044,155 @@ impl Render for Remote {
             };
         }
         toggle = toggle.child(self.action(p, "remote-refresh", "Refresh", Operation::Status, cx));
-        view = view.child(toggle);
+        view = view.child(super::layout::field(p, "Access by host key", toggle));
+        if let Some((_, anchor, scroll)) = &mut self.search
+            && std::mem::take(scroll)
+        {
+            anchor.scroll_to(w, cx);
+        }
+        // An invitation turns remote access on, so it is offered either way.
+        view = view.child(self.target(
+            p,
+            SearchField::PairPhone,
+            self.invitation(p, host.pairing.as_ref(), cx),
+        ));
+        if let Some(origin) = &address
+            && let Some((_, target)) = &self.session
+            && let Ok(url) = ox_host_web::phone_link::session_url(origin, target)
+        {
+            view = view.child(button(
+                p,
+                "remote-copy-session-link",
+                "Copy session link for a paired phone",
+                false,
+                true,
+                move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(url.clone())),
+            ));
+        }
+        if address.is_some() {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs() as i64);
+            view = view.child(Self::section(p, "Pair by address"));
+            match host.window.as_ref().filter(|w| w.expires_at > now) {
+                Some(window) => {
+                    let minutes = (window.expires_at - now + 59) / 60;
+                    view = view
+                        .child(format!(
+                            "Waiting · {minutes} min left · {} connected. On the other device, enter this host's address under Pair a host.",
+                            window.paired
+                        ))
+                        .child(self.action(
+                            p,
+                            "remote-window-close",
+                            "Stop waiting",
+                            Operation::CloseWindow,
+                            cx,
+                        ));
+                }
+                None => {
+                    view = view
+                        .child(Self::note(
+                            p,
+                            "Lets another device ask to join with only this host's address. Each request appears here for you to accept. It lasts five minutes.",
+                        ))
+                        .child(self.action(
+                            p,
+                            "remote-window-open",
+                            "Wait for another device",
+                            Operation::OpenWindow,
+                            cx,
+                        ));
+                }
+            }
+            for (index, pending) in host.pending.iter().enumerate() {
+                view = view.child(self.pending(p, index, pending, cx));
+            }
+        }
+        if !host.devices.is_empty() {
+            let mut devices = crate::kit::col()
+                .gap_3()
+                .child(Self::section(p, SearchField::PairedDevices.label()));
+            for device in &host.devices {
+                devices = devices.child(self.device(p, device, cx));
+            }
+            view = view.child(self.target(p, SearchField::PairedDevices, devices));
+        }
+        view = view.child(Self::section(p, "Connection details"));
+        if let Some(origin) = address.clone() {
+            let copy = origin.clone();
+            view = view.child(super::layout::field(
+                p,
+                "Address",
+                crate::kit::row()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(p.text(Step::Label))
+                            .text_color(rgb(p.muted))
+                            .child(origin.clone()),
+                    )
+                    .child(button(
+                        p,
+                        "remote-copy-address",
+                        "Copy address",
+                        false,
+                        true,
+                        move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))
+                        },
+                    )),
+            ));
+        }
+        if let Some(service) = &host.host_service {
+            view = view.child(self.login_service(p, service, cx));
+        }
+        // A host of an older release reports no relay.
+        if let Some(relay) = &host.relay {
+            view = view.child(self.target(p, SearchField::Relay, self.relay(p, relay, cx)));
+        }
+        let expiry_days = host.pairing_expiry_days;
+        let mut expiry_row = crate::kit::row().flex_wrap().gap_1();
+        for (index, (preset, label)) in PAIRING_EXPIRY_PRESETS.into_iter().enumerate() {
+            expiry_row = expiry_row.child(crate::kit::choice_button(
+                p,
+                ("remote-pairing-expiry", index),
+                label,
+                expiry_days == preset,
+                !self.busy,
+                cx.listener(move |s, _, _, cx| {
+                    if s.report
+                        .as_ref()
+                        .is_some_and(|r| r.access.host.pairing_expiry_days != preset)
+                    {
+                        s.submit(Operation::PairingExpiry(preset), cx);
+                    }
+                }),
+            ));
+        }
+        view = view.child(
+            self.target(
+                p,
+                SearchField::PairingExpiry,
+                super::layout::field(
+                    p,
+                    SearchField::PairingExpiry.label(),
+                    crate::kit::col()
+                        .gap_1()
+                        .child(expiry_row)
+                        .child(Self::note(p, pairing_expiry_summary(expiry_days))),
+                ),
+            ),
+        );
         let confirm_enabled = host.confirm_terminal_start;
         view = view.child(
-            div()
-                .flex()
-                .flex_col()
+            super::layout::field(p, "Remote terminals", crate::kit::col()
                 .gap_1()
                 .child(
-                    div()
-                        .flex()
+                    crate::kit::row()
                         .flex_wrap()
-                        .gap_2()
-                        .items_center()
-                        .child("Confirm before starting remote terminals")
+                        .gap_1()
                         .child(crate::kit::choice_button(
                             p,
                             "remote-confirm-terminal-off",
@@ -1089,143 +1227,8 @@ impl Render for Remote {
                 .child(Self::note(
                     p,
                     "Paired devices with terminal access start shells, session terminals, and sign-in terminals immediately unless you turn on command review.",
-                )),
+                ))),
         );
-        // An invitation turns remote access on, so it is offered either way.
-        let anchor = self.search_pairing.as_mut().map(|(anchor, scroll)| {
-            if std::mem::take(scroll) {
-                anchor.scroll_to(w, cx);
-            }
-            anchor.clone()
-        });
-        view = view.child(super::layout::search_target(
-            p,
-            anchor,
-            self.invitation(p, host.pairing.as_ref(), cx),
-        ));
-        if let Some(service) = &host.host_service {
-            view = view.child(self.login_service(p, service, cx));
-        }
-        if let Some(origin) = address.clone() {
-            let copy = origin.clone();
-            view = view.child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .items_center()
-                    .child(
-                        div()
-                            .text_size(p.text(Step::Label))
-                            .text_color(rgb(p.muted))
-                            .child(origin.clone()),
-                    )
-                    .child(button(
-                        p,
-                        "remote-copy-address",
-                        "Copy address",
-                        false,
-                        true,
-                        move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))
-                        },
-                    )),
-            );
-            if let Some((_, target)) = &self.session
-                && let Ok(url) = ox_host_web::phone_link::session_url(&origin, target)
-            {
-                view = view.child(button(
-                    p,
-                    "remote-copy-session-link",
-                    "Copy session link for a paired phone",
-                    false,
-                    true,
-                    move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(url.clone())),
-                ));
-            }
-        }
-        // A host of an older release reports no relay.
-        if let Some(relay) = &host.relay {
-            view = view.child(self.relay(p, relay, cx));
-        }
-        if address.is_some() {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs() as i64);
-            view = view.child(Self::section(p, "Waiting for a device"));
-            match host.window.as_ref().filter(|w| w.expires_at > now) {
-                Some(window) => {
-                    let minutes = (window.expires_at - now + 59) / 60;
-                    view = view
-                        .child(format!(
-                            "Waiting · {minutes} min left · {} connected. On the other device, enter this host's address under Add host.",
-                            window.paired
-                        ))
-                        .child(self.action(
-                            p,
-                            "remote-window-close",
-                            "Stop waiting",
-                            Operation::CloseWindow,
-                            cx,
-                        ));
-                }
-                None => {
-                    view = view
-                        .child(Self::note(
-                            p,
-                            "Lets another device ask to join with only this host's address. Each request appears here for you to accept. It lasts five minutes.",
-                        ))
-                        .child(self.action(
-                            p,
-                            "remote-window-open",
-                            "Wait for another device",
-                            Operation::OpenWindow,
-                            cx,
-                        ));
-                }
-            }
-            for (index, pending) in host.pending.iter().enumerate() {
-                view = view.child(self.pending(p, index, pending, cx));
-            }
-        }
-        let expiry_days = host.pairing_expiry_days;
-        let mut expiry_row = div()
-            .flex()
-            .flex_wrap()
-            .gap_2()
-            .items_center()
-            .child("Pairing inactivity expiry");
-        for (index, (preset, label)) in PAIRING_EXPIRY_PRESETS.into_iter().enumerate() {
-            expiry_row = expiry_row.child(crate::kit::choice_button(
-                p,
-                ("remote-pairing-expiry", index),
-                label,
-                expiry_days == preset,
-                !self.busy,
-                cx.listener(move |s, _, _, cx| {
-                    if s.report
-                        .as_ref()
-                        .is_some_and(|r| r.access.host.pairing_expiry_days != preset)
-                    {
-                        s.submit(Operation::PairingExpiry(preset), cx);
-                    }
-                }),
-            ));
-        }
-        view = view.child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(expiry_row)
-                .child(Self::note(p, pairing_expiry_summary(expiry_days))),
-        );
-        if !host.devices.is_empty() {
-            view = view.child(Self::section(p, "Paired devices"));
-        }
-        for device in &host.devices {
-            view = view.child(self.device(p, device, cx));
-        }
         view
     }
 }

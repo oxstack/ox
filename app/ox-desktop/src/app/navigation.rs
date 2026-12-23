@@ -2,15 +2,225 @@
 use super::{Workspace, fleet::Page};
 use crate::{appearance::Palette, chrome, kit};
 use gpui::{prelude::*, *};
-use gpui_component::IconName;
+use gpui_component::{IconName, WindowExt as _};
+use ox_desk_core::keys::Command;
 
 impl Workspace {
+    /// Take the Hosts page away. One with a form still to finish is kept, and
+    /// opening Hosts again continues it.
+    pub(super) fn close_hosts(&mut self, cx: &mut Context<Self>) {
+        if let Some(hosts) = self.settings.take()
+            && hosts.read(cx).holds_draft(cx)
+        {
+            self.parked_hosts = Some(hosts);
+        }
+    }
+
+    /// Hosts, Inbox, Projects or All sessions covers the workbench.
+    fn page_open(&self) -> bool {
+        self.settings.is_some() || self.page.is_some()
+    }
+
+    /// Whether there is something to go back to under an open page. A client-only
+    /// desktop has nothing before its first host.
+    fn can_leave_page(&self, cx: &App) -> bool {
+        self.page_open()
+            && (self.workbench_host().is_some()
+                || !cx
+                    .global::<crate::preferences::HostDirectory>()
+                    .0
+                    .is_empty())
+    }
+
+    /// Remember where the keyboard was before a page covers the workbench, and
+    /// take it from the field that is about to be hidden: a composer nobody
+    /// sees would keep Escape for itself.
+    fn cover_workbench(&mut self, window: &mut Window, cx: &mut App) {
+        if !self.page_open() {
+            self.page_return = window.focused(cx);
+        }
+        window.blur(cx);
+    }
+
+    /// Show the workbench in place of an open page, to go to a session on it. The
+    /// keyboard does not return to the one the page was opened from.
+    pub(super) fn show_workbench(&mut self, cx: &mut Context<Self>) {
+        self.close_hosts(cx);
+        self.page = None;
+        self.page_return = None;
+    }
+
+    /// Close the open page and return to the session under it, with the keyboard
+    /// where it was.
+    pub(super) fn leave_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let focus = self.page_return.take();
+        self.show_workbench(cx);
+        if let Some(focus) = focus {
+            focus.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Keys on a page over the workbench. Returns whether the key was used.
+    pub(super) fn page_key(
+        &mut self,
+        command: Option<Command>,
+        plain: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.terminal.is_some() || self.visible_host().is_some() {
+            return false;
+        }
+        if command == Some(Command::Palette) || (plain == Some("escape") && self.searching) {
+            return self.toggle_search(window, cx);
+        }
+        let listed = self.searching
+            || (self.settings.is_none() && matches!(self.page, Some(Page::Sessions | Page::Inbox)));
+        match (command, plain) {
+            (Some(command @ (Command::New | Command::Settings | Command::Shortcuts)), _)
+                if self.workbench_host().is_some() =>
+            {
+                self.run_command(command, window, cx);
+                true
+            }
+            (None, Some("escape")) => self.page_escape(window, cx),
+            // A focused control or field handles Enter itself.
+            (None, Some("enter")) if listed && window.focused(cx).is_none() => {
+                self.open_page_row(window, cx)
+            }
+            // While an input method composes in the filter, the arrows choose its
+            // candidates.
+            (None, Some(key @ ("up" | "down"))) if listed && !self.composing(window, cx) => {
+                self.step_page_row(key == "down", cx);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// An input method holds unfinished text in the filter.
+    fn composing(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.filter
+            .update(cx, |f, cx| f.marked_text_range(window, cx).is_some())
+    }
+
+    /// Open the highlighted session of the listed page.
+    pub(super) fn open_page_row(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(target) = self.page_target(self.listed_page(), cx) else {
+            return false;
+        };
+        self.open_destination(&target, window, cx);
+        true
+    }
+
+    /// The search over every host, from the palette shortcut on a page.
+    fn toggle_search(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.searching {
+            if self.composing(window, cx) {
+                return false;
+            }
+            self.searching = false;
+            if let Some(focus) = self.search_return.take() {
+                focus.focus(window, cx);
+            }
+        } else {
+            self.search_return = window.focused(cx);
+            self.searching = true;
+            self.page_row = None;
+            self.ensure_library(None, cx);
+            let field = self.filter.clone();
+            window.on_next_frame(move |w, cx| field.read(cx).focus_handle(cx).focus(w, cx));
+        }
+        cx.notify();
+        true
+    }
+
+    /// Escape clears the page's filter first, then returns to the session. It stays
+    /// with a text field or a menu that has the keyboard.
+    fn page_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.can_leave_page(cx) {
+            return false;
+        }
+        if self.filter.read(cx).focus_handle(cx).is_focused(window) {
+            if self.composing(window, cx) {
+                return false;
+            }
+            if !self.filter.read(cx).value().is_empty() {
+                self.filter.update(cx, |f, cx| f.set_value("", window, cx));
+                return true;
+            }
+        } else if window.has_focused_input(cx)
+            || window
+                .context_stack()
+                .iter()
+                .any(|context| context.contains("PopupMenu"))
+        {
+            return false;
+        }
+        self.leave_page(window, cx);
+        true
+    }
+
+    /// Run a shortcut or a menu command from anywhere in the window. What covers the
+    /// workbench closes first.
+    pub(crate) fn run_command(
+        &mut self,
+        command: Command,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if command == Command::Palette && self.terminal.is_none() && self.visible_host().is_none() {
+            self.toggle_search(window, cx);
+            return;
+        }
+        self.in_workbench(window, cx, move |host, window, cx| {
+            host.run_command(command, window, cx)
+        });
+    }
+
+    /// Show the workbench and act on its host.
+    pub(crate) fn in_workbench(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        act: impl FnOnce(
+            &mut crate::views::host::Host,
+            &mut Window,
+            &mut Context<crate::views::host::Host>,
+        ) + 'static,
+    ) {
+        let Some(host) = self.workbench_host().cloned() else {
+            return;
+        };
+        self.close_terminal(window, cx);
+        if self.searching {
+            self.toggle_search(window, cx);
+        }
+        self.chooser = None;
+        if self.page_open() {
+            self.leave_page(window, cx);
+        }
+        cx.notify();
+        // The host reads this workspace, so it runs after this update.
+        window.defer(cx, move |window, cx| {
+            host.update(cx, |host, cx| act(host, window, cx));
+        });
+    }
+
+    pub(crate) fn show_inbox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_fleet_page(Page::Inbox, window, cx);
+    }
+
     fn show_hosts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cover_workbench(window, cx);
         self.chooser = None;
         self.searching = false;
         self.search_return = None;
         self.page = None;
-        if self.settings.is_none() {
+        if let Some(hosts) = self.parked_hosts.take() {
+            self.settings = Some(hosts);
+        } else if self.settings.is_none() {
             let selected = cx
                 .global::<crate::preferences::HostDirectory>()
                 .0
@@ -21,6 +231,8 @@ impl Workspace {
                 let mut hosts = crate::preferences::Hosts::new(window, cx);
                 if selected.is_some() {
                     hosts.select(selected, cx);
+                } else {
+                    hosts.load_values(cx);
                 }
                 hosts
             });
@@ -30,11 +242,18 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(super) fn show_fleet_page(&mut self, page: Page, cx: &mut Context<Self>) {
+    pub(super) fn show_fleet_page(
+        &mut self,
+        page: Page,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.cover_workbench(window, cx);
+        self.page_row = None;
         self.chooser = None;
         self.searching = false;
         self.search_return = None;
-        self.settings = None;
+        self.close_hosts(cx);
         self.page = Some(page);
         if self.local.is_some() && !self.inventory.contains_key(&None) {
             self.scoped_search = true;
@@ -90,8 +309,7 @@ impl Workspace {
                         true,
                         cx.listener(|s, _, _, cx| {
                             s.set_active(None);
-                            s.settings = None;
-                            s.page = None;
+                            s.show_workbench(cx);
                             cx.notify();
                         }),
                     ),
@@ -173,7 +391,7 @@ impl Workspace {
                         format!("Inbox ({waiting})"),
                         self.page == Some(Page::Inbox),
                         true,
-                        cx.listener(|s, _, _, cx| s.show_fleet_page(Page::Inbox, cx)),
+                        cx.listener(|s, _, w, cx| s.show_fleet_page(Page::Inbox, w, cx)),
                     ))
                 },
             )
@@ -184,6 +402,19 @@ impl Workspace {
         let mut nav = kit::row()
             .flex_wrap()
             .gap(px(kit::SPACE_XS))
+            .when(self.can_leave_page(cx), |nav| {
+                nav.child(
+                    kit::toolbar_button(
+                        p,
+                        "fleet-back",
+                        "Back",
+                        true,
+                        cx.listener(|s, _, w, cx| s.leave_page(w, cx)),
+                    )
+                    .icon(IconName::ArrowLeft)
+                    .tooltip("Back to the session · Esc"),
+                )
+            })
             .child(kit::choice_button(
                 p,
                 "fleet-connections",
@@ -202,7 +433,7 @@ impl Workspace {
                 label,
                 self.page == Some(page),
                 true,
-                cx.listener(move |s, _, _, cx| s.show_fleet_page(page, cx)),
+                cx.listener(move |s, _, w, cx| s.show_fleet_page(page, w, cx)),
             ));
         }
         if self.inventory.contains_key(&self.active) {

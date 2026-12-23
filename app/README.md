@@ -4,11 +4,11 @@
 
 Download the signed DMG for [Apple Silicon](https://github.com/oxstack/ox/releases/download/dev/ox-desktop-macos-arm64.dmg) or [Intel](https://github.com/oxstack/ox/releases/download/dev/ox-desktop-macos-x86_64.dmg). Open it, drag **OX Desktop** onto **Applications**, then launch OX Desktop from Applications.
 
-The `ox` command is inside the application. To use it in a terminal, for example for `ox host project add`, open **Settings → Accounts** and choose **Install ox in PATH**. This writes a launcher at `~/.local/bin/ox` that follows the application through updates. If a new terminal cannot find `ox`, run the PATH command shown under the button. An `ox` that the terminal installer placed there is kept.
+The `ox` command is inside the application. To use it in a terminal, for example for `ox host project add`, open **Settings → Updates & about** and choose **Install ox in PATH**. This writes a launcher at `~/.local/bin/ox` that follows the application through updates. If a new terminal cannot find `ox`, run the PATH command shown under the button. An `ox` that the terminal installer placed there is kept.
 
 While OX Desktop is open, it checks its release channel in the background, verifies each update, and restarts when local agents are idle. The app, session host, bundled phone interface, and CLI update together. The DMGs linked above follow the rolling dev release.
 
-Use **Settings → Appearance & input → OX updates → Check manually** to turn off automatic installation. To check on demand, go to **Settings → Accounts → Check for updates**. If macOS prevents OX from replacing the app in **Applications**, move it to the **Applications** folder in your home folder and open it there. If your copy predates automatic updates, replace it once with the app from the latest DMG.
+Use **Settings → Updates & about → Check manually** to turn off automatic installation. To check on demand, choose **Check for updates** there or in the **OX Desktop** menu. If macOS prevents OX from replacing the app in **Applications**, move it to the **Applications** folder in your home folder and open it there. If your copy predates automatic updates, replace it once with the app from the latest DMG.
 
 ## Install or update from the terminal
 
@@ -21,7 +21,7 @@ ox desktop .
 
 Run the launch command from the project you want to open, or pass a directory such as `ox desktop ~/Work/my-project`. The installer verifies the archive checksum, installs `ox`, `ox-desktop` and `ox-host` under `~/.local/bin` by default, and adds **OX Desktop** to your Linux launcher or macOS **~/Applications**. Follow the installer's PATH hint if your shell cannot find `ox`.
 
-Installer-managed copies of OX Desktop and the headless session host check for releases in the background. Desktop offers **Restart to update** after it has verified the entire package. **Later** keeps the current release running. Open **Settings → Accounts → Restart to update** to see the prompt again. From a terminal, `ox update` applies the staged release or downloads one. Older desktop installations need one more run of the installer above to enable this behavior.
+Installer-managed copies of OX Desktop and the headless session host check for releases in the background. Desktop offers **Restart to update** after it has verified the entire package. **Later** keeps the current release running. Open **Settings → Updates & about** to see the prompt again. From a terminal, `ox update` applies the staged release or downloads one. Older desktop installations need one more run of the installer above to enable this behavior.
 
 The desktop, session host, phone interface and CLI switch together. A running host allows up to ten minutes for active turns to finish. Turns still running at the deadline can be interrupted. Paired phones reconnect to the updated host. Use `ox host doctor` to check the running host version.
 
@@ -51,7 +51,7 @@ For help with an error in Desktop or Mobile, choose **Send to agent** next to **
 
 Desktop starts the packaged OX session host on first use. Close and reopen the window to reconnect to an active turn or pending request. Run `ox host status` to see whether the host is running, the local socket and state paths, and whether it starts at login. Run `ox host install` to start it at login through systemd on Linux or launchd on macOS. Use `ox host uninstall` to remove that login service; sessions, pairings and Codex and Claude Code data stay. `ox host uninstall --purge` also deletes OX's host state. `ox host doctor` checks the host, remote access by its key, paired devices and the stock clients, and names the fix for anything blocking.
 
-1. In **Settings → Remote access** on the laptop, turn on **Remote access by host key**. The page shows the host's `iroh://` address. Devices reach the host by its key. The connection is encrypted end to end, goes directly when the networks allow, and otherwise passes through a relay that cannot read it.
+1. In **Settings → Remote access** on the laptop, turn on **Access by host key**. The page shows the host's `iroh://` address. Devices reach the host by its key. The connection is encrypted end to end, goes directly when the networks allow, and otherwise passes through a relay that cannot read it.
 2. [Install OX Mobile](../README.md#pair-a-phone) on your phone. On the laptop, choose **Pair a device**, or run `ox host pair`.
 3. In OX Mobile, choose **Scan pairing QR code**, allow the camera, and scan the laptop screen. You can also paste the invitation. Each installation has its own entry in Remote access.
 4. On iPhone, use **Host settings → Notifications** to turn alerts on. See the [native guide](ox-mobile/README.md#try-a-live-conversation) for first use and Android setup.
@@ -88,9 +88,9 @@ OX no longer uses Tailscale. A phone or desktop paired through Tailscale shows t
 
 ## Appearance and controls
 
-**Settings → Appearance & input** controls the theme source, text size, animation and Enter behavior. With **Enter** selected, Shift+Enter inserts a line break. Drag the sidebar or review divider to resize it. OX restores the window size, pane widths, open projects and selected thread on restart.
+**Settings → Appearance & input** controls the theme source, text size, animation and Enter behavior. With **Enter** selected, Shift+Enter inserts a line break. Drag the sidebar or review divider to resize it and double-click it for its usual width. OX restores the window size, pane widths, open projects and selected thread on restart.
 
-On Omarchy, OX reads the active desktop palette and follows theme changes while the window is open. A running pixel ox marks history loads. During a turn, the activity sprite changes as the agent thinks, writes, uses tools or runs a worker. Omarchy’s disabled-animations toggle or `OXA_REDUCED_MOTION=1` keeps the sprites still. Click a tool row or thinking summary to see its details. A code card shows the language and offers Copy.
+On Omarchy, OX reads the active desktop palette and follows theme changes while the window is open. A running pixel ox marks history loads. During a turn, the activity sprite changes as the agent thinks, writes, uses tools or runs a worker. The sprites stay still when the system asks for reduced motion (Reduce Motion on macOS, the desktop’s setting on Linux, Omarchy’s disabled-animations toggle), with **Animation → Reduce motion** in Settings, or with `OXA_REDUCED_MOTION=1`. `OXA_REDUCED_MOTION=0` lets them move although the system asks for less. Click a tool row or thinking summary to see its details. A code card shows the language and offers Copy.
 
 With **Theme source → System** selected, you can override the Desktop palette by saving `theme.toml` beside `preferences.json`. The directory is `$XDG_STATE_HOME/ox/desktop` when set, otherwise `~/.local/state/ox/desktop` on Linux or `~/Library/Application Support/ox/desktop` on macOS.
 

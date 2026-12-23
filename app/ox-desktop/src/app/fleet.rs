@@ -2,7 +2,7 @@
 mod cache;
 pub(crate) mod tree;
 use crate::platform::{CatalogEvent, CatalogWatch, DiscoveredSession, HostLink};
-use gpui::*;
+use gpui::{prelude::FluentBuilder, *};
 use ox_desk_core::{
     host_protocol::{Scope, SessionView},
     store::{ThreadRow, replica},
@@ -1121,8 +1121,7 @@ impl super::Workspace {
                 self.select(host, w, cx);
             } else {
                 self.set_active(None);
-                self.settings = None;
-                self.page = None;
+                self.show_workbench(cx);
                 cx.notify();
             }
             if let Some(view) = self.visible_host() {
@@ -1187,8 +1186,7 @@ impl super::Workspace {
         if let Some(view) = host {
             view.update(cx, |host, cx| host.show_thread(scope, thread, row, w, cx));
             self.set_active(id);
-            self.settings = None;
-            self.page = None;
+            self.show_workbench(cx);
             cx.notify();
         }
     }
@@ -1267,6 +1265,36 @@ impl super::Workspace {
         });
         projected
     }
+    /// The list the keyboard works on: the open page, or the search over every host.
+    pub(super) fn listed_page(&self) -> Page {
+        self.page
+            .filter(|_| !self.searching)
+            .unwrap_or(Page::Sessions)
+    }
+
+    /// The session Enter opens: the row the page highlights.
+    pub(super) fn page_target(&self, page: Page, cx: &App) -> Option<Destination> {
+        let rows = self.page_rows(page, cx);
+        current_row(&rows, self.page_row).map(|at| rows[at].target.clone())
+    }
+
+    /// Move the page's keyboard row to the next one that can open.
+    pub(super) fn step_page_row(&mut self, down: bool, cx: &mut Context<Self>) {
+        let rows = self.page_rows(self.listed_page(), cx);
+        let Some(at) = current_row(&rows, self.page_row) else {
+            return;
+        };
+        let next = step_row(rows.iter().map(|r| r.online), at, down);
+        self.page_row = Some(next);
+        let heading = rows
+            .iter()
+            .position(|row| row.detached)
+            .is_some_and(|start| next >= start);
+        self.page_scroll
+            .scroll_to_item(next + usize::from(heading), ScrollStrategy::Nearest);
+        cx.notify();
+    }
+
     pub(super) fn fleet_view(&self, page: Page, cx: &mut Context<Self>) -> impl IntoElement {
         use crate::{
             appearance::{Palette, Step},
@@ -1304,6 +1332,7 @@ impl super::Workspace {
             // Keep the search input stationary. Only visible entries allocate controls or
             // register hit targets, including for a large fleet on a tiled display.
             let detached = rows.iter().position(|row| row.detached);
+            let current = current_row(&rows, self.page_row);
             let row_height = f32::from(p.text(Step::Ui)) + f32::from(p.text(Step::Meta)) + 24.;
             panel = panel.child(
                 uniform_list(
@@ -1319,8 +1348,9 @@ impl super::Workspace {
                                         .child(kit::small(p, "Workers without a visible lead"))
                                         .into_any_element();
                                 }
-                                let row = &rows[index
-                                    - usize::from(detached.is_some_and(|start| index > start))];
+                                let at = index
+                                    - usize::from(detached.is_some_and(|start| index > start));
+                                let row = &rows[at];
                                 let target = row.target.clone();
                                 kit::nav_row(
                                     ("fleet-result", index),
@@ -1331,6 +1361,7 @@ impl super::Workspace {
                                         s.open_destination(&target, w, cx)
                                     }),
                                 )
+                                .when(Some(at) == current, |row| row.bg(rgb(p.hover)))
                                 .child(
                                     kit::col()
                                         .pl(px(12. * row.depth.min(8) as f32))
@@ -1352,6 +1383,7 @@ impl super::Workspace {
                             .collect::<Vec<_>>()
                     }),
                 )
+                .track_scroll(&self.page_scroll)
                 .flex_1()
                 .min_h_0(),
             );
@@ -1360,10 +1392,71 @@ impl super::Workspace {
     }
 }
 
+/// The row a page highlights and Enter opens: the one the arrow keys chose while it
+/// can open, else the first match that can. A lead listed only to show where a
+/// matching worker belongs is not a match, but the arrow keys still reach it.
+fn current_row(rows: &[PaletteRow], chosen: Option<usize>) -> Option<usize> {
+    chosen
+        .filter(|at| rows.get(*at).is_some_and(|row| row.online))
+        .or_else(|| rows.iter().position(|row| row.online && row.eligible))
+}
+
+/// The nearest row from `at` in one direction that can open, or `at` when there is none.
+fn step_row(opens: impl Iterator<Item = bool>, at: usize, down: bool) -> usize {
+    let mut open = opens
+        .enumerate()
+        .filter(|(_, opens)| *opens)
+        .map(|(i, _)| i);
+    if down {
+        open.find(|i| *i > at)
+    } else {
+        open.take_while(|i| *i < at).last()
+    }
+    .unwrap_or(at)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use ox_desk_core::store::Route;
+
+    #[::core::prelude::v1::test]
+    fn arrow_keys_skip_sessions_that_cannot_open() {
+        let online = [true, false, true, false];
+        let step = |at, down| step_row(online.into_iter(), at, down);
+        assert_eq!(step(0, true), 2);
+        assert_eq!(step(2, true), 2);
+        assert_eq!(step(2, false), 0);
+        assert_eq!(step(0, false), 0);
+    }
+
+    #[::core::prelude::v1::test]
+    fn the_highlighted_row_is_the_one_enter_opens() {
+        let scope = Scope {
+            project: "/work".into(),
+            route: ox_desk_core::runtime::Runtime::Codex.route(None),
+        };
+        let row = |id: &str, online, eligible| PaletteRow {
+            online,
+            eligible,
+            ..palette_row(scope.clone(), id)
+        };
+        // A lead that does not match the filter above its matching worker, and an
+        // offline session first.
+        let rows = [
+            row("offline", false, true),
+            row("lead", true, false),
+            row("worker", true, true),
+        ];
+        assert_eq!(current_row(&rows, None), Some(2));
+        let up = step_row(rows.iter().map(|r| r.online), 2, false);
+        assert_eq!(current_row(&rows, Some(up)), Some(1));
+        // The chosen session went offline, or the list got shorter.
+        assert_eq!(current_row(&rows, Some(0)), Some(2));
+        assert_eq!(current_row(&rows, Some(9)), Some(2));
+        assert_eq!(current_row(&rows[..1], None), None);
+    }
+
     fn palette_row(scope: Scope, id: &str) -> PaletteRow {
         PaletteRow {
             title: id.into(),

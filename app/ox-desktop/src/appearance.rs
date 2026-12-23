@@ -255,7 +255,10 @@ fn parse_color(value: &str) -> Option<u32> {
 
 impl Palette {
     pub fn get(cx: &App) -> Self {
-        *cx.global::<Self>()
+        let mut palette = *cx.global::<Self>();
+        // The system's Reduce Motion counts too; `apply` says when it does not.
+        palette.motion &= !cx.reduce_motion();
+        palette
     }
 
     /// Resolves a named arcade accent colour against this palette, ensuring at least 4.5:1
@@ -379,12 +382,8 @@ impl Palette {
             custom.motion = palette.motion;
             palette = custom;
         }
-        if let Ok(setting) = env::var("OXA_REDUCED_MOTION") {
-            match setting.to_ascii_lowercase().as_str() {
-                "on" | "yes" | "true" | "1" => palette.motion = false,
-                "off" | "no" | "false" | "0" => palette.motion = true,
-                _ => {}
-            }
+        if let Some(reduce) = reduced_motion_override() {
+            palette.motion = !reduce;
         }
         palette.motion &= !prefs.reduce_motion;
         palette.text_base = u32::from(prefs.font_size);
@@ -392,6 +391,12 @@ impl Palette {
     }
 
     fn apply(self, cx: &mut App) {
+        gpui_base::set_reduce_motion_preference(
+            motion_preference(self.motion, reduced_motion_override()),
+            cx,
+        );
+        let motion = self.motion && !cx.reduce_motion();
+        cx.set_global(AppliedMotion(motion));
         Theme::change(
             if self.light {
                 ThemeMode::Light
@@ -409,7 +414,7 @@ impl Palette {
         Theme::update(cx, |theme| {
             // Stop blinking after 10 s of inactivity (or immediately under reduced motion)
             // so idle and unfocused windows do not submit 2 Hz full-window GPU frames.
-            theme.cursor_blink = if self.motion {
+            theme.cursor_blink = if motion {
                 CursorBlink::blinking(Duration::from_millis(500))
                     .with_idle_timeout(Duration::from_secs(10))
             } else {
@@ -464,6 +469,47 @@ impl Palette {
             c.button_secondary_active = c.selection;
         });
         cx.set_global(self);
+    }
+}
+
+/// The motion the component theme was last built for.
+struct AppliedMotion(bool);
+impl Global for AppliedMotion {}
+
+/// `OXA_REDUCED_MOTION`: `Some(true)` keeps everything still, `Some(false)` lets
+/// sprites move whatever the system asks for.
+fn reduced_motion_override() -> Option<bool> {
+    match env::var("OXA_REDUCED_MOTION")
+        .ok()?
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "on" | "yes" | "true" | "1" => Some(true),
+        "off" | "no" | "false" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+/// What the components follow: OX's own choice when it reduces motion, the
+/// environment when it asks for motion, else the system.
+fn motion_preference(motion: bool, forced: Option<bool>) -> gpui_base::ReduceMotionPreference {
+    use gpui_base::ReduceMotionPreference as Preference;
+    if !motion {
+        Preference::Reduce
+    } else if forced == Some(false) {
+        Preference::Allow
+    } else {
+        Preference::System
+    }
+}
+
+/// Read the system's Reduce Motion again. macOS reports a change only when asked,
+/// so this runs when a window comes to the front.
+pub fn follow_system_motion(cx: &mut App) {
+    gpui_base::apply_system_reduce_motion(cx);
+    let palette = *cx.global::<Palette>();
+    if cx.global::<AppliedMotion>().0 != Palette::get(cx).motion {
+        palette.apply(cx);
     }
 }
 
@@ -534,7 +580,7 @@ pub fn observe_window(window: &mut gpui::Window) {
     window
         .observe_window_appearance(|_, cx| {
             let palette = current_palette(cx);
-            if Palette::get(cx) != palette {
+            if *cx.global::<Palette>() != palette {
                 palette.apply(cx);
             }
         })
@@ -600,7 +646,7 @@ pub fn init(cx: &mut App) {
                         cx.global::<Active>().0,
                         cx.global::<CustomTheme>().0,
                     ) == settings
-                        && Palette::get(cx) != palette
+                        && *cx.global::<Palette>() != palette
                     {
                         palette.apply(cx);
                         cx.refresh_windows();
@@ -701,6 +747,17 @@ fn watch_appearance(cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_system_decides_motion_unless_ox_or_the_environment_does() {
+        use gpui_base::ReduceMotionPreference as Preference;
+        assert_eq!(motion_preference(true, None), Preference::System);
+        assert_eq!(motion_preference(true, Some(false)), Preference::Allow);
+        // The setting on this computer reduces motion whatever else says.
+        assert_eq!(motion_preference(false, Some(false)), Preference::Reduce);
+        assert_eq!(motion_preference(false, None), Preference::Reduce);
+    }
+
     #[test]
     fn custom_theme_accepts_atomic_replacements_and_rejects_bad_palettes() {
         let dir = tempfile::tempdir().unwrap();

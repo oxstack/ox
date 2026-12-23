@@ -6,7 +6,7 @@ OX starts the official CLIs on a per-user host so you can close the window, foll
 
 ## Install and first run
 
-**iPhone (beta).** Install [TestFlight from the App Store](https://apps.apple.com/app/testflight/id899247664) on your iPhone. Open the [OX Mobile beta invitation](https://testflight.apple.com/join/rFUxRdY8) on the same phone, then tap **Accept** and **Install** in TestFlight. Once OX Mobile opens, scan a pairing QR code from your OX host or enter the invitation under **Add host**.
+**iPhone (beta).** Install [TestFlight from the App Store](https://apps.apple.com/app/testflight/id899247664) on your iPhone. Open the [OX Mobile beta invitation](https://testflight.apple.com/join/rFUxRdY8) on the same phone, then tap **Accept** and **Install** in TestFlight. Once OX Mobile opens, scan a pairing QR code from your OX host or enter the invitation under **Pair a host**.
 
 **Android (beta).** Join the [OX Mobile testers group](https://groups.google.com/g/ox-mobile/) with your Google account. Then open the [OX Mobile beta on Google Play](https://play.google.com/apps/testing/dev.ox.mobile) on your Android phone, signed in with the same account, tap **Become a tester** and install [OX Mobile from Google Play](https://play.google.com/store/apps/details?id=dev.ox.mobile). Once OX Mobile opens, pair it the same way as on iPhone.
 
@@ -59,15 +59,15 @@ The same installer adds **OX Desktop** to your application launcher. It runs on 
 ### Pair a phone
 
 1. Install OX Mobile on your phone. Use the [iPhone TestFlight beta or the Android Google Play beta](#install-and-first-run), or the [Android build guide](app/ox-mobile/README.md#run-on-android).
-2. On the host, open **Settings → Remote access**, turn on **Remote access by host key**, then choose **Pair a device**. Or run `ox host pair`.
-3. Open OX Mobile and choose **Scan pairing QR code**. Scan the QR shown on the host. You can also paste the invitation under **Add host**.
+2. On the host, open **Settings → Remote access**, turn on **Access by host key**, then choose **Pair a device**. Or run `ox host pair`.
+3. Open OX Mobile and choose **Scan pairing QR code**. Scan the QR shown on the host. You can also paste the invitation under **Pair a host**.
 4. On iPhone, open **Host settings → Notifications** to turn alerts on and choose which events send them.
 
 [Native phone setup](app/ox-mobile/README.md#try-a-live-conversation) · [Migrating from the browser app](app/README.md#migrating-from-the-browser-app)
 
 ### Pair a headless host
 
-On the server, run the installer with `--host`, then run `ox host pair`. It prints a QR code, the invitation, the host's `iroh://` address and a 12-character code. Scan the QR in OX on the phone, or paste the invitation under **Add host**. The invitation lasts five minutes. Add `--terminal` to give the device terminal access, `--worker-host` to let another OX host run workers here with the same invitation, and `--commands` to let that host's agents run commands here unattended ([Let a linked host run commands](docs/configuration.md#let-a-linked-host-run-commands)). The flags combine. To pair without carrying a code, run `ox host pair --window`, scan or enter the printed address on the device, then accept the waiting request with `ox host pending` and `ox host approve <id>`. The device reaches the host by its key. The connection is encrypted end to end, goes directly when the networks allow, and otherwise passes through a relay that cannot read it. Host lists on the phone and desktop show the host's name, which you set with `ox host name`, and the start of its address below it. [Pairing and devices](docs/threat-model.md#pairing-and-devices) To reuse configured API keys, select the server and choose **Send API keys…**. Choose the destination, select the provider or Brave Search keys you want, and send. The receiver can use those keys and incur charges until you remove or rotate them.
+On the server, run the installer with `--host`, then run `ox host pair`. It prints a QR code, the invitation, the host's `iroh://` address and a 12-character code. Scan the QR in OX on the phone, or paste the invitation under **Pair a host**. The invitation lasts five minutes. Add `--terminal` to give the device terminal access, `--worker-host` to let another OX host run workers here with the same invitation, and `--commands` to let that host's agents run commands here unattended ([Let a linked host run commands](docs/configuration.md#let-a-linked-host-run-commands)). The flags combine. To pair without carrying a code, run `ox host pair --window`, scan or enter the printed address on the device, then accept the waiting request with `ox host pending` and `ox host approve <id>`. The device reaches the host by its key. The connection is encrypted end to end, goes directly when the networks allow, and otherwise passes through a relay that cannot read it. Host lists on the phone and desktop show the host's name, which you set with `ox host name`, and the start of its address below it. [Pairing and devices](docs/threat-model.md#pairing-and-devices) To reuse configured API keys, select the server and choose **Send API keys…**. Choose the destination, select the provider or Brave Search keys you want, and send. The receiver can use those keys and incur charges until you remove or rotate them.
 
 Managed desktop and headless installations install updates automatically. A busy host starts new conversations on the new release right away and lets running turns finish on the previous one ([details](docs/configuration.md#new-conversations-during-an-update)). Use **Host settings → Host updates** in OX Mobile, or select the server in desktop **Settings → Hosts**, to choose Automatic, Download only or Manual and the Dev or Stable channel.
 
@@ -90,7 +90,7 @@ to use the same OX API providers from OpenCode's terminal interface. Run
 
 ## Upgrade
 
-For a macOS DMG install, choose **Settings → Appearance & input → OX updates → Check manually** to turn off automatic updates. You can still use **Settings → Accounts → Check for updates**. [macOS update details](app/README.md#install-on-macos)
+For a macOS DMG install, choose **Settings → Updates & about → Check manually** to turn off automatic updates. **Check for updates** on the same page still works. [macOS update details](app/README.md#install-on-macos)
 
 Installer-managed copies of OX Desktop download and verify a complete release in the background. Choose **Restart to update** to switch the desktop, CLI, session host and bundled phone interface together, **Restart when idle** to switch automatically once all host-managed agents finish, or **Later** to defer the decision. You can bring the prompt back from **Settings → Accounts → Restart to update**.
 
