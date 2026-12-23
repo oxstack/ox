@@ -54,7 +54,7 @@ impl Mobile {
                     ),
             )
             .child(self.terminal_fonts(palette, cx))
-            .children(Kind::ALL.map(|kind| {
+            .children([Kind::Agent, Kind::Shell].map(|kind| {
                 let (id, label) = match kind {
                     Kind::Agent => ("terminal-compose-agents", "Compose line for agents"),
                     Kind::Shell => ("terminal-compose-shells", "Compose line for shells"),

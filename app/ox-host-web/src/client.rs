@@ -1985,6 +1985,7 @@ where
             let mut started = false;
             let mut selected = false;
             let mut viewport = operator::RemoteViewport::default();
+            let mut scrolled_back = None;
             let mut stream = crate::stream_compression::Decompressor::new()?;
             while let Some(frame) = incoming.next().await {
                 let frame = match frame {
@@ -2008,12 +2009,12 @@ where
                                 }) =>
                             {
                                 selected = true;
-                                scrolls_to_bottom.store(
-                                    features.iter().any(|feature| {
-                                        feature == crate::terminal_protocol::SCROLL_TO_BOTTOM
-                                    }),
-                                    std::sync::atomic::Ordering::Relaxed,
-                                );
+                                let named = features.iter().any(|feature| {
+                                    feature == crate::terminal_protocol::SCROLL_TO_BOTTOM
+                                });
+                                scrolls_to_bottom
+                                    .store(named, std::sync::atomic::Ordering::Relaxed);
+                                scrolled_back = named.then_some(false);
                                 continue;
                             }
                             Control::Error { error } => Event::Error { error },
@@ -2033,6 +2034,12 @@ where
                             Control::Sessions { sessions } => Event::Sessions { sessions },
                             Control::Notice { notice } => Event::Notice { notice },
                             Control::Closed { closed } => Event::Closed { closed },
+                            Control::ScrolledBack {
+                                scrolled_back: scrolled,
+                            } => {
+                                scrolled_back = Some(scrolled);
+                                continue;
+                            }
                             Control::Unknown => Event::Unknown(serde::de::IgnoredAny),
                             Control::Selected { .. } => break,
                         }
@@ -2046,7 +2053,12 @@ where
                             ));
                         };
                         match viewport.apply(frame) {
-                            operator::ViewportAction::Show(viewport) => Event::Viewport(viewport),
+                            operator::ViewportAction::Show(viewport) => {
+                                Event::Viewport(crate::terminal_protocol::Viewport {
+                                    scrolled_back,
+                                    ..viewport
+                                })
+                            }
                             operator::ViewportAction::Resync => {
                                 resync.send_async(()).await.map_err(io::Error::other)?;
                                 continue;
@@ -2142,6 +2154,67 @@ mod live_end_tests {
             frames(new, 1).await,
             [serde_json::json!({"type": "scroll_to_bottom"})]
         );
+    }
+
+    /// Where each viewport says it is, from a host that answers with
+    /// `features` and then scrolls away from the live end.
+    async fn positions(features: &[&str], scrolls: bool) -> Vec<Option<bool>> {
+        use crate::terminal_protocol::{MIN_COLS, MIN_ROWS, Viewport, WireViewport};
+        use ox_terminal_grid::{Cell, Grid, Row, ViewportUpdate};
+
+        let (client, host) = tokio::io::duplex(1 << 16);
+        let mut host = WebSocketStream::from_raw_socket(host, Role::Server, None).await;
+        let (_input, events) =
+            terminal_channels(WebSocketStream::from_raw_socket(client, Role::Client, None).await);
+        let protocol = TERMINAL_PROTOCOLS[0];
+        let mut stream = crate::stream_compression::Compressor::new().unwrap();
+        for frame in [
+            serde_json::json!({
+                "type": "selected", "version": protocol.version,
+                "capability": protocol.capability, "features": features,
+            }),
+            serde_json::json!({"type": "running", "running": true}),
+        ] {
+            host.send(Message::text(frame.to_string())).await.unwrap();
+        }
+        for sequence in 1..=2 {
+            if sequence == 2 && scrolls {
+                let moved = serde_json::json!({"type": "scrolled_back", "scrolled_back": true});
+                host.send(Message::text(moved.to_string())).await.unwrap();
+            }
+            let row = Row {
+                cells: vec![Cell::default(); MIN_COLS.into()],
+                ..Row::default()
+            };
+            let frame = WireViewport {
+                sequence,
+                update: ViewportUpdate::Full(Grid {
+                    size: (MIN_ROWS, MIN_COLS),
+                    rows: vec![row; MIN_ROWS.into()],
+                    ..Grid::default()
+                }),
+                echo: None,
+                login_url: None,
+            };
+            let frame = stream.message(&frame.encode()).unwrap();
+            host.send(Message::Binary(frame.into())).await.unwrap();
+        }
+        let mut positions = Vec::new();
+        while positions.len() < 2 {
+            if let Event::Viewport(Viewport { scrolled_back, .. }) =
+                events.recv_async().await.unwrap()
+            {
+                positions.push(scrolled_back);
+            }
+        }
+        positions
+    }
+
+    #[tokio::test]
+    async fn a_viewport_says_where_it_is_when_the_host_does() {
+        let new = positions(&["scroll-to-bottom"], true).await;
+        assert_eq!(new, [Some(false), Some(true)]);
+        assert_eq!(positions(&[], false).await, [None, None]);
     }
 }
 

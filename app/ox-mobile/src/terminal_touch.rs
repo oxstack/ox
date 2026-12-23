@@ -3,8 +3,8 @@
 use ox_host_web::terminal_protocol::{TerminalKey, TerminalSession, TerminalTarget};
 use std::time::{Duration, Instant};
 
-/// What runs in a terminal. An agent is written to in sentences, which want
-/// the keyboard's correction and a draft; a shell reads every key as it comes.
+/// What runs in a terminal. The choice between typing keys and writing in the
+/// compose line is remembered for each.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
     Agent,
@@ -12,8 +12,6 @@ pub(crate) enum Kind {
 }
 
 impl Kind {
-    pub(crate) const ALL: [Self; 2] = [Self::Agent, Self::Shell];
-
     pub(crate) fn of(target: &TerminalTarget) -> Self {
         match target {
             TerminalTarget::NativeSession { .. } => Self::Agent,
@@ -21,18 +19,15 @@ impl Kind {
         }
     }
 
-    /// Whether the compose line is open, given the saved choice for this kind.
-    pub(crate) fn composes(self, saved: &str) -> bool {
-        match saved.trim() {
-            "compose" => true,
-            "direct" => false,
-            _ => self == Self::Agent,
-        }
-    }
-
     pub(crate) fn choice(compose: bool) -> &'static str {
         if compose { "compose" } else { "direct" }
     }
+}
+
+/// Whether a saved choice opens the compose line. Without one, keys go straight
+/// to the program: agent menus, slash commands and @-files answer each key.
+pub(crate) fn composes(saved: &str) -> bool {
+    saved.trim() == "compose"
 }
 
 /// The key a held Control or Alt applies to when the keyboard commits `text`.
@@ -122,11 +117,18 @@ pub(crate) fn selection_bar_top(top: f32, bottom: f32, bar: f32, available: f32)
     }
 }
 
-/// How far this phone has moved the screen from its live end. The host does
-/// not report the position, and another client can move it too, so this only
-/// decides whether to offer the way back.
+/// Whether the screen is away from its live end.
+///
+/// A host says so with each viewport. An older one does not, so there this
+/// phone counts what it scrolled. The count can be wrong both ways: a drag at
+/// the top of the history moves nothing, and new output moves the live end.
 #[derive(Default)]
-pub(crate) struct Scrollback(u32);
+pub(crate) struct Scrollback {
+    host: Option<bool>,
+    rows: u32,
+    /// Asked an older host for the live end, which may still be further down.
+    returning: bool,
+}
 
 impl Scrollback {
     /// Find and prompt jumps do not say how far they went.
@@ -134,25 +136,54 @@ impl Scrollback {
 
     /// Follow a scroll of `rows`; negative rows go back in history.
     pub(crate) fn scroll(&mut self, rows: i16) {
-        self.0 = self.0.saturating_add_signed(-i32::from(rows));
+        self.rows = self.rows.saturating_add_signed(-i32::from(rows));
+        self.returning = false;
     }
 
     pub(crate) fn jump(&mut self) {
-        self.0 = self.0.saturating_add(Self::JUMP);
+        self.rows = self.rows.saturating_add(Self::JUMP);
+        self.returning = false;
     }
 
+    /// The user typed, which takes every host to its live end.
     pub(crate) fn reset(&mut self) {
-        self.0 = 0;
+        self.rows = 0;
+        self.returning = false;
+    }
+
+    /// Live was pressed. An older host moved down by [`Self::rows`], which may
+    /// fall short, so the button stays until the cursor shows.
+    pub(crate) fn return_to_live(&mut self) {
+        if self.host.is_some() {
+            self.reset();
+        } else {
+            self.returning = true;
+        }
+    }
+
+    /// Follow a new viewport.
+    pub(crate) fn observe(&mut self, scrolled_back: Option<bool>, cursor: bool) {
+        self.host = scrolled_back;
+        if self.returning && cursor {
+            self.reset();
+        }
     }
 
     pub(crate) fn rows(&self) -> u32 {
-        self.0
+        self.rows
     }
 
-    /// A cursor on screen means the live end is in view. A program that reads
-    /// the mouse scrolls its own content.
+    /// Known to be reading history. A count alone is no proof: a program that
+    /// hides its cursor looks the same, and its prompt must stay in view.
+    pub(crate) fn reading_history(&self) -> bool {
+        self.host == Some(true)
+    }
+
+    /// Without the host's word, a cursor on screen means the live end is in
+    /// view, and a program that reads the mouse scrolls its own content.
     pub(crate) fn offers_live(&self, cursor: bool, mouse_tracking: bool) -> bool {
-        self.0 > 0 && !cursor && !mouse_tracking
+        self.host
+            .unwrap_or(self.rows > 0 && !cursor && !mouse_tracking)
     }
 }
 
@@ -264,14 +295,15 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
-    fn agents_compose_and_shells_do_not_until_the_user_chooses() {
-        assert!(Kind::Agent.composes(""));
-        assert!(!Kind::Shell.composes(""));
-        for kind in Kind::ALL {
-            assert!(kind.composes(Kind::choice(true)));
-            assert!(!kind.composes(Kind::choice(false)));
-        }
-        assert!(Kind::Agent.composes("from a newer OX"));
+    fn keys_go_to_the_program_until_the_user_chooses_the_compose_line() {
+        assert!(!composes(""));
+        assert!(!composes("from a newer OX"));
+        assert!(composes(Kind::choice(true)));
+        assert!(!composes(Kind::choice(false)));
+    }
+
+    #[test]
+    fn a_session_in_a_stock_client_is_an_agent() {
         assert_eq!(Kind::of(&TerminalTarget::HostShell), Kind::Shell);
         let session = TerminalTarget::NativeSession {
             scope: Scope {
@@ -350,7 +382,7 @@ mod tests {
     }
 
     #[test]
-    fn the_way_back_is_offered_only_away_from_the_live_end() {
+    fn an_older_host_offers_the_way_back_by_what_was_scrolled() {
         let mut scrollback = Scrollback::default();
         assert!(!scrollback.offers_live(false, false));
         scrollback.scroll(-12);
@@ -364,6 +396,53 @@ mod tests {
         assert!(scrollback.offers_live(false, false));
         scrollback.reset();
         assert!(!scrollback.offers_live(false, false));
+    }
+
+    #[test]
+    fn a_hidden_cursor_never_drops_the_prompt_behind_the_keyboard() {
+        // Dragged at the top of a short history: nothing moved.
+        let mut scrollback = Scrollback::default();
+        scrollback.scroll(-40);
+        scrollback.observe(None, false);
+        let shift = |scrollback: &Scrollback| {
+            grid_shift(None, Some(7), scrollback.reading_history(), 20., 80.)
+        };
+        assert_eq!(shift(&scrollback), 80.);
+        // A newer host knows that it is still at the live end.
+        scrollback.observe(Some(false), false);
+        assert!(!scrollback.offers_live(false, false));
+        assert_eq!(shift(&scrollback), 80.);
+        // And that it is not, whatever this phone scrolled itself.
+        scrollback.reset();
+        scrollback.observe(Some(true), true);
+        assert!(scrollback.offers_live(true, false));
+        assert_eq!(shift(&scrollback), 0.);
+    }
+
+    #[test]
+    fn live_stays_until_an_older_host_shows_the_prompt() {
+        let mut scrollback = Scrollback::default();
+        // A match further back than a jump is counted for.
+        scrollback.jump();
+        scrollback.return_to_live();
+        scrollback.observe(None, false);
+        assert!(scrollback.offers_live(false, false));
+        assert_eq!(scrollback.rows(), Scrollback::JUMP, "it moves as far again");
+        scrollback.return_to_live();
+        scrollback.observe(None, true);
+        assert!(
+            !scrollback.offers_live(false, false),
+            "a program may hide it"
+        );
+
+        // A viewport from before a scroll does not end that scroll.
+        scrollback.scroll(-5);
+        scrollback.observe(None, true);
+        assert!(scrollback.offers_live(false, false));
+
+        scrollback.observe(Some(true), false);
+        scrollback.return_to_live();
+        assert_eq!(scrollback.rows(), 0);
     }
 
     #[test]

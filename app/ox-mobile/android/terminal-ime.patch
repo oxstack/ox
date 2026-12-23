@@ -45,15 +45,14 @@
 +            // Let Android dismiss the terminal IME without synthesizing Escape.
 +            if (code == KeyEvent.KEYCODE_BACK && event.getAction() == KeyEvent.ACTION_UP
 +                    && !oxTerminalFocused() && !oxProseFocused()) {
-@@ -139,0 +179,7 @@
+@@ -139,0 +179,6 @@
 +            if (oxProseFocused()) {
-+                info.inputType |= InputType.TYPE_TEXT_FLAG_AUTO_CORRECT
-+                        | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES;
++                info.inputType |= InputType.TYPE_TEXT_FLAG_AUTO_CORRECT;
 +            } else if (oxTerminalFocused()) {
 +                info.inputType = (info.inputType & ~InputType.TYPE_TEXT_FLAG_AUTO_CORRECT)
 +                        | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
 +            }
-@@ -228,0 +275,3 @@
+@@ -228,0 +274,3 @@
 +    private static native boolean oxTerminalFocused();
 +    private static native boolean oxProseFocused();
 +    private static native boolean oxTerminalPinch(float x, float y, float delta);

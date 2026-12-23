@@ -376,7 +376,7 @@ pub(crate) fn save_all_hosts(preferences: &crate::all_hosts::Preferences) -> std
 /// Whether this kind of terminal opens with the compose line.
 #[cfg(any(target_os = "ios", target_os = "android"))]
 pub(crate) fn terminal_composes(kind: crate::terminal_touch::Kind) -> bool {
-    kind.composes(&store::load_terminal_input(kind).unwrap_or_default())
+    crate::terminal_touch::composes(&store::load_terminal_input(kind).unwrap_or_default())
 }
 
 #[cfg(any(target_os = "ios", target_os = "android"))]

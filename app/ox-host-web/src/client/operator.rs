@@ -33,6 +33,7 @@ impl RemoteViewport {
                 grid: grid.clone(),
                 echo: frame.echo,
                 login_url: frame.login_url,
+                scrolled_back: None,
             })
         } else if self.awaiting_full {
             ViewportAction::Wait

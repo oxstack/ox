@@ -38,6 +38,8 @@ pub(crate) const TERMINAL_PROTOCOLS: &[ProtocolSelection] = &[ProtocolSelection 
 /// does not know, so a client sends one of these only after it was named.
 #[cfg(any(feature = "server", test))]
 pub(crate) const HOST_FEATURES: &[&str] = &[SCROLL_TO_BOTTOM];
+/// Returns to the live end on request, and tells the client when the viewport
+/// leaves and reaches it.
 pub(crate) const SCROLL_TO_BOTTOM: &str = "scroll-to-bottom";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,6 +115,9 @@ pub struct Viewport {
     pub echo: Option<bool>,
     /// A complete provider sign-in line captured before terminal wrapping.
     pub login_url: Option<String>,
+    /// Whether the grid shows history above the live end. `None` from a host
+    /// without [`SCROLL_TO_BOTTOM`], which does not say.
+    pub scrolled_back: Option<bool>,
 }
 
 pub fn size_allowed(rows: u16, cols: u16) -> bool {
@@ -648,6 +653,11 @@ pub(crate) enum Control {
     },
     Closed {
         closed: bool,
+    },
+    /// Whether the viewports that follow show history. Sent before the first
+    /// one it changed for; a client without this frame ignores it.
+    ScrolledBack {
+        scrolled_back: bool,
     },
     Error {
         error: String,

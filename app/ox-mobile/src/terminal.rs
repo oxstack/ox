@@ -641,6 +641,19 @@ impl Terminal {
         self.grid.as_ref()
     }
 
+    /// Open the compose line with a draft and leave the focus on the program.
+    #[cfg(feature = "paired-terminal-smoke")]
+    pub(crate) fn smoke_compose(
+        &mut self,
+        draft: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.compose = true;
+        self.set_draft(draft, window, cx);
+        cx.notify();
+    }
+
     #[cfg(feature = "paired-terminal-smoke")]
     pub(crate) fn smoke_outcome(&self) -> Option<Result<(), String>> {
         match self.phase {
@@ -962,6 +975,8 @@ impl Terminal {
             Event::Running { running: false } => false,
             Event::Viewport(viewport) => {
                 self.grid_sequence = viewport.sequence;
+                self.scrollback
+                    .observe(viewport.scrolled_back, viewport.grid.cursor.is_some());
                 self.grid = Some(viewport.grid);
                 self.flush_insert(false, cx);
                 true
@@ -1035,6 +1050,9 @@ impl Terminal {
             }
             TerminalNotice::SearchResult { found } => {
                 self.find_missed = !found;
+                if found {
+                    self.scrollback.jump();
+                }
             }
             TerminalNotice::Notification { title, body } => {
                 self.notice = Some(if title.is_empty() {
@@ -1168,10 +1186,12 @@ impl Terminal {
         }
     }
 
-    fn paste(&mut self, text: String, from: PasteFrom, cx: &mut Context<Self>) {
+    /// Whether the text was sent now, rather than held for the user's answer.
+    fn paste(&mut self, text: String, from: PasteFrom, cx: &mut Context<Self>) -> bool {
         if self.phase != Phase::Running || self.operator.is_none() {
-            return;
+            return false;
         }
+        cx.notify();
         if input::confirm_paste(
             crate::preferences::confirm_multiline_terminal_paste(),
             self.grid
@@ -1180,11 +1200,11 @@ impl Terminal {
             &text,
         ) {
             self.pending_paste = Some(PendingPaste { text, from });
+            false
         } else {
             self.pending_paste = None;
-            self.send_paste(&text, from);
+            self.send_paste(&text, from)
         }
-        cx.notify();
     }
 
     fn send_paste(&mut self, text: &str, from: PasteFrom) -> bool {
@@ -1209,26 +1229,34 @@ impl Terminal {
     }
 
     /// Send the compose line: paste its text and, unless the user wants to go
-    /// on at the prompt, press Enter. The draft stays when nothing was sent.
+    /// on at the prompt, press Enter. The draft stays in the line until it is
+    /// sent, so a dropped connection or a refused paste cannot lose it.
     fn send_draft(&mut self, enter: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.draft(cx);
-        if text.trim().is_empty() {
+        let text = self.draft_to_send(cx);
+        if text.trim().is_empty() || self.pending_paste.is_some() {
             return;
         }
-        let from = PasteFrom::Draft { enter };
-        self.paste(text.trim_end_matches(['\n', '\r']).to_owned(), from, cx);
-        if self.pending_paste.is_some() || self.error.is_none() && self.phase == Phase::Running {
+        if self.paste(text, PasteFrom::Draft { enter }, cx) {
             self.set_draft("", window, cx);
         }
+    }
+
+    /// The draft without the line breaks at its end, which would run it early.
+    fn draft_to_send(&self, cx: &gpui::App) -> String {
+        self.draft(cx).trim_end_matches(['\n', '\r']).to_owned()
     }
 
     fn answer_paste(&mut self, send: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(paste) = self.pending_paste.take() else {
             return;
         };
-        let sent = send && self.send_paste(&paste.text, paste.from);
-        if !sent && matches!(paste.from, PasteFrom::Draft { .. }) && self.draft(cx).is_empty() {
-            self.set_draft(&paste.text, window, cx);
+        if send
+            && self.send_paste(&paste.text, paste.from)
+            && matches!(paste.from, PasteFrom::Draft { .. })
+            // What was written while the question was open is a new draft.
+            && self.draft_to_send(cx) == paste.text
+        {
+            self.set_draft("", window, cx);
         }
         cx.notify();
     }
@@ -1443,7 +1471,7 @@ impl Terminal {
             grid.rows
                 .iter()
                 .rposition(|row| row.cells.iter().any(|cell| !cell.text.trim().is_empty())),
-            self.scrollback.rows() > 0 && grid.cursor.is_none(),
+            self.scrollback.reading_history(),
             f32::from(line),
             f32::from(self.well.get().size.height) - 2. * WELL_INSET_Y,
         )
@@ -1627,7 +1655,7 @@ impl Terminal {
                         arcade::haptics::trigger(arcade::haptics::Haptic::Light);
                         let scrolled_rows = terminal.scrollback.rows();
                         if terminal.operate(Input::ScrollToBottom { scrolled_rows }) {
-                            terminal.scrollback.reset();
+                            terminal.scrollback.return_to_live();
                             terminal.scroll_remainder = 0.;
                             terminal.display.clear_selection();
                         }
@@ -1698,7 +1726,6 @@ impl Terminal {
             query: query.to_string(),
             backwards,
         }) {
-            self.scrollback.jump();
             self.display.clear_selection();
         }
         cx.notify();
@@ -2188,6 +2215,8 @@ impl Terminal {
             .items_center()
             .gap_1()
             .track_focus(&self.focus)
+            // A tap between two keys leaves the focus with the compose line.
+            .on_any_mouse_down(|_, window, _| window.prevent_default())
             .capture_key_down(cx.listener(Self::key))
             .child(
                 canvas(
@@ -2845,6 +2874,9 @@ impl Terminal {
                 .flex_shrink_0()
                 .items_end()
                 .gap_1()
+                // The field takes its own taps. One beside it or on Send while
+                // that is off would otherwise close the keyboard.
+                .on_any_mouse_down(|_, window, _| window.prevent_default())
                 // A hardware keyboard's Escape, and its arrows while there is
                 // no draft to move in, are for the program.
                 .capture_key_down(cx.listener(|terminal, event: &KeyDownEvent, window, cx| {

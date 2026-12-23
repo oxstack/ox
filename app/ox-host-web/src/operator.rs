@@ -755,6 +755,7 @@ async fn attach(
     let mut last = None;
     let mut sequence = 0u64;
     let mut announced_running = false;
+    let mut announced_scrolled_back = false;
     let mut viewport_changed = true;
     let mut pty_closed = false;
     let mut paste: Option<(
@@ -1042,6 +1043,14 @@ async fn attach(
                     if let Some(info) = session.info()
                         && !ws.send(Control::Session { session: info }).await { break; }
                     announced_running = true;
+                }
+                // The mark stays set after scrolling back down by hand, or when
+                // there was nothing to scroll, so ask the terminal itself.
+                let scrolled_back = session.scrolled.load(Ordering::Relaxed)
+                    && screen.lock().unwrap().scrolled_back().unwrap_or(false);
+                if scrolled_back != announced_scrolled_back {
+                    if !ws.send(Control::ScrolledBack { scrolled_back }).await { break; }
+                    announced_scrolled_back = scrolled_back;
                 }
                 let frame = frame.encode();
                 if frame.len() > MAX_OUTPUT_BYTES || !allowed(app, grant) {

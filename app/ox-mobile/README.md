@@ -1039,9 +1039,10 @@ backspace to repeat it. Three keys stay at its end:
 The compose line is a text field with autocorrect and an editable draft. Send
 pastes the draft and presses Enter; **Insert draft** in the menu pastes it
 without Enter. Return and, on iPhone, Backspace in an empty compose line go to
-the program, and the key row always does. It is on for agent sessions and off
-for shells, and OX remembers the last choice for each. With direct typing every
-key reaches the program at once, which its own completion menus need.
+the program, and the key row always does. Direct typing is the default, because
+agent menus, slash commands and @-files answer each key as it arrives. OX
+remembers the last choice for agent sessions and for shells separately. On
+Android the compose line corrects the word being typed and adds no capitals.
 
 A connected keyboard’s arrows, Escape, Tab, page keys and Control keys work in
 the terminal, on iPhone also while the on-screen keyboard is hidden.

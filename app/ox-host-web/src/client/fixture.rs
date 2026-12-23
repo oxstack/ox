@@ -440,6 +440,7 @@ fn native_desktop() {
         match next_typed(&operator) {
             Event::Viewport(viewport) if viewport.grid.contents().contains("SCROLL-ORIGIN") => {
                 assert!(!viewport.grid.contents().contains("KEYS-READY"));
+                assert_eq!(viewport.scrolled_back, Some(true));
                 break;
             }
             Event::Exit { .. } | Event::Error { .. } => panic!("terminal exited during scrollback"),
@@ -454,6 +455,7 @@ fn native_desktop() {
         match next_typed(&operator) {
             Event::Viewport(viewport) if viewport.grid.contents().contains("KEYS-READY") => {
                 assert!(!viewport.grid.contents().contains("SCROLL-ORIGIN"));
+                assert_eq!(viewport.scrolled_back, Some(false));
                 break;
             }
             Event::Exit { .. } | Event::Error { .. } => panic!("terminal exited during input"),
@@ -465,6 +467,7 @@ fn native_desktop() {
         match next_typed(&operator) {
             Event::Viewport(viewport) if viewport.grid.contents().contains("SCROLL-ORIGIN") => {
                 assert!(!viewport.grid.contents().contains("KEYS-READY"));
+                assert_eq!(viewport.scrolled_back, Some(true));
                 break;
             }
             Event::Exit { .. } | Event::Error { .. } => panic!("terminal exited during scrollback"),
@@ -476,6 +479,7 @@ fn native_desktop() {
         match next_typed(&operator) {
             Event::Viewport(viewport) if viewport.grid.contents().contains("KEYS-READY") => {
                 assert!(!viewport.grid.contents().contains("SCROLL-ORIGIN"));
+                assert_eq!(viewport.scrolled_back, Some(false));
                 break;
             }
             Event::Exit { .. } | Event::Error { .. } => panic!("terminal exited during input"),

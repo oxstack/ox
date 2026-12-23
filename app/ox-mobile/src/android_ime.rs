@@ -43,7 +43,9 @@ extern "system" fn Java_dev_gpui_mobile_GpuiInputActivity_oxTerminalFocused(
     )
 }
 
-// The compose line above the keyboard, which wants correction and capitals.
+// The compose line above the keyboard, which wants correction. It gets no
+// automatic capitals: the input proxy forgets each committed word, so the
+// keyboard would take every word for the start of a sentence.
 static PROSE_FOCUSED: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn set_prose_focus(focused: bool) {

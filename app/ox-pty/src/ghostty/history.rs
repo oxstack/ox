@@ -239,12 +239,7 @@ impl Engine {
         false
     }
 
-    /// Find the next match, including across soft-wrapped rows, and move the viewport there.
-    /// Repeating a search wraps around the active screen and its history.
-    pub(crate) fn find_history(&mut self, query: &str, backwards: bool) -> io::Result<bool> {
-        if query.is_empty() || query.contains(['\n', '\r']) {
-            return Ok(false);
-        }
+    fn scrollbar(&self) -> io::Result<Scrollbar> {
         let mut scrollbar = Scrollbar::default();
         // SAFETY: DATA_SCROLLBAR writes a GhosttyTerminalScrollbar.
         checked("history offset", unsafe {
@@ -254,6 +249,22 @@ impl Engine {
                 from_mut(&mut scrollbar).cast(),
             )
         })?;
+        Ok(scrollbar)
+    }
+
+    /// Whether the viewport shows history above the live end.
+    pub(crate) fn scrolled_back(&self) -> io::Result<bool> {
+        let Scrollbar { total, offset, len } = self.scrollbar()?;
+        Ok(offset + len < total)
+    }
+
+    /// Find the next match, including across soft-wrapped rows, and move the viewport there.
+    /// Repeating a search wraps around the active screen and its history.
+    pub(crate) fn find_history(&mut self, query: &str, backwards: bool) -> io::Result<bool> {
+        if query.is_empty() || query.contains(['\n', '\r']) {
+            return Ok(false);
+        }
+        let scrollbar = self.scrollbar()?;
         // The default format preserves one text line per physical grid row.
         let content = Formatter::new(self)?.text()?;
         let text = std::str::from_utf8(content.as_slice()).map_err(io::Error::other)?;
@@ -345,6 +356,30 @@ mod tests {
         engine.process(b"12345678abcdef\r\n87654321\r\nabcdef\r\n\r\n\r\nend");
         assert!(engine.find_history("678abc", false).unwrap());
         assert!(!engine.find_history("321abc", false).unwrap());
+    }
+
+    #[test]
+    fn only_a_viewport_above_the_live_end_is_scrolled_back() {
+        let mut engine = Engine::new((3, 8)).unwrap();
+        engine.process(b"one\r\ntwo");
+        engine.scroll(Some(-5)).unwrap();
+        assert!(!engine.scrolled_back().unwrap(), "there is no history");
+        engine.process(b"\r\nthree\r\nfour\r\nfive");
+        assert!(!engine.scrolled_back().unwrap());
+        // A program that hides its cursor is scrolled all the same.
+        engine.process(b"\x1b[?25l");
+        engine.scroll(Some(-1)).unwrap();
+        assert!(engine.scrolled_back().unwrap());
+        engine.scroll(Some(1)).unwrap();
+        assert!(!engine.scrolled_back().unwrap());
+        assert!(engine.find_history("one", true).unwrap());
+        assert!(engine.scrolled_back().unwrap());
+        assert!(engine.find_history("five", true).unwrap());
+        assert!(!engine.scrolled_back().unwrap());
+        // The alternate screen has no history.
+        engine.process(b"\x1b[?1049h");
+        engine.scroll(Some(-1)).unwrap();
+        assert!(!engine.scrolled_back().unwrap());
     }
 
     #[test]
