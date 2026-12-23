@@ -12,10 +12,16 @@ iroh = { version = "1.7", default-features = false, features = ["tls-ring-ml-kem
 gpui = { package = "gpui-pre", version = "=0.3.12", features = ["profiler", "stacker"] }
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.12", features = ["font-kit", "wayland", "x11"] }
 gpui-component = { version = "=0.10.0", features = ["tree-sitter-bash", "tree-sitter-rust", "tree-sitter-python"] }
-gpui-mobile = { git = "https://github.com/itsbalamurali/gpui-mobile", rev = "5f6afdb570ac2d14f239c8b1e81e483392e9afdd", default-features = false }
+gpui-mobile = { git = "https://github.com/itsbalamurali/gpui-mobile", rev = "94ca0610d271b42d5704df6eb47f7cb38c88ef4e", default-features = false }
 
 [profile.dev]
 debug = 0
+
+# Its text-change event computes `len() - 1` and casts it to a signed index, so
+# an emptied field means -1. That wraps in a release build; with overflow checks
+# a debug APK aborts as soon as TalkBack or UiAutomator sees a field fill or empty.
+[profile.dev.package.accesskit_android]
+overflow-checks = false
 
 [profile.ios]
 inherits = "dev"

@@ -230,6 +230,13 @@ text, a photo, or both. A delayed rejection restored the draft.
 [Android transcript](https://github.com/oxstack/ox/pull/302) ·
 [Android composer](https://github.com/oxstack/ox/pull/303)
 
+GPUI's own controls now reach Android accessibility services. On an Android 15
+emulator, `uiautomator` listed the pairing screen's buttons, switch and fields
+with their labels, and marked the code field as a password. Before the
+gpui-mobile update it listed unlabeled containers. The Android launch check
+covers this. No one has listened to these screens with TalkBack, and they sit
+beside the native conversation and pairing entries above.
+
 On physical devices, check speech and gestures in the transcript, composer,
 approvals and settings. Include iPhone Dynamic Type, dictation, text
 selection and hardware keyboard use.

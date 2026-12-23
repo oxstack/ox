@@ -3157,17 +3157,7 @@ impl Mobile {
 
     /// Read the system clipboard from an explicit user action.
     pub(crate) fn read_clipboard(cx: &gpui::App) -> Option<String> {
-        #[cfg(target_os = "android")]
-        {
-            let _ = cx;
-            // GPUI's Android store is in-process; the package reads the system
-            // clipboard a link was copied to.
-            gpui_mobile::packages::clipboard::get_text().ok().flatten()
-        }
-        #[cfg(target_os = "ios")]
-        {
-            cx.read_from_clipboard().and_then(|item| item.text())
-        }
+        cx.read_from_clipboard().and_then(|item| item.text())
     }
 
     fn sync_handoff_brokers(&mut self, window: &mut Window, cx: &mut Context<Self>) {

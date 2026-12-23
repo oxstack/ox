@@ -11,10 +11,13 @@ Results against the five questions
 ----------------------------------
 1. Text input: device verification pending. Upstream uses a hidden native
    UITextView for marked text, and the probe subscribes to GPUI focus and blur.
-   The UIKit host constrains the view to keyboardLayoutGuide. At this revision
-   gpui-mobile explicitly sets UITextAutocorrectionTypeNo. The scratch text
-   view retains the composition only, so test corrections to previous words
-   as well as the current word before assuming a trait change is sufficient.
+   The UIKit host constrains the view to keyboardLayoutGuide. The pinned
+   gpui-mobile still sets UITextAutocorrectionTypeNo and no capitalization on
+   every GPUI field, and it does not implement GPUI's
+   set_text_input_configuration, so the settings a field asks for have no
+   effect. The scratch text view retains the composition only and is cleared
+   after each commit, so iOS has no previous word to correct. Changing the
+   trait alone is not sufficient.
    Dictation, touch selection, the edit menu, paste, and physical keyboard
    shortcuts need separate checks. There is a hardware key FFI entry point,
    but the upstream Swift host and this probe do not explicitly forward UIKit
@@ -49,7 +52,8 @@ Results against the five questions
 Tools and source
 ----------------
 - OX origin/main c805b7368d6fcf4e7cc3c36d08ec1f9667d229d4
-- itsbalamurali/gpui-mobile 5f6afdb570ac2d14f239c8b1e81e483392e9afdd
+- itsbalamurali/gpui-mobile 94ca0610d271b42d5704df6eb47f7cb38c88ef4e. The spike
+  above ran on 5f6afdb570ac2d14f239c8b1e81e483392e9afdd.
 - Debian 13 x86_64, Rust 1.100.0, Swift 6.4.3 (Clang 21)
 - xtool 1.24.0 AppImage and its v1.1.0 Darwin toolset (LLD 21.1.6)
 - Device compile/link used iPhoneOS 27.1 SDK from xybp888/iOS-SDKs
@@ -117,6 +121,28 @@ form. Cancel and Android Back returned to the launcher, and Back from the
 launcher dismissed it. The stock GPUI tree still exposed unlabeled containers.
 Physical TalkBack traversal and spoken feedback, VoiceOver, and a live pairing
 remain open.
+
+Update to gpui-mobile 94ca061
+-----------------------------
+On an Android 15 x86_64 emulator, `uiautomator dump` lists the pairing
+screen's buttons, switch and fields with their labels and bounds. The code
+field is marked as a password. On 5f6afdb the same screen listed unlabeled
+containers only. Text sent as hardware keys reached the host field once per
+key, where 5f6afdb dropped it. Text copied in OX stayed on the Android
+clipboard after the app was stopped and started again.
+
+accesskit_android 0.7.5 needed two corrections. Its text-change event
+underflows when a field fills or empties, which aborts a build with overflow
+checks, so app/Cargo.toml turns those checks off for that crate. It also
+aborts when Android refuses an event because the last accessibility client
+has just left. The patched GpuiInputActivity drops such an event. While
+a field was being edited, the app aborted at the 24th and the 5th disconnect
+without that change and kept running through 400 with it.
+
+Open on a phone: TalkBack speech, focus order and gestures, including next to
+OX's native accessibility views; scrolling and frame pacing at 90 and 120 Hz;
+hardware keyboards. iOS was compiled and linked, not run. OX does not ask for
+120 Hz on iPhone.
 
 vphone-linux follow-up
 ----------------------
