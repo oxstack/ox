@@ -337,6 +337,28 @@ impl Workbench {
         }
     }
 
+    /// Preview a file by its path in the selected thread's directory.
+    pub(in crate::views) fn preview_path(
+        &mut self,
+        path: &Path,
+        line: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cwd = self
+            .store
+            .as_ref()
+            .and_then(|store| store.catalog_row(store.selected()?))
+            .map_or(self.project.as_path(), |row| row.cwd.as_path());
+        let mut file = FileLink::from_exact_path(cwd.join(path));
+        file.line = line.map(|start| ox_desk_core::file_links::LineRange {
+            start,
+            end: None,
+            column: None,
+        });
+        self.open_file_link(file, true, window, cx);
+    }
+
     fn open_file_link(
         &mut self,
         file: FileLink,
@@ -1104,13 +1126,7 @@ impl Workbench {
             .gap_2()
             .border_t_2()
             .border_color(rgb(p.line_strong))
-            .bg(rgb(p.panel))
-            .on_key_down(cx.listener(|s, e: &KeyDownEvent, _, cx| {
-                if e.keystroke.key == "escape" {
-                    s.close_file_preview(cx);
-                    cx.stop_propagation();
-                }
-            }));
+            .bg(rgb(p.panel));
 
         Some(
             frame

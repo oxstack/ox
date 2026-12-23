@@ -5,11 +5,13 @@ Use these shortcuts in the active OX Desktop window. Request shortcuts act on th
 | Linux | macOS | Action |
 | --- | --- | --- |
 | Ctrl+K | Cmd+K | Open or close the command palette |
+| Ctrl+Shift+K | Cmd+Shift+K | Open or close the command palette, also from the conversation’s terminal |
 | Ctrl+N | Cmd+N | Start a thread in the open project hub or the current conversation’s project |
 | Ctrl+Alt+↓ | Cmd+Alt+↓ | Select the next thread in the project list |
 | Ctrl+Alt+↑ | Cmd+Alt+↑ | Select the previous thread in the project list |
 | Ctrl+F | Cmd+F | Find text in the current transcript |
 | Ctrl+L | Cmd+L | Focus the current composer |
+| Ctrl+Shift+L | Cmd+Shift+L | Switch between the conversation’s terminal and the composer |
 | Ctrl+Shift+X | Cmd+Shift+X | Stop the active turn or selected running worker |
 | Ctrl+B | Cmd+B | Show or hide the project sidebar |
 | Ctrl+Shift+D | Cmd+Shift+D | Show or hide the current thread’s changes and plan |
@@ -22,4 +24,8 @@ Use these shortcuts in the active OX Desktop window. Request shortcuts act on th
 
 In the command palette, use ↑ and ↓ to select a result, Enter to open it, and Esc to return to your previous focus.
 
-In the composer, type `@` and a filename, use ↑ and ↓ to select a match, and Tab to insert it. Paste images with Ctrl+V or Cmd+V. Enter sends the draft. Shift+Enter inserts a new line. Ctrl+Enter or Cmd+Enter also sends. In Settings → Appearance & input, choose Ctrl / Cmd + Enter if you prefer plain Enter to insert a new line.
+In the composer, type `@` and a filename, or `/` and a command. Use ↑ and ↓ to select a match, Enter or Tab to insert it, and Esc to close the list. In an empty composer, ↑ brings back your earlier prompts in the conversation and ↓ returns to the empty draft. Paste images with Ctrl+V or Cmd+V. Enter sends the draft. Shift+Enter inserts a new line. Ctrl+Enter or Cmd+Enter also sends. In Settings → Appearance & input, choose Ctrl / Cmd + Enter if you prefer plain Enter to insert a new line.
+
+Esc closes what is open on top: a list or menu, the Find bar, a file preview, or the changes pane. With nothing open and the cursor in the composer, it stops the running turn and keeps your draft.
+
+While a program runs in the conversation’s terminal, that terminal gets Esc and, on Linux, Ctrl with a letter. Cmd+F or Ctrl+Shift+F searches the terminal.

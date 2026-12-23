@@ -178,6 +178,7 @@ impl Workbench {
         if !missing_file_sizes.is_empty() {
             self.probe_file_sizes(missing_file_sizes, cx);
         }
+        self.sync_attachments(cx);
         let Some(store) = &self.store else {
             return col();
         };
@@ -240,6 +241,7 @@ impl Workbench {
                                     cx.notify();
                                 }
                             }
+                            s.completion_changed(field, cx);
                             s.search_mention(owner.clone(), field.clone(), cx);
                         }
                         InputEvent::PressEnter { secondary, shift }
@@ -291,7 +293,6 @@ impl Workbench {
             self.focus_editor_for = None;
             editor.read(cx).focus_handle(cx).focus(window, cx);
         }
-        let caps = store.command_caps(key);
         let discovering =
             native_command && (!store.has_command_schema() || store.commands_loading());
         let term = is_command
@@ -491,11 +492,6 @@ impl Workbench {
             .and_then(|id| ox_desk_core::handoff::HandoffStart::parse_command(id, draft))
             .and_then(Result::ok)
             .and_then(|start| ox_desk_core::handoff::provider_notice(&self.route, &start.route()));
-        let suggestions = if is_command && !discovering {
-            ox_desk_core::slash::completions(draft, &caps)
-        } else {
-            vec![]
-        };
         // Separate fixed slots: ■ Stop keeps its own 28 px place for as long as a
         // turn runs, and ↑ Steer / ↑ Send stays beside it whatever the composer holds.
         let slots = submit_slots(running, selected.is_some());
@@ -505,7 +501,7 @@ impl Workbench {
                 p,
                 "stop-turn",
                 "",
-                format!("Stop · {}", stop_key()),
+                format!("Stop · Esc or {}", stop_key()),
                 cx.listener(move |s, _, _, cx| {
                     if let Some(id) = stop_owner.clone() {
                         s.action(cx, DeskAction::Stop(id))
@@ -534,7 +530,6 @@ impl Workbench {
         })
         .when(!enabled, |b| b.bg(rgb(p.raised)).text_color(rgb(p.quiet())));
         let native = key.filter(|id| store.is_native_live(id)).map(str::to_owned);
-        let editor_for_menu = editor.clone();
         let attach_owner = selected.clone();
         let can_attach =
             show_attach && store.can_compose(key) && !self.image_work.contains_key(&selected);
@@ -549,10 +544,12 @@ impl Workbench {
             }),
         )
         .size(px(crate::kit::CHIP_HEIGHT));
-        let hovering_files = self
-            .file_hover
-            .as_ref()
-            .is_some_and(|(id, paths)| *id == selected && !paths.is_empty());
+        let completions = self
+            .open_completion(cx)
+            .map(|list| self.completion_list(list, cx));
+        let attachment =
+            self.attachment_preview((window.viewport_size().height * 0.4).min(px(360.)), cx);
+        let hovering_files = self.file_hover.is_some();
         col()
             .flex_shrink_0()
             .gap(px(crate::kit::SPACE_S))
@@ -596,29 +593,8 @@ impl Workbench {
                         ),
                 )
             })
-            .when(!suggestions.is_empty(), |panel| {
-                let mut choices = row().gap_1().flex_wrap();
-                for (i, (text, hint)) in suggestions.into_iter().enumerate() {
-                    let input = editor_for_menu.clone();
-                    choices = choices.child(
-                        button(
-                            p,
-                            ("command-choice", i),
-                            text.clone(),
-                            false,
-                            true,
-                            cx.listener(move |_, _, window, cx| {
-                                input.update(cx, |edit, cx| {
-                                    edit.set_value(text.clone(), window, cx)
-                                });
-                                input.read(cx).focus_handle(cx).focus(window, cx);
-                            }),
-                        )
-                        .tooltip(hint),
-                    );
-                }
-                panel.child(choices)
-            })
+            .children(attachment)
+            .children(completions)
             .when_some(native, |panel, id| {
                 panel.child(
                     col()
@@ -653,17 +629,9 @@ impl Workbench {
             })
             // Marked for the test probe so window tests focus the composer by id.
             .child(crate::platform::layout_probe::mark_element(
-                div().w_full().child(super::mention_menu::composer_input(
-                    editor.clone(),
-                    selected.clone(),
-                    store,
-                    &self.file_size_cache,
-                    self.image_work.contains_key(&selected),
-                    can_attach,
-                    self.mention_index,
-                    self.dismissed_mention_error.as_deref(),
-                    cx,
-                )),
+                div()
+                    .w_full()
+                    .children(super::mention_menu::composer_input(self, &editor, cx)),
                 &gpui::ElementId::from("composer"),
                 &gpui::SharedString::from("Composer"),
                 true,

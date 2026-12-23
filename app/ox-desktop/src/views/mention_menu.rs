@@ -1,12 +1,10 @@
 use super::workbench::Workbench;
 use crate::{
-    appearance::{LABEL_FONT, Palette, Step},
-    kit::{button, col, row, small},
+    appearance::Palette,
+    kit::{col, small},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use gpui::prelude::FluentBuilder;
 use gpui::*;
-use gpui_component::button::ButtonVariants;
 use gpui_component::input::{Textarea, TextareaState};
 use ox_desk_core::{
     actions::Action as DeskAction,
@@ -22,7 +20,7 @@ use std::{
 
 pub const MAX_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
 
-fn file_image(path: &Path) -> bool {
+pub(super) fn file_image(path: &Path) -> bool {
     path.is_absolute()
         && path.extension().and_then(|v| v.to_str()).is_some_and(|e| {
             matches!(
@@ -50,7 +48,7 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
-fn image_size_label(
+pub(super) fn image_size_label(
     img: &ImageInput,
     file_sizes: &std::collections::HashMap<PathBuf, Option<u64>>,
 ) -> String {
@@ -177,7 +175,6 @@ impl Workbench {
             return;
         }
         let range = token(&value, read.cursor());
-        self.mention_index = 0;
         self.mention_task = None;
         let Some(range) = range else {
             let _ = store.find_mention(owner.as_deref(), None);
@@ -201,48 +198,6 @@ impl Workbench {
                 }
             });
         }));
-    }
-    pub(super) fn mention_key(
-        &mut self,
-        key: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let Some(store) = &self.store else {
-            return false;
-        };
-        let owner = store.selected().map(str::to_owned);
-        let Some(editor) = self.editors.get(&owner) else {
-            return false;
-        };
-        if !editor.read(cx).focus_handle(cx).is_focused(window)
-            || editor.update(cx, |f, cx| f.marked_text_range(window, cx).is_some())
-        {
-            return false;
-        }
-        let state = editor.read(cx);
-        let value = state.value();
-        let Some(range) = token(&value, state.cursor()) else {
-            return false;
-        };
-        let query = &value[range.start + 1..range.end];
-        let (matches, _) = store.mention_matches(owner.as_deref(), query);
-        if matches.is_empty() {
-            return false;
-        };
-        let last = matches.len() - 1;
-        self.mention_index = self.mention_index.min(last);
-        match key {
-            "up" => self.mention_index = self.mention_index.saturating_sub(1),
-            "down" => self.mention_index = (self.mention_index + 1).min(last),
-            "tab" => {
-                let path = matches[self.mention_index].to_string_lossy().into_owned();
-                insert_mention(editor, query, &path, window, cx);
-            }
-            _ => return false,
-        }
-        cx.notify();
-        true
     }
     /// Convert local Codex image selections before carrying the draft to ACP.
     pub(super) fn prepare_route_images(
@@ -676,100 +631,34 @@ pub(super) fn needs_model_schema(store: &Store, inputs: &[ImageInput]) -> bool {
         .iter()
         .any(|input| !matches!(input, ImageInput::Document { .. }))
 }
-fn insert_mention(
-    input: &Entity<TextareaState>,
-    expected: &str,
-    chosen: &str,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    input.update(cx, |edit, cx| {
-        let text = edit.value();
-        let Some(range) = token(&text, edit.cursor()) else {
-            return;
-        };
-        if &text[range.start + 1..range.end] != expected {
-            return;
-        }
-        let tag = if chosen.chars().any(char::is_whitespace) {
-            format!("@{} ", serde_json::json!(chosen))
-        } else {
-            format!("@{chosen} ")
-        };
-        edit.set_selected_range(range, cx);
-        edit.replace(tag, window, cx);
-        edit.focus_handle(cx).focus(window, cx);
-    });
-}
-/// A tiny 16×16 pixel-art thumbnail icon for attached images in the composer.
-fn image_thumb_icon(p: Palette) -> impl IntoElement {
-    div()
-        .flex_shrink_0()
-        .size(px(16.))
-        .rounded(px(2.))
-        .bg(rgb(p.nav))
-        .border_1()
-        .border_color(rgb(p.line_strong))
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(div().size(px(8.)).rounded(px(1.)).bg(rgb(p.accent)))
-}
-
-#[allow(clippy::too_many_arguments)]
+/// The text field with what the draft carries under it.
 pub(super) fn composer_input(
-    editor: Entity<TextareaState>,
-    owner: Option<String>,
-    store: &Store,
-    file_sizes: &std::collections::HashMap<PathBuf, Option<u64>>,
-    encoding: bool,
-    can_attach: bool,
-    current_match: usize,
-    dismissed_mention_error: Option<&str>,
+    view: &Workbench,
+    editor: &Entity<TextareaState>,
     cx: &mut Context<Workbench>,
-) -> Div {
+) -> Option<Div> {
+    let store = view.store.as_ref()?;
+    let owner = store.selected().map(str::to_owned);
     let p = Palette::get(cx);
-    let view = cx.weak_entity();
-    let dest = owner.clone();
+    let weak = cx.weak_entity();
     let pasted = owner.clone();
-    let dragging_owner = owner.clone();
     let mut panel = col()
-        .relative()
         .gap_1()
-        .on_drag_move::<ExternalPaths>(cx.listener(
-            move |s, event: &DragMoveEvent<ExternalPaths>, _, cx| {
-                let inside = can_attach && event.bounds.contains(&event.event.position);
-                if inside {
-                    let files = event.drag(cx).paths();
-                    if s.file_hover
-                        .as_ref()
-                        .is_none_or(|(id, paths)| id != &dragging_owner || paths != files)
-                    {
-                        s.file_hover = Some((dragging_owner.clone(), files.to_vec()));
-                        cx.notify();
-                    }
-                } else if s.file_hover.take().is_some() {
-                    cx.notify();
-                }
-            },
-        ))
-        .on_drop(cx.listener(move |s, paths: &ExternalPaths, _, cx| {
-            s.file_hover = None;
-            s.attach_files(dest.as_deref(), paths.paths(), cx);
-        }))
         .child(
-            Textarea::new(&editor)
+            Textarea::new(editor)
                 .appearance(false)
                 .on_paste(move |clip, _, cx| {
-                    view.update(cx, |s, cx| s.paste_images(pasted.clone(), clip, cx))
+                    weak.update(cx, |s, cx| s.paste_images(pasted.clone(), clip, cx))
                         .unwrap_or(false)
                 }),
         );
     let value = editor.read(cx).value();
     if let Some(range) = token(&value, editor.read(cx).cursor()) {
-        let query = value[range.start + 1..range.end].to_owned();
-        let (files, error) = store.mention_matches(owner.as_deref(), &query);
-        if let Some(error) = error.filter(|error| dismissed_mention_error != Some(*error)) {
+        let query = &value[range.start + 1..range.end];
+        let (_, error) = store.mention_matches(owner.as_deref(), query);
+        if let Some(error) =
+            error.filter(|error| view.dismissed_mention_error.as_deref() != Some(*error))
+        {
             let dismissed = error.to_owned();
             panel = panel.child(crate::kit::banner_tone_dismiss(
                 p,
@@ -783,155 +672,19 @@ pub(super) fn composer_input(
                 }),
             ));
         }
-        let mut matches = col()
-            .id("mention-results")
-            .max_h(px(130.))
-            .overflow_y_scroll()
-            .gap_1();
-        for (i, path) in files.iter().enumerate() {
-            let name = path.to_string_lossy().into_owned();
-            let chosen = name.clone();
-            let input = editor.clone();
-            let expected = query.clone();
-            let owner = owner.clone();
-            matches = matches.child(button(
-                p,
-                ("mention", i),
-                name,
-                i == current_match,
-                true,
-                cx.listener(move |s, _, window, cx| {
-                    if s.store
-                        .as_ref()
-                        .is_none_or(|store| store.selected() != owner.as_deref())
-                    {
-                        return;
-                    }
-                    insert_mention(&input, &expected, &chosen, window, cx);
-                }),
-            ));
-        }
-        if !files.is_empty() {
-            panel = panel.child(matches);
-        }
     }
-    if encoding {
+    if view.image_work.contains_key(&owner) {
         panel = panel.child(small(p, "Preparing attachment…"));
     }
-    let file_mentions = mentions_in_text(&value);
-    let mut chips = row().gap_1().flex_wrap();
-    for (i, img) in store.draft_images(owner.as_deref()).iter().enumerate() {
-        let target = owner.clone();
-        let name = match img {
-            ImageInput::File(_) | ImageInput::Document { .. } => img.label(),
-            ImageInput::Clipboard(mime, _) => {
-                format!(
-                    "{} image",
-                    mime.trim_start_matches("image/").to_ascii_uppercase()
-                )
-            }
-        };
-        let size_label = image_size_label(img, file_sizes);
-        let probe_label = if size_label.is_empty() {
-            format!("{name}   ×")
-        } else {
-            format!("{name} ({size_label})   ×")
-        };
-        let thumb: AnyElement = match img {
-            ImageInput::File(path) => gpui::img(path.clone())
-                .size(px(18.))
-                .rounded(px(2.))
-                .object_fit(ObjectFit::Cover)
-                .into_any_element(),
-            ImageInput::Clipboard(..) | ImageInput::Document { .. } => {
-                image_thumb_icon(p).into_any_element()
-            }
-        };
-        let id = ElementId::from(("attached-image", i));
-        let probe_label = SharedString::from(probe_label);
-        let chip = gpui_component::button::Button::new(id.clone())
-            .ghost()
-            .h(px(26.))
-            .px(px(6.))
-            .rounded(px(4.))
-            .bg(rgb(p.raised))
-            .on_click(cx.listener(move |s, _, _, cx| {
-                if let Some(store) = &mut s.store {
-                    store.remove_image(target.as_deref(), i);
-                    cx.notify();
-                }
-            }))
-            .child(
-                row()
-                    .gap(px(6.))
-                    .child(thumb)
-                    .child(
-                        div()
-                            .text_size(p.text(Step::Meta))
-                            .text_color(rgb(p.fg))
-                            .child(name),
-                    )
-                    .when(!size_label.is_empty(), |r| {
-                        r.child(
-                            div()
-                                .font_family(LABEL_FONT)
-                                .text_size(p.text(Step::Label) * 0.9)
-                                .text_color(rgb(p.quiet()))
-                                .child(size_label),
-                        )
-                    })
-                    .child(
-                        div()
-                            .text_size(p.text(Step::Meta))
-                            .text_color(rgb(p.muted))
-                            .child("×"),
-                    ),
-            );
-        chips = chips.child(crate::platform::layout_probe::mark(
-            chip,
-            &id,
-            &probe_label,
-            true,
-        ));
-    }
-    for (i, tag) in file_mentions.iter().enumerate() {
-        let target = owner.clone();
-        let tag_to_remove = tag.clone();
-        let input_for_remove = editor.clone();
-        chips = chips.child(
-            button(
-                p,
-                ("attached-mention", i),
-                format!("{tag}   ×"),
-                false,
-                true,
-                cx.listener(move |s, _, window, cx| {
-                    if let Some(store) = &mut s.store {
-                        let current = store.draft(target.as_deref());
-                        let next = remove_mention_from_text(current, &tag_to_remove);
-                        let _ = store.dispatch(DeskAction::DraftEdit(target.clone(), next.clone()));
-                        input_for_remove.update(cx, |e, cx| e.set_value(next, window, cx));
-                        cx.notify();
-                    }
-                }),
-            )
-            .h(px(26.)),
-        );
-    }
-    if !store.draft_images(owner.as_deref()).is_empty() || !file_mentions.is_empty() {
-        panel = panel.child(chips);
-    }
-    if !store.draft_images(owner.as_deref()).is_empty() {
-        if !accepted_attachments(
-            store,
-            owner.as_deref(),
-            store.draft_images(owner.as_deref()),
-        ) {
+    panel = panel.children(view.attachment_chips(cx));
+    let images = store.draft_images(owner.as_deref());
+    if !images.is_empty() {
+        if !accepted_attachments(store, owner.as_deref(), images) {
             panel = panel.child(small(
                 p,
                 "This model or host cannot accept these attachments.",
             ));
-        } else if needs_model_schema(store, store.draft_images(owner.as_deref()))
+        } else if needs_model_schema(store, images)
             && (!store.has_command_schema() || store.commands_loading())
         {
             panel = panel.child(small(p, "Checking model image support…"));
@@ -940,35 +693,7 @@ pub(super) fn composer_input(
             panel = panel.child(small(p, warning));
         }
     }
-    let view = cx.weak_entity();
-    panel.child(
-        canvas(
-            |_, _, _| (),
-            move |bounds, _, window, _| {
-                let view = view.clone();
-                // A native Wayland drag can release over the surface without a regular
-                // wl_pointer enter. The file-drag coordinates still identify this field.
-                window.on_mouse_event(move |up: &MouseUpEvent, phase, window, cx| {
-                    if phase != DispatchPhase::Capture
-                        || up.button != MouseButton::Left
-                        || !bounds.contains(&up.position)
-                        || !cx.has_active_drag()
-                    {
-                        return;
-                    }
-                    let _ = view.update(cx, |s, cx| {
-                        if let Some((owner, paths)) = s.file_hover.take() {
-                            cx.stop_active_drag(window);
-                            s.attach_files(owner.as_deref(), &paths, cx);
-                            cx.stop_propagation();
-                        }
-                    });
-                });
-            },
-        )
-        .absolute()
-        .inset_0(),
-    )
+    Some(panel)
 }
 
 #[cfg(test)]

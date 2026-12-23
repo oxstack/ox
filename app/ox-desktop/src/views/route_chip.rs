@@ -26,6 +26,12 @@ pub(super) struct Picker {
     /// Only the model picker is a searchable shared `ModelPicker`.
     models: Option<(Entity<ModelPicker>, Subscription)>,
 }
+impl Picker {
+    /// Effort or Speed, whose short lists have no text field of their own.
+    pub(super) fn is_tuning(&self) -> bool {
+        self.kind != Kind::Model
+    }
+}
 /// The one route value the composer's model pill and the sidebar AGENT picker both show:
 /// "<runtime> · <model>", with the runtime's default model named.
 pub(super) fn route_value(store: &Store, owner: Option<&str>) -> String {
@@ -461,13 +467,6 @@ impl Workbench {
                         s.model_picker = None;
                         s.picker_dismissed = Some(std::time::Instant::now());
                         cx.notify();
-                    }))
-                    .on_key_down(cx.listener(|s, e: &KeyDownEvent, _, cx| {
-                        if e.keystroke.key == "escape" {
-                            s.model_picker = None;
-                            cx.stop_propagation();
-                            cx.notify();
-                        }
                     }));
                 if let Some((models, _)) = &picker.models {
                     panel = panel.child(models.clone());

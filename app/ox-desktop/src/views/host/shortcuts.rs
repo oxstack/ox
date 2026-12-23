@@ -62,13 +62,7 @@ impl Host {
                 let owner = store.selected().map(str::to_owned);
                 match key {
                     Command::Find => pane.find_in_transcript(window, cx),
-                    Command::Composer => {
-                        if !pane.focus_inline_terminal(window, cx)
-                            && let Some(editor) = pane.editors.get(&owner)
-                        {
-                            editor.read(cx).focus_handle(cx).focus(window, cx);
-                        }
-                    }
+                    Command::Composer => pane.focus_input(window, cx),
                     Command::Changes => pane.toggle_review(window, cx),
                     Command::Stop => {
                         if let Some(id) = owner

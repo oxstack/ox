@@ -303,7 +303,32 @@ pub(super) struct InlineTerminal {
     show_composer: bool,
 }
 
+/// The key context of the inline terminal card, for asking where the keyboard is.
+pub(super) const INLINE_TERMINAL: &str = "InlineTerminal";
+
 impl InlineTerminal {
+    /// Whether its process is over. Its output stays, but it takes no more input.
+    fn finished(&self, cx: &App) -> bool {
+        match &self.panel {
+            InlinePanel::Local(panel) => panel.read(cx).is_finished(),
+            InlinePanel::Paired(panel) => panel.read(cx).is_finished(),
+        }
+    }
+
+    fn entity_id(&self) -> EntityId {
+        match &self.panel {
+            InlinePanel::Local(panel) => panel.entity_id(),
+            InlinePanel::Paired(panel) => panel.entity_id(),
+        }
+    }
+
+    fn screen_focused(&self, window: &Window, cx: &App) -> bool {
+        match &self.panel {
+            InlinePanel::Local(panel) => panel.read(cx).screen_focus().is_focused(window),
+            InlinePanel::Paired(panel) => panel.read(cx).screen_focus().is_focused(window),
+        }
+    }
+
     /// A shell that can still take a suggested command.
     fn open_shell(&self, cx: &App) -> Option<Entity<terminal::PairedPanel>> {
         match &self.panel {
@@ -642,8 +667,41 @@ impl Workbench {
         self.inline_terminals.get(self.store.as_ref()?.selected()?)
     }
 
+    /// Whether a running program in the conversation's terminal is reading the keyboard.
+    pub(super) fn inline_screen_focused(&self, window: &Window, cx: &App) -> bool {
+        self.current_inline_terminal()
+            .is_some_and(|terminal| !terminal.finished(cx) && terminal.screen_focused(window, cx))
+    }
+
+    /// The composer shortcut: from the terminal it brings the composer back, and otherwise
+    /// it goes to whichever of the two takes input.
+    pub(super) fn focus_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let owner = self
+            .store
+            .as_ref()
+            .and_then(|store| store.selected())
+            .map(str::to_owned);
+        if self.inline_screen_focused(window, cx) {
+            if let Some(terminal) = owner
+                .as_ref()
+                .and_then(|id| self.inline_terminals.get_mut(id))
+            {
+                terminal.show_composer = true;
+            }
+            self.focus_editor_for = Some(owner);
+            cx.notify();
+        } else if !self.focus_inline_terminal(window, cx)
+            && let Some(editor) = self.editors.get(&owner)
+        {
+            editor.read(cx).focus_handle(cx).focus(window, cx);
+        }
+    }
+
     pub(super) fn focus_inline_terminal(&self, window: &mut Window, cx: &mut App) -> bool {
-        let Some(terminal) = self.current_inline_terminal() else {
+        let Some(terminal) = self
+            .current_inline_terminal()
+            .filter(|terminal| !terminal.finished(cx))
+        else {
             return false;
         };
         let focus = match &terminal.panel {
@@ -662,14 +720,25 @@ impl Workbench {
     }
 
     pub(super) fn sync_inline_terminal_focus(&mut self, window: &mut Window, cx: &mut App) -> bool {
-        let panel = self
-            .current_inline_terminal()
-            .filter(|terminal| !terminal.show_composer)
-            .map(|terminal| match &terminal.panel {
-                InlinePanel::Local(view) => view.entity_id(),
-                InlinePanel::Paired(view) => view.entity_id(),
-            });
-        if panel.is_some() {
+        let current = self.current_inline_terminal();
+        // A program that ended hands the keyboard back to the composer it replaced.
+        let handed_back = current.is_some_and(|terminal| {
+            !terminal.show_composer
+                && terminal.finished(cx)
+                && self.visible_inline_terminal == Some(terminal.entity_id())
+                && (terminal.screen_focused(window, cx) || window.focused(cx).is_none())
+        });
+        let panel = current
+            .filter(|terminal| !terminal.show_composer && !terminal.finished(cx))
+            .map(InlineTerminal::entity_id);
+        if handed_back {
+            self.focus_editor_for = Some(
+                self.store
+                    .as_ref()
+                    .and_then(|store| store.selected())
+                    .map(str::to_owned),
+            );
+        } else if panel.is_some() {
             self.focus_editor_for = None;
             if panel != self.visible_inline_terminal {
                 self.focus_inline_terminal(window, cx);
@@ -696,7 +765,10 @@ impl Workbench {
             }
         };
         let expanded = panel.expanded;
-        let show_composer = panel.show_composer;
+        // A finished terminal no longer replaces the composer, so there is nothing to toggle.
+        let finished = panel.finished(cx);
+        let show_composer = panel.show_composer && !finished;
+        let bounds = self.inline_terminal_bounds.clone();
         let compose_thread = thread.clone();
         let expand_thread = thread.clone();
         let close = cx.listener(move |view, _, _, cx| {
@@ -734,6 +806,13 @@ impl Workbench {
         Some(
             col()
                 .id("inline-command-terminal")
+                .key_context(INLINE_TERMINAL)
+                .relative()
+                .child(
+                    canvas(move |area, _, _| bounds.set(Some(area)), |_, _, _, _| {})
+                        .absolute()
+                        .inset_0(),
+                )
                 .mx_3()
                 .mb_2()
                 .flex_shrink_0()

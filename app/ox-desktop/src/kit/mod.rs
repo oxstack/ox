@@ -1,4 +1,5 @@
 //! Shared keyboard-accessible controls for the workspace and preferences.
+pub(crate) mod file_drop;
 #[path = "../../../common/home_scene.rs"]
 pub(crate) mod home_scene;
 use crate::appearance::{AccentColor, Palette, Step, mix};

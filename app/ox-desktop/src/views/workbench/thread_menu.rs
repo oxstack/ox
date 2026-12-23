@@ -52,6 +52,64 @@ impl Workbench {
         self.thread_edit = None;
         self.action(cx, action);
     }
+    /// Close an open rename, archive or end row without applying it.
+    fn cancel_thread_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let composing = match &self.thread_edit {
+            Some(ThreadEdit::Name(_, input)) => input.update(cx, |input, cx| {
+                input.focus_handle(cx).is_focused(window)
+                    && input.marked_text_range(window, cx).is_some()
+            }),
+            Some(_) => false,
+            None => return false,
+        };
+        if composing {
+            return false;
+        }
+        self.thread_edit = None;
+        self.focus_editor_for = Some(
+            self.store
+                .as_ref()
+                .and_then(|store| store.selected())
+                .map(str::to_owned),
+        );
+        cx.notify();
+        true
+    }
+
+    /// Escape closes one thing at a time: an Effort or Speed list, a thread edit, the file
+    /// preview, then the review pane. The model picker has its own Escape.
+    pub(in crate::views) fn dismiss_top(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Some(picker) = &self.model_picker {
+            if !picker.is_tuning() {
+                return false;
+            }
+            self.model_picker = None;
+            cx.notify();
+            return true;
+        }
+        if self.cancel_thread_edit(window, cx) || self.close_attachment_preview(cx) {
+            return true;
+        }
+        if self.file_preview.is_some() {
+            self.close_file_preview(cx);
+            return true;
+        }
+        // A request hides the pane and leaves it open for later.
+        let shown = self
+            .store
+            .as_ref()
+            .is_some_and(|store| store.asks().is_empty());
+        if self.review.open && shown {
+            self.toggle_review(window, cx);
+            return true;
+        }
+        false
+    }
+
     pub(crate) fn request_archive(&mut self, id: String, cx: &mut Context<Self>) {
         if self.store.as_ref().is_some_and(|store| {
             store.can_manage_thread(&id)
@@ -125,9 +183,8 @@ impl Workbench {
                         "cancel-thread-edit",
                         "Cancel",
                         true,
-                        cx.listener(|s, _, _, cx| {
-                            s.thread_edit = None;
-                            cx.notify();
+                        cx.listener(|s, _, window, cx| {
+                            s.cancel_thread_edit(window, cx);
                         }),
                     ))
                     .into_any_element(),
