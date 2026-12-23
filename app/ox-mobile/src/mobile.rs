@@ -511,6 +511,9 @@ pub(crate) struct Mobile {
     mention_task: Option<Task<()>>,
     #[cfg(target_os = "android")]
     android_mention_query: Option<(Option<String>, String)>,
+    /// The keyboard was still composing a word when the draft was last kept.
+    #[cfg(target_os = "android")]
+    android_composing: bool,
     provider_keys: Option<Entity<ProviderKeys>>,
     web_search: Option<Entity<crate::web_search::screen::WebSearch>>,
     web_search_enabled: Option<bool>,
@@ -925,7 +928,8 @@ impl Mobile {
                 }
             }),
             #[cfg(target_os = "android")]
-            cx.observe_in(&composer, window, |this, input, _, cx| {
+            cx.observe_in(&composer, window, |this, input, window, cx| {
+                this.keep_composing_text(&input, window, cx);
                 this.observe_android_mention(&input, cx);
             }),
         ];
@@ -1088,6 +1092,8 @@ impl Mobile {
             mention_task: None,
             #[cfg(target_os = "android")]
             android_mention_query: None,
+            #[cfg(target_os = "android")]
+            android_composing: false,
             provider_keys: None,
             web_search: None,
             web_search_enabled: None,
@@ -5237,6 +5243,38 @@ impl Mobile {
             .into_iter()
             .map(SuggestionRow::File)
             .collect()
+    }
+
+    /// Keep the word an Android keyboard is composing in the draft. The editor
+    /// reports a change only once the word is accepted. Until then Send would
+    /// stay off, and the next event of a running turn would restore the older
+    /// draft over the word.
+    #[cfg(target_os = "android")]
+    fn keep_composing_text(
+        &mut self,
+        input: &Entity<TextareaState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let composing = input.update(cx, |state, cx| {
+            state.marked_text_range(window, cx).is_some()
+        });
+        let owner = self.owner().map(str::to_owned);
+        // The box holds another conversation's text until the refresh that
+        // follows a switch.
+        if !(composing || self.android_composing) || owner != self.list_owner {
+            return;
+        }
+        // A cancelled word is reported by this notification alone.
+        self.android_composing = composing;
+        let value = input.read(cx).value().to_string();
+        if let Some(store) = self.store_mut()
+            && store.draft(owner.as_deref()) != value
+        {
+            store.edit(owner.as_deref(), value);
+            self.schedule_draft_save(window, cx);
+            cx.notify();
+        }
     }
 
     #[cfg(target_os = "android")]
@@ -13375,6 +13413,9 @@ impl Mobile {
                                         // The editor pastes text and ignores an image.
                                         if app.paste_image(cx) {
                                             cx.stop_propagation();
+                                            // Only a paste the editor handles closes its menu.
+                                            app.composer
+                                                .update(cx, |input, cx| input.close_edit_menu(cx));
                                         }
                                     },
                                 ))
