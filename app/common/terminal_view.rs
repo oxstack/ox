@@ -236,41 +236,84 @@ impl Row {
             run_shapes: RefCell::new(HashMap::new()),
         }
     }
-    #[cfg(any(target_os = "ios", target_os = "android"))]
-    fn word_at(&self, position: Position) -> Selection {
-        let index = self
-            .cells
-            .partition_point(|cell| cell.columns.end <= position.column);
-        let Some(cell) = self.cells.get(index) else {
-            return Selection(position, position);
-        };
-        let is_word = |cell: &Cell| {
-            self.text[cell.bytes.clone()]
-                .chars()
-                .any(|character| !character.is_whitespace())
-        };
-        if !is_word(cell) {
-            return Selection(position, position);
-        }
-        let first = self.cells[..index]
-            .iter()
-            .rposition(|cell| !is_word(cell))
-            .map_or(0, |i| i + 1);
-        let last = self.cells[index + 1..]
-            .iter()
-            .position(|cell| !is_word(cell))
-            .map_or(self.cells.len() - 1, |i| index + i);
-        Selection(
-            Position {
-                column: self.cells[first].columns.start,
-                ..position
-            },
-            Position {
-                column: self.cells[last].columns.end - 1,
-                ..position
-            },
-        )
+}
+
+/// The run of non-blank cells around `position`. A soft-wrapped word continues
+/// on the next row, which is common for paths and URLs at phone widths.
+fn word_at(rows: &[Rc<Row>], position: Position) -> Selection {
+    let blank = |row: &Row, cell: &Cell| row.text[cell.bytes.clone()].trim().is_empty();
+    // A wrap spacer has no text and stands between the halves of a wrapped word.
+    let ends_word = |row: &Row, cell: &Cell| blank(row, cell) && !cell.bytes.is_empty();
+    let row = &rows[position.row];
+    let index = row
+        .cells
+        .partition_point(|cell| cell.columns.end <= position.column);
+    if row.cells.get(index).is_none_or(|cell| blank(row, cell)) {
+        return Selection(position, position);
     }
+    let mut start = (position.row, index);
+    loop {
+        let (y, x) = start;
+        let previous = if x > 0 {
+            (y, x - 1)
+        } else if y > 0 && rows[y - 1].wrapped && !rows[y - 1].cells.is_empty() {
+            (y - 1, rows[y - 1].cells.len() - 1)
+        } else {
+            break;
+        };
+        if ends_word(&rows[previous.0], &rows[previous.0].cells[previous.1]) {
+            break;
+        }
+        start = previous;
+    }
+    let mut end = (position.row, index);
+    loop {
+        let (y, x) = end;
+        let next = if x + 1 < rows[y].cells.len() {
+            (y, x + 1)
+        } else if rows[y].wrapped && rows.get(y + 1).is_some_and(|row| !row.cells.is_empty()) {
+            (y + 1, 0)
+        } else {
+            break;
+        };
+        if ends_word(&rows[next.0], &rows[next.0].cells[next.1]) {
+            break;
+        }
+        end = next;
+    }
+    Selection(
+        Position {
+            row: start.0,
+            column: rows[start.0].cells[start.1].columns.start,
+        },
+        Position {
+            row: end.0,
+            column: rows[end.0].cells[end.1].columns.end - 1,
+        },
+    )
+}
+
+/// Every cell of the line at `position`, over its soft wraps.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+fn line_at(rows: &[Rc<Row>], position: Position) -> Selection {
+    let mut first = position.row;
+    while first > 0 && rows[first - 1].wrapped {
+        first -= 1;
+    }
+    let mut last = position.row;
+    while rows[last].wrapped && last + 1 < rows.len() {
+        last += 1;
+    }
+    Selection(
+        Position {
+            row: first,
+            column: 0,
+        },
+        Position {
+            row: last,
+            column: rows[last].col_count.saturating_sub(1),
+        },
+    )
 }
 
 #[derive(Default)]
@@ -1341,6 +1384,7 @@ fn register_selection(
         let motion = pointer.clone();
         let up = pointer;
         let start = gesture.clone();
+        let text = rows.to_vec();
         let repaint = notify.clone();
         let down_hitbox = hitbox.clone();
         let motion_hitbox = hitbox.clone();
@@ -1371,9 +1415,16 @@ fn register_selection(
                 return;
             }
             let mut gesture = start.borrow_mut();
-            gesture.anchor = Some(Selection(target, target));
-            gesture.selection = None;
-            gesture.suppress_link = false;
+            // A double click takes the word and a triple click the line. A drag from
+            // either extends it.
+            let unit = match event.click_count {
+                2 => Some(word_at(&text, target)),
+                3 => Some(line_at(&text, target)),
+                _ => None,
+            };
+            gesture.anchor = Some(unit.unwrap_or(Selection(target, target)));
+            gesture.selection = unit;
+            gesture.suppress_link = unit.is_some();
             repaint(cx);
         });
         let drag = gesture.clone();
@@ -1399,10 +1450,14 @@ fn register_selection(
                 return;
             }
             let mut gesture = drag.borrow_mut();
-            if let Some(Selection(anchor, _)) = gesture.anchor {
+            if let Some(Selection(first, last)) = gesture.anchor {
                 let target = position(event.position);
-                if target != anchor || gesture.selection.is_some() {
-                    gesture.selection = Some(Selection(anchor, target));
+                if target != first || gesture.selection.is_some() {
+                    gesture.selection = Some(if target < first {
+                        Selection(target, last)
+                    } else {
+                        Selection(first, last.max(target))
+                    });
                     gesture.suppress_link = true;
                     notify(cx);
                 }
@@ -1451,8 +1506,7 @@ fn register_selection(
             let target = position(event.position);
             match event.phase {
                 TouchPhase::Started if hitbox.is_hovered_at(event.position, window) => {
-                    let row = &rows[target.row];
-                    let word = row.word_at(target);
+                    let word = word_at(&rows, target);
                     gesture.anchor = Some(word);
                     gesture.selection = Some(word);
                     window.prevent_default();
@@ -1688,5 +1742,25 @@ mod tests {
             )),
             "A \n\nB C"
         );
+    }
+
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[test]
+    fn double_and_triple_clicks_take_the_word_and_the_wrapped_line() {
+        let grid: Grid = serde_json::from_str(
+            r#"{"size":[3,4],"cursor":null,"rows":[
+                {"w":true,"cells":[{"t":"$"},{},{"t":"/"},{"t":"a"}]},
+                {"cells":[{"t":"b"},{},{"t":"c"},{}]},
+                {"cells":[{"t":"d"},{},{},{}]}
+            ]}"#,
+        )
+        .unwrap();
+        let rows = prepare(&grid).rows;
+        let at = |row, column| Position { row, column };
+        let text = |selection| grid.selected_text(selection);
+        assert_eq!(text(word_at(&rows, at(0, 3))), "/ab");
+        assert_eq!(text(word_at(&rows, at(1, 2))), "c");
+        assert_eq!(text(line_at(&rows, at(1, 0))), "$ /ab c");
+        assert_eq!(text(line_at(&rows, at(2, 3))), "d");
     }
 }

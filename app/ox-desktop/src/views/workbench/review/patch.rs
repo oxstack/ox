@@ -183,6 +183,37 @@ pub(super) fn page(patches: &[&FileChange], mut at: Cursor) -> Page {
     Page { lines, next: None }
 }
 
+/// The first `count` pages as one. Every page keeps its own bound, so opening a generated file
+/// stays cheap until the reader asks for more of it.
+pub(super) fn pages(patches: &[&FileChange], count: usize) -> Page {
+    let mut shown = page(patches, Cursor::default());
+    for _ in 1..count {
+        let Some(next) = shown.next.take() else { break };
+        let more = page(patches, next);
+        shown.lines.extend(more.lines);
+        shown.next = more.next;
+    }
+    shown
+}
+
+/// Where the newest patch first changes the file, as a line of the file it left behind.
+pub(super) fn first_changed_line(patches: &[&FileChange]) -> Option<usize> {
+    patches.iter().rev().find_map(|patch| {
+        let mut hunk = None;
+        for line in patch.diff.lines() {
+            if line.starts_with("@@") {
+                hunk = Hunk::parse(line, 0);
+            } else if let (Some(hunk), Some(&prefix)) = (&mut hunk, line.as_bytes().first()) {
+                if matches!(prefix, b'+' | b'-') {
+                    return Some(hunk.after.next.max(1));
+                }
+                hunk.numbers(prefix);
+            }
+        }
+        None
+    })
+}
+
 /// The anchors belong to one displayed patch revision. The original text stays shareable
 /// with the transcript until the user adds or discards the selection.
 pub(super) struct Selection {
@@ -381,6 +412,43 @@ mod tests {
         let replacement = file("@@ -0,0 +1 @@\n+short\n");
         let reset = page(&[&replacement], next);
         assert_eq!(reset.lines[1].location.as_ref().unwrap().label(), "+1");
+    }
+
+    #[test]
+    fn more_lines_extend_the_page_and_a_selection_across_them() {
+        let patch = file(&format!(
+            "@@ -1,200 +1,200 @@\n{}",
+            " context\n".repeat(200)
+        ));
+        let patches = [&patch];
+        let (one, two) = (pages(&patches, 1), pages(&patches, 2));
+        assert_eq!((one.lines.len(), two.lines.len()), (64, 128));
+        let all = pages(&patches, 9);
+        assert_eq!(all.lines.len(), 201);
+        assert!(all.next.is_none());
+        let select = |previous, index: usize| {
+            let location = two.lines[index].location.as_ref().unwrap();
+            Selection::select(
+                previous,
+                location.source(&patches).clone(),
+                location.clone(),
+            )
+        };
+        let selection = select(Some(select(None, 60)), 70);
+        assert_eq!(
+            selection.excerpt(&patches, &two.lines).unwrap().label,
+            "before lines 60–70, after lines 60–70"
+        );
+    }
+
+    #[test]
+    fn a_file_opens_at_the_newest_change() {
+        let first = file("@@ -1 +1 @@\n-a\n+b\n");
+        let edited = file("--- a/f\n+++ b/f\n@@ -6,3 +10,3 @@\n keep\n-old\n+new\n tail\n");
+        assert_eq!(first_changed_line(&[&first, &edited]), Some(11));
+        let deleted = file("@@ -1,2 +0,0 @@\n-a\n-b\n");
+        assert_eq!(first_changed_line(&[&deleted]), Some(1));
+        assert_eq!(first_changed_line(&[&file("Binary files differ")]), None);
     }
 
     #[test]

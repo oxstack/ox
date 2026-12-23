@@ -17,6 +17,8 @@ gpui_platform.workspace = true
 ox-desk-core = { path = "../ox-desk-core" }
 ox-memory = { path = "../ox-memory" }
 gpui-component.workspace = true
+# Selectable plain text, which gpui-component does not re-export. Already in the tree through it.
+gpui-base = "=0.10.0"
 # The default icon bundle gpui-component draws (lucide subset); no new crate in the tree.
 gpui-kit-assets = "=0.10.0"
 flume = { version = "0.12", default-features = false, features = ["async"] }
