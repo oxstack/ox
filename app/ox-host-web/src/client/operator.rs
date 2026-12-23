@@ -137,7 +137,7 @@ impl Operator {
         if !input.fits_frame() {
             return Err(refused("Terminal input exceeds the operator frame size."));
         }
-        self.input.try_send(input).map_err(queue_error)
+        self.send([input])
     }
 
     pub fn close(&self) -> io::Result<()> {
@@ -150,10 +150,38 @@ impl Operator {
     }
 
     pub fn paste(&self, text: &str) -> io::Result<()> {
-        self.gate.lock().unwrap().started()?;
-        self.input
-            .try_send(Input::Paste { text: text.into() })
-            .map_err(queue_error)
+        self.send([Input::Paste { text: text.into() }])
+    }
+
+    /// Paste text and press Enter after it. A queue without room for both takes
+    /// neither, so the caller can send the same text again.
+    pub fn paste_and_enter(&self, text: &str) -> io::Result<()> {
+        self.send([
+            Input::Paste { text: text.into() },
+            Input::Key {
+                event: TerminalKey {
+                    name: "enter".into(),
+                    ..Default::default()
+                },
+            },
+        ])
+    }
+
+    /// Queue every frame or none. The gate stays locked, so no other input can
+    /// take the room or land between them.
+    fn send<const N: usize>(&self, frames: [Input; N]) -> io::Result<()> {
+        let gate = self.gate.lock().unwrap();
+        gate.started()?;
+        if let Some(capacity) = self.input.capacity()
+            && !self.input.is_disconnected()
+            && capacity.saturating_sub(self.input.len()) < N
+        {
+            return Err(queue_full());
+        }
+        for frame in frames {
+            self.input.try_send(frame).map_err(queue_error)?;
+        }
+        Ok(())
     }
 
     pub fn key(&self, event: TerminalKey) -> io::Result<()> {
@@ -163,9 +191,7 @@ impl Operator {
                 "Terminal keystroke exceeds the operator frame size.",
             ));
         }
-        self.input
-            .try_send(Input::Key { event })
-            .map_err(queue_error)
+        self.send([Input::Key { event }])
     }
 
     fn send_keys(&self, text: &str) -> io::Result<()> {
@@ -187,7 +213,7 @@ impl Operator {
                 "Terminal input needs more than the {MAX_FRAME_BYTES}-byte operator frame."
             )));
         }
-        self.input.try_send(frame).map_err(queue_error)
+        self.send([frame])
     }
 
     /// Give the running process its viewport. The host closes the socket on a
@@ -199,9 +225,7 @@ impl Operator {
                 "Terminal size must be {MIN_ROWS}–{MAX_ROWS} rows by {MIN_COLS}–{MAX_COLS} columns, not {rows} by {cols}."
             )));
         }
-        self.input
-            .try_send(Input::Resize { rows, cols })
-            .map_err(queue_error)
+        self.send([Input::Resize { rows, cols }])
     }
 
     /// Move the host's viewport through its scrollback, in terminal rows.
@@ -210,9 +234,7 @@ impl Operator {
         if !scroll_allowed(rows) {
             return Err(refused("Invalid terminal scroll distance."));
         }
-        self.input
-            .try_send(Input::Scroll { rows })
-            .map_err(queue_error)
+        self.send([Input::Scroll { rows }])
     }
 }
 
@@ -263,12 +285,16 @@ fn refused(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
 }
 
+fn queue_full() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::WouldBlock,
+        "The terminal input queue is full.",
+    )
+}
+
 fn queue_error(error: flume::TrySendError<Input>) -> io::Error {
     match error {
-        flume::TrySendError::Full(_) => io::Error::new(
-            io::ErrorKind::WouldBlock,
-            "The terminal input queue is full.",
-        ),
+        flume::TrySendError::Full(_) => queue_full(),
         flume::TrySendError::Disconnected(_) => {
             io::Error::new(io::ErrorKind::BrokenPipe, "This terminal has ended.")
         }
@@ -350,6 +376,28 @@ mod tests {
         assert!(operator.run().is_err());
         operator.keys("é").unwrap();
         assert!(matches!(frames.try_recv(), Ok(Input::Keys { text }) if text == "é"));
+    }
+
+    #[test]
+    fn a_paste_and_its_enter_are_queued_together_or_not_at_all() {
+        let (operator, host, frames) = fixture();
+        running(&operator, &host, &frames);
+        for _ in 0..63 {
+            operator.keys("x").unwrap();
+        }
+        // One place is left: the text alone would sit at the prompt unsent.
+        let error = operator.paste_and_enter("cargo test").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(frames.len(), 63);
+
+        frames.try_recv().unwrap();
+        operator.paste_and_enter("cargo test").unwrap();
+        let sent = frames.drain().skip(62).collect::<Vec<_>>();
+        assert!(matches!(
+            sent.as_slice(),
+            [Input::Paste { text }, Input::Key { event }]
+                if text == "cargo test" && event.name == "enter"
+        ));
     }
 
     #[test]

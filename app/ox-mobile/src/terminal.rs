@@ -1339,24 +1339,20 @@ impl Terminal {
     }
 
     fn send_paste(&mut self, text: &str, from: PasteFrom) -> bool {
-        if !self.type_input(Input::Paste { text: text.into() }) {
-            return false;
+        let paste = Input::Paste { text: text.into() };
+        let sent = if matches!(from, PasteFrom::Draft { enter: true }) {
+            // Enter follows a draft as its own key, and a held Control or Alt
+            // still waits for the next key the user presses.
+            self.follow_typing(&paste);
+            self.follow_typing(&Input::Keys { text: "\r".into() });
+            self.send_typed(|operator| operator.paste_and_enter(text))
+        } else {
+            self.type_input(paste)
+        };
+        if sent && matches!(from, PasteFrom::Review) {
+            self.copied_command = None;
         }
-        match from {
-            PasteFrom::Elsewhere | PasteFrom::Draft { enter: false } => {}
-            PasteFrom::Review => self.copied_command = None,
-            PasteFrom::Draft { enter: true } => {
-                // Enter follows the text as its own key, and a held Control or
-                // Alt still waits for the next key the user presses.
-                self.type_input(Input::Key {
-                    event: TerminalKey {
-                        name: "enter".into(),
-                        ..Default::default()
-                    },
-                });
-            }
-        }
-        true
+        sent
     }
 
     /// Send the compose line: paste its text and, unless the user wants to go
@@ -2033,13 +2029,17 @@ impl Terminal {
     /// and a selection made before it no longer matters.
     fn type_input(&mut self, input: Input) -> bool {
         self.follow_typing(&input);
-        self.spelling_actions = None;
-        let sent = self.send_input(|operator| match input {
+        self.send_typed(|operator| match input {
             Input::Keys { text } => operator.keys(&text),
             Input::Key { event } => operator.key(event),
             Input::Paste { text } => operator.paste(&text),
             input => operator.operate(input),
-        });
+        })
+    }
+
+    fn send_typed(&mut self, send: impl FnOnce(&Operator) -> io::Result<()>) -> bool {
+        self.spelling_actions = None;
+        let sent = self.send_input(send);
         if sent {
             self.display.clear_selection();
             self.scrollback.reset();
@@ -3247,15 +3247,13 @@ impl Terminal {
                         terminal.key(event, window, cx);
                     }
                 }))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(crate::keyboard_on_tap(Textarea::new(&state), focus)),
-                )
+                .child(div().flex_1().min_w_0().child(crate::keyboard_on_tap(
+                    Textarea::new(&state).min_h(px(arcade::PRIMARY_HEIGHT)),
+                    focus,
+                )))
                 .child(
                     arcade::primary_keycap(button("terminal-compose-send", "Send"), palette)
-                        .min_h(px(48.))
+                        .min_h(px(arcade::PRIMARY_HEIGHT))
                         .disabled(empty || self.pending_paste.is_some())
                         .accessibility_label("Send to the terminal and press Enter")
                         .on_click(cx.listener(|terminal, _, window, cx| {
