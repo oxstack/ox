@@ -44,7 +44,7 @@ extern void ox_ios_haptic(uint8_t kind);
     AVCaptureDevice *device = [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeVideo];
     if (device == nil) {
         [self failWithResult:OXQRCodeScanResultUnavailable
-                     message:@"This device has no camera available. Paste the pairing link instead."];
+                     message:@"This device has no camera available. Paste the invitation link instead."];
         return;
     }
 
@@ -52,7 +52,7 @@ extern void ox_ios_haptic(uint8_t kind);
     AVCaptureDeviceInput *input = [AVCaptureDeviceInput deviceInputWithDevice:device error:&error];
     if (input == nil || ![_session canAddInput:input]) {
         [self failWithResult:OXQRCodeScanResultFailed
-                     message:@"The camera could not start. Paste the pairing link instead."];
+                     message:@"The camera could not start. Paste the invitation link instead."];
         return;
     }
     [_session addInput:input];
@@ -60,13 +60,13 @@ extern void ox_ios_haptic(uint8_t kind);
     _output = [[AVCaptureMetadataOutput alloc] init];
     if (![_session canAddOutput:_output]) {
         [self failWithResult:OXQRCodeScanResultFailed
-                     message:@"The camera could not start. Paste the pairing link instead."];
+                     message:@"The camera could not start. Paste the invitation link instead."];
         return;
     }
     [_session addOutput:_output];
     if (![_output.availableMetadataObjectTypes containsObject:AVMetadataObjectTypeQRCode]) {
         [self failWithResult:OXQRCodeScanResultUnavailable
-                     message:@"This camera cannot scan QR codes. Paste the pairing link instead."];
+                     message:@"This camera cannot scan QR codes. Paste the invitation link instead."];
         return;
     }
     _output.metadataObjectTypes = @[ AVMetadataObjectTypeQRCode ];

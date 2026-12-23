@@ -10,7 +10,7 @@ use crate::{
 };
 use gpui::{
     AnyElement, AppContext as _, Context, Entity, Focusable as _, IntoElement, ParentElement as _,
-    Styled as _, Subscription, Task, Window, div, prelude::FluentBuilder as _, rgb,
+    Styled as _, Subscription, Task, Window, div, prelude::FluentBuilder as _, px, rgb,
 };
 use gpui_component::{
     Disableable as _, Selectable as _,
@@ -292,7 +292,9 @@ impl Mobile {
                                     .child("Custom push relay origin (HTTPS)"),
                             )
                             .child(keyboard_on_tap(
-                                Input::new(&state.origin_input).disabled(busy),
+                                Input::new(&state.origin_input)
+                                    .min_h(px(arcade::TOUCH_TARGET))
+                                    .disabled(busy),
                                 focus,
                             ))
                             .child(

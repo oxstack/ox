@@ -364,7 +364,7 @@ impl Catalog {
         self.approval_count
     }
 
-    /// How many rows this catalog's own "Needs approval" filter would draw
+    /// How many rows this catalog's own "Needs you" filter would draw
     /// right now. Home's shortcut is shown only while this is non-zero, so a
     /// loading, disconnected, archived or no-longer-listed row never leaves a
     /// stale shortcut behind.
@@ -526,9 +526,9 @@ impl Catalog {
         matches!(self.state, State::UpdateHost)
     }
 
-    /// Projects whose draft waits for an approval, while the list is ready.
+    /// Projects whose draft waits for an approval, while the list is shown.
     pub(crate) fn draft_waiting_count(&self) -> usize {
-        if self.is_ready() {
+        if self.state.shows_rows() {
             self.live.draft_waiting.len()
         } else {
             0
@@ -685,7 +685,7 @@ impl Catalog {
         }
     }
 
-    /// Home's "N conversations need you": show the existing Needs approval
+    /// Home's "N conversations need you": show the existing Needs you
     /// filter on this list. Only the old search is cleared; the sort and the
     /// running watch stay exactly as they were.
     pub(crate) fn show_needs_approval(&mut self, window: &mut Window, cx: &mut Context<Mobile>) {
@@ -869,14 +869,16 @@ impl Catalog {
                     )
                 })
                 .collect();
-            let (display_rows, counts) = if self.state.shows_rows() {
-                self.rows(projects, history)
-            } else {
+            // A host that is away still has its history; one that refused this
+            // phone shows nothing of what it said before.
+            let (display_rows, counts) = if self.refused() {
                 (Vec::new(), TreeCounts::default())
+            } else {
+                self.rows(projects, history)
             };
             self.display_rows = display_rows;
             self.counts = counts;
-            self.has_sessions = self.has_sessions();
+            self.has_sessions = self.has_sessions() || !history.is_empty();
             if let Some(split) = counts.first_unattached
                 && !self.detached_open()
             {
@@ -901,7 +903,7 @@ impl Catalog {
             let app = entity.read(cx);
             let catalog = &app.catalog;
             if index == 0 {
-                catalog.header(&entity, window, cx)
+                catalog.header(app, &entity, window, cx)
             } else {
                 let mut row_index = index - 1;
                 if let Some(split) = catalog.counts.first_unattached {
@@ -916,7 +918,7 @@ impl Catalog {
                     Some(node) => catalog
                         .session_row(index, node, &entity, window, cx)
                         .into_any_element(),
-                    None => catalog.footer(&entity, window, cx),
+                    None => catalog.footer(cx),
                 }
             }
         })
@@ -954,6 +956,18 @@ impl Catalog {
                 })),
         )
         .into_any_element()
+    }
+
+    pub(crate) fn set_search(
+        &mut self,
+        query: gpui::SharedString,
+        window: &mut Window,
+        cx: &mut Context<Mobile>,
+    ) {
+        self.query = query.clone();
+        self.search
+            .update(cx, |input, cx| input.set_value(query, window, cx));
+        self.reset_query();
     }
 
     #[cfg(all(target_os = "ios", target_abi = "sim"))]
@@ -1004,7 +1018,13 @@ impl Catalog {
             })
     }
 
-    fn header(&self, entity: &Entity<Mobile>, window: &Window, cx: &App) -> gpui::AnyElement {
+    fn header(
+        &self,
+        app: &Mobile,
+        entity: &Entity<Mobile>,
+        window: &Window,
+        cx: &App,
+    ) -> gpui::AnyElement {
         let palette = Palette::get(cx);
         let mut view = column().pb_2();
         if !self.pinned_projects.is_empty() {
@@ -1048,6 +1068,17 @@ impl Catalog {
                 .child(strip);
         }
         view = view.child(self.search_bar(entity, window, cx));
+        let retry = || {
+            button("catalog-retry", "Retry")
+                .disabled(self.pending.is_some())
+                .on_click(
+                    window.listener_for(entity, |app, _, window, cx| app.retry_catalog(window, cx)),
+                )
+        };
+        // Only All lists history, so only All can miss some of it.
+        let history = (self.filter == Filter::All)
+            .then(|| app.history_notice(entity, window, cx))
+            .flatten();
         match &self.state {
             State::Loading => {
                 return view
@@ -1055,19 +1086,21 @@ impl Catalog {
                         palette,
                         Tone::Accent,
                         "LOADING",
-                        "Loading active sessions…",
+                        "Loading sessions…",
                         cx,
                     ))
                     .into_any_element();
             }
             State::UpdateHost => {
-                view = view.child(arcade::banner(
-                    palette,
-                    Tone::Warning,
-                    "HOST UPDATE",
-                    "Update OX on the host to list active sessions across projects.",
-                    cx,
-                ));
+                view = view
+                    .child(arcade::banner(
+                        palette,
+                        Tone::Warning,
+                        "HOST UPDATE",
+                        "Update OX on the host to list running sessions across projects.",
+                        cx,
+                    ))
+                    .child(retry());
             }
             State::Refused => {
                 view = view.child(entity.read(cx).refused_card(entity, true, window, cx));
@@ -1084,7 +1117,7 @@ impl Catalog {
                         palette,
                         Tone::Muted,
                         "OFFLINE",
-                        format!("Active sessions are not updating. {next} {message}"),
+                        format!("Sessions are not updating. {next} {message}"),
                         "dismiss-catalog-disconnected",
                         window.listener_for(entity, move |app, _, _, cx| {
                             app.catalog.dismissed_disconnect = Some(dismissed.clone());
@@ -1093,6 +1126,7 @@ impl Catalog {
                         cx,
                     ));
                 }
+                view = view.child(retry());
             }
             State::Ready | State::Reconnecting => {
                 if !self.is_ready() {
@@ -1130,31 +1164,38 @@ impl Catalog {
                     let scope = scope.clone();
                     let title = format!("{} · {}", scope.project.display(), scope.route.label());
                     arcade::tappable_card(("draft-approval", index), palette, false)
-                        .child(arcade::status_pill(
-                            palette,
-                            Tone::Warning,
-                            "NEEDS APPROVAL",
-                            cx,
-                        ))
+                        .child(arcade::status_pill(palette, Tone::Warning, "NEEDS YOU", cx))
                         .child(div().text_sm().text_color(rgb(palette.fg)).child(title))
                         .on_click(window.listener_for(entity, move |app, _, window, cx| {
                             app.open_catalog_draft_approval(scope.clone(), window, cx);
                         }))
                 }));
-                if self.counts.first_unattached.is_none() && rows.is_empty() && no_drafts {
+                let unread = self.filter == Filter::All && !app.history_complete();
+                let empty = self.counts.first_unattached.is_none() && rows.is_empty() && no_drafts;
+                if empty && unread && history.is_some() {
+                    // The notice below says why nothing is listed yet.
+                } else if empty {
                     let searching = !self.query.trim().is_empty();
                     let filtered = self.filter != Filter::All || searching;
                     view = view.child(
                         arcade::card(palette)
                             .items_center()
                             .py(px(16.))
-                            .when(!filtered, |card| card.child(arcade::ox(palette, 0, 2.)))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(rgb(palette.muted))
-                                    .child(catalog_rows::empty_message(self.filter, searching)),
-                            )
+                            .when(!filtered && !unread, |card| {
+                                card.child(arcade::ox(palette, 0, 2.))
+                            })
+                            .child(div().text_sm().text_color(rgb(palette.muted)).child(
+                                catalog_rows::empty_message(self.filter, searching, !unread),
+                            ))
+                            .when(unread, |card| {
+                                card.child(button("catalog-load-history", "Retry").on_click(
+                                    window.listener_for(entity, |app, _, window, cx| {
+                                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                        app.load_history(window, cx);
+                                        cx.notify();
+                                    }),
+                                ))
+                            })
                             .when(filtered, |card| {
                                 card.child(
                                     button("catalog-reset-filters", "Reset filters").on_click(
@@ -1174,7 +1215,7 @@ impl Catalog {
                 } else {
                     let heading = match self.filter {
                         Filter::NeedsApproval => {
-                            format!("NEEDS APPROVAL · {}", self.counts.matched)
+                            format!("NEEDS YOU · {}", self.counts.matched)
                         }
                         Filter::Running => format!("RUNNING · {}", self.counts.matched),
                         Filter::All if self.counts.workers > 0 => {
@@ -1189,17 +1230,17 @@ impl Catalog {
                                 "WORKERS"
                             };
                             format!(
-                                "ACTIVE · {} {lead_noun} · {} {worker_noun}",
+                                "SESSIONS · {} {lead_noun} · {} {worker_noun}",
                                 self.counts.leads, self.counts.workers
                             )
                         }
-                        Filter::All => format!("ACTIVE SESSIONS · {}", rows.len()),
+                        Filter::All => format!("SESSIONS · {}", rows.len()),
                     };
                     view = view.child(arcade::section_rule(palette, heading, cx));
                 }
             }
         }
-        view.into_any_element()
+        view.children(history).into_any_element()
     }
 
     fn session_row(
@@ -1351,6 +1392,9 @@ impl Catalog {
                                                     cx,
                                                 ))
                                             })
+                                            .when(!waiting && !live, |item| {
+                                                item.children(row_age(palette, row.updated_at, cx))
+                                            })
                                             .child(
                                                 div()
                                                     .flex_shrink_0()
@@ -1488,6 +1532,9 @@ impl Catalog {
                                         cx,
                                     ))
                                 })
+                                .when(!waiting && !live, |item| {
+                                    item.children(row_age(palette, row.updated_at, cx))
+                                })
                                 .child(
                                     div()
                                         .flex_shrink_0()
@@ -1541,7 +1588,7 @@ impl Catalog {
         )
     }
 
-    fn footer(&self, entity: &Entity<Mobile>, window: &Window, cx: &App) -> gpui::AnyElement {
+    fn footer(&self, cx: &App) -> gpui::AnyElement {
         let palette = Palette::get(cx);
         let mut view = column();
         if self.pending.is_some() {
@@ -1552,16 +1599,6 @@ impl Catalog {
                 "Opening session…",
                 cx,
             ));
-        }
-        if matches!(self.state, State::UpdateHost | State::Disconnected(_)) {
-            view =
-                view.child(
-                    arcade::primary_keycap(button("catalog-retry", "Retry"), palette)
-                        .disabled(self.pending.is_some())
-                        .on_click(window.listener_for(entity, |app, _, window, cx| {
-                            app.retry_catalog(window, cx)
-                        })),
-                );
         }
         view.into_any_element()
     }
@@ -1625,7 +1662,9 @@ impl Catalog {
         projects: &[Project],
         history: &[(Scope, SessionView)],
     ) -> (Vec<TreeRow<Row>>, TreeCounts) {
-        // Browse starts from live matches. Their parents may exist only in Discover history.
+        // All lists what Home's ACTIVITY does: live sessions, then this host's
+        // history. Running and Needs you read facts only a live row carries.
+        // A live child's parent may still exist only in the history.
         let saved = session_tree::saved_sessions(history);
         let needle = self.query.trim().to_lowercase();
         let filtering = !needle.is_empty() || self.filter != Filter::All;
@@ -1669,21 +1708,25 @@ impl Catalog {
             );
             // The filter reads the same signed status and waiting set the row
             // draws, never anything this screen inferred.
-            let matched = live && text_matches && self.filter.keeps(&session.status, waiting);
+            let matched = (live || self.filter == Filter::All)
+                && text_matches
+                && self.filter.keeps(&session.status, waiting);
             let (role, origin) = session_tree::classify_session(lineage);
             let parent = session_tree::parent_lookup(
                 scope,
                 origin.as_ref(),
                 session_tree::session_parent_id(lineage),
             );
-            let running = !waiting && session.status == "running";
+            // History can still say running after the turn finished.
+            let status = if live { &session.status } else { "idle" };
+            let running = !waiting && status == "running";
             let row = Row {
                 scope: scope.clone(),
                 id: id.clone(),
                 title: title.clone(),
                 project,
                 route,
-                status: session.status.clone(),
+                status: status.to_owned(),
                 updated_at: session.updated_at,
                 waiting,
             };
@@ -1701,7 +1744,8 @@ impl Catalog {
             }
         };
         let mut inputs = Vec::new();
-        for (scope, sessions) in &self.live.sessions {
+        let live_sessions = self.state.shows_rows().then_some(&self.live.sessions);
+        for (scope, sessions) in live_sessions.into_iter().flatten() {
             for (id, session) in sessions {
                 if self.archived_id(scope, id) {
                     continue;
@@ -1713,6 +1757,18 @@ impl Catalog {
                     });
                 inputs.push(make_row(scope, session, lineage, true));
             }
+        }
+        if self.filter == Filter::All {
+            let listed: HashSet<_> = inputs.iter().map(|input| input.key.clone()).collect();
+            inputs.extend(
+                saved
+                    .iter()
+                    .filter(|((scope, id), _)| {
+                        !self.archived_id(scope, id)
+                            && !listed.contains(&((*scope).clone(), (*id).to_owned()))
+                    })
+                    .map(|((scope, _), row)| make_row(scope, row, row, false)),
+            );
         }
         session_tree::add_anchors(
             &mut inputs,
@@ -1742,6 +1798,34 @@ pub(crate) fn status_badge(status: ProjectStatus) -> Option<(Tone, &'static str)
         ProjectStatus::NeedsApproval => Some((Tone::Warning, "NEEDS YOU")),
         ProjectStatus::Live => Some((Tone::Success, "LIVE")),
         ProjectStatus::Idle => None,
+    }
+}
+
+/// How long ago an idle row changed, where a live one shows its pill.
+pub(crate) fn row_age(palette: Palette, updated_at: i64, cx: &App) -> Option<gpui::Div> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs() as i64);
+    (updated_at > 0).then(|| {
+        div()
+            .flex_shrink_0()
+            .font_family(cx.theme().mono_font_family.clone())
+            .text_xs()
+            .text_color(rgb(palette.muted))
+            .child(crate::all_hosts::age(now - updated_at))
+    })
+}
+
+/// A row's pill, or its age while it is idle.
+pub(crate) fn status_or_age(
+    palette: Palette,
+    status: ProjectStatus,
+    updated_at: i64,
+    cx: &App,
+) -> Option<gpui::Div> {
+    match status_badge(status) {
+        Some((tone, text)) => Some(arcade::status_pill(palette, tone, text, cx)),
+        None => row_age(palette, updated_at, cx),
     }
 }
 

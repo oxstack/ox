@@ -182,7 +182,7 @@ pub(crate) fn offline_text(host: &str, seen: Option<&str>, turn_was_running: boo
 /// What it says once the host has removed this phone. Asking again cannot help.
 pub(crate) fn refused_text(host: &str) -> String {
     format!(
-        "This phone is no longer paired with {host}. Run ox host pair on the host, then scan the new code."
+        "This phone is no longer paired with {host}. Run ox host pair on the host, then scan or paste the new invitation."
     )
 }
 

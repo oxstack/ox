@@ -17,6 +17,8 @@ mod provider_keys;
 #[cfg(all(target_os = "android", feature = "android-fcm"))]
 mod android_alerts;
 #[cfg(target_os = "android")]
+mod android_back;
+#[cfg(target_os = "android")]
 mod android_device_prompt;
 #[cfg(all(target_os = "android", feature = "android-fcm"))]
 pub mod android_fcm;
@@ -28,6 +30,8 @@ mod alert_settings;
 mod approval_routing;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod ask_arrival;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod back;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod catalog;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
@@ -76,6 +80,8 @@ mod key_transfer;
 mod keyboard_dismiss;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod launch_cache;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod layout;
 mod linked_worker_open;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod live_sessions;
