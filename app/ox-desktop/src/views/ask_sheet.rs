@@ -9,7 +9,7 @@ use crate::{
 };
 use gpui::{prelude::FluentBuilder, *};
 use gpui_component::{
-    Disableable,
+    ActiveTheme as _, Disableable,
     button::{Button, ButtonVariant, ButtonVariants},
     input::{Input, InputEvent, InputState},
     scroll::ScrollableElement as _,
@@ -70,7 +70,7 @@ fn is_broad_grant(label: &str) -> bool {
 }
 
 /// A pre-formatted block of command or diff text with a fixed inset look.
-fn code_block(p: Palette, id: impl Into<ElementId>, text: String) -> Stateful<Div> {
+fn code_block(p: Palette, id: impl Into<ElementId>, text: String, cx: &App) -> Stateful<Div> {
     div()
         .id(id)
         .min_w_0()
@@ -81,7 +81,7 @@ fn code_block(p: Palette, id: impl Into<ElementId>, text: String) -> Stateful<Di
         .border_1()
         .border_color(rgb(p.line))
         .bg(rgb(p.bg))
-        .font_family("monospace")
+        .font_family(cx.theme().mono_font_family.clone())
         .text_size(p.text(Step::Ui))
         .text_color(rgb(p.fg))
         .child(text)
@@ -226,7 +226,7 @@ impl Workbench {
         };
         let raw = (!code.is_empty()).then(|| code.join("\n"));
         for (i, text) in code.into_iter().enumerate() {
-            body = body.child(code_block(p, ("ask-code", i), text));
+            body = body.child(code_block(p, ("ask-code", i), text, cx));
         }
         body = body.child(
             row()
@@ -284,7 +284,7 @@ impl Workbench {
             if index < 4 {
                 label_row = label_row.child(
                     div()
-                        .font_family("monospace")
+                        .font_family(cx.theme().mono_font_family.clone())
                         .text_size(p.text(Step::Label))
                         .px_1()
                         .border_1()
@@ -518,7 +518,10 @@ impl Workbench {
             )
             .child(heading)
             .child(
+                // Without a height of its own the area fills the card and squeezes the
+                // decisions below it.
                 div()
+                    .h_auto()
                     .min_w_0()
                     .max_h(detail_limit)
                     // The bar says that a cut-off request goes on below.
@@ -530,6 +533,7 @@ impl Workbench {
                 sheet.child(
                     div()
                         .id("request-decisions")
+                        .flex_shrink_0()
                         .max_h((height * 0.23).max(px(38.)))
                         .overflow_y_scroll()
                         .child(footer),
