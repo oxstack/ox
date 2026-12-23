@@ -165,6 +165,32 @@ fi
 printf 'OX Mobile ended PID %s with Back and relaunched as resumed PID %s with no crash.\n' \
   "$old_pid" "$new_pid"
 
+# TalkBack and UiAutomator read the same tree. Each dump connects as a client
+# and leaves again, so the second one also covers a field that was empty for the
+# previous client, and the text arrives as a hardware keyboard would send it.
+tree="$artifacts/accessibility.xml"
+exposes() {
+  timeout 30 "$adb" shell uiautomator dump /data/local/tmp/ox-tree.xml > /dev/null 2>&1 || return 1
+  timeout 10 "$adb" exec-out cat /data/local/tmp/ox-tree.xml > "$tree" || return 1
+  grep -Fq "$1" "$tree"
+}
+wait_for "the pairing form to reach accessibility clients" 60 exposes 'content-desc="Pair with host"' \
+  || diagnose "Android accessibility clients cannot see OX Mobile's controls."
+read -r field_x field_y < <(python3 - "$tree" <<'PY'
+import re, sys, xml.etree.ElementTree as ET
+field = next(node for node in ET.parse(sys.argv[1]).iter("node") if node.get("content-desc") == "Host address or link")
+left, top, right, bottom = map(int, re.findall(r"\d+", field.get("bounds")))
+print((left + right) // 2, (top + bottom) // 2)
+PY
+) || diagnose "The host field has no accessible bounds."
+timeout 20 "$adb" shell input tap "$field_x" "$field_y"
+sleep 1
+timeout 20 "$adb" shell input text ox-fixture
+wait_for "typed text to reach accessibility clients" 60 exposes 'text="ox-fixture"' \
+  || diagnose "Text typed in the host field did not reach accessibility clients."
+[[ "$(package_pid)" == "$new_pid" ]] \
+  || diagnose "OX Mobile restarted while an accessibility client read it."
+
 # Use a separate debug launch after the ordinary Back/relaunch assertions.
 timeout "$launch_timeout" "$adb" shell am start -S -W -n "$component" \
   --ez ox-terminal-grid-test true > "$artifacts/terminal-grid-launch.txt" 2>&1 \
