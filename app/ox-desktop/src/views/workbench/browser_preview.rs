@@ -853,6 +853,7 @@ impl Workbench {
         Some(
             col()
                 .id("browser-preview")
+                .key_context(crate::views::composer_keys::OWN_ESCAPE)
                 .track_focus(&preview.focus)
                 .on_key_down(cx.listener(move |s, event: &KeyDownEvent, window, cx| {
                     if event.keystroke.key == "escape" {

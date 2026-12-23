@@ -6,6 +6,8 @@ pub enum Command {
     Next,
     Previous,
     Composer,
+    /// Between the conversation's running terminal and its composer.
+    TerminalOrComposer,
     Find,
     Stop,
     Sidebar,
@@ -58,7 +60,7 @@ keys![
     ("mod-l", Command::Composer, "Focus the current composer"),
     (
         "mod-shift-l",
-        Command::Composer,
+        Command::TerminalOrComposer,
         "Switch between the conversation’s terminal and the composer"
     ),
     (

@@ -32,12 +32,17 @@ pub(super) struct ComposerKeys {
     escaped: Option<Instant>,
 }
 
+/// The key context of a surface that closes itself on Escape while it has the keyboard, so
+/// that nothing behind it closes first.
+pub(crate) const OWN_ESCAPE: &str = "OwnEscape";
+
 /// Files for an `@` word, or commands for a draft that starts with `/`.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Completion {
     /// The word being completed, as typed.
     word: String,
-    /// Whether the word already names a row in full, so Enter has nothing left to insert.
+    /// Whether the word already names a row in full, so Enter on the first row has nothing
+    /// left to insert.
     complete: bool,
     files: bool,
     rows: Vec<CompletionRow>,
@@ -67,7 +72,13 @@ impl Completion {
             "tab" => ListKey::Accept(index),
             // The highlighted file may differ from a path typed in full.
             "enter" if self.files && self.word[1..] == self.rows[index].value => ListKey::Pass,
-            "enter" if !self.files && self.complete => ListKey::Pass,
+            "enter"
+                if !self.files
+                    && self.complete
+                    && (index == 0 || self.rows[index].value == self.word.trim()) =>
+            {
+                ListKey::Pass
+            }
             "enter" => ListKey::Accept(index),
             "escape" => ListKey::Dismiss,
             _ => ListKey::Pass,
@@ -347,10 +358,12 @@ impl Workbench {
             .is_none_or(|earlier| earlier.elapsed() > ESCAPE_SETTLES)
     }
 
-    /// Whether Escape belongs to something with its own handling: a menu, or anything in the
-    /// inline terminal's card.
+    /// Whether Escape belongs to something with its own handling: a menu, anything in the
+    /// inline terminal's card, or a sheet or preview that closes itself.
     pub(super) fn escape_is_taken(&self, window: &Window) -> bool {
-        keyboard_in("PopupMenu", window) || keyboard_in(INLINE_TERMINAL, window)
+        ["PopupMenu", INLINE_TERMINAL, OWN_ESCAPE]
+            .iter()
+            .any(|context| keyboard_in(context, window))
     }
 
     /// Escape in the conversation: close what is open on top, and with nothing open stop the
@@ -492,6 +505,19 @@ mod tests {
         let complete = list("/goal", false, &["/goal", "/goal pause"]);
         assert_eq!(complete.key("enter", 0), ListKey::Pass);
         assert_eq!(complete.key("tab", 1), ListKey::Accept(1));
+        assert_eq!(complete.key("enter", 1), ListKey::Accept(1));
+    }
+
+    #[test]
+    fn enter_runs_a_bare_command_that_also_takes_a_choice() {
+        let caps = ox_desk_core::slash::Capabilities {
+            speed: true,
+            ..Default::default()
+        };
+        let rows = ox_desk_core::slash::suggestions("/speed", &caps, |_| true);
+        let rows: Vec<_> = rows.iter().map(|row| row.command.as_str()).collect();
+        assert_eq!(rows, ["/speed", "/speed default"]);
+        assert_eq!(list("/speed", false, &rows).key("enter", 0), ListKey::Pass);
     }
 
     #[test]

@@ -76,8 +76,9 @@ impl Workbench {
         true
     }
 
-    /// Escape closes one thing at a time: an Effort or Speed list, a thread edit, the file
-    /// preview, then the review pane. The model picker has its own Escape.
+    /// Escape closes one thing at a time: an Effort or Speed list, the worker or handoff
+    /// sheet, a thread edit, the file preview, then the review pane. The model picker has its
+    /// own Escape, and so does a sheet or preview that has the keyboard.
     pub(in crate::views) fn dismiss_top(
         &mut self,
         window: &mut Window,
@@ -89,6 +90,10 @@ impl Workbench {
             }
             self.model_picker = None;
             cx.notify();
+            return true;
+        }
+        if self.launch.is_some() {
+            self.close_launch(cx);
             return true;
         }
         if self.cancel_thread_edit(window, cx) || self.close_attachment_preview(cx) {

@@ -12,7 +12,10 @@ use gpui_component::{
 };
 use ox_desk_core::{
     store::Store,
-    transcript::{Entry, ItemKey, Row, Transcript, item::Item},
+    transcript::{
+        Entry, ItemKey, Row, Transcript,
+        item::{Content, Item},
+    },
 };
 use std::{
     borrow::Cow,
@@ -24,20 +27,14 @@ use std::{
 
 /// Moves the box of the tool output that Find stopped at.
 #[derive(Default)]
-pub(super) struct OutputScroll {
-    pub(super) text: ScrollHandle,
-    pub(super) diff: UniformListScrollHandle,
-}
+pub(super) struct OutputScroll(pub(super) ScrollHandle);
 
 impl OutputScroll {
     fn to_line(line: usize, height: Pixels) -> Self {
-        let scroll = Self::default();
+        let scroll = ScrollHandle::new();
         let above = line.saturating_sub(CONTEXT_LINES);
-        scroll
-            .text
-            .set_offset(point(px(0.), -height * above as f32));
-        scroll.diff.scroll_to_item(above, ScrollStrategy::Top);
-        scroll
+        scroll.set_offset(point(px(0.), -height * above as f32));
+        Self(scroll)
     }
 }
 
@@ -104,23 +101,28 @@ pub(super) fn occurrences(text: &str, query: &str) -> Vec<Range<usize>> {
         .collect()
 }
 
+/// What an entry copies as. A picture without a path has no words to copy.
 fn entry_text(entry: &Entry) -> Cow<'_, str> {
+    text_of(entry, None)
+}
+
+/// What Find looks through: also the label a picture without a path is shown with.
+fn searched_text(entry: &Entry) -> Cow<'_, str> {
+    text_of(entry, Some(super::sent::IMAGE))
+}
+
+fn message_text(content: &[Content], picture: Option<&str>) -> String {
+    let text = content
+        .iter()
+        .filter_map(|part| part.text.as_deref().or(part.path.as_deref()).or(picture))
+        .collect::<Vec<_>>()
+        .join("\n");
+    ox_desk_core::session_message::received(&text).map_or(text, |message| message.text)
+}
+
+fn text_of<'a>(entry: &'a Entry, picture: Option<&str>) -> Cow<'a, str> {
     match &entry.item {
-        Item::UserMessage { content } => {
-            let text = content
-                .iter()
-                .map(|part| {
-                    part.text
-                        .as_deref()
-                        .or(part.path.as_deref())
-                        .unwrap_or(super::sent::IMAGE)
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            ox_desk_core::session_message::received(&text)
-                .map_or(text, |message| message.text)
-                .into()
-        }
+        Item::UserMessage { content } => message_text(content, picture).into(),
         Item::Reasoning { summary } => summary.join("\n\n").into(),
         Item::Plan { text } | Item::AgentMessage { text, .. } => text.as_str().into(),
         _ => cards::full_text(entry).into(),
@@ -167,12 +169,12 @@ fn matches(
                 let lowered = match cache.entry(k.clone()) {
                     std::collections::hash_map::Entry::Occupied(mut slot) => {
                         if slot.get().0 != sig {
-                            *slot.get_mut() = (sig, entry_text(entry).to_lowercase());
+                            *slot.get_mut() = (sig, searched_text(entry).to_lowercase());
                         }
                         slot.into_mut()
                     }
                     std::collections::hash_map::Entry::Vacant(slot) => {
-                        slot.insert((sig, entry_text(entry).to_lowercase()))
+                        slot.insert((sig, searched_text(entry).to_lowercase()))
                     }
                 };
                 lowered.1.contains(query)
@@ -426,7 +428,7 @@ impl Workbench {
                     find.output = OutputScroll::to_line(line.unwrap_or(0), line_height);
                 }
                 (_, Some(entry)) => {
-                    let text = entry_text(entry);
+                    let text = searched_text(entry);
                     let folded = matches!(entry.item, Item::Reasoning { .. })
                         || super::handoff_fold(store, id, key, &text)
                             .is_some_and(|(_, request)| !request.to_lowercase().contains(query));
@@ -538,7 +540,8 @@ pub(super) fn find_bar(
 
 #[cfg(test)]
 mod tests {
-    use super::{code_blocks, nearest, occurrences};
+    use super::{code_blocks, message_text, nearest, occurrences};
+    use ox_desk_core::transcript::item::Content;
 
     #[test]
     fn matches_ignore_case_and_name_the_original_bytes() {
@@ -553,6 +556,21 @@ mod tests {
         assert_eq!(found("İİ Build İ build", "build"), ["Build", "build"]);
         assert_eq!(found("STRASSE Ünder", "ünder"), ["Ünder"]);
         assert!(found("anything", "").is_empty());
+    }
+
+    #[test]
+    fn a_picture_is_found_by_its_label_and_leaves_no_words_in_a_copy() {
+        let part = |text: Option<&str>| Content {
+            text: text.map(str::to_owned),
+            path: None,
+        };
+        let mixed = [part(Some("Compare these")), part(None)];
+        assert_eq!(message_text(&mixed, None), "Compare these");
+        assert_eq!(
+            message_text(&mixed, Some("Attached image")),
+            "Compare these\nAttached image"
+        );
+        assert_eq!(message_text(&[part(None)], None), "");
     }
 
     #[test]

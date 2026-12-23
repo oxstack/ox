@@ -783,7 +783,8 @@ fn diff_color(line: &str, p: Palette) -> Option<u32> {
     }
 }
 
-const VIRTUAL_DIFF_THRESHOLD: usize = 200;
+/// Lines past which a diff is drawn as one run of text, not a row for each line.
+const LONG_DIFF: usize = 200;
 const DETAIL_CACHE_LIMIT: usize = 16;
 
 #[derive(Clone, PartialEq, Eq)]
@@ -801,7 +802,6 @@ struct CachedDetail {
     text: Arc<str>,
     truncated: bool,
     line_ranges: Arc<Vec<Range<usize>>>,
-    widest_line: Option<usize>,
 }
 
 thread_local! {
@@ -823,30 +823,14 @@ fn payload_len(item: &Item) -> usize {
     }
 }
 
-fn line_ranges(text: &str) -> (Vec<Range<usize>>, Option<usize>) {
+fn line_ranges(text: &str) -> Vec<Range<usize>> {
     let base = text.as_ptr() as usize;
-    let mut ranges = Vec::new();
-    let mut widest: Option<(usize, usize)> = None;
-    for (idx, line) in text.lines().enumerate() {
-        let start = line.as_ptr() as usize - base;
-        ranges.push(start..start + line.len());
-        let width: usize = line
-            .chars()
-            .map(|c| {
-                if c == '\t' {
-                    4
-                } else if !c.is_ascii() {
-                    2
-                } else {
-                    1
-                }
-            })
-            .sum();
-        if widest.is_none_or(|(_, best)| width > best) {
-            widest = Some((idx, width));
-        }
-    }
-    (ranges, widest.map(|(idx, _)| idx))
+    text.lines()
+        .map(|line| {
+            let start = line.as_ptr() as usize - base;
+            start..start + line.len()
+        })
+        .collect()
 }
 
 fn cached_detail(
@@ -889,16 +873,15 @@ fn cached_detail_parts(
             return hit;
         }
         let (text, truncated) = detail_text_parts(item, output, show_all);
-        let (ranges, widest_line) = if is_diff {
+        let ranges = if is_diff {
             line_ranges(&text)
         } else {
-            (Vec::new(), None)
+            Vec::new()
         };
         let value = CachedDetail {
             text: Arc::from(text),
             truncated,
             line_ranges: Arc::new(ranges),
-            widest_line,
         };
         if cache.len() >= DETAIL_CACHE_LIMIT {
             cache.pop_front();
@@ -933,6 +916,33 @@ fn diff_line_row(line: &str, text: impl IntoElement, p: Palette, add_bg: u32, de
     row
 }
 
+/// The tints behind a long diff's lines, for the lines in view.
+fn diff_tints(
+    detail: &CachedDetail,
+    line_height: Pixels,
+    add_bg: u32,
+    del_bg: u32,
+) -> impl IntoElement {
+    let (text, ranges) = (Arc::clone(&detail.text), Arc::clone(&detail.line_ranges));
+    canvas(
+        |_, _, _| {},
+        move |area, _, window, _| {
+            let view = window.content_mask().bounds;
+            let above = ((view.top() - area.top()) / line_height).max(0.) as usize;
+            let rows = (view.size.height / line_height) as usize + 2;
+            for (place, range) in ranges.iter().enumerate().skip(above).take(rows) {
+                if let Some(tint) = diff_row_bg(&text[range.clone()], add_bg, del_bg) {
+                    let corner = point(area.left(), area.top() + line_height * place as f32);
+                    let row = Bounds::new(corner, size(area.size.width, line_height));
+                    window.paint_quad(fill(row, rgb(tint)));
+                }
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
+}
+
 /// How a tool's output takes part in the transcript around it.
 pub(super) struct Output<'a> {
     /// Its row in the transcript and its place in the row, for copying in reading order.
@@ -963,7 +973,7 @@ pub(super) fn detail(
     let copied = crate::kit::copied_recently(&copy_key);
     let add_bg = mix(p.nav, p.success, 12);
     let del_bg = mix(p.nav, p.error, 12);
-    let virtualize_diff = is_diff && detail.line_ranges.len() > VIRTUAL_DIFF_THRESHOLD;
+    let long_diff = is_diff && detail.line_ranges.len() > LONG_DIFF;
     let line_height = output_line_height(p);
     let order = Surface::Transcript.order(shown.place.0, shown.place.1 << 12);
     let marks = {
@@ -975,6 +985,19 @@ pub(super) fn detail(
                 .collect::<Vec<_>>()
         }
     };
+    let output_box = div()
+        .id(("tool-output", index))
+        .w_full()
+        .min_w_0()
+        .max_h(px(190.))
+        .overflow_scroll()
+        .when_some(shown.found, |output, scroll| output.track_scroll(&scroll.0))
+        .bg(rgb(p.nav))
+        .rounded_md()
+        .p_2()
+        .font_family(mono.clone())
+        .text_size(p.text(Step::Ui))
+        .line_height(line_height);
     let title = if grouped {
         format!(
             "{} · {} · {}",
@@ -1047,61 +1070,32 @@ pub(super) fn detail(
                     ),
                 ),
         )
-        .child(if virtualize_diff {
-            let text = Arc::clone(&detail.text);
-            let ranges = Arc::clone(&detail.line_ranges);
-            let count = ranges.len();
-            div()
-                .w_full()
-                .min_w_0()
-                .bg(rgb(p.nav))
-                .rounded_md()
-                .p_2()
-                .font_family(mono.clone())
-                .text_size(p.text(Step::Ui))
+        .child(if long_diff {
+            // One run of text however long the patch is, so a selection can leave the box
+            // and copies every line, the blank ones included.
+            let ink = detail.line_ranges.iter().filter_map(|range| {
+                diff_color(&detail.text[range.clone()], p)
+                    .map(|ink| (range.clone(), HighlightStyle::color(rgb(ink).into())))
+            });
+            let highlights: Vec<_> = combine_highlights(ink, marks(&detail.text)).collect();
+            output_box
+                .whitespace_nowrap()
                 .child(
-                    uniform_list(("tool-diff-lines", index), count, move |range, _, _| {
-                        range
-                            .map(|row_idx| {
-                                let line = &text[ranges[row_idx].clone()];
-                                let shown = selectable::text(
-                                    ("tool-diff-line", row_idx),
-                                    line.to_owned(),
-                                    order + row_idx as u64,
-                                    marks(line),
-                                );
-                                diff_line_row(line, shown, p, add_bg, del_bg)
-                                    .w_auto()
-                                    .min_w_full()
-                                    .h(line_height)
-                                    .line_height(line_height)
-                                    .whitespace_nowrap()
-                            })
-                            .collect::<Vec<_>>()
-                    })
-                    .when_some(shown.found, |list, scroll| list.track_scroll(&scroll.diff))
-                    .with_width_from_item(detail.widest_line)
-                    .with_horizontal_sizing_behavior(
-                        gpui::ListHorizontalSizingBehavior::Unconstrained,
-                    )
-                    .w_full()
-                    .h(px(190.)),
+                    div()
+                        .relative()
+                        .min_w_full()
+                        .px(px(4.))
+                        .child(diff_tints(&detail, line_height, add_bg, del_bg))
+                        .child(selectable::text(
+                            ("tool-diff-text", index),
+                            SharedString::from(Arc::clone(&detail.text)),
+                            order,
+                            highlights,
+                        )),
                 )
                 .into_any_element()
         } else {
-            div()
-                .id(("tool-output", index))
-                .w_full()
-                .min_w_0()
-                .max_h(px(190.))
-                .overflow_scroll()
-                .when_some(shown.found, |output, scroll| output.track_scroll(&scroll.text))
-                .bg(rgb(p.nav))
-                .rounded_md()
-                .p_2()
-                .font_family(mono.clone())
-                .text_size(p.text(Step::Ui))
-                .line_height(line_height)
+            output_box
                 .when(!is_diff, |output| {
                     output.whitespace_nowrap().child(
                         selectable::text(
@@ -1349,14 +1343,13 @@ mod tests {
     #[test]
     fn line_ranges_matches_str_lines_exactly() {
         for sample in ["", "single", "a\nb\n", "a\r\nb\r\n\nc", "\n\n"] {
-            let (ranges, widest) = super::line_ranges(sample);
-            let sliced: Vec<&str> = ranges.into_iter().map(|r| &sample[r]).collect();
+            let sliced: Vec<&str> = super::line_ranges(sample)
+                .into_iter()
+                .map(|r| &sample[r])
+                .collect();
             let expected: Vec<&str> = sample.lines().collect();
             assert_eq!(sliced, expected, "sample={sample:?}");
-            assert_eq!(widest.is_some(), !expected.is_empty(), "sample={sample:?}");
         }
-        let (_, widest) = super::line_ranges("short\n+much longer diff line here\nmid");
-        assert_eq!(widest, Some(1));
     }
 
     #[test]
@@ -1374,7 +1367,7 @@ mod tests {
         let b = super::cached_detail_parts(&item, "", 1, &key, true, true);
         assert!(std::sync::Arc::ptr_eq(&a.text, &b.text));
         assert!(std::sync::Arc::ptr_eq(&a.line_ranges, &b.line_ranges));
-        assert!(a.line_ranges.len() > super::VIRTUAL_DIFF_THRESHOLD);
+        assert!(a.line_ranges.len() > super::LONG_DIFF);
 
         let collapsed = super::cached_detail_parts(&item, "", 1, &key, false, true);
         assert!(!std::sync::Arc::ptr_eq(&a.text, &collapsed.text));

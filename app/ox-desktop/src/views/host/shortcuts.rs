@@ -10,7 +10,11 @@ impl Host {
     ) -> bool {
         if matches!(
             key,
-            Command::Composer | Command::New | Command::Changes | Command::Find
+            Command::Composer
+                | Command::TerminalOrComposer
+                | Command::New
+                | Command::Changes
+                | Command::Find
         ) {
             self.close_drawer(window, cx);
         }
@@ -63,6 +67,7 @@ impl Host {
                 match key {
                     Command::Find => pane.find_in_transcript(window, cx),
                     Command::Composer => pane.focus_input(window, cx),
+                    Command::TerminalOrComposer => pane.switch_input(window, cx),
                     Command::Changes => pane.toggle_review(window, cx),
                     Command::Stop => {
                         if let Some(id) = owner

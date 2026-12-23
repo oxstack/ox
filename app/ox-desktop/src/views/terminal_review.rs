@@ -697,6 +697,23 @@ impl Workbench {
         }
     }
 
+    /// The switch shortcut: from a running terminal to the composer, and from anywhere else
+    /// back to that terminal.
+    pub(super) fn switch_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.inline_screen_focused(window, cx)
+            && self
+                .current_inline_terminal()
+                .is_some_and(|terminal| !terminal.finished(cx))
+            && let Some(thread) = self.store.as_ref().and_then(|store| store.selected())
+            && let Some(terminal) = self.inline_terminals.get_mut(thread)
+        {
+            terminal.show_composer = false;
+            self.focus_editor_for = None;
+            cx.notify();
+        }
+        self.focus_input(window, cx);
+    }
+
     pub(super) fn focus_inline_terminal(&self, window: &mut Window, cx: &mut App) -> bool {
         let Some(terminal) = self
             .current_inline_terminal()

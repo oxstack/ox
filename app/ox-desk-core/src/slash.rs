@@ -473,7 +473,10 @@ pub fn parse(text: &str, caps: &Capabilities) -> Option<Action> {
 pub fn completions(text: &str, caps: &Capabilities) -> Vec<(String, String)> {
     let word = text.trim_start();
     if word.trim_end() == "/speed" && caps.speed {
-        let mut rows = vec![("/speed default".into(), "thread/settings/update".into())];
+        let mut rows = vec![
+            ("/speed".into(), "thread/settings/update".into()),
+            ("/speed default".into(), "thread/settings/update".into()),
+        ];
         rows.extend(caps.tiers().iter().map(|t| {
             (
                 format!("/speed {}", t.id),
