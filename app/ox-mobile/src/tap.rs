@@ -11,7 +11,10 @@
 //! or matches the reference to a live request. An authenticated notification
 //! response also needs the pairing's signed opt-in before it can answer.
 
-use crate::push::{AlertIntent, AlertKind};
+use crate::{
+    approval_routing::TapHint,
+    push::{AlertIntent, AlertKind},
+};
 use ox_desk_core::{
     actions::Action,
     asks::Ask,
@@ -321,14 +324,22 @@ impl Notice {
         }
     }
 
+    /// Whether following the same alert again can end differently.
+    pub(crate) fn can_retry(self) -> bool {
+        matches!(
+            self,
+            Self::Offline | Self::Unreachable | Self::SessionOffline | Self::SessionUnreachable
+        )
+    }
+
     pub(crate) fn text(self) -> &'static str {
         match self {
-            Self::Gone => "That approval is no longer waiting on the host.",
+            Self::Gone => "That request is no longer waiting on the host.",
             Self::NoLongerWaiting => "This request is no longer waiting on the host.",
-            Self::Offline => "That approval could not be checked. The host may be offline.",
-            Self::Unreachable => "That approval could not be opened. Check the host connection.",
+            Self::Offline => "That request could not be checked. The host may be offline.",
+            Self::Unreachable => "That request could not be opened. Check the host connection.",
             Self::ChoosePairedHost => {
-                "Open the alert’s host in Paired hosts to review pending approvals."
+                "Open the alert’s host in Paired hosts to review its requests."
             }
             Self::SessionGone => "That session alert is no longer available.",
             Self::SessionOffline => "That session could not be checked. The host may be offline.",
@@ -339,6 +350,33 @@ impl Notice {
                 "Open the alert’s host in Paired hosts to find the session."
             }
         }
+    }
+}
+
+/// The alert a failed tap came from, so it can be followed once more. It keeps
+/// no decision: an Allow or Deny given on the lock screen is never replayed.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Again {
+    pub(crate) kind: AlertKind,
+    pub(crate) reference: String,
+    pub(crate) hint: TapHint,
+    /// The app has not tried this one again by itself.
+    untried: bool,
+}
+
+impl Again {
+    pub(crate) fn new(kind: AlertKind, reference: &str, hint: &TapHint) -> Self {
+        Self {
+            kind,
+            reference: reference.to_owned(),
+            hint: hint.clone(),
+            untried: true,
+        }
+    }
+
+    /// The host is reachable again. True once for each alert the user tapped.
+    pub(crate) fn take_automatic(&mut self, notice: Option<Notice>) -> bool {
+        notice.is_some_and(Notice::can_retry) && std::mem::take(&mut self.untried)
     }
 }
 
@@ -1294,6 +1332,19 @@ mod tests {
             taps.resolve(generation, "pair-a", Lookup::Unavailable),
             Resolution::Settled(Notice::Gone)
         );
+    }
+
+    #[test]
+    fn only_a_host_that_was_away_is_asked_again_and_once_without_the_user() {
+        let mut again = Again::new(AlertKind::Approval, "ref-1", &TapHint::Legacy);
+        assert!(!again.take_automatic(None));
+        assert!(!again.take_automatic(Some(Notice::Gone)));
+        assert!(!again.take_automatic(Some(Notice::ChoosePairedHost)));
+        assert!(again.take_automatic(Some(Notice::Offline)));
+        assert!(!again.take_automatic(Some(Notice::Offline)));
+        assert!(Notice::Offline.for_kind(AlertKind::Session).can_retry());
+        assert!(Notice::Unreachable.for_kind(AlertKind::Session).can_retry());
+        assert!(!Notice::Gone.for_kind(AlertKind::Session).can_retry());
     }
 
     #[test]

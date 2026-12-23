@@ -213,6 +213,15 @@ mod gpui_cabinet {
             }
         }
 
+        /// The board to resume later, or nothing once the round is over.
+        pub(crate) fn paused_game(&self) -> Option<PocketGame> {
+            let mut game = self.game;
+            if game.is_running() {
+                game.pause(PauseReason::Manual);
+            }
+            (!game.is_game_over()).then_some(game)
+        }
+
         fn flush_best(&mut self) {
             if self.best != self.persisted_best {
                 self.persisted_best = self.best;

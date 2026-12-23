@@ -42,7 +42,7 @@ memory, 6 advanced configuration.
 
 | # | Capability, and where the browser does it | Decision | Native today |
 | --- | --- | --- | --- |
-| P1 | Pair a host by QR, invitation link, 12-character code, or a five-minute pairing window. `index.html` `#pair`, `pair-camera.js`, `settings.js` `remote()`. | native · 1 | `partial` - the pair screen accepts a host address, an invitation link, or a code. iPhone and Android scan invitation QR codes (#101, #124). An unreachable host shows connection and host-start guidance (#160). A host paired through Tailscale shows the re-pair helper and a Remove button. Android has opt-in native accessible pairing controls (#142). |
+| P1 | Pair a host by QR, invitation link, 12-character code, or a five-minute pairing window. `index.html` `#pair`, `pair-camera.js`, `settings.js` `remote()`. | native · 1 | `partial` - the pair screen accepts a host address, an invitation link, or a code, and **Paste invitation** pairs from the clipboard. iPhone and Android scan invitation QR codes (#101, #124). An unreachable host shows connection and host-start guidance (#160). A host paired through Tailscale shows the re-pair helper and a Remove button. Android has opt-in native accessible pairing controls (#142). |
 | P2 | Pair a headless host: `ox host pair` prints a QR, an invitation URL and a code; `pending`/`approve` accept from the terminal. `app/ox-host/src/pairing.rs`. | native · 1 | `partial` - paste the invitation or scan the printed QR code on iPhone or Android (#101, #124). `ox host pair --window` needs no code. The operator can review and approve headless pairing requests at the host CLI. |
 | P3 | Sign in to ChatGPT/Codex, Claude Code and Antigravity on the host. `settings.js` `accounts()`. | native · 1 | `present` - **Host settings** offers reviewed ChatGPT device-code sign-in (#110), Claude Code sign-in (#120), and Antigravity sign-in (#188). Antigravity opens the complete OAuth URL reported by the host. The host reports ChatGPT and Claude account status. |
 | P4 | Add a provider endpoint, static models and capability overrides. `settings.js` `providers()`. | native · 1 | `partial`. **Host settings → Providers** adds a custom endpoint with a static model and leaves discovery off. Compatible signed host presets prefill the draft (#246). **Add static model** adds another model to a saved provider (#229). The display name and context window can be edited (#211). A saved provider’s visible endpoint can be changed through the same signed registry edit, with a warning before saving the new destination. **Test connection** contacts the saved endpoint at the displayed registry revision (#225, #292). Hosts distinguish unset input types from private and custom values (#241). Static models can choose provider default, text only, or text and images on compatible hosts (#250). A saved static model can set ordered reasoning levels or clear them to the provider default on a host that advertises the lossless projection. **Advanced settings** edits the maximum output tokens and controls for the stored Chat Completions or Anthropic Messages protocol. **Model catalog** displays the saved endpoint for review before an explicit discovery request (#278, #285). The phone can remove one saved static model (#276) or a saved provider and its static models (#281). The combined flow passed in an Android emulator. Physical-device verification remains open. |
@@ -56,7 +56,7 @@ memory, 6 advanced configuration.
 
 | # | Capability, and where the browser does it | Decision | Native today |
 | --- | --- | --- | --- |
-| P10 | See live sessions across projects, search, filter and sort. `app.js` `catalog()`, `#find-sessions`, `#catalog-view`, `#filters`. | native · 2 | `present`. The **Activity** tab searches titles or projects and opens each selected session on its exact route (#157). It can show All, Running, or Needs approval and sort by Recent or Title (#193). |
+| P10 | See live sessions across projects, search, filter and sort. `app.js` `catalog()`, `#find-sessions`, `#catalog-view`, `#filters`. | native · 2 | `present`. The **Activity** tab searches titles or projects and opens each selected session on its exact route (#157). It can show All, Running, or Needs you and sort by Recent or Title (#193). |
 | P11 | Resume a thread and render the transcript: Markdown, code, grouped tool calls, file-change summaries, older pages. `app.js` `conversation()`, `transcript()`, `older`. | native · 2 | `present`. Resumed conversations render Markdown replies, code, planning and older pages. Consecutive tool calls collapse behind a count with running and failure indicators. Find can open a matching tool inside a group (#439). File changes retain their path summaries and expand to show the existing patch. Physical screen-reader verification remains open. |
 | P12 | Send a prompt, steer a running turn, stop it. `app.js` composer and `#stop`. | native · 2 | `present` - Send/Steer and Stop dispatch through the shared `Store` (`conversation()`, `submit()`). |
 | P13 | Answer approvals and questions, including secret questions and option lists. `app.js` `askCard()`, `showAsks()`. | native · 2 | `present` - the first ask for the open thread is rendered with decisions, question fields and choices (`approval()`, `question_fields`). When the paired host lists pending conversations, Home offers a shortcut to Activity filtered to sessions that need approval. |
@@ -229,6 +229,14 @@ text, a photo, or both. A delayed rejection restored the draft.
 [Android approval notices](https://github.com/oxstack/ox/pull/298) ·
 [Android transcript](https://github.com/oxstack/ox/pull/302) ·
 [Android composer](https://github.com/oxstack/ox/pull/303)
+
+GPUI's own controls now reach Android accessibility services. On an Android 15
+emulator, `uiautomator` listed the pairing screen's buttons, switch and fields
+with their labels, and marked the code field as a password. Before the
+gpui-mobile update it listed unlabeled containers. The Android launch check
+asserts the pair button, both fields, the password mark, the Reduce motion
+switch and typed text. No one has listened to these screens with TalkBack, and
+they sit beside the native conversation and pairing entries above.
 
 On physical devices, check speech and gestures in the transcript, composer,
 approvals and settings. Include iPhone Dynamic Type, dictation, text

@@ -96,6 +96,7 @@ java="$work/java/dev/gpui/mobile"
 javac -encoding UTF-8 -source 8 -target 8 -bootclasspath "$android_jar:$tools/core-lambda-stubs.jar" -d "$work/classes" \
     android/java/dev/ox/mobile/OxTextScale.java \
     android/java/dev/ox/mobile/OxHaptics.java \
+    android/java/dev/ox/mobile/OxBack.java \
     android/java/dev/ox/mobile/OxClipboard.java \
     android/java/dev/ox/mobile/ProviderKeyPrompt.java \
     "$java/GpuiInputActivity.java" "$java/GpuiClipboard.java" "$java/GpuiPathPicker.java" \

@@ -132,7 +132,7 @@ check_launch input-test 'OX Mobile native input test laid out' --input-test
 check_launch terminal-grid 'OX Mobile painted the terminal grid' --terminal-grid-test
 check_launch clipboard 'OX Mobile clipboard round trip matched' --clipboard-test
 check_launch sigpipe 'OX Mobile survived a write to a closed socket' --sigpipe-test
-for layout in home saved-home empty-home activity all-hosts home-scene host-workers; do
+for layout in home saved-home empty-home activity all-hosts all-hosts-search home-scene host-workers; do
   check_launch "alignment-$layout" 'OX Mobile list rows align with the viewport' "--alignment=$layout"
 done
 check_launch alignment-hosts-reorder 'OX Mobile host order editor laid out' --alignment=hosts-reorder

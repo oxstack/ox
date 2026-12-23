@@ -16,7 +16,7 @@ pub(crate) fn requested() -> bool {
     launch_flag("ox-terminal-grid-test")
 }
 
-/// A boolean extra of the intent that started the debug app.
+/// Whether the launch intent carries this boolean extra.
 #[cfg(target_os = "android")]
 pub(crate) fn launch_flag(name: &str) -> bool {
     use gpui_mobile::android::jni::{activity, with_env};

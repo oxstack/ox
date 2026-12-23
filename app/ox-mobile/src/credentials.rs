@@ -99,6 +99,12 @@ pub(crate) fn approval_pairing(hint: &PairingHint) -> io::Result<Option<(String,
     credentials_store::approval_pairing(&mut storage(), hint)
 }
 
+#[cfg(target_os = "ios")]
+pub(crate) fn routing_hint(pairing: &str, identity: &str) -> io::Result<Option<PairingHint>> {
+    let _guard = lock();
+    credentials_store::routing_hint(&mut storage(), pairing, identity)
+}
+
 pub(crate) fn save_routing_hint(
     pairing: &str,
     identity: &str,

@@ -332,6 +332,7 @@ you call it done.
   program has exited and the output is drained
   (`tests/fixtures/setup_selector.py`).
 - **An explicit model prewarms its HTTPS connection even with discovery disabled.** Keep external provider DNS out of terminal fixtures and allow their loopback servers. A slow lookup can hold the CLI open after the client exits.
+- **Do not call Java from GPUI render, layout or paint on Android.** GPUI can run them on a heap stack segment, where ART answers every Java call with an exception. Defer the call with `cx.defer`, as `android_back.rs` does (#729).
 - **Measure virtual transcript rows during prepaint.** At the tail, a bottom-aligned GPUI list can return no bounds for rows it just drew.
 - **A test loop that reacts to every event must act once.** The desktop
   lists an approval until the host has taken the answer. A loop that answers

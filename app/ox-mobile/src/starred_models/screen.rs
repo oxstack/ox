@@ -6,7 +6,7 @@ use crate::{
 };
 use gpui::{
     AppContext as _, Context, Entity, Focusable as _, IntoElement, ParentElement as _, Render,
-    Styled as _, Subscription, Task, Window, div, prelude::FluentBuilder as _, rgb,
+    Styled as _, Subscription, Task, Window, div, prelude::FluentBuilder as _, px, rgb,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _,
@@ -314,7 +314,9 @@ impl Render for StarredModels {
             body = body
                 .child(arcade::section_rule(palette, "AVAILABLE MODELS", cx))
                 .child(keyboard_on_tap(
-                    Input::new(&self.search).disabled(!can_edit),
+                    Input::new(&self.search)
+                        .min_h(px(arcade::TOUCH_TARGET))
+                        .disabled(!can_edit),
                     focus,
                 ))
                 .child(

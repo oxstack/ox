@@ -1,9 +1,10 @@
 //! OX's layer over the pinned gpui-mobile platform.
 //!
-//! gpui-mobile keeps Android's clipboard in its own process and does not open
-//! links there. On iOS it hands UIKit strings without a terminating NUL. Every
-//! GPUI field, text selection and terminal reaches both through [`Platform`],
-//! so they are replaced here and everything else is passed on.
+//! On Android gpui-mobile does not open links, and after a copy the system
+//! refused it pastes the older text the system still holds. On iOS it hands
+//! UIKit strings without a terminating NUL. Every GPUI field, text selection
+//! and terminal reaches both through [`Platform`], so they are replaced here,
+//! never written twice, and everything else is passed on.
 //!
 //! A [`Platform`] method with a default body that gpui-mobile starts to
 //! implement must be added to the delegation below.

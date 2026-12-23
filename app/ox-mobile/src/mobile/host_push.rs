@@ -10,7 +10,7 @@ use crate::{
 };
 use gpui::{
     AnyElement, AppContext as _, Context, Entity, Focusable as _, IntoElement, ParentElement as _,
-    Styled as _, Subscription, Task, Window, div, prelude::FluentBuilder as _, rgb,
+    Styled as _, Subscription, Task, Window, div, prelude::FluentBuilder as _, px, rgb,
 };
 use gpui_component::{
     Disableable as _, Selectable as _,
@@ -209,6 +209,11 @@ impl Mobile {
                     .text_color(rgb(p.muted))
                     .child("Controls whether this host sends push alerts to paired phones and which relay it uses."),
             );
+        if cfg!(all(target_os = "android", not(feature = "android-fcm"))) {
+            card = card.child(div().text_sm().text_color(rgb(p.fg)).child(
+                "This Android version cannot receive alerts yet. Activity lists sessions waiting for you.",
+            ));
+        }
 
         if let Some(service) = state.current.clone() {
             let on_service = service.clone();
@@ -288,7 +293,9 @@ impl Mobile {
                                     .child("Custom push relay origin (HTTPS)"),
                             )
                             .child(keyboard_on_tap(
-                                Input::new(&state.origin_input).disabled(busy),
+                                Input::new(&state.origin_input)
+                                    .min_h(px(arcade::TOUCH_TARGET))
+                                    .disabled(busy),
                                 focus,
                             ))
                             .child(

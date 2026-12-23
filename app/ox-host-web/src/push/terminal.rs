@@ -1,6 +1,6 @@
 use super::{
-    App, Event, EventRef, NATIVE_SESSION_TTL, Notification, NotificationKind, Provider,
-    SessionKind, SessionNotification, SessionRef, live_phone, native_expiry, session_alert,
+    App, Event, EventRef, NATIVE_TTL, Notification, NotificationKind, Provider, SessionKind,
+    SessionNotification, SessionRef, live_phone, native_expiry, session_alert,
 };
 
 /// Send fixed lock-screen copy to phones that have attached to this shell.
@@ -12,8 +12,7 @@ pub(crate) async fn finished(app: App, devices: Vec<String>, failed: bool) {
     let Some(relay) = service.relay().await else {
         return;
     };
-    let Some(expires_at) = native_expiry(NATIVE_SESSION_TTL, relay.max_notification_lifetime())
-    else {
+    let Some(expires_at) = native_expiry(NATIVE_TTL, relay.max_notification_lifetime()) else {
         return;
     };
     let Some(reference) = session_alert::new_reference() else {

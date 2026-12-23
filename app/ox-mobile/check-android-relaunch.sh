@@ -165,6 +165,80 @@ fi
 printf 'OX Mobile ended PID %s with Back and relaunched as resumed PID %s with no crash.\n' \
   "$old_pid" "$new_pid"
 
+# Screenshots of the pairing screen for UI review; nothing below reads them.
+capture() {
+  timeout 15 "$adb" exec-out screencap -p > "$artifacts/$1.png" \
+    || { rm -f "$artifacts/$1.png"; echo "::warning::Android screenshot $1 failed."; }
+}
+rotate() {
+  timeout 10 "$adb" shell settings put system user_rotation "$1" \
+    || echo "::warning::Rotating the Android emulator failed."
+  sleep 3
+}
+timeout 10 "$adb" shell settings put system accelerometer_rotation 0 || true
+# Android reports the window drawn before the first GPUI frame is on screen.
+sleep 3
+capture pair-portrait
+rotate 1
+capture pair-landscape
+rotate 0
+
+# TalkBack and UiAutomator read the same tree. Each dump connects as a client
+# and leaves again, so the second one also covers a field that was empty for the
+# previous client, and the text arrives as a hardware keyboard would send it.
+tree="$artifacts/accessibility.xml"
+exposes() {
+  timeout 30 "$adb" shell uiautomator dump /data/local/tmp/ox-tree.xml > /dev/null 2>&1 || return 1
+  timeout 10 "$adb" exec-out cat /data/local/tmp/ox-tree.xml > "$tree" || return 1
+  grep -Fq "$1" "$tree"
+}
+wait_for "the pairing form to reach accessibility clients" 60 exposes 'content-desc="Pair with host"' \
+  || diagnose "Android accessibility clients cannot see OX Mobile's controls."
+read -r field_x field_y < <(python3 - "$tree" <<'PY'
+import re, sys, xml.etree.ElementTree as ET
+nodes = {node.get("content-desc"): node for node in ET.parse(sys.argv[1]).iter("node")}
+field = nodes["Host address or link"]
+# A screen reader must not speak the pairing code, and must say a switch is one.
+assert nodes["Pairing code"].get("password") == "true", "the pairing code is not a password field"
+assert nodes["Reduce motion"].get("checkable") == "true", "Reduce motion is not a switch"
+left, top, right, bottom = map(int, re.findall(r"\d+", field.get("bounds")))
+print((left + right) // 2, (top + bottom) // 2)
+PY
+) || diagnose "The pairing fields or the Reduce motion switch are not exposed as they should be."
+timeout 20 "$adb" shell input tap "$field_x" "$field_y"
+sleep 1
+timeout 20 "$adb" shell input text ox-fixture
+wait_for "typed text to reach accessibility clients" 60 exposes 'text="ox-fixture"' \
+  || diagnose "Text typed in the host field did not reach accessibility clients."
+[[ "$(package_pid)" == "$new_pid" ]] \
+  || diagnose "OX Mobile restarted while an accessibility client read it."
+
+# On a nested screen Back stays in the app; at the root after it, it leaves.
+timeout 20 "$adb" logcat -c > /dev/null 2>&1 || true
+timeout "$launch_timeout" "$adb" shell am start -S -W -n "$component" \
+  --ez ox-nested-back-test true > "$artifacts/nested-back-launch.txt" 2>&1 \
+  || diagnose "The nested Back fixture did not launch."
+logged() {
+  timeout 15 "$adb" logcat -d -s ox-mobile:I 2>/dev/null | grep -F "$1" > /dev/null
+}
+wait_for "the nested screen to open" 30 logged 'OX Mobile opened a nested screen' \
+  || diagnose "The nested Back fixture did not open its screen."
+wait_for "the nested screen to be resumed, drawn and focused" 30 app_ready \
+  || diagnose "The nested Back fixture never became a visible resumed Activity."
+old_pid="$(package_pid)"
+timeout 20 "$adb" shell input keyevent KEYCODE_BACK > "$artifacts/nested-back.txt" 2>&1 \
+  || diagnose "Pressing Back on the nested screen failed."
+wait_for "Back to return inside the app" 15 logged 'OX Mobile went back inside the app' \
+  || diagnose "Back on a nested screen did not reach OX Mobile."
+if old_process_gone || ! top_resumed_is_app; then
+  diagnose "Back on a nested screen left OX Mobile."
+fi
+sleep 1
+timeout 20 "$adb" shell input keyevent KEYCODE_BACK >> "$artifacts/nested-back.txt" 2>&1 \
+  || diagnose "Pressing Back at the root failed."
+wait_for "the process to end after Back at the root" 30 old_process_gone \
+  || diagnose "Back at the root after a nested screen did not leave OX Mobile."
+
 timeout "$launch_timeout" "$adb" shell am start -S -W -n "$component" \
   --ez ox-clipboard-test true > "$artifacts/clipboard-launch.txt" 2>&1 \
   || diagnose "The clipboard check did not launch."

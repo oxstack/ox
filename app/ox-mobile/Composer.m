@@ -7,6 +7,10 @@
 extern void ox_ios_haptic(uint8_t kind);
 extern UIViewController *OXMakeTranscriptReader(NSArray<NSString *> *rows, BOOL limited);
 
+// The widest the composer's content gets, so it lines up with the readable
+// column GPUI centers above it (READABLE_WIDTH in layout.rs, less its padding).
+static const CGFloat OXComposerReadableWidth = 696.0;
+
 typedef NS_ENUM(uint32_t, OXComposerAction) {
     OXComposerEdit,
     OXComposerSubmit,
@@ -423,6 +427,9 @@ static __weak OXComposer *composer;
     NSLayoutConstraint *stopWidth = [_stop.widthAnchor constraintGreaterThanOrEqualToConstant:48];
     NSLayoutConstraint *sendWidth = [_send.widthAnchor constraintGreaterThanOrEqualToConstant:48];
     NSLayoutConstraint *readerHeight = [_readTranscript.heightAnchor constraintGreaterThanOrEqualToConstant:44];
+    // Fill the width up to the readable column, then stay centered in it.
+    NSLayoutConstraint *contentWidth = [_content.widthAnchor constraintEqualToAnchor:margins.widthAnchor];
+    contentWidth.priority = UILayoutPriorityRequired - 1;
     sendWidth.priority = stopWidth.priority = UILayoutPriorityRequired - 1;
     footerBottom.priority = UILayoutPriorityRequired - 1;
     attachHeight.priority = UILayoutPriorityRequired - 1;
@@ -439,8 +446,10 @@ static __weak OXComposer *composer;
         [_topHairline.heightAnchor constraintEqualToConstant:1],
         [_content.topAnchor constraintEqualToAnchor:margins.topAnchor],
         footerBottom,
-        [_content.leadingAnchor constraintEqualToAnchor:margins.leadingAnchor],
-        [_content.trailingAnchor constraintEqualToAnchor:margins.trailingAnchor],
+        [_content.centerXAnchor constraintEqualToAnchor:margins.centerXAnchor],
+        [_content.widthAnchor constraintLessThanOrEqualToAnchor:margins.widthAnchor],
+        [_content.widthAnchor constraintLessThanOrEqualToConstant:OXComposerReadableWidth],
+        contentWidth,
         [_placeholder.topAnchor constraintEqualToAnchor:_editor.frameLayoutGuide.topAnchor constant:12],
         [_placeholder.leadingAnchor constraintEqualToAnchor:_editor.frameLayoutGuide.leadingAnchor constant:4],
         [_placeholder.trailingAnchor constraintLessThanOrEqualToAnchor:_editor.frameLayoutGuide.trailingAnchor constant:-12],
@@ -468,6 +477,13 @@ static __weak OXComposer *composer;
         (void)environment;
         (void)previous;
         [weakSelf updateArcadeLayerColors];
+    }];
+    // Rotating changes how many lines the editor may take.
+    [self registerForTraitChanges:@[UITraitVerticalSizeClass.class]
+                      withHandler:^(id<UITraitEnvironment> environment, UITraitCollection *previous) {
+        (void)environment;
+        (void)previous;
+        [weakSelf setNeedsLayout];
     }];
     [self registerForTraitChanges:@[UITraitPreferredContentSizeCategory.class]
                       withHandler:^(id<UITraitEnvironment> environment, UITraitCollection *previous) {
@@ -530,8 +546,8 @@ static __weak OXComposer *composer;
 
 - (void)updateFooterLayout {
     BOOL stacked = [self shouldStackFooter];
-    CGFloat availableWidth = CGRectGetWidth(self.bounds)
-        - self.layoutMargins.left - self.layoutMargins.right
+    CGFloat availableWidth = MIN(OXComposerReadableWidth, CGRectGetWidth(self.bounds)
+        - self.layoutMargins.left - self.layoutMargins.right)
         - _footer.layoutMargins.left - _footer.layoutMargins.right;
     CGFloat attachW = OXButtonFittingWidth(_attach, 48.0);
     CGFloat dismissW = OXButtonFittingWidth(_dismissKeyboard, 44.0);
@@ -697,7 +713,9 @@ static __weak OXComposer *composer;
     CGFloat padding = inset.top + inset.bottom;
     CGFloat ideal = ceil([_editor sizeThatFits:CGSizeMake(width, CGFLOAT_MAX)].height);
     CGFloat minHeight = MAX(48.0, ceil(line + padding));
-    CGFloat maxHeight = ceil(5 * line + padding);
+    // In landscape the keyboard leaves room for little more than the editor.
+    BOOL compact = self.traitCollection.verticalSizeClass == UIUserInterfaceSizeClassCompact;
+    CGFloat maxHeight = MAX(minHeight, ceil((compact ? 2 : 5) * line + padding));
     // TextKit can initially fit using the pre-Steer width. For short drafts
     // include the last wrapped line as laid out at the actual editor width.
     if (ideal < maxHeight && _editor.text.length) {
@@ -812,7 +830,9 @@ static __weak OXComposer *composer;
     CGFloat fitted = [_suggestionsStack systemLayoutSizeFittingSize:CGSizeMake(targetWidth, UILayoutFittingCompressedSize.height)
                                       withHorizontalFittingPriority:UILayoutPriorityRequired
                                             verticalFittingPriority:UILayoutPriorityFittingSizeLevel].height;
-    CGFloat maxHeight = 220.0;
+    // One row in landscape, so the list never covers the header.
+    BOOL compact = self.traitCollection.verticalSizeClass == UIUserInterfaceSizeClassCompact;
+    CGFloat maxHeight = compact ? 50.0 : 220.0;
     _suggestionsHeight.constant = fitted > 0 ? MIN(ceil(fitted), maxHeight) : MIN(_suggestions.count, (NSUInteger)4) * 50 - 6;
 }
 

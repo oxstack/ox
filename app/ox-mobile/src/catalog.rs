@@ -12,6 +12,7 @@ use crate::{
         Mobile, Screen, button, column, keyboard,
         scroll_rows::{ScrollRows, mobile_list},
     },
+    reconnect::{self, Backoff},
     remote::{self, CatalogEvent},
     session_tree::{self, FoldState, ParentLookup, Role, TreeCounts, TreeInput, TreeRow},
 };
@@ -29,7 +30,7 @@ use ox_desk_core::{
     live_catalog::LiveCatalogEvent,
 };
 use ox_host_web::client::PairedClient;
-use std::{cell::RefCell, collections::HashSet, io};
+use std::{cell::RefCell, collections::HashSet, io, time::Instant};
 
 pub(crate) use crate::defined_projects::Status as ProjectStatus;
 
@@ -94,16 +95,61 @@ pub(crate) struct Catalog {
     pinned_projects: Vec<(Project, ProjectStatus)>,
     watch: Option<remote::CatalogWatch>,
     startup: Option<Task<()>>,
+    backoff: Backoff,
+    /// Wakes the view when the next attempt is due.
+    retry_timer: Option<Task<()>>,
+    /// This watch follows an interruption, so its first rows keep the list's
+    /// folds as they are.
+    resuming: bool,
     pending: Option<PendingOpen>,
     dismissed_disconnect: Option<String>,
     _search: Subscription,
 }
 
+/// Whether the waiting requests are known in full after this batch and may have
+/// changed with it. A snapshot can span many batches, and so can one change:
+/// until its last event, a request that waits may be missing. `whole` is
+/// whether this watch has a whole snapshot behind it.
+fn requests_known(whole: &mut bool, batch: &[CatalogEvent]) -> bool {
+    let mut known = false;
+    for event in batch {
+        match event {
+            CatalogEvent::SnapshotComplete => {
+                *whole = true;
+                known = true;
+            }
+            CatalogEvent::RequestsChanged => known = *whole,
+            CatalogEvent::Live(event) => match **event {
+                LiveCatalogEvent::Reset => {
+                    *whole = false;
+                    known = false;
+                }
+                LiveCatalogEvent::Waiting(..) | LiveCatalogEvent::DraftWaiting(..) => known = false,
+                _ => {}
+            },
+            CatalogEvent::Disconnected(_) => {}
+        }
+    }
+    known
+}
+
 enum State {
     Loading,
     Ready,
+    /// The link dropped a moment ago. The rows stay while it is opened again.
+    Reconnecting,
+    /// The host has been away too long for its rows. Attempts go on, unless
+    /// its answer was one that another attempt cannot change.
     Disconnected(String),
     UpdateHost,
+    /// The host no longer knows this phone.
+    Refused,
+}
+
+impl State {
+    fn shows_rows(&self) -> bool {
+        matches!(self, Self::Ready | Self::Reconnecting)
+    }
 }
 
 impl Catalog {
@@ -140,6 +186,9 @@ impl Catalog {
             query: "".into(),
             watch: None,
             startup: None,
+            backoff: Backoff::default(),
+            retry_timer: None,
+            resuming: false,
             pending: None,
             dismissed_disconnect: None,
             _search: subscription,
@@ -315,12 +364,12 @@ impl Catalog {
         self.approval_count
     }
 
-    /// How many rows this catalog's own "Needs approval" filter would draw
+    /// How many rows this catalog's own "Needs you" filter would draw
     /// right now. Home's shortcut is shown only while this is non-zero, so a
     /// loading, disconnected, archived or no-longer-listed row never leaves a
     /// stale shortcut behind.
     pub(crate) fn visible_waiting_count(&self) -> usize {
-        if !matches!(self.state, State::Ready) {
+        if !self.state.shows_rows() {
             return 0;
         }
         self.live.draft_waiting.len()
@@ -343,6 +392,27 @@ impl Catalog {
                 .sum::<usize>()
     }
 
+    /// The waiting conversations besides the open one.
+    pub(crate) fn waiting_elsewhere(&self, scope: &Scope, thread: Option<&str>) -> usize {
+        let here = match thread {
+            Some(thread) => {
+                self.live
+                    .waiting
+                    .get(scope)
+                    .is_some_and(|ids| ids.contains(thread))
+                    && self
+                        .live
+                        .sessions
+                        .get(scope)
+                        .is_some_and(|sessions| sessions.contains_key(thread))
+                    && !self.archived_id(scope, thread)
+            }
+            None => self.live.draft_waiting.contains(scope),
+        };
+        self.visible_waiting_count()
+            .saturating_sub(usize::from(here))
+    }
+
     fn count_approvals(&self) -> usize {
         self.live.draft_waiting.len()
             + self
@@ -353,9 +423,16 @@ impl Catalog {
                 .sum::<usize>()
     }
 
-    /// Whether a catalog watch or startup handshake is currently active.
+    /// Whether a catalog watch is open, opening or due to open again.
     pub(crate) fn is_active(&self) -> bool {
-        self.watch.is_some() || self.startup.is_some()
+        self.watch.is_some()
+            || self.startup.is_some()
+            || self.backoff.wait(Instant::now()).is_some()
+    }
+
+    /// The host refused this phone; no attempt can change that.
+    pub(crate) fn refused(&self) -> bool {
+        matches!(self.state, State::Refused)
     }
 
     pub(crate) fn disconnected(&self) -> bool {
@@ -365,7 +442,7 @@ impl Catalog {
     /// The next lobby slot on this host. A thread waiting for approval
     /// still occupies a slot, even when it also reports a running turn.
     pub(crate) fn next_player(&self) -> Option<usize> {
-        if !matches!(self.state, State::Ready) {
+        if !self.state.shows_rows() {
             return None;
         }
         let occupied: usize = self
@@ -391,7 +468,7 @@ impl Catalog {
     /// to aggregate over the folders it owns.
     pub(crate) fn scope_statuses(&self) -> Vec<(&std::path::Path, ProjectStatus)> {
         let mut out = Vec::new();
-        if !matches!(self.state, State::Ready) {
+        if !self.state.shows_rows() {
             return out;
         }
         for (scope, ids) in &self.live.waiting {
@@ -420,7 +497,7 @@ impl Catalog {
     }
 
     pub(crate) fn recent(&self) -> Vec<crate::defined_projects::Recent> {
-        if !matches!(self.state, State::Ready) {
+        if !self.state.shows_rows() {
             return Vec::new();
         }
         self.live.recent()
@@ -429,7 +506,7 @@ impl Catalog {
     /// The rows listed now, for Home's saved copy. Empty until the host's
     /// catalog has arrived.
     pub(crate) fn live_rows(&self) -> Vec<(Scope, SessionView)> {
-        if !matches!(self.state, State::Ready) {
+        if !self.state.shows_rows() {
             return Vec::new();
         }
         self.live.rows()
@@ -449,9 +526,9 @@ impl Catalog {
         matches!(self.state, State::UpdateHost)
     }
 
-    /// Projects whose draft waits for an approval, while the list is ready.
+    /// Projects whose draft waits for an approval, while the list is shown.
     pub(crate) fn draft_waiting_count(&self) -> usize {
-        if self.is_ready() {
+        if self.state.shows_rows() {
             self.live.draft_waiting.len()
         } else {
             0
@@ -461,7 +538,9 @@ impl Catalog {
     /// The ready list, taken just before `stop` forgets it, so the All hosts
     /// overview can keep showing the host the phone is switching away from.
     pub(crate) fn take_live(&mut self) -> Option<LiveSessions> {
-        self.is_ready().then(|| std::mem::take(&mut self.live))
+        self.state
+            .shows_rows()
+            .then(|| std::mem::take(&mut self.live))
     }
 
     /// Start a fresh watch, replacing any earlier one. The token makes every
@@ -473,14 +552,78 @@ impl Catalog {
         cx: &mut Context<Mobile>,
     ) {
         self.stop();
-        self.state = State::Loading;
-        self.dismissed_disconnect = None;
         self.clear_search(window, cx);
+        self.open_watch(client, window, cx);
+    }
+
+    /// Open the lost watch again when it is due, or wake up when it is. The
+    /// list, its search and its filters stay as they are.
+    pub(crate) fn drive(
+        &mut self,
+        client: PairedClient,
+        window: &mut Window,
+        cx: &mut Context<Mobile>,
+    ) {
+        let Some(wait) = self.backoff.wait(Instant::now()) else {
+            return;
+        };
+        if wait.is_zero() {
+            self.resuming = true;
+            self.open_watch(client, window, cx);
+        } else if self.retry_timer.is_none() {
+            self.retry_timer = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(wait).await;
+                let _ = this.update(cx, |app, cx| {
+                    app.catalog.retry_timer = None;
+                    cx.notify();
+                });
+            }));
+        }
+    }
+
+    /// The host said so to another request.
+    pub(crate) fn refuse(&mut self) {
+        self.stop();
+        self.state = State::Refused;
+    }
+
+    /// The app is not in front. The next activation starts over.
+    pub(crate) fn pause_retries(&mut self) {
+        self.retry_timer = None;
+    }
+
+    /// The app came back to the front: try a lost watch at once.
+    pub(crate) fn activated(&mut self) {
+        let now = Instant::now();
+        if self.disconnected() && !self.is_active() {
+            self.backoff.lost(now);
+        }
+        self.backoff.restart(now);
+    }
+
+    /// The watch is gone or could not be opened.
+    fn lost(&mut self, message: String) {
+        let _ = self.watch.take();
+        self.backoff.lost(Instant::now());
+        self.state = if self.backoff.exhausted() {
+            State::Disconnected(message)
+        } else if self.state.shows_rows() {
+            State::Reconnecting
+        } else if self.disconnected() {
+            // Coming back to the app started the attempts over. The rows are
+            // gone already, so the message stays until the host answers.
+            State::Disconnected(message)
+        } else {
+            State::Loading
+        };
+    }
+
+    fn open_watch(&mut self, client: PairedClient, window: &mut Window, cx: &mut Context<Mobile>) {
+        self.token = self.token.wrapping_add(1);
+        self.retry_timer = None;
+        self.backoff.started();
         let token = self.token;
-        let executor = cx.background_executor().clone();
-        let task = cx.background_spawn(async move {
-            remote::read_with_retry(executor, || remote::watch_catalog(client.clone())).await
-        });
+        let task = cx.background_spawn(async move { remote::watch_catalog(client) });
         self.startup = Some(cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |app, window, cx| {
@@ -499,6 +642,9 @@ impl Catalog {
         self.token = self.token.wrapping_add(1);
         let _ = self.startup.take();
         let _ = self.watch.take();
+        self.backoff = Backoff::default();
+        self.retry_timer = None;
+        self.resuming = false;
         self.pending = None;
         self.state = State::Loading;
         self.dismissed_disconnect = None;
@@ -539,7 +685,7 @@ impl Catalog {
         }
     }
 
-    /// Home's "N conversations need you": show the existing Needs approval
+    /// Home's "N conversations need you": show the existing Needs you
     /// filter on this list. Only the old search is cleared; the sort and the
     /// running watch stay exactly as they were.
     pub(crate) fn show_needs_approval(&mut self, window: &mut Window, cx: &mut Context<Mobile>) {
@@ -575,11 +721,14 @@ impl Catalog {
         let watch = match result {
             Ok(watch) => watch,
             Err(error) => {
-                self.state = if error.kind() == io::ErrorKind::Unsupported {
-                    State::UpdateHost
-                } else {
-                    State::Disconnected(error.to_string())
-                };
+                match error.kind() {
+                    io::ErrorKind::Unsupported => self.state = State::UpdateHost,
+                    io::ErrorKind::PermissionDenied => self.state = State::Refused,
+                    kind if reconnect::transient(kind) => self.lost(error.to_string()),
+                    _ => self.state = State::Disconnected(error.to_string()),
+                }
+                self.data_revision = self.data_revision.wrapping_add(1);
+                self.invalidate_rows();
                 cx.notify();
                 return;
             }
@@ -589,14 +738,19 @@ impl Catalog {
         // Detach so that selecting a row, which stops the catalog from inside
         // this task's update, does not cancel the task that is running.
         cx.spawn_in(window, async move |this, cx| {
+            let mut whole = false;
             while let Ok(first) = incoming.recv_async().await {
                 let mut batch = vec![first];
                 batch.extend(incoming.try_iter().take(255));
                 if this
-                    .update_in(cx, |app, _, cx| {
+                    .update_in(cx, |app, window, cx| {
+                        let known = requests_known(&mut whole, &batch);
                         if app.catalog.receive(token, batch, cx) {
                             // The host's live rows are in: Home saves them for next time.
-                            app.catalog_arrived(cx);
+                            app.catalog_arrived(window, cx);
+                        }
+                        if known && app.catalog.follows(token) && app.catalog.nothing_waits() {
+                            app.requests_settled(cx);
                         }
                     })
                     .is_err()
@@ -610,6 +764,16 @@ impl Catalog {
         cx.notify();
     }
 
+    /// Whether the watch behind `token` is current and its link is open.
+    fn follows(&self, token: u64) -> bool {
+        token == self.token && self.is_ready()
+    }
+
+    /// Whether no listed request waits, archived conversations included.
+    fn nothing_waits(&self) -> bool {
+        self.live.draft_waiting.is_empty() && self.live.waiting.values().all(HashSet::is_empty)
+    }
+
     /// Returns whether this batch made the catalog ready.
     fn receive(&mut self, token: u64, batch: Vec<CatalogEvent>, cx: &mut Context<Mobile>) -> bool {
         if token != self.token {
@@ -617,21 +781,26 @@ impl Catalog {
         }
         self.data_revision = self.data_revision.wrapping_add(1);
         self.invalidate_rows();
+        let mut ready = false;
         for event in batch {
             match event {
                 CatalogEvent::Disconnected(message) => {
-                    let _ = self.watch.take();
-                    self.state = State::Disconnected(message);
+                    self.lost(message);
+                    ready = false;
+                    break;
                 }
                 CatalogEvent::Live(event) => self.apply(*event),
-                // Activity applies a snapshot as it arrives, as before.
-                CatalogEvent::SnapshotComplete => {}
+                // Activity applies a snapshot as it arrives, as before. The
+                // reader task acts on the whole one.
+                CatalogEvent::SnapshotComplete | CatalogEvent::RequestsChanged => {}
             }
+            ready = !self.is_ready();
         }
         self.approval_count = self.count_approvals();
-        let ready = matches!(self.state, State::Loading);
         if ready {
             self.state = State::Ready;
+            self.backoff.opened(Instant::now());
+            self.resuming = false;
             self.dismissed_disconnect = None;
         }
         cx.notify();
@@ -650,13 +819,17 @@ impl Catalog {
 
     #[cfg(all(target_os = "ios", target_abi = "sim"))]
     pub(crate) fn disconnect_fixture_watch(&mut self, cx: &mut Context<Mobile>) {
+        // A host away for longer than the first attempts.
+        for _ in 0..3 {
+            self.backoff.started();
+        }
         self.ended(self.token, cx);
     }
 
     fn ended(&mut self, token: u64, cx: &mut Context<Mobile>) {
-        if token == self.token && matches!(self.state, State::Loading | State::Ready) {
-            let _ = self.watch.take();
-            self.state = State::Disconnected("The host stopped sending active sessions.".into());
+        // A `Disconnected` event has already released the watch it ended.
+        if token == self.token && (self.watch.is_some() || self.is_ready()) {
+            self.lost("The host stopped sending active sessions.".into());
             self.data_revision = self.data_revision.wrapping_add(1);
             self.invalidate_rows();
         }
@@ -664,7 +837,7 @@ impl Catalog {
     }
 
     fn apply(&mut self, event: LiveCatalogEvent) {
-        if self.live.apply(event) {
+        if self.live.apply(event) && !self.resuming {
             self.fold.clear();
         }
     }
@@ -696,14 +869,16 @@ impl Catalog {
                     )
                 })
                 .collect();
-            let (display_rows, counts) = if matches!(self.state, State::Ready) {
-                self.rows(projects, history)
-            } else {
+            // A host that is away still has its history; one that refused this
+            // phone shows nothing of what it said before.
+            let (display_rows, counts) = if self.refused() {
                 (Vec::new(), TreeCounts::default())
+            } else {
+                self.rows(projects, history)
             };
             self.display_rows = display_rows;
             self.counts = counts;
-            self.has_sessions = self.has_sessions();
+            self.has_sessions = self.has_sessions() || !history.is_empty();
             if let Some(split) = counts.first_unattached
                 && !self.detached_open()
             {
@@ -728,7 +903,7 @@ impl Catalog {
             let app = entity.read(cx);
             let catalog = &app.catalog;
             if index == 0 {
-                catalog.header(&entity, window, cx)
+                catalog.header(app, &entity, window, cx)
             } else {
                 let mut row_index = index - 1;
                 if let Some(split) = catalog.counts.first_unattached {
@@ -743,7 +918,7 @@ impl Catalog {
                     Some(node) => catalog
                         .session_row(index, node, &entity, window, cx)
                         .into_any_element(),
-                    None => catalog.footer(&entity, window, cx),
+                    None => catalog.footer(cx),
                 }
             }
         })
@@ -781,6 +956,18 @@ impl Catalog {
                 })),
         )
         .into_any_element()
+    }
+
+    pub(crate) fn set_search(
+        &mut self,
+        query: gpui::SharedString,
+        window: &mut Window,
+        cx: &mut Context<Mobile>,
+    ) {
+        self.query = query.clone();
+        self.search
+            .update(cx, |input, cx| input.set_value(query, window, cx));
+        self.reset_query();
     }
 
     #[cfg(all(target_os = "ios", target_abi = "sim"))]
@@ -831,7 +1018,13 @@ impl Catalog {
             })
     }
 
-    fn header(&self, entity: &Entity<Mobile>, window: &Window, cx: &App) -> gpui::AnyElement {
+    fn header(
+        &self,
+        app: &Mobile,
+        entity: &Entity<Mobile>,
+        window: &Window,
+        cx: &App,
+    ) -> gpui::AnyElement {
         let palette = Palette::get(cx);
         let mut view = column().pb_2();
         if !self.pinned_projects.is_empty() {
@@ -875,6 +1068,17 @@ impl Catalog {
                 .child(strip);
         }
         view = view.child(self.search_bar(entity, window, cx));
+        let retry = || {
+            button("catalog-retry", "Retry")
+                .disabled(self.pending.is_some())
+                .on_click(
+                    window.listener_for(entity, |app, _, window, cx| app.retry_catalog(window, cx)),
+                )
+        };
+        // Only All lists history, so only All can miss some of it.
+        let history = (self.filter == Filter::All)
+            .then(|| app.history_notice(entity, window, cx))
+            .flatten();
         match &self.state {
             State::Loading => {
                 return view
@@ -882,28 +1086,38 @@ impl Catalog {
                         palette,
                         Tone::Accent,
                         "LOADING",
-                        "Loading active sessions…",
+                        "Loading sessions…",
                         cx,
                     ))
                     .into_any_element();
             }
             State::UpdateHost => {
-                view = view.child(arcade::banner(
-                    palette,
-                    Tone::Warning,
-                    "HOST UPDATE",
-                    "Update OX on the host to list active sessions across projects.",
-                    cx,
-                ));
+                view = view
+                    .child(arcade::banner(
+                        palette,
+                        Tone::Warning,
+                        "HOST UPDATE",
+                        "Update OX on the host to list running sessions across projects.",
+                        cx,
+                    ))
+                    .child(retry());
+            }
+            State::Refused => {
+                view = view.child(entity.read(cx).refused_card(entity, true, window, cx));
             }
             State::Disconnected(message) => {
                 if self.dismissed_disconnect.as_deref() != Some(message.as_str()) {
                     let dismissed = message.clone();
+                    let next = if self.is_active() {
+                        "OX keeps trying."
+                    } else {
+                        "Tap Retry to ask again."
+                    };
                     view = view.child(arcade::banner_dismiss(
                         palette,
-                        Tone::Error,
-                        "DISCONNECTED",
-                        format!("Active sessions are not updating. {message}"),
+                        Tone::Muted,
+                        "OFFLINE",
+                        format!("Sessions are not updating. {next} {message}"),
                         "dismiss-catalog-disconnected",
                         window.listener_for(entity, move |app, _, _, cx| {
                             app.catalog.dismissed_disconnect = Some(dismissed.clone());
@@ -912,8 +1126,17 @@ impl Catalog {
                         cx,
                     ));
                 }
+                view = view.child(retry());
             }
-            State::Ready => {
+            State::Ready | State::Reconnecting => {
+                if !self.is_ready() {
+                    view = view.child(arcade::status_pill(
+                        palette,
+                        Tone::Muted,
+                        "RECONNECTING…",
+                        cx,
+                    ));
+                }
                 let rows = &self.display_rows;
                 // Keep the chips on screen while they are what empties the
                 // list, so the user can switch back.
@@ -941,31 +1164,38 @@ impl Catalog {
                     let scope = scope.clone();
                     let title = format!("{} · {}", scope.project.display(), scope.route.label());
                     arcade::tappable_card(("draft-approval", index), palette, false)
-                        .child(arcade::status_pill(
-                            palette,
-                            Tone::Warning,
-                            "NEEDS APPROVAL",
-                            cx,
-                        ))
+                        .child(arcade::status_pill(palette, Tone::Warning, "NEEDS YOU", cx))
                         .child(div().text_sm().text_color(rgb(palette.fg)).child(title))
                         .on_click(window.listener_for(entity, move |app, _, window, cx| {
                             app.open_catalog_draft_approval(scope.clone(), window, cx);
                         }))
                 }));
-                if self.counts.first_unattached.is_none() && rows.is_empty() && no_drafts {
+                let unread = self.filter == Filter::All && !app.history_complete();
+                let empty = self.counts.first_unattached.is_none() && rows.is_empty() && no_drafts;
+                if empty && unread && history.is_some() {
+                    // The notice below says why nothing is listed yet.
+                } else if empty {
                     let searching = !self.query.trim().is_empty();
                     let filtered = self.filter != Filter::All || searching;
                     view = view.child(
                         arcade::card(palette)
                             .items_center()
                             .py(px(16.))
-                            .when(!filtered, |card| card.child(arcade::ox(palette, 0, 2.)))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(rgb(palette.muted))
-                                    .child(catalog_rows::empty_message(self.filter, searching)),
-                            )
+                            .when(!filtered && !unread, |card| {
+                                card.child(arcade::ox(palette, 0, 2.))
+                            })
+                            .child(div().text_sm().text_color(rgb(palette.muted)).child(
+                                catalog_rows::empty_message(self.filter, searching, !unread),
+                            ))
+                            .when(unread, |card| {
+                                card.child(button("catalog-load-history", "Retry").on_click(
+                                    window.listener_for(entity, |app, _, window, cx| {
+                                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                        app.load_history(window, cx);
+                                        cx.notify();
+                                    }),
+                                ))
+                            })
                             .when(filtered, |card| {
                                 card.child(
                                     button("catalog-reset-filters", "Reset filters").on_click(
@@ -985,7 +1215,7 @@ impl Catalog {
                 } else {
                     let heading = match self.filter {
                         Filter::NeedsApproval => {
-                            format!("NEEDS APPROVAL · {}", self.counts.matched)
+                            format!("NEEDS YOU · {}", self.counts.matched)
                         }
                         Filter::Running => format!("RUNNING · {}", self.counts.matched),
                         Filter::All if self.counts.workers > 0 => {
@@ -1000,17 +1230,17 @@ impl Catalog {
                                 "WORKERS"
                             };
                             format!(
-                                "ACTIVE · {} {lead_noun} · {} {worker_noun}",
+                                "SESSIONS · {} {lead_noun} · {} {worker_noun}",
                                 self.counts.leads, self.counts.workers
                             )
                         }
-                        Filter::All => format!("ACTIVE SESSIONS · {}", rows.len()),
+                        Filter::All => format!("SESSIONS · {}", rows.len()),
                     };
                     view = view.child(arcade::section_rule(palette, heading, cx));
                 }
             }
         }
-        view.into_any_element()
+        view.children(history).into_any_element()
     }
 
     fn session_row(
@@ -1162,6 +1392,9 @@ impl Catalog {
                                                     cx,
                                                 ))
                                             })
+                                            .when(!waiting && !live, |item| {
+                                                item.children(row_age(palette, row.updated_at, cx))
+                                            })
                                             .child(
                                                 div()
                                                     .flex_shrink_0()
@@ -1299,6 +1532,9 @@ impl Catalog {
                                         cx,
                                     ))
                                 })
+                                .when(!waiting && !live, |item| {
+                                    item.children(row_age(palette, row.updated_at, cx))
+                                })
                                 .child(
                                     div()
                                         .flex_shrink_0()
@@ -1352,7 +1588,7 @@ impl Catalog {
         )
     }
 
-    fn footer(&self, entity: &Entity<Mobile>, window: &Window, cx: &App) -> gpui::AnyElement {
+    fn footer(&self, cx: &App) -> gpui::AnyElement {
         let palette = Palette::get(cx);
         let mut view = column();
         if self.pending.is_some() {
@@ -1363,16 +1599,6 @@ impl Catalog {
                 "Opening session…",
                 cx,
             ));
-        }
-        if matches!(self.state, State::UpdateHost | State::Disconnected(_)) {
-            view =
-                view.child(
-                    arcade::primary_keycap(button("catalog-retry", "Retry"), palette)
-                        .disabled(self.pending.is_some())
-                        .on_click(window.listener_for(entity, |app, _, window, cx| {
-                            app.retry_catalog(window, cx)
-                        })),
-                );
         }
         view.into_any_element()
     }
@@ -1436,7 +1662,9 @@ impl Catalog {
         projects: &[Project],
         history: &[(Scope, SessionView)],
     ) -> (Vec<TreeRow<Row>>, TreeCounts) {
-        // Browse starts from live matches. Their parents may exist only in Discover history.
+        // All lists what Home's ACTIVITY does: live sessions, then this host's
+        // history. Running and Needs you read facts only a live row carries.
+        // A live child's parent may still exist only in the history.
         let saved = session_tree::saved_sessions(history);
         let needle = self.query.trim().to_lowercase();
         let filtering = !needle.is_empty() || self.filter != Filter::All;
@@ -1480,21 +1708,25 @@ impl Catalog {
             );
             // The filter reads the same signed status and waiting set the row
             // draws, never anything this screen inferred.
-            let matched = live && text_matches && self.filter.keeps(&session.status, waiting);
+            let matched = (live || self.filter == Filter::All)
+                && text_matches
+                && self.filter.keeps(&session.status, waiting);
             let (role, origin) = session_tree::classify_session(lineage);
             let parent = session_tree::parent_lookup(
                 scope,
                 origin.as_ref(),
                 session_tree::session_parent_id(lineage),
             );
-            let running = !waiting && session.status == "running";
+            // History can still say running after the turn finished.
+            let status = if live { &session.status } else { "idle" };
+            let running = !waiting && status == "running";
             let row = Row {
                 scope: scope.clone(),
                 id: id.clone(),
                 title: title.clone(),
                 project,
                 route,
-                status: session.status.clone(),
+                status: status.to_owned(),
                 updated_at: session.updated_at,
                 waiting,
             };
@@ -1512,7 +1744,8 @@ impl Catalog {
             }
         };
         let mut inputs = Vec::new();
-        for (scope, sessions) in &self.live.sessions {
+        let live_sessions = self.state.shows_rows().then_some(&self.live.sessions);
+        for (scope, sessions) in live_sessions.into_iter().flatten() {
             for (id, session) in sessions {
                 if self.archived_id(scope, id) {
                     continue;
@@ -1524,6 +1757,18 @@ impl Catalog {
                     });
                 inputs.push(make_row(scope, session, lineage, true));
             }
+        }
+        if self.filter == Filter::All {
+            let listed: HashSet<_> = inputs.iter().map(|input| input.key.clone()).collect();
+            inputs.extend(
+                saved
+                    .iter()
+                    .filter(|((scope, id), _)| {
+                        !self.archived_id(scope, id)
+                            && !listed.contains(&((*scope).clone(), (*id).to_owned()))
+                    })
+                    .map(|((scope, _), row)| make_row(scope, row, row, false)),
+            );
         }
         session_tree::add_anchors(
             &mut inputs,
@@ -1553,5 +1798,100 @@ pub(crate) fn status_badge(status: ProjectStatus) -> Option<(Tone, &'static str)
         ProjectStatus::NeedsApproval => Some((Tone::Warning, "NEEDS YOU")),
         ProjectStatus::Live => Some((Tone::Success, "LIVE")),
         ProjectStatus::Idle => None,
+    }
+}
+
+/// How long ago an idle row changed, where a live one shows its pill.
+pub(crate) fn row_age(palette: Palette, updated_at: i64, cx: &App) -> Option<gpui::Div> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs() as i64);
+    (updated_at > 0).then(|| {
+        div()
+            .flex_shrink_0()
+            .font_family(cx.theme().mono_font_family.clone())
+            .text_xs()
+            .text_color(rgb(palette.muted))
+            .child(crate::all_hosts::age(now - updated_at))
+    })
+}
+
+/// A row's pill, or its age while it is idle.
+pub(crate) fn status_or_age(
+    palette: Palette,
+    status: ProjectStatus,
+    updated_at: i64,
+    cx: &App,
+) -> Option<gpui::Div> {
+    match status_badge(status) {
+        Some((tone, text)) => Some(arcade::status_pill(palette, tone, text, cx)),
+        None => row_age(palette, updated_at, cx),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ox_desk_core::runtime::Route;
+
+    fn live(event: LiveCatalogEvent) -> CatalogEvent {
+        CatalogEvent::Live(Box::new(event))
+    }
+
+    #[test]
+    fn requests_are_known_after_a_whole_snapshot_and_after_each_whole_change() {
+        let scope = Scope {
+            project: "/work".into(),
+            route: Route::CODEX_SUBSCRIPTION,
+        };
+        let waiting = |ids: &[&str]| {
+            live(LiveCatalogEvent::Waiting(
+                scope.clone(),
+                ids.iter().map(|id| (*id).to_owned()).collect(),
+            ))
+        };
+        let draft = || live(LiveCatalogEvent::DraftWaiting(scope.clone(), false));
+        let reset = || live(LiveCatalogEvent::Reset);
+        let mut whole = false;
+        // A snapshot in several batches: until the last, nothing may seem to wait.
+        assert!(!requests_known(&mut whole, &[reset(), draft()]));
+        assert!(!requests_known(
+            &mut whole,
+            &[live(LiveCatalogEvent::Replace(scope.clone(), vec![]))]
+        ));
+        assert!(!requests_known(
+            &mut whole,
+            &[CatalogEvent::RequestsChanged]
+        ));
+        assert!(requests_known(
+            &mut whole,
+            &[waiting(&["a"]), CatalogEvent::SnapshotComplete]
+        ));
+        // Answered elsewhere: one change, whole or split over two batches.
+        assert!(requests_known(
+            &mut whole,
+            &[draft(), waiting(&[]), CatalogEvent::RequestsChanged]
+        ));
+        assert!(!requests_known(&mut whole, &[draft()]));
+        assert!(requests_known(
+            &mut whole,
+            &[waiting(&["b"]), CatalogEvent::RequestsChanged]
+        ));
+        // The next change has begun behind this one.
+        assert!(!requests_known(
+            &mut whole,
+            &[CatalogEvent::RequestsChanged, draft()]
+        ));
+        // Changes to rows say nothing about requests.
+        assert!(!requests_known(
+            &mut whole,
+            &[live(LiveCatalogEvent::Replace(scope.clone(), vec![]))]
+        ));
+        // Another snapshot starts over.
+        assert!(!requests_known(
+            &mut whole,
+            &[CatalogEvent::SnapshotComplete, reset(), draft()]
+        ));
+        assert!(!whole);
     }
 }

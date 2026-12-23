@@ -52,6 +52,7 @@ pub mod worker_roster;
 pub mod runtime;
 
 pub mod titles;
+pub mod unconfirmed_sends;
 
 pub mod activity;
 pub mod cartridge;

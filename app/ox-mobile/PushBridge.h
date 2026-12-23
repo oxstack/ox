@@ -55,6 +55,13 @@ void ox_ios_push_read_authorization(uint64_t sequence);
 void ox_ios_push_register_for_remote_notifications(void);
 void ox_ios_push_open_settings(void);
 
+// Which request alerts the app makes unnecessary. References are the opaque
+// approval_ref values of the alerts themselves; several are separated by
+// newlines. Safe to call from any thread.
+void ox_ios_push_set_visible_requests(const uint8_t *_Nullable bytes, uintptr_t length);
+void ox_ios_push_remove_request(const uint8_t *bytes, uintptr_t length);
+void ox_ios_push_remove_requests_from(const uint8_t *hint_bytes, uintptr_t length);
+
 // Implemented by Rust in src/push/mod.rs. Declared here so the Objective-C
 // bridge compiles without a generated bridging header.
 void ox_ios_push_bridge_authorization(uint64_t sequence,
