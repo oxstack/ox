@@ -766,17 +766,13 @@ pub(super) struct PageCache {
 }
 
 impl super::Workspace {
-    /// What the threads of `host`, or of every host, are doing. A host that is offline adds
-    /// nothing: its last answer may no longer be true.
-    pub(crate) fn scene_fleet(
-        &self,
-        host: Option<&Option<String>>,
-        cx: &App,
-    ) -> ox_desk_core::home_scene::Fleet {
+    /// What the threads of every host are doing. A host that is offline adds nothing: its last
+    /// answer may no longer be true.
+    pub(crate) fn scene_fleet(&self, cx: &App) -> ox_desk_core::home_scene::Fleet {
         let mut fleet = ox_desk_core::home_scene::Fleet::default();
-        for (id, entry) in &self.inventory {
+        for entry in self.inventory.values() {
             let entry = entry.read(cx);
-            if entry.online() && host.is_none_or(|host| host == id) {
+            if entry.online() {
                 fleet.live += entry.running();
                 fleet.waiting += entry.waiting();
             }

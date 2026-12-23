@@ -224,18 +224,23 @@ impl Mobile {
         cx.notify();
     }
 
-    /// The threads the Home scene lights a screen for, on the hosts this Home lists.
+    /// The threads the Home scene lights a screen for, on the hosts this Home lists. A host
+    /// that is offline adds nothing: its last answer may no longer be true.
     fn scene_fleet(&self) -> Fleet {
         let count =
             |rows: &[Recent], status| rows.iter().filter(|row| row.status == status).count();
         if !self.all_hosts_selected() {
+            if !self.catalog.is_ready() {
+                return Fleet::default();
+            }
             return Fleet {
                 live: count(self.projects_ui.activity(), Status::Live),
                 waiting: self.waiting_approvals(),
             };
         }
         let mut fleet = Fleet::default();
-        for host in self.overview.built.iter().flat_map(|built| &built.hosts) {
+        let hosts = self.overview.built.iter().flat_map(|built| &built.hosts);
+        for host in hosts.filter(|host| host.connection == Connection::Online) {
             fleet.live += count(&host.rows, Status::Live);
             fleet.waiting += count(&host.rows, Status::NeedsApproval) + host.drafts;
         }

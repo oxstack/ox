@@ -510,11 +510,13 @@ impl Host {
     /// What the threads listed under the scene are doing: this host's, or every host's in the
     /// overview.
     fn scene_fleet(&self, overview: bool, cx: &App) -> ox_desk_core::home_scene::Fleet {
-        let host = self.link.remote().map(|host| host.id.clone());
+        if !overview {
+            return self.discovery.fleet();
+        }
         self.workspace
             .as_ref()
             .and_then(WeakEntity::upgrade)
-            .map(|ws| ws.read(cx).scene_fleet((!overview).then_some(&host), cx))
+            .map(|ws| ws.read(cx).scene_fleet(cx))
             .unwrap_or_default()
     }
 
