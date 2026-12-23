@@ -11,8 +11,8 @@ use axum::{
 };
 use ox_desk_core::host_protocol::{Client, Server, VERSION};
 use ox_pty::{
-    MouseAction, MouseButton, MouseEvent, MouseModifiers, MousePosition, ScrollOutcome, Terminal,
-    TerminalCommand, TerminalOptions, TerminalTheme,
+    Agent, MouseAction, MouseButton, MouseEvent, MouseModifiers, MousePosition, PtyInput,
+    ScrollOutcome, Terminal, TerminalCommand, TerminalOptions, TerminalTheme,
 };
 use serde::Deserialize;
 use std::{
@@ -88,7 +88,7 @@ enum Preset {
 }
 use crate::terminal_protocol::{
     ClientTheme, Control, Input, MAX_FRAME_BYTES, MAX_KEY_BYTES, MAX_OUTPUT_BYTES, Offers, Pointer,
-    PointerAction, PointerButton, TerminalNotice, TerminalSession, TerminalTarget,
+    PointerAction, PointerButton, ReplaceOutcome, TerminalNotice, TerminalSession, TerminalTarget,
     antigravity_login_url, clamp_size, claude_login_url, scroll_allowed,
 };
 enum Transport {
@@ -333,6 +333,10 @@ async fn serve(app: App, grant: Grant, mut ws: Transport, request: Request) {
         _ => None,
     };
     let interactive_shell = matches!(request.preset, Preset::Shell | Preset::ShellFrom);
+    let agent = match &target {
+        Some(TerminalTarget::NativeSession { scope, .. }) => correctable(scope.route.runtime),
+        _ => None,
+    };
     let mut lease = None;
     let mut approval = None;
     let login_matcher = match request.preset {
@@ -614,6 +618,7 @@ async fn serve(app: App, grant: Grant, mut ws: Transport, request: Request) {
             line_matcher: login_matcher,
             interactive_shell,
             output: None,
+            agent,
         },
     );
     let Ok((pty, screen, events)) = started else {
@@ -665,6 +670,30 @@ async fn serve(app: App, grant: Grant, mut ws: Transport, request: Request) {
     if session.info.is_none() {
         // Login and reviewed commands remain bound to their original connection.
         session.close();
+    }
+}
+
+impl From<ox_pty::ReplaceOutcome> for ReplaceOutcome {
+    fn from(outcome: ox_pty::ReplaceOutcome) -> Self {
+        match outcome {
+            ox_pty::ReplaceOutcome::Applied => Self::Applied,
+            ox_pty::ReplaceOutcome::Unconfirmed => Self::Unconfirmed,
+            ox_pty::ReplaceOutcome::Refused(reason) => Self::Refused {
+                reason: reason.as_str().into(),
+            },
+        }
+    }
+}
+
+/// The agents whose prompt takes a corrected word. Each one needs a passing
+/// `app/tests/stock_terminal_replace.py` for the client releases CI runs.
+fn correctable(runtime: ox_desk_core::runtime::Runtime) -> Option<Agent> {
+    use ox_desk_core::runtime::Runtime;
+    match runtime {
+        Runtime::Claude => Some(Agent::Claude),
+        Runtime::Codex => Some(Agent::Codex),
+        Runtime::OpenCode => Some(Agent::OpenCode),
+        Runtime::Antigravity | Runtime::Oxa => None,
     }
 }
 
@@ -758,6 +787,8 @@ async fn attach(
     let mut announced_scrolled_back = false;
     let mut viewport_changed = true;
     let mut pty_closed = false;
+    // Outcomes of this client's own replacements. Others never see them.
+    let (replaced, mut outcomes) = tokio::sync::mpsc::unbounded_channel();
     let mut paste: Option<(
         ox_pty::Paste,
         tokio::time::Instant,
@@ -791,6 +822,10 @@ async fn attach(
                 {
                     break;
                 }
+            },
+            Some((id, outcome)) = outcomes.recv() => {
+                let notice = TerminalNotice::Replaced { id, outcome };
+                if !ws.send(Control::Notice { notice }).await { break; }
             },
             msg=ws.recv(), if !pty_closed || (!viewport_changed && !updates.has_changed().unwrap_or(true))=>{
                 let Some(msg)=msg else{break};
@@ -839,26 +874,31 @@ async fn attach(
                         match &frame {
                             Ok(Input::Focus { focused: false }) => attachment.deactivate(),
                             Ok(Input::Focus { focused: true } | Input::Keys { .. } | Input::Key { .. } | Input::KeySequence { .. } | Input::Paste { .. }
-                                | Input::PasteChunk { first: true, .. } | Input::Mouse {
+                                | Input::Replace { .. } | Input::PasteChunk { first: true, .. } | Input::Mouse {
                                     pointer: Pointer { action: PointerAction::Press, .. },
                                 }) => attachment.activate(),
                             _ => {}
                         }
                         let finishing_paste = matches!(frame, Ok(Input::PasteChunk { last: true, .. }));
-                        let bytes = match frame {
-                            Ok(Input::Keys { text }) if text.len() <= MAX_KEY_BYTES => text.into_bytes(),
+                        let mut replacement = None;
+                        let input = match frame {
+                            Ok(Input::Keys { text }) if text.len() <= MAX_KEY_BYTES => PtyInput::typed(text.into_bytes()),
                             Ok(Input::Key { event }) if event.fits_frame() => {
                                 let Some(bytes) = encode_key(&mut screen.lock().unwrap(), &event)
                                 else { break };
-                                bytes
+                                PtyInput::typed(bytes)
                             }
                             Ok(Input::KeySequence { events }) if crate::terminal_protocol::key_sequence_fits(&events) => {
                                 let Some(bytes) = encode_keys(&mut screen.lock().unwrap(), &events)
                                 else { break };
-                                bytes
+                                PtyInput::typed(bytes)
                             }
                             Ok(Input::Paste { text }) if text.len() <= MAX_KEY_BYTES =>
-                                screen.lock().unwrap().input_modes().encode_paste(&text),
+                                PtyInput::paste(&text, screen.lock().unwrap().input_modes()),
+                            Ok(Input::Replace { id, old, new, suffix }) => {
+                                replacement = Some((id, old, new, suffix));
+                                PtyInput::other(Vec::new())
+                            }
                             Ok(Input::PasteChunk { text, first, last }) if text.len() <= MAX_KEY_BYTES => {
                                 if first {
                                     paste = Some((
@@ -869,7 +909,7 @@ async fn attach(
                                 }
                                 let Some((state, deadline, _)) = paste.as_mut() else { continue };
                                 *deadline = tokio::time::Instant::now() + PASTE_IDLE;
-                                state.chunk(&text, first, last)
+                                PtyInput::other(state.chunk(&text, first, last))
                             }
                             Ok(Input::Resize { rows, cols }) => {
                                 pty.resize(clamp_size(rows, cols));
@@ -887,7 +927,7 @@ async fn attach(
                                     screen.route_scroll(isize::from(rows), event.position, event.modifiers)
                                 };
                                 match routed {
-                                    Ok(ScrollOutcome::Input(bytes)) => bytes,
+                                    Ok(ScrollOutcome::Input(bytes)) => PtyInput::other(bytes),
                                     Ok(ScrollOutcome::Viewport) => {
                                         session.scrolled.store(true, Ordering::Relaxed);
                                         session.refresh();
@@ -909,11 +949,11 @@ async fn attach(
                                 let mut screen = screen.lock().unwrap();
                                 let event = pointer(event, screen.size());
                                 let Ok(bytes) = screen.encode_mouse(event) else { break };
-                                bytes
+                                PtyInput::other(bytes)
                             }
                             Ok(Input::Focus { focused }) => {
                                 let Ok(bytes) = screen.lock().unwrap().encode_focus(focused) else { break };
-                                bytes
+                                PtyInput::other(bytes)
                             }
                             Ok(Input::Theme { theme: client }) => {
                                 if screen.lock().unwrap().set_theme(&theme(client)).is_err() { break; }
@@ -961,14 +1001,14 @@ async fn attach(
                                 continue;
                             }
                             Ok(Input::ClipboardReply { id, text }) =>
-                                session.effects.clipboard_reply(attachment.id, id, text.as_deref()),
+                                PtyInput::other(session.effects.clipboard_reply(attachment.id, id, text.as_deref())),
                             Ok(Input::Close) => {
                                 session.close();
                                 continue;
                             }
                             _ => break,
                         };
-                        if bytes.is_empty() {
+                        if input.is_empty() && replacement.is_none() {
                             if finishing_paste { paste = None; }
                             continue;
                         }
@@ -978,13 +1018,27 @@ async fn attach(
                             viewport_changed = true;
                         }
                         if !allowed(app, grant) { break; }
-                        let Some(_input_lease) = crate::host_updates::TERMINALS.try_begin_input()
+                        let Some(input_lease) = crate::host_updates::TERMINALS.try_begin_input()
                         else {
                             ws.send_error(
                                 "The host is restarting to update. Reopen the terminal after it reconnects.",
                             )
                             .await;
                             break;
+                        };
+                        // The PTY thread decides about a replacement after this loop has
+                        // moved on, so the lease goes with it: an update waits for the
+                        // whole change or finds none of it.
+                        let mut input_lease = Some(input_lease);
+                        let input = match replacement {
+                            Some((id, old, new, suffix)) => {
+                                let (replaced, lease) = (replaced.clone(), input_lease.take());
+                                PtyInput::replace(old, new, suffix, Box::new(move |outcome| {
+                                    let _ = replaced.send((id, outcome.into()));
+                                    drop(lease);
+                                }))
+                            }
+                            None => input,
                         };
                         let revoked_access = async {
                             while allowed(app, grant) && revoked.changed().await.is_ok() {}
@@ -997,7 +1051,7 @@ async fn attach(
                         let send_outcome = tokio::select! {
                             biased;
                             _ = revoked_access => InputSend::Abort,
-                            sent = timeout(PASTE_IDLE, pty.send_input_async(bytes)) => match sent {
+                            sent = timeout(PASTE_IDLE, pty.queue_input_async(input)) => match sent {
                                 Ok(true) => InputSend::Sent,
                                 Ok(false) => InputSend::PtyClosed,
                                 Err(_) => InputSend::Abort,
@@ -1351,6 +1405,125 @@ mod tests {
             std::fs::read(project.join(".paste-capture")).unwrap(),
             wrapped.as_bytes(),
         );
+    }
+
+    /// A session whose program stands in for Claude Code's prompt.
+    fn agent_session(app: &App, project: PathBuf, script: &str) -> TerminalSession {
+        let info = TerminalSession {
+            id: crate::state::random(),
+            cwd: project.clone(),
+            target: TerminalTarget::HostShell,
+            title: None,
+            working_directory: None,
+        };
+        let (pty, screen, events) = Terminal::start_with_options(
+            project,
+            TerminalCommand {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), script.into()],
+            },
+            Box::new(|| Ok(())),
+            (24, 80),
+            TerminalOptions {
+                agent: Some(Agent::Claude),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let activity = crate::host_updates::TERMINALS.enter_starting().unwrap();
+        app.terminals.publish(
+            Session::new(Some(info.clone()), pty, screen, effects::Effects::default()),
+            events,
+            None,
+            activity,
+        );
+        info
+    }
+
+    #[tokio::test]
+    async fn only_the_client_that_asked_hears_what_became_of_a_replacement() {
+        let (_directory, project, app) = app();
+        // The word is on the screen from the start, so only the order of
+        // the input decides, not how fast this machine is.
+        let info = agent_session(
+            &app,
+            project.clone(),
+            "stty raw -echo; printf '\\033[?2004h\\342\\235\\257 fix teh'; \
+             dd bs=1 count=26 of=read 2>/dev/null; printf '\\rx\\r\\342\\235\\257 fix the '; \
+             dd bs=1 count=1 of=after 2>/dev/null; printf DONE; cat",
+        );
+        timeout(Duration::from_secs(5), async {
+            while app
+                .terminals
+                .get(&info.id)
+                .is_none_or(|s| !s.contains("fix teh"))
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let attach = OpenTerminal::Attach {
+            session: info.id.clone(),
+        };
+        let (mut asking, _first) = connect(&app, attach.clone()).await;
+        let (mut watching, _second) = connect(&app, attach).await;
+        session(&mut asking).await;
+        session(&mut watching).await;
+        // One client types and the other corrects: they share the record.
+        keys(&mut watching, "fix teh").await;
+        let typed = async {
+            while std::fs::read(project.join("read")).unwrap_or_default() != b"fix teh" {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        timeout(Duration::from_secs(5), typed).await.unwrap();
+        let replace = |id, new: &str| Input::Replace {
+            id,
+            old: "teh".into(),
+            new: new.into(),
+            suffix: "".into(),
+        };
+        // Out of bounds, so nothing is written.
+        for (id, new) in [(7, ""), (8, "the ")] {
+            asking.0.send_async(replace(id, new)).await.unwrap();
+        }
+        keys(&mut asking, "x").await;
+        let mut answers = Vec::new();
+        while answers.len() < 2 {
+            if let Event::Notice {
+                notice: TerminalNotice::Replaced { id, outcome },
+            } = event(&mut asking).await
+            {
+                answers.push((id, outcome));
+            }
+        }
+        let refused = ReplaceOutcome::Refused {
+            reason: "bounds".into(),
+        };
+        assert_eq!(answers[0], (7, refused));
+        assert_eq!(answers[1].0, 8);
+        // A slow machine can show the new word after the hold.
+        assert!(matches!(
+            answers[1].1,
+            ReplaceOutcome::Applied | ReplaceOutcome::Unconfirmed
+        ));
+        // The other client saw the change and no answer.
+        loop {
+            match event(&mut watching).await {
+                Event::Viewport(frame) if frame.grid.contents().contains("DONE") => break,
+                Event::Notice {
+                    notice: TerminalNotice::Replaced { .. },
+                } => panic!("the answer reached another client"),
+                _ => {}
+            }
+        }
+        assert_eq!(
+            std::fs::read_to_string(project.join("read")).unwrap(),
+            "fix teh\u{7f}\u{7f}\u{7f}\x1b[200~the \x1b[201~"
+        );
+        assert_eq!(std::fs::read(project.join("after")).unwrap(), b"x");
+        app.terminals.get(&info.id).unwrap().close();
     }
 
     #[tokio::test]

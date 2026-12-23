@@ -1041,7 +1041,10 @@ pastes the draft and presses Enter; **Insert draft** in the menu pastes it
 without Enter. Return and, on iPhone, Backspace in an empty compose line go to
 the program, and the key row always does. Direct typing is the default, because
 agent menus, slash commands and @-files answer each key as it arrives. OX
-remembers the last choice for agent sessions and for shells separately. On
+remembers the last choice for agent sessions and for shells separately. A
+swiped or dictated word goes to Claude Code and Codex as one paste, so Return
+right after it submits the prompt. Shells, OpenCode and Antigravity get its
+letters as keys. On
 Android the compose line corrects the word being typed and adds no capitals.
 
 A connected keyboard’s arrows, Escape, Tab, page keys and Control keys work in

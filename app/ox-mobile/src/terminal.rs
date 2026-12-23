@@ -2,6 +2,7 @@
 use crate::{
     arcade::{self, Palette, Tone},
     remote,
+    terminal_commit::{self, Commit},
     terminal_touch::{self, Kind, Reattach, Scrollback},
 };
 #[cfg(target_os = "android")]
@@ -26,7 +27,7 @@ use ox_host_web::{
     terminal_protocol::{
         CLIPBOARD_ANSWER_TIME, ClientTheme, Event, Grid, Input, MAX_COLS, MAX_ROWS, MIN_COLS,
         MIN_ROWS, OpenTerminal, Pointer, PointerAction, PointerButton, TerminalKey, TerminalNotice,
-        TerminalSession, normalize_keyboard_text, prompt_text,
+        TerminalSession, prompt_text,
     },
 };
 use std::{
@@ -1054,6 +1055,8 @@ impl Terminal {
                     self.scrollback.jump();
                 }
             }
+            // This app does not ask for replacements yet.
+            TerminalNotice::Replaced { .. } => {}
             TerminalNotice::Notification { title, body } => {
                 self.notice = Some(if title.is_empty() {
                     body
@@ -1270,7 +1273,24 @@ impl Terminal {
         {
             self.send_key(key);
         } else {
-            self.send_keys(&normalize_keyboard_text(text));
+            let runtime = match &self.request {
+                OpenTerminal::NativeSession { scope, .. } => Some(scope.route.runtime),
+                _ => None,
+            };
+            let bracketed = self
+                .grid
+                .as_ref()
+                .is_some_and(|grid| grid.presentation.bracketed_paste);
+            for commit in terminal_commit::plan(text, runtime, bracketed) {
+                let sent = match commit {
+                    Commit::Keys(keys) => self.send_keys(keys),
+                    Commit::Paste(text) => self.type_input(|operator| operator.paste(text)),
+                    Commit::Return => self.send_keys("\r"),
+                };
+                if !sent {
+                    break;
+                }
+            }
         }
         cx.notify();
     }

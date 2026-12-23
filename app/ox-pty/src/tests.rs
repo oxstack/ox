@@ -1,4 +1,4 @@
-use super::{Screen, Terminal};
+use super::{Agent, PtyInput, RefuseReason, ReplaceOutcome, Screen, Terminal};
 use super::{TerminalCommand, quote};
 use std::{
     ffi::OsString,
@@ -842,5 +842,174 @@ fn backspace_removes_a_whole_letter_in_a_program_that_reads_lines() {
     assert_eq!(
         std::fs::read(temp.path().join("received")).unwrap(),
         "blåbær\n".as_bytes()
+    );
+}
+
+/// A stand-in for an agent: `script` draws its prompt and keeps what it reads.
+fn agent(project: &Path, script: &str) -> State {
+    Terminal::start_with_options(
+        project.into(),
+        TerminalCommand {
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                format!("stty raw -echo; printf '\\033[?2004h\\342\\235\\257 '; {script}").into(),
+            ],
+        },
+        Box::new(|| Ok(())),
+        (24, 80),
+        super::TerminalOptions {
+            agent: Some(Agent::Claude),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+}
+
+fn replace(tty: &Terminal, old: &str, new: &str) -> flume::Receiver<ReplaceOutcome> {
+    let (answer, outcome) = flume::bounded(1);
+    assert!(tty.queue_input(PtyInput::replace(
+        old.into(),
+        new.into(),
+        " ".into(),
+        Box::new(move |outcome| answer.try_send(outcome).unwrap()),
+    )));
+    outcome
+}
+
+fn typed(tty: &Terminal, text: &str) {
+    assert!(tty.queue_input(PtyInput::typed(text.into())));
+}
+
+const LIMIT: Duration = Duration::from_secs(8);
+
+#[test]
+fn a_correction_waits_for_the_word_and_holds_what_follows() {
+    let temp = tempfile::tempdir().unwrap();
+    let swap = "\x7f\x7f\x7f\x1b[200~the \x1b[201~";
+    // Each part is read whole before the prompt shows it, so nothing the
+    // terminal sends early can be missed.
+    let (tty, screen, events) = agent(
+        temp.path(),
+        &format!(
+            "dd bs=1 count=7 of=typed 2>/dev/null; printf 'fix teh'; \
+             dd bs=1 count={} of=swap 2>/dev/null; printf '\\rx\\r\\342\\235\\257 fix the '; \
+             dd bs=1 count=2 of=after 2>/dev/null; printf DONE",
+            swap.len()
+        ),
+    );
+    wait(&screen, &events, |s| s.input_modes().bracketed_paste);
+    typed(&tty, "fix teh");
+    let outcome = replace(&tty, "teh", "the");
+    typed(&tty, "n");
+    typed(&tty, "\r");
+    assert_eq!(outcome.recv_timeout(LIMIT), Ok(ReplaceOutcome::Applied));
+    wait(&screen, &events, |s| output(s).contains("DONE"));
+    let read = |name: &str| std::fs::read_to_string(temp.path().join(name)).unwrap();
+    assert_eq!(
+        [read("typed"), read("swap"), read("after")],
+        ["fix teh", swap, "n\r"]
+    );
+}
+
+#[test]
+fn a_word_the_program_never_shows_stays_as_typed() {
+    let temp = tempfile::tempdir().unwrap();
+    let (tty, screen, events) = agent(
+        temp.path(),
+        "dd bs=1 count=9 of=read 2>/dev/null; printf DONE",
+    );
+    wait(&screen, &events, |s| s.input_modes().bracketed_paste);
+    typed(&tty, "fix teh");
+    let outcome = replace(&tty, "teh", "the");
+    typed(&tty, "n");
+    assert_eq!(
+        outcome.recv_timeout(LIMIT),
+        Ok(ReplaceOutcome::Refused(RefuseReason::Timeout))
+    );
+    wait(&screen, &events, |s| output(s).contains("DONE"));
+    let read = std::fs::read_to_string(temp.path().join("read")).unwrap();
+    assert_eq!(read, "fix teh n");
+}
+
+#[test]
+fn a_correction_longer_than_the_terminal_queue_arrives_whole() {
+    let temp = tempfile::tempdir().unwrap();
+    // The program stops reading until more input is waiting than the system
+    // takes at once, so the change is written in several parts.
+    let filler = "\x1b[D".repeat(4000);
+    let (tty, screen, events) = agent(
+        temp.path(),
+        &format!(
+            "while [ ! -e go ]; do sleep 0.01; done; \
+             dd bs=1 count={} of=filler 2>/dev/null; printf 'fix teh'; \
+             dd bs=1 count=19 of=swap 2>/dev/null; printf '\\rx\\r\\342\\235\\257 fix the '; cat",
+            filler.len() + 8
+        ),
+    );
+    wait(&screen, &events, |s| s.input_modes().bracketed_paste);
+    typed(&tty, &filler);
+    typed(&tty, " fix teh");
+    let outcome = replace(&tty, "teh", "the");
+    std::fs::write(temp.path().join("go"), "").unwrap();
+    // The wait starts when the earlier input is written, which is before a
+    // slow machine has read all of it. Either answer is right; half is not.
+    let outcome = outcome.recv_timeout(LIMIT).unwrap();
+    if outcome == ReplaceOutcome::Applied {
+        let swap = std::fs::read(temp.path().join("swap")).unwrap();
+        assert_eq!(swap, b"\x7f\x7f\x7f\x1b[200~the \x1b[201~");
+    } else {
+        assert_eq!(outcome, ReplaceOutcome::Refused(RefuseReason::Timeout));
+    }
+}
+
+#[test]
+fn a_program_or_terminal_that_ends_during_the_wait_is_answered() {
+    let ended = Ok(ReplaceOutcome::Refused(RefuseReason::Ended));
+    let temp = tempfile::tempdir().unwrap();
+    let (tty, screen, events) = agent(temp.path(), "dd bs=1 count=7 of=read 2>/dev/null");
+    wait(&screen, &events, |s| s.input_modes().bracketed_paste);
+    typed(&tty, "fix teh");
+    assert_eq!(replace(&tty, "teh", "the").recv_timeout(LIMIT), ended);
+
+    // Closing the terminal, as a host that stops does, writes nothing either.
+    let temp = tempfile::tempdir().unwrap();
+    let (tty, screen, events) = agent(temp.path(), "cat > read");
+    wait(&screen, &events, |s| s.input_modes().bracketed_paste);
+    typed(&tty, "fix teh");
+    let read = temp.path().join("read");
+    let deadline = Instant::now() + LIMIT;
+    while std::fs::read(&read).unwrap_or_default() != b"fix teh" {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let screen_in_use = screen.lock().unwrap();
+    let outcome = replace(&tty, "teh", "the");
+    drop(tty);
+    drop(screen_in_use);
+    assert_eq!(outcome.recv_timeout(LIMIT), ended);
+    wait(&screen, &events, |s| s.outcome.is_some());
+    assert_eq!(std::fs::read(&read).unwrap(), b"fix teh");
+}
+
+#[test]
+fn a_shell_is_never_corrected() {
+    let temp = tempfile::tempdir().unwrap();
+    let (tty, screen, events) = command(
+        temp.path(),
+        "stty raw -echo; printf '\\033[?2004h\\342\\235\\257 fix teh'; \
+         dd bs=1 count=8 of=read 2>/dev/null",
+        &[],
+    );
+    wait(&screen, &events, |s| output(s).contains("fix teh"));
+    typed(&tty, "fix teh");
+    assert_eq!(
+        replace(&tty, "teh", "the").recv_timeout(LIMIT),
+        Ok(ReplaceOutcome::Refused(RefuseReason::Unsupported))
+    );
+    wait(&screen, &events, |s| s.outcome.is_some());
+    assert_eq!(
+        std::fs::read(temp.path().join("read")).unwrap(),
+        b"fix teh "
     );
 }

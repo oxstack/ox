@@ -159,6 +159,8 @@ mod terminal_grid_smoke;
     )
 ))]
 compile_error!("paired-terminal-smoke is for simulator and debug builds only");
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod terminal_commit;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 #[path = "../../common/terminal_view.rs"]
 mod terminal_grid_view;

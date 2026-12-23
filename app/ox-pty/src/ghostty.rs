@@ -276,6 +276,30 @@ impl Engine {
         }
     }
 
+    /// Whether the program is between the start and end of one redraw.
+    pub(crate) fn synchronized_output(&self) -> bool {
+        self.mode(MODE_SYNCHRONIZED_OUTPUT)
+    }
+
+    /// Where the cursor stood when the viewport was last read, also when the
+    /// program hides it. `None` when it is outside the viewport.
+    pub(crate) fn cursor_position(&self) -> io::Result<Option<(u16, u16)>> {
+        // SAFETY: Each key is read with its C API output type.
+        unsafe {
+            if !read(
+                ghostty_render_state_get,
+                self.render,
+                RENDER_CURSOR_IN_VIEWPORT,
+            )? {
+                return Ok(None);
+            }
+            Ok(Some((
+                read(ghostty_render_state_get, self.render, RENDER_CURSOR_Y)?,
+                read(ghostty_render_state_get, self.render, RENDER_CURSOR_X)?,
+            )))
+        }
+    }
+
     fn mode(&self, mode: u16) -> bool {
         let mut config = Mode { mode, value: false };
         let result =

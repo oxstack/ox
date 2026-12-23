@@ -177,10 +177,13 @@ jobs:
         run: |
           rustup toolchain install 1.100.0 --profile minimal --no-self-update
           rustup default 1.100.0
+      - uses: ./.github/actions/ghostty-vt
       - name: Build the contract test while the stock clients install
         run: |
-          nohup sh -c 'cargo test --no-run --locked --manifest-path app/Cargo.toml -p ox-desk-core \
-            --test contract_protocol > "$RUNNER_TEMP/build.log" 2>&1; echo $? > "$RUNNER_TEMP/build.status"' &
+          nohup sh -c '{ cargo test --no-run --locked --manifest-path app/Cargo.toml -p ox-desk-core \
+              --test contract_protocol &&
+            cargo build --locked --manifest-path app/Cargo.toml -p ox-pty --example terminal_drive
+            } > "$RUNNER_TEMP/build.log" 2>&1; echo $? > "$RUNNER_TEMP/build.status"' &
       # desktop.yml's package job saves these on main. See app/ci/npm.sh.
       - uses: ./.github/actions/stock-client-downloads
       - name: Install stock Codex and Claude Code (${{ matrix.track }})
@@ -213,6 +216,20 @@ jobs:
             -- --ignored --exact installed_protocol
           cargo test --locked --manifest-path app/Cargo.toml -p ox-desk-core \
             --test sender_context_codex --test codex_permissions --test claude_prompt_context_live -- --ignored
+      # The host changes words only in clients that pass this. See `correctable`
+      # in ox-host-web/src/operator.rs.
+      - name: Corrections in the prompts of Claude Code and Codex
+        timeout-minutes: 10
+        run: |
+          drive=app/target/debug/examples/terminal_drive
+          clients="$RUNNER_TEMP/stock/node_modules/.bin"
+          python3 app/tests/stock_terminal_replace.py "$drive" --claude "$clients/claude" \
+            > "$RUNNER_TEMP/claude-replace.log" 2>&1 & claude=$!
+          failed=0
+          python3 app/tests/stock_terminal_replace.py "$drive" --codex "$clients/codex" || failed=1
+          wait "$claude" || failed=1
+          cat "$RUNNER_TEMP/claude-replace.log"
+          exit "$failed"
       - name: Report a latest-client break without blocking
         if: failure() && matrix.track == 'latest'
         run: echo "::warning title=Latest stock client::A protocol fixture fails against the latest Codex or Claude Code release. It does not block this push; the nightly CI run does."

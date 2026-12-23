@@ -208,6 +208,21 @@ cargo test --locked --test launcher_search a_subscription_session_can_consult_th
 
 Executable fixtures exercise Codex and Claude subscription launches without an API provider, catalog filtering, a multiline brief, strict and host permissions, the answer and an unavailable-model error. To check live Google-account access, follow the [design review walkthrough](configuration.md#ask-antigravity-for-a-design-review) with a model listed by the host’s own `agy models`.
 
+### Corrections in agent prompts
+
+The host changes a word in an agent's prompt only for clients that pass this
+fixture. It runs each stock client in OX's terminal with a temporary home and a
+loopback model, and compares every draft with the prompt the model received.
+
+```sh
+cargo build --locked --manifest-path app/Cargo.toml -p ox-pty --example terminal_drive
+python3 app/tests/stock_terminal_replace.py app/target/debug/examples/terminal_drive \
+  --claude "$(command -v claude)" --codex "$(command -v codex)" --opencode "$(command -v opencode)"
+```
+
+A slow machine may refuse a correction. The text then has to stay exactly as it
+was typed, and at least three quarters of the corrections have to be applied.
+
 ### Standalone OpenCode
 
 Run the local provider fixture against the candidate OX binary and the installed

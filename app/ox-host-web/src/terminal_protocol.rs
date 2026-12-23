@@ -37,10 +37,13 @@ pub(crate) const TERMINAL_PROTOCOLS: &[ProtocolSelection] = &[ProtocolSelection 
 /// its `Selected` frame. A host closes the connection on an input frame it
 /// does not know, so a client sends one of these only after it was named.
 #[cfg(any(feature = "server", test))]
-pub(crate) const HOST_FEATURES: &[&str] = &[SCROLL_TO_BOTTOM];
+pub(crate) const HOST_FEATURES: &[&str] = &[SCROLL_TO_BOTTOM, REPLACE_TEXT];
 /// Returns to the live end on request, and tells the client when the viewport
 /// leaves and reaches it.
 pub(crate) const SCROLL_TO_BOTTOM: &str = "scroll-to-bottom";
+/// Changes the word typed last in an agent's prompt, when the host can prove
+/// which word that is, and answers with [`TerminalNotice::Replaced`].
+pub(crate) const REPLACE_TEXT: &str = "replace-text";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ProtocolSelection {
@@ -311,15 +314,6 @@ pub fn prompt_text(text: &str) -> Option<String> {
     (!text.is_empty()).then(|| text.to_owned())
 }
 
-/// Convert native keyboard line breaks to terminal Return.
-pub fn normalize_keyboard_text(text: &str) -> std::borrow::Cow<'_, str> {
-    if text.contains('\n') {
-        text.replace("\r\n", "\r").replace('\n', "\r").into()
-    } else {
-        text.into()
-    }
-}
-
 #[derive(Clone, Serialize)]
 #[serde(tag = "preset", rename_all = "kebab-case")]
 pub enum OpenTerminal {
@@ -413,6 +407,17 @@ pub enum Input {
     ScrollAt {
         rows: i16,
         pointer: Pointer,
+    },
+    /// Change `old`, the text typed last, into `new` and `suffix`. The host
+    /// refuses when it cannot prove that `old` stands before the cursor, and
+    /// then types only `suffix`. `old` and `new` have 1 to 64 characters and
+    /// `suffix` at most one. The client never sends the same change again.
+    Replace {
+        /// Pairs the answer with this request.
+        id: u64,
+        old: String,
+        new: String,
+        suffix: String,
     },
     /// Return to the live end of the terminal.
     ScrollToBottom {
@@ -539,12 +544,43 @@ pub enum PointerButton {
 pub enum TerminalNotice {
     Bell,
     CopyUnavailable,
-    CommandOutput { text: String },
-    Title { title: String },
-    ClipboardWrite { text: String },
-    ClipboardRead { id: u64 },
-    SearchResult { found: bool },
-    Notification { title: String, body: String },
+    CommandOutput {
+        text: String,
+    },
+    Title {
+        title: String,
+    },
+    ClipboardWrite {
+        text: String,
+    },
+    ClipboardRead {
+        id: u64,
+    },
+    SearchResult {
+        found: bool,
+    },
+    Notification {
+        title: String,
+        body: String,
+    },
+    /// Sent only to the client that asked with [`Input::Replace`].
+    Replaced {
+        id: u64,
+        outcome: ReplaceOutcome,
+    },
+}
+
+/// What became of one [`Input::Replace`].
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplaceOutcome {
+    /// The program shows the new text.
+    Applied,
+    /// The new text was written and the program did not show it in time.
+    Unconfirmed,
+    /// Nothing was changed and only the suffix was typed. `reason` is for
+    /// diagnosis: newer hosts can give one this client does not know.
+    Refused { reason: String },
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -817,6 +853,39 @@ mod tests {
             ),
             ["scroll-to-bottom", "later"]
         );
+    }
+
+    #[test]
+    fn replacement_frames_keep_their_shape() {
+        assert_eq!(
+            serde_json::to_value(Input::Replace {
+                id: 7,
+                old: "teh".into(),
+                new: "the".into(),
+                suffix: " ".into(),
+            })
+            .unwrap(),
+            json!({"type": "replace", "id": 7, "old": "teh", "new": "the", "suffix": " "})
+        );
+        for (outcome, frame) in [
+            (ReplaceOutcome::Applied, json!("applied")),
+            (ReplaceOutcome::Unconfirmed, json!("unconfirmed")),
+            (
+                ReplaceOutcome::Refused {
+                    reason: "timeout".into(),
+                },
+                json!({"refused": {"reason": "timeout"}}),
+            ),
+        ] {
+            let frame = json!({"kind": "replaced", "id": 7, "outcome": frame});
+            let notice = TerminalNotice::Replaced { id: 7, outcome };
+            assert_eq!(serde_json::to_value(&notice).unwrap(), frame);
+            assert!(matches!(
+                serde_json::from_value(frame).unwrap(),
+                TerminalNotice::Replaced { id: 7, .. }
+            ));
+        }
+        assert!(HOST_FEATURES.contains(&"replace-text"));
     }
 
     #[test]
@@ -1102,12 +1171,6 @@ Paste code here if prompted > ";
             .unwrap(),
             json!({"preset":"antigravity-login"})
         );
-    }
-
-    #[test]
-    fn native_keyboard_commits_normalize_line_breaks_without_changing_unicode() {
-        assert_eq!(normalize_keyboard_text("漢字"), "漢字");
-        assert_eq!(normalize_keyboard_text("é\r\n終\n"), "é\r終\r");
     }
 
     #[test]

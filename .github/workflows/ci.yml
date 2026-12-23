@@ -521,6 +521,16 @@ jobs:
           python3 app/tests/opencode_host_bootstrap.py "${OX_TEST_OPENCODE_BIN}" target/debug/ox
           python3 app/tests/host_opencode_session.py "${OX_TEST_OPENCODE_BIN}" target/debug/ox app/target/debug/ox-host
 
+      # The host changes words only in clients that pass this. Claude Code and
+      # Codex run it in fast.yml. See `correctable` in ox-host-web/src/operator.rs.
+      - name: Corrections in the prompt of OpenCode
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          cargo build --locked --manifest-path app/Cargo.toml -p ox-pty --example terminal_drive
+          python3 app/tests/stock_terminal_replace.py \
+            app/target/debug/examples/terminal_drive --opencode "${OX_TEST_OPENCODE_BIN}"
+
       - name: Run stock Codex loopback fixtures
         timeout-minutes: 15
         run: |

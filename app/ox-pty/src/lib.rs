@@ -1,5 +1,6 @@
 //! An operator-owned terminal process and bounded in-memory VT screen.
 
+use correction::{Corrector, Step};
 use std::{
     collections::VecDeque,
     fs::File,
@@ -17,8 +18,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod correction;
 mod ghostty;
 
+pub use correction::{Agent, PtyInput, RefuseReason, ReplaceAnswer, ReplaceOutcome};
 pub use ghostty::{
     ClipboardReadAuthorizer, ClipboardReadDecision, ClipboardWriter, EffectHandler, InputModes,
     KeyEvent, MouseAction, MouseButton, MouseEvent, MouseModifiers, MousePosition, Paste, Rgb,
@@ -46,6 +49,8 @@ pub struct TerminalOptions {
     pub line_matcher: Option<LineMatcher>,
     pub interactive_shell: bool,
     pub output: Option<OutputTap>,
+    /// The agent whose prompt takes corrections. `None` for every other program.
+    pub agent: Option<Agent>,
 }
 
 pub struct Screen {
@@ -93,6 +98,18 @@ impl LineCapture {
 }
 
 impl Screen {
+    fn with_engine(engine: ghostty::Engine) -> Self {
+        Self {
+            engine,
+            started: false,
+            outcome: None,
+            echo: None,
+            line_capture: None,
+            captured_line: None,
+            output: None,
+        }
+    }
+
     pub fn started(&self) -> bool {
         self.started
     }
@@ -104,6 +121,21 @@ impl Screen {
 
     pub fn grid(&mut self) -> io::Result<Grid> {
         self.engine.grid()
+    }
+
+    /// The viewport and its cursor, also when the program hides it. `None`
+    /// while the program is redrawing or the cursor is outside the viewport.
+    fn settled_view(&mut self) -> io::Result<Option<(Grid, (u16, u16))>> {
+        if self.engine.synchronized_output() {
+            return Ok(None);
+        }
+        let grid = self.engine.grid()?;
+        Ok(self.engine.cursor_position()?.map(|cursor| (grid, cursor)))
+    }
+
+    /// The cursor in the viewport read last, also when the program hides it.
+    pub fn cursor_position(&self) -> io::Result<Option<(u16, u16)>> {
+        self.engine.cursor_position()
     }
 
     /// Take the dirty rows for the incremental viewport consumer.
@@ -296,7 +328,7 @@ impl TerminalProbe {
 }
 
 pub struct Terminal {
-    input: flume::Sender<Vec<u8>>,
+    input: flume::Sender<PtyInput>,
     wake: UnixStream,
     display: Arc<Mutex<Display>>,
     activity: Arc<TerminalActivity>,
@@ -368,21 +400,18 @@ impl Terminal {
             line_matcher,
             interactive_shell,
             output,
+            agent,
         } = options;
         engine.set_theme(&theme)?;
         engine.set_hooks(hooks);
         let screen = Arc::new(Mutex::new(Screen {
-            engine,
-            started: false,
-            outcome: None,
-            echo: None,
             line_capture: line_matcher.map(|matches| LineCapture {
                 matches,
                 pending: Vec::new(),
                 overflow: false,
             }),
-            captured_line: None,
             output,
+            ..Screen::with_engine(engine)
         }));
         let activity = Arc::new(TerminalActivity::new(interactive_shell));
         let terminal = Self {
@@ -418,6 +447,7 @@ impl Terminal {
                         &worker_screen,
                         &changed,
                         &activity,
+                        agent,
                     );
                     result.map_err(|e| e.to_string())
                 });
@@ -440,17 +470,18 @@ impl Terminal {
     }
 
     pub fn send(&self, data: Vec<u8>) -> bool {
-        data.len() <= 32 * 1024 && self.queue_input(data)
+        data.len() <= 32 * 1024 && self.queue_input(PtyInput::other(data))
     }
 
     /// Queue the encoded paste as one write batch so keystrokes cannot split it.
     pub fn send_paste(&self, data: Vec<u8>) -> bool {
-        self.queue_input(data)
+        self.queue_input(PtyInput::other(data))
     }
 
-    fn queue_input(&self, data: Vec<u8>) -> bool {
+    /// Queue input whose effect on an agent's prompt is known.
+    pub fn queue_input(&self, input: PtyInput) -> bool {
         self.activity.touch();
-        if self.input.try_send(data).is_err() {
+        if self.input.try_send(input).is_err() {
             return false;
         }
         self.notify();
@@ -458,8 +489,13 @@ impl Terminal {
     }
     /// Wait for space in the PTY input queue without blocking the caller's executor.
     pub async fn send_input_async(&self, data: Vec<u8>) -> bool {
+        self.queue_input_async(PtyInput::other(data)).await
+    }
+
+    /// Like [`Self::queue_input`], waiting for space in the queue.
+    pub async fn queue_input_async(&self, input: PtyInput) -> bool {
         self.activity.touch();
-        if self.input.send_async(data).await.is_err() {
+        if self.input.send_async(input).await.is_err() {
             return false;
         }
         self.notify();
@@ -609,11 +645,12 @@ fn supervise(
     mut master: File,
     child: &mut Child,
     wake: &mut UnixStream,
-    input: &flume::Receiver<Vec<u8>>,
+    input: &flume::Receiver<PtyInput>,
     desired: &Mutex<Display>,
     screen: &Mutex<Screen>,
     changed: &flume::Sender<()>,
     activity: &TerminalActivity,
+    agent: Option<Agent>,
 ) -> io::Result<Option<i32>> {
     let leader = child.id() as libc::pid_t;
     if let Ok(probe_master) = master.try_clone() {
@@ -644,6 +681,7 @@ fn supervise(
                 screen,
                 changed,
                 activity,
+                agent,
             )
         });
         drop(clear_foreground);
@@ -757,21 +795,138 @@ const ECHO_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const EXIT_TAIL_BYTES: usize = 1024 * 1024;
 const EXIT_TAIL_DEADLINE: Duration = Duration::from_millis(25);
 
+/// Reusable storage for one batch of program output.
+struct Output {
+    buffer: [u8; 16384],
+    overflow: [u8; 16384],
+    batch: Vec<u8>,
+    total: usize,
+}
+
+struct ReadEnd {
+    closed: bool,
+    error: Option<io::Error>,
+}
+
+impl Output {
+    fn new() -> Self {
+        Self {
+            buffer: [0; 16384],
+            overflow: [0; 16384],
+            batch: Vec::new(),
+            total: 0,
+        }
+    }
+
+    fn data(&self) -> &[u8] {
+        if self.batch.is_empty() {
+            &self.buffer[..self.total]
+        } else {
+            &self.batch
+        }
+    }
+
+    /// Read what the program has written, up to one batch.
+    fn read(&mut self, master: &mut File) -> ReadEnd {
+        self.batch.clear();
+        self.total = 0;
+        let mut end = ReadEnd {
+            closed: false,
+            error: None,
+        };
+        loop {
+            let result = if self.batch.is_empty() && self.total < self.buffer.len() {
+                master.read(&mut self.buffer[self.total..])
+            } else {
+                master.read(&mut self.overflow)
+            };
+            match result {
+                Ok(0) => {
+                    end.closed = true;
+                    break;
+                }
+                Ok(n) => {
+                    if self.batch.is_empty() && self.total < self.buffer.len() {
+                        self.total += n;
+                    } else {
+                        if self.batch.is_empty() {
+                            self.batch
+                                .reserve((self.total + n).clamp(64 * 1024, READ_BATCH_LIMIT));
+                            self.batch.extend_from_slice(&self.buffer[..self.total]);
+                        }
+                        self.batch.extend_from_slice(&self.overflow[..n]);
+                        self.total += n;
+                    }
+                    if self.total >= READ_BATCH_LIMIT {
+                        break;
+                    }
+                }
+                Err(e) if e.raw_os_error() == Some(libc::EIO) => {
+                    end.closed = true;
+                    break;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => {
+                    end.error = Some(e);
+                    break;
+                }
+            }
+        }
+        end
+    }
+
+    fn release_unused(&mut self) {
+        if self.batch.is_empty() && self.batch.capacity() > 0 {
+            self.batch = Vec::new();
+        }
+    }
+}
+
+/// Write queued input until the program stops taking it.
+fn write_input(master: &mut File, pending: &mut VecDeque<u8>) -> io::Result<bool> {
+    match master.write(pending.as_slices().0) {
+        Ok(n) => {
+            pending.drain(..n);
+            Ok(true)
+        }
+        Err(e)
+            if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::Interrupted =>
+        {
+            Ok(false)
+        }
+        // The child can exit before reading a queued reply. Still drain
+        // its output and report the real wait status.
+        Err(e) if e.raw_os_error() == Some(libc::EIO) => {
+            pending.clear();
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// The terminal's local modes. The master reports the ones the program set.
+fn local_modes(fd: RawFd) -> Option<libc::tcflag_t> {
+    let mut mode = std::mem::MaybeUninit::<libc::termios>::uninit();
+    (unsafe { libc::tcgetattr(fd, mode.as_mut_ptr()) } == 0)
+        .then(|| unsafe { mode.assume_init() }.c_lflag)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn pump(
     master: &mut File,
     wake: &mut UnixStream,
     exited: RawFd,
-    input: &flume::Receiver<Vec<u8>>,
+    input: &flume::Receiver<PtyInput>,
     desired: &Mutex<Display>,
     screen: &Mutex<Screen>,
     changed: &flume::Sender<()>,
     activity: &TerminalActivity,
+    agent: Option<Agent>,
 ) -> io::Result<bool> {
     let mut pending = VecDeque::<u8>::new();
-    let mut buffer = [0; 16384];
-    let mut overflow = [0; 16384];
-    let mut batch = Vec::<u8>::new();
+    let mut corrector = Corrector::new(agent);
+    let mut output = Output::new();
     let (mut size, mut last_echo) = {
         let view = screen.lock().unwrap();
         (view.size(), view.echo)
@@ -786,11 +941,58 @@ fn pump(
             // Once the slave side is closed, `POLLOUT` will never fire again;
             // drop queued input so bounded `send_input_async` callers never stall.
             pending.clear();
+            corrector.clear();
             while input.try_recv().is_ok() {}
-        } else if pending.is_empty()
-            && let Ok(bytes) = input.try_recv()
-        {
-            pending.extend(bytes);
+        } else {
+            corrector.take_input(input);
+        }
+        while slave_open && pending.is_empty() {
+            if input.is_disconnected() {
+                return Ok(false);
+            }
+            let mut up_to_date = true;
+            if corrector.reads_screen() {
+                let end = output.read(master);
+                if output.total > 0 {
+                    activity.touch();
+                    let mut view = screen.lock().unwrap();
+                    view.process(output.data());
+                    view.queue_replies(&mut pending);
+                    drop(view);
+                    let _ = changed.try_send(());
+                }
+                output.release_unused();
+                if let Some(e) = end.error {
+                    return Err(e);
+                }
+                if end.closed {
+                    slave_open = false;
+                    pending.clear();
+                    corrector.clear();
+                    break;
+                }
+                // An answer to the program goes before new input.
+                if !pending.is_empty() {
+                    break;
+                }
+                // A full batch means that more output is waiting.
+                up_to_date = output.total < READ_BATCH_LIMIT;
+            }
+            let line_mode =
+                || local_modes(master.as_raw_fd()).is_none_or(|modes| modes & libc::ICANON != 0);
+            match corrector.advance(Instant::now(), screen, up_to_date, line_mode) {
+                Step::Write(bytes) => pending.extend(bytes),
+                // Leave no time for the screen to change after the check.
+                Step::Correct(bytes) => {
+                    pending.extend(bytes);
+                    if write_input(master, &mut pending)? {
+                        activity.touch();
+                    }
+                }
+                Step::Again => {}
+                Step::Rest => break,
+            }
+            corrector.take_input(input);
         }
         let (new_size, observe_echo) = {
             let display = desired.lock().unwrap();
@@ -823,7 +1025,13 @@ fn pump(
         ];
         // A password reader can switch termios after writing its prompt, or without any
         // output at all. Only a live phone terminal needs this bounded idle mode check.
-        let timeout = if observe_echo { 200 } else { -1 };
+        let mut timeout = if observe_echo { 200 } else { -1 };
+        if let Some(deadline) = corrector.deadline().filter(|_| pending.is_empty()) {
+            // Round up, so the deadline has passed when the wait ends.
+            let left = deadline.saturating_duration_since(Instant::now());
+            let left = left.as_micros().div_ceil(1000) as libc::c_int;
+            timeout = if timeout < 0 { left } else { timeout.min(left) };
+        }
         let ready = unsafe { libc::poll(fds.as_mut_ptr(), 3, timeout) };
         if ready < 0 {
             let e = io::Error::last_os_error();
@@ -832,8 +1040,8 @@ fn pump(
             }
             return Err(e);
         }
-        if ready == 0 && batch.capacity() > 0 {
-            batch = Vec::new();
+        if ready == 0 {
+            output.batch = Vec::new();
         }
         if observe_echo {
             let should_check = ready == 0
@@ -841,9 +1049,7 @@ fn pump(
                 || last_echo_check.is_none_or(|at| at.elapsed() >= ECHO_POLL_INTERVAL);
             if should_check {
                 last_echo_check = Some(Instant::now());
-                let mut mode = std::mem::MaybeUninit::<libc::termios>::uninit();
-                let echo = (unsafe { libc::tcgetattr(master.as_raw_fd(), mode.as_mut_ptr()) } == 0)
-                    .then(|| unsafe { mode.assume_init() }.c_lflag & libc::ECHO != 0);
+                let echo = local_modes(master.as_raw_fd()).map(|modes| modes & libc::ECHO != 0);
                 if echo != last_echo {
                     last_echo = echo;
                     let mut view = screen.lock().unwrap();
@@ -853,98 +1059,44 @@ fn pump(
             }
         }
         if fds[1].revents != 0 {
-            let _ = wake.read(&mut buffer);
+            let _ = wake.read(&mut output.buffer);
             if input.is_disconnected() {
                 return Ok(false);
             }
         }
-        if fds[0].revents & libc::POLLOUT != 0 && !pending.is_empty() {
-            match master.write(pending.as_slices().0) {
-                Ok(n) => {
-                    pending.drain(..n);
-                    activity.touch();
-                }
-                Err(e)
-                    if e.kind() == io::ErrorKind::WouldBlock
-                        || e.kind() == io::ErrorKind::Interrupted => {}
-                // The child can exit before reading a queued reply. Still drain
-                // its output and report the real wait status.
-                Err(e) if e.raw_os_error() == Some(libc::EIO) => pending.clear(),
-                Err(e) => return Err(e),
-            }
+        if fds[0].revents & libc::POLLOUT != 0
+            && !pending.is_empty()
+            && write_input(master, &mut pending)?
+        {
+            activity.touch();
         }
         if fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
-            batch.clear();
-            let mut total = 0usize;
-            let mut read_err: Option<io::Error> = None;
-            loop {
-                let result = if batch.is_empty() && total < buffer.len() {
-                    master.read(&mut buffer[total..])
-                } else {
-                    master.read(&mut overflow)
-                };
-                match result {
-                    Ok(0) => {
-                        slave_open = false;
-                        break;
-                    }
-                    Ok(n) => {
-                        if batch.is_empty() && total < buffer.len() {
-                            total += n;
-                        } else {
-                            if batch.is_empty() {
-                                batch.reserve((total + n).clamp(64 * 1024, READ_BATCH_LIMIT));
-                                batch.extend_from_slice(&buffer[..total]);
-                            }
-                            batch.extend_from_slice(&overflow[..n]);
-                            total += n;
-                        }
-                        if total >= READ_BATCH_LIMIT {
-                            break;
-                        }
-                    }
-                    Err(e) if e.raw_os_error() == Some(libc::EIO) => {
-                        slave_open = false;
-                        break;
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(e) => {
-                        read_err = Some(e);
-                        break;
-                    }
-                }
-            }
+            let end = output.read(master);
+            slave_open = !end.closed;
             if !slave_open {
                 pending.clear();
+                corrector.clear();
                 while input.try_recv().is_ok() {}
             }
-            if total > 0 {
+            if output.total > 0 {
                 activity.touch();
-                let data = if batch.is_empty() {
-                    &buffer[..total]
-                } else {
-                    &batch[..]
-                };
                 {
                     let mut view = screen.lock().unwrap();
-                    view.process(data);
+                    view.process(output.data());
                     view.queue_replies(&mut pending);
                 }
                 if !slave_open {
                     pending.clear();
                 }
                 let _ = changed.try_send(());
-                if batch.is_empty() && batch.capacity() > 0 {
-                    batch = Vec::new();
-                }
-                if let Some(e) = read_err {
+                output.release_unused();
+                if let Some(e) = end.error {
                     return Err(e);
                 }
                 if slave_open && fds[2].revents == 0 {
                     continue;
                 }
-            } else if let Some(e) = read_err {
+            } else if let Some(e) = end.error {
                 return Err(e);
             }
         }
@@ -956,16 +1108,16 @@ fn pump(
                 let deadline = Instant::now() + EXIT_TAIL_DEADLINE;
                 let mut drained = 0usize;
                 while drained < EXIT_TAIL_BYTES && Instant::now() < deadline {
-                    batch.clear();
+                    output.batch.clear();
                     let mut chunk = 0usize;
                     let mut done = false;
                     while drained + chunk < EXIT_TAIL_BYTES
                         && chunk < READ_BATCH_LIMIT
                         && Instant::now() < deadline
                     {
-                        match master.read(&mut buffer) {
+                        match master.read(&mut output.buffer) {
                             Ok(n) if n > 0 => {
-                                batch.extend_from_slice(&buffer[..n]);
+                                output.batch.extend_from_slice(&output.buffer[..n]);
                                 chunk += n;
                             }
                             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -976,7 +1128,7 @@ fn pump(
                         }
                     }
                     if chunk > 0 {
-                        screen.lock().unwrap().process(&batch);
+                        screen.lock().unwrap().process(&output.batch);
                         drained += chunk;
                     }
                     if done {
