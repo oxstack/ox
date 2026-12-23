@@ -82,13 +82,17 @@ pub(super) fn start(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mobi
         project: "/work/notes".into(),
         route: Route::CODEX_SUBSCRIPTION,
     };
+    // Two and three hours old, so rows show an age a user would see.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs() as i64);
     let rows = ["Hello", "Review the alignment of the phone interface with a session title that extends beyond the entire width of the display"]
         .into_iter().enumerate().map(|(i, title)| SessionView {
             id: format!("alignment-{i}"),
             title: title.into(),
             parent: None,
             status: "idle".into(),
-            updated_at: 2 - i as i64,
+            updated_at: now - (2 + i as i64) * 3600,
             capabilities: Vec::new(),
             detail: serde_json::Value::Null,
         }).collect();

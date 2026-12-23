@@ -26,12 +26,19 @@ pub(crate) fn watch() -> flume::Receiver<()> {
 }
 
 /// Say whether Back does something in the app. Only a change crosses into Java.
-pub(crate) fn set_enabled(enabled: bool) {
+///
+/// `render` calls this, and GPUI may run it on a heap stack segment. ART checks
+/// the stack pointer against the thread's own stack and answers every call from
+/// a segment with `StackOverflowError`, so the call waits until the frame is done.
+pub(crate) fn set_enabled(enabled: bool, cx: &mut gpui::App) {
+    if ENABLED.swap(enabled, Ordering::AcqRel) != enabled {
+        cx.defer(move |_| register(enabled));
+    }
+}
+
+fn register(enabled: bool) {
     use gpui_mobile::android::jni::{activity, find_app_class, with_env};
 
-    if ENABLED.swap(enabled, Ordering::AcqRel) == enabled {
-        return;
-    }
     let result = with_env(|env| {
         let class = find_app_class(env, "dev.ox.mobile.OxBack")?;
         let activity = activity(env)?;

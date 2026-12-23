@@ -3985,7 +3985,10 @@ impl Mobile {
             History::Loading => Reply::Waiting,
             _ => Reply::Failed,
         };
-        let failed = directory == Reply::Failed || history == Reply::Failed;
+        // While a reply is still due the line says so, and there is nothing to retry.
+        let failed = directory != Reply::Waiting
+            && history != Reply::Waiting
+            && (directory == Reply::Failed || history == Reply::Failed);
         let text = crate::launch_cache::note(&age, directory, history);
         Some(
             row()

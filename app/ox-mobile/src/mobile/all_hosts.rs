@@ -968,7 +968,7 @@ impl Mobile {
         let busy = self.busy;
         let trailing = match action {
             // A standalone chevron beside the workers arrow looks like
-            // another disclosure and can wrap onto an empty line.
+            // another disclosure.
             pure::LineAction::OpenHome if counts.other_workers > 0 => older.clone(),
             pure::LineAction::OpenHome => Some(pure::header_trailing(left_out)),
             pure::LineAction::ToggleNote => {
@@ -986,7 +986,6 @@ impl Mobile {
             ))))
             .flex()
             .flex_1()
-            .flex_wrap()
             .items_center()
             .gap_x(px(8.))
             .min_h(px(arcade::TOUCH_TARGET))
@@ -1018,11 +1017,22 @@ impl Mobile {
                         }
                     }))
             })
-            .child(host_name(&host.name, palette, cx))
-            .child(small(status.to_owned(), palette))
+            // A long status goes under the name. The trailing text keeps its
+            // place at the edge instead of wrapping onto a line of its own.
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_x(px(8.))
+                    .min_w_0()
+                    .child(host_name(&host.name, palette, cx))
+                    .child(small(status.to_owned(), palette)),
+            )
             .children(trailing.map(|text| {
                 small(text, palette)
-                    .ml_auto()
+                    .flex_shrink_0()
                     .font_family(cx.theme().mono_font_family.clone())
             }));
         let workers = pure::left_out(0, counts.other_workers).map(|label| {

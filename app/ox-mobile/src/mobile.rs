@@ -7012,7 +7012,7 @@ impl Render for Mobile {
         }
         let keyboard_done = self.keyboard_done_offered(window, cx);
         #[cfg(target_os = "android")]
-        crate::android_back::set_enabled(self.back_step(cx).is_some());
+        crate::android_back::set_enabled(self.back_step(cx).is_some(), cx);
         let palette = Palette::get(cx);
         let mut activity = match self.screen {
             _ if restoring_session => Some((Scene::Loading, 0)),
@@ -8068,8 +8068,12 @@ impl Mobile {
                 })
                 .active(move |style| style.bg(rgb(active_tab_bg)))
                 .child(
+                    // The badge is taller than the icon. It may overlap the
+                    // padding, but it must not move this tab's label or
+                    // make the whole bar taller.
                     div()
                         .flex()
+                        .h(px(14.))
                         .items_center()
                         .justify_center()
                         .gap(px(4.))
@@ -8077,8 +8081,9 @@ impl Mobile {
                         .when_some(badge.filter(|count| *count > 0), |row, count| {
                             row.child(
                                 div()
+                                    .flex_shrink_0()
                                     .px(px(5.))
-                                    .py(px(1.))
+                                    .line_height(gpui::relative(1.2))
                                     .rounded(px(4.))
                                     .bg(rgb(arcade::mix(palette.panel, palette.warning, 22)))
                                     .border_1()

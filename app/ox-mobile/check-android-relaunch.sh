@@ -176,6 +176,8 @@ rotate() {
   sleep 3
 }
 timeout 10 "$adb" shell settings put system accelerometer_rotation 0 || true
+# Android reports the window drawn before the first GPUI frame is on screen.
+sleep 3
 capture pair-portrait
 rotate 1
 capture pair-landscape
