@@ -9,7 +9,7 @@ use crate::{
     reconnect,
 };
 use gpui::{AnyElement, IntoElement, ParentElement as _, Styled as _, prelude::FluentBuilder as _};
-use gpui_component::Disableable as _;
+use gpui_component::{Disableable as _, button::Button};
 use ox_desk_core::usage::overview::ago;
 use std::{io, time::Instant};
 
@@ -130,7 +130,8 @@ impl Mobile {
         cx: &App,
     ) -> AnyElement {
         if self.recovery.refused() {
-            return self.refused_card(entity, window, cx);
+            let primary = matches!(self.screen, Screen::Sessions | Screen::Conversation);
+            return self.refused_card(entity, primary, window, cx);
         }
         if self.recovery.offline() {
             return self.offline_card(entity, window, cx);
@@ -268,13 +269,31 @@ impl Mobile {
             .into_any_element()
     }
 
+    /// The open session's own actions give way to **Pair again** once the host
+    /// has refused this phone, so the view keeps one primary action.
+    pub(super) fn primary_action(&self, button: Button, palette: Palette) -> Button {
+        if self.recovery.refused() {
+            button.h(px(arcade::PRIMARY_HEIGHT))
+        } else {
+            arcade::primary_keycap(button, palette)
+        }
+    }
+
+    /// `primary` is off on a screen that has a primary action of its own.
     pub(crate) fn refused_card(
         &self,
         entity: &Entity<Self>,
+        primary: bool,
         window: &Window,
         cx: &App,
     ) -> AnyElement {
         let palette = Palette::get(cx);
+        let pair = button("pair-again", "Pair again");
+        let pair = if primary {
+            arcade::primary_keycap(pair, palette)
+        } else {
+            pair.min_h(px(arcade::TOUCH_TARGET))
+        };
         column()
             .flex_shrink_0()
             .child(arcade::banner(
@@ -285,8 +304,7 @@ impl Mobile {
                 cx,
             ))
             .child(
-                arcade::primary_keycap(button("pair-again", "Pair again"), palette)
-                    .w_full()
+                pair.w_full()
                     .disabled(self.busy)
                     .on_click(window.listener_for(entity, |app, _, window, cx| {
                         arcade::haptics::trigger(arcade::haptics::Haptic::Light);

@@ -4783,7 +4783,7 @@ impl Mobile {
         cx: &App,
     ) -> Option<AnyElement> {
         if self.catalog.refused() {
-            return Some(self.refused_card(entity, window, cx));
+            return Some(self.refused_card(entity, true, window, cx));
         }
         self.catalog.disconnected().then(|| {
             button("reconnect-live-sessions", "Reconnect live sessions")
@@ -5335,7 +5335,7 @@ impl Mobile {
     }
 
     fn can_submit(&self) -> bool {
-        self.can_compose_turn() && !self.image_picker.is_encoding()
+        self.can_compose_turn() && !self.attachment_on_its_way()
     }
 
     /// Slash commands the phone can run from the conversation itself. The
@@ -5607,7 +5607,7 @@ impl Mobile {
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.image_picker.is_encoding() {
+        if self.attachment_on_its_way() {
             return;
         }
         self.image_picker.invalidate();
@@ -10012,8 +10012,9 @@ impl Mobile {
                 view.child(self.connection(entity, window, cx))
             })
             .child(
-                arcade::primary_keycap(button("new-conversation", "New conversation"), palette)
+                self.primary_action(button("new-conversation", "New conversation"), palette)
                     .w_full()
+                    .disabled(self.recovery.refused())
                     .on_click(window.listener_for(entity, |app, _, window, cx| {
                         app.interrupt_tap();
                         app.creating = true;
@@ -13253,7 +13254,7 @@ impl Mobile {
                             |progress, name| {
                                 let generation = self.move_offer_generation;
                                 progress.child(
-                                    arcade::primary_keycap(
+                                    self.primary_action(
                                         button(
                                             "open-moved-conversation",
                                             format!("Open on {name}"),
@@ -13513,7 +13514,7 @@ impl Mobile {
                                     },
                                 )
                                 .child(
-                                    arcade::primary_keycap(
+                                    self.primary_action(
                                         button("send", if running { "Steer" } else { "Send" }),
                                         palette,
                                     )
@@ -13685,7 +13686,7 @@ impl Mobile {
                 };
                 let base = button(("decision", index), decision.label.clone()).w_full();
                 let decision_btn = if is_primary {
-                    arcade::primary_keycap(base, palette)
+                    self.primary_action(base, palette)
                 } else if is_negative {
                     base.danger().h(px(arcade::PRIMARY_HEIGHT))
                 } else {

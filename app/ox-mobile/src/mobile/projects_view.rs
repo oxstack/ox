@@ -1864,16 +1864,23 @@ impl Mobile {
             );
         let actions = row()
             .when(support.scratch, |line| {
-                let start = arcade::primary_keycap(button("new-thread", "New thread"), palette)
-                    .flex_1()
-                    .min_w_0()
-                    .rounded_r_none()
-                    .px_1()
-                    .disabled(self.busy)
-                    .accessibility_label(format!("Start a new thread on {host}"))
-                    .on_click(window.listener_for(entity, |app, _, window, cx| {
-                        app.start_new_thread(false, window, cx)
-                    }));
+                // A host that refused this phone has one way forward: its card.
+                let refused = self.catalog.refused();
+                let start = button("new-thread", "New thread");
+                let start = if refused {
+                    start.h(px(arcade::PRIMARY_HEIGHT))
+                } else {
+                    arcade::primary_keycap(start, palette)
+                }
+                .flex_1()
+                .min_w_0()
+                .rounded_r_none()
+                .px_1()
+                .disabled(self.busy || refused)
+                .accessibility_label(format!("Start a new thread on {host}"))
+                .on_click(window.listener_for(entity, |app, _, window, cx| {
+                    app.start_new_thread(false, window, cx)
+                }));
                 // Draw the caret from pixels. The Android font set is limited.
                 let caret = div().flex().flex_col().items_center().children(
                     [12., 8., 4.].map(|width| div().w(px(width)).h(px(2.)).bg(rgb(palette.fg))),
@@ -1884,7 +1891,7 @@ impl Mobile {
                     .rounded_l_none()
                     .px_0()
                     .child(caret)
-                    .disabled(self.busy)
+                    .disabled(self.busy || refused)
                     .accessibility_label(format!(
                         "New thread with a different harness or provider on {host}"
                     ))
@@ -3850,10 +3857,14 @@ impl Mobile {
             self.projects_ui.history_fresh = false;
         }
         self.read_missing_home(window, cx);
-        #[cfg(target_os = "ios")]
-        self.clear_settled_alerts(cx);
         #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
         self.retry_tap_when_back(window, cx);
+    }
+
+    /// Every session the host lists has arrived, with the requests they wait on.
+    pub(crate) fn catalog_complete(&mut self, _cx: &mut Context<Self>) {
+        #[cfg(target_os = "ios")]
+        self.clear_settled_alerts(_cx);
     }
 
     /// The host answers. Read the parts of Home that failed while it did not.

@@ -106,12 +106,27 @@ pub(crate) struct Catalog {
     _search: Subscription,
 }
 
+/// Whether everything the host lists has arrived with this batch. A snapshot
+/// can span many: until its last one, a request that waits may be missing.
+fn completes_snapshot(batch: &[CatalogEvent]) -> bool {
+    batch
+        .iter()
+        .rev()
+        .find_map(|event| match event {
+            CatalogEvent::SnapshotComplete => Some(true),
+            CatalogEvent::Live(event) if matches!(**event, LiveCatalogEvent::Reset) => Some(false),
+            _ => None,
+        })
+        .unwrap_or(false)
+}
+
 enum State {
     Loading,
     Ready,
     /// The link dropped a moment ago. The rows stay while it is opened again.
     Reconnecting,
-    /// Attempts go on, but the host has been away too long for its rows.
+    /// The host has been away too long for its rows. Attempts go on, unless
+    /// its answer was one that another attempt cannot change.
     Disconnected(String),
     UpdateHost,
     /// The host no longer knows this phone.
@@ -715,9 +730,13 @@ impl Catalog {
                 batch.extend(incoming.try_iter().take(255));
                 if this
                     .update_in(cx, |app, window, cx| {
+                        let complete = completes_snapshot(&batch);
                         if app.catalog.receive(token, batch, cx) {
                             // The host's live rows are in: Home saves them for next time.
                             app.catalog_arrived(window, cx);
+                        }
+                        if complete && app.catalog.follows(token) {
+                            app.catalog_complete(cx);
                         }
                     })
                     .is_err()
@@ -729,6 +748,11 @@ impl Catalog {
         })
         .detach();
         cx.notify();
+    }
+
+    /// Whether the watch behind `token` is current and its link is open.
+    fn follows(&self, token: u64) -> bool {
+        token == self.token && self.is_ready()
     }
 
     /// Returns whether this batch made the catalog ready.
@@ -747,7 +771,8 @@ impl Catalog {
                     break;
                 }
                 CatalogEvent::Live(event) => self.apply(*event),
-                // Activity applies a snapshot as it arrives, as before.
+                // Activity applies a snapshot as it arrives, as before. The
+                // reader task acts on the whole one.
                 CatalogEvent::SnapshotComplete => {}
             }
             ready = !self.is_ready();
@@ -1026,16 +1051,21 @@ impl Catalog {
                 ));
             }
             State::Refused => {
-                view = view.child(entity.read(cx).refused_card(entity, window, cx));
+                view = view.child(entity.read(cx).refused_card(entity, true, window, cx));
             }
             State::Disconnected(message) => {
                 if self.dismissed_disconnect.as_deref() != Some(message.as_str()) {
                     let dismissed = message.clone();
+                    let next = if self.is_active() {
+                        "OX keeps trying."
+                    } else {
+                        "Tap Retry to ask again."
+                    };
                     view = view.child(arcade::banner_dismiss(
                         palette,
                         Tone::Muted,
                         "OFFLINE",
-                        format!("Active sessions are not updating. OX keeps trying. {message}"),
+                        format!("Active sessions are not updating. {next} {message}"),
                         "dismiss-catalog-disconnected",
                         window.listener_for(entity, move |app, _, _, cx| {
                             app.catalog.dismissed_disconnect = Some(dismissed.clone());
@@ -1693,5 +1723,49 @@ pub(crate) fn status_badge(status: ProjectStatus) -> Option<(Tone, &'static str)
         ProjectStatus::NeedsApproval => Some((Tone::Warning, "NEEDS YOU")),
         ProjectStatus::Live => Some((Tone::Success, "LIVE")),
         ProjectStatus::Idle => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ox_desk_core::runtime::Route;
+
+    fn live(event: LiveCatalogEvent) -> CatalogEvent {
+        CatalogEvent::Live(Box::new(event))
+    }
+
+    #[test]
+    fn a_snapshot_in_several_batches_is_complete_only_with_its_last() {
+        let scope = Scope {
+            project: "/work".into(),
+            route: Route::CODEX_SUBSCRIPTION,
+        };
+        let waiting = || {
+            live(LiveCatalogEvent::Waiting(
+                scope.clone(),
+                ["a".to_owned()].into(),
+            ))
+        };
+        // Nothing waits yet as far as these two can tell.
+        assert!(!completes_snapshot(&[live(LiveCatalogEvent::Reset)]));
+        assert!(!completes_snapshot(&[live(LiveCatalogEvent::Replace(
+            scope.clone(),
+            vec![]
+        ))]));
+        assert!(completes_snapshot(&[
+            waiting(),
+            CatalogEvent::SnapshotComplete
+        ]));
+        // Changes after it do not take that back; the next snapshot does.
+        assert!(completes_snapshot(&[
+            CatalogEvent::SnapshotComplete,
+            waiting()
+        ]));
+        assert!(!completes_snapshot(&[
+            CatalogEvent::SnapshotComplete,
+            live(LiveCatalogEvent::Reset),
+            waiting()
+        ]));
     }
 }

@@ -367,11 +367,7 @@ impl Store {
                 let text = draft.unsent_text()?;
                 (!text.trim().is_empty()).then_some((owner.clone(), text.to_owned()))
             })
-            .filter(|(owner, _)| {
-                !self
-                    .remote()
-                    .is_some_and(|remote| remote.has_restored_unconfirmed(owner.as_deref()))
-            })
+            .filter(|(owner, _)| !self.holds_unconfirmed(owner.as_deref()))
             .collect();
         drafts.sort_by(|left, right| left.0.cmp(&right.0));
         drafts

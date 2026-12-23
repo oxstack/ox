@@ -160,14 +160,6 @@ impl Remote {
             .get(id)
             .is_some_and(|c| c.iter().any(|v| v == cap))
     }
-
-    /// An unacknowledged send copied back into the composer on reconnect has
-    /// unknown delivery. An in-flight send still lives outside the composer.
-    pub(super) fn has_restored_unconfirmed(&self, owner: Option<&str>) -> bool {
-        self.unconfirmed
-            .iter()
-            .any(|unconfirmed| unconfirmed.owner.as_deref() == owner)
-    }
 }
 fn bits<T: DeserializeOwned>(value: &Value) -> Option<T> {
     T::deserialize(value).ok()
@@ -498,6 +490,17 @@ impl Store {
             attachments: draft.images.len(),
             seen,
             after,
+        })
+    }
+
+    /// Whether the composer of `owner` still holds a send that came back with
+    /// unknown delivery. Once edited it is an ordinary draft.
+    pub(super) fn holds_unconfirmed(&self, owner: Option<&str>) -> bool {
+        self.remote().is_some_and(|remote| {
+            remote
+                .unconfirmed
+                .iter()
+                .any(|sent| sent.owner.as_deref() == owner && sent.composer_copy(self).is_some())
         })
     }
 
@@ -3496,9 +3499,15 @@ mod local_command_tests {
             "a snapshot keeps the warning on screen"
         );
         assert_eq!(lost.unconfirmed_sends(), std::slice::from_ref(&record));
-        // An edited message is an ordinary draft from then on.
+        assert!(lost.unsent_drafts().is_empty(), "kept once, as a send");
+        // An edited message is an ordinary draft from then on. The host may
+        // stay silent, so it has to be kept as one at once.
         lost.edit(Some("t00000"), "do not lose me!".into());
         assert!(lost.unconfirmed_sends().is_empty());
+        assert_eq!(
+            lost.unsent_drafts(),
+            [(Some("t00000".into()), "do not lose me!".into())]
+        );
 
         let mut delivered = relaunch();
         delivered.apply_host(echo_scope("do not lose me")).unwrap();
