@@ -89,12 +89,20 @@ impl Workspace {
             (None, Some("enter")) if listed && window.focused(cx).is_none() => {
                 self.open_page_row(window, cx)
             }
-            (None, Some(key @ ("up" | "down"))) if listed => {
+            // While an input method composes in the filter, the arrows choose its
+            // candidates.
+            (None, Some(key @ ("up" | "down"))) if listed && !self.composing(window, cx) => {
                 self.step_page_row(key == "down", cx);
                 true
             }
             _ => false,
         }
+    }
+
+    /// An input method holds unfinished text in the filter.
+    fn composing(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.filter
+            .update(cx, |f, cx| f.marked_text_range(window, cx).is_some())
     }
 
     /// Open the highlighted session of the listed page.
@@ -109,10 +117,7 @@ impl Workspace {
     /// The search over every host, from the palette shortcut on a page.
     fn toggle_search(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.searching {
-            if self
-                .filter
-                .update(cx, |f, cx| f.marked_text_range(window, cx).is_some())
-            {
+            if self.composing(window, cx) {
                 return false;
             }
             self.searching = false;
@@ -138,10 +143,7 @@ impl Workspace {
             return false;
         }
         if self.filter.read(cx).focus_handle(cx).is_focused(window) {
-            if self
-                .filter
-                .update(cx, |f, cx| f.marked_text_range(window, cx).is_some())
-            {
+            if self.composing(window, cx) {
                 return false;
             }
             if !self.filter.read(cx).value().is_empty() {
