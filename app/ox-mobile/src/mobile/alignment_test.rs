@@ -2,7 +2,7 @@
 //! tab's host order editor, with screenshots captured by check-ios-launch.sh once both
 //! short and long rows are on screen.
 use super::{Mobile, Screen};
-use gpui::{Context, Div, px};
+use gpui::{Context, Div, Window, px};
 use ox_desk_core::{
     host_protocol::{Project, Scope, SessionView},
     runtime::Route,
@@ -17,7 +17,7 @@ thread_local! {
     static UNTIL_FULL: Cell<bool> = const { Cell::new(false) };
 }
 
-pub(super) fn start(app: &mut Mobile, cx: &mut Context<Mobile>) -> bool {
+pub(super) fn start(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mobile>) -> bool {
     let Some(fixture) =
         std::env::args().find_map(|s| s.strip_prefix("--alignment=").map(str::to_owned))
     else {
@@ -28,10 +28,12 @@ pub(super) fn start(app: &mut Mobile, cx: &mut Context<Mobile>) -> bool {
     // `all-hosts` is Home's All hosts scope across five paired hosts in a
     // saved order: the NEEDS YOU band, two host cards and three one-line
     // hosts (outdated, offline and quiet).
+    // `all-hosts-search` searches them: a worker under its lead, and one
+    // whose lead is on another host.
     // `hosts-reorder` is the Hosts tab with the host order editor open.
     let populated = matches!(
         fixture.as_str(),
-        "home" | "saved-home" | "all-hosts" | "home-scene" | "host-workers"
+        "home" | "saved-home" | "all-hosts" | "all-hosts-search" | "home-scene" | "host-workers"
     );
     let last = match fixture.as_str() {
         // Home includes a section heading before each group.
@@ -40,6 +42,9 @@ pub(super) fn start(app: &mut Mobile, cx: &mut Context<Mobile>) -> bool {
         // outdated, offline and worker-only host lines, and Studio's card
         // (header, three rows).
         "all-hosts" => Some(13),
+        // The note, n0rpan's header with a lead and its matching worker, the
+        // hosts without a match, and Air's header, group heading and worker.
+        "all-hosts-search" => Some(10),
         "home-scene" => Some(2),
         "host-workers" => Some(8),
         "empty-home" => Some(3),
@@ -103,7 +108,7 @@ pub(super) fn start(app: &mut Mobile, cx: &mut Context<Mobile>) -> bool {
     }
     if matches!(
         fixture.as_str(),
-        "all-hosts" | "home-scene" | "host-workers"
+        "all-hosts" | "all-hosts-search" | "home-scene" | "host-workers"
     ) {
         app.show_all_hosts_fixture(cx);
         assert!(app.all_hosts_selected());
@@ -115,6 +120,9 @@ pub(super) fn start(app: &mut Mobile, cx: &mut Context<Mobile>) -> bool {
         }
         if fixture == "host-workers" {
             app.expand_fixture_workers();
+        }
+        if fixture == "all-hosts-search" {
+            app.catalog.set_search("test".into(), window, cx);
         }
         UNTIL_FULL.set(true);
     }

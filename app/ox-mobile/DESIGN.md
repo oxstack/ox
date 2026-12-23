@@ -100,7 +100,7 @@ Inside a conversation, one **Workers** control counts active work. It shares the
 
 The Home header has the OX mark, title and **More**. Three quick taps on the mark reveal the sky, star hunt and game mascot. **Hide** returns to a plain header. Five quick taps still open the cabinet. Keep these extras off the default screen.
 
-Search on the combined view looks through the threads of every included host and shows each match under its host. It covers what the phone holds: live lists, saved copies and the open host's history. Say so when older threads may be missing, and offer the host's own Home for the rest.
+Search on the combined view looks through the threads of every included host and shows each match under its host and its recorded lead. Workers whose lead is not listed there follow under an **Other workers** heading. It covers what the phone holds: live lists, saved copies and the open host's history. Say so when older threads may be missing, and offer the host's own Home for the rest.
 
 **Hosts** is the only host picker on a paired Home. With two or more paired hosts, the first choice there is **All hosts**. It returns to the combined view without changing where new work starts. Opening a specific host switches to its own Home once the connection succeeds. Keep a fallback Hosts action during recovery if the tab bar is absent.
 

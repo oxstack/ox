@@ -488,7 +488,7 @@ impl Mobile {
     }
 
     /// Read the host's session history across every folder for Home Activity.
-    pub(super) fn load_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn load_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else {
             return;
         };

@@ -130,9 +130,14 @@ pub(crate) fn visible_waiting<'a>(
         .count()
 }
 
-/// What the list says when it has no row to draw.
-pub(crate) fn empty_message(filter: Filter, searching: bool) -> &'static str {
+/// What the list says when it has no row to draw. Only All lists history, so
+/// only All depends on whether the history is `complete`.
+pub(crate) fn empty_message(filter: Filter, searching: bool, complete: bool) -> &'static str {
     match (filter, searching) {
+        (Filter::All, false) if !complete => "This host's earlier threads are not loaded.",
+        (Filter::All, true) if !complete => {
+            "No matches so far. This host's earlier threads are not loaded."
+        }
         (Filter::All, false) => "No sessions on this host yet. Start one from Home.",
         (Filter::All, true) => "No sessions match this search.",
         (Filter::Running, false) => "No sessions are running right now.",
@@ -263,28 +268,41 @@ mod tests {
     #[test]
     fn empty_message_names_an_applied_filter() {
         assert_eq!(
-            empty_message(Filter::All, false),
+            empty_message(Filter::All, false, true),
             "No sessions on this host yet. Start one from Home."
         );
         assert_eq!(
-            empty_message(Filter::All, true),
+            empty_message(Filter::All, true, true),
             "No sessions match this search."
         );
         assert_eq!(
-            empty_message(Filter::Running, false),
+            empty_message(Filter::Running, false, true),
             "No sessions are running right now."
         );
         assert_eq!(
-            empty_message(Filter::Running, true),
+            empty_message(Filter::Running, true, true),
             "No running sessions match this search."
         );
         assert_eq!(
-            empty_message(Filter::NeedsApproval, false),
+            empty_message(Filter::NeedsApproval, false, true),
             "Nothing needs you right now."
         );
         assert_eq!(
-            empty_message(Filter::NeedsApproval, true),
+            empty_message(Filter::NeedsApproval, true, true),
             "No sessions that need you match this search."
+        );
+        // Unread history never becomes a claim that nothing is there.
+        assert_eq!(
+            empty_message(Filter::All, false, false),
+            "This host's earlier threads are not loaded."
+        );
+        assert_eq!(
+            empty_message(Filter::All, true, false),
+            "No matches so far. This host's earlier threads are not loaded."
+        );
+        assert_eq!(
+            empty_message(Filter::Running, false, false),
+            "No sessions are running right now."
         );
     }
 

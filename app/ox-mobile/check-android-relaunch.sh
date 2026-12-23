@@ -165,6 +165,22 @@ fi
 printf 'OX Mobile ended PID %s with Back and relaunched as resumed PID %s with no crash.\n' \
   "$old_pid" "$new_pid"
 
+# Screenshots of the pairing screen for UI review; nothing below reads them.
+capture() {
+  timeout 15 "$adb" exec-out screencap -p > "$artifacts/$1.png" \
+    || { rm -f "$artifacts/$1.png"; echo "::warning::Android screenshot $1 failed."; }
+}
+rotate() {
+  timeout 10 "$adb" shell settings put system user_rotation "$1" \
+    || echo "::warning::Rotating the Android emulator failed."
+  sleep 3
+}
+timeout 10 "$adb" shell settings put system accelerometer_rotation 0 || true
+capture pair-portrait
+rotate 1
+capture pair-landscape
+rotate 0
+
 # On a nested screen Back stays in the app; at the root after it, it leaves.
 timeout 20 "$adb" logcat -c > /dev/null 2>&1 || true
 timeout "$launch_timeout" "$adb" shell am start -S -W -n "$component" \

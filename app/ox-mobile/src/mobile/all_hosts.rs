@@ -916,6 +916,17 @@ impl Mobile {
                 .pb_2()
                 .child(note(pure::search_note(*found).to_owned(), palette))
                 .into_any_element(),
+            Row::OtherWorkers { count, waiting, edges, .. } => card_row(
+                palette,
+                *edges,
+                palette.line,
+                small(
+                    crate::session_tree::other_workers_label(*count, *waiting),
+                    palette,
+                )
+                .px(px(12.))
+                .py(px(8.)),
+            ),
             Row::Empty => column()
                 .pb_2()
                 .child(note(
@@ -1118,7 +1129,8 @@ impl Mobile {
         };
         // The worker toggle keeps its own 44pt target even when there is
         // only room for a count and a chevron.
-        let disclosure = (row.workers > 0).then(|| {
+        // A search holds every family open, so there is nothing to toggle.
+        let disclosure = (row.workers > 0 && !searching).then(|| {
             let (pairing, scope, id) = opened.clone();
             let chevron = crate::session_tree::chevron(row.expanded);
             let label = pure::worker_count(

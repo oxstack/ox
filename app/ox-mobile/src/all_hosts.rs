@@ -542,6 +542,7 @@ pub(crate) enum RowKey {
     Drafts(String),
     Empty,
     Search,
+    OtherWorkers(String),
     /// A host's card header.
     Host(String),
     /// A host with nothing listed, on one line.
@@ -622,6 +623,14 @@ pub(crate) enum Row {
     /// The first line of a search: how far it reaches, and how many threads
     /// it found.
     Search(usize),
+    /// In a search, the heading over a host's workers whose lead is not
+    /// listed there.
+    OtherWorkers {
+        host: usize,
+        count: usize,
+        waiting: usize,
+        edges: Edges,
+    },
     /// The header of a host's card: its name and connection, and what the
     /// overview left out. Tapping it opens that host's Home.
     Host {
@@ -650,6 +659,7 @@ impl Row {
             Self::Drafts { host, .. } => RowKey::Drafts(pairing(host)),
             Self::Empty => RowKey::Empty,
             Self::Search(_) => RowKey::Search,
+            Self::OtherWorkers { host, .. } => RowKey::OtherWorkers(pairing(host)),
             Self::Host { host, .. } => RowKey::Host(pairing(host)),
             // An otherwise empty host turns into a card when revealed.
             // Keep the header anchored while its worker rows come and go.
@@ -685,12 +695,9 @@ struct Item {
     detached: bool,
 }
 
-/// One host's items, in the order the phone first saw each of them, so a
-/// row moves only when its state changes.
-fn items(host: usize, input: &HostInput, order: &mut Order) -> Vec<Item> {
-    let inputs = input
-        .rows
-        .iter()
+/// A host's rows as the session tree reads them.
+fn tree_inputs(rows: &[Recent], matched: impl Fn(&Recent) -> bool) -> Vec<TreeInput<usize>> {
+    rows.iter()
         .enumerate()
         .map(|(index, row)| TreeInput {
             key: (row.scope.clone(), row.id.clone()),
@@ -701,9 +708,15 @@ fn items(host: usize, input: &HostInput, order: &mut Order) -> Vec<Item> {
             updated_at: row.updated_at,
             running: row.status == Status::Live,
             waiting: row.status == Status::NeedsApproval,
-            matched: true,
+            matched: matched(row),
         })
-        .collect();
+        .collect()
+}
+
+/// One host's items, in the order the phone first saw each of them, so a
+/// row moves only when its state changes.
+fn items(host: usize, input: &HostInput, order: &mut Order) -> Vec<Item> {
+    let inputs = tree_inputs(&input.rows, |_| true);
     // Normally the tree only needs to reveal paths to waiting workers. For an
     // explicit disclosure request all paths, keeping just the opened families.
     let reveal = order.expanded.contains_key(&input.pairing);
@@ -1022,7 +1035,7 @@ fn close_card(rows: &mut [Row]) {
         };
         match row {
             Row::Thread(row) => row.edges = edges,
-            Row::Drafts { edges: at, .. } => *at = edges,
+            Row::Drafts { edges: at, .. } | Row::OtherWorkers { edges: at, .. } => *at = edges,
             _ => {}
         }
     }
@@ -1157,7 +1170,7 @@ pub(crate) fn build(
 }
 
 /// The rows of a search across hosts: every host in its usual place, with the
-/// threads this phone already lists for it. No host is asked, so a host's own
+/// threads this phone already lists for it, each under its recorded lead. No host is asked, so a host's own
 /// Home, which its header opens, can find more.
 pub(crate) fn search(
     hosts: &[HostInput],
@@ -1177,26 +1190,57 @@ pub(crate) fn search(
             .saved_at
             .map(|saved_at| now_ms.saturating_sub(saved_at) / 1000);
         let status = host_status(host.connection, host.latency_ms, saved_age, host.counts);
-        let mut threads: Vec<Row> = host
-            .rows
-            .iter()
-            .filter(|recent| recent.matches(query, projects))
-            .map(|recent| {
+        // Every family is open while searching, so a match keeps the leads
+        // above it, matched or not.
+        let (tree, tree_counts) = session_tree::build_tree(
+            tree_inputs(&host.rows, |recent| recent.matches(query, projects)),
+            crate::catalog_rows::Sort::Recent,
+            true,
+            &FoldState::default(),
+        );
+        let mut threads: Vec<Row> = tree
+            .into_iter()
+            .map(|node| {
+                let recent = host.rows[node.item].clone();
                 Row::Thread(Box::new(ThreadRow {
                     host: index,
-                    recent: recent.clone(),
-                    depth: 0,
+                    depth: node.depth,
                     status: recent.status,
-                    expanded: false,
-                    nested: false,
-                    workers: 0,
+                    expanded: node.expanded,
+                    nested: node.depth > 0,
+                    workers: if node.depth == 0 {
+                        node.rollup.descendants
+                    } else {
+                        0
+                    },
                     band: false,
                     lead: None,
-                    parent_label: recent.parent_hint.clone(),
+                    parent_label: node.parent_label,
                     edges: Edges::default(),
+                    recent,
                 }))
             })
             .collect();
+        // Workers without a listed lead form their own labelled group, ahead
+        // of the leads while one of them waits, as on the host's Home.
+        if let Some(first) = tree_counts.first_unattached {
+            let mut others = threads.split_off(first);
+            others.insert(
+                0,
+                Row::OtherWorkers {
+                    host: index,
+                    count: tree_counts.unattached,
+                    waiting: tree_counts.unattached_waiting,
+                    edges: Edges::default(),
+                },
+            );
+            if tree_counts.unattached_waiting > 0 {
+                others.append(&mut threads);
+                threads = others;
+            } else {
+                threads.append(&mut others);
+            }
+        }
         if threads.is_empty() {
             rows.push(Row::Line {
                 host: index,
@@ -1207,10 +1251,12 @@ pub(crate) fn search(
             });
             continue;
         }
-        found += threads.len();
+        found += tree_counts.matched;
         close_card(&mut threads);
-        if let Some(Row::Thread(first)) = threads.first_mut() {
-            first.edges.top = false;
+        match threads.first_mut() {
+            Some(Row::Thread(first)) => first.edges.top = false,
+            Some(Row::OtherWorkers { edges, .. }) => edges.top = false,
+            _ => {}
         }
         rows.push(Row::Host {
             host: index,
@@ -1352,6 +1398,12 @@ mod tests {
                 }
                 Row::Empty => "empty".into(),
                 Row::Search(found) => format!("/ {found}"),
+                Row::OtherWorkers {
+                    host,
+                    count,
+                    waiting,
+                    ..
+                } => format!("+ {} {count} {waiting}", hosts[*host].pairing),
                 Row::Host {
                     host,
                     status,
@@ -1381,7 +1433,7 @@ mod tests {
             .map(|row| {
                 let edges = match row {
                     Row::Thread(row) => row.edges,
-                    Row::Drafts { edges, .. } => *edges,
+                    Row::Drafts { edges, .. } | Row::OtherWorkers { edges, .. } => *edges,
                     _ => return ' ',
                 };
                 match (edges.top, edges.bottom) {
@@ -2191,7 +2243,7 @@ mod tests {
                 "/ 2",
                 "# studio online",
                 "studio/fix@0",
-                "studio/fixer@0",
+                "studio/fixer@1",
                 "= mini offline · saved 1h ago",
             ]
         );
@@ -2208,6 +2260,74 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    #[test]
+    fn a_search_keeps_matching_workers_under_their_leads() {
+        let titled = |mut row: Recent, title: &str| {
+            row.title = title.into();
+            row
+        };
+        let hosts = [host(
+            "studio",
+            vec![
+                recent("lead", Status::Idle, NOW - 100),
+                worker("middle", Some("lead"), Status::Idle, NOW - 90),
+                titled(
+                    worker("deep", Some("middle"), Status::Live, NOW - 80),
+                    "Load test",
+                ),
+                worker("sibling", Some("lead"), Status::Live, NOW),
+                titled(
+                    worker("orphan", Some("gone"), Status::Idle, NOW),
+                    "Load report",
+                ),
+            ],
+        )];
+        let none: [&[Project]; 1] = [&[]];
+        // Only the deepest worker and the orphan match. The leads above the
+        // first are context: listed, but not counted.
+        let rows = search(&hosts, &none, "load", NOW_MS);
+        assert_eq!(
+            shape(&hosts, &rows),
+            vec![
+                "/ 2",
+                "# studio online",
+                "studio/lead@0",
+                "studio/middle@1",
+                "studio/deep@2",
+                "+ studio 1 0",
+                "studio/orphan@0",
+            ]
+        );
+        assert_eq!(edges(&rows), "  ----B");
+        let Row::Thread(lead) = &rows[2] else {
+            panic!("the lead is a thread");
+        };
+        assert_eq!((lead.workers, lead.expanded, lead.nested), (2, true, false));
+        let Row::Thread(orphan) = &rows[6] else {
+            panic!("the orphan is a thread");
+        };
+        assert_eq!(orphan.parent_label.as_deref(), Some("Lead in ox"));
+
+        // A waiting worker without a lead comes first.
+        let hosts = [host(
+            "studio",
+            vec![
+                recent("lead", Status::Live, NOW),
+                worker("orphan", Some("gone"), Status::NeedsApproval, NOW - 50),
+            ],
+        )];
+        assert_eq!(
+            shape(&hosts, &search(&hosts, &none, "thread", NOW_MS)),
+            vec![
+                "/ 2",
+                "# studio online",
+                "+ studio 1 1",
+                "studio/orphan@0",
+                "studio/lead@0",
+            ]
+        );
     }
 
     #[test]

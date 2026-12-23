@@ -164,8 +164,9 @@ of the current file and recover every project and rule it can. Home then lists
 every note the host returns, including where the copy is and what was
 dropped, until you tap **Dismiss**.
 
-**Activity** shows active sessions across projects, with pinned projects at
-the top. A session in a project's folder is labelled with the project's name.
+**Activity** shows sessions across projects, with pinned projects at the top.
+**All** lists live sessions and the host's earlier threads. **Running** and
+**Needs you** list live sessions only. A session in a project's folder is labelled with the project's name.
 
 On a host without `projects`, Home lists the host's folders as before, with
 **Browse** to open any other folder.

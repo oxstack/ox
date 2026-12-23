@@ -1505,7 +1505,7 @@ impl Mobile {
             return app;
         }
         #[cfg(all(target_os = "ios", target_abi = "sim"))]
-        if alignment_test::start(&mut app, cx) {
+        if alignment_test::start(&mut app, window, cx) {
             return app;
         }
         #[cfg(all(target_os = "ios", target_abi = "sim"))]
@@ -3676,7 +3676,7 @@ impl Mobile {
         if self.navigation_locked {
             return;
         }
-        let Some(back) = self.pair_back.take() else {
+        let Some(back) = self.pair_back else {
             return;
         };
         self.address
@@ -3684,7 +3684,10 @@ impl Mobile {
         self.code
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.pair_hint = None;
+        // `navigate` reads `pair_back` to tell that this is Back, so it is
+        // cleared only afterwards.
         self.navigate(back, window, cx);
+        self.pair_back = None;
     }
 
     /// Silently read the host's starred model aliases so the mobile route

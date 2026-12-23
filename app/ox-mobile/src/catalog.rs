@@ -986,13 +986,21 @@ impl Catalog {
                         arcade::card(palette)
                             .items_center()
                             .py(px(16.))
-                            .when(!filtered, |card| card.child(arcade::ox(palette, 0, 2.)))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(rgb(palette.muted))
-                                    .child(catalog_rows::empty_message(self.filter, searching)),
-                            )
+                            .when(!filtered && !unread, |card| {
+                                card.child(arcade::ox(palette, 0, 2.))
+                            })
+                            .child(div().text_sm().text_color(rgb(palette.muted)).child(
+                                catalog_rows::empty_message(self.filter, searching, !unread),
+                            ))
+                            .when(unread, |card| {
+                                card.child(button("catalog-load-history", "Retry").on_click(
+                                    window.listener_for(entity, |app, _, window, cx| {
+                                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                        app.load_history(window, cx);
+                                        cx.notify();
+                                    }),
+                                ))
+                            })
                             .when(filtered, |card| {
                                 card.child(
                                     button("catalog-reset-filters", "Reset filters").on_click(
