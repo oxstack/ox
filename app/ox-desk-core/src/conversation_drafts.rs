@@ -7,7 +7,7 @@
 //! the identities of host draft restores already put in one, so the same
 //! restore is not applied twice across a relaunch.
 
-use crate::{host_protocol::Scope, store::replica::UnconfirmedSend};
+use crate::host_protocol::Scope;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -19,8 +19,6 @@ use std::{
 pub const VERSION: u32 = 1;
 /// The most drafts kept across every project and route on this phone.
 pub const MAX_DRAFTS: usize = 64;
-/// The most sends without an answer kept for this pairing.
-pub const MAX_UNCONFIRMED: usize = 8;
 /// The most host restore identities remembered for this pairing.
 pub const MAX_RESTORES: usize = 32;
 /// A longer composer is not persisted rather than truncated into different text.
@@ -42,19 +40,6 @@ struct Saved {
     /// and empty here, so those files still load unchanged.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     restored: Vec<Restored>,
-    /// Sends the host has not confirmed. The field is left out while there are
-    /// none, so an older build still reads the file.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    unconfirmed: Vec<Unconfirmed>,
-}
-
-/// One send that left the composer and has no answer yet. It is not a draft:
-/// the host may have it, so it comes back with a warning.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-struct Unconfirmed {
-    scope: Scope,
-    send: UnconfirmedSend,
-    updated: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -130,7 +115,6 @@ pub struct DraftFile {
     next: u64,
     drafts: Vec<Entry>,
     restored: Vec<Restored>,
-    unconfirmed: Vec<Unconfirmed>,
 }
 
 impl DraftFile {
@@ -140,7 +124,6 @@ impl DraftFile {
             next: 0,
             drafts: vec![],
             restored: vec![],
-            unconfirmed: vec![],
         }
     }
 
@@ -159,7 +142,6 @@ impl DraftFile {
             next: saved.next,
             drafts: saved.drafts,
             restored: saved.restored,
-            unconfirmed: saved.unconfirmed,
         };
         file.sanitize();
         Ok(file)
@@ -232,32 +214,6 @@ impl DraftFile {
         self.sanitize();
     }
 
-    /// Replace the unconfirmed sends of `scope`.
-    pub fn replace_unconfirmed(
-        &mut self,
-        scope: &Scope,
-        sends: impl IntoIterator<Item = UnconfirmedSend>,
-    ) {
-        self.unconfirmed.retain(|entry| &entry.scope != scope);
-        for send in sends {
-            self.next = self.next.saturating_add(1);
-            self.unconfirmed.push(Unconfirmed {
-                scope: scope.clone(),
-                send,
-                updated: self.next,
-            });
-        }
-        self.sanitize();
-    }
-
-    pub fn unconfirmed_for_scope(&self, scope: &Scope) -> Vec<UnconfirmedSend> {
-        self.unconfirmed
-            .iter()
-            .filter(|entry| &entry.scope == scope)
-            .map(|entry| entry.send.clone())
-            .collect()
-    }
-
     /// Clear one composer, leaving every other draft in the file.
     pub fn remove(&mut self, scope: &Scope, thread: Option<&str>) {
         self.drafts
@@ -290,7 +246,7 @@ impl DraftFile {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.drafts.is_empty() && self.restored.is_empty() && self.unconfirmed.is_empty()
+        self.drafts.is_empty() && self.restored.is_empty()
     }
 
     pub fn len(&self) -> usize {
@@ -311,8 +267,6 @@ impl DraftFile {
                 next: self.next,
                 drafts: drafts.clone(),
                 restored: restored.clone(),
-                // Few enough to fit even when every byte is escaped.
-                unconfirmed: self.unconfirmed.clone(),
             };
             let bytes = serde_json::to_vec(&saved)?;
             if bytes.len() <= MAX_FILE_BYTES {
@@ -390,19 +344,10 @@ impl DraftFile {
             restored.drain(..restored.len() - MAX_RESTORES);
         }
 
-        self.unconfirmed.retain(|entry| {
-            entry.send.text.len() <= MAX_TEXT_BYTES
-                && (!entry.send.text.trim().is_empty() || entry.send.attachments > 0)
-        });
-        self.unconfirmed.sort_by_key(|entry| entry.updated);
-        let extra = self.unconfirmed.len().saturating_sub(MAX_UNCONFIRMED);
-        self.unconfirmed.drain(..extra);
-
         self.next = drafts
             .iter()
             .map(|entry| entry.updated)
             .chain(restored.iter().map(|entry| entry.updated))
-            .chain(self.unconfirmed.iter().map(|entry| entry.updated))
             .max()
             .unwrap_or(self.next)
             .max(self.next);
@@ -512,39 +457,6 @@ mod tests {
             right.for_scope(&scope).map(|d| d.text).collect::<Vec<_>>(),
             ["only for A"]
         );
-    }
-
-    #[test]
-    fn unconfirmed_sends_are_kept_apart_from_drafts_and_leave_no_trace_once_settled() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("drafts.json");
-        let a = scope("/a", Runtime::Codex, None);
-        let b = scope("/b", Runtime::Codex, None);
-        let send = |text: &str| UnconfirmedSend {
-            thread: Some("t1".into()),
-            text: text.into(),
-            attachments: 0,
-            seen: 1,
-            after: None,
-        };
-        let mut file = DraftFile::empty("pairing-a");
-        file.replace_scope(&a, [(Some("t1".into()), "follow-up".into())]);
-        file.replace_unconfirmed(&a, [send("sent on a")]);
-        file.replace_unconfirmed(&b, [send("sent on b")]);
-        file.save(&path).unwrap();
-
-        let mut loaded = DraftFile::load(&path, "pairing-a").unwrap();
-        assert_eq!(loaded.unconfirmed_for_scope(&a), [send("sent on a")]);
-        assert_eq!(loaded.for_scope(&a).count(), 1);
-        // Desktop and older phones replace only the drafts of a scope.
-        loaded.replace_scope(&a, []);
-        assert_eq!(loaded.unconfirmed_for_scope(&a).len(), 1);
-        loaded.replace_unconfirmed(&a, []);
-        assert!(loaded.unconfirmed_for_scope(&a).is_empty());
-        loaded.replace_unconfirmed(&b, []);
-        loaded.save(&path).unwrap();
-        // A build from before the field refuses unknown ones.
-        assert!(!fs::read_to_string(&path).unwrap().contains("unconfirmed"));
     }
 
     #[test]

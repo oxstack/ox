@@ -557,6 +557,7 @@ impl Mobile {
                                         remote::CatalogEvent::SnapshotComplete => {
                                             feed.sessions.settle()
                                         }
+                                        remote::CatalogEvent::RequestsChanged => {}
                                         remote::CatalogEvent::Disconnected(_) => open = false,
                                     }
                                 }

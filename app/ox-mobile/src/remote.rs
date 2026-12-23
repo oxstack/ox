@@ -1661,6 +1661,9 @@ pub(crate) enum CatalogEvent {
     /// catalog ignores it; the All hosts overview shows a resumed host's
     /// new list only at this boundary.
     SnapshotComplete,
+    /// Every event of a later change to the waiting requests was sent. One
+    /// change takes several, and between them none may seem to wait.
+    RequestsChanged,
     Disconnected(String),
 }
 
@@ -1677,6 +1680,28 @@ fn send_snapshot(
                 .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "closed"))
         },
     )
+}
+
+fn send_delta(
+    sender: &flume::Sender<CatalogEvent>,
+    scope: Scope,
+    cursor: Cursor,
+    changes: Vec<Change>,
+) -> io::Result<()> {
+    let mut requests = false;
+    decode_delta(scope, cursor, changes, |event| {
+        requests |= matches!(
+            event,
+            LiveCatalogEvent::Waiting(..) | LiveCatalogEvent::DraftWaiting(..)
+        );
+        send_catalog(sender, event)
+    })?;
+    if requests {
+        sender
+            .send(CatalogEvent::RequestsChanged)
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "closed"))?;
+    }
+    Ok(())
 }
 
 /// A closed UI channel is how the screen asks the reader thread to stop.
@@ -1737,9 +1762,7 @@ pub(crate) fn watch_catalog(client: PairedClient) -> io::Result<CatalogWatch> {
                         scope,
                         changes,
                         cursor,
-                    }) => {
-                        decode_delta(scope, cursor, changes, |event| send_catalog(&sender, event))
-                    }
+                    }) => send_delta(&sender, scope, cursor, changes),
                     Ok(Server::Error { message, .. }) => {
                         let _ = sender.send(CatalogEvent::Disconnected(message));
                         break;

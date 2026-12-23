@@ -3861,8 +3861,8 @@ impl Mobile {
         self.retry_tap_when_back(window, cx);
     }
 
-    /// Every session the host lists has arrived, with the requests they wait on.
-    pub(crate) fn catalog_complete(&mut self, _cx: &mut Context<Self>) {
+    /// The host's whole list says that no request waits any more.
+    pub(crate) fn requests_settled(&mut self, _cx: &mut Context<Self>) {
         #[cfg(target_os = "ios")]
         self.clear_settled_alerts(_cx);
     }

@@ -63,12 +63,9 @@ impl Mobile {
         }
     }
 
-    /// This host's whole list has just arrived. If nothing on it waits, every
-    /// request it sent an alert for is settled.
+    /// Nothing on this host waits, so every request it sent an alert for is
+    /// settled.
     pub(super) fn clear_settled_alerts(&mut self, cx: &mut Context<Self>) {
-        if self.catalog.approval_count() > 0 {
-            return;
-        }
         let (Some(pairing), Some(client)) = (self.pairing.clone(), self.client.as_ref()) else {
             return;
         };

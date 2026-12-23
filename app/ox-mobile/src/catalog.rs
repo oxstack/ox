@@ -106,18 +106,31 @@ pub(crate) struct Catalog {
     _search: Subscription,
 }
 
-/// Whether everything the host lists has arrived with this batch. A snapshot
-/// can span many: until its last one, a request that waits may be missing.
-fn completes_snapshot(batch: &[CatalogEvent]) -> bool {
-    batch
-        .iter()
-        .rev()
-        .find_map(|event| match event {
-            CatalogEvent::SnapshotComplete => Some(true),
-            CatalogEvent::Live(event) if matches!(**event, LiveCatalogEvent::Reset) => Some(false),
-            _ => None,
-        })
-        .unwrap_or(false)
+/// Whether the waiting requests are known in full after this batch and may have
+/// changed with it. A snapshot can span many batches, and so can one change:
+/// until its last event, a request that waits may be missing. `whole` is
+/// whether this watch has a whole snapshot behind it.
+fn requests_known(whole: &mut bool, batch: &[CatalogEvent]) -> bool {
+    let mut known = false;
+    for event in batch {
+        match event {
+            CatalogEvent::SnapshotComplete => {
+                *whole = true;
+                known = true;
+            }
+            CatalogEvent::RequestsChanged => known = *whole,
+            CatalogEvent::Live(event) => match **event {
+                LiveCatalogEvent::Reset => {
+                    *whole = false;
+                    known = false;
+                }
+                LiveCatalogEvent::Waiting(..) | LiveCatalogEvent::DraftWaiting(..) => known = false,
+                _ => {}
+            },
+            CatalogEvent::Disconnected(_) => {}
+        }
+    }
+    known
 }
 
 enum State {
@@ -725,18 +738,19 @@ impl Catalog {
         // Detach so that selecting a row, which stops the catalog from inside
         // this task's update, does not cancel the task that is running.
         cx.spawn_in(window, async move |this, cx| {
+            let mut whole = false;
             while let Ok(first) = incoming.recv_async().await {
                 let mut batch = vec![first];
                 batch.extend(incoming.try_iter().take(255));
                 if this
                     .update_in(cx, |app, window, cx| {
-                        let complete = completes_snapshot(&batch);
+                        let known = requests_known(&mut whole, &batch);
                         if app.catalog.receive(token, batch, cx) {
                             // The host's live rows are in: Home saves them for next time.
                             app.catalog_arrived(window, cx);
                         }
-                        if complete && app.catalog.follows(token) {
-                            app.catalog_complete(cx);
+                        if known && app.catalog.follows(token) && app.catalog.nothing_waits() {
+                            app.requests_settled(cx);
                         }
                     })
                     .is_err()
@@ -753,6 +767,11 @@ impl Catalog {
     /// Whether the watch behind `token` is current and its link is open.
     fn follows(&self, token: u64) -> bool {
         token == self.token && self.is_ready()
+    }
+
+    /// Whether no listed request waits, archived conversations included.
+    fn nothing_waits(&self) -> bool {
+        self.live.draft_waiting.is_empty() && self.live.waiting.values().all(HashSet::is_empty)
     }
 
     /// Returns whether this batch made the catalog ready.
@@ -773,7 +792,7 @@ impl Catalog {
                 CatalogEvent::Live(event) => self.apply(*event),
                 // Activity applies a snapshot as it arrives, as before. The
                 // reader task acts on the whole one.
-                CatalogEvent::SnapshotComplete => {}
+                CatalogEvent::SnapshotComplete | CatalogEvent::RequestsChanged => {}
             }
             ready = !self.is_ready();
         }
@@ -1736,36 +1755,59 @@ mod tests {
     }
 
     #[test]
-    fn a_snapshot_in_several_batches_is_complete_only_with_its_last() {
+    fn requests_are_known_after_a_whole_snapshot_and_after_each_whole_change() {
         let scope = Scope {
             project: "/work".into(),
             route: Route::CODEX_SUBSCRIPTION,
         };
-        let waiting = || {
+        let waiting = |ids: &[&str]| {
             live(LiveCatalogEvent::Waiting(
                 scope.clone(),
-                ["a".to_owned()].into(),
+                ids.iter().map(|id| (*id).to_owned()).collect(),
             ))
         };
-        // Nothing waits yet as far as these two can tell.
-        assert!(!completes_snapshot(&[live(LiveCatalogEvent::Reset)]));
-        assert!(!completes_snapshot(&[live(LiveCatalogEvent::Replace(
-            scope.clone(),
-            vec![]
-        ))]));
-        assert!(completes_snapshot(&[
-            waiting(),
-            CatalogEvent::SnapshotComplete
-        ]));
-        // Changes after it do not take that back; the next snapshot does.
-        assert!(completes_snapshot(&[
-            CatalogEvent::SnapshotComplete,
-            waiting()
-        ]));
-        assert!(!completes_snapshot(&[
-            CatalogEvent::SnapshotComplete,
-            live(LiveCatalogEvent::Reset),
-            waiting()
-        ]));
+        let draft = || live(LiveCatalogEvent::DraftWaiting(scope.clone(), false));
+        let reset = || live(LiveCatalogEvent::Reset);
+        let mut whole = false;
+        // A snapshot in several batches: until the last, nothing may seem to wait.
+        assert!(!requests_known(&mut whole, &[reset(), draft()]));
+        assert!(!requests_known(
+            &mut whole,
+            &[live(LiveCatalogEvent::Replace(scope.clone(), vec![]))]
+        ));
+        assert!(!requests_known(
+            &mut whole,
+            &[CatalogEvent::RequestsChanged]
+        ));
+        assert!(requests_known(
+            &mut whole,
+            &[waiting(&["a"]), CatalogEvent::SnapshotComplete]
+        ));
+        // Answered elsewhere: one change, whole or split over two batches.
+        assert!(requests_known(
+            &mut whole,
+            &[draft(), waiting(&[]), CatalogEvent::RequestsChanged]
+        ));
+        assert!(!requests_known(&mut whole, &[draft()]));
+        assert!(requests_known(
+            &mut whole,
+            &[waiting(&["b"]), CatalogEvent::RequestsChanged]
+        ));
+        // The next change has begun behind this one.
+        assert!(!requests_known(
+            &mut whole,
+            &[CatalogEvent::RequestsChanged, draft()]
+        ));
+        // Changes to rows say nothing about requests.
+        assert!(!requests_known(
+            &mut whole,
+            &[live(LiveCatalogEvent::Replace(scope.clone(), vec![]))]
+        ));
+        // Another snapshot starts over.
+        assert!(!requests_known(
+            &mut whole,
+            &[CatalogEvent::SnapshotComplete, reset(), draft()]
+        ));
+        assert!(!whole);
     }
 }

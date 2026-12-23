@@ -17,11 +17,15 @@
 //! new file, then remove the old one. A crash between the two leaves the old
 //! file for the next launch to finish, and a foreign file is never adopted or
 //! deleted.
+//!
+//! Messages the host has not confirmed are in a second file per pairing, so an
+//! earlier release still reads the drafts beside them.
 
 use ox_desk_core::{
     conversation_drafts::{self, DraftFile, SavedDraft, SavedRestore},
     host_protocol::Scope,
     store::replica::UnconfirmedSend,
+    unconfirmed_sends::{self, UnconfirmedFile},
 };
 use std::{
     fs, io,
@@ -32,6 +36,7 @@ use std::{
 /// credential whose identity it records.
 const LEGACY_FILE: &str = "composer-drafts.json";
 const PREFIX: &str = "composer-drafts-";
+const SENDS_PREFIX: &str = "unconfirmed-sends-";
 const SUFFIX: &str = ".json";
 /// Pairing references are the 16 random bytes the pairing code generates,
 /// written as 32 lowercase hexadecimal digits.
@@ -52,6 +57,7 @@ type Saved = (Vec<SavedDraft>, Vec<SavedRestore>, Vec<UnconfirmedSend>);
 pub(crate) struct DraftStorage {
     identity: String,
     path: PathBuf,
+    sends: PathBuf,
 }
 
 impl DraftStorage {
@@ -67,25 +73,39 @@ impl DraftStorage {
         let storage = Self {
             identity: identity.to_owned(),
             path: directory.join(draft_file_name(pairing)?),
+            sends: directory.join(sends_file_name(pairing)?),
         };
         storage.adopt_legacy(&directory.join(LEGACY_FILE));
+        let _ = unconfirmed_sends::remove_unless_identity(&storage.sends, identity);
         Ok(storage)
     }
 
     /// The saved composer texts, the host restore identities already applied
-    /// and the sends the host never confirmed for `scope`, from one read of the
-    /// file.
+    /// and the sends the host never confirmed for `scope`.
     pub(crate) fn restore(&self, scope: &Scope) -> Saved {
-        match DraftFile::load(&self.path, &self.identity) {
+        let sends = UnconfirmedFile::load(&self.sends, &self.identity)
+            .map(|file| file.for_scope(scope))
+            .unwrap_or_default();
+        let (mut drafts, restored) = match DraftFile::load(&self.path, &self.identity) {
             Ok(file) => (
                 file.for_scope(scope).collect(),
                 file.restored_for_scope(scope).collect(),
-                file.unconfirmed_for_scope(scope),
             ),
-            Err(_) => Saved::default(),
-        }
+            Err(_) => (Vec::new(), Vec::new()),
+        };
+        // The app closed after the message was recorded as sent and before its
+        // draft was removed. It is one message.
+        drafts.retain(|draft: &SavedDraft| {
+            !sends
+                .iter()
+                .any(|send| send.thread.as_deref() == draft.thread() && send.text == draft.text())
+        });
+        (drafts, restored, sends)
     }
 
+    /// A message moves between the two files, so one that arrives in the sends
+    /// is written there before the drafts let go of it, and one that leaves is
+    /// removed only once the drafts are written.
     pub(crate) fn replace_scope(
         &self,
         scope: &Scope,
@@ -96,16 +116,40 @@ impl DraftStorage {
         let mut file = DraftFile::load(&self.path, &self.identity)?;
         file.replace_scope(scope, drafts);
         file.replace_restored(scope, restored);
-        file.replace_unconfirmed(scope, unconfirmed);
+        let before = UnconfirmedFile::load(&self.sends, &self.identity)?;
+        let mut after = before.clone();
+        after.replace_scope(scope, unconfirmed);
+        let old = before.for_scope(scope);
+        let new = after.for_scope(scope);
+        let mut written = before;
+        if new.iter().any(|send| !old.contains(send)) {
+            let leaving = old.into_iter().filter(|send| !new.contains(send));
+            written.replace_scope(scope, leaving.chain(new.iter().cloned()));
+            self.save_sends(&written)?;
+        }
         file.save(&self.path)?;
-        if let Err(error) = self.protect() {
+        if let Err(error) = protect(&self.path) {
             let _ = conversation_drafts::remove(&self.path);
+            return Err(error);
+        }
+        if written != after {
+            self.save_sends(&after)?;
+        }
+        Ok(())
+    }
+
+    fn save_sends(&self, sends: &UnconfirmedFile) -> io::Result<()> {
+        sends.save(&self.sends)?;
+        if self.sends.exists()
+            && let Err(error) = protect(&self.sends)
+        {
+            let _ = conversation_drafts::remove(&self.sends);
             return Err(error);
         }
         Ok(())
     }
 
-    /// Remove the file of a pairing that is being forgotten, without needing
+    /// Remove the files of a pairing that is being forgotten, without needing
     /// the current credential. The reference is validated before it becomes a
     /// path.
     #[cfg(any(target_os = "ios", target_os = "android"))]
@@ -114,7 +158,9 @@ impl DraftStorage {
     }
 
     fn clear_pairing_in(directory: &Path, pairing: &str) -> io::Result<()> {
-        conversation_drafts::remove(&directory.join(draft_file_name(pairing)?))
+        let sends = conversation_drafts::remove(&directory.join(sends_file_name(pairing)?));
+        conversation_drafts::remove(&directory.join(draft_file_name(pairing)?))?;
+        sends
     }
 
     /// Explicitly discard every draft file this phone can identify: the legacy
@@ -147,16 +193,6 @@ impl DraftStorage {
         Ok(())
     }
 
-    #[cfg(any(target_os = "ios", target_os = "android"))]
-    fn protect(&self) -> io::Result<()> {
-        crate::storage::protect(&self.path)
-    }
-
-    #[cfg(not(any(target_os = "ios", target_os = "android")))]
-    fn protect(&self) -> io::Result<()> {
-        Ok(())
-    }
-
     /// A file left by another credential for this same pairing is not this
     /// credential's text, so it is removed before anything could read it. Then
     /// the legacy single file is adopted only for the credential that wrote it.
@@ -176,6 +212,16 @@ impl DraftStorage {
         }
         let _ = adopt_legacy(legacy, &self.path, &self.identity);
     }
+}
+
+#[cfg(any(target_os = "ios", target_os = "android"))]
+fn protect(path: &Path) -> io::Result<()> {
+    crate::storage::protect(path)
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+fn protect(_: &Path) -> io::Result<()> {
+    Ok(())
 }
 
 enum DraftWriteOp {
@@ -332,17 +378,28 @@ fn pairing_is_valid(pairing: &str) -> bool {
 }
 
 fn draft_file_name(pairing: &str) -> io::Result<String> {
+    file_name(PREFIX, pairing)
+}
+
+fn sends_file_name(pairing: &str) -> io::Result<String> {
+    file_name(SENDS_PREFIX, pairing)
+}
+
+fn file_name(prefix: &str, pairing: &str) -> io::Result<String> {
     if !pairing_is_valid(pairing) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "The pairing reference is not a local pairing identifier.",
         ));
     }
-    Ok(format!("{PREFIX}{pairing}{SUFFIX}"))
+    Ok(format!("{prefix}{pairing}{SUFFIX}"))
 }
 
 fn pairing_from_file_name(name: &str) -> Option<&str> {
-    let pairing = name.strip_prefix(PREFIX)?.strip_suffix(SUFFIX)?;
+    let pairing = name
+        .strip_prefix(PREFIX)
+        .or_else(|| name.strip_prefix(SENDS_PREFIX))?
+        .strip_suffix(SUFFIX)?;
     pairing_is_valid(pairing).then_some(pairing)
 }
 
@@ -667,5 +724,69 @@ mod tests {
         assert_eq!(unconfirmed, [send]);
         writer.replace_scope(scope.clone(), vec![], vec![], vec![]);
         assert!(writer.restore(&scope).2.is_empty());
+    }
+
+    fn sent(text: &str) -> UnconfirmedSend {
+        UnconfirmedSend {
+            thread: Some("t1".into()),
+            text: text.into(),
+            attachments: 0,
+            seen: 0,
+            after: None,
+        }
+    }
+
+    #[test]
+    fn a_waiting_send_adds_nothing_to_the_drafts_an_earlier_release_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let scope = scope("/p");
+        let storage = DraftStorage::open_in(dir.path(), A, "identity-a").unwrap();
+        storage
+            .replace_scope(&scope, [(None, "draft".into())], [], [sent("sent")])
+            .unwrap();
+        // Released builds refuse a draft file with any other key.
+        let drafts: serde_json::Value =
+            serde_json::from_slice(&fs::read(&storage.path).unwrap()).unwrap();
+        let mut keys: Vec<_> = drafts.as_object().unwrap().keys().collect();
+        keys.sort();
+        assert_eq!(keys, ["drafts", "identity", "next", "version"]);
+        assert_eq!(storage.restore(&scope).2, [sent("sent")]);
+
+        // Another credential under the same reference finds no message, and
+        // forgetting the pairing or resetting leaves none behind.
+        DraftStorage::open_in(dir.path(), A, "identity-b").unwrap();
+        assert!(!storage.sends.exists());
+        for clear in [
+            (|dir| DraftStorage::clear_pairing_in(dir, A)) as fn(&Path) -> io::Result<()>,
+            DraftStorage::reset_all_in,
+        ] {
+            storage
+                .replace_scope(&scope, [], [], [sent("sent")])
+                .unwrap();
+            assert!(storage.sends.exists());
+            clear(dir.path()).unwrap();
+            assert!(!storage.sends.exists());
+        }
+    }
+
+    #[test]
+    fn a_message_recorded_twice_by_a_crash_comes_back_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let scope = scope("/p");
+        let storage = DraftStorage::open_in(dir.path(), A, "identity-a").unwrap();
+        let drafts = || {
+            [
+                (Some("t1".to_owned()), "sent".to_owned()),
+                (None, "sent".to_owned()),
+            ]
+        };
+        // Both files hold it, as they do between the two writes of a send.
+        storage
+            .replace_scope(&scope, drafts(), [], [sent("sent")])
+            .unwrap();
+        let (drafts, _, sends) = storage.restore(&scope);
+        assert_eq!(sends, [sent("sent")]);
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts[0].thread(), None, "another composer keeps its text");
     }
 }
