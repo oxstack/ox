@@ -49,6 +49,13 @@ the selected decision only when the host supplies the current allow-once and
 deny indices for that request. Otherwise it opens the request for review when
 available. Question and session alerts use the ordinary open action.
 
+While OX is open on an iPhone, a request from another conversation shows as a
+banner with sound. The one on screen does not, and a finished or failed
+session goes to Notification Center only. OX removes a request's alert once
+the request is gone from the open session, and all of a host's request alerts
+when its list arrives with nothing waiting. This happens while OX is running:
+an alert answered elsewhere stays until OX is next opened. There is no badge.
+
 Codex can ask a question while it continues working. The conversation pins its
 choices and a custom answer field above the composer. Send an answer to steer
 the running turn, or start a follow-up if the turn has finished. Dismiss
@@ -204,12 +211,14 @@ prompt on Android are system dialogs and keep the system's behaviour.
    folder. OX uses the host default when available, then the phone’s last route, or asks you to choose. The arrow next to **New thread** opens the route picker directly. Open a conversation or start a new one, and verify
    that the streamed transcript is also visible on desktop.
 4. Steer a running turn, stop it, and answer a host approval or question.
-   If the connection drops, the app tries to reopen the session. An unstable connection can settle at **Reconnect**. Runtime errors and sign-in prompts stay visible. The store carries unconfirmed drafts over a reconnect without resending them.
+   If the connection drops, the app reopens the session, and keeps trying for as long as one of the session's screens is in front: at once, then after 1, 3 and 10 seconds, then every 30 seconds. Returning to the app starts over. After two failed attempts a muted **OFFLINE** card names the host, says when it was last heard from, and lists messages it has not confirmed. **Reconnect** tries at once. Home and Activity reopen their live list the same way. A host that has removed this phone is not asked again; the card offers **Pair again**. Runtime errors and sign-in prompts stay visible. Unconfirmed drafts come back to the composer and are never resent by OX. Typed answers and a chosen attachment stay through a reconnect.
    Text typed in a conversation composer is also kept in app-private
    storage across a relaunch. It is scoped to the current pairing, project,
    runtime route and thread, restored only as a draft, and cleared when the
-   host is forgotten. Attachments and input whose send has no acknowledgement
-   are not written to that file. The writes are best effort: if private
+   host is forgotten. A message is recorded there as sent before it
+   leaves the phone. If the app closes before the host confirms it, the text
+   returns to the composer with a notice, unless the conversation already
+   shows it. Attachments are not written to that file. The writes are best effort: if private
    storage refuses a write, sending still works, but a relaunch can restore
    text the host already received.
    The file also records which host draft restores were already put in a

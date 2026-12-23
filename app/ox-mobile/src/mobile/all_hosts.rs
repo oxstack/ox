@@ -576,6 +576,7 @@ impl Mobile {
                                         remote::CatalogEvent::SnapshotComplete => {
                                             feed.sessions.settle()
                                         }
+                                        remote::CatalogEvent::RequestsChanged => {}
                                         remote::CatalogEvent::Disconnected(_) => open = false,
                                     }
                                 }
@@ -707,7 +708,7 @@ impl Mobile {
                 Connection::Online
             } else if self.catalog.needs_host_update() {
                 Connection::Outdated
-            } else if self.catalog.disconnected() {
+            } else if self.catalog.disconnected() || self.catalog.refused() {
                 Connection::Offline
             } else {
                 Connection::Connecting
@@ -765,7 +766,7 @@ impl Mobile {
             host_name: self.directory.host_name.clone(),
             catalog: (
                 self.catalog.is_ready(),
-                self.catalog.disconnected(),
+                self.catalog.disconnected() || self.catalog.refused(),
                 self.catalog.needs_host_update(),
             ),
             hosts: self
@@ -1393,14 +1394,20 @@ impl Mobile {
         self.open_catalog_row(scope, id, window, cx);
     }
 
+    /// Ask a host that stopped sending its live list again now. The search,
+    /// the filter and the folds stay, as when the list returns by itself.
+    pub(super) fn ask_live_list_again(&mut self) {
+        if self.catalog.disconnected() {
+            self.catalog.activated();
+        }
+    }
+
     /// Refresh in either Home scope: the current host's projects and history,
     /// its live list if that stopped, and in All hosts the other hosts that
     /// could not be read.
     pub(super) fn refresh_all_hosts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.refresh_projects(window, cx);
-        if self.catalog.disconnected() {
-            self.retry_catalog(window, cx);
-        }
+        self.ask_live_list_again();
         if self.all_hosts_selected() {
             self.retry_overview(window, cx);
         }

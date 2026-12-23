@@ -76,7 +76,9 @@ and always pair color with visible text.
   `Mobile::go_back`. It closes the nearest layer first (`back.rs`): the pocket game, an
   open sheet, Home's **More**, project settings, then the screen. On Android an open
   keyboard closes before any of them. At the root, Android's Back leaves the app.
-  Give a new sheet its own layer there.
+  Give a new sheet its own layer there. Activity opened from a conversation's
+  "N other conversations need you" returns to a conversation, which keeps the way
+  back it had.
 - **Tabs:** Tapping the tab in front returns its screen to the top. On Home, tapping it
   again from the top refreshes. The Home badge counts what waits on every included host.
 - **Little height** (`layout.rs`): In landscape or a short split-screen window an approval
@@ -121,6 +123,7 @@ A card is drawn as segments of one surface, one per virtual row, so rows measure
 - Every thread row ends in one state: `LIVE`, `NEEDS YOU` or the age of its last activity.
 - A saved copy says when it was saved, in one line. While it refreshes, that line replaces the loading strip. When the host cannot be reached, the line offers **Retry**.
 - Session history that is still loading or failed to load has its own line with **Retry** beside the affected list. An empty list claims there are no sessions only after the history has been read.
+- While a lost live list reopens, its rows stay. After the first failed attempts Activity says **OFFLINE** and lists the history the phone holds. For a host that removed this phone it lists nothing and says **NOT PAIRED**.
 - **+ Project** appears once per folder without a project. **See all** opens Activity.
 
 ## Pairing

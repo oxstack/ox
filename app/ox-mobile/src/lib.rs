@@ -29,6 +29,8 @@ mod android_qr;
 mod alert_settings;
 mod approval_routing;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
+mod ask_arrival;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
 mod back;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod catalog;

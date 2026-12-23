@@ -110,7 +110,7 @@ test('a valid alert is signed and forwarded with the fixed copy', async () => {
   assert.equal(init.headers['apns-expiration'], String((NOW + 120_000) / 1000));
   assert.equal(init.headers['apns-collapse-id'], EVENT_REF);
   assert.deepEqual(JSON.parse(init.body), {
-    aps: { alert: { title: NOTIFICATION_TITLE, body: NOTIFICATION_BODY } },
+    aps: { alert: { title: NOTIFICATION_TITLE, body: NOTIFICATION_BODY }, sound: 'default' },
     ox: { approval_ref: EVENT_REF, pairing_hint: HINT },
   });
 
@@ -148,7 +148,7 @@ test('approvalActions adds only the fixed category to a canonical approval', asy
     // The copy, the reference and the hint are unchanged; category is the
     // only addition, and it is the one fixed id.
     assert.deepEqual(JSON.parse(init.body), {
-      aps: { alert: { title: COPY.approval.title, body: COPY.approval.body }, category: 'OX_APPROVAL_ACTIONS' },
+      aps: { alert: { title: COPY.approval.title, body: COPY.approval.body }, sound: 'default', category: 'OX_APPROVAL_ACTIONS' },
       ox: { approval_ref: EVENT_REF, pairing_hint: HINT },
     }, kind);
   }
@@ -765,7 +765,7 @@ test('each kind has fixed copy and legacy session alerts open the app genericall
     const result = await run(post(alert({ kind, pairingHint: HINT })), env(), provider);
     assert.equal(result.body.status, 'delivered', kind);
     const payload = JSON.parse(provider.calls[0].init.body);
-    assert.deepEqual(payload.aps, { alert: COPY[kind] }, kind);
+    assert.deepEqual(payload.aps, { alert: COPY[kind], sound: 'default' }, kind);
     const ask = kind === 'approval' || kind === 'question';
     assert.deepEqual(
       payload.ox,
@@ -787,7 +787,7 @@ test('each session alert forwards its canonical marked reference when paired', a
     const { init } = provider.calls[0];
     assert.equal(init.headers['apns-collapse-id'], MARKED_REF, kind);
     assert.deepEqual(JSON.parse(init.body), {
-      aps: { alert: COPY[kind] },
+      aps: { alert: COPY[kind], sound: 'default' },
       ox: { kind, pairing_hint: HINT, session_ref: EVENT_REF },
     }, kind);
   }
