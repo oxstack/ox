@@ -8,14 +8,52 @@ use crate::{
 use gpui::{prelude::FluentBuilder, *};
 use gpui_component::{
     input::{Input, InputEvent, InputState},
-    menu::PopupMenu,
+    menu::{PopupMenu, PopupMenuItem},
 };
-use ox_desk_core::transcript::{Entry, ItemKey, Row, Transcript, item::Item};
-use std::{borrow::Cow, collections::HashMap};
+use ox_desk_core::{
+    store::Store,
+    transcript::{Entry, ItemKey, Row, Transcript, item::Item},
+};
+use std::{
+    borrow::Cow,
+    cell::Cell,
+    collections::{HashMap, HashSet},
+    ops::Range,
+    rc::Rc,
+};
+
+/// Moves the box of the tool output that Find stopped at.
+#[derive(Default)]
+pub(super) struct OutputScroll {
+    pub(super) text: ScrollHandle,
+    pub(super) diff: UniformListScrollHandle,
+}
+
+impl OutputScroll {
+    fn to_line(line: usize, height: Pixels) -> Self {
+        let scroll = Self::default();
+        let above = line.saturating_sub(CONTEXT_LINES);
+        scroll
+            .text
+            .set_offset(point(px(0.), -height * above as f32));
+        scroll.diff.scroll_to_item(above, ScrollStrategy::Top);
+        scroll
+    }
+}
+
+/// Lines kept above a match in a tool's output.
+const CONTEXT_LINES: usize = 2;
+/// More highlights than anyone reads would only slow the row down.
+const MARK_LIMIT: usize = 1000;
 
 pub(super) struct Find {
     input: Entity<InputState>,
     pub(super) selected: Option<ItemKey>,
+    /// What the shown result was found with, in lower case.
+    pub(super) query: String,
+    pub(super) output: OutputScroll,
+    /// The selected match still has to be brought into view.
+    pub(super) reveal: Rc<Cell<bool>>,
     result: String,
     pub(super) paging: bool,
     /// Where the history began when the page was asked for: a page that only
@@ -29,12 +67,54 @@ pub(super) struct Find {
     _events: Subscription,
 }
 
+pub(super) fn find_ink(p: Palette) -> Hsla {
+    rgb(p.accent).alpha(0.35).into()
+}
+
+pub(super) fn find_mark(p: Palette) -> HighlightStyle {
+    HighlightStyle {
+        background_color: Some(find_ink(p)),
+        ..Default::default()
+    }
+}
+
+/// Where `query`, given in lower case, appears in `text` whatever its case.
+pub(super) fn occurrences(text: &str, query: &str) -> Vec<Range<usize>> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    // Lower case can be longer or shorter than the original, so walk both side by side. The
+    // offsets only grow.
+    let mut characters = text.chars();
+    let (mut lower, mut original) = (0, 0);
+    let mut original_offset = |offset: usize| {
+        while lower < offset
+            && let Some(c) = characters.next()
+        {
+            lower += c.to_lowercase().map(char::len_utf8).sum::<usize>();
+            original += c.len_utf8();
+        }
+        original
+    };
+    text.to_lowercase()
+        .match_indices(query)
+        .take(MARK_LIMIT)
+        .map(|(start, found)| original_offset(start)..original_offset(start + found.len()))
+        .filter(|range| !range.is_empty())
+        .collect()
+}
+
 fn entry_text(entry: &Entry) -> Cow<'_, str> {
     match &entry.item {
         Item::UserMessage { content } => {
             let text = content
                 .iter()
-                .filter_map(|c| c.text.as_deref().or(c.path.as_deref()))
+                .map(|part| {
+                    part.text
+                        .as_deref()
+                        .or(part.path.as_deref())
+                        .unwrap_or(super::sent::IMAGE)
+                })
                 .collect::<Vec<_>>()
                 .join("\n");
             ox_desk_core::session_message::received(&text)
@@ -73,7 +153,6 @@ fn matches(
     hide_thinking: bool,
     cache: &mut HashMap<ItemKey, (usize, String)>,
 ) -> Vec<(usize, ItemKey)> {
-    let query = query.to_lowercase();
     let mut found = Vec::new();
     if query.is_empty() {
         return found;
@@ -96,16 +175,17 @@ fn matches(
                         slot.insert((sig, entry_text(entry).to_lowercase()))
                     }
                 };
-                lowered.1.contains(&query)
+                lowered.1.contains(query)
             })
         };
-        let key = match t.row(index) {
-            Some(Row::Message(k)) if has_text(k) => Some(k),
-            Some(Row::Tools(keys)) if keys.iter().any(has_text) => keys.front(),
-            _ => None,
-        };
-        if let Some(key) = key {
-            found.push((index, key.clone()))
+        match t.row(index) {
+            Some(Row::Message(key)) if has_text(key) => found.push((index, key.clone())),
+            Some(Row::Tools(keys)) => found.extend(
+                keys.iter()
+                    .filter(|key| has_text(key))
+                    .map(|key| (index, key.clone())),
+            ),
+            _ => {}
         }
     }
     if cache.len() > t.len().saturating_mul(2).saturating_add(64) {
@@ -135,23 +215,66 @@ fn code_blocks(text: &str) -> Vec<(String, String)> {
     result
 }
 
-pub(super) fn copy_menu(mut menu: PopupMenu, t: &Transcript, key: &ItemKey) -> PopupMenu {
+/// The copy control of one message, which confirms a copy made from its menu too.
+pub(super) fn message_copy_key(owner: &str, key: &ItemKey) -> String {
+    format!("copy-message:{owner}:{}:{}", key.turn, key.item)
+}
+
+pub(super) fn copy_message(store: &Store, owner: &str, key: &ItemKey, cx: &mut App) {
+    if let Some(entry) = store.transcript(owner).and_then(|t| t.entry(key)) {
+        cx.write_to_clipboard(ClipboardItem::new_string(entry_text(entry).into_owned()));
+        crate::kit::mark_copied(message_copy_key(owner, key), cx);
+    }
+}
+
+fn copy_item(label: impl Into<SharedString>, value: String, confirm: String) -> PopupMenuItem {
+    crate::kit::menu_item(label).on_click(move |_, _, cx| {
+        cx.write_to_clipboard(ClipboardItem::new_string(value.clone()));
+        crate::kit::mark_copied(confirm.clone(), cx);
+    })
+}
+
+pub(super) fn copy_menu(
+    mut menu: PopupMenu,
+    t: &Transcript,
+    owner: &str,
+    key: &ItemKey,
+) -> PopupMenu {
     let Some(entry) = t.entry(key) else {
         return menu;
     };
     let text = entry_text(entry).into_owned();
     let blocks = code_blocks(&text);
-    menu = menu.item(
-        crate::kit::menu_item("Copy message").on_click(move |_, _, cx| {
-            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()))
-        }),
-    );
+    let confirm = message_copy_key(owner, key);
+    menu = menu.item(copy_item("Copy message", text, confirm.clone()));
     for (label, value) in blocks {
-        menu = menu.item(crate::kit::menu_item(label).on_click(move |_, _, cx| {
-            cx.write_to_clipboard(ClipboardItem::new_string(value.clone()))
-        }));
+        menu = menu.item(copy_item(label, value, confirm.clone()));
     }
     menu
+}
+
+/// What can be copied from one tool call. `confirm` is the key of its visible Copy control.
+pub(super) fn tool_menu(mut menu: PopupMenu, entry: &Entry, confirm: &str) -> PopupMenu {
+    let (command, output) = cards::command_and_output(entry);
+    for (label, value) in [("Copy command", command), ("Copy output", output)] {
+        if let Some(value) = value {
+            menu = menu.item(copy_item(label, value, confirm.to_owned()));
+        }
+    }
+    menu.item(copy_item(
+        "Copy all",
+        cards::full_text(entry),
+        confirm.to_owned(),
+    ))
+}
+
+/// Unfold a row whatever the state of "expand all".
+fn unfold(all_expanded: bool, toggled: &mut HashSet<ItemKey>, key: &ItemKey) {
+    if all_expanded {
+        toggled.remove(key);
+    } else {
+        toggled.insert(key.clone());
+    }
 }
 
 impl Workbench {
@@ -189,6 +312,9 @@ impl Workbench {
         view.find = Some(Find {
             input,
             selected: None,
+            query: String::new(),
+            output: OutputScroll::default(),
+            reveal: Rc::default(),
             result: String::new(),
             paging: false,
             paged_from: None,
@@ -231,6 +357,7 @@ impl Workbench {
     }
 
     pub(super) fn search_transcript(&mut self, direction: i32, cx: &mut Context<Self>) {
+        let line_height = cards::output_line_height(Palette::get(cx));
         let Some(store) = &self.store else { return };
         let Some(id) = store.selected() else { return };
         let Some(t) = store.transcript(id) else {
@@ -240,12 +367,13 @@ impl Workbench {
             return;
         };
         let Some(find) = &mut view.find else { return };
-        let query = find.input.read(cx).value();
-        let hits = matches(t, query.trim(), view.hide_thinking, &mut find.lowered);
+        find.query = find.input.read(cx).value().trim().to_lowercase();
+        let query = find.query.as_str();
+        let hits = matches(t, query, view.hide_thinking, &mut find.lowered);
         find.paging = false;
         if hits.is_empty() {
             find.selected = None;
-            find.result = if query.trim().is_empty() {
+            find.result = if query.is_empty() {
                 String::new()
             } else if t.has_older() {
                 "No match in loaded history".into()
@@ -253,7 +381,7 @@ impl Workbench {
                 "No matches".into()
             };
             if direction != 0
-                && !query.trim().is_empty()
+                && !query.is_empty()
                 && t.has_older()
                 && !t.is_loading()
                 && !t.is_paging()
@@ -270,19 +398,48 @@ impl Workbench {
             let cursor = match (prev, direction) {
                 (Some(n), 1) => (n + 1) % hits.len(),
                 (Some(n), -1) => (n + hits.len() - 1) % hits.len(),
-                _ => 0,
+                (Some(n), _) => n,
+                // Start where the reader is: at the newest match, or near the row on screen.
+                (None, _) if view.list.is_following_tail() => hits.len() - 1,
+                (None, _) => {
+                    let top = view.list.logical_scroll_top().item_ix;
+                    nearest(hits.iter().map(|(row, _)| *row), top)
+                }
             };
             let (index, key) = &hits[cursor];
             find.result = format!("{} / {}", cursor + 1, hits.len());
             find.selected = Some(key.clone());
-            if matches!(t.row(*index), Some(Row::Tools(_))) {
-                if view.all_expanded {
-                    view.expanded.remove(key);
-                } else {
-                    view.expanded.insert(key.clone());
+            find.reveal.set(true);
+            let entry = t.entry(key);
+            match (t.row(*index), entry) {
+                (Some(Row::Tools(keys)), Some(entry)) => {
+                    if let Some(group) = keys.front() {
+                        unfold(view.all_expanded, &mut view.expanded, group);
+                        let place = keys.iter().position(|item| item == key).unwrap_or(0);
+                        let shown = view.tool_limits.entry(group.clone()).or_insert(cards::PAGE);
+                        *shown = (*shown).max((place + 1).next_multiple_of(cards::PAGE));
+                    }
+                    let mut line = cards::matching_line(entry, view.show_all.contains(key), query);
+                    if line.is_none() && view.show_all.insert(key.clone()) {
+                        line = cards::matching_line(entry, true, query);
+                    }
+                    find.output = OutputScroll::to_line(line.unwrap_or(0), line_height);
                 }
-                view.list.remeasure_items(*index..*index + 1);
+                (_, Some(entry)) => {
+                    let text = entry_text(entry);
+                    let folded = matches!(entry.item, Item::Reasoning { .. })
+                        || super::handoff_fold(store, id, key, &text)
+                            .is_some_and(|(_, request)| !request.to_lowercase().contains(query));
+                    if folded {
+                        unfold(view.all_expanded, &mut view.expanded, key);
+                    }
+                }
+                _ => {}
             }
+            view.list.remeasure_items(*index..*index + 1);
+            // A list that follows its end would go straight back there. It follows again once
+            // the reader is at the end.
+            view.list.pause_following_tail();
             view.list.scroll_to_reveal_item(*index);
         }
         cx.notify();
@@ -308,6 +465,14 @@ impl Workbench {
             cx.notify();
         }
     }
+}
+
+/// The match closest to `row`, the later one when two are equally far.
+fn nearest(matches: impl Iterator<Item = usize>, row: usize) -> usize {
+    matches
+        .enumerate()
+        .min_by_key(|(place, found)| (found.abs_diff(row), std::cmp::Reverse(*place)))
+        .map_or(0, |(place, _)| place)
 }
 
 pub(super) fn find_bar(
@@ -349,7 +514,7 @@ pub(super) fn find_bar(
                                 return menu;
                             };
                             match view.read(cx).store.as_ref().and_then(|s| s.transcript(&id)) {
-                                Some(t) => copy_menu(menu, t, &k),
+                                Some(t) => copy_menu(menu, t, &id, &k),
                                 None => menu,
                             }
                         },
@@ -373,7 +538,30 @@ pub(super) fn find_bar(
 
 #[cfg(test)]
 mod tests {
-    use super::code_blocks;
+    use super::{code_blocks, nearest, occurrences};
+
+    #[test]
+    fn matches_ignore_case_and_name_the_original_bytes() {
+        let found = |text: &'static str, query| {
+            occurrences(text, query)
+                .into_iter()
+                .map(|range| &text[range])
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(found("Error: error", "error"), ["Error", "error"]);
+        // The lower case of İ is one byte longer than İ itself.
+        assert_eq!(found("İİ Build İ build", "build"), ["Build", "build"]);
+        assert_eq!(found("STRASSE Ünder", "ünder"), ["Ünder"]);
+        assert!(found("anything", "").is_empty());
+    }
+
+    #[test]
+    fn find_starts_at_the_match_nearest_to_the_reader() {
+        assert_eq!(nearest([2, 9, 40].into_iter(), 11), 1);
+        assert_eq!(nearest([2, 9, 40].into_iter(), 90), 2);
+        assert_eq!(nearest([5, 5, 5].into_iter(), 5), 2);
+    }
+
     #[test]
     fn unclosed_fences_copy_the_visible_code_and_unmatched_inline_ticks_stay_in_prose() {
         let text = "An unmatched `inline marker.\n\n```bash\nprintf 'partial'\n";

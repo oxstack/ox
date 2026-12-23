@@ -8,7 +8,11 @@
 use super::Workbench;
 use crate::{
     appearance::{Palette, Step, mix},
-    kit::{SPACE_S, button, choice_button, col, row, small},
+    kit::{
+        SPACE_S, button, choice_button, col, row,
+        selectable::{self, Surface},
+        small,
+    },
 };
 use gpui::{prelude::FluentBuilder, *};
 use gpui_component::{ActiveTheme, scroll::ScrollableElement, text::TextView};
@@ -918,6 +922,11 @@ impl Workbench {
                         "Empty file."
                     }));
                 } else {
+                    let mut lines = selectable::Lines::new(
+                        "file-preview-lines",
+                        Surface::FilePreview.order(0, 0),
+                    );
+                    let mut rows = col().w_full().min_w_0();
                     for (offset, &(line_start, line_end)) in
                         preview.line_ranges[start..end].iter().enumerate()
                     {
@@ -945,10 +954,11 @@ impl Workbench {
                                 .flex_1()
                                 .min_w_0()
                                 .text_color(rgb(p.fg))
-                                .child(line.to_owned()),
+                                .child(lines.line(line.to_owned())),
                         );
-                        well = well.child(line_row);
+                        rows = rows.child(line_row);
                     }
+                    well = well.child(lines.around(rows));
                 }
 
                 let has_earlier = start > 0;

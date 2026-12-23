@@ -1,17 +1,24 @@
 use crate::appearance::Step;
 pub(super) mod cards;
+mod sent;
 mod tools;
 use super::workbench::Workbench;
 use crate::{
     appearance::Palette,
     col,
-    kit::{SPACE_L, SPACE_M, SPACE_S, button, row},
+    kit::{
+        SPACE_L, SPACE_M, SPACE_S, button, row,
+        selectable::{self, Surface},
+    },
     small,
 };
 use gpui::{prelude::FluentBuilder, *};
 use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::text::{TextView, TextViewState};
-use gpui_component::{ActiveTheme, menu::ContextMenuExt};
+use gpui_component::text::{RangeHighlight, RenderedText, TextView, TextViewState};
+use gpui_component::{
+    ActiveTheme, IconName,
+    menu::{ContextMenuExt, PopupMenu},
+};
 use ox_desk_core::actions::Action as DeskAction;
 use ox_desk_core::host_protocol::{Scope, SessionResult};
 use ox_desk_core::store::Connection;
@@ -26,6 +33,48 @@ const OVERDRAW: f32 = 240.;
 /// The jump control shows once the view is this many viewport heights above the bottom.
 const FAR: f32 = 1.5;
 
+fn tool_copy_key(owner: &str, key: &ItemKey, offset: usize) -> SharedString {
+    format!("copy-tool:{owner}:{}:{}:{offset}", key.turn, key.item).into()
+}
+
+fn tool_context_menu(
+    view: WeakEntity<Workbench>,
+    owner: &str,
+    key: &ItemKey,
+    confirm: SharedString,
+) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + use<> {
+    let (owner, key) = (owner.to_owned(), key.clone());
+    move |menu, _, cx| {
+        let Some(view) = view.upgrade() else {
+            return menu;
+        };
+        match view
+            .read(cx)
+            .store
+            .as_ref()
+            .and_then(|store| store.transcript(&owner)?.entry(&key))
+        {
+            Some(entry) => tools::tool_menu(menu, entry, &confirm),
+            None => menu,
+        }
+    }
+}
+
+/// Bring the tool call that Find stopped at into view, inside a row that may be taller than
+/// the window. The list only learns where it is once the row has been laid out.
+fn reveal_once(pending: std::rc::Rc<std::cell::Cell<bool>>) -> impl IntoElement {
+    canvas(
+        move |bounds, window, _| {
+            if pending.take() {
+                window.request_autoscroll(bounds);
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .size_full()
+}
+
 /// How far the view sits above the bottom, in pixels (0 when pinned to it).
 fn above_bottom(list: &ListState) -> Pixels {
     (list.max_offset_for_scrollbar().y + list.scroll_px_offset_for_scrollbar().y).max(px(0.))
@@ -35,12 +84,98 @@ fn is_far(list: &ListState) -> bool {
     viewport > px(0.) && above_bottom(list) > viewport * FAR
 }
 
+/// Shows a message's Copy control while the pointer is over the message.
+const MESSAGE_GROUP: &str = "message";
+
+/// Who wrote a message, with its Copy control at the far end.
+fn byline(author: Div, copy: impl IntoElement) -> Div {
+    row().justify_between().child(author).child(copy)
+}
+
+fn copy_message_control(
+    p: Palette,
+    owner: &str,
+    index: usize,
+    key: &ItemKey,
+    cx: &Context<Workbench>,
+) -> impl IntoElement + use<> {
+    let copied = crate::kit::copied_recently(&tools::message_copy_key(owner, key));
+    let (owner, key) = (owner.to_owned(), key.clone());
+    // Its place is kept, so pointing at a message moves nothing.
+    div()
+        .flex_shrink_0()
+        .when(!copied, |control| {
+            control
+                .opacity(0.)
+                .group_hover(MESSAGE_GROUP, |s| s.opacity(1.))
+                .in_focus(|s| s.opacity(1.))
+        })
+        .child(
+            crate::kit::icon(
+                p,
+                ("copy-message", index),
+                if copied {
+                    IconName::Check
+                } else {
+                    IconName::Copy
+                },
+                if copied { "Copied" } else { "Copy message" },
+                true,
+                cx.listener(move |s, _, _, cx| {
+                    if let Some(store) = &s.store {
+                        tools::copy_message(store, &owner, &key, cx);
+                    }
+                }),
+            )
+            .size(px(crate::kit::CHIP_HEIGHT)),
+        )
+}
+
 struct CachedMessage {
     key: ItemKey,
     revision: u64,
     variant: u8,
     state: Entity<TextViewState>,
     scrollable: bool,
+    /// What Find highlighted: its query and the text it was found in.
+    marks: Option<(String, RenderedText)>,
+}
+
+impl CachedMessage {
+    /// Highlight what Find looks for, and bring it into view when Find stopped here.
+    fn mark(&mut self, query: &str, reveal: Option<&std::cell::Cell<bool>>, cx: &mut App) {
+        if query.is_empty() {
+            if self.marks.take().is_some() {
+                self.state.update(cx, |s, cx| s.clear_range_highlights(cx));
+            }
+            return;
+        }
+        let text = self.state.read(cx).rendered_text();
+        let current = self
+            .marks
+            .as_ref()
+            .is_some_and(|(marked, within)| marked == query && *within == text);
+        let reveal = reveal.filter(|reveal| reveal.get());
+        if current && reveal.is_none() {
+            return;
+        }
+        let found = tools::occurrences(text.as_str(), query);
+        let first = found.first().cloned();
+        let ink = tools::find_ink(Palette::get(cx));
+        self.state.update(cx, |state, cx| {
+            let marks = found
+                .into_iter()
+                .map(|range| RangeHighlight::new(range, ink));
+            // A range error only leaves the text without highlights.
+            let _ = state.set_range_highlights(marks, cx);
+            // A long message is parsed later; keep asking until its text is there.
+            if let (Some(reveal), Some(first)) = (reveal, first) {
+                reveal.set(false);
+                let _ = state.reveal_range(first, cx);
+            }
+        });
+        self.marks = Some((query.to_owned(), text));
+    }
 }
 
 pub(super) struct TranscriptView {
@@ -102,6 +237,7 @@ impl TranscriptView {
                 revision,
                 variant,
                 scrollable: false,
+                marks: None,
                 state: cx.new(|cx| TextViewState::markdown(text, cx)),
             });
         if cached.revision != revision || cached.variant != variant {
@@ -121,6 +257,13 @@ impl TranscriptView {
             cached.state.read(cx).list_state().scroll_to_end();
         }
         cached.scrollable = scrollable;
+        let find = self.find.as_ref();
+        cached.mark(
+            find.map_or("", |find| find.query.as_str()),
+            find.filter(|find| find.selected.as_ref() == Some(key))
+                .map(|find| find.reveal.as_ref()),
+            cx,
+        );
         let height = self.document_height;
         let scope = SharedString::from(format!("{owner}/{}/{}", key.turn, key.item));
         let element = cards::markdown(TextView::new(&cached.state), scope, links, Palette::get(cx))
@@ -753,23 +896,16 @@ impl Workbench {
                             })
                     }
                     Item::UserMessage { content } => {
-                        let mut text = content
-                            .iter()
-                            .filter_map(|c| c.text.as_deref().or(c.path.as_deref()))
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        if let Some(message) = ox_desk_core::session_message::received(&text) {
-                            return frame
-                                .py_2()
-                                .child(small(p, message.from_label()))
-                                .child(div().child(message.text))
-                                .into_any_element();
-                        }
+                        let (mut text, attached) = sent::split(content);
+                        let received = ox_desk_core::session_message::received(&text);
                         // A Claude handoff target's first turn carries the earlier
                         // conversation. Fold it under the handoff marker.
                         let mut carried = None;
                         let mut variant = 0u8;
-                        let folded = handoff_fold(store, id, key, &text);
+                        let folded = received
+                            .is_none()
+                            .then(|| handoff_fold(store, id, key, &text))
+                            .flatten();
                         if let Some((block, request)) = folded {
                             let expanded = view.all_expanded ^ view.expanded.contains(key);
                             variant = if expanded { 2 } else { 1 };
@@ -797,30 +933,53 @@ impl Workbench {
                             );
                             text = shown;
                         }
-                        let rendered = view.message(
-                            id,
-                            key,
-                            entry.revision,
-                            variant,
-                            &text,
-                            links.clone(),
-                            cx,
-                        );
-                        frame
-                            .pt(px(SPACE_L))
-                            .pb(px(SPACE_M))
-                            .gap(px(SPACE_S))
-                            .child(
-                                small(p, "You")
-                                    .text_size(p.text(Step::Ui))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(p.fg)),
-                            )
-                            .children(carried)
-                            .child(rendered)
+                        if let Some(message) = received {
+                            let query = view.find.as_ref().map_or("", |find| find.query.as_str());
+                            let marks = tools::occurrences(&message.text, query)
+                                .into_iter()
+                                .map(|range| (range, tools::find_mark(p)))
+                                .collect::<Vec<_>>();
+                            frame
+                                .py_2()
+                                .child(byline(
+                                    small(p, message.from_label()),
+                                    copy_message_control(p, id, index, key, cx),
+                                ))
+                                .child(selectable::text(
+                                    ("received-message", index),
+                                    message.text,
+                                    Surface::Transcript.order(index, 0),
+                                    marks,
+                                ))
+                        } else {
+                            let rendered = (!text.is_empty()).then(|| {
+                                view.message(
+                                    id,
+                                    key,
+                                    entry.revision,
+                                    variant,
+                                    &text,
+                                    links.clone(),
+                                    cx,
+                                )
+                            });
+                            let you = small(p, "You")
+                                .text_size(p.text(Step::Ui))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(p.fg));
+                            let local = self.link.remote().is_none().then_some(&*links.cwd);
+                            frame
+                                .pt(px(SPACE_L))
+                                .pb(px(SPACE_M))
+                                .gap(px(SPACE_S))
+                                .child(byline(you, copy_message_control(p, id, index, key, cx)))
+                                .children(carried)
+                                .children(rendered)
+                                .children(sent::attachments(p, index, &attached, local, cx))
+                        }
                     }
                     Item::AgentMessage { text, is_update } => {
-                        let byline = if *is_update {
+                        let author = if *is_update {
                             small(p, "Progress")
                         } else {
                             let route = store.thread_route(Some(id));
@@ -839,7 +998,7 @@ impl Workbench {
                             .pt(px(if *is_update { SPACE_S } else { SPACE_M }))
                             .pb(px(if *is_update { SPACE_S } else { SPACE_L }))
                             .gap(px(SPACE_S))
-                            .child(byline)
+                            .child(byline(author, copy_message_control(p, id, index, key, cx)))
                             .child(view.message(
                                 id,
                                 key,
@@ -850,21 +1009,19 @@ impl Workbench {
                                 cx,
                             ))
                     }
-                    Item::Plan { text } => frame.child(small(p, "Plan")).child(view.message(
-                        id,
-                        key,
-                        entry.revision,
-                        0,
-                        text,
-                        links,
-                        cx,
-                    )),
+                    Item::Plan { text } => frame
+                        .child(byline(
+                            small(p, "Plan"),
+                            copy_message_control(p, id, index, key, cx),
+                        ))
+                        .child(view.message(id, key, entry.revision, 0, text, links, cx)),
                     _ => frame,
                 };
                 let target = key.clone();
                 let owner = id.to_owned();
                 let view = cx.weak_entity();
                 element
+                    .group(MESSAGE_GROUP)
                     .context_menu(move |menu, _, cx| {
                         let Some(view) = view.upgrade() else {
                             return menu;
@@ -875,20 +1032,19 @@ impl Workbench {
                             .as_ref()
                             .and_then(|s| s.transcript(&owner))
                         {
-                            Some(t) => tools::copy_menu(menu, t, &target),
+                            Some(t) => tools::copy_menu(menu, t, &owner, &target),
                             None => menu,
                         }
                     })
                     .into_any_element()
             }
             Row::Tools(keys) => {
+                let view = &self.transcript_views[id];
                 let mono = cx.theme().mono_font_family.clone();
                 let key = keys.front().unwrap().clone();
-                let matched = view
-                    .find
-                    .as_ref()
-                    .and_then(|f| f.selected.as_ref())
-                    .is_some_and(|selected| keys.contains(selected));
+                let find = view.find.as_ref();
+                let selected = find.and_then(|find| find.selected.as_ref());
+                let matched = selected.is_some_and(|selected| keys.contains(selected));
                 let expanded = view.all_expanded ^ view.expanded.contains(&key);
                 let binding = key.clone();
                 let group_size = keys.len();
@@ -908,9 +1064,10 @@ impl Workbench {
                     .when(expanded || matched, |group| {
                         group.rounded_md().border_1().border_color(rgb(p.line))
                     });
+                let match_tint = crate::appearance::mix(p.panel, p.accent, 14);
                 if matched {
                     group = group
-                        .bg(rgb(crate::appearance::mix(p.panel, p.accent, 14)))
+                        .when(!expanded, |group| group.bg(rgb(match_tint)))
                         .border_color(rgb(p.accent))
                         .child(
                             small(p, "MATCH")
@@ -979,18 +1136,25 @@ impl Workbench {
                                     }
                                 })
                             };
-                            group = group.child(cards::detail(
+                            let copy_key = tool_copy_key(&owner, item_key, offset);
+                            let found = find
+                                .filter(|_| selected == Some(item_key))
+                                .map(|find| &find.output);
+                            let menu =
+                                tool_context_menu(view.clone(), &id, &item, copy_key.clone());
+                            let detail = cards::detail(
                                 entry,
                                 offset,
-                                format!(
-                                    "copy-tool:{owner}:{}:{}:{offset}",
-                                    item_key.turn, item_key.item
-                                )
-                                .into(),
+                                copy_key,
                                 group_size > 1,
                                 p,
                                 &mono,
                                 show_all,
+                                cards::Output {
+                                    place: (index, offset),
+                                    query: find.map_or("", |find| find.query.as_str()),
+                                    found,
+                                },
                                 toggle_all,
                                 move |_, _, cx| {
                                     if let Some(view) = view.upgrade()
@@ -1007,7 +1171,18 @@ impl Workbench {
                                     }
                                 },
                                 report,
-                            ));
+                            );
+                            let reveal = found.map(|_| {
+                                reveal_once(find.expect("a match is selected").reveal.clone())
+                            });
+                            group = group.child(
+                                detail
+                                    .relative()
+                                    .when(found.is_some(), |detail| detail.bg(rgb(match_tint)))
+                                    .children(reveal)
+                                    .id(("tool-detail", offset))
+                                    .context_menu(menu),
+                            );
                             if let Some(review) = local_review {
                                 let source = super::terminal_review::Source::Failed {
                                     thread: owner.clone(),
@@ -1045,6 +1220,12 @@ impl Workbench {
                             }),
                         ));
                     }
+                }
+                if group_size == 1 && !expanded {
+                    let first = keys.front().expect("tool group has entries");
+                    let confirm = tool_copy_key(id, first, 0);
+                    let menu = tool_context_menu(cx.weak_entity(), id, first, confirm);
+                    return frame.child(group.context_menu(menu)).into_any_element();
                 }
                 frame.child(group).into_any_element()
             }

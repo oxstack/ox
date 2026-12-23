@@ -29,6 +29,8 @@ pub(super) struct BrowserPreview {
     pub(super) expanded: bool,
 }
 
+const COPY_COMMAND: &str = "browser-preview-copy-command";
+
 struct Viewport {
     project: PathBuf,
     label: String,
@@ -39,6 +41,8 @@ struct Viewport {
     capturing: bool,
     reading_address: bool,
     error: Option<String>,
+    /// The user stopped the browser, which is not an error.
+    stopped: bool,
     needs_install: bool,
     installing: Option<Task<()>>,
     stopping: Option<Task<()>>,
@@ -64,6 +68,7 @@ impl Viewport {
             return;
         }
         self.error = None;
+        self.stopped = false;
         let (wake, incoming) = flume::bounded(1);
         let latest = Arc::new(Mutex::new(None));
         let worker_slot = latest.clone();
@@ -128,16 +133,16 @@ impl Viewport {
             let result = stop.await;
             let _ = view.update_in(cx, |viewport, window, cx| {
                 viewport.stopping = None;
-                viewport.error = Some(match result {
+                match result {
                     Ok(()) => {
                         viewport.reader = None;
                         if let Some(old) = viewport.frame.take() {
                             let _ = window.drop_image(old.image);
                         }
-                        "Browser stopped.".into()
+                        viewport.stopped = true;
                     }
-                    Err(error) => error,
-                });
+                    Err(error) => viewport.error = Some(error),
+                }
                 cx.notify();
             });
         }));
@@ -173,6 +178,11 @@ impl Viewport {
 impl Render for Viewport {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::get(cx);
+        let copy_label = if crate::kit::copied_recently(COPY_COMMAND) {
+            "Copied ✓"
+        } else {
+            "Copy agent command"
+        };
         if let Some(frame) = &self.frame {
             let panel = col()
                 .id("browser-preview-live")
@@ -192,13 +202,14 @@ impl Render for Viewport {
                                 .child(button(
                                     p,
                                     "browser-preview-copy-agent",
-                                    "Copy agent command",
+                                    copy_label,
                                     false,
                                     self.stopping.is_none(),
                                     cx.listener(|s, _, _, cx| {
                                         let command =
                                             format!("ox browser --session {} snapshot", s.label);
                                         cx.write_to_clipboard(ClipboardItem::new_string(command));
+                                        crate::kit::mark_copied(COPY_COMMAND, cx);
                                     }),
                                 ))
                                 .child(button(
@@ -350,6 +361,8 @@ impl Render for Viewport {
                 }),
             )
             .into_any_element()
+        } else if self.stopped {
+            small(p, "Browser stopped.").into_any_element()
         } else {
             small(p, "Connecting to this session’s browser…").into_any_element()
         };
@@ -394,11 +407,12 @@ impl Render for Viewport {
                     .child(button(
                         p,
                         "browser-preview-copy",
-                        "Copy agent command",
+                        copy_label,
                         false,
                         true,
                         move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(open_command.clone()))
+                            cx.write_to_clipboard(ClipboardItem::new_string(open_command.clone()));
+                            crate::kit::mark_copied(COPY_COMMAND, cx);
                         },
                     ))
                     .child(button(
@@ -740,6 +754,7 @@ impl Workbench {
                 capturing: false,
                 reading_address: false,
                 error: None,
+                stopped: false,
                 needs_install: false,
                 installing: None,
                 stopping: None,

@@ -1,6 +1,8 @@
 //! Presentation of stock transcript items. Collapsed rows and expanded previews do bounded work.
 use super::super::workbench::Workbench;
+use super::tools::{OutputScroll, find_mark, occurrences};
 use crate::appearance::{Palette, Step, mix};
+use crate::kit::selectable::{self, Surface};
 use gpui::{prelude::FluentBuilder, *};
 use gpui_component::{
     ActiveTheme, Icon, IconName, Sizable as _,
@@ -152,7 +154,10 @@ pub(super) fn markdown(
     let link_cwd = links.cwd.clone();
     let click_workbench = links.workbench;
     let click_cwd = links.cwd;
-    view.style(TextViewStyle::default().code_block(card))
+    // Columns are measured with 12 px of padding on each side unless a cell says otherwise, but
+    // the padding a cell gets by default grows with the text size, and then its text wraps.
+    let cell = StyleRefinement::default().px(px(12. * p.text_base as f32 / 16.));
+    view.style(TextViewStyle::default().code_block(card).table_cell(cell))
         .on_link_click(move |url, event, window, cx| {
             let (activate, preview_local) = match event {
                 ClickEvent::Mouse(click) => match click.up.button {
@@ -302,7 +307,7 @@ fn status(item: &Item) -> &str {
         "inProgress" | "running" => "Running",
         "completed" | "success" => "Done",
         "failed" | "error" => "Failed",
-        "cancelled" | "canceled" => "Canceled",
+        "cancelled" | "canceled" => "Cancelled",
         "declined" => "Declined",
         other => other,
     }
@@ -545,6 +550,39 @@ pub(super) fn full_text(entry: &Entry) -> String {
     write_detail(&entry.item, &entry.output, &mut result).expect("writing to a string");
     result
 }
+
+/// The command a tool ran and what it printed, for copying one without the other.
+pub(super) fn command_and_output(entry: &Entry) -> (Option<String>, Option<String>) {
+    let Item::CommandExecution {
+        command,
+        aggregated_output,
+        ..
+    } = &entry.item
+    else {
+        return (None, None);
+    };
+    let output = [aggregated_output.as_deref().unwrap_or(""), &entry.output]
+        .into_iter()
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    (
+        Some(command.clone()),
+        (!output.is_empty()).then_some(output),
+    )
+}
+
+/// The line of a tool's details on which `query` first appears.
+pub(super) fn matching_line(entry: &Entry, show_all: bool, query: &str) -> Option<usize> {
+    let (text, _) = detail_text_parts(&entry.item, &entry.output, show_all);
+    let found = occurrences(&text, query).into_iter().next()?;
+    Some(text[..found.start].matches('\n').count())
+}
+
+pub(super) fn output_line_height(p: Palette) -> Pixels {
+    (p.text(Step::Ui) * 1.45).round()
+}
+
 const PREVIEW_HALF: usize = PREVIEW_BYTES / 2;
 
 /// Streaming collector that computes the collapsed preview directly from `write_detail`
@@ -883,8 +921,9 @@ fn diff_row_bg(line: &str, add_bg: u32, del_bg: u32) -> Option<u32> {
     }
 }
 
-fn diff_line_row(line: &str, p: Palette, add_bg: u32, del_bg: u32) -> Div {
-    let mut row = div().w_full().px(px(4.)).child(line.to_owned());
+/// One diff line's row, tinted by what happened to it. `text` is the element that draws it.
+fn diff_line_row(line: &str, text: impl IntoElement, p: Palette, add_bg: u32, del_bg: u32) -> Div {
+    let mut row = div().w_full().px(px(4.)).child(text);
     if let Some(color) = diff_color(line, p) {
         row = row.text_color(rgb(color));
     }
@@ -892,6 +931,16 @@ fn diff_line_row(line: &str, p: Palette, add_bg: u32, del_bg: u32) -> Div {
         row = row.bg(rgb(background));
     }
     row
+}
+
+/// How a tool's output takes part in the transcript around it.
+pub(super) struct Output<'a> {
+    /// Its row in the transcript and its place in the row, for copying in reading order.
+    pub place: (usize, usize),
+    /// What Find looks for, in lower case. Empty when Find is closed.
+    pub query: &'a str,
+    /// Set for the output Find stopped at.
+    pub found: Option<&'a OutputScroll>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -903,6 +952,7 @@ pub(super) fn detail(
     p: Palette,
     mono: &SharedString,
     show_all: bool,
+    shown: Output<'_>,
     toggle_all: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     copy: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     report: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -914,6 +964,17 @@ pub(super) fn detail(
     let add_bg = mix(p.nav, p.success, 12);
     let del_bg = mix(p.nav, p.error, 12);
     let virtualize_diff = is_diff && detail.line_ranges.len() > VIRTUAL_DIFF_THRESHOLD;
+    let line_height = output_line_height(p);
+    let order = Surface::Transcript.order(shown.place.0, shown.place.1 << 12);
+    let marks = {
+        let (query, ink) = (shown.query.to_owned(), find_mark(p));
+        move |text: &str| {
+            occurrences(text, &query)
+                .into_iter()
+                .map(|range| (range, ink))
+                .collect::<Vec<_>>()
+        }
+    };
     let title = if grouped {
         format!(
             "{} · {} · {}",
@@ -990,7 +1051,6 @@ pub(super) fn detail(
             let text = Arc::clone(&detail.text);
             let ranges = Arc::clone(&detail.line_ranges);
             let count = ranges.len();
-            let line_height = p.text(Step::Ui) * 1.45;
             div()
                 .w_full()
                 .min_w_0()
@@ -1004,7 +1064,13 @@ pub(super) fn detail(
                         range
                             .map(|row_idx| {
                                 let line = &text[ranges[row_idx].clone()];
-                                diff_line_row(line, p, add_bg, del_bg)
+                                let shown = selectable::text(
+                                    ("tool-diff-line", row_idx),
+                                    line.to_owned(),
+                                    order + row_idx as u64,
+                                    marks(line),
+                                );
+                                diff_line_row(line, shown, p, add_bg, del_bg)
                                     .w_auto()
                                     .min_w_full()
                                     .h(line_height)
@@ -1013,6 +1079,7 @@ pub(super) fn detail(
                             })
                             .collect::<Vec<_>>()
                     })
+                    .when_some(shown.found, |list, scroll| list.track_scroll(&scroll.diff))
                     .with_width_from_item(detail.widest_line)
                     .with_horizontal_sizing_behavior(
                         gpui::ListHorizontalSizingBehavior::Unconstrained,
@@ -1028,21 +1095,33 @@ pub(super) fn detail(
                 .min_w_0()
                 .max_h(px(190.))
                 .overflow_scroll()
+                .when_some(shown.found, |output, scroll| output.track_scroll(&scroll.text))
                 .bg(rgb(p.nav))
                 .rounded_md()
                 .p_2()
                 .font_family(mono.clone())
                 .text_size(p.text(Step::Ui))
-                .when(!is_diff, |d| d.whitespace_nowrap())
-                .when(is_diff, |d| {
-                    d.flex().flex_col().children(
-                        detail
-                            .line_ranges
-                            .iter()
-                            .map(|r| diff_line_row(&detail.text[r.clone()], p, add_bg, del_bg)),
+                .line_height(line_height)
+                .when(!is_diff, |output| {
+                    output.whitespace_nowrap().child(
+                        selectable::text(
+                            ("tool-output-text", index),
+                            SharedString::from(Arc::clone(&detail.text)),
+                            order,
+                            marks(&detail.text),
+                        ),
                     )
                 })
-                .when(!is_diff, |d| d.child(detail.text.to_string()))
+                .when(is_diff, |output| {
+                    let mut lines = selectable::Lines::new(("tool-diff-text", index), order);
+                    let rows = detail.line_ranges.iter().map(|range| {
+                        let line = &detail.text[range.clone()];
+                        let text = lines.line(line.to_owned()).with_highlights(marks(line));
+                        diff_line_row(line, text, p, add_bg, del_bg)
+                    });
+                    let rows = div().flex().flex_col().children(rows);
+                    output.child(lines.around(rows))
+                })
                 .into_any_element()
         })
         .when(truncated, |d| {

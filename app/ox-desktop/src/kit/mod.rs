@@ -2,6 +2,7 @@
 pub(crate) mod file_drop;
 #[path = "../../../common/home_scene.rs"]
 pub(crate) mod home_scene;
+pub(crate) mod selectable;
 use crate::appearance::{AccentColor, Palette, Step, mix};
 use gpui::prelude::FluentBuilder;
 use gpui::{
