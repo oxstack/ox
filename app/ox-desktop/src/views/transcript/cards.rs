@@ -304,6 +304,7 @@ fn status(item: &Item) -> &str {
         "failed" | "error" => "Failed",
         "cancelled" | "canceled" => "Canceled",
         "declined" => "Declined",
+        "background" => "In background",
         other => other,
     }
 }

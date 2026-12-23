@@ -30,7 +30,8 @@ and build surfaces with the shared primitives in `src/arcade.rs`:
 | `arcade::eyebrow(palette, Tone::*, "LABEL", cx)` | Uppercase monospaced role/card eyebrow (`YOU`, `AGENT`, `PLAN`, `COMMAND`, `FILES`, `PROJECT`). |
 | `arcade::cartridge(palette, kind, vivid)` | 7×7 provider/worker icon (`arcade::cartridge_for_route(&route)` or `Cartridge::Worker`). |
 | `arcade::marquee(palette, hot, compact)` | Pixel OX cabinet marquee — root headers (`Home`) and the `Pair` hero only; never duplicate on the same screen. |
-| `arcade::runner::Runner` | Paints the shared `ox_desk_core::activity::Stage` at 8 fps, the same scenes as Desktop: Snake, Invaders, Breakout and Pong played continuously, plus reading, building, shell, test, worker, `INSERT COIN` and `HIGH SCORE` acts. Automatically pauses when inactive or when the phone or this app asks for reduced motion. |
+| `arcade::runner::PetOx` | The ox on an empty list. A tap makes it trot for a second, and every tenth earns a heart. It stands still otherwise, and always with reduced motion. |
+| `arcade::runner::Runner` | Paints the shared `ox_desk_core::activity::Stage` at 8 fps, the same scenes as Desktop: Snake, Invaders, Breakout and Pong played continuously, plus reading, building, shell, test, worker, `INSERT COIN` and finale acts. The sprite sits in a `44pt` touch target and opens Pocket Arcade. Automatically pauses when inactive or when the phone or this app asks for reduced motion. |
 
 ## 2. Semantic color roles (Dark & Light)
 
@@ -74,7 +75,8 @@ and always pair color with visible text.
   Each takes 160 ms and is over at once under Reduce Motion.
 - **Back:** The header button, the iOS edge swipe and Android's system Back all call
   `Mobile::go_back`. It closes the nearest layer first (`back.rs`): the pocket game, an
-  open sheet, Home's **More**, project settings, then the screen. On Android an open
+  open sheet, Home's **More**, project settings, then the screen. Back on the game does
+  what its **Close** does and keeps an unfinished run with a score. On Android an open
   keyboard closes before any of them. At the root, Android's Back leaves the app.
   Give a new sheet its own layer there.
 - **Tabs:** Tapping the tab in front returns its screen to the top. On Home, tapping it
@@ -98,7 +100,9 @@ Inside a conversation, one **Workers** control counts active work. It shares the
 
 ## All hosts scope on Home
 
-The Home header has the OX mark, title and **More**. Three quick taps on the mark reveal the sky, star hunt and game mascot. **Hide** returns to a plain header. Five quick taps still open the cabinet. Keep these extras off the default screen.
+The Home header has the OX mark, title and **More**. Three quick taps on the mark reveal the sky, star hunt and game mascot. **Hide** returns to a plain header. Five quick taps still open the cabinet, on the run left in it if there is one. Keep these extras off the default screen. The sun or moon, stars and ridge keep to the gap between the title and the buttons, and only the sky tint is left when that gap is too narrow.
+
+Pocket Arcade stacks its board and controls. On a phone held sideways the controls stand beside the board, and on a tablet the board grows to `14pt` cells.
 
 Search on the combined view looks through the threads of every included host and shows each match under its host and its recorded lead. Workers whose lead is not listed there follow under an **Other workers** heading. It covers what the phone holds: live lists, saved copies and the open host's history. Say so when older threads may be missing, and offer the host's own Home for the rest.
 

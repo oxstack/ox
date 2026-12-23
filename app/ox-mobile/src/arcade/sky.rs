@@ -27,17 +27,26 @@ mod gpui_sky {
         0., 2., 4., 6., 8., 6., 4., 2., 4., 6., 8., 10., 8., 6., 4., 2., 4., 2.,
     ];
 
-    pub(crate) fn horizon(p: Palette, sky: ClockSky) -> impl IntoElement {
+    /// The tint fills the header. The sun or moon, stars and ridge keep to the gap between
+    /// `left` and `right`, the widths the title and the trailing buttons take.
+    pub(crate) fn horizon(p: Palette, sky: ClockSky, left: f32, right: f32) -> impl IntoElement {
         canvas(
             |_, _, _| (),
-            move |bounds, _, window, _| paint(p, sky, bounds, window),
+            move |bounds, _, window, _| paint(p, sky, left, right, bounds, window),
         )
         .absolute()
         .inset_0()
         .size_full()
     }
 
-    fn paint(p: Palette, sky: ClockSky, b: Bounds<gpui::Pixels>, window: &mut Window) {
+    fn paint(
+        p: Palette,
+        sky: ClockSky,
+        left: f32,
+        right: f32,
+        b: Bounds<gpui::Pixels>,
+        window: &mut Window,
+    ) {
         let w = f32::from(b.size.width);
         let h = f32::from(b.size.height);
         if w < 32. {
@@ -71,20 +80,27 @@ mod gpui_sky {
             rect(0., 0., w, h, mix(p.nav, color, amount));
         }
 
-        // Stars at night / twilight on the right side of the header (clear of the OX marquee).
+        // Everything below keeps clear of the title and the buttons.
+        let (from, to) = (left, w - right);
+        if to - from < 40. {
+            return;
+        }
+
         let star_count = match sky.phase {
             SkyPhase::Night => STARS.len(),
             SkyPhase::Dawn | SkyPhase::Dusk => 3,
             SkyPhase::Day => 0,
         };
         for (x, y) in STARS.iter().take(star_count) {
-            rect(w - x, *y, 2., 2., mix(p.nav, p.fg, dark_ink(48, 42)));
+            if to - x >= from {
+                rect(to - x, *y, 2., 2., mix(p.nav, p.fg, dark_ink(48, 42)));
+            }
         }
 
-        // Sun or phased moon crossing the right-hand arc.
-        let x0 = (w - 136.).max(12.);
-        let x1 = (w - 12.).max(x0);
+        // Sun or phased moon crossing the gap.
         let r = if sky.moon { 6. } else { 9. };
+        let x0 = (to - 136.).max(from) + r;
+        let x1 = to - r;
         let cx = x0 + sky.x * (x1 - x0);
         let cy = (h - 10.) - sky.height * (h - 10. - r - 2.).max(6.);
         if sky.moon {
@@ -126,9 +142,12 @@ mod gpui_sky {
             }
         }
 
-        // Stepped arcade ridge along the right edge of the header.
+        // Stepped arcade ridge along the end of the gap.
         for (i, rise) in HILLS.iter().enumerate() {
-            let x = w - (HILLS.len() as f32 * 6.) + i as f32 * 6.;
+            let x = to - (HILLS.len() as f32 * 6.) + i as f32 * 6.;
+            if x < from {
+                continue;
+            }
             rect(
                 x,
                 h - 8. - rise,

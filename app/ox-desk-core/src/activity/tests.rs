@@ -212,7 +212,7 @@ fn every_state_has_its_own_fitting_acts_and_the_main_ones_vary() {
 #[test]
 fn only_the_finales_are_one_shot_and_waiting_only_blinks() {
     for scene in Scene::ALL {
-        let finale = matches!(scene, Scene::Done | Scene::GameOver | Scene::Stopped);
+        let finale = scene.is_success() || matches!(scene, Scene::GameOver | Scene::Stopped);
         assert_eq!(scene.one_shot().is_some(), finale, "{scene:?}");
     }
     assert_eq!(Scene::Waiting.tick_ms(), 500);
@@ -243,12 +243,191 @@ fn every_frame_of_every_act_stays_on_the_grid_and_is_a_handful_of_quads() {
             stage.step();
         }
     }
-    for kind in 0..BONUS_KINDS {
-        for frame in 0..8 {
-            let (_, count) =
-                paint(|r| draw_bonus(kind, frame, &mut |x, y, w, h, i| r(x, y, w, h, i)));
-            assert!(count > 0 && count <= 40, "bonus {kind} draws {count} rects");
+    for frame in 0..=u8::MAX {
+        let (_, count) = paint(|r| draw_one_up(frame, &mut |x, y, w, h, i| r(x, y, w, h, i)));
+        assert!(count > 0 && count <= 16, "1UP draws {count} rects");
+    }
+}
+
+#[test]
+fn a_finale_shows_what_the_turn_finished_and_claims_nothing_it_cannot_prove() {
+    let ran = |text: &str, status: &str, exit: Option<i32>| Item::CommandExecution {
+        cwd: None,
+        command: text.into(),
+        status: status.into(),
+        aggregated_output: None,
+        exit_code: exit,
+    };
+    let agent = |tool: &str, status: &str| Item::AgentOperation {
+        tool: tool.into(),
+        status: status.into(),
+        sender_thread_id: "a".into(),
+        receiver_thread_ids: vec!["b".into()],
+    };
+    // Oldest first, as they happened.
+    let finale = |items: &[Item]| finished(items.iter().rev());
+    let pass = ran("cargo test -q 2>&1", "completed", Some(0));
+    let fail = ran("cargo test -q", "failed", Some(101));
+    assert_eq!(finale(&[]), Scene::Done);
+    assert_eq!(finale(&[fail.clone(), pass.clone()]), Scene::Cleared);
+    assert_eq!(finale(&[pass.clone(), fail.clone()]), Scene::Done);
+    // Claude reports success without an exit code.
+    assert_eq!(
+        finale(&[ran("cd app && cargo test", "completed", None)]),
+        Scene::Cleared
+    );
+    for hidden in [
+        "cargo test 2>&1 | tail -20",
+        "cargo test || true",
+        "cargo test; date",
+        "cargo test &",
+        "cargo test & wait",
+        "cargo test\necho done",
+    ] {
+        let run = ran(hidden, "completed", Some(0));
+        assert_eq!(finale(&[pass.clone(), run]), Scene::Done, "{hidden}");
+    }
+    assert_eq!(
+        finale(&[pass.clone(), ran("git push", "completed", Some(0))]),
+        Scene::Shipped
+    );
+    assert_eq!(
+        finale(&[pass.clone(), ran("git push", "failed", Some(1))]),
+        Scene::Cleared
+    );
+    // One command that did both, and one whose words only mention it.
+    for (text, scene) in [
+        ("cargo test && git push", Scene::Shipped),
+        (
+            "git commit -m \"make test faster; again\" && git push",
+            Scene::Shipped,
+        ),
+        ("/bin/bash -lc 'cd app && cargo test'", Scene::Cleared),
+        (
+            "RUST_LOG=off timeout 600 cargo +nightly test > log 2>&1",
+            Scene::Cleared,
+        ),
+        ("python3 -m pytest -n 4", Scene::Cleared),
+        ("make -C app build test", Scene::Cleared),
+        ("npm run test", Scene::Cleared),
+        ("cargo nextest run", Scene::Cleared),
+        ("git -C app push -u origin work", Scene::Shipped),
+        ("gh pr create --fill", Scene::Shipped),
+        ("git commit -m \"make test faster\"", Scene::Done),
+        ("echo git push", Scene::Done),
+        ("rg 'cargo test' docs", Scene::Done),
+        ("cargo test --no-run", Scene::Done),
+        ("cargo test -- --list", Scene::Done),
+        ("cargo nextest list", Scene::Done),
+        ("pytest --collect-only", Scene::Done),
+        ("make -n test", Scene::Done),
+        ("npm test --if-present", Scene::Done),
+        ("git push --dry-run", Scene::Done),
+        ("git push -n", Scene::Done),
+        ("bash -lc 'cargo test | tail'", Scene::Done),
+        ("echo \"$(cargo test)\"", Scene::Done),
+    ] {
+        assert_eq!(finale(&[ran(text, "completed", Some(0))]), scene, "{text}");
+    }
+    // Talking about tests afterwards does not take the pass back.
+    let commit = ran("git commit -m 'make test faster'", "completed", Some(0));
+    assert_eq!(finale(&[pass.clone(), commit]), Scene::Cleared);
+    let background = ran("cargo test", "background", None);
+    assert_eq!(finale(&[pass.clone(), background]), Scene::Done);
+
+    assert_eq!(finale(&[agent("Review", "completed")]), Scene::Reunited);
+    for call in [
+        "spawnAgent",
+        "sendInput",
+        "resumeAgent",
+        "closeAgent",
+        "sendMessage",
+        "followupTask",
+        "interruptAgent",
+        "listAgents",
+        "wait",
+    ] {
+        assert_eq!(finale(&[agent(call, "completed")]), Scene::Done, "{call}");
+    }
+    assert_eq!(finale(&[agent("Review", "failed")]), Scene::Done);
+}
+
+#[test]
+fn a_claude_command_left_in_the_background_proves_nothing() {
+    use crate::claude::{Decoder, Event};
+    use serde_json::json;
+    const STARTED: &str = "Command running in background with ID: b1. Output is being written.";
+    let details = json!({"stdout":"","stderr":"","interrupted":false,"backgroundTaskId":"b1"});
+    let row = |results: usize, output: &str| {
+        let content: Vec<_> = (0..results)
+            .map(|n| json!({"type":"tool_result","tool_use_id":format!("t{n}"),"content":output}))
+            .collect();
+        json!({"type":"user","uuid":"u","session_id":"s","message":{"content":content}})
+    };
+    for (input, results, output, result, status, scene) in [
+        (
+            json!({}),
+            1,
+            "ok",
+            json!({"stdout":"ok"}),
+            "completed",
+            Scene::Cleared,
+        ),
+        // The agent asked for it, a timeout or the user did it, or the details are missing.
+        (
+            json!({"run_in_background":true}),
+            1,
+            STARTED,
+            details.clone(),
+            "background",
+            Scene::Done,
+        ),
+        (json!({}), 1, STARTED, details, "background", Scene::Done),
+        (
+            json!({}),
+            2,
+            STARTED,
+            json!(null),
+            "background",
+            Scene::Done,
+        ),
+    ] {
+        let mut decoder = Decoder::default();
+        let calls: Vec<_> = (0..results)
+            .map(|n| {
+                let mut input = input.clone();
+                input["command"] = json!("cargo test");
+                json!({"type":"tool_use","id":format!("t{n}"),"name":"Bash","input":input})
+            })
+            .collect();
+        decoder
+            .decode_value(json!({"type":"assistant","uuid":"a","session_id":"s",
+                "message":{"id":"m","content":calls}}))
+            .unwrap();
+        let mut answer = row(results, output);
+        answer["tool_use_result"] = result;
+        let items: Vec<Item> = decoder
+            .decode_value(answer)
+            .unwrap()
+            .into_iter()
+            .filter_map(|event| match event {
+                // Settled, so the transcript card does not keep running.
+                Event::Item {
+                    item,
+                    completed: true,
+                    ..
+                } => Some(item),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(items.len(), results);
+        for item in &items {
+            assert!(
+                matches!(item, Item::CommandExecution { status: s, .. } if s == status),
+                "{item:?}"
+            );
         }
+        assert_eq!(finished(items.iter().rev()), scene);
     }
 }
 
@@ -509,7 +688,7 @@ fn a_finale_always_plays_one_fresh_act_to_its_end() {
         for _ in 0..20 {
             stage.step();
         }
-        for finale in [Scene::Done, Scene::GameOver, Scene::Stopped] {
+        for finale in Scene::ALL.into_iter().filter(|s| s.one_shot().is_some()) {
             stage.set_scene(finale, seed);
             assert_eq!(stage.tick(), 0);
             let act = stage.act();
@@ -569,4 +748,16 @@ fn a_stage_is_small_plain_data() {
     plain::<Stage>();
     let bytes = std::mem::size_of::<Stage>();
     assert!(bytes <= 512, "a stage takes {bytes} bytes");
+}
+
+#[test]
+fn every_tenth_pet_earns_a_heart() {
+    let mut ox = Pet::default();
+    let hearts: Vec<usize> = (1..=30)
+        .filter(|_| {
+            ox.pet();
+            ox.heart()
+        })
+        .collect();
+    assert_eq!(hearts, [10, 20, 30]);
 }

@@ -1971,7 +1971,7 @@ impl Mobile {
                 arcade::card(palette)
                     .items_center()
                     .py(px(18.))
-                    .child(arcade::ox(palette, 0, 2.))
+                    .child(self.pet_ox.clone())
                     .child(arcade::eyebrow(palette, Tone::Accent, "NO PROJECTS YET", cx))
                     .child(note(
                         "A project names your work on this host: one or more folders, an optional GitHub repository and rules for its workers. Tap New project below to make one.",

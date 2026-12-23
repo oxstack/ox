@@ -12,9 +12,13 @@
 //! allocate nothing.
 
 mod acts;
+mod proof;
 mod sims;
 
-use crate::{pocket_arcade::CartridgeGame, transcript::item::Item};
+use crate::{
+    pocket_arcade::CartridgeGame,
+    transcript::{Row, Transcript, item::Item},
+};
 use sims::Sim;
 
 /// Sprites are drawn on a 20 by 11 grid of cells; the painter picks the cell size.
@@ -38,6 +42,12 @@ pub enum Scene {
     Shipping,
     Waiting,
     Done,
+    /// Done, and the last test run passed.
+    Cleared,
+    /// Done, and the work was pushed.
+    Shipped,
+    /// Done, and the workers sent out came back.
+    Reunited,
     GameOver,
     Stopped,
     Fire,
@@ -60,7 +70,7 @@ pub enum Ink {
 type Pen<'a> = dyn FnMut(i32, i32, i32, i32, Ink) + 'a;
 
 impl Scene {
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 21] = [
         Self::Loading,
         Self::Thinking,
         Self::Typing,
@@ -76,6 +86,9 @@ impl Scene {
         Self::Shipping,
         Self::Waiting,
         Self::Done,
+        Self::Cleared,
+        Self::Shipped,
+        Self::Reunited,
         Self::GameOver,
         Self::Stopped,
         Self::Fire,
@@ -98,6 +111,9 @@ impl Scene {
             Self::Shipping => "Shipping to GitHub",
             Self::Waiting => "Waiting for you · INSERT COIN",
             Self::Done => "Done · HIGH SCORE",
+            Self::Cleared => "STAGE CLEAR · tests passed",
+            Self::Shipped => "Done · lift-off",
+            Self::Reunited => "Done · the herd is back",
             Self::GameOver => "GAME OVER · turn failed",
             Self::Stopped => "Stopped",
             Self::Fire => "YOLO",
@@ -112,11 +128,19 @@ impl Scene {
     /// Frames a one-shot scene plays before it leaves the slot. None loops.
     pub fn one_shot(self) -> Option<u8> {
         match self {
-            Self::Done => Some(16),
+            Self::Done | Self::Cleared | Self::Shipped | Self::Reunited => Some(16),
             Self::GameOver => Some(24),
             Self::Stopped => Some(12),
             _ => None,
         }
+    }
+
+    /// A finale for a turn that completed.
+    pub fn is_success(self) -> bool {
+        matches!(
+            self,
+            Self::Done | Self::Cleared | Self::Shipped | Self::Reunited
+        )
     }
 
     /// Loading and Fire are full-size ox sprites that each painter draws itself.
@@ -142,7 +166,10 @@ impl Scene {
             Self::Review => &[Prism],
             Self::Shipping => &[Rocket],
             Self::Waiting => &[Coin, RaisedHand],
-            Self::Done => &[Trophy, Fireworks],
+            Self::Done => &[Trophy, Fireworks, Chomp, Saucer],
+            Self::Cleared => &[Checkered],
+            Self::Shipped => &[Liftoff],
+            Self::Reunited => &[Homecoming],
             Self::GameOver => &[KnockedOut, ShipDown],
             Self::Stopped => &[StopSign],
             Self::Loading | Self::Fire => &[Own],
@@ -168,6 +195,68 @@ impl Scene {
             Some(Item::WebSearch { .. }) => Self::Web,
             _ => Self::Thinking,
         }
+    }
+}
+
+/// The finale of `turn`, which completed: what it finished, as far as the transcript proves it.
+/// Read once when the turn ends.
+pub fn finale_for(transcript: &Transcript, turn: &str) -> Scene {
+    let rows = (0..transcript.len())
+        .rev()
+        .filter_map(|ix| transcript.row(ix))
+        .skip_while(|row| row.turn() != Some(turn))
+        .take_while(|row| row.turn() == Some(turn));
+    let newest_first = rows.flat_map(|row| {
+        let (message, tools) = match row {
+            Row::Message(key) => (Some(key), None),
+            Row::Tools(keys) => (None, Some(keys.iter().rev())),
+        };
+        message.into_iter().chain(tools.into_iter().flatten())
+    });
+    finished(newest_first.filter_map(|key| Some(&transcript.entry(key)?.item)))
+}
+
+/// What a turn's items, newest first, show it finished. The newest test run speaks for the
+/// tests: a failure that was fixed does not count, and a pass that later broke does not either.
+fn finished<'a>(items: impl Iterator<Item = &'a Item>) -> Scene {
+    let (mut tests, mut pushed, mut workers) = (None, false, false);
+    for item in items {
+        match item {
+            Item::CommandExecution {
+                status,
+                command,
+                exit_code,
+                ..
+            } => {
+                let passed = status == "completed" && matches!(exit_code, None | Some(0));
+                match proof::steps(command) {
+                    Some(steps) => {
+                        if steps.tests {
+                            tests.get_or_insert(passed);
+                        }
+                        pushed |= passed && steps.ships;
+                    }
+                    // Its exit hides what the tests did, and an older pass is no longer news.
+                    None if for_command(command) == Scene::Testing => {
+                        tests.get_or_insert(false);
+                    }
+                    None => {}
+                }
+            }
+            Item::AgentOperation { status, tool, .. } => {
+                workers |= status == "completed" && !proof::is_codex_agent_call(tool);
+            }
+            _ => {}
+        }
+    }
+    if pushed {
+        Scene::Shipped
+    } else if tests == Some(true) {
+        Scene::Cleared
+    } else if workers {
+        Scene::Reunited
+    } else {
+        Scene::Done
     }
 }
 
@@ -335,6 +424,16 @@ pub enum Act {
     Trophy,
     /// Fireworks bursting over the skyline.
     Fireworks,
+    /// A hungry mini ox eats its way across the cabinet.
+    Chomp,
+    /// A saucer drops by, shines its beam and stays.
+    Saucer,
+    /// A checkered flag is up and the result lamps turn green.
+    Checkered,
+    /// A rocket leaves the pad and the screen.
+    Liftoff,
+    /// The mini oxen walk back to the big one.
+    Homecoming,
     /// The ox is out: crossed eyes, flashing red.
     KnockedOut,
     /// The player's ship breaks apart.
@@ -352,9 +451,13 @@ impl Act {
             Self::Snake | Self::Tower | Self::Book | Self::Scroll | Self::Magnifier => {
                 CartridgeGame::Snake
             }
-            Self::Invaders | Self::Rocket | Self::Globe | Self::Dish | Self::Prism => {
-                CartridgeGame::Invaders
-            }
+            Self::Invaders
+            | Self::Rocket
+            | Self::Liftoff
+            | Self::Saucer
+            | Self::Globe
+            | Self::Dish
+            | Self::Prism => CartridgeGame::Invaders,
             Self::Breakout | Self::Coder | Self::Blueprint => CartridgeGame::Breakout,
             Self::Pong => CartridgeGame::Pong,
             _ => CartridgeGame::OxJump,
@@ -368,8 +471,15 @@ impl Act {
             Self::Bubble | Self::Bulb | Self::Ponder | Self::Cassette | Self::Prism => 4,
             Self::Snake | Self::Invaders | Self::Breakout | Self::Pong | Self::Race => 14,
             Self::Notepad | Self::Coder | Self::Prompt | Self::Checklist | Self::Progress => 12,
+            Self::Saucer | Self::Checkered | Self::Homecoming => 12,
             Self::Quill | Self::Scroll | Self::Magnifier | Self::Blueprint => 10,
-            Self::Rocket | Self::Dish | Self::Gears | Self::Fireworks | Self::ShipDown => 5,
+            Self::Rocket
+            | Self::Dish
+            | Self::Gears
+            | Self::Fireworks
+            | Self::ShipDown
+            | Self::Chomp
+            | Self::Liftoff => 5,
             _ => 0,
         }
     }
@@ -604,12 +714,36 @@ fn hash(n: u32) -> u32 {
     x
 }
 
-/// Tap easter eggs `draw_bonus` cycles through.
-pub const BONUS_KINDS: u8 = 3;
+/// An ox that can be petted. It answers each pet for a moment and holds still in between, and
+/// every tenth pet earns a heart that stays until the next one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Pet(u8);
 
-/// Tap easter eggs cycled when clicking the live arcade sprite.
-pub fn draw_bonus(kind: u8, frame: u8, r: &mut impl FnMut(i32, i32, i32, i32, Ink)) {
-    acts::draw_bonus(kind, frame, r);
+impl Pet {
+    const FOR_A_HEART: u8 = 10;
+
+    pub fn pet(&mut self) {
+        self.0 = self.0 % Self::FOR_A_HEART + 1;
+    }
+
+    pub fn heart(self) -> bool {
+        self.0 == Self::FOR_A_HEART
+    }
+}
+
+/// A heart of 5 by 5 cells, as (x, y, w, h).
+pub const HEART: [(i32, i32, i32, i32); 5] = [
+    (1, 0, 1, 1),
+    (3, 0, 1, 1),
+    (0, 1, 5, 2),
+    (1, 3, 3, 1),
+    (2, 4, 1, 1),
+];
+
+/// A rising 1UP badge on the activity grid, shown when a game sets a new best. It settles
+/// after eight frames.
+pub fn draw_one_up(frame: u8, r: &mut impl FnMut(i32, i32, i32, i32, Ink)) {
+    acts::one_up(frame, r);
 }
 
 #[cfg(test)]

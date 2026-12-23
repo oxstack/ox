@@ -90,6 +90,14 @@ impl FinaleState {
         self.playing.as_ref().map(|(_, scene)| (*scene, self.seed))
     }
 
+    /// Play `scene` for the finale that just started, now that the transcript has been read for
+    /// what the turn finished.
+    pub(crate) fn celebrate(&mut self, scene: Scene) {
+        if let Some((_, playing)) = &mut self.playing {
+            *playing = scene;
+        }
+    }
+
     /// Drop the finale without forgetting the last turn seen on the thread.
     pub(crate) fn clear(&mut self) {
         self.playing = None;
@@ -252,6 +260,20 @@ mod tests {
         let completed = result("t1", SessionOutcome::Completed);
         assert!(state.observe("A", None, Some(&completed), true).is_some());
         state.clear();
+        assert_eq!(state.shown(), None);
+    }
+
+    #[test]
+    fn what_a_turn_finished_stays_on_screen_until_its_finale_ends() {
+        let mut state = FinaleState::default();
+        let completed = result("t1", SessionOutcome::Completed);
+        state.observe("A", Some("t1"), None, true);
+        let (_, seed) = state.observe("A", None, Some(&completed), true).unwrap();
+        state.celebrate(Scene::Cleared);
+        let playing = Some((Scene::Cleared, seed));
+        assert_eq!(state.observe("A", None, Some(&completed), true), playing);
+        state.clear();
+        state.celebrate(Scene::Cleared);
         assert_eq!(state.shown(), None);
     }
 

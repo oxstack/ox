@@ -422,6 +422,93 @@ pub(super) fn draw(act: Act, t: u32, r: &mut Pen<'_>) {
                 }
             }
         }
+        Act::Chomp => {
+            r(0, 9, GRID.0, 1, Line);
+            let x = 1 + t as i32 * 5 / 4;
+            r(x, 4, 5, 4, Accent);
+            for horn in [0, 2] {
+                r(x + horn, 3, 1, 1, Fg);
+            }
+            if t.is_multiple_of(2) {
+                r(x + 3, 5, 2, 2, Panel);
+            }
+            r(x + 1, 5, 1, 1, OnAccent);
+            for pellet in [5, 9, 13, 17] {
+                if pellet > x + 3 {
+                    r(pellet, 5, 2, 2, Warning);
+                }
+            }
+        }
+        Act::Saucer => {
+            // In from the left, then it hovers over its own beam.
+            let x = (t as i32 * 2 - 14).min(3);
+            let y = if t > 8 { bounce(t / 3, 1) } else { 0 };
+            r(x + 5, y, 4, 1, Fg);
+            r(x + 3, 1 + y, 8, 2, Accent);
+            r(x, 3 + y, 14, 2, Fg);
+            r(x + 2, 5 + y, 10, 1, Accent);
+            for i in 0..3 {
+                let ink = if (t / 2 % 3) as i32 == i {
+                    Warning
+                } else {
+                    Line
+                };
+                r(x + 3 + i * 3, 4 + y, 1, 1, ink);
+            }
+            if t > 9 {
+                r(x + 6, 6 + y, 2, 4 - y, Warning);
+            }
+            r(0, 10, GRID.0, 1, Line);
+        }
+        Act::Checkered => {
+            r(2, 0, 1, 11, Fg);
+            for col in 0..5 {
+                for row in 0..3 {
+                    let ink = if (col + row) % 2 == 0 { Fg } else { Line };
+                    r(3 + col * 2, 1 + row * 2 + (col + b / 2) % 2, 2, 2, ink);
+                }
+            }
+            for i in 0..3 {
+                let passed = t as i32 / 3 > i;
+                r(15, 1 + i * 3, 3, 2, if passed { Success } else { Line });
+            }
+        }
+        Act::Liftoff => {
+            r(5, 10, 10, 1, Line);
+            // The engine burns for a moment, then the rocket is off.
+            let burn = t as i32 - 4;
+            let top = 2 - burn.max(0) * burn.max(0) / 5;
+            if top > -9 {
+                r(9, top, 2, 1, Fg);
+                r(8, top + 1, 4, 4, Fg);
+                r(9, top + 2, 2, 1, Accent);
+                for fin in [7, 12] {
+                    r(fin, top + 3, 1, 2, Accent);
+                }
+                r(9, top + 5, 2, 1 + (t % 2) as i32, Warning);
+            }
+            // Smoke rolls away over the pad and thins out.
+            let puff = (t as i32 / 2).min(5);
+            let ink = if t < 12 { Fg } else { Line };
+            for x in [8 - puff, 10 + puff] {
+                r(x, 9, 2, 1, ink);
+            }
+        }
+        Act::Homecoming => {
+            face(r, 1, 3);
+            for n in 0..3 {
+                let place = 9 + n * 4;
+                let x = (place + 12 - t as i32).max(place);
+                let step = if x > place { (t as i32 + n) % 2 } else { 0 };
+                worker(r, x, 7 + step, [Accent, Success, Warning][n as usize]);
+            }
+            if t >= 12 {
+                r(9, 3, 1, 1, Error);
+                r(11, 3, 1, 1, Error);
+                r(9, 4, 3, 1, Error);
+                r(10, 5, 1, 1, Error);
+            }
+        }
         Act::KnockedOut => {
             let body = if b % 4 < 2 { Error } else { Line };
             r(5, 3, 10, 6, body);
@@ -479,60 +566,26 @@ pub(super) fn draw(act: Act, t: u32, r: &mut Pen<'_>) {
     }
 }
 
-pub(super) fn draw_bonus(kind: u8, frame: u8, r: &mut impl FnMut(i32, i32, i32, i32, Ink)) {
+/// The letters `1UP` rise into place with a few sparks around them.
+pub(super) fn one_up(frame: u8, r: &mut Pen<'_>) {
     use Ink::*;
-    let b = i32::from(frame % 8);
-    match kind % super::BONUS_KINDS {
-        // 0: Classic hovering arcade saucer dropping a laser shot.
-        0 => {
-            let lift = i32::from((2..6).contains(&(frame % 8)));
-            r(8, 1 + lift, 4, 1, Fg);
-            r(6, 2 + lift, 8, 2, Accent);
-            r(3, 4 + lift, 14, 2, Fg);
-            r(5, 6 + lift, 10, 1, Accent);
-            for i in 0..3 {
-                let ink = if (b / 2) % 3 == i { Warning } else { Line };
-                r(6 + i * 3, 5 + lift, 1, 1, ink);
-            }
-            r(7 + b % 6, 8, 1, 2, Warning);
-        }
-        // 1: Hungry mini Pac-Ox chomping glowing pellets across the cabinet.
-        1 => {
-            let ox_x = 1 + b * 2;
-            let body_w = (GRID.0 - ox_x).min(5);
-            if body_w >= 3 {
-                r(ox_x, 4, body_w, 4, Accent);
-                r(ox_x, 3, 1, 1, Fg);
-                r(ox_x + 2, 3, 1, 1, Fg);
-                if b % 2 == 0 && ox_x + 4 < GRID.0 {
-                    r(ox_x + 3, 5, 2, 2, Panel);
-                }
-                r(ox_x + 1, 5, 1, 1, OnAccent);
-            }
-            for dot_x in [5, 9, 13, 17] {
-                if dot_x > ox_x + 3 {
-                    r(dot_x, 5, 2, 2, Warning);
-                }
-            }
-            r(0, 9, GRID.0, 1, Line);
-        }
-        // 2: Rising 1UP badge with 8-bit fireworks sparks.
-        _ => {
-            let y = (5 - b / 2).max(2);
-            r(3, y, 1, 5, Success);
-            r(2, y + 1, 1, 1, Success);
-            r(6, y, 1, 5, Success);
-            r(9, y, 1, 5, Success);
-            r(7, y + 4, 2, 1, Success);
-            r(12, y, 1, 5, Success);
-            r(13, y, 2, 1, Success);
-            r(15, y + 1, 1, 1, Success);
-            r(13, y + 2, 2, 1, Success);
-            let spark = if b % 2 == 0 { Warning } else { Accent };
-            r(1, (y + 3).min(9), 1, 1, spark);
-            r(17, y.saturating_sub(1), 1, 1, spark);
-            r(18, (y + 2).min(9), 1, 1, Fg);
-            r(10, y.saturating_sub(2), 1, 1, Warning);
-        }
-    }
+    let y = (5 - i32::from(frame) / 2).max(2);
+    r(3, y, 1, 5, Success);
+    r(2, y + 1, 1, 1, Success);
+    r(6, y, 1, 5, Success);
+    r(9, y, 1, 5, Success);
+    r(7, y + 4, 2, 1, Success);
+    r(12, y, 1, 5, Success);
+    r(13, y, 2, 1, Success);
+    r(15, y + 1, 1, 1, Success);
+    r(13, y + 2, 2, 1, Success);
+    let spark = if frame.is_multiple_of(2) {
+        Warning
+    } else {
+        Accent
+    };
+    r(1, y + 3, 1, 1, spark);
+    r(17, y - 1, 1, 1, spark);
+    r(18, y + 2, 1, 1, Fg);
+    r(10, y - 2, 1, 1, Warning);
 }
