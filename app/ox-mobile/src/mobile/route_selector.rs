@@ -543,20 +543,12 @@ impl Mobile {
             (ActionMode::ToggleMulti, true) => {
                 arcade::status_pill(p, Tone::Success, "ALLOWED", cx).into_any_element()
             }
-            (ActionMode::SelectSingle, false) => div()
-                .flex_shrink_0()
-                .font_family(cx.theme().mono_font_family.clone())
-                .text_sm()
-                .text_color(rgb(p.muted))
-                .child(SharedString::from("○"))
-                .into_any_element(),
-            (ActionMode::ToggleMulti, false) => div()
-                .flex_shrink_0()
-                .font_family(cx.theme().mono_font_family.clone())
-                .text_sm()
-                .text_color(rgb(p.muted))
-                .child(SharedString::from("☐"))
-                .into_any_element(),
+            (ActionMode::SelectSingle, false) => {
+                arcade::choice_mark(p, false, false).into_any_element()
+            }
+            (ActionMode::ToggleMulti, false) => {
+                arcade::choice_mark(p, false, true).into_any_element()
+            }
         }
     }
 }

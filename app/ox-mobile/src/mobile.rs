@@ -20,8 +20,10 @@ use crate::key_transfer;
 use crate::native_transcript;
 use crate::preferences::{self, Appearance, ReduceMotion, TextSize};
 use crate::{
-    catalog, catalog_rows, code_copy, composer_mentions, destination_review, handoff,
-    host_connection, keyboard_on_tap, move_destinations, move_open, move_status,
+    catalog, catalog_rows, code_copy, composer_mentions,
+    conversation_view::{self, CopyPart, EmptyStage},
+    destination_review, handoff, host_connection, keyboard_on_tap, move_destinations, move_open,
+    move_status,
     probe::Probe,
     provider_keys::ProviderKeys,
     remote::{self, Directory, Folders, PairedHost, Session},
@@ -39,13 +41,11 @@ use gpui::{
 };
 #[cfg(target_os = "android")]
 use gpui::{ClipboardItem, EntityInputHandler as _};
-#[cfg(target_os = "android")]
-use gpui_component::input::{Textarea, TextareaState};
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Selectable as _,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
-    input::{Input, InputEvent, InputState},
+    input::{Input, InputEvent, InputState, Textarea, TextareaState},
     scroll::ScrollableElement as _,
     switch::Switch,
     text::{TextView, TextViewState, TextViewStyle},
@@ -104,15 +104,18 @@ use ox_host_web::{
 const SIGN_IN_TO_RUNTIME: &str = "Sign in to this runtime on the OX host, then reconnect.";
 
 mod all_hosts;
+pub(crate) mod conversation_rows;
 mod fleet;
 mod host_push;
 mod linked_worker;
+mod literal_view;
 mod memory_view;
 mod older_history;
 mod projects_view;
 mod route_selector;
 mod routines;
 pub(crate) mod scroll_rows;
+mod selectable_line;
 mod tool_group;
 use scroll_rows::mobile_list;
 #[cfg(all(target_os = "ios", target_abi = "sim"))]
@@ -374,6 +377,8 @@ struct HandoffForm {
     error: Option<String>,
     /// This attempt finished or its delivery could not be confirmed.
     done: bool,
+    /// The session this form started.
+    started: Option<(Scope, String)>,
     _discover_task: Option<Task<()>>,
 }
 
@@ -495,7 +500,7 @@ pub(crate) struct Mobile {
     starred_models: Option<Entity<crate::starred_models::StarredModels>>,
     address: Entity<InputState>,
     code: Entity<InputState>,
-    handoff_request: Entity<InputState>,
+    handoff_request: Entity<TextareaState>,
     handoff: Option<HandoffForm>,
     worker_form: Option<worker_launch::WorkerForm>,
     /// The open read-only destination review and the one request that owns it.
@@ -646,6 +651,14 @@ pub(crate) struct Mobile {
     /// The map holds only display counts; the patch text stays in the transcript.
     file_patch: Option<((String, String, usize), usize)>,
     open_command: Option<ItemKey>,
+    /// How many steps of the open command's output are shown, from its end.
+    output_steps: usize,
+    /// The continued thread's first message whose carried context is unfolded.
+    open_context: Option<ItemKey>,
+    /// Threads whose messages to other sessions are unfolded.
+    open_sent: BTreeSet<String>,
+    /// Transcript rows there were when the reader was last at the end.
+    seen_rows: Cell<usize>,
     tool_page: Option<ItemKey>,
     /// The turn-level review the person opened, bound to the exact host,
     /// scope, thread and turn it was opened for.
@@ -772,7 +785,8 @@ pub(crate) struct Mobile {
     conversation_tools_open: bool,
     conversation_worker_count: Cell<Option<(u64, WorkerCounts)>>,
     worker_history: bool,
-    copied_ask_id: Option<ox_desk_core::runtime::RequestId>,
+    /// How far into its changes the person has paged, for one approval.
+    ask_page: Option<(RequestId, usize)>,
     gallery_scene: Option<arcade::gallery::GalleryScene>,
 }
 
@@ -812,8 +826,11 @@ impl Mobile {
                 .placeholder("Pairing code")
                 .masked(true)
         });
-        let handoff_request =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Request for the new session"));
+        let handoff_request = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(3, 8)
+                .placeholder("Request for the new session")
+        });
         #[cfg(target_os = "ios")]
         let composer_task = {
             let events = ios_composer::events();
@@ -1182,6 +1199,10 @@ impl Mobile {
             drafts: HashMap::new(),
             file_patch: None,
             open_command: None,
+            output_steps: 1,
+            open_context: None,
+            open_sent: BTreeSet::new(),
+            seen_rows: Cell::new(0),
             tool_page: None,
             turn_review: None,
             host_terminal: None,
@@ -1283,7 +1304,7 @@ impl Mobile {
             conversation_tools_open: false,
             conversation_worker_count: Cell::new(None),
             worker_history: false,
-            copied_ask_id: None,
+            ask_page: None,
             gallery_scene: None,
         };
         KEYBOARD_ROOT_FOCUS.with(|root| *root.borrow_mut() = Some(app.root_focus.clone()));
@@ -1747,7 +1768,7 @@ impl Mobile {
                 native_transcript::show(
                     event.ticket,
                     event.request,
-                    native_transcript::snapshot(transcript, sent),
+                    native_transcript::snapshot(transcript, sent, store.origin(owner)),
                 );
                 self.publish_native_transcript();
             }
@@ -2361,7 +2382,8 @@ impl Mobile {
                         .session_mark(owner, "session_messages")
                         .map(ox_desk_core::session_message::recorded)
                         .unwrap_or_default();
-                    let snapshot = crate::native_transcript::snapshot(transcript, sent);
+                    let snapshot =
+                        crate::native_transcript::snapshot(transcript, sent, store.origin(owner));
                     ios_composer::show_transcript(event.epoch, snapshot);
                 }
                 return;
@@ -2592,7 +2614,7 @@ impl Mobile {
         self.file_preview.close();
         self.file_preview_task = None;
         self.conversation_tools_open = false;
-        self.copied_ask_id = None;
+        self.ask_page = None;
         let returning_from_find =
             self.screen == Screen::FindTranscript && screen == Screen::Conversation;
         if self.screen == Screen::FindTranscript && screen != Screen::FindTranscript {
@@ -3365,6 +3387,8 @@ impl Mobile {
         self.handoff = None;
         self.file_patch = None;
         self.open_command = None;
+        self.open_context = None;
+        self.open_sent.clear();
         self.tool_page = None;
         self.project = None;
         self.folders = None;
@@ -4567,6 +4591,7 @@ impl Mobile {
                     store.selected().is_none() && store.archived_threads().contains(id)
                 })
         });
+        let mut confirmation = None;
         if archived_open
             && matches!(
                 self.screen,
@@ -4575,10 +4600,27 @@ impl Mobile {
         {
             let requested = self.session_actions.archive_requested();
             self.navigate(Screen::Sessions, window, cx);
-            self.session_actions.archived(requested);
+            confirmation = self.session_actions.archived(requested);
         }
+        // Archiving the open thread already settled its request above, so
+        // reconcile has nothing left to confirm for it.
         if let Some(session) = self.session.as_ref() {
-            self.session_actions.reconcile(&session.store);
+            confirmation = self
+                .session_actions
+                .reconcile(&session.store)
+                .or(confirmation);
+        }
+        if let Some(stamp) = confirmation {
+            cx.spawn(async move |view, cx| {
+                cx.background_executor()
+                    .timer(session_actions::CONFIRMATION_FOR)
+                    .await;
+                let _ = view.update(cx, |app, cx| {
+                    app.session_actions.fade_feedback(stamp);
+                    cx.notify();
+                });
+            })
+            .detach();
         }
         if self.creating
             && was_opening
@@ -4874,16 +4916,19 @@ impl Mobile {
         if reset {
             self.file_patch = None;
             self.open_command = None;
+            self.open_context = None;
             self.tool_page = None;
             self.markdown_cache.borrow_mut().clear();
             self.list.reset(len);
-            self.list.scroll_to_end();
+            self.list.set_follow_mode(gpui::FollowMode::Tail);
+            self.seen_rows.set(len);
         } else if len > self.list_len {
             let added = prepended
                 .saturating_sub(self.list_prepended)
                 .min(len - self.list_len);
             if added > 0 {
                 self.list.splice(0..0, added);
+                self.seen_rows.set(self.seen_rows.get() + added);
             }
             let end = self.list_len + added;
             if end < len {
@@ -5678,6 +5723,7 @@ impl Mobile {
             status: None,
             error: None,
             done: false,
+            started: None,
             _discover_task: discover_task,
         });
         self.navigate(Screen::Handoff, window, cx);
@@ -5938,16 +5984,27 @@ impl Mobile {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Someone who moved on keeps their place, and the form keeps a button
+        // that opens the session.
+        let watching = self.screen == Screen::Handoff
+            && self.handoff.as_ref().is_some_and(|form| {
+                form.binding
+                    .is_current(self.scope.as_ref(), self.owner(), &self.origin)
+            });
         let Some(form) = self.handoff.as_mut() else {
             return;
         };
         form.request_id = None;
         match reply {
-            handoff::Reply::Started(route) => {
-                form.status = Some(format!("Continued in {route}."));
+            handoff::Reply::Started { scope, session } => {
+                form.status = Some(format!("Continued in {}.", scope.route.label()));
                 form.done = true;
+                form.started = Some((scope.clone(), session.clone()));
                 self.handoff_request
                     .update(cx, |input, cx| input.set_value("", window, cx));
+                if watching {
+                    self.open_catalog_row(scope, session, window, cx);
+                }
             }
             handoff::Reply::Refused(message) => form.error = Some(message),
             handoff::Reply::Unknown => {
@@ -6973,11 +7030,23 @@ impl Render for Mobile {
         let narrow_large_text = window.viewport_size().width < px(380.)
             && cx.theme().font_size >= px(TextSize::Largest.base_font_px());
         let separate_title = narrow_large_text && (show_marquee || back.is_some());
+        let opens_tools =
+            self.screen == Screen::Conversation && self.owner().is_some() && !self.creating;
         let title = div()
+            .id("screen-title")
             .min_w_0()
             .text_lg()
             .font_weight(gpui::FontWeight::SEMIBOLD)
             .text_color(rgb(palette.fg))
+            .when(opens_tools, |view| {
+                view.py(px(8.))
+                    .role(gpui::Role::Button)
+                    .aria_label(format!("{title}. Show tools"))
+                    .active(move |view| view.text_color(rgb(palette.accent)))
+                    .on_click(cx.listener(|app, _, window, cx| {
+                        app.toggle_conversation_tools(window, cx);
+                    }))
+            })
             .child(title);
         let (inline_title, below_controls) = if separate_title {
             (None, Some(title))
@@ -9970,7 +10039,7 @@ impl Mobile {
                     .bg(rgb(recessed))
                     .border_1()
                     .border_color(rgb(border))
-                    .child(div().w(px(3.)).flex_shrink_0().bg(rgb(rail)))
+                    .child(arcade::stripe(rail))
                     .child(
                         div()
                             .flex()
@@ -11328,7 +11397,7 @@ impl Mobile {
             })
             .child(arcade::section_rule(palette, "REQUEST", cx))
             .child(arcade::card(palette).child(keyboard_on_tap(
-                Input::new(&self.handoff_request).disabled(locked),
+                Textarea::new(&self.handoff_request).disabled(locked),
                 self.handoff_request.read(cx).focus_handle(cx),
             )));
         if !current && !form.done {
@@ -11407,6 +11476,17 @@ impl Mobile {
             .disabled(!can_start)
             .on_click(cx.listener(|app, _, window, cx| app.start_handoff(window, cx))),
         )
+        .when_some(form.started.clone(), |view, (scope, session)| {
+            view.child(
+                button("handoff-open", "Open new session")
+                    .w_full()
+                    .disabled(self.busy || self.catalog.pending().is_some())
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                        app.open_catalog_row(scope.clone(), session.clone(), window, cx);
+                    })),
+            )
+        })
         .when(form.done, |view| {
             view.child(
                 button("handoff-back", "Back to conversation")
@@ -12707,6 +12787,8 @@ impl Mobile {
         let store = self.store();
         let owner = self.owner();
         let transcript = owner.and_then(|id| store?.transcript(id));
+        // A phone on its side has no room for the transcript above a request.
+        let ask_fills = short_window(window) && !inline_review && self.ask().is_some();
         let workers = self.worker_counts();
         let inline_workers = workers.active > 0
             && window.viewport_size().width
@@ -12816,16 +12898,7 @@ impl Mobile {
                 .ghost()
                 .selected(tools_open)
                 .on_click(cx.listener(|app, _, window, cx| {
-                    window.blur(cx);
-                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                    app.conversation_tools_open = !app.conversation_tools_open;
-                    if app.conversation_tools_open {
-                        app.session_actions.close();
-                        app.access_picker.close();
-                        app.file_preview.close();
-                        app.file_preview_task = None;
-                    }
-                    cx.notify();
+                    app.toggle_conversation_tools(window, cx);
                 }))
         });
         #[cfg(all(target_os = "ios", target_abi = "sim"))]
@@ -12956,7 +13029,21 @@ impl Mobile {
                                     cx.notify();
                                 }),
                             )),
-                    );
+                    )
+                    .when_some(current_row, |drawer, row| {
+                        // The header has room for a few words of the title.
+                        drawer.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.fg))
+                                .child(conversation_rows::selectable(
+                                    "conversation-full-title",
+                                    row.title().to_owned(),
+                                )),
+                        )
+                    });
             let edit_rows = self.session_edit_rows(cx);
             let terminal_row = self.session_terminal_row(cx);
             let shell_row = self.conversation_shell_row(cx);
@@ -13067,32 +13154,11 @@ impl Mobile {
             .child(header_card)
             .when_some(self.find_match_bar(cx), |view, bar| view.child(bar))
             .when_some(tools_drawer, |view, drawer| view.child(drawer))
-            .when_some(session_messages, |view, messages| {
-                view.child(
-                    column()
-                        .id("sent-session-messages")
-                        .flex_shrink_0()
-                        .max_h(px(140.))
-                        .overflow_y_scroll()
-                        .gap(px(4.))
-                        .children(
-                            ox_desk_core::session_message::recorded(messages)
-                                .into_iter()
-                                .map(|message| {
-                                    arcade::card(palette)
-                                        .child(arcade::eyebrow(
-                                            palette,
-                                            Tone::Accent,
-                                            message.to_label(),
-                                            cx,
-                                        ))
-                                        .child(
-                                            div().text_color(rgb(palette.fg)).child(message.text),
-                                        )
-                                }),
-                        ),
-                )
-            })
+            .children(
+                owner
+                    .zip(session_messages)
+                    .and_then(|(owner, messages)| self.sent_messages(owner, messages, cx)),
+            )
             .when(!self.recovery.in_progress(), |view| {
                 view.child(self.connection(&cx.entity(), window, cx))
             })
@@ -13211,58 +13277,78 @@ impl Mobile {
                     ))
                 },
             )
-            .when(!has_transcript && guardian.is_none(), |view| {
-                let player = if owner.is_none() {
-                    self.catalog.next_player()
-                } else {
-                    None
-                };
-                let ready = player.map_or_else(
-                    || "READY".to_owned(),
-                    |player| format!("READY · PLAYER {player}"),
-                );
-                // A loaded page can have no rows to show and still have
-                // earlier history: load it, and show its progress here.
-                let older_fill = owner.and_then(|id| self.older_history_fill(id, cx));
-                let older_marker = owner.and_then(|id| self.older_history_marker(id, palette, cx));
-                view.child(
-                    div()
-                        .relative()
-                        .children(older_fill)
-                        .children(older_marker)
-                        .flex()
-                        .flex_1()
-                        .min_h_0()
-                        .items_center()
-                        .justify_center()
-                        .py(px(16.))
-                        .child(
-                            column()
-                                .max_w_full()
-                                .items_center()
-                                .gap(px(6.))
-                                .child(self.lobby_ox.clone())
-                                .child(arcade::eyebrow(palette, Tone::Accent, ready, cx))
-                                .when_some(project_label, |stage, folder| {
-                                    stage.child(
-                                        div()
-                                            .max_w_full()
-                                            .truncate()
-                                            .text_sm()
-                                            .text_color(rgb(palette.muted))
-                                            .child(folder),
-                                    )
-                                })
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(rgb(palette.muted))
-                                        .child("/ commands   ·   @ files"),
-                                ),
-                        ),
-                )
-            })
-            .when(has_transcript, |view| {
+            .when(
+                !has_transcript && guardian.is_none() && !ask_fills,
+                |view| {
+                    let stage = conversation_view::empty_stage(
+                        owner.is_some(),
+                        store.is_some_and(|store| store.state() == &Connection::Ready),
+                        transcript.map(|transcript| conversation_view::History {
+                            ready: transcript.is_ready() && !transcript.is_loading(),
+                            failed: transcript.error().is_some(),
+                        }),
+                    );
+                    let player = if owner.is_none() {
+                        self.catalog.next_player()
+                    } else {
+                        None
+                    };
+                    let (tone, label) = match (stage, player) {
+                        (EmptyStage::Loading, _) => (Tone::Muted, "LOADING HISTORY".to_owned()),
+                        (EmptyStage::Unavailable, _) => {
+                            (Tone::Muted, "HISTORY UNAVAILABLE".to_owned())
+                        }
+                        (EmptyStage::Ready, None) => (Tone::Accent, "READY".to_owned()),
+                        (EmptyStage::Ready, Some(player)) => {
+                            (Tone::Accent, format!("READY · PLAYER {player}"))
+                        }
+                    };
+                    // A loaded page can have no rows to show and still have
+                    // earlier history: load it, and show its progress here.
+                    let older_fill = owner.and_then(|id| self.older_history_fill(id, cx));
+                    let older_marker =
+                        owner.and_then(|id| self.older_history_marker(id, palette, cx));
+                    view.child(
+                        div()
+                            .relative()
+                            .children(older_fill)
+                            .children(older_marker)
+                            .flex()
+                            .flex_1()
+                            .min_h_0()
+                            .items_center()
+                            .justify_center()
+                            .py(px(16.))
+                            .child(
+                                column()
+                                    .max_w_full()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(self.lobby_ox.clone())
+                                    .child(arcade::eyebrow(palette, tone, label, cx))
+                                    .when_some(project_label, |stage, folder| {
+                                        stage.child(
+                                            div()
+                                                .max_w_full()
+                                                .truncate()
+                                                .text_sm()
+                                                .text_color(rgb(palette.muted))
+                                                .child(folder),
+                                        )
+                                    })
+                                    .when(stage == EmptyStage::Ready, |stage| {
+                                        stage.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(palette.muted))
+                                                .child("/ commands   ·   @ files"),
+                                        )
+                                    }),
+                            ),
+                    )
+                },
+            )
+            .when(has_transcript && !ask_fills, |view| {
                 // Snapshot list layout before GPUI's `List::prepaint` borrows `self.list` mutably
                 // to invoke the row callback; borrowing `self.list` inside the callback panics.
                 let viewport_h = self.list.viewport_bounds().size.height;
@@ -13276,6 +13362,7 @@ impl Mobile {
                 };
                 let older_fill = owner.and_then(|id| self.older_history_fill(id, cx));
                 let older_marker = owner.and_then(|id| self.older_history_marker(id, palette, cx));
+                let jump = self.jump_to_latest(transcript.map_or(0, Transcript::len), palette, cx);
                 // The marker floats over the rows so showing it never moves them.
                 view.child(
                     div()
@@ -13297,7 +13384,8 @@ impl Mobile {
                             )
                         }))
                         .children(older_fill)
-                        .children(older_marker),
+                        .children(older_marker)
+                        .children(jump),
                 )
             })
             .when_some(
@@ -13459,6 +13547,94 @@ impl Mobile {
         list
     }
 
+    fn toggle_conversation_tools(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.blur(cx);
+        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+        self.conversation_tools_open = !self.conversation_tools_open;
+        if self.conversation_tools_open {
+            self.session_actions.close();
+            self.access_picker.close();
+            self.file_preview.close();
+            self.file_preview_task = None;
+        }
+        cx.notify();
+    }
+
+    /// Messages this thread sent to other sessions, folded to one line so they
+    /// never take the transcript's space unasked.
+    fn sent_messages(
+        &self,
+        owner: &str,
+        messages: &serde_json::Value,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let palette = Palette::get(cx);
+        let messages = ox_desk_core::session_message::recorded(messages);
+        let latest = messages.last()?.to_label();
+        let open = self.open_sent.contains(owner);
+        let label = match messages.len() {
+            1 => format!("1 message sent · {latest}"),
+            count => format!("{count} messages sent · latest {latest}"),
+        };
+        let thread = owner.to_owned();
+        let header = div()
+            .id("sent-session-messages-toggle")
+            .role(gpui::Role::Button)
+            .aria_label(label.clone())
+            .aria_expanded(open)
+            .min_h(px(arcade::TOUCH_TARGET))
+            .flex()
+            .items_center()
+            .gap_2()
+            .px(px(12.))
+            .border_b_1()
+            .border_color(rgb(palette.line))
+            .active(move |row| row.bg(rgb(palette.panel)))
+            .child(arcade::disclosure(palette.muted, open))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_sm()
+                    .text_color(rgb(palette.muted))
+                    .child(label),
+            )
+            .on_click(cx.listener(move |app, _, _, cx| {
+                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                if !app.open_sent.remove(&thread) {
+                    app.open_sent.insert(thread.clone());
+                }
+                cx.notify();
+            }));
+        Some(
+            column()
+                .gap(px(4.))
+                .child(header)
+                .when(open, |view| {
+                    view.child(
+                        column()
+                            .id("sent-session-messages")
+                            .max_h(px(200.))
+                            .overflow_y_scroll()
+                            .gap(px(4.))
+                            .children(messages.into_iter().enumerate().map(|(index, message)| {
+                                conversation_rows::prompt_card(
+                                    palette,
+                                    &format!("sent-{index}"),
+                                    message.to_label(),
+                                    message.text,
+                                    None,
+                                    None,
+                                    cx,
+                                )
+                            })),
+                    )
+                })
+                .into_any_element(),
+        )
+    }
+
     fn approval(
         &self,
         ask: &ox_desk_core::asks::Ask,
@@ -13508,45 +13684,65 @@ impl Mobile {
                     .child(ask.title().to_owned()),
             )
             .when(!ask.detail.is_empty(), |card| {
-                card.child(
-                    div()
-                        .text_sm()
-                        .text_color(rgb(palette.muted))
-                        .child(ask.detail.clone()),
-                )
-            });
-        if let Some(command) = &ask.command {
-            let cmd_text = command.command.clone();
-            let ask_id = ask.id.clone();
-            let copied = self.copied_ask_id.as_ref() == Some(&ask.id);
-            content = content
-                .child(arcade::mono_well(palette, cx).child(command.command.clone()))
-                .child(
-                    div().flex().justify_end().child(
-                        button(
-                            "copy-ask-command",
-                            if copied { "Copied" } else { "Copy command" },
-                        )
-                        .on_click(cx.listener(move |app, _, _, cx| {
-                            let ok = turn_review::write_clipboard(&cmd_text);
-                            #[cfg(target_os = "android")]
-                            if ok {
-                                cx.write_to_clipboard(ClipboardItem::new_string(cmd_text.clone()));
-                            }
-                            if ok {
-                                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                                app.copied_ask_id = Some(ask_id.clone());
-                                cx.notify();
-                            }
-                        })),
+                card.child(div().text_sm().text_color(rgb(palette.muted)).child(
+                    conversation_rows::selectable(
+                        format!("ask-detail-{:?}", ask.id),
+                        ask.detail.clone(),
                     ),
-                );
+                ))
+            });
+        let (command, changes) = self.approval_subject(ask);
+        let changes_shown = changes.is_some();
+        if let Some(command) = command {
+            let copy_key = code_copy::scoped_key(
+                &self.origin,
+                ask.thread.as_deref().unwrap_or_default(),
+                "",
+                &format!("ask-command-{:?}", ask.id),
+                None,
+                &command,
+            );
+            let command = SharedString::from(command);
+            content = content.child(
+                arcade::mono_well(palette, cx)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(arcade::eyebrow(palette, Tone::Muted, "COMMAND", cx))
+                            .child(code_copy::copy_pill(
+                                "copy-ask-command",
+                                palette,
+                                palette.nav,
+                                copy_key,
+                                command.clone(),
+                                "command",
+                                false,
+                                cx,
+                            )),
+                    )
+                    .child(conversation_rows::selectable(
+                        format!("ask-command-text-{:?}", ask.id),
+                        command,
+                    )),
+            );
+        }
+        if let Some(changes) = changes {
+            content = content.child(self.approval_changes(ask, changes, cx));
         }
         let primary_allow_index = ask.decisions().iter().position(|d| {
             arcade::haptics::approval_haptic(&d.label) == arcade::haptics::Haptic::Success
         });
+        let size = window.viewport_size();
+        let short = short_window(window);
+        let side_by_side = short && size.width >= px(560.);
+        // Buttons in a row keep every decision in view where height is scarce.
+        let wrap_decisions = short && !side_by_side;
         let decisions = column()
             .gap_2()
+            .when(wrap_decisions, |row| row.flex_row().flex_wrap().items_end())
             .children(ask.decisions().iter().enumerate().map(|(index, decision)| {
                 let review = review.clone();
                 let haptic = arcade::haptics::approval_haptic(&decision.label);
@@ -13568,6 +13764,7 @@ impl Mobile {
                     .store()
                     .is_some_and(|store| store.answering_ask(&ask.id));
                 column()
+                    .when(wrap_decisions, |choice| choice.flex_1().min_w(px(120.)))
                     .when_some(decision.detail.as_ref(), |choice, detail| {
                         choice.child(
                             div()
@@ -13615,6 +13812,14 @@ impl Mobile {
                 |(index, (question, field))| {
                     let choices = question.options.as_deref().unwrap_or_default();
                     column()
+                        .when(!question.header.trim().is_empty(), |view| {
+                            view.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(palette.muted))
+                                    .child(question.header.clone()),
+                            )
+                        })
                         .child(
                             div()
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -13625,15 +13830,24 @@ impl Mobile {
                             let label = choice.label.clone();
                             let multi = question.multi_select;
                             let selected = choice_selected(&field.read(cx).value(), &label, multi);
-                            button(("question-choice", index * 100 + item), label.clone())
-                                .selected(selected)
-                                .on_click(cx.listener(move |_, _, window, cx| {
+                            conversation_rows::option_row(
+                                palette,
+                                ("question-choice", index * 100 + item),
+                                &label,
+                                &choice.description,
+                                selected,
+                                multi,
+                            )
+                            .on_click(cx.listener(
+                                move |_, _, window, cx| {
+                                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
                                     field.update(cx, |input, cx| {
                                         let answer = toggle_choice(&input.value(), &label, multi);
                                         input.set_value(answer, window, cx)
                                     });
                                     cx.notify();
-                                }))
+                                },
+                            ))
                         }))
                         .when(choices.is_empty() || question.is_other, |row| {
                             row.child(keyboard_on_tap(
@@ -13712,40 +13926,186 @@ impl Mobile {
             .bg(rgb(palette.panel))
             .border_1()
             .border_color(rgb(palette.line_strong))
-            .child(div().w(px(3.)).flex_shrink_0().bg(rgb(palette.warning)))
+            .child(arcade::stripe(palette.warning))
             .child(content);
         // Shrink the detail first to keep ordinary decisions pinned. If the
         // controls alone exceed the available space, scroll the whole pane.
-        let detail_cap = px((window.viewport_size().height.as_f32() * 0.36).clamp(120., 280.));
+        let height = size.height.as_f32();
+        let detail_cap = if short {
+            height
+        } else if changes_shown {
+            // A diff needs lines around it to be judged.
+            (height * 0.45).clamp(120., 420.)
+        } else {
+            (height * 0.36).clamp(120., 280.)
+        };
+        let detail = div()
+            .id("approval-detail")
+            .flex_shrink_1()
+            .min_h(px(arcade::TOUCH_TARGET))
+            .overflow_y_scroll()
+            .child(pane);
+        let controls =
+            column()
+                .when_some(self.interactive_terminal_button(ask, cx), |view, button| {
+                    view.child(button)
+                })
+                .when_some(answers_footer, |view, answers| view.child(answers))
+                .when(!ask.decisions().is_empty(), |view| {
+                    view.child(arcade::card(palette).child(decisions))
+                })
+                .when_some(next_thread, |view, thread| {
+                    view.child(button("next-waiting", "Next waiting ›").w_full().on_click(
+                        cx.listener(move |app, _, window, cx| {
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                            app.open_thread(thread.clone(), window, cx);
+                        }),
+                    ))
+                });
+        if side_by_side {
+            return div()
+                .id("approval")
+                .flex()
+                .flex_row()
+                .flex_1()
+                .min_h_0()
+                .gap_2()
+                .child(detail.flex_1().min_w_0().h_full())
+                .child(
+                    controls
+                        .id("approval-controls")
+                        .w(px(260.))
+                        .h_full()
+                        .overflow_y_scroll(),
+                );
+        }
         column()
             .id("approval")
             .flex_shrink_1()
-            .max_h(relative(0.55))
+            .max_h(relative(if short { 1. } else { 0.55 }))
             .overflow_y_scroll()
             .gap_2()
+            .child(detail.max_h(px(detail_cap)))
+            .child(controls)
+    }
+
+    /// What an approval is about: the exact command, or the changes it applies
+    /// as patch text. The item's own command wins over the request's summary.
+    fn approval_subject(&self, ask: &ox_desk_core::asks::Ask) -> (Option<String>, Option<String>) {
+        let command = ask.command.as_ref().map(|command| command.command.clone());
+        let Some(store) = self.store() else {
+            return (command, None);
+        };
+        let preview =
+            conversation_view::approval_preview(store.ask_preview(ask), command.as_deref());
+        let runs_command = ask
+            .thread
+            .as_deref()
+            .zip(ask.turn.clone())
+            .zip(ask.item.clone())
+            .and_then(|((thread, turn), item)| {
+                store.transcript(thread)?.entry(&ItemKey { turn, item })
+            })
+            .is_some_and(|entry| matches!(entry.item, Item::CommandExecution { .. }));
+        if runs_command {
+            (preview.or(command), None)
+        } else {
+            (command, preview)
+        }
+    }
+
+    /// The file changes waiting for approval, a page at a time.
+    fn approval_changes(
+        &self,
+        ask: &ox_desk_core::asks::Ask,
+        changes: String,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let palette = Palette::get(cx);
+        let offset = self
+            .ask_page
+            .as_ref()
+            .filter(|(id, _)| *id == ask.id)
+            .map_or(0, |(_, offset)| *offset);
+        let page = file_change::page([changes.as_str()], offset, file_change::PAGE_LINES);
+        let more = page.more;
+        let copy_key = code_copy::scoped_key(
+            &self.origin,
+            ask.thread.as_deref().unwrap_or_default(),
+            "",
+            &format!("ask-changes-{:?}", ask.id),
+            None,
+            &changes,
+        );
+        // Android refuses a larger copy, so the button takes the page on screen.
+        let over = turn_review::FILE_COPY_LIMIT.is_some_and(|limit| changes.len() > limit);
+        let copy = if over {
+            let text = page.plain().unwrap_or_default();
+            let feedback = copy_key.clone();
+            code_copy::quiet_copy(
+                "copy-ask-changes-page",
+                palette,
+                &copy_key,
+                "Copy page",
+                "visible changes",
+            )
+            .on_click(move |_, _, cx| code_copy::copy_text(feedback.clone(), &text, cx))
+        } else {
+            code_copy::copy_pill(
+                "copy-ask-changes",
+                palette,
+                palette.panel,
+                copy_key,
+                changes.into(),
+                "changes",
+                false,
+                cx,
+            )
+        };
+        let steps = [
+            (
+                "Earlier lines",
+                (offset > 0).then_some(offset.saturating_sub(file_change::PAGE_LINES)),
+            ),
+            (
+                "More lines",
+                more.then_some(offset.saturating_add(file_change::PAGE_LINES)),
+            ),
+        ];
+        column()
+            .w_full()
+            .min_w_0()
             .child(
                 div()
-                    .id("approval-detail")
-                    .flex_shrink_1()
-                    .min_h(px(arcade::TOUCH_TARGET))
-                    .max_h(detail_cap)
-                    .overflow_y_scroll()
-                    .child(pane),
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(arcade::eyebrow(palette, Tone::Muted, "CHANGES", cx))
+                    .child(copy),
             )
-            .when_some(self.interactive_terminal_button(ask, cx), |view, button| {
-                view.child(button)
-            })
-            .when_some(answers_footer, |view, answers| view.child(answers))
-            .when(!ask.decisions().is_empty(), |view| {
-                view.child(arcade::card(palette).child(decisions))
-            })
-            .when_some(next_thread, |view, thread| {
+            .child(Self::patch_block(
+                format!("ask-changes-{:?}-{offset}", ask.id).into(),
+                page,
+                cx,
+            ))
+            .when(offset > 0 || more, |view| {
                 view.child(
-                    button("next-waiting", "Next waiting ›")
-                        .w_full()
-                        .on_click(cx.listener(move |app, _, window, cx| {
-                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                            app.open_thread(thread.clone(), window, cx);
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .children(steps.into_iter().filter_map(|(label, next)| {
+                            let next = next?;
+                            let id = ask.id.clone();
+                            Some(
+                                button(SharedString::from(format!("ask-changes-{next}")), label)
+                                    .on_click(cx.listener(move |app, _, _, cx| {
+                                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                        app.ask_page = Some((id.clone(), next));
+                                        cx.notify();
+                                    })),
+                            )
                         })),
                 )
             })
@@ -13938,6 +14298,9 @@ impl Mobile {
                         }),
                 ),
             );
+        let older = transcript
+            .has_older()
+            .then(|| self.older_pages.status(transcript));
         if self.find_results.is_none() {
             let needle = query(self.find_input.read(cx).value().as_ref());
             if needle.is_empty() {
@@ -13962,13 +14325,40 @@ impl Mobile {
         }
         if let Some((rows, more)) = self.find_results.as_ref() {
             if rows.is_empty() {
-                return view.child(arcade::banner(
-                    palette,
-                    Tone::Muted,
-                    "NO MATCHES",
-                    "No matches in loaded transcript.",
-                    cx,
-                ));
+                return view
+                    .child(arcade::banner(
+                        palette,
+                        Tone::Muted,
+                        "NO MATCHES",
+                        if older.is_some() {
+                            "No matches in the loaded messages."
+                        } else {
+                            "No matches in this conversation."
+                        },
+                        cx,
+                    ))
+                    .when_some(older, |view, status| {
+                        use ox_desk_core::transcript::older::OlderStatus;
+                        let loading = status == OlderStatus::Loading;
+                        view.child(
+                            button(
+                                "find-older-messages",
+                                match status {
+                                    OlderStatus::Idle => "Search older messages",
+                                    OlderStatus::Loading => "Loading older messages…",
+                                    OlderStatus::Failed => "Older messages did not load. Retry",
+                                },
+                            )
+                            .w_full()
+                            .disabled(loading)
+                            .on_click(cx.listener(
+                                move |app, _, _, cx| {
+                                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                    app.load_older(status == OlderStatus::Failed, cx);
+                                },
+                            )),
+                        )
+                    });
             }
             let heading = if *more {
                 format!("MATCHES · {}+", rows.len())
@@ -14249,55 +14639,58 @@ impl Mobile {
             .or_else(|| self.scope.as_ref().map(|scope| scope.project.clone()))
             .unwrap_or_default();
         let link_app = entity.downgrade();
+        let still_arriving =
+            index + 1 == transcript.len() && transcript.active_turn() == Some(key.turn.as_str());
         let Item::FileChange { status, changes } = &entry.item else {
             return match &entry.item {
                 Item::UserMessage { content } => {
-                    let text = content
-                        .iter()
-                        .map(|part| {
-                            part.text
-                                .as_deref()
-                                .or(part.path.as_deref())
-                                .unwrap_or("Attached image")
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    if let Some(message) = ox_desk_core::session_message::received(&text) {
-                        return arcade::card(palette)
-                            .child(arcade::eyebrow(
-                                palette,
-                                Tone::Accent,
-                                message.from_label(),
-                                cx,
-                            ))
-                            .child(div().text_color(rgb(palette.fg)).child(message.text))
-                            .into_any_element();
-                    }
+                    let text = conversation_view::prompt_text(content);
+                    let id = format!("{}-{}", key.turn, key.item);
+                    let (label, text, footer) = if let Some(message) =
+                        ox_desk_core::session_message::received(&text)
+                    {
+                        (message.from_label(), message.text, None)
+                    } else {
+                        let carried = self.owner().and_then(|owner| {
+                            ox_desk_core::handoff::fold(
+                                self.store()?.origin(owner),
+                                transcript,
+                                key,
+                                &text,
+                            )
+                        });
+                        match carried {
+                            Some((context, request)) => {
+                                let open = self.open_context.as_ref() == Some(key);
+                                let toggle = self
+                                    .carried_context(index, key, context, open, entity, window, cx);
+                                ("YOU".to_owned(), request.to_owned(), Some(toggle))
+                            }
+                            None => ("YOU".to_owned(), text, None),
+                        }
+                    };
+                    let copy = self
+                        .copy_part(
+                            key,
+                            CopyPart::Message,
+                            "Copy",
+                            text.len(),
+                            entity,
+                            window,
+                            cx,
+                        )
+                        .into_any_element();
                     div()
                         .py(px(6.))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .flex_shrink_0()
-                                .overflow_hidden()
-                                .rounded(px(arcade::CARD_RADIUS))
-                                .bg(rgb(palette.panel))
-                                .border_1()
-                                .border_color(rgb(palette.line))
-                                .child(div().w(px(3.)).flex_shrink_0().bg(rgb(palette.accent)))
-                                .child(
-                                    column()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .gap(px(4.))
-                                        .pl(px(9.))
-                                        .pr(px(12.))
-                                        .py(px(10.))
-                                        .child(arcade::eyebrow(palette, Tone::Accent, "YOU", cx))
-                                        .child(div().text_color(rgb(palette.fg)).child(text)),
-                                ),
-                        )
+                        .child(conversation_rows::prompt_card(
+                            palette,
+                            &id,
+                            label,
+                            text,
+                            Some(copy),
+                            footer,
+                            cx,
+                        ))
                         .into_any_element()
                 }
                 Item::AgentMessage { text, is_update } => {
@@ -14310,6 +14703,20 @@ impl Mobile {
                         layout,
                         cx,
                     );
+                    // Progress notes come in runs and text still arriving is
+                    // not worth copying, so neither gets a button.
+                    let copy =
+                        (!is_update && !still_arriving && !text.trim().is_empty()).then(|| {
+                            conversation_rows::copy_footer(self.copy_part(
+                                key,
+                                CopyPart::Message,
+                                "Copy",
+                                text.len(),
+                                entity,
+                                window,
+                                cx,
+                            ))
+                        });
                     column()
                         .w_full()
                         .min_w_0()
@@ -14323,6 +14730,7 @@ impl Mobile {
                             cx,
                         ))
                         .child(md)
+                        .children(copy)
                         .into_any_element()
                 }
                 Item::Plan { text } => {
@@ -14335,12 +14743,24 @@ impl Mobile {
                         layout,
                         cx,
                     );
+                    let copy = (!still_arriving && !text.trim().is_empty()).then(|| {
+                        conversation_rows::copy_footer(self.copy_part(
+                            key,
+                            CopyPart::Message,
+                            "Copy plan",
+                            text.len(),
+                            entity,
+                            window,
+                            cx,
+                        ))
+                    });
                     div()
                         .py(px(6.))
                         .child(
                             arcade::card(palette)
                                 .child(arcade::eyebrow(palette, Tone::Success, "PLAN", cx))
-                                .child(md),
+                                .child(md)
+                                .children(copy),
                         )
                         .into_any_element()
                 }
@@ -14381,18 +14801,7 @@ impl Mobile {
                     ..
                 } => {
                     let open = self.open_command.as_ref() == Some(key);
-                    let (state, tone) = if let Some(code) = exit_code.filter(|code| *code != 0) {
-                        (format!("EXIT {code}"), Tone::Error)
-                    } else if patch_pending(status) {
-                        ("RUNNING".into(), Tone::Accent)
-                    } else {
-                        match status.as_str() {
-                            "completed" => ("DONE".into(), Tone::Success),
-                            "failed" => ("FAILED".into(), Tone::Error),
-                            "declined" => ("DECLINED".into(), Tone::Warning),
-                            status => (status.to_uppercase(), Tone::Muted),
-                        }
-                    };
+                    let (state, tone) = conversation_view::activity_status(status, *exit_code);
                     let preview = command
                         .lines()
                         .find(|line| !line.trim().is_empty())
@@ -14420,14 +14829,7 @@ impl Mobile {
                                         .flex()
                                         .items_center()
                                         .gap_2()
-                                        .child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .font_family(cx.theme().mono_font_family.clone())
-                                                .text_xs()
-                                                .text_color(rgb(palette.muted))
-                                                .child(if open { "▾" } else { "▸" }),
-                                        )
+                                        .child(arcade::disclosure(palette.muted, open))
                                         .child(arcade::eyebrow(palette, Tone::Muted, "CMD", cx))
                                         .when(!preview.is_empty(), |row| {
                                             row.child(
@@ -14453,11 +14855,10 @@ impl Mobile {
                                 })),
                         )
                         .when(open, |row| {
-                            let output = excerpt(if entry.output.is_empty() {
-                                aggregated_output.as_deref().unwrap_or_default()
-                            } else {
-                                entry.output.as_str()
-                            });
+                            let printed = conversation_view::command_output(
+                                aggregated_output.as_deref(),
+                                &entry.output,
+                            );
                             let copy_key = code_copy::scoped_key(
                                 &self.origin,
                                 self.owner().unwrap_or_default(),
@@ -14496,10 +14897,15 @@ impl Mobile {
                                                 )),
                                         )
                                     })
-                                    .child(command.clone())
-                                    .when(!output.is_empty(), |well| {
-                                        well.child(
-                                            div().text_color(rgb(palette.muted)).child(output),
+                                    .child(conversation_rows::selectable(
+                                        format!("command-text-{}-{}", key.turn, key.item),
+                                        command.clone(),
+                                    ))
+                                    .when(!printed.trim().is_empty(), |well| {
+                                        well.children(
+                                            self.output_rows(
+                                                index, key, printed, entity, window, cx,
+                                            ),
                                         )
                                     }),
                             )
@@ -14528,19 +14934,37 @@ impl Mobile {
                             ),
                     )
                     .into_any_element(),
-                Item::Unknown { kind, status } => div()
-                    .py(px(4.))
-                    .child(
-                        arcade::card(palette)
-                            .child(arcade::eyebrow(palette, Tone::Muted, "ACTIVITY", cx))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(rgb(palette.muted))
-                                    .child(format!("{kind} · {status}")),
-                            ),
-                    )
-                    .into_any_element(),
+                Item::Unknown { kind, status } => {
+                    let (state, tone) = conversation_view::activity_status(status, None);
+                    div()
+                        .py(px(4.))
+                        .child(
+                            arcade::card(palette)
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(arcade::eyebrow(
+                                            palette,
+                                            Tone::Muted,
+                                            "ACTIVITY",
+                                            cx,
+                                        ))
+                                        .when(!state.is_empty(), |row| {
+                                            row.child(arcade::eyebrow(palette, tone, state, cx))
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(rgb(palette.muted))
+                                        .child(kind.clone()),
+                                ),
+                        )
+                        .into_any_element()
+                }
                 Item::FileChange { .. } => unreachable!("handled above"),
             };
         };
@@ -14557,7 +14981,9 @@ impl Mobile {
         };
         if previous.as_ref() != Some(key) {
             let old_index = previous.and_then(|previous| transcript.row_index(&previous));
+            self.hold_place();
             self.open_command = Some(key.clone());
+            self.output_steps = 1;
             if let Some(old_index) = old_index
                 && old_index != index
             {
@@ -14566,6 +14992,131 @@ impl Mobile {
         }
         self.list.remeasure_items(index..index + 1);
         cx.notify();
+    }
+
+    /// The end of a command's output, with a way back to its start and a copy
+    /// of everything the phone has.
+    fn output_rows(
+        &self,
+        index: usize,
+        key: &ItemKey,
+        printed: &str,
+        entity: &Entity<Self>,
+        window: &Window,
+        cx: &App,
+    ) -> Vec<AnyElement> {
+        let palette = Palette::get(cx);
+        let tail = conversation_view::output_tail(
+            printed,
+            conversation_view::OUTPUT_STEP.saturating_mul(self.output_steps),
+        );
+        let mut rows = vec![
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(arcade::eyebrow(palette, Tone::Muted, "OUTPUT", cx))
+                .child(self.copy_part(
+                    key,
+                    CopyPart::Output,
+                    "Copy",
+                    printed.len(),
+                    entity,
+                    window,
+                    cx,
+                ))
+                .into_any_element(),
+        ];
+        if tail.hidden_lines > 0 {
+            let label = match tail.hidden_lines {
+                1 => "Show earlier output · 1 line".to_owned(),
+                lines => format!("Show earlier output · {lines} lines"),
+            };
+            rows.push(
+                button("show-earlier-output", label)
+                    .ghost()
+                    .on_click(window.listener_for(entity, move |app, _, _, cx| {
+                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                        app.hold_place();
+                        app.output_steps += 1;
+                        app.list.remeasure_items(index..index + 1);
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            );
+        }
+        rows.push(
+            div()
+                .w_full()
+                .min_w_0()
+                .text_color(rgb(palette.muted))
+                .child(conversation_rows::selectable(
+                    format!("command-output-{}-{}", key.turn, key.item),
+                    tail.text.to_owned(),
+                ))
+                .into_any_element(),
+        );
+        rows
+    }
+
+    /// The earlier conversation a continued thread carries in its first
+    /// message, folded below the person's own request.
+    #[allow(clippy::too_many_arguments)]
+    fn carried_context(
+        &self,
+        index: usize,
+        key: &ItemKey,
+        context: &str,
+        open: bool,
+        entity: &Entity<Self>,
+        window: &Window,
+        cx: &App,
+    ) -> AnyElement {
+        let palette = Palette::get(cx);
+        let toggle_key = key.clone();
+        let label = "Context from the earlier conversation";
+        column()
+            .gap(px(4.))
+            .child(
+                div()
+                    .id("carried-context")
+                    .role(gpui::Role::Button)
+                    .aria_label(label)
+                    .aria_expanded(open)
+                    .min_h(px(arcade::TOUCH_TARGET))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_sm()
+                    .text_color(rgb(palette.muted))
+                    .active(move |row| row.text_color(rgb(palette.fg)))
+                    .child(arcade::disclosure(palette.muted, open))
+                    .child(div().flex_1().min_w_0().child(label))
+                    .on_click(window.listener_for(entity, move |app, _, _, cx| {
+                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                        if app.open_context.take().is_none() {
+                            app.hold_place();
+                            app.open_context = Some(toggle_key.clone());
+                        }
+                        app.list.remeasure_items(index..index + 1);
+                        cx.notify();
+                    })),
+            )
+            .when(open, |view| {
+                view.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_sm()
+                        .text_color(rgb(palette.muted))
+                        .child(conversation_rows::selectable(
+                            format!("carried-context-{}", key.item),
+                            context.trim().to_owned(),
+                        )),
+                )
+            })
+            .into_any_element()
     }
 
     /// A file edit already projected into the signed transcript. Opening a row
@@ -14590,7 +15141,7 @@ impl Mobile {
             1 => "1 file".to_owned(),
             count => format!("{count} files"),
         };
-        let status = status.trim();
+        let (state, tone) = conversation_view::activity_status(status, None);
         let mut card = arcade::card(palette).my(px(4.)).child(
             div()
                 .flex()
@@ -14600,15 +15151,11 @@ impl Mobile {
                 .child(arcade::eyebrow(palette, Tone::Accent, "FILES", cx))
                 .child(arcade::status_pill(
                     palette,
-                    if pending {
-                        Tone::Warning
-                    } else {
-                        Tone::Success
-                    },
-                    if status.is_empty() {
+                    tone,
+                    if state.is_empty() {
                         count.clone()
                     } else {
-                        format!("{status} · {count}")
+                        format!("{state} · {count}")
                     },
                     cx,
                 )),
@@ -14718,14 +15265,7 @@ impl Mobile {
                         .items_center()
                         .gap_2()
                         .min_w_0()
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .font_family(cx.theme().mono_font_family.clone())
-                                .text_xs()
-                                .text_color(rgb(palette.muted))
-                                .child(if open { "▾" } else { "▸" }),
-                        )
+                        .child(arcade::disclosure(palette.muted, open))
                         .child(
                             div()
                                 .flex_1()
@@ -14755,6 +15295,7 @@ impl Mobile {
                         app.list.remeasure_items(old_index..old_index + 1);
                     }
                     if previous.is_none_or(|(key, _)| key != toggle_key) {
+                        app.hold_place();
                         app.file_patch = Some((toggle_key.clone(), 0));
                     }
                     app.list.remeasure_items(index..index + 1);
@@ -14824,7 +15365,7 @@ impl Mobile {
 
     /// One bounded page of exact patch text, shared by the inline preview and
     /// the turn review. Only display rows are capped; the text is unchanged.
-    fn patch_block(id: SharedString, page: file_change::Page, cx: &App) -> gpui::Div {
+    pub(crate) fn patch_block(id: SharedString, page: file_change::Page, cx: &App) -> gpui::Div {
         let rows = page
             .lines
             .into_iter()
@@ -15126,6 +15667,34 @@ impl Mobile {
                 cx,
             ));
         };
+        let link_app = cx.weak_entity();
+        let link_cwd = self
+            .store()
+            .and_then(|store| store.catalog_row(&thread))
+            .map(|row| row.cwd.clone())
+            .or_else(|| self.scope.as_ref().map(|scope| scope.project.clone()))
+            .unwrap_or_default();
+        let plan_markdown = |part: &str, turn: Option<&str>, text: &str| {
+            let app = link_app.clone();
+            let cwd = link_cwd.clone();
+            TextView::markdown(
+                SharedString::from(format!(
+                    "review-{part}-{thread}-{}",
+                    turn.unwrap_or_default()
+                )),
+                text.to_owned(),
+            )
+            .w_full()
+            .min_w_0()
+            .on_link_click(move |url, event, window, cx| {
+                if !link_activated(event) {
+                    return;
+                }
+                let _ = app.update(cx, |app, cx| {
+                    app.activate_markdown_link(url.as_ref(), &cwd, window, cx);
+                });
+            })
+        };
         if review.has_plan() {
             view = view.child(arcade::section_rule(palette, "PLAN", cx));
             let mut plan = arcade::card(palette)
@@ -15133,7 +15702,7 @@ impl Mobile {
                 .gap_2()
                 .text_color(rgb(palette.fg));
             if let Some(text) = review.explanation.as_ref().filter(|s| !s.trim().is_empty()) {
-                plan = plan.child(text.clone());
+                plan = plan.child(plan_markdown("explanation", turn, text));
             }
             for step in review
                 .steps
@@ -15159,7 +15728,7 @@ impl Mobile {
                 );
             }
             if !review.plan_text.trim().is_empty() {
-                plan = plan.child(review.plan_text.clone());
+                plan = plan.child(plan_markdown("plan", turn, &review.plan_text));
             }
             view = view.child(plan);
         }
@@ -15218,14 +15787,7 @@ impl Mobile {
                         .items_center()
                         .gap_2()
                         .min_w_0()
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .font_family(cx.theme().mono_font_family.clone())
-                                .text_xs()
-                                .text_color(rgb(palette.muted))
-                                .child(if open { "▾" } else { "▸" }),
-                        )
+                        .child(arcade::disclosure(palette.muted, open))
                         .child(
                             div()
                                 .flex_1()
@@ -15433,8 +15995,20 @@ impl Mobile {
         if succeeded {
             cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
         }
-        state.record_copy(kind, succeeded);
+        let stamp = state.record_copy(kind, succeeded);
         cx.notify();
+        cx.spawn(async move |view, cx| {
+            cx.background_executor()
+                .timer(code_copy::FEEDBACK_FOR)
+                .await;
+            let _ = view.update(cx, |app, cx| {
+                if let Some(review) = app.turn_review.as_mut() {
+                    review.expire_copy(stamp);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn current_review_patches(&self, target: &turn_review::CopyTarget) -> Option<Vec<&FileChange>> {
@@ -15555,14 +16129,7 @@ impl Mobile {
             .when(scrollable, |view| view.scrollable(true).h(doc_height))
             .style(TextViewStyle::default().code_block(card))
             .on_link_click(move |url, event, window, cx| {
-                let activate = match event {
-                    ClickEvent::Mouse(click) => {
-                        matches!(click.up.button, MouseButton::Left | MouseButton::Middle)
-                    }
-                    ClickEvent::Keyboard(_) => true,
-                    ClickEvent::Touch(click) => !click.long_press,
-                };
-                if !activate {
+                if !link_activated(event) {
                     return;
                 }
                 let _ = app.update(cx, |app, cx| {
@@ -15656,6 +16223,7 @@ pub(super) struct MarkdownLayout {
 }
 
 fn tool_activity(name: &str, status: &str, palette: Palette, cx: &App) -> impl IntoElement {
+    let (state, tone) = conversation_view::activity_status(status, None);
     div()
         .w_full()
         .min_w_0()
@@ -15675,12 +16243,9 @@ fn tool_activity(name: &str, status: &str, palette: Palette, cx: &App) -> impl I
                 .text_color(rgb(palette.fg))
                 .child(name.to_owned()),
         )
-        .child(
-            div()
-                .text_xs()
-                .text_color(rgb(palette.muted))
-                .child(status.to_owned()),
-        )
+        .when(!state.is_empty(), |row| {
+            row.child(arcade::eyebrow(palette, tone, state, cx))
+        })
 }
 
 fn compact_project_path(path: &std::path::Path) -> String {
@@ -15695,18 +16260,28 @@ fn patch_page(patches: &[&FileChange], offset: usize) -> file_change::Page {
     )
 }
 
+/// Whether this event opens a link, as opposed to starting a selection.
+fn link_activated(event: &ClickEvent) -> bool {
+    match event {
+        ClickEvent::Mouse(click) => {
+            matches!(click.up.button, MouseButton::Left | MouseButton::Middle)
+        }
+        ClickEvent::Keyboard(_) => true,
+        ClickEvent::Touch(click) => !click.long_press,
+    }
+}
+
+/// A phone on its side, or half of a split screen: too short for a request
+/// stacked above its decisions.
+fn short_window(window: &Window) -> bool {
+    window.viewport_size().height < px(480.)
+}
+
 fn patch_pending(status: &str) -> bool {
     matches!(
         status,
         "inProgress" | "in_progress" | "running" | "pending" | "started"
     )
-}
-
-fn excerpt(text: &str) -> String {
-    match text.char_indices().nth(4_000) {
-        Some((end, _)) => format!("{}\n…", &text[..end]),
-        None => text.to_owned(),
-    }
 }
 
 mod access_picker;

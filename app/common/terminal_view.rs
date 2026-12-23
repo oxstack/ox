@@ -66,6 +66,14 @@ fn load_terminal_fonts(cx: &mut App) {
     });
 }
 
+/// The installed monospace family for code, commands and pixel labels. Loads
+/// the terminal faces once, so both surfaces share one choice.
+#[cfg(any(target_os = "ios", target_os = "android"))]
+pub(crate) fn mono_family(cx: &mut App) -> &'static str {
+    load_terminal_fonts(cx);
+    cx.global::<TerminalFonts>().mobile_family
+}
+
 pub(crate) fn cell_advance(window: &gpui::Window, font: &Font, font_size: Pixels) -> Pixels {
     // Use the same cached native shaper and logical size that paint the glyphs.
     // In particular CoreText's shaped positions are already in points on Retina.
@@ -329,8 +337,7 @@ impl Display {
 
     #[cfg(any(target_os = "ios", target_os = "android"))]
     pub(crate) fn mobile_font(&self, cx: &mut App) -> Font {
-        load_terminal_fonts(cx);
-        let default = cx.global::<TerminalFonts>().mobile_family;
+        let default = mono_family(cx);
         let mut font = self.font(default);
         if font.family.eq_ignore_ascii_case("monospace") {
             font.family = default.into();

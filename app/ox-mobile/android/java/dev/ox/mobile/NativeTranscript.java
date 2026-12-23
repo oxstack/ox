@@ -3,8 +3,11 @@ package dev.ox.mobile;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.app.Application;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.graphics.Color;
 import android.graphics.drawable.ColorDrawable;
+import android.os.Build;
 import android.os.Bundle;
 import android.text.Editable;
 import android.text.InputType;
@@ -239,7 +242,7 @@ public final class NativeTranscript {
             rows.setPadding(dp(activity, 24), 0, dp(activity, 24), dp(activity, 8));
             if (messages.length == 0) addRow(rows, "No message text is available here yet.");
             else if (limited) addRow(rows, "Showing excerpts from loaded messages.");
-            for (String message : messages) addRow(rows, message);
+            for (String message : messages) addCopy(addRow(rows, message), message);
 
             reader = new ScrollView(activity);
             reader.addView(rows, new ScrollView.LayoutParams(
@@ -393,7 +396,7 @@ public final class NativeTranscript {
             nativeEvent(owner.ticket, request, ++revision, SENT, text);
         }
 
-        void addRow(LinearLayout rows, String text) {
+        TextView addRow(LinearLayout rows, String text) {
             TextView row = new TextView(activity);
             row.setText(text);
             row.setTextSize(16);
@@ -401,6 +404,38 @@ public final class NativeTranscript {
             row.setScreenReaderFocusable(true);
             rows.addView(row, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            return row;
+        }
+
+        /** Offer Copy in the screen reader's actions. The first line names who wrote it. */
+        void addCopy(TextView row, String text) {
+            String body = text.substring(text.indexOf('\n') + 1);
+            row.setAccessibilityDelegate(new View.AccessibilityDelegate() {
+                @Override public void onInitializeAccessibilityNodeInfo(
+                        View host, AccessibilityNodeInfo info) {
+                    super.onInitializeAccessibilityNodeInfo(host, info);
+                    info.addAction(new AccessibilityNodeInfo.AccessibilityAction(
+                            AccessibilityNodeInfo.ACTION_COPY, "Copy message"));
+                }
+
+                @Override public boolean performAccessibilityAction(
+                        View host, int action, Bundle arguments) {
+                    if (action != AccessibilityNodeInfo.ACTION_COPY) {
+                        return super.performAccessibilityAction(host, action, arguments);
+                    }
+                    ClipboardManager clipboard = activity.getSystemService(ClipboardManager.class);
+                    if (clipboard == null) return false;
+                    clipboard.setPrimaryClip(ClipData.newPlainText("Message", body));
+                    // Android 13 announces a copy itself. A very long message is
+                    // shown shortened and ends with an ellipsis.
+                    boolean shortened = body.endsWith("…");
+                    if (shortened || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+                        host.announceForAccessibility(shortened
+                                ? "Copied the shown part of the message" : "Copied message");
+                    }
+                    return true;
+                }
+            });
         }
 
         void close() {

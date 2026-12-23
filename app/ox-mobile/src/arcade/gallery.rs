@@ -11,6 +11,7 @@ use std::ffi::OsStr;
 pub(crate) enum GalleryScene {
     Projects,
     Conversation,
+    Approval,
     Permissions,
 }
 
@@ -19,6 +20,7 @@ impl GalleryScene {
         match self {
             Self::Projects => "projects",
             Self::Conversation => "conversation",
+            Self::Approval => "approval",
             Self::Permissions => "permissions",
         }
     }
@@ -27,6 +29,7 @@ impl GalleryScene {
         match self {
             Self::Projects => "Home",
             Self::Conversation => "Conversation",
+            Self::Approval => "File approval",
             Self::Permissions => "Session permissions",
         }
     }
@@ -35,6 +38,7 @@ impl GalleryScene {
         match raw {
             "projects" => Some(Self::Projects),
             "conversation" => Some(Self::Conversation),
+            "approval" => Some(Self::Approval),
             "permissions" => Some(Self::Permissions),
             _ => None,
         }
@@ -87,12 +91,19 @@ mod gpui_gallery {
     use super::GalleryScene;
     use crate::{
         arcade::{self, Palette, Tone},
-        mobile::{button, column, scroll},
+        code_copy, file_change,
+        mobile::{Mobile, button, column, conversation_rows as rows, scroll},
     };
     use gpui::{App, FontWeight, IntoElement, ParentElement as _, Styled as _, div, px, rgb};
     use gpui_component::{ActiveTheme as _, Selectable as _, button::ButtonVariants as _};
     use ox_desk_core::cartridge::Cartridge;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    const COMMAND: &str = "cargo test --locked -p ox-mobile";
+
+    const OUTPUT: &str =
+        "test contrast_light ... FAILED\ntest result: FAILED. 341 passed; 1 failed";
+    const CHANGES: &str = "src/arcade.rs\n@@ -12,2 +12,2 @@\n-    muted: 0x8b8fa3,\n+    muted: 0x5b5f73,\n     fg: 0x1b1c26,";
 
     static LOGGED: AtomicBool = AtomicBool::new(false);
 
@@ -104,6 +115,7 @@ mod gpui_gallery {
         match scene {
             GalleryScene::Projects => render_projects(p, cx).into_any_element(),
             GalleryScene::Conversation => render_conversation(p, cx).into_any_element(),
+            GalleryScene::Approval => render_approval(p, cx).into_any_element(),
             GalleryScene::Permissions => render_permissions(p, cx).into_any_element(),
         }
     }
@@ -273,54 +285,44 @@ mod gpui_gallery {
                             .child(button("gal-find", "Find")),
                     ),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_shrink_0()
-                    .overflow_hidden()
-                    .rounded(px(arcade::CARD_RADIUS))
-                    .bg(rgb(p.panel))
-                    .border_1()
-                    .border_color(rgb(p.line))
-                    .child(div().w(px(3.)).flex_shrink_0().bg(rgb(p.accent)))
-                    .child(
-                        column()
-                            .flex_1()
-                            .min_w_0()
-                            .pl(px(9.))
-                            .pr(px(12.))
-                            .py(px(10.))
-                            .child(arcade::eyebrow(p, Tone::Accent, "YOU", cx))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(rgb(p.fg))
-                                    .child("Run the mobile test suite and verify dark + light contrast."),
-                            ),
-                    ),
-            )
+            .child(rows::prompt_card(
+                p,
+                "gallery",
+                "YOU",
+                "Run the mobile test suite and verify dark + light contrast.",
+                Some(
+                    code_copy::quiet_copy("gal-copy-prompt", p, "gal-prompt", "Copy", "message")
+                        .into_any_element(),
+                ),
+                None,
+                cx,
+            ))
             .child(
                 arcade::card(p)
                     .child(arcade::eyebrow(p, Tone::Success, "AGENT", cx))
                     .child(
                         div()
-                            .text_sm()
                             .text_color(rgb(p.fg))
                             .child("All 342 host tests pass. Ready to run the full iOS simulator check on the host."),
-                    ),
+                    )
+                    .child(rows::copy_footer(code_copy::quiet_copy(
+                        "gal-copy-reply",
+                        p,
+                        "gal-reply",
+                        "Copy",
+                        "message",
+                    ))),
             )
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .flex_shrink_0()
-                    .overflow_hidden()
                     .rounded(px(arcade::CARD_RADIUS))
                     .bg(rgb(p.panel))
                     .border_1()
                     .border_color(rgb(p.warning))
-                    .child(div().w(px(3.)).flex_shrink_0().bg(rgb(p.warning)))
+                    .child(arcade::stripe(p.warning))
                     .child(
                         column()
                             .flex_1()
@@ -342,13 +344,25 @@ mod gpui_gallery {
                             )
                             .child(
                                 arcade::mono_well(p, cx)
-                                    .child("cargo test --locked -p ox-mobile"),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .justify_end()
-                                    .child(button("gal-copy-cmd", "Copy command")),
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(arcade::eyebrow(p, Tone::Muted, "COMMAND", cx))
+                                            .child(code_copy::copy_pill(
+                                                "gal-copy-cmd",
+                                                p,
+                                                p.nav,
+                                                "gal-command".into(),
+                                                COMMAND.into(),
+                                                "command",
+                                                false,
+                                                cx,
+                                            )),
+                                    )
+                                    .child(COMMAND),
                             )
                             .child(arcade::primary_keycap(
                                 button("gal-allow", "Allow once"),
@@ -361,6 +375,79 @@ mod gpui_gallery {
                             ),
                     ),
             )
+    }
+
+    /// The rest of a conversation: a finished command, the changes an edit asks
+    /// to make, a question, and the way back to the newest row.
+    fn render_approval(p: Palette, cx: &App) -> impl IntoElement {
+        scroll("gallery-approval")
+            .child(
+                arcade::card(p)
+                    .child(
+                        div()
+                            .flex()
+                            .child(arcade::status_pill(p, Tone::Error, "EXIT 101", cx)),
+                    )
+                    .child(
+                        arcade::mono_well(p, cx)
+                            .child(arcade::eyebrow(p, Tone::Muted, "OUTPUT", cx))
+                            .child(rows::selectable("gal-output", OUTPUT)),
+                    ),
+            )
+            .child(
+                arcade::card(p)
+                    .border_color(rgb(p.warning))
+                    .child(div().flex().child(arcade::status_pill(
+                        p,
+                        Tone::Warning,
+                        "FILE CHANGE",
+                        cx,
+                    )))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(arcade::eyebrow(p, Tone::Muted, "CHANGES", cx))
+                            .child(code_copy::copy_pill(
+                                "gal-copy-changes",
+                                p,
+                                p.panel,
+                                "gal-changes".into(),
+                                CHANGES.into(),
+                                "changes",
+                                false,
+                                cx,
+                            )),
+                    )
+                    .child(Mobile::patch_block(
+                        "gal-changes".into(),
+                        file_change::page([CHANGES], 0, file_change::PAGE_LINES),
+                        cx,
+                    )),
+            )
+            .child(
+                arcade::card(p)
+                    .child(arcade::eyebrow(p, Tone::Warning, "WHICH CHECK FIRST?", cx))
+                    .child(rows::option_row(
+                        p,
+                        "gal-option-simulator",
+                        "Simulator check",
+                        "Runs the whole app. Takes longer.",
+                        true,
+                        false,
+                    ))
+                    .child(rows::option_row(
+                        p,
+                        "gal-option-unit",
+                        "Unit tests only",
+                        "Skips the screens.",
+                        false,
+                        false,
+                    )),
+            )
+            .child(div().flex().justify_end().child(rows::jump_pill(p, 2)))
     }
 
     fn render_permissions(p: Palette, cx: &App) -> impl IntoElement {
@@ -507,6 +594,7 @@ mod tests {
         for scene in [
             GalleryScene::Projects,
             GalleryScene::Conversation,
+            GalleryScene::Approval,
             GalleryScene::Permissions,
         ] {
             assert_eq!(GalleryScene::parse(scene.slug()), Some(scene));

@@ -1,4 +1,4 @@
-use super::{Mobile, Screen, Submission, WorkerForm, button, column, modes};
+use super::{Mobile, Screen, WorkerForm, button, column, modes};
 use crate::{
     arcade::{self, Palette, Tone},
     keyboard_on_tap, remote, worker_launch,
@@ -203,12 +203,14 @@ impl Mobile {
         };
         if self.worker_form.as_ref().is_some_and(|form| {
             form.binding == binding
-                && form.linked.is_some()
-                && matches!(
-                    form.submission,
-                    Some(Submission::PreparingLinked | Submission::Unknown)
-                )
+                && form
+                    .submission
+                    .as_ref()
+                    .is_some_and(|submission| submission.lists_worker(form.linked.is_some()))
         }) {
+            // A worker that already ended is listed only under History.
+            let counts = self.worker_counts();
+            self.worker_history = counts.total() > 0 && counts.active == 0;
             self.linked_workers_owner = Some(binding);
             self.navigate(Screen::LinkedWorkers, window, cx);
         }

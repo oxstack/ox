@@ -285,7 +285,7 @@ fn model_of(route: &Route) -> Option<String> {
 
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum Reply {
-    Started(String),
+    Started { scope: Scope, session: String },
     Refused(String),
     Unknown,
 }
@@ -301,12 +301,16 @@ pub(crate) fn reply(request: &str, event: &LinkEvent) -> Option<Reply> {
                     return Some(Reply::Refused(error.clone()));
                 }
                 let target = result.as_ref().and_then(|result| {
-                    if result["relation"] != "handoff" || result["session"].as_str()?.is_empty() {
+                    let session = result["session"].as_str().filter(|id| !id.is_empty())?;
+                    if result["relation"] != "handoff" {
                         return None;
                     }
-                    serde_json::from_value::<Scope>(result["scope"].clone()).ok()
+                    Some(Reply::Started {
+                        scope: serde_json::from_value(result["scope"].clone()).ok()?,
+                        session: session.to_owned(),
+                    })
                 });
-                Some(target.map_or(Reply::Unknown, |scope| Reply::Started(scope.route.label())))
+                Some(target.unwrap_or(Reply::Unknown))
             }
             Server::Error {
                 id: Some(id),
@@ -544,7 +548,7 @@ mod tests {
     fn a_handoff_matches_only_its_request_and_waits_past_the_ack() {
         let target = scope(Runtime::Claude, None);
         let result =
-            serde_json::json!({"relation": "handoff", "session": "child", "scope": target});
+            serde_json::json!({"relation": "handoff", "session": "child", "scope": &target});
         let frame = |id: &str| {
             LinkEvent::Host(Box::new(Server::WorkerReply {
                 id: id.into(),
@@ -562,7 +566,10 @@ mod tests {
         );
         assert_eq!(
             reply("this", &frame("this")),
-            Some(Reply::Started(target.route.label()))
+            Some(Reply::Started {
+                scope: target,
+                session: "child".into(),
+            })
         );
     }
 

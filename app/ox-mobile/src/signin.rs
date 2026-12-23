@@ -860,6 +860,19 @@ impl Mobile {
                 arcade::haptics::trigger(arcade::haptics::Haptic::Light);
                 open_stock_page(cx, &target);
             })));
+            // For signing in with a browser on another device.
+            let link = url.clone();
+            card = card.child(button("copy-sign-in-link", "Copy link").w_full().on_click(
+                cx.listener(move |app, _, _, cx| {
+                    copy_sign_in_text(
+                        app,
+                        &link,
+                        "Copied sign-in link.",
+                        "Could not copy the sign-in link.",
+                        cx,
+                    );
+                }),
+            ));
         }
         if asks_for_code && let Some(input) = &login.code {
             let value = input.read(cx).value();

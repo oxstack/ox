@@ -35,9 +35,23 @@ enum Submission {
         request: String,
         target: Option<worker_launch::Target>,
     },
-    Complete(&'static str),
+    Complete,
+    /// The host holds the worker until a person answers its request.
+    NeedsApproval,
     PreparingLinked,
     Unknown,
+}
+
+impl Submission {
+    /// Whether the Workers screen has, or will have, this worker. A local
+    /// request the host never confirmed may not exist at all.
+    fn lists_worker(&self, linked: bool) -> bool {
+        match self {
+            Self::Complete => true,
+            Self::PreparingLinked | Self::Unknown => linked,
+            Self::Waiting { .. } | Self::NeedsApproval => false,
+        }
+    }
 }
 
 pub(super) struct WorkerForm {
@@ -107,7 +121,11 @@ impl Mobile {
             form.binding != binding
                 || matches!(
                     form.submission,
-                    Some(Submission::Complete(_) | Submission::PreparingLinked)
+                    Some(
+                        Submission::Complete
+                            | Submission::NeedsApproval
+                            | Submission::PreparingLinked
+                    )
                 )
         }) {
             let task = cx.new(|cx| {
@@ -227,13 +245,9 @@ impl Mobile {
             return;
         };
         form.submission = match reply {
-            worker_launch::Reply::Accepted => Some(Submission::Complete(
-                "The host accepted the worker. Find it in Activity.",
-            )),
+            worker_launch::Reply::Accepted => Some(Submission::Complete),
             worker_launch::Reply::PreparingLinked => Some(Submission::PreparingLinked),
-            worker_launch::Reply::NeedsApproval => Some(Submission::Complete(
-                "The worker needs a person. Check the conversation and Activity for the request.",
-            )),
+            worker_launch::Reply::NeedsApproval => Some(Submission::NeedsApproval),
             worker_launch::Reply::Unknown => Some(Submission::Unknown),
             worker_launch::Reply::Refused(error) => {
                 if let Some(linked) = &mut form.linked {
@@ -383,7 +397,16 @@ impl Mobile {
                     "STARTING WORKER",
                     "Waiting for the host to confirm the worker.",
                 ),
-                Submission::Complete(message) => (Tone::Success, "WORKER READY", *message),
+                Submission::Complete => (
+                    Tone::Success,
+                    "WORKER STARTED",
+                    "The worker reports back to this conversation.",
+                ),
+                Submission::NeedsApproval => (
+                    Tone::Warning,
+                    "NEEDS YOU",
+                    "The worker waits for your answer before it starts.",
+                ),
                 Submission::PreparingLinked => (
                     Tone::Accent,
                     "PREPARING CHECKOUT",
@@ -402,24 +425,34 @@ impl Mobile {
             };
             return view
                 .child(arcade::banner(p, tone, title, message, cx))
-                .when(
-                    linked
-                        && matches!(
-                            submission,
-                            Submission::PreparingLinked | Submission::Unknown
-                        ),
-                    |view| {
-                        view.child(
-                            arcade::primary_keycap(
-                                button("check-worker-roster", "View Workers"),
-                                p,
-                            )
-                            .on_click(cx.listener(
-                                |app, _, window, cx| app.open_placement_workers(window, cx),
-                            )),
+                .when(submission.lists_worker(linked), |view| {
+                    view.child(
+                        arcade::primary_keycap(button("check-worker-roster", "View Workers"), p)
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                app.open_placement_workers(window, cx)
+                            })),
+                    )
+                })
+                .when(matches!(submission, Submission::NeedsApproval), |view| {
+                    view.child(
+                        arcade::primary_keycap(
+                            button("review-worker-request", "Review request"),
+                            p,
                         )
-                    },
-                )
+                        .on_click(cx.listener(|app, _, window, cx| {
+                            app.navigate(Screen::Conversation, window, cx)
+                        })),
+                    )
+                })
+                .when(matches!(submission, Submission::Complete), |view| {
+                    view.child(
+                        button("worker-back-to-conversation", "Back to conversation").on_click(
+                            cx.listener(|app, _, window, cx| {
+                                app.navigate(Screen::Conversation, window, cx)
+                            }),
+                        ),
+                    )
+                })
                 .when(matches!(submission, Submission::Unknown), |view| {
                     view.child(
                         button("new-worker-form", "Start a separate worker").on_click(cx.listener(

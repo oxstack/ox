@@ -72,6 +72,8 @@ Every button on Desktop and Mobile belongs to exactly one of five roles. Do not 
   - Desktop overlays use consistent `OVERLAY_RADIUS`, `line_strong` border, clickable dim scrim, and `Esc` dismiss.
   - Mobile inline sheets and drawers always render an explicit `≥ 44pt` `Close` control (never rely on iOS edge-swipe alone, which Android lacks).
   - Approval sheets pin primary `Allow` / `Deny` decisions in a fixed footer outside the scrollable command/detail well so `Deny` never clips below the fold.
+  - On a phone, an approval shows the command or the changed lines it asks about, and a question shows every option with its description. In a short window the decisions share a row or sit beside the detail.
+- **Phone conversation.** Every prompt, reply, plan and command output has its own Copy. Long output opens at its end and shows earlier lines on request. Opening a row keeps the rows above it in place, and **Latest** returns to the newest message. Only a failed step uses the error color.
 
 - **File preview recovery.** A blocked file preview on desktop or phone identifies the host that owns the file. When that host’s workspace preview setting is the reason, offer an inline action to enable it and reopen the same link. Keep Copy path and Close available, show a save failure in the sheet, and let the user change the setting later for that host under Host & Fleet. Preserve the original thread, host, and line when retrying. Protected files and unsupported file types have their own explanations.
 

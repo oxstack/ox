@@ -198,6 +198,16 @@ impl TabIcon {
     }
 }
 
+/// 5x5 pixel arrow for rows that expand: right when closed, down when open.
+#[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
+pub(crate) const fn disclosure_pixels(open: bool) -> [u8; 5] {
+    if open {
+        [0b00000, 0b11111, 0b01110, 0b00100, 0b00000]
+    } else {
+        [0b01000, 0b01100, 0b01110, 0b01100, 0b01000]
+    }
+}
+
 /// 11x10 pixel keyboard glyph for show/hide keyboard key caps. The hide
 /// variant adds a down chevron under the keys, as the system symbol does.
 #[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
@@ -299,7 +309,7 @@ mod gpui_impl {
     use gpui::{
         App, Bounds, Div, ElementId, FontWeight, Global, InteractiveElement as _, IntoElement,
         ParentElement as _, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
-        canvas, div, fill, point, px, rgb, size,
+        canvas, div, fill, point, prelude::FluentBuilder as _, px, rgb, size,
     };
     use gpui_component::{
         ActiveTheme as _, Theme, ThemeMode,
@@ -354,8 +364,12 @@ mod gpui_impl {
         let primary_hover = mix(palette.accent, palette.fg, 14);
         let primary_active = palette.accent_dim;
         let selection = mix(palette.bg, palette.accent, 38);
+        // The component library's own default names a desktop font, which both
+        // phones replace with their proportional system face.
+        let mono = crate::terminal_grid_view::mono_family(cx);
 
         Theme::update(cx, |theme| {
+            theme.mono_font_family = mono.into();
             theme.font_size = px(font_size);
             theme.mono_font_size = px((font_size - 1.).max(12.));
             theme.radius = px(CONTROL_RADIUS);
@@ -503,6 +517,21 @@ mod gpui_impl {
             c.blue = rgb(palette.accent).into();
         });
         cx.set_global(palette);
+    }
+
+    /// Android 12 and later ship Roboto as one variable file, which the text
+    /// system can only draw at its regular weight. Static faces of the same
+    /// family give headings and labels their real weight.
+    #[cfg(target_os = "android")]
+    pub(crate) fn install_bold_faces(cx: &App) {
+        use std::borrow::Cow;
+        let faces = vec![
+            Cow::Borrowed(include_bytes!("../../common/assets/Roboto-Medium.ttf").as_slice()),
+            Cow::Borrowed(include_bytes!("../../common/assets/Roboto-Bold.ttf").as_slice()),
+        ];
+        if let Err(error) = cx.text_system().add_fonts(faces) {
+            log::warn!("Could not load the bold Roboto faces: {error:#}");
+        }
     }
 
     /// Update only the base font size while preserving the OX Arcade palette
@@ -803,6 +832,66 @@ mod gpui_impl {
         .flex_shrink_0()
     }
 
+    /// Pixel disclosure arrow (10x10pt on a 2pt grid) for rows that expand.
+    /// Android's fonts lack the small triangles, and iOS draws them tiny.
+    pub(crate) fn disclosure(ink: u32, open: bool) -> impl IntoElement {
+        let rows = disclosure_pixels(open);
+        canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                for (y, line) in rows.iter().enumerate() {
+                    for x in 0..5 {
+                        if line & (1 << (4 - x)) != 0 {
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    bounds.origin + point(px((x * 2) as f32), px((y * 2) as f32)),
+                                    size(px(2.), px(2.)),
+                                ),
+                                rgb(ink),
+                            ));
+                        }
+                    }
+                }
+            },
+        )
+        .w(px(10.))
+        .h(px(10.))
+        .flex_shrink_0()
+    }
+
+    /// The mark beside a choice: a round mark picks one, a square mark toggles.
+    pub(crate) fn choice_mark(p: Palette, selected: bool, multi: bool) -> Div {
+        let radius = if multi { 3. } else { 9. };
+        div()
+            .size(px(18.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(radius))
+            .border_2()
+            .border_color(rgb(if selected { p.accent } else { p.muted }))
+            .when(selected, |mark| {
+                mark.child(
+                    div()
+                        .size(px(8.))
+                        .rounded(px(if multi { 1. } else { 4. }))
+                        .bg(rgb(p.accent)),
+                )
+            })
+    }
+
+    /// The 3pt semantic bar on a card's left edge. It stops short of the
+    /// rounded corners, because GPUI clips children to a rectangle.
+    pub(crate) fn stripe(color: u32) -> Div {
+        div()
+            .w(px(3.))
+            .my(px(CARD_RADIUS))
+            .flex_shrink_0()
+            .rounded(px(1.5))
+            .bg(rgb(color))
+    }
+
     /// Arcade section header: short accent dash, uppercase monospaced label, and hairline rule.
     #[allow(dead_code)]
     pub(crate) fn section_rule(p: Palette, title: impl Into<SharedString>, cx: &App) -> Div {
@@ -888,7 +977,7 @@ mod gpui_impl {
             .bg(rgb(p.panel))
             .border_1()
             .border_color(rgb(p.line))
-            .child(div().w(px(3.)).flex_shrink_0().bg(rgb(stripe)))
+            .child(self::stripe(stripe))
             .child(
                 div()
                     .flex()
@@ -1147,17 +1236,39 @@ mod gpui_impl {
     }
 }
 
+#[cfg(target_os = "android")]
+pub(crate) use gpui_impl::install_bold_faces;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 #[allow(unused_imports)]
 pub(crate) use gpui_impl::{
-    apply_font_size, apply_theme, banner, banner_dismiss, card, cartridge, error_banner_dismiss,
-    eyebrow, flame, key_glyph, keyboard_glyph, marquee, mono_well, ox, primary_keycap,
-    refresh_motion, section_rule, selectable_card, status_pill, tab_icon, tappable_card,
+    apply_font_size, apply_theme, banner, banner_dismiss, card, cartridge, choice_mark, disclosure,
+    error_banner_dismiss, eyebrow, flame, key_glyph, keyboard_glyph, marquee, mono_well, ox,
+    primary_keycap, refresh_motion, section_rule, selectable_card, status_pill, stripe, tab_icon,
+    tappable_card,
 };
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disclosure_points_right_when_closed_and_down_when_open() {
+        let closed = disclosure_pixels(false);
+        let open = disclosure_pixels(true);
+        assert!(closed.iter().chain(&open).all(|row| *row < 1 << 5));
+        // Closed is widest on its middle row, open on its first inked row.
+        assert!(
+            closed
+                .iter()
+                .all(|row| row.count_ones() <= closed[2].count_ones())
+        );
+        assert_eq!(open[1], 0b11111);
+        assert!(
+            open[1..]
+                .windows(2)
+                .all(|pair| pair[1].count_ones() <= pair[0].count_ones())
+        );
+    }
 
     #[test]
     fn keyboard_glyph_fits_its_grid_and_hide_adds_the_chevron() {

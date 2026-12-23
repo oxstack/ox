@@ -260,6 +260,54 @@ mod gpui_impl {
         })
     }
 
+    /// Copy without a pill, for the end of a message or beside its label. The
+    /// caller adds the tap, so the text is read only when someone copies.
+    pub(crate) fn quiet_copy(
+        id: impl Into<gpui::ElementId>,
+        palette: Palette,
+        copy_key: &str,
+        label: &'static str,
+        target_name: &'static str,
+    ) -> Button {
+        let (icon, label, spoken, color) = match state(copy_key) {
+            CopyState::Idle => (
+                IconName::Copy,
+                label,
+                format!("Copy {target_name}"),
+                palette.muted,
+            ),
+            CopyState::Copied => (
+                IconName::Check,
+                "Copied",
+                format!("Copied {target_name}"),
+                palette.success,
+            ),
+            CopyState::Failed => (
+                IconName::Copy,
+                "Copy failed",
+                format!("Could not copy {target_name}"),
+                palette.error,
+            ),
+        };
+        Button::new(id)
+            .ghost()
+            .compact()
+            .min_h(px(arcade::TOUCH_TARGET))
+            .min_w(px(arcade::TOUCH_TARGET))
+            .px(px(8.))
+            .accessibility_label(spoken)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .text_xs()
+                    .text_color(rgb(color))
+                    .child(Icon::new(icon).size(px(13.)).text_color(rgb(color)))
+                    .child(label),
+            )
+    }
+
     /// The pill and touch target of [`copy_pill`] for another action on the
     /// same card. `group` must be unique among the pills on screen.
     #[allow(clippy::too_many_arguments)]
@@ -328,7 +376,7 @@ mod gpui_impl {
 }
 
 #[cfg(any(target_os = "ios", target_os = "android"))]
-pub(crate) use gpui_impl::{action_pill, copy_pill, copy_text, state};
+pub(crate) use gpui_impl::{action_pill, copy_pill, copy_text, quiet_copy, state};
 
 #[cfg(test)]
 mod tests {

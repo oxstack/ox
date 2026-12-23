@@ -160,7 +160,9 @@ impl Mobile {
         );
         let content_key = format!("mobile-file-content:{}:{}", self.origin, preview.generation);
         let content_copy_state = code_copy::state(&content_key);
+        let partial = matches!(&preview.state, LoadState::Loaded(file) if file.truncated);
         let content_label = match content_copy_state {
+            CopyState::Idle if partial => "Copy loaded part",
             CopyState::Idle => "Copy contents",
             CopyState::Copied => "Copied ✓",
             CopyState::Failed => "Copy failed",
@@ -490,13 +492,14 @@ impl Mobile {
                                     .child(format!("{line_no:>4}")),
                             );
                         }
-                        line_row = line_row.child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_color(rgb(p.fg))
-                                .child(bounded_line(line)),
-                        );
+                        line_row =
+                            line_row.child(div().flex_1().min_w_0().text_color(rgb(p.fg)).child(
+                                super::selectable_line::selectable_line(
+                                    format!("file-line-{}-{line_no}", preview.generation),
+                                    bounded_line(line),
+                                    line_no as u64,
+                                ),
+                            ));
                         well = well.child(line_row);
                     }
                 }

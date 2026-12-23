@@ -51,6 +51,9 @@ struct Open {
     problem: Option<String>,
 }
 
+/// How long a confirmation such as "Renamed" stays before it clears itself.
+pub(super) const CONFIRMATION_FOR: std::time::Duration = std::time::Duration::from_secs(4);
+
 /// Sheet state that outlives one frame, kept apart from the conversation.
 #[derive(Default)]
 pub(crate) struct SessionActions {
@@ -60,6 +63,8 @@ pub(crate) struct SessionActions {
     /// later is the host's answer; one that was already showing is not.
     pending_notice: Option<String>,
     feedback: Option<String>,
+    /// Counts feedback lines, so a timer clears only the line it was set for.
+    feedback_stamp: u64,
     _rename_draft: Option<Subscription>,
 }
 
@@ -150,6 +155,17 @@ impl SessionActions {
     pub(crate) fn clear_feedback(&mut self) {
         self.feedback = None;
     }
+    fn say(&mut self, text: String) -> u64 {
+        self.feedback = Some(text);
+        self.feedback_stamp += 1;
+        self.feedback_stamp
+    }
+    /// Clear a confirmation that has been on screen long enough to read.
+    pub(crate) fn fade_feedback(&mut self, stamp: u64) {
+        if self.feedback_stamp == stamp {
+            self.feedback = None;
+        }
+    }
     /// Leaving a screen closes the sheet and drops the last confirmation.
     pub(crate) fn navigate(&mut self) {
         self.close();
@@ -163,14 +179,17 @@ impl SessionActions {
         matches!(self.pending, Some(Pending::Archive { .. }))
     }
     /// The open thread left the catalog; say whether this phone asked for it.
-    pub(crate) fn archived(&mut self, requested: bool) {
+    /// Returns a stamp for [`Self::fade_feedback`] when it did. An archive from
+    /// elsewhere explains why the screen changed, so it stays until dismissed.
+    pub(crate) fn archived(&mut self, requested: bool) -> Option<u64> {
         self.pending = None;
         self.pending_notice = None;
-        self.feedback = Some(if requested {
-            "Archived this session. Its transcript stays on the host.".into()
+        if requested {
+            Some(self.say("Archived this session. Its transcript stays on the host.".into()))
         } else {
-            "This session was archived.".into()
-        });
+            self.say("This session was archived.".into());
+            None
+        }
     }
     pub(crate) fn close(&mut self) {
         self.open = None;
@@ -233,10 +252,9 @@ impl SessionActions {
     }
     /// Read what the host published back and turn it into one inline line.
     /// The host stays authoritative; this only confirms what it changed.
-    pub(crate) fn reconcile(&mut self, store: &Store) {
-        if self.pending.is_none() {
-            return;
-        }
+    /// Returns the stamp of a new confirmation, for [`Self::fade_feedback`].
+    pub(crate) fn reconcile(&mut self, store: &Store) -> Option<u64> {
+        self.pending.as_ref()?;
         let confirmed = match &self.pending {
             Some(Pending::Rename { thread, name })
                 if store
@@ -261,8 +279,9 @@ impl SessionActions {
         if let Some(feedback) = confirmed {
             self.pending = None;
             self.pending_notice = None;
-            self.feedback = Some(feedback);
-        } else if store.state() != &Connection::Ready {
+            return Some(self.say(feedback));
+        }
+        if store.state() != &Connection::Ready {
             // A closed or reconnecting route ends the wait; the sheet already
             // says to reconnect, and the next look may try again.
             self.pending = None;
@@ -278,6 +297,7 @@ impl SessionActions {
             self.pending = None;
             self.pending_notice = None;
         }
+        None
     }
 }
 
@@ -317,10 +337,8 @@ impl Mobile {
             };
             button("tools-session-copy-link", label)
                 .w_full()
-                .on_click(cx.listener(move |app, _, _, cx| {
+                .on_click(cx.listener(move |_, _, _, cx| {
                     code_copy::copy_text(copy_key.clone(), &url, cx);
-                    app.session_actions.feedback = Some("Copied session link.".into());
-                    cx.notify();
                 }))
         });
         Some(
@@ -530,10 +548,8 @@ impl Mobile {
                         };
                         button("session-copy-link", label)
                             .w_full()
-                            .on_click(cx.listener(move |app, _, _, cx| {
+                            .on_click(cx.listener(move |_, _, _, cx| {
                                 code_copy::copy_text(copy_key.clone(), &url, cx);
-                                app.session_actions.feedback = Some("Copied session link.".into());
-                                cx.notify();
                             }))
                     });
                 card = card
@@ -881,5 +897,27 @@ mod tests {
         sheet.close();
         assert!(sheet.thread().is_none());
         assert!(!sheet.has_pending());
+    }
+
+    #[test]
+    fn a_confirmation_fades_without_taking_a_newer_line_with_it() {
+        let mut sheet = SessionActions::default();
+        let renamed = sheet.say("Renamed".into());
+        sheet.archived(false);
+        sheet.fade_feedback(renamed);
+        assert_eq!(sheet.feedback(), Some("This session was archived."));
+        let forked = sheet.say("Forked".into());
+        sheet.fade_feedback(forked);
+        assert_eq!(sheet.feedback(), None);
+    }
+
+    #[test]
+    fn a_requested_archive_fades_and_one_from_elsewhere_stays() {
+        let mut sheet = SessionActions::default();
+        let stamp = sheet.archived(true).expect("a requested archive fades");
+        sheet.fade_feedback(stamp);
+        assert_eq!(sheet.feedback(), None);
+        assert_eq!(sheet.archived(false), None);
+        assert_eq!(sheet.feedback(), Some("This session was archived."));
     }
 }
