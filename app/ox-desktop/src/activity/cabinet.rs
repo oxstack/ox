@@ -418,7 +418,7 @@ impl Render for PocketCabinet {
                     | PauseReason::Manual
                     | PauseReason::Background => p.accent,
                 };
-                let mut actions = row().gap(px(SPACE_XS));
+                let mut actions = row().gap(px(SPACE_XS)).flex_shrink_0().ml_auto();
                 match reason {
                     PauseReason::Ready => {
                         actions = actions.child(button(
@@ -493,6 +493,8 @@ impl Render for PocketCabinet {
                     }
                 }
                 row()
+                    // Two buttons go below a long reason instead of out of the card.
+                    .flex_wrap()
                     .w_full()
                     .justify_between()
                     .items_center()
