@@ -1007,9 +1007,9 @@ pub(super) fn detail(
         .text_size(p.text(Step::Ui))
         .line_height(line_height);
     // The first match is the one Find scrolled the box to.
-    let reveal = |text: &selectable::SelectableLines, marks: &[(Range<usize>, HighlightStyle)]| {
+    let reveal = |text: Option<TextLayout>, marks: &[(Range<usize>, HighlightStyle)]| {
         let (found, _) = marks.first()?;
-        Some(shown.found?.reveal(text.layout()?, found.clone()))
+        Some(shown.found?.reveal(text?, found.clone()))
     };
     let title = if grouped {
         format!(
@@ -1098,7 +1098,7 @@ pub(super) fn detail(
                 order,
                 highlights,
             );
-            let reveal = reveal(&text, &marks);
+            let reveal = reveal(text.layout(), &marks);
             output_box
                 .whitespace_nowrap()
                 .flex()
@@ -1121,7 +1121,7 @@ pub(super) fn detail(
                         order,
                         marks.clone(),
                     );
-                    let reveal = reveal(&text, &marks);
+                    let reveal = reveal(text.layout(), &marks);
                     output
                         .whitespace_nowrap()
                         .flex()
@@ -1130,12 +1130,17 @@ pub(super) fn detail(
                 })
                 .when(is_diff, |output| {
                     let mut lines = selectable::Lines::new(("tool-diff-text", index), order);
+                    let mut first = None;
                     let rows = detail.line_ranges.iter().map(|range| {
                         let line = &detail.text[range.clone()];
-                        let text = lines.line(line.to_owned()).with_highlights(marks(line));
-                        diff_line_row(line, text, p, add_bg, del_bg)
+                        let marks = marks(line);
+                        let text = lines.line(line.to_owned());
+                        if first.is_none() {
+                            first = reveal(Some(text.layout().clone()), &marks);
+                        }
+                        diff_line_row(line, text.with_highlights(marks), p, add_bg, del_bg)
                     });
-                    let rows = div().flex().flex_col().children(rows);
+                    let rows = div().flex().flex_col().children(rows).children(first);
                     output.child(lines.around(rows))
                 })
                 .into_any_element()

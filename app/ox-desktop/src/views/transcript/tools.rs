@@ -29,8 +29,9 @@ use std::{
 #[derive(Clone, Default)]
 pub(super) struct OutputScroll {
     pub(super) handle: ScrollHandle,
-    /// Where the match is along its line is only known once the text has been laid out.
-    sideways: Rc<Cell<bool>>,
+    /// Where the match really is, below lines that wrap or along its own, is only known once
+    /// the text has been laid out.
+    pending: Rc<Cell<bool>>,
 }
 
 impl OutputScroll {
@@ -40,16 +41,16 @@ impl OutputScroll {
         scroll.set_offset(point(px(0.), -height * above as f32));
         Self {
             handle: scroll,
-            sideways: Rc::new(Cell::new(true)),
+            pending: Rc::new(Cell::new(true)),
         }
     }
 
-    /// Placed after the text: scrolls its box sideways, once, to `found`.
+    /// Placed after the text: scrolls its box, once, to `found` within `text`.
     pub(super) fn reveal(&self, text: TextLayout, found: Range<usize>) -> impl IntoElement + use<> {
-        let Self { handle, sideways } = self.clone();
+        let Self { handle, pending } = self.clone();
         canvas(
             move |_, window, _| {
-                if !sideways.take() {
+                if !pending.take() {
                     return;
                 }
                 let (Some(start), Some(end)) = (
@@ -59,9 +60,12 @@ impl OutputScroll {
                     return;
                 };
                 let left = text.bounds().left();
-                let x = sideways_offset(start.x - left, end.x - left, handle.bounds().size.width);
-                if x != handle.offset().x {
-                    handle.set_offset(point(x, handle.offset().y));
+                let (view, now, most) = (handle.bounds(), handle.offset(), handle.max_offset());
+                let x = sideways_offset(start.x - left, end.x - left, view.size.width);
+                let y = downward_offset(now.y, start.y - view.top(), text.line_height());
+                let offset = point(x.max(-most.x), y.max(-most.y));
+                if offset != now {
+                    handle.set_offset(offset);
                     // This frame already placed the text.
                     window.on_next_frame(|window, _| window.refresh());
                 }
@@ -79,6 +83,18 @@ fn sideways_offset(left: Pixels, right: Pixels, width: Pixels) -> Pixels {
         px(0.)
     } else {
         (width / 3. - left).min(px(0.))
+    }
+}
+
+/// Where to scroll a box now at `offset` so that a match `top` below its upper edge has only
+/// some lines above it: nowhere when it already does. The conversation can cut off the lower
+/// part of the box, so a match further down in it may be out of sight.
+fn downward_offset(offset: Pixels, top: Pixels, line: Pixels) -> Pixels {
+    let above = line * CONTEXT_LINES as f32;
+    if top >= px(0.) && top <= above + line {
+        offset
+    } else {
+        (offset - top + above).min(px(0.))
     }
 }
 
@@ -595,7 +611,9 @@ pub(super) fn find_bar(
 
 #[cfg(test)]
 mod tests {
-    use super::{code_blocks, message_text, nearest, occurrences, sideways_offset};
+    use super::{
+        code_blocks, downward_offset, message_text, nearest, occurrences, sideways_offset,
+    };
     use gpui::px;
     use ox_desk_core::transcript::item::Content;
 
@@ -608,6 +626,17 @@ mod tests {
         assert_eq!(offset(270., 320.), px(-170.));
         assert_eq!(offset(1000., 2000.), px(-900.));
         assert_eq!(offset(0., 2000.), px(0.));
+    }
+
+    #[test]
+    fn a_match_below_wrapped_lines_is_scrolled_into_the_box() {
+        let offset = |now, top| downward_offset(px(now), px(top), px(20.));
+        // Two lines and the padding of the box are above it.
+        assert_eq!(offset(-60., 48.), px(-60.));
+        // The lines above it wrapped, so it is further down than their count says.
+        assert_eq!(offset(-60., 400.), px(-420.));
+        assert_eq!(offset(0., 100.), px(-60.));
+        assert_eq!(offset(-60., -40.), px(0.));
     }
 
     #[test]
