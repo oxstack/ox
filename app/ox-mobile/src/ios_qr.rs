@@ -49,7 +49,7 @@ unsafe extern "C" fn receive(result: i32, payload: *const u8, len: usize) {
         2 => Event::Denied,
         3 => Event::Unavailable,
         _ => Event::Failed(text.unwrap_or_else(|| {
-            "The pairing camera cannot open right now. Paste the pairing link instead.".into()
+            "The pairing camera cannot open right now. Paste the invitation link instead.".into()
         })),
     };
     EVENTS.with_borrow(|slot| {

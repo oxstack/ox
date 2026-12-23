@@ -734,14 +734,15 @@ mod tests {
 
     #[test]
     fn a_sideways_phone_and_a_tablet_show_the_whole_board() {
-        // iPhone 390 by 844 on its side, under the header and inside the insets.
-        let phone = board_layout(718., 290.);
+        // iPhone 390 by 844 on its side, under the header and in the readable column.
+        let column = crate::layout::READABLE_WIDTH - 24.;
+        let phone = board_layout(column, 290.);
         assert!(phone.beside);
         assert!(phone.cell >= 9., "{phone:?}");
         assert!(BOARD_H as f32 * phone.cell + CARD_EDGES <= 290.);
-        assert!(BOARD_W as f32 * phone.cell + CARD_EDGES + SIDE_GAP + SIDE_COLUMN <= 718.);
+        assert!(BOARD_W as f32 * phone.cell + CARD_EDGES + SIDE_GAP + SIDE_COLUMN <= column);
         // iPad 1180 by 820: bigger than on a phone, with every row still on screen.
-        let tablet = board_layout(1148., 700.);
+        let tablet = board_layout(column, 700.);
         assert!(!tablet.beside);
         assert_eq!(tablet.cell, 14.);
         assert!(BOARD_H as f32 * tablet.cell + STACKED_ROWS <= 700.);

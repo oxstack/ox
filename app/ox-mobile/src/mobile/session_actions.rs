@@ -11,8 +11,8 @@ use crate::{
 };
 use gpui::{
     AnyElement, AppContext as _, ClickEvent, Context, ElementId, Entity, Focusable as _,
-    IntoElement, ParentElement as _, Styled as _, Subscription, Window, div,
-    prelude::FluentBuilder as _, px, rgb,
+    InteractiveElement as _, IntoElement, ParentElement as _, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Window, div, prelude::FluentBuilder as _, px, rgb,
 };
 use gpui_component::{
     Disableable as _,
@@ -484,30 +484,37 @@ impl Mobile {
         let step = self.session_actions.step().unwrap_or(Step::Menu);
         let waiting = self.session_actions.has_pending();
         let p = Palette::get(cx);
-        let mut card = arcade::card(p).border_color(rgb(p.line_strong)).child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .min_w_0()
-                .child(div().flex_1().min_w_0().child(arcade::section_rule(
-                    p,
-                    match step {
-                        Step::Menu => "SESSION",
-                        Step::Rename => "RENAME SESSION",
-                    },
-                    cx,
-                )))
-                .child(
-                    button("session-actions-close", "Close")
-                        .min_h(px(CLOSE_HEIGHT))
-                        .on_click(cx.listener(|app, _, _, cx| {
-                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                            app.session_actions.close();
-                            cx.notify();
-                        })),
-                ),
-        );
+        // The sheet scrolls where the keyboard or landscape leaves it too little.
+        let mut card = arcade::card(p)
+            .id("session-actions-sheet")
+            .flex_shrink_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .border_color(rgb(p.line_strong))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .child(div().flex_1().min_w_0().child(arcade::section_rule(
+                        p,
+                        match step {
+                            Step::Menu => "SESSION",
+                            Step::Rename => "RENAME SESSION",
+                        },
+                        cx,
+                    )))
+                    .child(
+                        button("session-actions-close", "Close")
+                            .min_h(px(CLOSE_HEIGHT))
+                            .on_click(cx.listener(|app, _, _, cx| {
+                                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                app.session_actions.close();
+                                cx.notify();
+                            })),
+                    ),
+            );
         match step {
             Step::Menu => {
                 let copy_link = self
@@ -615,7 +622,7 @@ impl Mobile {
                     let ready = availability.rename.enabled && !waiting;
                     card = card
                         .child(keyboard_on_tap(
-                            Input::new(&input),
+                            Input::new(&input).min_h(px(arcade::TOUCH_TARGET)),
                             input.read(cx).focus_handle(cx),
                         ))
                         .child(

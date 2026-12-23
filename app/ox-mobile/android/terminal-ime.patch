@@ -6,7 +6,12 @@
 @@ -21,0 +24,2 @@
 +    private ScaleGestureDetector terminalPinch;
 +    private boolean terminalPinching;
-@@ -34,0 +39,33 @@
+@@ -34,0 +39,38 @@
++    // Android 13 and newer calls the callback OxBack registers instead.
++    @Override public void onBackPressed() {
++        if (!oxBack()) super.onBackPressed();
++    }
++
 +    @Override public boolean dispatchTouchEvent(MotionEvent event) {
 +        if (terminalPinch == null) {
 +            terminalPinch = new ScaleGestureDetector(this,
@@ -40,16 +45,17 @@
 +        return super.dispatchTouchEvent(event);
 +    }
 +
-@@ -131 +168,3 @@
+@@ -131 +173,3 @@
 -            if (code == KeyEvent.KEYCODE_BACK && event.getAction() == KeyEvent.ACTION_UP) {
 +            // Let Android dismiss the terminal IME without synthesizing Escape.
 +            if (code == KeyEvent.KEYCODE_BACK && event.getAction() == KeyEvent.ACTION_UP
 +                    && !oxTerminalFocused()) {
-@@ -139,0 +179,4 @@
+@@ -139,0 +184,4 @@
 +            if (oxTerminalFocused()) {
 +                info.inputType = (info.inputType & ~InputType.TYPE_TEXT_FLAG_AUTO_CORRECT)
 +                        | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
 +            }
-@@ -228,0 +272,2 @@
+@@ -228,0 +277,3 @@
 +    private static native boolean oxTerminalFocused();
++    private static native boolean oxBack();
 +    private static native boolean oxTerminalPinch(float x, float y, float delta);
