@@ -510,7 +510,15 @@ fn open_pair() -> io::Result<(File, File)> {
             ))?;
             syscall(libc::open(path.as_ptr(), flags))?
         };
-        Ok((master, File::from_raw_fd(slave)))
+        let slave = File::from_raw_fd(slave);
+        // A program that reads whole lines leaves Backspace to the kernel,
+        // which otherwise removes one byte of a letter such as `å`.
+        let mut mode = std::mem::MaybeUninit::<libc::termios>::uninit();
+        syscall(libc::tcgetattr(slave.as_raw_fd(), mode.as_mut_ptr()))?;
+        let mut mode = mode.assume_init();
+        mode.c_iflag |= libc::IUTF8;
+        syscall(libc::tcsetattr(slave.as_raw_fd(), libc::TCSANOW, &mode))?;
+        Ok((master, slave))
     }
 }
 

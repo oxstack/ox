@@ -829,3 +829,18 @@ fn fast_exiting_command_preserves_burst_output_over_64kib() {
         "trailing sentinel was truncated: {text:?}"
     );
 }
+
+#[test]
+fn backspace_removes_a_whole_letter_in_a_program_that_reads_lines() {
+    let temp = tempfile::tempdir().unwrap();
+    let (tty, screen, events) = command(temp.path(), "printf ready; cat > received", &[]);
+    wait(&screen, &events, |s| output(s).contains("ready"));
+    for key in ["blå", "\x7f", "åbær", "\r", "\x04"] {
+        assert!(tty.send(key.as_bytes().to_vec()));
+    }
+    wait(&screen, &events, |s| s.outcome.is_some());
+    assert_eq!(
+        std::fs::read(temp.path().join("received")).unwrap(),
+        "blåbær\n".as_bytes()
+    );
+}
