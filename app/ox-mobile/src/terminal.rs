@@ -1208,24 +1208,16 @@ impl Terminal {
     }
 
     fn send_paste(&mut self, text: &str, from: PasteFrom) -> bool {
-        if !self.type_input(|operator| operator.paste(text)) {
-            return false;
+        // Enter follows a draft as its own key, and a held Control or Alt still
+        // waits for the next key the user presses.
+        let sent = self.type_input(|operator| match from {
+            PasteFrom::Draft { enter: true } => operator.paste_and_enter(text),
+            _ => operator.paste(text),
+        });
+        if sent && matches!(from, PasteFrom::Review) {
+            self.copied_command = None;
         }
-        match from {
-            PasteFrom::Elsewhere | PasteFrom::Draft { enter: false } => {}
-            PasteFrom::Review => self.copied_command = None,
-            PasteFrom::Draft { enter: true } => {
-                // Enter follows the text as its own key, and a held Control or
-                // Alt still waits for the next key the user presses.
-                self.type_input(|operator| {
-                    operator.key(TerminalKey {
-                        name: "enter".into(),
-                        ..Default::default()
-                    })
-                });
-            }
-        }
-        true
+        sent
     }
 
     /// Send the compose line: paste its text and, unless the user wants to go
