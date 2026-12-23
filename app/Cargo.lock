@@ -5849,7 +5849,6 @@ name = "ox-desk-core"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
- "iana-time-zone",
  "libc",
  "ox-memory",
  "regex",
@@ -5885,6 +5884,7 @@ dependencies = [
  "gpui-kit-assets",
  "gpui-pre",
  "gpui-pre-platform",
+ "iana-time-zone",
  "image",
  "libc",
  "markdown",
@@ -6027,6 +6027,7 @@ dependencies = [
  "gpui-kit-assets",
  "gpui-mobile",
  "gpui-pre",
+ "iana-time-zone",
  "iroh",
  "jni 0.22.4",
  "libc",

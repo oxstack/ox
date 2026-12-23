@@ -85,7 +85,7 @@ impl Draft {
         let mut weekdays = [false; 7];
         let mut date = "";
         let mut clock = (9, 0);
-        let timezone = editor_timezone(base.schedule.as_ref());
+        let timezone = editor_timezone(base.schedule.as_ref(), iana_time_zone::get_timezone().ok());
         let mut skip_missed = false;
         let frequency = match &base.schedule {
             None => Frequency::Manual,

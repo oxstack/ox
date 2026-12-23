@@ -10395,12 +10395,16 @@ impl Mobile {
 
     fn settings_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::get(cx);
+        let connected = self.client.is_some();
+        // Notifications are set up per paired host, so they need one open.
         #[cfg(all(target_os = "android", feature = "android-fcm"))]
-        let android_alert_controls = Some(self.android_alerts_controls(cx).into_any_element());
+        let android_alert_controls =
+            connected.then(|| self.android_alerts_controls(cx).into_any_element());
         #[cfg(not(all(target_os = "android", feature = "android-fcm")))]
         let android_alert_controls: Option<AnyElement> = None;
         #[cfg(target_os = "ios")]
-        let notification_controls = Some(self.notification_controls(cx).into_any_element());
+        let notification_controls =
+            connected.then(|| self.notification_controls(cx).into_any_element());
         #[cfg(not(target_os = "ios"))]
         let notification_controls: Option<AnyElement> = None;
         let terminal_pairing = self
@@ -10415,7 +10419,6 @@ impl Mobile {
             .unwrap_or(self.origin.as_str())
             .to_owned();
         let busy = self.busy;
-        let connected = self.client.is_some();
         let running_count = self.running.process_count();
         let facts = &self.settings_ui.facts;
         let reading_facts = self.status.is_some();

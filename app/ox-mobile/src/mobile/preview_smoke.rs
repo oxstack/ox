@@ -46,6 +46,9 @@ pub(super) fn tap_when_ready(control: impl IntoElement, stage: Stage, enabled: b
             let position = bounds.center();
             if !window.is_window_active()
                 || !window.fully_visible_bounds().contains(&position)
+                // Scrolled content also has bounds behind the bar below it,
+                // where a touch reaches the bar.
+                || !window.content_mask().bounds.contains(&position)
                 || TAP.get() != Some(stage)
             {
                 return;
@@ -179,8 +182,9 @@ impl Mobile {
                 executor.timer(Duration::from_millis(100)).await;
                 let disabled = app.update_in(cx, |app, _, cx| {
                     // The switch is below the first screenful. Bring it into
-                    // view; it is tapped once a frame shows it.
-                    if TAP.get().is_some() {
+                    // view; it is tapped once a frame shows it. It cannot be
+                    // tapped while its state loads, so do not scroll past it.
+                    if TAP.get().is_some() && !app.preview_access.busy() {
                         app.scroll_settings_by(60., cx);
                     }
                     TAP.get().is_none() && !app.preview_access.busy() && app.preview_access.status.is_some_and(|state| !state.enabled())

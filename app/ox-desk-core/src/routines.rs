@@ -84,19 +84,13 @@ pub enum RoutineTime {
 pub const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 
 /// The zone an editor shows for a schedule: the stored one for a clock time,
-/// and this device's own for a new routine or one that repeats by the hour.
-pub fn editor_timezone(schedule: Option<&RoutineSchedule>) -> String {
+/// and `device`, the reader's own, for a new routine or one that repeats by the
+/// hour. UTC when the device does not name its zone.
+pub fn editor_timezone(schedule: Option<&RoutineSchedule>, device: Option<String>) -> String {
     schedule
         .filter(|schedule| !matches!(schedule.time, RoutineTime::Interval { .. }))
-        .map_or_else(local_timezone, |schedule| schedule.timezone.clone())
-}
-
-/// The IANA name of this device's own time zone, for the clock a new routine
-/// starts with. UTC when the system does not name one.
-fn local_timezone() -> String {
-    iana_time_zone::get_timezone()
-        .ok()
-        .filter(|zone| !zone.trim().is_empty())
+        .map(|schedule| schedule.timezone.clone())
+        .or(device.filter(|zone| !zone.trim().is_empty()))
         .unwrap_or_else(|| "UTC".into())
 }
 
@@ -541,11 +535,14 @@ mod tests {
     #[test]
     fn an_editor_keeps_a_stored_zone_and_starts_new_clocks_in_this_devices() {
         let daily = schedule(RoutineTime::Daily { hour: 9, minute: 0 });
-        assert_eq!(editor_timezone(Some(&daily)), "Asia/Tokyo");
-        assert_eq!(editor_timezone(None), local_timezone());
+        let device = || Some("Europe/Oslo".to_owned());
+        assert_eq!(editor_timezone(Some(&daily), device()), "Asia/Tokyo");
+        assert_eq!(editor_timezone(None, device()), "Europe/Oslo");
+        assert_eq!(editor_timezone(None, None), "UTC");
+        assert_eq!(editor_timezone(None, Some(" ".into())), "UTC");
         // An hourly routine stores a zone nobody chose.
         let hourly = schedule(RoutineTime::Interval { hours: 1 });
-        assert_eq!(editor_timezone(Some(&hourly)), local_timezone());
+        assert_eq!(editor_timezone(Some(&hourly), device()), "Europe/Oslo");
     }
 
     #[test]

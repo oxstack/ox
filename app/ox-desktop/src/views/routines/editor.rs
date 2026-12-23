@@ -137,7 +137,7 @@ impl Draft {
                 cx,
             ),
             timezone: field(
-                &editor_timezone(base.schedule.as_ref()),
+                &editor_timezone(base.schedule.as_ref(), iana_time_zone::get_timezone().ok()),
                 "Europe/Oslo",
                 false,
                 w,
