@@ -346,15 +346,32 @@ fn sigpipe_test() {
     eprintln!("OX Mobile survived a write to a closed socket: {error}");
 }
 
+/// Starts GPUI inside the UIKit host. gpui-mobile's own `run_app` does the same
+/// but takes no asset source, which leaves every icon blank on iPhone.
 #[cfg(target_os = "ios")]
 #[unsafe(no_mangle)]
-pub extern "C" fn gpui_ios_register_app() {
+pub extern "C" fn ox_ios_run_app() {
+    use gpui_mobile::ios::{IosPlatform, ffi};
+    use std::{cell::RefCell, rc::Rc};
+
+    thread_local! {
+        // UIKit owns the run loop. Dropping this handle would release the app.
+        static APPLICATION: RefCell<Option<gpui::ApplicationHandle>> = const { RefCell::new(None) };
+    }
+
     ignore_sigpipe();
     #[cfg(all(target_os = "ios", target_abi = "sim"))]
     if std::env::args_os().any(|arg| arg == "--sigpipe-test") {
         sigpipe_test();
     }
-    gpui_mobile::ios::ffi::set_app_callback(Box::new(launch));
+    ffi::gpui_ios_initialize();
+    let platform = Rc::new(IosPlatform::new());
+    let application = gpui::Application::with_platform(platform)
+        .with_assets(gpui_kit_assets::Assets)
+        .run_embedded(launch);
+    APPLICATION.with(|slot| slot.replace(Some(application)));
+    // `run_embedded` only stored `launch`; this runs it.
+    ffi::gpui_ios_did_finish_launching(std::ptr::null_mut());
 }
 
 #[cfg(target_os = "android")]

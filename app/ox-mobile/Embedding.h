@@ -4,11 +4,10 @@
 #include <stdint.h>
 
 // Rust entry point defined by the probe.
-void gpui_ios_register_app(void);
+void ox_ios_run_app(void);
 
 // iOS embedding functions exported by the pinned gpui-mobile revision.
 void gpui_ios_set_embedded(void);
-void gpui_ios_run_demo(void);
 void *gpui_ios_get_window(void);
 void *gpui_ios_view_controller(void *window);
 void gpui_ios_layout_view(void *window);

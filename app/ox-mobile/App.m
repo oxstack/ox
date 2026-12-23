@@ -94,8 +94,7 @@ static void OXResumeFrames(void *context);
     ]];
 
     gpui_ios_set_embedded();
-    gpui_ios_register_app();
-    gpui_ios_run_demo();
+    ox_ios_run_app();
     _gpuiWindow = gpui_ios_get_window();
     _gpuiController = (__bridge UIViewController *)gpui_ios_view_controller(_gpuiWindow);
     NSAssert(_gpuiWindow && _gpuiController, @"GPUI did not create an embedded window");

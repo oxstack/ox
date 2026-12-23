@@ -4591,6 +4591,7 @@ impl Mobile {
                     store.selected().is_none() && store.archived_threads().contains(id)
                 })
         });
+        let mut confirmation = None;
         if archived_open
             && matches!(
                 self.screen,
@@ -4599,13 +4600,17 @@ impl Mobile {
         {
             let requested = self.session_actions.archive_requested();
             self.navigate(Screen::Sessions, window, cx);
-            self.session_actions.archived(requested);
+            confirmation = self.session_actions.archived(requested);
         }
-        if let Some(stamp) = self
-            .session
-            .as_ref()
-            .and_then(|session| self.session_actions.reconcile(&session.store))
-        {
+        // Archiving the open thread already settled its request above, so
+        // reconcile has nothing left to confirm for it.
+        if let Some(session) = self.session.as_ref() {
+            confirmation = self
+                .session_actions
+                .reconcile(&session.store)
+                .or(confirmation);
+        }
+        if let Some(stamp) = confirmation {
             cx.spawn(async move |view, cx| {
                 cx.background_executor()
                     .timer(session_actions::CONFIRMATION_FOR)

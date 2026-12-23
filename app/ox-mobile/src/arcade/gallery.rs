@@ -383,7 +383,11 @@ mod gpui_gallery {
         scroll("gallery-approval")
             .child(
                 arcade::card(p)
-                    .child(arcade::status_pill(p, Tone::Error, "EXIT 101", cx))
+                    .child(
+                        div()
+                            .flex()
+                            .child(arcade::status_pill(p, Tone::Error, "EXIT 101", cx)),
+                    )
                     .child(
                         arcade::mono_well(p, cx)
                             .child(arcade::eyebrow(p, Tone::Muted, "OUTPUT", cx))
@@ -393,7 +397,12 @@ mod gpui_gallery {
             .child(
                 arcade::card(p)
                     .border_color(rgb(p.warning))
-                    .child(arcade::status_pill(p, Tone::Warning, "FILE CHANGE", cx))
+                    .child(div().flex().child(arcade::status_pill(
+                        p,
+                        Tone::Warning,
+                        "FILE CHANGE",
+                        cx,
+                    )))
                     .child(
                         div()
                             .flex()

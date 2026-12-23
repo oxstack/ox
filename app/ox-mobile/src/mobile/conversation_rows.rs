@@ -268,6 +268,7 @@ pub(crate) fn copy_footer(copy: Button) -> AnyElement {
         .justify_end()
         .mt(px(-6.))
         .mb(px(-8.))
+        .mr(px(-8.))
         .child(copy)
         .into_any_element()
 }

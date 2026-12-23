@@ -179,14 +179,17 @@ impl SessionActions {
         matches!(self.pending, Some(Pending::Archive { .. }))
     }
     /// The open thread left the catalog; say whether this phone asked for it.
-    pub(crate) fn archived(&mut self, requested: bool) {
+    /// Returns a stamp for [`Self::fade_feedback`] when it did. An archive from
+    /// elsewhere explains why the screen changed, so it stays until dismissed.
+    pub(crate) fn archived(&mut self, requested: bool) -> Option<u64> {
         self.pending = None;
         self.pending_notice = None;
-        self.say(if requested {
-            "Archived this session. Its transcript stays on the host.".into()
+        if requested {
+            Some(self.say("Archived this session. Its transcript stays on the host.".into()))
         } else {
-            "This session was archived.".into()
-        });
+            self.say("This session was archived.".into());
+            None
+        }
     }
     pub(crate) fn close(&mut self) {
         self.open = None;
@@ -906,5 +909,15 @@ mod tests {
         let forked = sheet.say("Forked".into());
         sheet.fade_feedback(forked);
         assert_eq!(sheet.feedback(), None);
+    }
+
+    #[test]
+    fn a_requested_archive_fades_and_one_from_elsewhere_stays() {
+        let mut sheet = SessionActions::default();
+        let stamp = sheet.archived(true).expect("a requested archive fades");
+        sheet.fade_feedback(stamp);
+        assert_eq!(sheet.feedback(), None);
+        assert_eq!(sheet.archived(false), None);
+        assert_eq!(sheet.feedback(), Some("This session was archived."));
     }
 }
