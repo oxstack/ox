@@ -108,12 +108,14 @@ pub(crate) mod conversation_rows;
 mod fleet;
 mod host_push;
 mod linked_worker;
+mod literal_view;
 mod memory_view;
 mod older_history;
 mod projects_view;
 mod route_selector;
 mod routines;
 pub(crate) mod scroll_rows;
+mod selectable_line;
 mod tool_group;
 use scroll_rows::mobile_list;
 #[cfg(all(target_os = "ios", target_abi = "sim"))]
@@ -14030,6 +14032,31 @@ impl Mobile {
             None,
             &changes,
         );
+        // Android refuses a larger copy, so the button takes the page on screen.
+        let over = turn_review::FILE_COPY_LIMIT.is_some_and(|limit| changes.len() > limit);
+        let copy = if over {
+            let text = page.plain().unwrap_or_default();
+            let feedback = copy_key.clone();
+            code_copy::quiet_copy(
+                "copy-ask-changes-page",
+                palette,
+                &copy_key,
+                "Copy page",
+                "visible changes",
+            )
+            .on_click(move |_, _, cx| code_copy::copy_text(feedback.clone(), &text, cx))
+        } else {
+            code_copy::copy_pill(
+                "copy-ask-changes",
+                palette,
+                palette.panel,
+                copy_key,
+                changes.into(),
+                "changes",
+                false,
+                cx,
+            )
+        };
         let steps = [
             (
                 "Earlier lines",
@@ -14050,16 +14077,7 @@ impl Mobile {
                     .justify_between()
                     .gap_2()
                     .child(arcade::eyebrow(palette, Tone::Muted, "CHANGES", cx))
-                    .child(code_copy::copy_pill(
-                        "copy-ask-changes",
-                        palette,
-                        palette.panel,
-                        copy_key,
-                        changes.into(),
-                        "changes",
-                        false,
-                        cx,
-                    )),
+                    .child(copy),
             )
             .child(Self::patch_block(
                 format!("ask-changes-{:?}-{offset}", ask.id).into(),
@@ -14623,9 +14641,6 @@ impl Mobile {
                 Item::UserMessage { content } => {
                     let text = conversation_view::prompt_text(content);
                     let id = format!("{}-{}", key.turn, key.item);
-                    let copy = self
-                        .copy_part(key, CopyPart::Message, "Copy", entity, window, cx)
-                        .into_any_element();
                     let (label, text, footer) = if let Some(message) =
                         ox_desk_core::session_message::received(&text)
                     {
@@ -14649,6 +14664,17 @@ impl Mobile {
                             None => ("YOU".to_owned(), text, None),
                         }
                     };
+                    let copy = self
+                        .copy_part(
+                            key,
+                            CopyPart::Message,
+                            "Copy",
+                            text.len(),
+                            entity,
+                            window,
+                            cx,
+                        )
+                        .into_any_element();
                     div()
                         .py(px(6.))
                         .child(conversation_rows::prompt_card(
@@ -14680,6 +14706,7 @@ impl Mobile {
                                 key,
                                 CopyPart::Message,
                                 "Copy",
+                                text.len(),
                                 entity,
                                 window,
                                 cx,
@@ -14716,6 +14743,7 @@ impl Mobile {
                             key,
                             CopyPart::Message,
                             "Copy plan",
+                            text.len(),
                             entity,
                             window,
                             cx,
@@ -14977,7 +15005,6 @@ impl Mobile {
             printed,
             conversation_view::OUTPUT_STEP.saturating_mul(self.output_steps),
         );
-        let clipped = conversation_view::clipboard_tail(printed, turn_review::FILE_COPY_LIMIT).1;
         let mut rows = vec![
             div()
                 .flex()
@@ -14988,7 +15015,8 @@ impl Mobile {
                 .child(self.copy_part(
                     key,
                     CopyPart::Output,
-                    if clipped { "Copy last part" } else { "Copy" },
+                    "Copy",
+                    printed.len(),
                     entity,
                     window,
                     cx,
@@ -15332,7 +15360,7 @@ impl Mobile {
 
     /// One bounded page of exact patch text, shared by the inline preview and
     /// the turn review. Only display rows are capped; the text is unchanged.
-    fn patch_block(id: SharedString, page: file_change::Page, cx: &App) -> gpui::Div {
+    pub(crate) fn patch_block(id: SharedString, page: file_change::Page, cx: &App) -> gpui::Div {
         let rows = page
             .lines
             .into_iter()

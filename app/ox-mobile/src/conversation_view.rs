@@ -17,8 +17,9 @@ pub(crate) struct OutputTail<'a> {
     pub(crate) hidden_lines: usize,
 }
 
-/// The last `limit` bytes of `output`, starting at a line when one begins in
-/// that range. A single longer line starts at a character instead.
+/// The last `limit` bytes of `output`, starting at a line when one begins early
+/// in that range. Inside a longer line it starts at a character instead, so a
+/// larger `limit` always shows more.
 pub(crate) fn output_tail(output: &str, limit: usize) -> OutputTail<'_> {
     let output = output.trim_end();
     let Some(cut) = output.len().checked_sub(limit).filter(|cut| *cut > 0) else {
@@ -31,7 +32,10 @@ pub(crate) fn output_tail(output: &str, limit: usize) -> OutputTail<'_> {
     let start = if output[..cut].ends_with('\n') {
         cut
     } else {
-        output[cut..].find('\n').map_or(cut, |end| cut + end + 1)
+        output[cut..]
+            .find('\n')
+            .filter(|end| *end < limit / 2)
+            .map_or(cut, |end| cut + end + 1)
     };
     let hidden = &output[..start];
     let breaks = hidden.bytes().filter(|byte| *byte == b'\n').count();
@@ -217,6 +221,19 @@ mod tests {
         assert_eq!(tail.text, "é".repeat(25));
         assert_eq!(tail.hidden_lines, 1);
         assert_eq!(output_tail("", 10).text, "");
+    }
+
+    #[test]
+    fn every_step_into_a_long_line_shows_more() {
+        let output = format!("start\n{}\ndone", "x".repeat(20 * OUTPUT_STEP));
+        let mut shown = 0;
+        for step in 1..=20 {
+            let tail = output_tail(&output, step * OUTPUT_STEP);
+            assert!(tail.text.len() > shown, "step {step} shows nothing new");
+            assert!(tail.text.ends_with("x\ndone"));
+            shown = tail.text.len();
+        }
+        assert_eq!(output_tail(&output, 21 * OUTPUT_STEP).hidden_lines, 0);
     }
 
     #[test]

@@ -208,7 +208,9 @@ impl Mobile {
                     .as_ref()
                     .is_some_and(|submission| submission.lists_worker(form.linked.is_some()))
         }) {
-            self.worker_history = false;
+            // A worker that already ended is listed only under History.
+            let counts = self.worker_counts();
+            self.worker_history = counts.total() > 0 && counts.active == 0;
             self.linked_workers_owner = Some(binding);
             self.navigate(Screen::LinkedWorkers, window, cx);
         }

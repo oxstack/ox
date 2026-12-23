@@ -142,6 +142,7 @@ check_launch settings 'OX Mobile Settings opened and drew after a tap' --setting
 check_launch approval-notice 'OX Mobile approval notice presented' --approval-notice-test
 check_launch gallery-projects-dark 'OX Mobile arcade gallery laid out: projects' --arcade-gallery=projects
 check_launch gallery-conversation-dark 'OX Mobile arcade gallery laid out: conversation' --arcade-gallery=conversation
+check_launch gallery-approval-dark 'OX Mobile arcade gallery laid out: approval' --arcade-gallery=approval
 check_launch gallery-permissions-light 'OX Mobile arcade gallery laid out: permissions' --arcade-gallery=permissions --arcade-light
 check_launch gallery-large-text 'OX Mobile arcade gallery laid out: conversation' --arcade-gallery=conversation --arcade-text=largest
 check_launch stack-stress 'OX Mobile stack stress drew' --stack-stress

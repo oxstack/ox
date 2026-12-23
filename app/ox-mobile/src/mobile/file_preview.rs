@@ -492,15 +492,14 @@ impl Mobile {
                                     .child(format!("{line_no:>4}")),
                             );
                         }
-                        line_row = line_row.child(
-                            div().flex_1().min_w_0().text_color(rgb(p.fg)).child(
-                                super::conversation_rows::selectable(
+                        line_row =
+                            line_row.child(div().flex_1().min_w_0().text_color(rgb(p.fg)).child(
+                                super::selectable_line::selectable_line(
                                     format!("file-line-{}-{line_no}", preview.generation),
                                     bounded_line(line),
-                                )
-                                .document_order(line_no as u64),
-                            ),
-                        );
+                                    line_no as u64,
+                                ),
+                            ));
                         well = well.child(line_row);
                     }
                 }

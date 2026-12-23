@@ -29,7 +29,7 @@ and build surfaces with the shared primitives in `src/arcade.rs`:
 | `arcade::stripe(color)` | The `3pt` semantic edge inside a card or banner. It is inset by the card radius, so the corners stay round. |
 | `arcade::disclosure(ink, open)` | Pixel chevron for a row that folds. Text glyphs such as `▸` are missing from the Android fonts. |
 | `arcade::choice_mark(palette, selected, multi)` | Round (one answer) or square (several) mark before an option. |
-| `conversation_rows::prompt_card(…)`, `option_row(…)`, `selectable(…)` | A sent message, an answer with its description, and plain text the reader can select. |
+| `conversation_rows::prompt_card(…)`, `option_row(…)`, `selectable(…)` | A sent message, an answer with its description, and plain text the reader can select. Use `selectable_line` for the lines of a file. `gpui_base::SelectableText` has no Copy menu on a phone. |
 | `code_copy::quiet_copy(…)` | Copy without a pill, for a message, plan, output or name. Use `copy_pill` inside a code or command well. |
 | `arcade::mono_well(palette, cx)` | Shell commands, paths, patches and raw config use the theme mono, which is the terminal's typeface. PTY screens use the same recessed surface and the [native terminal typeface and cell metrics](../../docs/design-system.md#native-terminal-typography). |
 | `arcade::eyebrow(palette, Tone::*, "LABEL", cx)` | Uppercase monospaced role/card eyebrow (`YOU`, `AGENT`, `PLAN`, `COMMAND`, `FILES`, `PROJECT`). |

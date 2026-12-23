@@ -1,5 +1,6 @@
 //! The parts the conversation, its approvals and the arcade gallery share:
 //! message cards, quiet Copy buttons, choices, and the reader's place.
+pub(crate) use super::literal_view::selectable;
 use super::{Mobile, column};
 use crate::{
     arcade::{self, Palette, Tone},
@@ -12,20 +13,11 @@ use gpui::{
     SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Window, div,
     prelude::FluentBuilder as _, px, rgb,
 };
-use gpui_base::SelectableText;
 use gpui_component::button::Button;
 use ox_desk_core::transcript::{ItemKey, item::Item};
 
 /// How far above the end the reader is before the jump control appears.
 const AWAY_FROM_END: f32 = 120.;
-
-/// Plain text the reader can select and copy, drawn exactly as written.
-pub(crate) fn selectable(
-    id: impl Into<SharedString>,
-    text: impl Into<SharedString>,
-) -> SelectableText {
-    SelectableText::new(id.into(), text)
-}
 
 /// A card for a message someone sent: a person's own prompt, or one that
 /// arrived from another session. `copy` sits on the eyebrow line and keeps its
@@ -151,16 +143,25 @@ pub(crate) fn jump_pill(p: Palette, unseen: usize) -> Button {
 
 impl Mobile {
     /// A quiet Copy for one part of a transcript row. The text is read when the
-    /// person taps, so a long reply is not cloned on every frame.
+    /// person taps, so a long reply is not cloned on every frame. `bytes` is the
+    /// length of that text.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn copy_part(
         &self,
         key: &ItemKey,
         part: CopyPart,
         label: &'static str,
+        bytes: usize,
         entity: &Entity<Self>,
         window: &Window,
         cx: &App,
     ) -> Button {
+        // Android refuses a larger copy, so the button says it takes the end.
+        let label = if turn_review::FILE_COPY_LIMIT.is_some_and(|limit| bytes > limit) {
+            "Copy last part"
+        } else {
+            label
+        };
         let feedback = code_copy::scoped_key(
             &self.origin,
             self.owner().unwrap_or_default(),
@@ -207,10 +208,8 @@ impl Mobile {
             .flatten()
             .map(|(_, request)| request);
         let text = request.unwrap_or(&text);
-        let limit = (part == CopyPart::Output)
-            .then_some(turn_review::FILE_COPY_LIMIT)
-            .flatten();
-        code_copy::copy_text(feedback, view::clipboard_tail(text, limit).0, cx);
+        let (text, _) = view::clipboard_tail(text, turn_review::FILE_COPY_LIMIT);
+        code_copy::copy_text(feedback, text, cx);
     }
 
     /// Hold the rows where they are before one of them grows. A list that
@@ -240,9 +239,11 @@ impl Mobile {
         }
         let unseen = rows.saturating_sub(self.seen_rows.get());
         let below = end + self.list.scroll_px_offset_for_scrollbar().y;
-        // Rows the list has not measured yet are missing from `below`.
-        let measured = self.list.is_scrolled_to_end().is_some();
-        if unseen == 0 && measured && below < px(AWAY_FROM_END) {
+        // Rows the list has not measured yet are missing from `below`. Older rows
+        // above the reader do not count: they are unmeasured in any long chat.
+        let measured = (self.list.logical_scroll_top().item_ix..self.list.item_count())
+            .all(|row| self.list.bounds_for_item(row).is_some());
+        if unseen == 0 && below < px(AWAY_FROM_END) && measured {
             return None;
         }
         Some(
