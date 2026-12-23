@@ -158,6 +158,7 @@ jobs:
       focused: ${{ steps.scope.outputs.focused }}
       full: ${{ steps.scope.outputs.full }}
       mobile: ${{ steps.scope.outputs.mobile }}
+      corrections: ${{ steps.scope.outputs.corrections }}
       docs_only: ${{ steps.scope.outputs.docs_only || steps.delivery.outputs.docs_only }}
       dev_due: ${{ steps.delivery.outputs.dev_due }}
       testflight_due: ${{ steps.delivery.outputs.testflight_due }}
@@ -440,47 +441,7 @@ jobs:
         timeout-minutes: 5
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          repo=anomalyco/opencode
-          asset=opencode-linux-x64.tar.gz
-          release=tags/v1.19.5
-          if [ "${OX_CI_CLIENT_TRACK}" = latest ]; then
-            # Follow the stable alias for the OpenCode distribution used by
-            # this fixture. Other release lines can appear in the same repo.
-            release=latest
-          fi
-          # A single 502 on the metadata lookup used to prevent both tracks
-          # from reaching the verified download. Keep only a complete reply.
-          for attempt in 1 2 3 4; do
-            if metadata="$(gh api "repos/${repo}/releases/${release}")"; then
-              break
-            fi
-            if [ "$attempt" = 4 ]; then exit 1; fi
-            sleep "$attempt"
-          done
-          tag="$(jq -er '
-            select(.draft == false and .prerelease == false) | .tag_name
-            | select(test("^v[0-9]+[.][0-9]+[.][0-9]+$"))
-          ' <<< "${metadata}")"
-          sha256="$(jq -er --arg asset "${asset}" '
-            .assets[] | select(.name == $asset) | .digest
-            | select(test("^sha256:[0-9a-f]{64}$")) | ltrimstr("sha256:")
-          ' <<< "${metadata}")"
-          size="$(jq -er --arg asset "${asset}" '
-            .assets[] | select(.name == $asset) | .size | select(. > 0)
-          ' <<< "${metadata}")"
-          destination="$(mktemp -d "${RUNNER_TEMP}/opencode.XXXXXX")"
-          archive="${destination}/${asset}"
-          app/ci/fetch-verified.sh "${sha256}" "${archive}" \
-            "https://github.com/${repo}/releases/download/${tag}/${asset}"
-          test "$(stat -c %s "${archive}")" = "${size}"
-          echo "${sha256}  ${archive}" | sha256sum --check --strict
-          tar --extract --gzip --file "${archive}" --directory "${destination}" opencode
-          binary="${destination}/opencode"
-          actual_version="$("${binary}" --version)"
-          echo "OX_TEST_OPENCODE_BIN=${binary}" >> "${GITHUB_ENV}"
-          echo "- OpenCode (${OX_CI_CLIENT_TRACK}, ${tag}) — ${actual_version}" >> "${GITHUB_STEP_SUMMARY}"
+        run: app/ci/stock-opencode.sh "${OX_CI_CLIENT_TRACK}"
 
       - id: kept
         name: Drop downloads this run did not use
@@ -834,6 +795,75 @@ jobs:
           tar -xzf ox-aarch64-apple-darwin.tar.gz
           test "$(./ox --version)" = "ox $VERSION"
 
+  corrections:
+    # The host changes words only in the clients that pass this. See
+    # `correctable` in ox-host-web/src/operator.rs. The step takes about four
+    # minutes per client, so it runs for changes to its inputs, in the queue
+    # and nightly. A slow runner refuses corrections, so each client has its own.
+    name: Corrections in agent prompts (${{ matrix.client }}, ${{ matrix.track }})
+    needs: version
+    if: ${{ !cancelled() && (github.event_name == 'schedule' || needs.version.outputs.corrections == 'true') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    # As for the stock clients above: only the nightly run blocks on latest.
+    continue-on-error: ${{ matrix.track == 'latest' && github.event_name != 'schedule' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        client: [claude, codex, opencode]
+        track: ${{ github.event_name == 'schedule' && fromJSON('["latest"]') || fromJSON('["baseline", "latest"]') }}
+    env:
+      CARGO_TARGET_DIR: app/target
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The fast lane on main writes this cache; reuse its dependency build.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            app/target/debug
+            !app/target/debug/incremental
+          key: ox-fast-host-x64-rust1.100-${{ hashFiles('app/Cargo.lock', 'Cargo.lock') }}
+          restore-keys: ox-fast-host-x64-rust1.100-
+      - name: Install pinned Rust 1.100.0
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal --no-self-update
+          rustup default 1.100.0
+      - uses: ./.github/actions/ghostty-vt
+      - run: cargo build --locked --manifest-path app/Cargo.toml -p ox-pty --example terminal_drive
+      - uses: ./.github/actions/stock-client-downloads
+        if: matrix.client != 'opencode'
+      - name: Install the stock client
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CLIENT: ${{ matrix.client }}
+          TRACK: ${{ matrix.track }}
+        run: |
+          if [ "$CLIENT" = opencode ]; then
+            app/ci/stock-opencode.sh "$TRACK"
+          else
+            app/ci/stock-clients.sh "$TRACK" "$RUNNER_TEMP/stock"
+            echo "OX_TEST_CLIENT_BIN=$RUNNER_TEMP/stock/node_modules/.bin/$CLIENT" >> "$GITHUB_ENV"
+          fi
+      - name: Allow Codex's bubblewrap sandbox
+        if: matrix.client == 'codex'
+        run: |
+          if ! bwrap --ro-bind / / --dev /dev --proc /proc true 2>/dev/null &&
+              [ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" = 1 ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+      # Each case prints its line as it ends, so a timeout still shows them.
+      - name: Compare each corrected prompt with what the model receives
+        timeout-minutes: 15
+        env:
+          CLIENT: ${{ matrix.client }}
+        run: |
+          python3 app/tests/stock_terminal_replace.py app/target/debug/examples/terminal_drive \
+            "--$CLIENT" "${OX_TEST_CLIENT_BIN:-$OX_TEST_OPENCODE_BIN}"
+
   fast:
     name: Fast lane
     needs: version
@@ -1138,7 +1168,7 @@ jobs:
   merge:
     name: OX merge check
     if: ${{ always() && (github.event_name == 'pull_request' || github.event_name == 'merge_group') }}
-    needs: [version, docs, fast, verify, release, native, focused, desktop-release, mobile, release-assets]
+    needs: [version, docs, fast, verify, corrections, release, native, focused, desktop-release, mobile, release-assets]
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:
@@ -1154,7 +1184,7 @@ jobs:
           if scope["docs_only"] != "true":
               selected.update(("fast", "verify", "release"))
           for job, flag in [("native", "native"), ("desktop-release", "packages"), ("mobile", "mobile"),
-                            ("release-assets", "full")]:
+                            ("corrections", "corrections"), ("release-assets", "full")]:
               if scope[flag] == "true":
                   selected.add(job)
           if json.loads(scope["focused"]):

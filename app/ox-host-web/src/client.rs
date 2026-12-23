@@ -1,8 +1,8 @@
 //! Native paired client of a host's remote API, reached by the host's key.
 use crate::devices::{ClientIdentity, platform};
 use crate::terminal_protocol::{
-    ClientTheme, Control, Event, Input, MAX_OUTPUT_BYTES, Offers, OpenTerminal, TERMINAL_PROTOCOLS,
-    VersionedOpenTerminal, WireViewport,
+    ClientTheme, Control, Event, Input, MAX_OUTPUT_BYTES, Offers, OpenTerminal, ReplaceOutcome,
+    TERMINAL_PROTOCOLS, TerminalNotice, VersionedOpenTerminal, WireViewport,
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use futures_util::{SinkExt, Stream, StreamExt};
@@ -1942,6 +1942,8 @@ where
     let (mut out, mut incoming) = socket.split();
     tokio::spawn(async move {
         let scrolls_to_bottom = std::sync::atomic::AtomicBool::new(false);
+        let replaces_text = std::sync::atomic::AtomicBool::new(false);
+        let refusals = updates.clone();
         let send = async {
             loop {
                 let frame = tokio::select! {
@@ -1962,6 +1964,30 @@ where
                         out.send(Message::text(serde_json::to_string(&step)?))
                             .await
                             .map_err(io::Error::other)?;
+                    }
+                    continue;
+                }
+                // An older host closes the connection on this frame, so it gets
+                // what a refusal leaves: the suffix alone.
+                if let Input::Replace { id, suffix, .. } = &frame
+                    && !replaces_text.load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    if !suffix.is_empty() {
+                        let suffix = Input::Keys {
+                            text: suffix.clone(),
+                        };
+                        out.send(Message::text(serde_json::to_string(&suffix)?))
+                            .await
+                            .map_err(io::Error::other)?;
+                    }
+                    let notice = TerminalNotice::Replaced {
+                        id: *id,
+                        outcome: ReplaceOutcome::Refused {
+                            reason: "unsupported".into(),
+                        },
+                    };
+                    if refusals.send_async(Event::Notice { notice }).await.is_err() {
+                        break;
                     }
                     continue;
                 }
@@ -2009,9 +2035,12 @@ where
                                 }) =>
                             {
                                 selected = true;
-                                let named = features.iter().any(|feature| {
-                                    feature == crate::terminal_protocol::SCROLL_TO_BOTTOM
-                                });
+                                let names = |name| features.iter().any(|feature| feature == name);
+                                let named = names(crate::terminal_protocol::SCROLL_TO_BOTTOM);
+                                replaces_text.store(
+                                    names(crate::terminal_protocol::REPLACE_TEXT),
+                                    std::sync::atomic::Ordering::Relaxed,
+                                );
                                 scrolls_to_bottom
                                     .store(named, std::sync::atomic::Ordering::Relaxed);
                                 scrolled_back = named.then_some(false);
@@ -2056,6 +2085,8 @@ where
                             operator::ViewportAction::Show(viewport) => {
                                 Event::Viewport(crate::terminal_protocol::Viewport {
                                     scrolled_back,
+                                    replaces_text: replaces_text
+                                        .load(std::sync::atomic::Ordering::Relaxed),
                                     ..viewport
                                 })
                             }
@@ -2156,10 +2187,75 @@ mod live_end_tests {
         );
     }
 
-    /// Where each viewport says it is, from a host that answers with
-    /// `features` and then scrolls away from the live end.
-    async fn positions(features: &[&str], scrolls: bool) -> Vec<Option<bool>> {
-        use crate::terminal_protocol::{MIN_COLS, MIN_ROWS, Viewport, WireViewport};
+    #[tokio::test]
+    async fn a_host_without_the_feature_gets_the_suffix_and_never_a_replacement() {
+        let protocol = TERMINAL_PROTOCOLS[0];
+        let replace = |id, suffix: &str| Input::Replace {
+            id,
+            old: "teh".into(),
+            new: "the".into(),
+            suffix: suffix.into(),
+        };
+        for features in [vec![], vec!["scroll-to-bottom", "replace-text"]] {
+            let named = !features.is_empty();
+            let (client, host) = tokio::io::duplex(4096);
+            let mut host = WebSocketStream::from_raw_socket(host, Role::Server, None).await;
+            let (input, events) = terminal_channels(
+                WebSocketStream::from_raw_socket(client, Role::Client, None).await,
+            );
+            let mut selected = serde_json::json!({
+                "type": "selected",
+                "version": protocol.version,
+                "capability": protocol.capability,
+            });
+            if named {
+                selected["features"] = serde_json::json!(features);
+            }
+            for frame in [
+                selected,
+                serde_json::json!({"type": "running", "running": true}),
+            ] {
+                host.send(Message::text(frame.to_string())).await.unwrap();
+            }
+            events.recv_async().await.unwrap();
+            for frame in [
+                replace(1, " "),
+                replace(2, ""),
+                Input::Keys { text: "x".into() },
+            ] {
+                input.send_async(frame).await.unwrap();
+            }
+            let mut received = Vec::new();
+            while received.last() != Some(&serde_json::json!({"type": "keys", "text": "x"})) {
+                if let Message::Text(text) = host.next().await.unwrap().unwrap() {
+                    received.push(serde_json::from_str(&text).unwrap());
+                }
+            }
+            if named {
+                assert_eq!(received.len(), 3);
+                assert_eq!(received[0]["type"], "replace");
+                continue;
+            }
+            let space = serde_json::json!({"type": "keys", "text": " "});
+            assert_eq!(received[..received.len() - 1], [space]);
+            for expected in [1, 2] {
+                let Event::Notice {
+                    notice: TerminalNotice::Replaced { id, outcome },
+                } = events.recv_async().await.unwrap()
+                else {
+                    panic!("expected the answer");
+                };
+                assert_eq!(id, expected);
+                assert!(matches!(outcome, ReplaceOutcome::Refused { .. }));
+            }
+        }
+    }
+
+    /// Where each viewport says it is, and whether the host replaces text, from
+    /// a host that answers with `features` and then scrolls away from the live
+    /// end.
+    async fn positions(features: &[&str], scrolls: bool) -> Vec<(Option<bool>, bool)> {
+        use crate::terminal_protocol::{MIN_COLS, MIN_ROWS, WireViewport};
         use ox_terminal_grid::{Cell, Grid, Row, ViewportUpdate};
 
         let (client, host) = tokio::io::duplex(1 << 16);
@@ -2201,10 +2297,8 @@ mod live_end_tests {
         }
         let mut positions = Vec::new();
         while positions.len() < 2 {
-            if let Event::Viewport(Viewport { scrolled_back, .. }) =
-                events.recv_async().await.unwrap()
-            {
-                positions.push(scrolled_back);
+            if let Event::Viewport(viewport) = events.recv_async().await.unwrap() {
+                positions.push((viewport.scrolled_back, viewport.replaces_text));
             }
         }
         positions
@@ -2213,8 +2307,9 @@ mod live_end_tests {
     #[tokio::test]
     async fn a_viewport_says_where_it_is_when_the_host_does() {
         let new = positions(&["scroll-to-bottom"], true).await;
-        assert_eq!(new, [Some(false), Some(true)]);
-        assert_eq!(positions(&[], false).await, [None, None]);
+        assert_eq!(new, [(Some(false), false), (Some(true), false)]);
+        assert_eq!(positions(&[], false).await, [(None, false); 2]);
+        assert_eq!(positions(&["replace-text"], false).await, [(None, true); 2]);
     }
 }
 

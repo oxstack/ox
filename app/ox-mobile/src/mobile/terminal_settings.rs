@@ -81,6 +81,7 @@ impl Mobile {
                     .text_color(rgb(palette.muted))
                     .child("Write with autocorrect and send whole. The Aa key switches it."),
             )
+            .child(self.terminal_spelling(palette, cx))
             .child(
                 div()
                     .flex()
@@ -131,6 +132,61 @@ impl Mobile {
                     }))
                 })),
         )
+    }
+
+    /// Whether a misspelled word in an agent's prompt gets a chip that fixes it.
+    fn terminal_spelling(
+        &self,
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let suggest = preferences::terminal_spelling();
+        let ignored = preferences::terminal_ignored_words().len();
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child("Spelling in agent terminals")
+            .child(
+                div().flex().flex_wrap().gap_1().children(
+                    [
+                        ("terminal-spelling-off", "Off", false),
+                        ("terminal-spelling-suggest", "Suggest", true),
+                    ]
+                    .map(|(id, label, choice)| {
+                        let selected = suggest == choice;
+                        button(id, label)
+                            .accessibility_label(format!("Spelling in agent terminals: {label}"))
+                            .selected(selected)
+                            .when(selected, |choice| choice.border_color(rgb(palette.accent)))
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                app.saved_terminal_setting(
+                                    preferences::save_terminal_spelling(choice),
+                                    cx,
+                                );
+                            }))
+                    }),
+                ),
+            )
+            .child(div().text_xs().text_color(rgb(palette.muted)).child(
+                "Suggest shows a fix beside the terminal keys. Tap it to change the word, or hold it for more. It uses this phone's spell checker and works in Claude Code, Codex and OpenCode.",
+            ))
+            .when(ignored > 0, |setting| {
+                setting.child(
+                    div().flex().child(
+                        button(
+                            "terminal-spelling-forget",
+                            format!("Clear ignored words · {ignored}"),
+                        )
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.saved_terminal_setting(
+                                preferences::save_terminal_ignored_words(""),
+                                cx,
+                            );
+                        })),
+                    ),
+                )
+            })
     }
 
     fn saved_terminal_setting(&mut self, saved: std::io::Result<()>, cx: &mut Context<Self>) {

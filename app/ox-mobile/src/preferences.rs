@@ -387,6 +387,30 @@ pub(crate) fn save_terminal_composes(
     store::save_terminal_input(kind, crate::terminal_touch::Kind::choice(compose))
 }
 
+/// Whether agent terminals offer fixes for misspelled words.
+#[cfg(any(target_os = "ios", target_os = "android"))]
+pub(crate) fn terminal_spelling() -> bool {
+    crate::terminal_spelling::suggests(&store::load_terminal_spelling().unwrap_or_default())
+}
+
+#[cfg(any(target_os = "ios", target_os = "android"))]
+pub(crate) fn save_terminal_spelling(suggest: bool) -> std::io::Result<()> {
+    store::save_terminal_spelling(crate::terminal_spelling::choice(suggest))
+}
+
+/// Words the user asked not to fix, on this phone only.
+#[cfg(any(target_os = "ios", target_os = "android"))]
+pub(crate) fn terminal_ignored_words() -> Vec<String> {
+    crate::terminal_spelling::parse_ignored(
+        &store::load_terminal_ignored_words().unwrap_or_default(),
+    )
+}
+
+#[cfg(any(target_os = "ios", target_os = "android"))]
+pub(crate) fn save_terminal_ignored_words(words: &str) -> std::io::Result<()> {
+    store::save_terminal_ignored_words(words)
+}
+
 /// Zoom steps from the text size, as the last terminal was left.
 #[cfg(any(target_os = "ios", target_os = "android"))]
 pub(crate) fn terminal_zoom() -> i8 {
@@ -530,6 +554,25 @@ mod store {
             crate::terminal_touch::Kind::Agent => "OXPhoneTerminalInputAgent",
             crate::terminal_touch::Kind::Shell => "OXPhoneTerminalInputShell",
         }
+    }
+
+    pub(super) fn load_terminal_spelling() -> io::Result<String> {
+        read("OXPhoneTerminalSpelling")
+    }
+
+    pub(super) fn save_terminal_spelling(choice: &str) -> io::Result<()> {
+        write("OXPhoneTerminalSpelling", choice)
+    }
+
+    pub(super) fn load_terminal_ignored_words() -> io::Result<String> {
+        read_with_capacity(
+            "OXPhoneTerminalIgnoredWords",
+            crate::terminal_spelling::IGNORED_CAPACITY,
+        )
+    }
+
+    pub(super) fn save_terminal_ignored_words(words: &str) -> io::Result<()> {
+        write("OXPhoneTerminalIgnoredWords", words)
     }
 
     pub(super) fn load_terminal_zoom() -> io::Result<String> {
@@ -712,6 +755,22 @@ mod store {
             crate::terminal_touch::Kind::Agent => "phone-terminal-input-agent.json",
             crate::terminal_touch::Kind::Shell => "phone-terminal-input-shell.json",
         }
+    }
+
+    pub(super) fn load_terminal_spelling() -> io::Result<String> {
+        read("phone-terminal-spelling.json")
+    }
+
+    pub(super) fn save_terminal_spelling(choice: &str) -> io::Result<()> {
+        write_cached("phone-terminal-spelling.json", choice)
+    }
+
+    pub(super) fn load_terminal_ignored_words() -> io::Result<String> {
+        read("phone-terminal-ignored-words.json")
+    }
+
+    pub(super) fn save_terminal_ignored_words(words: &str) -> io::Result<()> {
+        write_cached("phone-terminal-ignored-words.json", words)
     }
 
     pub(super) fn load_terminal_zoom() -> io::Result<String> {

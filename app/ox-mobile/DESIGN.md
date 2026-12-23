@@ -81,6 +81,9 @@ and always pair color with visible text.
 - The compose line is the platform's own text field with correction, on iPhone
   the UIKit composer below the GPUI view. Direct typing turns correction and
   smart punctuation off. Keep the switch between them one tap away.
+- A spelling fix has its own fixed place between the scrolling keys and the
+  pinned ones. It is empty when there is no fix, so a fix never moves a key.
+  Show one fix, at the full height of a key cap.
 - While the user types in a small space, give it to the rows around the prompt.
 
 ## Session hierarchy

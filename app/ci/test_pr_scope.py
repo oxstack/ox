@@ -42,7 +42,18 @@ class PullRequestLanes(unittest.TestCase):
         # The macOS package runs the desktop tests, so no focused job repeats them.
         self.assertEqual(lanes(["README.md"], True),
                          {"native": True, "packages": True, "mac_package": True,
-                          "focused": [], "full": True, "mobile": True})
+                          "focused": [], "full": True, "mobile": True, "corrections": True})
+
+    def test_only_the_inputs_of_corrections_run_the_clients_for_them(self):
+        for path in ("app/ox-pty/src/correction.rs", "app/ox-pty/examples/terminal_drive.rs",
+                     "app/common/terminal_record.rs", "app/ox-host-web/src/operator.rs",
+                     "app/tests/stock_terminal_replace.py", ".github/workflows/ci.yml"):
+            with self.subTest(path=path):
+                self.assertTrue(lanes([path], False)["corrections"])
+        for path in ("app/ox-mobile/src/terminal.rs", "app/ox-host-web/src/client.rs", "src/main.rs"):
+            with self.subTest(path=path):
+                self.assertFalse(lanes([path], False)["corrections"])
+        self.assertTrue(validation_scope(["src/main.rs"], "merge_group", False)["corrections"])
 
     def test_mobile_and_shared_inputs_select_mobile_checks(self):
         for path in ("app/ox-mobile/src/mobile.rs", "app/Cargo.lock", "app/common/home_scene.rs",

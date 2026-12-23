@@ -436,6 +436,8 @@ impl Panel {
                 }
             }
             TerminalNotice::ClipboardWrite { .. } | TerminalNotice::ClipboardRead { .. } => {}
+            // Desktop does not ask for replacements.
+            TerminalNotice::Replaced { .. } => {}
             TerminalNotice::SearchResult { found } => {
                 self.status = if found {
                     String::new()
