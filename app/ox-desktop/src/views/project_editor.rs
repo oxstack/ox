@@ -53,9 +53,13 @@ pub(crate) fn open(
     let saved: Saved = Rc::new(saved);
     cx.open_window(
         WindowOptions {
-            // It belongs to the window it was opened from: tiling window managers
-            // float it and it stays in front.
-            kind: WindowKind::Floating,
+            // Tiling window managers float it over the window it was opened from.
+            // On a Mac the same kind would stay above every other application.
+            kind: if cfg!(target_os = "linux") {
+                WindowKind::Floating
+            } else {
+                WindowKind::Normal
+            },
             ..crate::chrome::window_options(
                 title.clone(),
                 bounds,

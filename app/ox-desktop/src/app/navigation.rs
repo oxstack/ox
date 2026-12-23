@@ -42,12 +42,20 @@ impl Workspace {
         window.blur(cx);
     }
 
+    /// Show the workbench in place of an open page, to go to a session on it. The
+    /// keyboard does not return to the one the page was opened from.
+    pub(super) fn show_workbench(&mut self, cx: &mut Context<Self>) {
+        self.close_hosts(cx);
+        self.page = None;
+        self.page_return = None;
+    }
+
     /// Close the open page and return to the session under it, with the keyboard
     /// where it was.
     pub(super) fn leave_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_hosts(cx);
-        self.page = None;
-        if let Some(focus) = self.page_return.take() {
+        let focus = self.page_return.take();
+        self.show_workbench(cx);
+        if let Some(focus) = focus {
             focus.focus(window, cx);
         }
         cx.notify();
@@ -77,12 +85,25 @@ impl Workspace {
                 true
             }
             (None, Some("escape")) => self.page_escape(window, cx),
+            // A focused control or field handles Enter itself.
+            (None, Some("enter")) if listed && window.focused(cx).is_none() => {
+                self.open_page_row(window, cx)
+            }
             (None, Some(key @ ("up" | "down"))) if listed => {
                 self.step_page_row(key == "down", cx);
                 true
             }
             _ => false,
         }
+    }
+
+    /// Open the highlighted session of the listed page.
+    pub(super) fn open_page_row(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(target) = self.page_target(self.listed_page(), cx) else {
+            return false;
+        };
+        self.open_destination(&target, window, cx);
+        true
     }
 
     /// The search over every host, from the palette shortcut on a page.
@@ -101,7 +122,7 @@ impl Workspace {
         } else {
             self.search_return = window.focused(cx);
             self.searching = true;
-            self.page_row = 0;
+            self.page_row = None;
             self.ensure_library(None, cx);
             let field = self.filter.clone();
             window.on_next_frame(move |w, cx| field.read(cx).focus_handle(cx).focus(w, cx));
@@ -175,7 +196,10 @@ impl Workspace {
             self.toggle_search(window, cx);
         }
         self.chooser = None;
-        self.leave_page(window, cx);
+        if self.page_open() {
+            self.leave_page(window, cx);
+        }
+        cx.notify();
         // The host reads this workspace, so it runs after this update.
         window.defer(cx, move |window, cx| {
             host.update(cx, |host, cx| act(host, window, cx));
@@ -223,7 +247,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.cover_workbench(window, cx);
-        self.page_row = 0;
+        self.page_row = None;
         self.chooser = None;
         self.searching = false;
         self.search_return = None;
@@ -283,8 +307,7 @@ impl Workspace {
                         true,
                         cx.listener(|s, _, _, cx| {
                             s.set_active(None);
-                            s.close_hosts(cx);
-                            s.page = None;
+                            s.show_workbench(cx);
                             cx.notify();
                         }),
                     ),

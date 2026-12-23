@@ -24,10 +24,13 @@ fn mode_in_force(stored: Mode, background: bool) -> Mode {
     if background { stored } else { Mode::Manual }
 }
 
+/// Whether choosing `mode` must turn the background checks on again.
+fn needs_background_checks(mode: Mode, background: bool) -> bool {
+    mode != Mode::Manual && !background
+}
+
 impl Preferences {
-    /// Read how the host updates, or change it. Choosing a mode also sets
-    /// whether OX Desktop on that computer checks in the background, so the
-    /// two never disagree.
+    /// Read how the host updates, or change it.
     pub(super) fn host_updates(&mut self, command: Command, cx: &mut Context<Self>) {
         if self.updates_busy {
             return;
@@ -56,7 +59,7 @@ impl Preferences {
                             s.saved = true;
                         }
                         if let Command::SetMode { mode } = command {
-                            s.follow_update_mode(mode, cx);
+                            s.allow_background_updates(mode, cx);
                         }
                     }
                     Err(e) if changes => s.report(Page::About, Err(e), "", cx),
@@ -68,14 +71,20 @@ impl Preferences {
         .detach();
     }
 
-    fn follow_update_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
+    /// Automatic and Download need the background checks an older release could turn
+    /// off here. Manual leaves them on: the host's mode alone stops them, and the
+    /// phone or `ox host update automatic` can change only that mode back.
+    fn allow_background_updates(&mut self, mode: Mode, cx: &mut Context<Self>) {
         let current = match (&self.remote_behavior, self.link.remote()) {
             (_, None) => cx.global::<super::behavior::Active>().0,
             (Some(Ok(behavior)), Some(_)) => *behavior,
             _ => return,
         };
+        if !needs_background_checks(mode, current.background_updates) {
+            return;
+        }
         let next = Behavior {
-            background_updates: mode != Mode::Manual,
+            background_updates: true,
             ..current
         };
         self.save_behavior_on(self.link.remote().cloned(), current, next, cx);
@@ -422,6 +431,20 @@ mod tests {
         for stored in [Mode::Automatic, Mode::Download, Mode::Manual] {
             assert_eq!(mode_in_force(stored, true), stored);
             assert_eq!(mode_in_force(stored, false), Mode::Manual);
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn manual_here_leaves_automatic_from_another_client_working() {
+        // Manual never turns the checks off, so a mode another client stores later
+        // is the one in force.
+        for background in [true, false] {
+            assert!(!needs_background_checks(Mode::Manual, background));
+        }
+        for mode in [Mode::Automatic, Mode::Download] {
+            assert!(needs_background_checks(mode, false));
+            assert!(!needs_background_checks(mode, true));
+            assert_eq!(mode_in_force(mode, true), mode);
         }
     }
 }

@@ -148,7 +148,7 @@ pub struct Workspace {
     /// A Hosts page closed with a form still to finish.
     parked_hosts: Option<Entity<crate::preferences::Hosts>>,
     /// The row Enter opens on Inbox, All sessions and the search over every host.
-    page_row: usize,
+    page_row: Option<usize>,
     page_scroll: UniformListScrollHandle,
     filter: Entity<gpui_component::input::InputState>,
     _failure: Subscription,
@@ -211,15 +211,9 @@ impl Workspace {
             w,
             |s, _, event: &gpui_component::input::InputEvent, w, cx| {
                 if matches!(event, gpui_component::input::InputEvent::PressEnter { .. }) {
-                    let page = s
-                        .page
-                        .filter(|_| !s.searching)
-                        .unwrap_or(fleet::Page::Sessions);
-                    if let Some(target) = s.page_target(page, cx) {
-                        s.open_destination(&target, w, cx);
-                    }
+                    s.open_page_row(w, cx);
                 } else if matches!(event, gpui_component::input::InputEvent::Change) {
-                    s.page_row = 0;
+                    s.page_row = None;
                     s.page_scroll.scroll_to_item(0, ScrollStrategy::Top);
                 }
                 cx.notify();
@@ -298,7 +292,7 @@ impl Workspace {
             search_return: None,
             page_return: None,
             parked_hosts: None,
-            page_row: 0,
+            page_row: None,
             page_scroll: Default::default(),
             page: None,
             filter,
@@ -470,8 +464,7 @@ impl Workspace {
                 let Some(view) = s.workbench_host().cloned() else {
                     return;
                 };
-                s.close_hosts(cx);
-                s.page = None;
+                s.show_workbench(cx);
                 s.chooser = None;
                 s.searching = false;
                 s.search_return = None;
@@ -506,8 +499,7 @@ impl Workspace {
         self.chooser = None;
         self.searching = false;
         self.search_return = None;
-        self.close_hosts(cx);
-        self.page = None;
+        self.show_workbench(cx);
         self.error = None;
         if self.hosts.contains_key(&host.id) {
             self.set_active(Some(host.id));
@@ -566,7 +558,7 @@ impl Workspace {
         self.attach_host(&view, w, cx);
         self.hosts.insert(id.clone(), view);
         self.set_active(Some(id));
-        self.close_hosts(cx);
+        self.show_workbench(cx);
         cx.notify();
     }
 }

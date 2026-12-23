@@ -546,8 +546,7 @@ impl Workspace {
         };
         if let Some(view) = view {
             self.set_active(host);
-            self.page = None;
-            self.close_hosts(cx);
+            self.show_workbench(cx);
             view.update(cx, |h, cx| h.new_project_draft(path, route, w, cx));
         }
     }
@@ -942,8 +941,7 @@ impl Workspace {
         };
         if let Some(view) = view {
             self.set_active(host);
-            self.page = None;
-            self.close_hosts(cx);
+            self.show_workbench(cx);
             view.update(cx, |h, cx| h.new_project_draft(path.clone(), route, w, cx));
             self.remember_project(&path, cx);
         } else if let Some(picker) = &mut self.chooser {

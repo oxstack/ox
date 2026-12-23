@@ -653,13 +653,26 @@ impl Preferences {
                 .memory
                 .as_ref()
                 .is_some_and(|memory| memory.read(cx).unsaved(cx)),
-            Page::Hosts => self.hosts.read(cx).unsaved(cx),
+            Page::Hosts => self.hosts.read(cx).holds_draft(cx),
             _ => false,
         }
     }
 
+    /// Whether the page offers to put back what is saved. Hosts, Memory and
+    /// Advanced have their own way, and a typed API key is erased on close.
+    fn discardable(&self, page: Page, cx: &App) -> bool {
+        self.conflict.as_ref().is_some_and(|(at, _)| *at == page)
+            || match page {
+                Page::Providers | Page::Search | Page::Legacy => self.unsaved(page, cx),
+                // Stars save by themselves: only a failed save leaves a draft.
+                Page::Favorites => !self.saving && self.unsaved(page, cx),
+                _ => false,
+            }
+    }
+
     /// Close Settings. Typed API keys are erased; every other unsaved edit
-    /// stays in this view. Returns whether it holds any, so the host keeps the
+    /// stays in this view, an unfinished "Pair a host" form with its invitation
+    /// or one-time code included. Returns whether it holds any, so the host keeps the
     /// view for the next time Settings opens.
     pub(crate) fn park(&mut self, cx: &mut Context<Self>) -> bool {
         self.key_interceptor = None;
@@ -2968,35 +2981,16 @@ impl Preferences {
             .map(|(_, anchor)| anchor.clone())
     }
 
-    /// The settings the rail's filter names, on pages this host offers.
-    /// Those whose own name has the words come before those found by keyword.
-    fn found_fields(&self, filter: &str) -> Vec<rail::SearchField> {
-        let mut found: Vec<_> = rail::SearchField::ALL
-            .into_iter()
-            .filter(|field| field.matches(filter) && field.offered())
-            .filter(|field| self.rail_page_available(field.page()))
-            .collect();
-        found.sort_by_key(|field| !field.named(filter));
-        found
-    }
-
     /// Enter in the rail's filter opens the first row it lists.
     fn open_first_match(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let filter = self.rail_filter.read(cx).value().to_lowercase();
-        if filter.trim().is_empty() {
-            return;
-        }
-        if let Some(field) = self.found_fields(&filter).first() {
-            self.open_search_field(*field, window, cx);
-        } else if let Some(entry) = rail::RAIL_GROUPS
-            .iter()
-            .flat_map(|(_, entries)| *entries)
-            .find(|entry| {
-                rail::rail_matches(**entry, &filter) && self.rail_page_available(entry.page)
-            })
-        {
-            self.open_page(entry.page, window, cx);
-            self.focus.focus(window, cx);
+        match rail::search(&filter, |page| self.rail_page_available(page)).first() {
+            Some(rail::Hit::Field(field)) => self.open_search_field(*field, window, cx),
+            Some(rail::Hit::Page(entry)) => {
+                self.open_page(entry.page, window, cx);
+                self.focus.focus(window, cx);
+            }
+            None => {}
         }
     }
 
@@ -3219,11 +3213,36 @@ impl Preferences {
             .flex_1()
             .overflow_y_scrollbar()
             .pt_2();
-        let mut found = false;
-        for field in self.found_fields(&filter) {
-            found = true;
-            {
-                rail_list = rail_list.child(rail::nav_rail_item(
+        let page_item = |item: rail::RailEntry, cx: &mut Context<Self>| {
+            let mark = if self.notices.failed(item.page) {
+                Some(("has a problem", p.error))
+            } else if self.unsaved(item.page, cx) {
+                Some(("has unsaved changes", p.warning))
+            } else {
+                None
+            };
+            rail::nav_rail_item(
+                p,
+                item.title,
+                item.title,
+                item.page == self.page,
+                mark,
+                cx.listener(move |s, _, w, cx| {
+                    s.open_page(item.page, w, cx);
+                }),
+            )
+            .when(item.page == Page::Favorites, |button| {
+                button.track_focus(&self.favorites_nav_focus)
+            })
+        };
+        // What the filter finds comes first, in the order Enter goes by. Under it
+        // the open page stays listed when its own words do not match.
+        let hits = rail::search(&filter, |page| self.rail_page_available(page));
+        let found = !hits.is_empty() || filter.trim().is_empty();
+        for hit in &hits {
+            rail_list = rail_list.child(match *hit {
+                rail::Hit::Page(item) => page_item(item, cx),
+                rail::Hit::Field(field) => rail::nav_rail_item(
                     p,
                     SharedString::from(format!("settings-search-{}", field.label())),
                     field.label(),
@@ -3232,33 +3251,20 @@ impl Preferences {
                         .is_some_and(|(target, _)| *target == field),
                     None,
                     cx.listener(move |s, _, w, cx| s.open_search_field(field, w, cx)),
-                ));
-            }
+                ),
+            });
         }
         for (group, items) in groups {
+            let items: Vec<_> = items
+                .into_iter()
+                .filter(|item| !hits.iter().any(|hit| hit.is_page(item.page)))
+                .collect();
+            if items.is_empty() {
+                continue;
+            }
             rail_list = rail_list.child(rail_heading(p, group));
             for item in items {
-                found |= rail::rail_matches(item, &filter);
-                let mark = if self.notices.failed(item.page) {
-                    Some(("has a problem", p.error))
-                } else if self.unsaved(item.page, cx) {
-                    Some(("has unsaved changes", p.warning))
-                } else {
-                    None
-                };
-                let button = rail::nav_rail_item(
-                    p,
-                    item.title,
-                    item.title,
-                    item.page == self.page,
-                    mark,
-                    cx.listener(move |s, _, w, cx| {
-                        s.open_page(item.page, w, cx);
-                    }),
-                );
-                rail_list = rail_list.child(button.when(item.page == Page::Favorites, |button| {
-                    button.track_focus(&self.favorites_nav_focus)
-                }));
+                rail_list = rail_list.child(page_item(item, cx));
             }
         }
         if !found {
@@ -3341,11 +3347,7 @@ impl Preferences {
                 }
             }
         };
-        if self
-            .conflict
-            .as_ref()
-            .is_some_and(|(page, _)| *page == self.page)
-        {
+        if self.discardable(self.page, cx) {
             content = content.child(div().mt_4().child(crate::kit::button(
                 p,
                 "discard-settings-draft",

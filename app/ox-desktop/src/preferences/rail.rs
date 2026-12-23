@@ -348,12 +348,6 @@ impl SearchField {
         self != Self::OptionKey || cfg!(target_os = "macos")
     }
 
-    /// Whether the setting's own name has every word of the filter.
-    pub(super) fn named(self, filter: &str) -> bool {
-        let label = self.label().to_lowercase();
-        filter.split_whitespace().all(|word| label.contains(word))
-    }
-
     pub(super) fn matches(self, filter: &str) -> bool {
         let (label, _, keywords) = self.entry();
         let label = label.to_lowercase();
@@ -362,6 +356,61 @@ impl SearchField {
                 .split_whitespace()
                 .all(|word| label.contains(word) || keywords.contains(word))
     }
+}
+
+/// Something the filter finds: a page, or one setting on a page.
+#[derive(Clone, Copy)]
+pub(super) enum Hit {
+    Page(RailEntry),
+    Field(SearchField),
+}
+
+impl Hit {
+    pub(super) fn is_page(self, page: Page) -> bool {
+        matches!(self, Self::Page(entry) if entry.page == page)
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Page(entry) => entry.title,
+            Self::Field(field) => field.label(),
+        }
+    }
+
+    /// Lower comes first: the name itself, then names with every word, then what
+    /// only other words find. A page wins by name; a setting is the closer answer
+    /// to another word.
+    fn rank(self, filter: &str) -> u8 {
+        let title = self.title().to_lowercase();
+        let page = matches!(self, Self::Page(_));
+        if title == filter.trim() {
+            u8::from(!page)
+        } else if filter.split_whitespace().all(|word| title.contains(word)) {
+            2 + u8::from(!page)
+        } else {
+            4 + u8::from(page)
+        }
+    }
+}
+
+/// Every page and setting a lowercase filter finds, best first. The rail lists
+/// them in this order and Enter opens the first.
+pub(super) fn search(filter: &str, available: impl Fn(Page) -> bool) -> Vec<Hit> {
+    if filter.trim().is_empty() {
+        return vec![];
+    }
+    let pages = RAIL_GROUPS
+        .iter()
+        .flat_map(|(_, entries)| *entries)
+        .filter(|entry| rail_matches(**entry, filter) && available(entry.page))
+        .map(|entry| Hit::Page(*entry));
+    let fields = SearchField::ALL
+        .into_iter()
+        .filter(|field| field.matches(filter) && field.offered() && available(field.page()))
+        .map(Hit::Field);
+    let mut found: Vec<_> = pages.chain(fields).collect();
+    found.sort_by_key(|hit| hit.rank(filter));
+    found
 }
 
 pub(super) fn rail_matches(item: RailEntry, filter: &str) -> bool {
@@ -483,8 +532,8 @@ pub(super) fn settings_status_pill(p: Palette, label: &'static str, color: u32) 
 #[cfg(test)]
 mod tests {
     use super::{
-        Activity, Page, RailEntry, SearchField, page_title, settings_loading_text, settings_pill,
-        visible_rail,
+        Activity, Hit, Page, RailEntry, SearchField, page_title, search, settings_loading_text,
+        settings_pill, visible_rail,
     };
 
     fn all(_: Page) -> bool {
@@ -612,9 +661,39 @@ mod tests {
         for (i, field) in SearchField::ALL.into_iter().enumerate() {
             assert_ne!(page_title(field.page()), "Settings", "{field:?}");
             assert!(field.matches(&field.label().to_lowercase()), "{field:?}");
-            assert!(field.named(&field.label().to_lowercase()), "{field:?}");
             assert!(!SearchField::ALL[..i].contains(&field), "{field:?} twice");
         }
+    }
+
+    #[test]
+    fn the_name_typed_is_the_first_answer() {
+        let titles = |query: &str| {
+            search(query, all)
+                .into_iter()
+                .map(Hit::title)
+                .collect::<Vec<_>>()
+        };
+        let first = |query: &str| titles(query)[0];
+        // Pages by name, before settings that share the word.
+        assert_eq!(titles("hosts")[..2], ["Hosts", "All hosts overview"]);
+        assert_eq!(
+            titles("notifications"),
+            ["Notifications", "Phone push alerts"]
+        );
+        assert_eq!(first("sessions"), "Sessions");
+        assert_eq!(first("updates"), "Updates & about");
+        // Settings by name, and by words only their keywords have.
+        assert_eq!(first("starting mode"), "Starting mode");
+        assert_eq!(first("theme"), "Theme");
+        assert_eq!(first("font"), "Text size");
+        assert_eq!(first("brave"), "Web search");
+        assert!(titles("  ").is_empty());
+        assert!(titles("no such setting").is_empty());
+        assert!(
+            !search("legacy", without_legacy)
+                .iter()
+                .any(|hit| hit.is_page(Page::Legacy))
+        );
     }
 
     #[test]

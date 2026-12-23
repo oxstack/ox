@@ -58,7 +58,7 @@ Write the result of each line as pass, fail (with what happened) or skipped (wit
 
 Use the phone on cellular, away from the laptop's network, for these checks.
 
-- [ ] In **Settings → Remote access**, turn on **Remote access by host key**. The page shows the host's `iroh://` address. `ox host doctor` reports the listener on, where the host key is kept, and the home relay connected.
+- [ ] In **Settings → Remote access**, turn on **Access by host key**. The page shows the host's `iroh://` address. `ox host doctor` reports the listener on, where the host key is kept, and the home relay connected.
 - [ ] Run `ox host pair`, scan the QR code in OX Mobile, and paste a second invitation into **Pair a host** on another desktop. Both pair. **Paired hosts** on the phone and **Settings → Hosts** on the desktop show the host's name, not its address.
 - [ ] Wait six minutes and try an unused invitation: pairing fails. Try an invitation that was already used on another unpaired device: pairing fails.
 - [ ] Run `ox host pair --worker-host` and paste it into **Pair a host** on another OX Desktop with **Also let this computer run workers on it** ticked. The host appears in **Settings → Hosts** and in **Worker links**.

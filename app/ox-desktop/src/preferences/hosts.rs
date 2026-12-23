@@ -1556,8 +1556,10 @@ impl Render for Hosts {
                 p, "add-host", "Pair host", self.review.is_none(), !self.busy,
                 cx.listener(|s, _, w, cx| s.add(w, cx)),
             )).child(kit::toolbar_button(p, "cancel-pair-host", "Cancel", !self.busy,
-                cx.listener(|s, _, _, cx| {
+                cx.listener(|s, _, w, cx| {
                     s.pairing = false;
+                    // Cancelled, so there is no form left to come back to.
+                    s.address.update(cx, |field, cx| field.set_value("", w, cx));
                     cx.notify();
                 }))));
         page.child(list).child(detail)

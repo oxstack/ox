@@ -59,7 +59,7 @@ The same installer adds **OX Desktop** to your application launcher. It runs on 
 ### Pair a phone
 
 1. Install OX Mobile on your phone. Use the [iPhone TestFlight beta or the Android Google Play beta](#install-and-first-run), or the [Android build guide](app/ox-mobile/README.md#run-on-android).
-2. On the host, open **Settings → Remote access**, turn on **Remote access by host key**, then choose **Pair a device**. Or run `ox host pair`.
+2. On the host, open **Settings → Remote access**, turn on **Access by host key**, then choose **Pair a device**. Or run `ox host pair`.
 3. Open OX Mobile and choose **Scan pairing QR code**. Scan the QR shown on the host. You can also paste the invitation under **Pair a host**.
 4. On iPhone, open **Host settings → Notifications** to turn alerts on and choose which events send them.
 

@@ -820,8 +820,7 @@ impl crate::app::Workspace {
             Some(saved) => self.select(saved, w, cx),
             None if self.local.is_some() => {
                 self.set_active(None);
-                self.close_hosts(cx);
-                self.page = None;
+                self.show_workbench(cx);
             }
             None => return,
         }
