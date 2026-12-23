@@ -57,6 +57,17 @@ pub(crate) fn agent_start_choices(
         .collect()
 }
 
+/// The starting mode to show once the host answered, or did not. A failed read
+/// leaves the last answer. A failed save may have changed the host, so nothing
+/// is claimed until the next read.
+pub(crate) fn policy_after(
+    shown: Option<HostPolicy>,
+    answer: Option<HostPolicy>,
+    saving: bool,
+) -> Option<HostPolicy> {
+    answer.or(if saving { None } else { shown })
+}
+
 /// Who answers the approvals and questions of a worker an agent started,
 /// matching Desktop's `Settings › Accounts › Agents › Worker requests`.
 pub(crate) fn worker_request_choices(b: Behavior) -> [(&'static str, Behavior); 2] {
@@ -183,6 +194,15 @@ pub(crate) fn terminal_worker_ceiling_choices(b: Behavior) -> [(&'static str, Le
 mod tests {
     use super::*;
     use ox_desk_core::desktop_behavior;
+
+    #[test]
+    fn a_failed_read_keeps_the_starting_mode_and_a_failed_save_does_not() {
+        let shown = Some(HostPolicy::AlwaysYolo);
+        let read = Some(HostPolicy::FollowInterface);
+        assert_eq!(policy_after(shown, read, false), read);
+        assert_eq!(policy_after(shown, None, false), shown);
+        assert_eq!(policy_after(shown, None, true), None);
+    }
 
     #[test]
     fn the_sessions_summary_names_the_start_that_applies() {

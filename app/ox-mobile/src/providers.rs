@@ -212,7 +212,8 @@ impl Providers {
         view
     }
 
-    fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Read what the host reports. Everything typed here stays.
+    pub(crate) fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
             return;
         }
@@ -246,6 +247,13 @@ impl Providers {
                             .filter(|key| key.configured && (key.saved || key.environment))
                             .map(|key| key.name)
                             .collect();
+                        // The new provider has the key this message asked for.
+                        this.message.take_if(|message| {
+                            message
+                                .key
+                                .as_ref()
+                                .is_some_and(|key| this.keys_set.contains(key))
+                        });
                         if !snapshot.lossless_input_modalities
                             && let Some(editor) = &mut this.model_editor
                         {
@@ -1380,6 +1388,7 @@ impl Providers {
                             footer.child(
                                 button("add-new-provider-key", "Add its API key")
                                     .w_full()
+                                    .disabled(self.busy)
                                     .on_click(cx.listener(move |_, _, _, cx| {
                                         arcade::haptics::trigger(arcade::haptics::Haptic::Light);
                                         cx.emit(AddKey(key.clone()));

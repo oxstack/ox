@@ -1,8 +1,8 @@
 use crate::{
     arcade::{self, Palette, Tone},
     host_behavior::{
-        agent_start_choices, automatic_titles_choices, idle_minutes_choices, sessions_summary,
-        terminal_worker_ceiling_choices, worker_request_choices,
+        agent_start_choices, automatic_titles_choices, idle_minutes_choices, policy_after,
+        sessions_summary, terminal_worker_ceiling_choices, worker_request_choices,
     },
     mobile::{Mobile, button, scroll},
 };
@@ -263,15 +263,16 @@ fn send(
                 return;
             }
             state.request = None;
+            state.current =
+                policy_after(state.current, result.as_ref().ok().copied(), edit.is_some());
             match result {
                 Ok(policy) => {
-                    state.current = Some(policy);
                     state.selected = Some(policy);
                     state.saved = edit.is_some();
                 }
                 Err(error) => {
-                    state.current = None;
-                    state.selected = None;
+                    // A choice not yet saved survives a failed refresh.
+                    state.selected = state.current.and(state.selected);
                     state.error = Some(if error.kind() == io::ErrorKind::AlreadyExists {
                         "This host's starting mode changed. Refresh and choose again.".into()
                     } else if edit.is_some() && error.kind() == io::ErrorKind::InvalidInput {

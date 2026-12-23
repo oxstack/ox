@@ -2,6 +2,7 @@ use super::{MarkdownLayout, Mobile, Screen, button, column, projects_view::Field
 use crate::{
     arcade::{self, Palette, Tone},
     code_copy,
+    routine_drafts::{DraftKey, RoutineDrafts, SaveAnswer},
     routine_times::local as format_time,
 };
 use gpui::{
@@ -69,7 +70,7 @@ pub(super) struct Routines {
     draft: Option<Draft>,
     /// Edits left with Back or by opening something else, until they are
     /// saved, discarded or the host is removed.
-    kept: Vec<(DraftKey, Draft)>,
+    drafts: RoutineDrafts<Draft>,
     emit_form: Option<EmitForm>,
     webhook_form: Option<WebhookForm>,
     preview: Vec<i64>,
@@ -77,26 +78,26 @@ pub(super) struct Routines {
     error: Option<String>,
     notice: Option<&'static str>,
     generation: u64,
+    /// The generation `request` was sent with. Leaving the screen moves
+    /// `generation` on while the request stays.
+    request_generation: u64,
     request_read_only: bool,
     request: Option<Task<()>>,
     poll: Option<Task<()>>,
 }
 
-/// Which routine an unsaved edit belongs to: the host, the project the list
-/// was open for, and the routine, or none for a new one.
-#[derive(Clone, PartialEq, Eq)]
-struct DraftKey {
-    pairing: String,
-    project: Option<String>,
-    routine: Option<String>,
-}
-
 impl Routines {
-    /// Start over for another project or host. Unsaved edits stay.
+    /// Start over for another project or host. Unsaved edits stay, and so does
+    /// the wait for a save: its answer decides whether the edit is unsaved.
     pub(super) fn reset(&mut self) {
-        let kept = std::mem::take(&mut self.kept);
+        let drafts = std::mem::take(&mut self.drafts);
+        if !self.request_read_only
+            && let Some(request) = self.request.take()
+        {
+            request.detach();
+        }
         *self = Self {
-            kept,
+            drafts,
             generation: self.generation.wrapping_add(1),
             ..Self::default()
         };
@@ -104,7 +105,7 @@ impl Routines {
 
     /// Drop the unsaved edits of a pairing that was removed.
     pub(super) fn forget_drafts(&mut self, pairing: &str) {
-        self.kept.retain(|(key, _)| key.pairing != pairing);
+        self.drafts.forget_pairing(pairing);
     }
 
     pub(super) fn title(&self) -> &'static str {
@@ -271,12 +272,22 @@ impl Mobile {
                 return;
             }
         }
+        if saving
+            .as_ref()
+            .is_some_and(|key| self.routines.drafts.saving(key))
+        {
+            return;
+        }
         let Some(client) = self.client.clone() else {
             return;
         };
         let pairing = client.local_pairing_id().to_owned();
         self.routines.generation = self.routines.generation.wrapping_add(1);
         let generation = self.routines.generation;
+        self.routines.request_generation = generation;
+        if let Some(key) = &saving {
+            self.routines.drafts.save_sent(key.clone());
+        }
         self.routines.request_read_only = read_only;
         self.routines.poll = None;
         self.routines.error = None;
@@ -294,6 +305,16 @@ impl Mobile {
         self.routines.request = Some(cx.spawn_in(window, async move |view, cx| {
             let result = task.await;
             let _ = view.update_in(cx, |app, window, cx| {
+                // The edit may have been left, or its host closed, while it was
+                // being saved. Once the host has it, it is no longer unsaved.
+                if let Some(key) = &saving {
+                    let answer = match &result {
+                        Ok(reply) if reply.error.is_none() => SaveAnswer::Saved,
+                        Ok(_) => SaveAnswer::Refused,
+                        Err(_) => SaveAnswer::Unknown,
+                    };
+                    app.routines.drafts.save_answered(key, answer);
+                }
                 if app
                     .client
                     .as_ref()
@@ -303,14 +324,25 @@ impl Mobile {
                 }
                 if app.routines.generation != generation {
                     if !read_only {
-                        app.routines.request = None;
-                        app.routines.request_read_only = false;
-                        // The edit was left while it was being saved. Once the
-                        // host has it, it is no longer an unsaved draft.
-                        if result.as_ref().is_ok_and(|reply| reply.error.is_none())
-                            && let Some(saved) = &saving
+                        // Another project's list may have its own request now.
+                        let current = app.routines.request_generation == generation;
+                        if current {
+                            app.routines.request = None;
+                            app.routines.request_read_only = false;
+                        }
+                        // Navigation left the form itself in place.
+                        if let Some(key) = &saving
+                            && app.routines.draft.is_some()
+                            && app.open_routine_key().as_ref() == Some(key)
                         {
-                            app.routines.kept.retain(|(key, _)| key != saved);
+                            match result {
+                                Ok(reply) => {
+                                    app.receive_routines(reply, Outcome::Save, window, cx);
+                                }
+                                Err(error) => app.routines.error = Some(error.to_string()),
+                            }
+                            cx.notify();
+                            return;
                         }
                         if app.screen == Screen::Routines {
                             match result {
@@ -322,9 +354,11 @@ impl Mobile {
                                         app.refresh_routines(window, cx);
                                     }
                                 }
-                                Err(error) => {
+                                Err(error) if current => {
                                     app.routines.error = Some(error.to_string());
                                 }
+                                // The kept edit says its save has no answer.
+                                Err(_) => {}
                             }
                             cx.notify();
                         }

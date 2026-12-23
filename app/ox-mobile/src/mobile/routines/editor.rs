@@ -474,24 +474,25 @@ impl Mobile {
         if draft.contents(cx) != draft.opened_as {
             draft.choosing_backup = None;
             draft.restored = true;
-            self.routines.kept.retain(|(kept, _)| *kept != key);
-            self.routines.kept.push((key, draft));
+            self.routines.drafts.keep(key, draft);
         }
     }
 
     pub(super) fn has_kept_draft(&self, routine: Option<&str>) -> bool {
         self.routine_draft_key(routine)
-            .is_some_and(|key| self.routines.kept.iter().any(|(kept, _)| *kept == key))
+            .is_some_and(|key| self.routines.drafts.has(&key))
     }
 
     fn take_kept_draft(&mut self, routine: Option<&str>) -> Option<Draft> {
         let key = self.routine_draft_key(routine)?;
-        let index = self
-            .routines
-            .kept
-            .iter()
-            .position(|(kept, _)| *kept == key)?;
-        Some(self.routines.kept.remove(index).1)
+        self.routines.drafts.take(&key)
+    }
+
+    /// Whether the form on screen is on its way to the host, also when it was
+    /// sent before the person left and came back.
+    fn saving_open_routine(&self) -> bool {
+        self.open_routine_key()
+            .is_some_and(|key| self.routines.drafts.saving(&key))
     }
 
     fn discard_routine_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -499,6 +500,9 @@ impl Mobile {
             return;
         };
         light_tap();
+        if let Some(key) = self.open_routine_key() {
+            self.routines.drafts.discard(&key);
+        }
         let base = draft.base;
         self.start_routine_draft((!base.id.is_empty()).then_some(base), window, cx);
     }
@@ -514,7 +518,7 @@ impl Mobile {
         if draft.choosing_backup.is_some() {
             return None;
         }
-        let busy = self.routines.request.is_some();
+        let busy = self.routines.request.is_some() || self.saving_open_routine();
         let stale = self.newer_routine(draft).is_some();
         Some(
             column()
@@ -613,16 +617,26 @@ impl Mobile {
         let Some(draft) = &self.routines.draft else {
             return column();
         };
-        let busy = self.routines.request.is_some();
+        let busy = self.routines.request.is_some() || self.saving_open_routine();
         if let Some(backup) = draft.choosing_backup {
             return self.routine_route_picker(draft, backup, busy, palette, cx);
         }
         let mut view = column();
-        if draft.restored {
+        let unconfirmed = self
+            .open_routine_key()
+            .is_some_and(|key| self.routines.drafts.unconfirmed(&key));
+        if draft.restored || unconfirmed {
             view = view.child(
                 actions()
                     .justify_between()
-                    .child(note("Unsaved draft", palette))
+                    .child(note(
+                        if unconfirmed {
+                            "The host did not confirm the last save. Check the list before saving again."
+                        } else {
+                            "Unsaved draft"
+                        },
+                        palette,
+                    ))
                     .child(
                         button("routine-discard-draft", "Discard")
                             .disabled(busy)

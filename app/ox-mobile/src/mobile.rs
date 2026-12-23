@@ -2713,8 +2713,9 @@ impl Mobile {
         }
         Self::dismiss_keyboard(window, cx);
         // The provider screen holds the paired client it was opened for.
-        // Leaving it drops the wait and the form.
-        if self.screen == Screen::Providers && screen != Screen::Providers {
+        // Leaving it drops the wait and the form. Its key prompt is a step
+        // within it, so a half-typed provider is still there on Back.
+        if !matches!(screen, Screen::Providers | Screen::ProviderKeys) {
             self.providers = None;
         }
         let sign_in = |screen| {
@@ -8098,7 +8099,7 @@ impl Mobile {
                 }
             }
             Screen::ProviderKeys if back == Screen::Providers => {
-                // The list is read again, so the card shows the key just saved.
+                // The same list and form, read again to show the key just saved.
                 return self.open_providers(window, cx);
             }
             _ => {}
@@ -10308,6 +10309,13 @@ impl Mobile {
     }
 
     fn open_providers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.screen == Screen::ProviderKeys
+            && let Some(providers) = self.providers.clone()
+        {
+            providers.update(cx, |providers, cx| providers.load(window, cx));
+            self.navigate(Screen::Providers, window, cx);
+            return;
+        }
         let Some(client) = self.client.clone() else {
             return;
         };
