@@ -1,6 +1,7 @@
 use super::{Agent, PtyInput, RefuseReason, ReplaceOutcome, Screen, Terminal};
 use super::{TerminalCommand, quote};
 use std::{
+    collections::VecDeque,
     ffi::OsString,
     path::Path,
     process::Command,
@@ -933,10 +934,10 @@ fn a_word_the_program_never_shows_stays_as_typed() {
 }
 
 #[test]
-fn a_correction_longer_than_the_terminal_queue_arrives_whole() {
+fn a_correction_waits_behind_more_input_than_the_terminal_takes_at_once() {
     let temp = tempfile::tempdir().unwrap();
-    // The program stops reading until more input is waiting than the system
-    // takes at once, so the change is written in several parts.
+    // The program reads nothing until more input is waiting than the system
+    // takes at once. The change itself goes out after all of it.
     let filler = "\x1b[D".repeat(4000);
     let (tty, screen, events) = agent(
         temp.path(),
@@ -961,6 +962,79 @@ fn a_correction_longer_than_the_terminal_queue_arrives_whole() {
     } else {
         assert_eq!(outcome, ReplaceOutcome::Refused(RefuseReason::Timeout));
     }
+}
+
+/// Takes a few bytes at a time, and nothing every other time.
+#[derive(Default)]
+struct Narrow {
+    taken: Vec<u8>,
+    writes: usize,
+}
+
+impl std::io::Write for Narrow {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.writes += 1;
+        if self.writes.is_multiple_of(2) {
+            return Err(std::io::ErrorKind::WouldBlock.into());
+        }
+        let count = bytes.len().min(3);
+        self.taken.extend(&bytes[..count]);
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_correction_written_in_parts_stays_whole_and_in_order() {
+    let screen = Mutex::new(Screen::with_engine(
+        super::ghostty::Engine::new((10, 40)).unwrap(),
+    ));
+    let show = |output: &str| screen.lock().unwrap().process(output.as_bytes());
+    show("\x1b[?2004h❯ fix teh");
+    let (input, queue) = flume::unbounded();
+    let (answer, outcome) = flume::bounded(1);
+    input.send(PtyInput::typed("fix teh".into())).unwrap();
+    let answer = Box::new(move |outcome| answer.try_send(outcome).unwrap());
+    let replace = PtyInput::replace("teh".into(), "the".into(), " ".into(), answer);
+    input.send(replace).unwrap();
+    for later in ["now", "\r"] {
+        input.send(PtyInput::typed(later.into())).unwrap();
+    }
+    let change = "fix teh\x7f\x7f\x7f\x1b[200~the \x1b[201~";
+    let mut corrector = super::Corrector::new(Some(Agent::Claude));
+    let (mut master, mut pending) = (Narrow::default(), VecDeque::new());
+    let mut settled = false;
+    // As in `pump`: the next step waits until everything before it is written.
+    while master.taken.len() < change.len() + 4 {
+        corrector.take_input(&queue);
+        while pending.is_empty()
+            && super::advance_input(
+                &mut master,
+                &mut pending,
+                &mut corrector,
+                &screen,
+                true,
+                || false,
+            )
+            .unwrap()
+            .is_some()
+        {
+            corrector.take_input(&queue);
+        }
+        if master.taken.len() == change.len() && !settled {
+            assert_eq!(master.taken, change.as_bytes());
+            assert!(outcome.is_empty(), "the prompt has not shown it");
+            show("\r\x1b[2K❯ fix the ");
+            settled = true;
+        }
+        super::write_input(&mut master, &mut pending).unwrap();
+        assert!(master.writes < 1000);
+    }
+    assert_eq!(outcome.try_recv(), Ok(ReplaceOutcome::Applied));
+    assert_eq!(master.taken, format!("{change}now\r").as_bytes());
 }
 
 #[test]
@@ -990,6 +1064,35 @@ fn a_program_or_terminal_that_ends_during_the_wait_is_answered() {
     assert_eq!(outcome.recv_timeout(LIMIT), ended);
     wait(&screen, &events, |s| s.outcome.is_some());
     assert_eq!(std::fs::read(&read).unwrap(), b"fix teh");
+}
+
+#[test]
+fn a_correction_queued_as_the_program_ends_is_answered() {
+    for _ in 0..20 {
+        let temp = tempfile::tempdir().unwrap();
+        let (tty, screen, _events) = agent(temp.path(), "exit");
+        // Ask all the time, so some requests cross the end of the program.
+        let deadline = Instant::now() + LIMIT;
+        let mut asked = Vec::new();
+        loop {
+            let (answer, outcome) = flume::bounded(1);
+            let answer = Box::new(move |outcome| answer.try_send(outcome).unwrap());
+            let replace = PtyInput::replace("teh".into(), "the".into(), String::new(), answer);
+            tty.queue_input(replace);
+            asked.push(outcome);
+            if screen.lock().unwrap().outcome.is_some() {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+        }
+        for outcome in asked {
+            let outcome = outcome.recv_timeout(LIMIT);
+            assert!(
+                matches!(outcome, Ok(ReplaceOutcome::Refused(_))),
+                "{outcome:?}"
+            );
+        }
+    }
 }
 
 #[test]

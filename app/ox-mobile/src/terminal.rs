@@ -531,7 +531,7 @@ impl Terminal {
             runtime: None,
             suggests: crate::preferences::terminal_spelling(),
             replaces_text: false,
-            spelling: Spelling::new(crate::preferences::terminal_ignored_words()),
+            spelling: Spelling::new(),
             spelling_check: None,
             spelling_refused: None,
             spelling_actions: None,
@@ -1162,7 +1162,8 @@ impl Terminal {
 
     /// Ask about the word that just ended, after its keys are on their way.
     fn check_spelling(&mut self, cx: &mut Context<Self>) {
-        let Some(check) = self.spelling.take_check() else {
+        let Some(check) = (self.spelling).take_check(crate::preferences::terminal_ignored_words)
+        else {
             return;
         };
         self.spelling_check = Some(cx.spawn(async move |this, cx| {
@@ -2630,14 +2631,15 @@ impl Terminal {
                                 .accessibility_label(format!("Never offer a fix for {word}"))
                                 .on_click(cx.listener(move |terminal, _, _, cx| {
                                     terminal.spelling_actions = None;
-                                    let words = terminal.spelling.ignore(&word);
+                                    let words = terminal.spelling.ignore(
+                                        &word,
+                                        crate::preferences::terminal_ignored_words(),
+                                    );
                                     if crate::preferences::save_terminal_ignored_words(&words)
                                         .is_err()
                                     {
-                                        terminal.notice = Some(
-                                            "The word is ignored until this terminal closes. It could not be saved."
-                                                .into(),
-                                        );
+                                        terminal.notice =
+                                            Some("The ignored word could not be saved.".into());
                                     }
                                     cx.notify();
                                 })),
@@ -2654,14 +2656,12 @@ impl Terminal {
                                     cx.notify();
                                 })),
                         )
-                        .child(
-                            button("terminal-fix-close", "Close")
-                                .ghost()
-                                .on_click(cx.listener(|terminal, _, _, cx| {
-                                    terminal.spelling_actions = None;
-                                    cx.notify();
-                                })),
-                        ),
+                        .child(button("terminal-fix-close", "Close").ghost().on_click(
+                            cx.listener(|terminal, _, _, cx| {
+                                terminal.spelling_actions = None;
+                                cx.notify();
+                            }),
+                        )),
                 ),
         )
     }

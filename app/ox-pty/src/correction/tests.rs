@@ -393,6 +393,133 @@ fn the_screen_has_to_agree_with_the_record() {
     bench.times_out("teh");
 }
 
+/// Types `typed` while the program shows only `shown`.
+fn dropped(agent: Agent, typed: &str, shown: &str) -> Bench {
+    let mut bench = Bench::sized(agent, (10, 60));
+    for key in typed.chars() {
+        bench.keys(&key.to_string());
+    }
+    bench.show(&match agent {
+        Agent::Claude => format!("\x1b[H\x1b[2J❯\u{a0}{shown}"),
+        Agent::Codex => format!("\x1b[H\x1b[2J› {shown}"),
+        Agent::OpenCode => format!("\x1b[H\x1b[2J  ┃\r\n  ┃  {shown}"),
+    });
+    bench
+}
+
+#[test]
+fn a_dropped_key_leaves_the_text_as_it_is() {
+    for agent in [Agent::Claude, Agent::Codex, Agent::OpenCode] {
+        for (typed, shown, old) in [
+            // A blank inside the word's tail, before the word and behind it.
+            ("fix teh bu", "fix tehbu", "teh bu"),
+            ("fix teh", "fixteh", "teh"),
+            ("fix teh ", "fix teh", "teh "),
+            // One of two blanks.
+            ("fix teh  bu", "fix teh bu", "teh  bu"),
+            ("fix teh  ", "fix teh ", "teh  "),
+            // A key a menu took, further back than the least that is compared.
+            (
+                "fix teh 1internationalization",
+                "fix teh internationalization",
+                "teh 1internationalization",
+            ),
+            (
+                "fix teh internationalization",
+                "fix tehinternationalization",
+                "teh internationalization",
+            ),
+            // More on the screen than was typed.
+            ("fix teh bu", "fix teh  bu", "teh bu"),
+            ("fix teh bu", "fix te h bu", "teh bu"),
+        ] {
+            dropped(agent, typed, shown).times_out(old);
+        }
+        // What was typed before the word is not erased.
+        dropped(
+            agent,
+            "1 fix a long sentence with teh",
+            "fix a long sentence with teh",
+        )
+        .corrects("teh", "the", " ");
+        // Blanks that all show are counted.
+        dropped(agent, "fix teh  bu", "fix teh  bu").corrects("teh  bu", "the  bu", "");
+        dropped(agent, "fix  teh", "fix  teh").corrects("teh", "the", " ");
+    }
+}
+
+#[test]
+fn undo_checks_the_whole_text_too() {
+    let mut bench = Bench::new();
+    bench.type_text("fix teh ");
+    bench.corrects("teh ", "the ", "");
+    bench.prompt("fix the ");
+    bench.written();
+    assert_eq!(bench.outcome(), Some(ReplaceOutcome::Applied));
+    // A menu takes the first key of the next word, and its blank is lost.
+    for key in "1internationalization".chars() {
+        bench.keys(&key.to_string());
+    }
+    bench.prompt("fix the internationalization");
+    bench.times_out("the 1internationalization");
+    assert_eq!(
+        bench.corrector.record.text,
+        "fix the 1internationalization "
+    );
+}
+
+#[test]
+fn a_new_row_hides_at_most_one_blank() {
+    let rows = "\x1b[H\x1b[2J❯ fix teh\r\n  bu";
+    let mut bench = Bench::new();
+    bench.type_text("fix teh bu");
+    bench.show(rows);
+    bench.corrects("teh bu", "the bu", "");
+    let mut bench = Bench::new();
+    bench.type_text("fix teh  bu");
+    bench.show(rows);
+    bench.times_out("teh  bu");
+    // The cursor alone on the next row.
+    for (typed, fits) in [("fix teh", true), ("fix teh ", true), ("fix teh  ", false)] {
+        let mut bench = Bench::new();
+        bench.type_text(typed);
+        bench.show("\x1b[H\x1b[2J❯ fix teh\r\n  ");
+        let old = &typed[4..];
+        if fits {
+            bench.corrects(old, "the", "");
+        } else {
+            bench.times_out(old);
+        }
+    }
+}
+
+#[test]
+fn a_change_is_confirmed_only_when_all_of_it_shows() {
+    let mut bench = Bench::new();
+    bench.type_text("fix teh bu");
+    bench.corrects("teh bu", "the bu", "");
+    bench.prompt("fix thebu");
+    bench.wait(SETTLE - TICK);
+    assert_eq!(bench.outcome(), None);
+    bench.wait(TICK);
+    assert_eq!(bench.outcome(), Some(ReplaceOutcome::Unconfirmed));
+}
+
+#[test]
+fn a_blank_at_the_edge_of_opencodes_box_is_confirmed_but_not_erased() {
+    let mut bench = Bench::sized(Agent::OpenCode, (10, 40));
+    for key in "teh".chars() {
+        bench.keys(&key.to_string());
+    }
+    bench.show("\x1b[H\x1b[2J ┃  teh");
+    bench.corrects("teh", "the", " ");
+    // The cursor cannot move past the edge, so the blank does not show.
+    bench.show("\x1b[H\x1b[2J ┃  the");
+    bench.written();
+    assert_eq!(bench.outcome(), Some(ReplaceOutcome::Applied));
+    bench.times_out("the ");
+}
+
 #[test]
 fn a_first_word_and_a_hidden_cursor_are_fine() {
     let mut bench = Bench::new();
@@ -590,6 +717,26 @@ fn a_typed_paste_holds_later_keys_until_it_shows() {
     bench.paste("yes ");
     assert_eq!(bench.keys("1"), "");
     assert_eq!(bench.wait(SETTLE), "1");
+    // The menu took those keys. Pastes after it are held only until they show.
+    bench.prompt("hello x");
+    bench.paste(" and");
+    assert_eq!(bench.keys("y"), "");
+    assert_eq!(
+        bench.wait(SETTLE),
+        "y",
+        "the record still has the menu's key"
+    );
+    bench.prompt("hello x andy");
+    for (word, screen) in [
+        (" more ", "hello x andy more "),
+        ("words", "hello x andy more words"),
+    ] {
+        bench.paste(word);
+        assert_eq!(bench.keys("z"), "");
+        bench.keys("\x7f");
+        bench.prompt(screen);
+        assert_eq!(bench.written(), "z\x7f", "{word:?} shows");
+    }
     // Programs that are not agents are not held.
     let mut bench = Bench::new();
     bench.corrector.agent = None;

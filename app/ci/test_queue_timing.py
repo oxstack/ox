@@ -6,7 +6,7 @@ import queue_timing as timing
 
 
 SCOPE = dict(docs_only=False, full=False, native=False, packages=False, mac_package=False,
-             mobile=False, focused=[])
+             mobile=False, corrections=True, focused=[])
 HEAD = "a" * 40
 BASE = "b" * 40
 
@@ -44,6 +44,11 @@ class QueueTiming(unittest.TestCase):
         optional = job("Optional experiment", "failure")
         self.assertEqual(timing.compare_scope(actual("success", [optional]), SCOPE)[0],
                          "full green with omitted failures")
+
+    def test_a_scope_from_before_the_correction_lane_does_not_expect_it(self):
+        older = {key: value for key, value in SCOPE.items() if key != "corrections"}
+        self.assertFalse(timing.scoped_jobs(older) & timing.CORRECTIONS)
+        self.assertTrue(timing.CORRECTIONS <= timing.scoped_jobs(SCOPE))
 
     def test_missing_focused_lane_is_not_evidence(self):
         scope = dict(SCOPE, focused=["macos-26"])

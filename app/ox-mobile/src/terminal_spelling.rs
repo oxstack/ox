@@ -91,7 +91,6 @@ pub(crate) struct Spelling {
     record: Record,
     /// The host refused a change, so nothing is offered until Return.
     paused: bool,
-    ignored: Vec<String>,
     offer: Option<Offer>,
     asked: Option<Check>,
     sent: Option<Sent>,
@@ -125,14 +124,13 @@ fn reversible(fix: &str) -> bool {
 }
 
 impl Spelling {
-    pub(crate) fn new(ignored: Vec<String>) -> Self {
+    pub(crate) fn new() -> Self {
         let mut record = Record::new();
         // The prompt of a program that was not started here can hold text.
         record.forget();
         Self {
             record,
             paused: false,
-            ignored,
             offer: None,
             asked: None,
             sent: None,
@@ -143,7 +141,7 @@ impl Spelling {
     /// Another connection or session: answers to earlier changes are lost.
     pub(crate) fn reset(&mut self) {
         let ids = self.ids;
-        *self = Self::new(std::mem::take(&mut self.ignored));
+        *self = Self::new();
         self.ids = ids;
     }
 
@@ -269,7 +267,6 @@ impl Spelling {
             && word.starts_with(char::is_alphabetic)
             && word.ends_with(char::is_alphabetic)
             && !word.chars().skip(1).any(char::is_uppercase)
-            && !self.ignored.contains(&word.to_lowercase())
     }
 
     /// Drop an offer whose word can no longer be replaced.
@@ -285,9 +282,15 @@ impl Spelling {
         });
     }
 
-    /// The next word for the spell checker, once.
-    pub(crate) fn take_check(&mut self) -> Option<Check> {
-        self.asked.take()
+    /// The next word for the spell checker, once. The ignored words are read
+    /// each time, because Settings and other terminals change them too.
+    pub(crate) fn take_check(&mut self, ignored: impl FnOnce() -> Vec<String>) -> Option<Check> {
+        let check = self.asked.take()?;
+        if ignored().contains(&check.word.to_lowercase()) {
+            self.offer = None;
+            return None;
+        }
+        Some(check)
     }
 
     /// The spell checker's answer. Returns whether there is a fix to offer.
@@ -405,16 +408,17 @@ impl Spelling {
         }
     }
 
-    /// Never offer a fix for `word` again. Returns the list to save.
-    pub(crate) fn ignore(&mut self, word: &str) -> String {
+    /// Never offer a fix for `word` again. Adds it to the saved words and
+    /// returns the list to save.
+    pub(crate) fn ignore(&mut self, word: &str, mut ignored: Vec<String>) -> String {
         let word = word.to_lowercase();
         self.offer = None;
-        self.ignored.retain(|ignored| *ignored != word);
-        self.ignored.push(word);
-        let mut saved = self.ignored.join("\n");
+        ignored.retain(|other| *other != word);
+        ignored.push(word);
+        let mut saved = ignored.join("\n");
         while saved.len() >= IGNORED_CAPACITY {
-            self.ignored.remove(0);
-            saved = self.ignored.join("\n");
+            ignored.remove(0);
+            saved = ignored.join("\n");
         }
         saved
     }
@@ -584,11 +588,11 @@ mod tests {
     fn asked(text: &str) -> Option<String> {
         let mut spelling = after_return();
         write(&mut spelling, text);
-        spelling.take_check().map(|check| check.word)
+        spelling.take_check(Vec::new).map(|check| check.word)
     }
 
     fn after_return() -> Spelling {
-        let mut spelling = Spelling::new(Vec::new());
+        let mut spelling = Spelling::new();
         spelling.follow(&keys("\r"), true);
         spelling
     }
@@ -597,7 +601,7 @@ mod tests {
     fn offered() -> Spelling {
         let mut spelling = after_return();
         write(&mut spelling, "fix teh ");
-        let check = spelling.take_check().unwrap();
+        let check = spelling.take_check(Vec::new).unwrap();
         assert!(spelling.answer(check.id, Some("the".into())));
         spelling
     }
@@ -677,7 +681,7 @@ mod tests {
     fn a_dot_inside_a_name_ends_the_offer() {
         let mut spelling = after_return();
         write(&mut spelling, "fix mian.");
-        let check = spelling.take_check().unwrap();
+        let check = spelling.take_check(Vec::new).unwrap();
         assert!(spelling.answer(check.id, Some("main".into())));
         write(&mut spelling, "r");
         assert_eq!(shown(&spelling), None);
@@ -685,15 +689,18 @@ mod tests {
 
     #[test]
     fn a_word_needs_a_known_start() {
-        let mut spelling = Spelling::new(Vec::new());
+        let mut spelling = Spelling::new();
         write(&mut spelling, "teh ");
-        assert!(spelling.take_check().is_none(), "text may stand before it");
+        assert!(
+            spelling.take_check(Vec::new).is_none(),
+            "text may stand before it"
+        );
         write(&mut spelling, "teh ");
-        assert!(spelling.take_check().is_some());
+        assert!(spelling.take_check(Vec::new).is_some());
         // The same after a key that can move the cursor.
         spelling.follow(&key("left"), true);
         write(&mut spelling, "teh ");
-        assert!(spelling.take_check().is_none());
+        assert!(spelling.take_check(Vec::new).is_none());
     }
 
     #[test]
@@ -741,16 +748,16 @@ mod tests {
         };
         let mut spelling = after_return();
         spelling.follow(&word, true);
-        assert_eq!(spelling.take_check().unwrap().word, "teh");
+        assert_eq!(spelling.take_check(Vec::new).unwrap().word, "teh");
         let mut spelling = after_return();
         spelling.follow(&word, false);
-        assert!(spelling.take_check().is_none());
+        assert!(spelling.take_check(Vec::new).is_none());
         // A keyboard that puts the space before the next swiped word.
         let mut spelling = after_return();
         for text in ["fix", " teh", " now"] {
             spelling.follow(&Input::Paste { text: text.into() }, true);
         }
-        assert_eq!(spelling.take_check().unwrap().word, "teh");
+        assert_eq!(spelling.take_check(Vec::new).unwrap().word, "teh");
     }
 
     #[test]
@@ -768,7 +775,7 @@ mod tests {
         write(&mut spelling, "g ");
         assert_eq!(shown(&spelling), None);
         // An answer that comes too late is for no one.
-        let check = spelling.take_check().unwrap();
+        let check = spelling.take_check(Vec::new).unwrap();
         assert!(!spelling.answer(check.id - 1, Some("the".into())));
     }
 
@@ -785,7 +792,7 @@ mod tests {
         spelling.follow(&backspaces(1), true);
         assert_eq!(shown(&spelling), None);
         write(&mut spelling, "n ");
-        assert_eq!(spelling.take_check().unwrap().word, "ten");
+        assert_eq!(spelling.take_check(Vec::new).unwrap().word, "ten");
     }
 
     #[test]
@@ -812,13 +819,13 @@ mod tests {
         ] {
             let mut spelling = after_return();
             write(&mut spelling, "fix teh ");
-            let check = spelling.take_check().unwrap();
+            let check = spelling.take_check(Vec::new).unwrap();
             assert_eq!(spelling.answer(check.id, Some(fix.into())), fits, "{fix:?}");
             assert_eq!(shown(&spelling).is_some(), fits, "{fix:?}");
         }
         let mut spelling = after_return();
         write(&mut spelling, "fix teh ");
-        let check = spelling.take_check().unwrap();
+        let check = spelling.take_check(Vec::new).unwrap();
         assert!(!spelling.answer(check.id, None));
     }
 
@@ -835,7 +842,7 @@ mod tests {
         // Typed twice in this prompt, it stands there twice.
         let mut twice = after_return();
         write(&mut twice, "teh teh ");
-        let check = twice.take_check().unwrap();
+        let check = twice.take_check(Vec::new).unwrap();
         twice.answer(check.id, Some("the".into()));
         assert!(twice.chip(|| "❯ teh teh ".into()).is_some());
     }
@@ -864,14 +871,14 @@ mod tests {
         // The record followed both changes.
         assert_eq!(spelling.record.text, "fix teh bu");
         write(&mut spelling, "g ");
-        assert_eq!(spelling.take_check().unwrap().word, "bug");
+        assert_eq!(spelling.take_check(Vec::new).unwrap().word, "bug");
     }
 
     #[test]
     fn a_fix_of_several_words_can_be_undone() {
         let mut spelling = after_return();
         write(&mut spelling, "alot ");
-        let check = spelling.take_check().unwrap();
+        let check = spelling.take_check(Vec::new).unwrap();
         spelling.answer(check.id, Some("a lot".into()));
         let (id, ..) = tapped(&mut spelling);
         spelling.replaced(id, &ReplaceOutcome::Applied);
@@ -886,10 +893,10 @@ mod tests {
         assert!(!spelling.replaced(id + 1, &refused()), "another change");
         assert!(spelling.replaced(id, &refused()));
         write(&mut spelling, " teh ");
-        assert!(spelling.take_check().is_none());
+        assert!(spelling.take_check(Vec::new).is_none());
         spelling.follow(&keys("\r"), true);
         write(&mut spelling, "teh ");
-        assert!(spelling.take_check().is_some());
+        assert!(spelling.take_check(Vec::new).is_some());
     }
 
     #[test]
@@ -902,7 +909,7 @@ mod tests {
         // Only what was typed after it is known.
         assert_eq!(spelling.record.text, "bu");
         write(&mut spelling, "g teh ");
-        assert_eq!(spelling.take_check().unwrap().word, "teh");
+        assert_eq!(spelling.take_check(Vec::new).unwrap().word, "teh");
     }
 
     #[test]
@@ -911,7 +918,7 @@ mod tests {
         let mut spelling = offered();
         let (id, ..) = tapped(&mut spelling);
         write(&mut spelling, "bgu ");
-        let check = spelling.take_check().unwrap();
+        let check = spelling.take_check(Vec::new).unwrap();
         assert!(spelling.answer(check.id, Some("bug".into())));
         assert_eq!(shown(&spelling), None, "until the host has answered");
         spelling.replaced(id, &ReplaceOutcome::Applied);
@@ -947,20 +954,35 @@ mod tests {
     #[test]
     fn an_ignored_word_is_left_alone() {
         let mut spelling = offered();
-        let saved = spelling.ignore("Teh");
+        let saved = spelling.ignore("Teh", Vec::new());
+        assert_eq!(saved, "teh");
         assert_eq!(shown(&spelling), None);
-        write(&mut spelling, "teh ");
-        assert!(spelling.take_check().is_none());
-        let mut later = Spelling::new(parse_ignored(&saved));
-        write(&mut later, "fix Teh ");
-        assert!(later.take_check().is_none());
-        // A reconnect keeps the list, and a full one drops its oldest word.
-        later.reset();
-        assert_eq!(later.ignored, ["teh"]);
-        let mut full = Spelling::new((0..2000).map(|n| format!("word{n}")).collect());
-        let saved = full.ignore("teh");
+        // This terminal and any other read the saved words.
+        for mut terminal in [spelling, after_return()] {
+            write(&mut terminal, "Teh ");
+            assert!(terminal.take_check(|| parse_ignored(&saved)).is_none());
+            assert!(terminal.offer.is_none());
+        }
+        let full = (0..2000).map(|n| format!("word{n}")).collect();
+        let saved = offered().ignore("teh", full);
         assert!(saved.len() < IGNORED_CAPACITY);
-        assert!(saved.ends_with("\nteh"));
+        assert!(
+            saved.ends_with("\nteh"),
+            "a full list drops its oldest word"
+        );
+    }
+
+    #[test]
+    fn open_terminals_share_the_saved_ignored_words() {
+        let (mut one, mut two) = (offered(), offered());
+        let saved = one.ignore("teh", Vec::new());
+        let saved = two.ignore("wich", parse_ignored(&saved));
+        assert_eq!(saved, "teh\nwich");
+        // Cleared in Settings, then another word is ignored in an open terminal.
+        let saved = one.ignore("recieve", parse_ignored(""));
+        assert_eq!(saved, "recieve");
+        write(&mut two, "teh ");
+        assert!(two.take_check(|| parse_ignored(&saved)).is_some());
     }
 
     #[test]

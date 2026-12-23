@@ -12,7 +12,7 @@ use std::{
     path::PathBuf,
     process::{Child, Command, Stdio},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -329,6 +329,9 @@ impl TerminalProbe {
 
 pub struct Terminal {
     input: flume::Sender<PtyInput>,
+    /// The other end of `input` once the program is gone. A correction queued
+    /// at that moment is still answered, by whoever empties the queue last.
+    ended: Arc<OnceLock<flume::Receiver<PtyInput>>>,
     wake: UnixStream,
     display: Arc<Mutex<Display>>,
     activity: Arc<TerminalActivity>,
@@ -414,8 +417,10 @@ impl Terminal {
             ..Screen::with_engine(engine)
         }));
         let activity = Arc::new(TerminalActivity::new(interactive_shell));
+        let ended = Arc::new(OnceLock::new());
         let terminal = Self {
             input,
+            ended: Arc::clone(&ended),
             wake,
             display: Arc::new(Mutex::new(Display {
                 size,
@@ -451,6 +456,7 @@ impl Terminal {
                     );
                     result.map_err(|e| e.to_string())
                 });
+                discard(ended.get_or_init(|| events));
                 activity.exited.store(true, Ordering::Release);
                 *activity.foreground.lock().unwrap() = None;
                 worker_screen.lock().unwrap().outcome = Some(result);
@@ -481,11 +487,10 @@ impl Terminal {
     /// Queue input whose effect on an agent's prompt is known.
     pub fn queue_input(&self, input: PtyInput) -> bool {
         self.activity.touch();
-        if self.input.try_send(input).is_err() {
+        if self.ended.get().is_some() || self.input.try_send(input).is_err() {
             return false;
         }
-        self.notify();
-        true
+        self.queued()
     }
     /// Wait for space in the PTY input queue without blocking the caller's executor.
     pub async fn send_input_async(&self, data: Vec<u8>) -> bool {
@@ -495,7 +500,15 @@ impl Terminal {
     /// Like [`Self::queue_input`], waiting for space in the queue.
     pub async fn queue_input_async(&self, input: PtyInput) -> bool {
         self.activity.touch();
-        if self.input.send_async(input).await.is_err() {
+        if self.ended.get().is_some() || self.input.send_async(input).await.is_err() {
+            return false;
+        }
+        self.queued()
+    }
+
+    fn queued(&self) -> bool {
+        if let Some(input) = self.ended.get() {
+            discard(input);
             return false;
         }
         self.notify();
@@ -795,6 +808,11 @@ const ECHO_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const EXIT_TAIL_BYTES: usize = 1024 * 1024;
 const EXIT_TAIL_DEADLINE: Duration = Duration::from_millis(25);
 
+/// Drop queued input. Corrections in it answer that the terminal ended.
+fn discard(input: &flume::Receiver<PtyInput>) {
+    while input.try_recv().is_ok() {}
+}
+
 /// Reusable storage for one batch of program output.
 struct Output {
     buffer: [u8; 16384],
@@ -884,7 +902,7 @@ impl Output {
 }
 
 /// Write queued input until the program stops taking it.
-fn write_input(master: &mut File, pending: &mut VecDeque<u8>) -> io::Result<bool> {
+fn write_input(master: &mut impl Write, pending: &mut VecDeque<u8>) -> io::Result<bool> {
     match master.write(pending.as_slices().0) {
         Ok(n) => {
             pending.drain(..n);
@@ -903,6 +921,34 @@ fn write_input(master: &mut File, pending: &mut VecDeque<u8>) -> io::Result<bool
         }
         Err(e) => Err(e),
     }
+}
+
+/// Take the next step of the queued input. `None` when there is nothing to do
+/// yet, or whether something was written.
+fn advance_input(
+    master: &mut impl Write,
+    pending: &mut VecDeque<u8>,
+    corrector: &mut Corrector,
+    screen: &Mutex<Screen>,
+    up_to_date: bool,
+    line_mode: impl FnOnce() -> bool,
+) -> io::Result<Option<bool>> {
+    Ok(Some(
+        match corrector.advance(Instant::now(), screen, up_to_date, line_mode) {
+            Step::Write(bytes) => {
+                pending.extend(bytes);
+                false
+            }
+            // Leave no time for the screen to change after the check. What the
+            // terminal does not take now goes out before any other input.
+            Step::Correct(bytes) => {
+                pending.extend(bytes);
+                write_input(master, pending)?
+            }
+            Step::Again => false,
+            Step::Rest => return Ok(None),
+        },
+    ))
 }
 
 /// The terminal's local modes. The master reports the ones the program set.
@@ -942,7 +988,7 @@ fn pump(
             // drop queued input so bounded `send_input_async` callers never stall.
             pending.clear();
             corrector.clear();
-            while input.try_recv().is_ok() {}
+            discard(input);
         } else {
             corrector.take_input(input);
         }
@@ -978,19 +1024,19 @@ fn pump(
                 // A full batch means that more output is waiting.
                 up_to_date = output.total < READ_BATCH_LIMIT;
             }
-            let line_mode =
-                || local_modes(master.as_raw_fd()).is_none_or(|modes| modes & libc::ICANON != 0);
-            match corrector.advance(Instant::now(), screen, up_to_date, line_mode) {
-                Step::Write(bytes) => pending.extend(bytes),
-                // Leave no time for the screen to change after the check.
-                Step::Correct(bytes) => {
-                    pending.extend(bytes);
-                    if write_input(master, &mut pending)? {
-                        activity.touch();
-                    }
-                }
-                Step::Again => {}
-                Step::Rest => break,
+            let fd = master.as_raw_fd();
+            let line_mode = || local_modes(fd).is_none_or(|modes| modes & libc::ICANON != 0);
+            match advance_input(
+                master,
+                &mut pending,
+                &mut corrector,
+                screen,
+                up_to_date,
+                line_mode,
+            )? {
+                Some(true) => activity.touch(),
+                Some(false) => {}
+                None => break,
             }
             corrector.take_input(input);
         }
@@ -1076,7 +1122,7 @@ fn pump(
             if !slave_open {
                 pending.clear();
                 corrector.clear();
-                while input.try_recv().is_ok() {}
+                discard(input);
             }
             if output.total > 0 {
                 activity.touch();

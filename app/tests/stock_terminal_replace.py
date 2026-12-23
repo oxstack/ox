@@ -470,8 +470,12 @@ def positions(client, columns):
         key = client.start()
         text = (key + " word" * columns)[:column - 1] + " "
         client.put(text)
-        if client.name == "opencode":  # nobody types this many keys at once
-            client.expect(lambda _: len(client.draft().split()) == len(text.split()), 15, "the words")
+        # Nobody types this many keys at once, and a client that shows a paste
+        # too late leaves the host without a record of it.
+        began = time.monotonic()
+        client.expect(lambda _: client.draft().endswith(text.strip()), 15, "the words")
+        if time.monotonic() - began > 0.2 and client.name != "opencode":
+            client.late.add("record")
         # The new word may have been refused, so undo and fix what is there.
         for typed, old, new, suffix in (("teh", "teh", "the", " "), ("", "the ", "teh ", ""),
                                         ("bu", "teh bu", "the bu", "")):
@@ -652,6 +656,27 @@ def permission_menu_over_a_draft(client):
     return permission_menu(client, "fix teh")
 
 
+def key_for_a_menu(client):
+    """A key that answers a menu is in the host's record but not in the prompt."""
+    first = client.start()
+    client.type(f"{first} RUNTOOL", 0.03)
+    client.enter(first)
+    time.sleep(0.4)
+    key = client.start()
+    client.type(f"{key} fix teh ")
+    client.expect(lambda screen: MENU[client.name] in str(screen), 20, "the permission menu")
+    client.settle(0.3, 2)
+    client.key("y")
+    client.expect(lambda screen: MENU[client.name] not in str(screen), 10, "the menu to close")
+    client.finish()
+    client.type("internationalization")
+    # A Backspace for the answer too would remove the blank before the word.
+    outcome = client.replace("teh yinternationalization", "the yinternationalization")
+    if outcome != "timeout":
+        client.fail(outcome)
+    client.check(key, "fix teh internationalization")
+
+
 def pause(client):
     """A prompt too long to read times out once, then waits for Return."""
     key = client.start()
@@ -763,12 +788,16 @@ def main():
                   columns) for columns in options.columns or (80, 46)]
         cases += [(case.__name__.replace("_", " "), case, 80) for case in (
             before_the_request, in_flight, after_the_request, stalled, first_word, commands, permission_menu,
-            permission_menu_over_a_draft, pause, swiped_return, letters, streaming, menus)]
+            permission_menu_over_a_draft, key_for_a_menu, pause, swiped_return, letters, streaming, menus)]
         for label, case, columns in cases:
             if options.only and not any(label.startswith(only) for only in options.only):
                 continue
             if case is pause and name == "opencode":
                 continue  # every row of its prompt has the marker, so none is too far away
+            # Claude Code gives keys to the draft while there is one, and Return
+            # answers OpenCode's menus, which ends the record.
+            if case is key_for_a_menu and name != "codex":
+                continue
             began, opened = time.monotonic(), None
             try:
                 opened = client(columns)

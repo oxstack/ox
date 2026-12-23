@@ -6,6 +6,7 @@
 //! the word only when both agree. Any doubt leaves the text as it was typed.
 
 use crate::{Grid, InputModes, Row, Screen};
+use ox_terminal_grid::CellWidth;
 use std::{
     collections::VecDeque,
     sync::Mutex,
@@ -19,7 +20,7 @@ use record::{MAX_TYPED_PASTE, MAX_WORD, Record, Unfit};
 /// How long the prompt may take to show the typed word, and then the new one.
 /// The tests start processes on busy machines, so they wait longer.
 const SETTLE: Duration = Duration::from_millis(if cfg!(test) { 3000 } else { 250 });
-/// How many typed characters the screen has to show, without blanks.
+/// How many typed characters the screen has to show at least, without blanks.
 const COMPARED: usize = 16;
 /// How many rows of the prompt are read, counted from the cursor.
 const PROMPT_ROWS: usize = 6;
@@ -220,18 +221,6 @@ impl Drop for Replace {
     }
 }
 
-impl Record {
-    /// The last characters the screen has to show, without blanks.
-    fn compared(&self) -> Vec<char> {
-        let mut tail: Vec<_> = (self.text.chars().rev())
-            .filter(|character| !character.is_whitespace())
-            .take(COMPARED)
-            .collect();
-        tail.reverse();
-        tail
-    }
-}
-
 impl From<Unfit> for RefuseReason {
     fn from(unfit: Unfit) -> Self {
         match unfit {
@@ -242,13 +231,38 @@ impl From<Unfit> for RefuseReason {
     }
 }
 
+/// What stands between two characters of the prompt.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum Gap {
+    /// This many blank cells in one row.
+    Blanks(usize),
+    /// A new row, or the start of the prompt. Programs break rows at a blank,
+    /// which they may not show, and inside long words.
+    #[default]
+    Row,
+}
+
+impl Gap {
+    const NONE: Self = Self::Blanks(0);
+
+    /// Whether `typed` blanks can look like this. A new row hides how many
+    /// blanks it took, so an `exact` count needs at most one.
+    fn fits(self, typed: usize, exact: bool) -> bool {
+        match self {
+            Self::Blanks(shown) => shown == typed,
+            Self::Row => typed <= 1 || !exact,
+        }
+    }
+}
+
 /// The prompt up to the cursor.
 #[derive(Default, Eq, PartialEq)]
 struct Prompt {
     cursor: (u16, u16),
-    /// Every character that is not blank, and whether a blank or the edge of
-    /// the prompt stands before it.
-    text: Vec<(char, bool)>,
+    /// Every character that is not blank, and what stands before it.
+    text: Vec<(char, Gap)>,
+    /// What stands between the text and the cursor.
+    end: Gap,
     /// A letter or digit stands under the cursor.
     inside_word: bool,
     /// The rows lead to the agent's prompt marker.
@@ -323,12 +337,21 @@ impl Prompt {
             }
         }
         for (row, start, end) in rows.into_iter().rev() {
-            for column in start..end.min(row.cells.len()) {
-                if !blank(row, column) {
-                    let edge = column == start || blank(row, column - 1);
-                    let mut characters = row.cells[column].text.chars();
-                    (prompt.text).extend(characters.next().map(|character| (character, edge)));
-                    prompt.text.extend(characters.map(|c| (c, false)));
+            prompt.end = Gap::Row;
+            for cell in row.cells.iter().take(end).skip(start) {
+                // The rest of a wide character, or the room one did not fit in.
+                if matches!(cell.width, CellWidth::Continuation | CellWidth::WrapSpacer) {
+                    continue;
+                }
+                if cell.text.chars().all(char::is_whitespace) {
+                    if let Gap::Blanks(count) = &mut prompt.end {
+                        *count += 1;
+                    }
+                    continue;
+                }
+                for character in cell.text.chars() {
+                    let gap = std::mem::replace(&mut prompt.end, Gap::NONE);
+                    prompt.text.push((character, gap));
                 }
             }
         }
@@ -347,19 +370,41 @@ impl Prompt {
         prompt
     }
 
-    fn shows(&self, typed: &[char]) -> bool {
-        self.text.len() >= typed.len()
-            && self.text[self.text.len() - typed.len()..]
-                .iter()
-                .map(|(character, _)| character)
-                .eq(typed)
+    /// Whether `typed` arrived, whose last `exact` characters were just
+    /// written. Blanks at the end do not count: OpenCode keeps the cursor
+    /// inside its box, so a blank at the edge is never seen. `shows` does count
+    /// them, so nothing is erased there.
+    fn confirms(mut self, typed: &str, exact: usize) -> bool {
+        let text = typed.trim_end();
+        self.end = Gap::Row;
+        let blanks = typed.chars().count() - text.chars().count();
+        self.shows(text, exact.saturating_sub(blanks)).is_some()
     }
 
-    /// Whether a blank or the marker stands before the last `count` characters.
-    fn starts_at_edge(&self, count: usize) -> bool {
-        (self.text.len().checked_sub(count))
-            .and_then(|at| self.text.get(at))
-            .is_some_and(|(_, edge)| *edge)
+    /// Whether `typed` ends at the cursor, and what stands before the part
+    /// that was compared: at least the last `exact` characters, with the same
+    /// blanks, because a correction erases by their number.
+    fn shows(&self, typed: &str, exact: usize) -> Option<Gap> {
+        let mut shown = self.text.iter().rev();
+        let mut gap = self.end;
+        let (mut blanks, mut letters) = (0, 0);
+        for (index, character) in typed.chars().rev().enumerate() {
+            if index >= exact && letters >= COMPARED {
+                break;
+            }
+            if character.is_whitespace() {
+                blanks += 1;
+                continue;
+            }
+            let (found, before) = shown.next()?;
+            if *found != character || !gap.fits(blanks, index < exact) {
+                return None;
+            }
+            (gap, blanks) = (*before, 0);
+            letters += 1;
+        }
+        // The first blanks may be only some of those on the screen.
+        (blanks == 0 || gap != Gap::NONE).then_some(gap)
     }
 }
 
@@ -497,8 +542,11 @@ impl Corrector {
                 until,
             } => {
                 let until = until.unwrap_or(now + SETTLE);
+                let written = replace.as_ref().map_or(0, |replace| {
+                    replace.new.chars().count() + replace.suffix.chars().count()
+                });
                 let shown = self.prompt(screen).is_some_and(|prompt| {
-                    prompt.shows(&self.record.compared()) && Some(&prompt) != before.as_ref()
+                    Some(&prompt) != before.as_ref() && prompt.confirms(&self.record.text, written)
                 });
                 if !shown && now < until && !self.queue.iter().any(PtyInput::interrupts) {
                     self.turn = Turn::Hold {
@@ -508,11 +556,15 @@ impl Corrector {
                     };
                     return Step::Rest;
                 }
+                // A menu may have taken it, so the record would not match the
+                // screen again and every later paste would wait in vain.
+                if !shown {
+                    self.record.forget();
+                }
                 if let Some(mut replace) = replace {
                     replace.answer(if shown {
                         ReplaceOutcome::Applied
                     } else {
-                        self.record.forget();
                         ReplaceOutcome::Unconfirmed
                     });
                 }
@@ -576,16 +628,17 @@ impl Corrector {
     /// `None` while the screen may still catch up.
     fn check(&self, old: &str, screen: &Mutex<Screen>) -> Option<Result<Prompt, RefuseReason>> {
         let prompt = self.prompt(screen)?;
-        if prompt.inside_word || !prompt.marked || !prompt.shows(&self.record.compared()) {
+        if prompt.inside_word || !prompt.marked {
             return None;
         }
+        // All of `old` and the blank before it: one Backspace is sent for each
+        // of its characters, and the program may have dropped a key.
+        let before = prompt.shows(&self.record.text, old.chars().count() + 1)?;
         if prompt.command {
             return Some(Err(RefuseReason::Command));
         }
         // Nothing typed before the word says where it starts.
-        if self.record.text.len() == old.len()
-            && !prompt.starts_at_edge(old.chars().filter(|c| !c.is_whitespace()).count())
-        {
+        if self.record.text.len() == old.len() && before == Gap::NONE {
             return None;
         }
         Some(Ok(prompt))

@@ -223,6 +223,10 @@ python3 app/tests/stock_terminal_replace.py app/target/debug/examples/terminal_d
 A slow machine may refuse a correction. The text then has to stay exactly as it
 was typed, and at least three quarters of the corrections have to be applied.
 
+CI runs each client in its own `Corrections in agent prompts` job, on the
+baseline and the latest version: for changes to the terminal, this fixture or
+the workflow, for every merge candidate, and nightly on the latest version.
+
 [`agent_terminal.py`](../app/ox-mobile/tests/fixtures/agent_terminal.py) checks
 the phone's side on an Android emulator. It installs nothing: first install a
 debug app built with `OX_PAIRED_TERMINAL_SMOKE=1`. The emulator's own spell

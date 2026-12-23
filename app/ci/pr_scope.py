@@ -64,6 +64,11 @@ def lanes(paths, full_ci):
     mobile = (*shared, "app/ox-host-web/src/*", "app/ox-host-protocol/*",
               "app/ox-mobile/*", "app/packaging/ox-desktop.png", "app/packaging/ox-mobile-icon.png",
               ".github/workflows/mobile.yml")
+    # What decides whether a stock agent's prompt takes a correction.
+    corrections = ("app/ox-pty/*", "app/common/terminal_record.rs", "app/ox-host-web/src/operator.rs",
+                   "app/tests/stock_terminal_replace.py", "app/ci/stock-clients.sh", "app/ci/stock-opencode.sh",
+                   "app/gate.toml", ".github/actions/ghostty-vt/*", "app/ci/ghostty-vt.sh",
+                   ".github/workflows/ci.yml", "app/ci/pr_scope.py")
     native_tests = (
         *build_inputs, "src/*.rs", "tests/*.rs", "app/ox-*/*.rs",
         "app/ox-*/tests/*", "app/tests/*",
@@ -88,7 +93,7 @@ def lanes(paths, full_ci):
         focused.append("ubuntu-24.04")
     return {"native": full_ci or touched(native_tests), "packages": packages,
             "mac_package": mac_package, "focused": focused, "full": full_ci,
-            "mobile": full_ci or touched(mobile)}
+            "mobile": full_ci or touched(mobile), "corrections": full_ci or touched(corrections)}
 
 
 def delivery_channels(paths):
