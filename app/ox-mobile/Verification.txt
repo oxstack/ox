@@ -137,7 +137,8 @@ checks, so app/Cargo.toml turns those checks off for that crate. It also
 aborts when Android refuses an event because the last accessibility client
 has just left. The patched GpuiInputActivity drops such an event. While
 a field was being edited, the app aborted at the 24th and the 5th disconnect
-without that change and kept running through 400 with it.
+without that change. With it the app kept running through 400 client
+connections, 333 of which it logged as the last client disconnecting.
 
 Open on a phone: TalkBack speech, focus order and gestures, including next to
 OX's native accessibility views; scrolling and frame pacing at 90 and 120 Hz;

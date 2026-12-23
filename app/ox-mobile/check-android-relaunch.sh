@@ -178,11 +178,15 @@ wait_for "the pairing form to reach accessibility clients" 60 exposes 'content-d
   || diagnose "Android accessibility clients cannot see OX Mobile's controls."
 read -r field_x field_y < <(python3 - "$tree" <<'PY'
 import re, sys, xml.etree.ElementTree as ET
-field = next(node for node in ET.parse(sys.argv[1]).iter("node") if node.get("content-desc") == "Host address or link")
+nodes = {node.get("content-desc"): node for node in ET.parse(sys.argv[1]).iter("node")}
+field = nodes["Host address or link"]
+# A screen reader must not speak the pairing code, and must say a switch is one.
+assert nodes["Pairing code"].get("password") == "true", "the pairing code is not a password field"
+assert nodes["Reduce motion"].get("checkable") == "true", "Reduce motion is not a switch"
 left, top, right, bottom = map(int, re.findall(r"\d+", field.get("bounds")))
 print((left + right) // 2, (top + bottom) // 2)
 PY
-) || diagnose "The host field has no accessible bounds."
+) || diagnose "The pairing fields or the Reduce motion switch are not exposed as they should be."
 timeout 20 "$adb" shell input tap "$field_x" "$field_y"
 sleep 1
 timeout 20 "$adb" shell input text ox-fixture

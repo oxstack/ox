@@ -185,11 +185,6 @@ mod gpui_impl {
 
     pub(crate) fn copy_text(key: String, text: &str, cx: &mut App) {
         let succeeded = crate::turn_review::write_clipboard(text);
-        // GPUI's Android editor reads its own clipboard store for in-app paste.
-        #[cfg(target_os = "android")]
-        if succeeded {
-            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.to_owned()));
-        }
         arcade::haptics::trigger(if succeeded {
             arcade::haptics::Haptic::Light
         } else {

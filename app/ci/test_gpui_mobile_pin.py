@@ -41,6 +41,10 @@ class GpuiMobilePin(unittest.TestCase):
             # Rust attaches the accessibility tree through this method. Without
             # it TalkBack finds no OX screen and only a log line says so.
             self.assertIn("View gpuiA11yHost()", activity)
+            # Without this guard the app aborts when the last accessibility
+            # client leaves while a field changes, for example TalkBack turning off.
+            self.assertRegex(
+                activity, r"onRequestSendAccessibilityEvent\([^)]*\) \{\s*return manager\.isEnabled\(\)")
         # Both Android packages copy this font from the example app.
         self.assertTrue(
             (checkout / "example/android/gradle/app/src/main/assets/fonts/NotoColorEmoji.ttf").is_file())

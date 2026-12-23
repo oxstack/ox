@@ -5,8 +5,6 @@ use crate::{
     signin_policy::SignInRuntime,
     turn_review,
 };
-#[cfg(target_os = "android")]
-use gpui::ClipboardItem;
 use gpui::{
     AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
     ParentElement as _, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
@@ -977,10 +975,6 @@ fn copy_sign_in_text(
     cx: &mut Context<Mobile>,
 ) {
     let ok = turn_review::write_clipboard(text);
-    #[cfg(target_os = "android")]
-    if ok {
-        cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
-    }
     if ok {
         arcade::haptics::trigger(arcade::haptics::Haptic::Light);
         app.notice = Some(copied_notice.into());

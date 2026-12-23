@@ -234,8 +234,9 @@ GPUI's own controls now reach Android accessibility services. On an Android 15
 emulator, `uiautomator` listed the pairing screen's buttons, switch and fields
 with their labels, and marked the code field as a password. Before the
 gpui-mobile update it listed unlabeled containers. The Android launch check
-covers this. No one has listened to these screens with TalkBack, and they sit
-beside the native conversation and pairing entries above.
+asserts the pair button, both fields, the password mark, the Reduce motion
+switch and typed text. No one has listened to these screens with TalkBack, and
+they sit beside the native conversation and pairing entries above.
 
 On physical devices, check speech and gestures in the transcript, composer,
 approvals and settings. Include iPhone Dynamic Type, dictation, text
