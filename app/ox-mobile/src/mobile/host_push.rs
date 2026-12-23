@@ -2,7 +2,7 @@
 //! for the paired host, set a custom HTTPS push relay origin, or switch back to
 //! the built-in OX push service.
 
-use super::{Mobile, button, column, keyboard};
+use super::{Mobile, button, column, keyboard_for};
 use crate::{
     alert_settings,
     arcade::{self, Palette, Tone},
@@ -16,6 +16,7 @@ use gpui_component::{
     Disableable as _, Selectable as _,
     input::{Input, InputState},
 };
+use gpui_mobile::KeyboardType;
 use ox_host_web::push_service::{self, PushService};
 
 pub(super) struct HostPush {
@@ -35,7 +36,7 @@ impl HostPush {
         let origin_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("https://push.example"));
         let subscription = cx.subscribe_in(&origin_input, window, |_, _, event, window, cx| {
-            keyboard(event, window, cx);
+            keyboard_for(KeyboardType::URL, event, window, cx);
             cx.notify();
         });
         Self {

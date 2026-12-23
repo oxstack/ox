@@ -8,6 +8,19 @@
 #import "Composer.h"
 #import "PushBridge.h"
 
+bool ox_ios_open_url(const uint8_t *bytes, size_t length) {
+    if (bytes == NULL || !NSThread.isMainThread) return false;
+    NSString *text = [[NSString alloc] initWithBytes:bytes length:length encoding:NSUTF8StringEncoding];
+    NSURL *url = text == nil ? nil : [NSURL URLWithString:text];
+    if (url == nil) return false;
+    [UIApplication.sharedApplication openURL:url options:@{} completionHandler:nil];
+    return true;
+}
+
+void ox_ios_clear_clipboard(void) {
+    UIPasteboard.generalPasteboard.items = @[];
+}
+
 bool ox_ios_copy_patch(const uint8_t *bytes, size_t length) {
     if (bytes == NULL || length == 0 || !NSThread.isMainThread) return false;
     @autoreleasepool {
@@ -35,16 +48,17 @@ static UIColor *OXArcadeColor(uint32_t darkHex, uint32_t lightHex) {
     }];
 }
 
-static BOOL OXViewContainsFirstResponder(UIView *view) {
+static UIView *OXFirstResponder(UIView *view) {
     if (view.isFirstResponder) {
-        return YES;
+        return view;
     }
     for (UIView *subview in view.subviews) {
-        if (OXViewContainsFirstResponder(subview)) {
-            return YES;
+        UIView *responder = OXFirstResponder(subview);
+        if (responder != nil) {
+            return responder;
         }
     }
-    return NO;
+    return nil;
 }
 
 @interface ProbeViewController : UIViewController
@@ -96,8 +110,7 @@ static void OXResumeFrames(void *context);
     ]];
 
     gpui_ios_set_embedded();
-    gpui_ios_register_app();
-    gpui_ios_run_demo();
+    ox_ios_run_app();
     _gpuiWindow = gpui_ios_get_window();
     _gpuiController = (__bridge UIViewController *)gpui_ios_view_controller(_gpuiWindow);
     NSAssert(_gpuiWindow && _gpuiController, @"GPUI did not create an embedded window");
@@ -233,7 +246,7 @@ static void OXResumeFrames(void *context) {
         if (!self.isFirstResponder
             && self.viewIfLoaded.window != nil
             && self.presentedViewController == nil
-            && !OXViewContainsFirstResponder(self.view)) {
+            && OXFirstResponder(self.view) == nil) {
             [self becomeFirstResponder];
         }
     } else if (!shortcuts && self.isFirstResponder) {
@@ -315,6 +328,14 @@ static void OXPresentPendingApprovalNotice(void);
     self.window = nil;
 }
 @end
+
+void ox_ios_reload_keyboard(void) {
+    // GPUI makes its text view first responder on a later turn of the queue.
+    dispatch_async(dispatch_get_main_queue(), ^{
+        ProbeAppDelegate *app = (ProbeAppDelegate *)UIApplication.sharedApplication.delegate;
+        [OXFirstResponder(app.mobileController.viewIfLoaded) reloadInputViews];
+    });
+}
 
 static void OXPresentPendingApprovalNotice(void) {
     if (OXPendingApprovalNotice == nil) {

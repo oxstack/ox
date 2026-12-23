@@ -3,12 +3,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
-// Rust entry point defined by the probe.
-void gpui_ios_register_app(void);
+// Rust entry point: starts GPUI and opens its window. Main thread only.
+void ox_ios_run_app(void);
 
 // iOS embedding functions exported by the pinned gpui-mobile revision.
 void gpui_ios_set_embedded(void);
-void gpui_ios_run_demo(void);
 void *gpui_ios_get_window(void);
 void *gpui_ios_view_controller(void *window);
 void gpui_ios_layout_view(void *window);
@@ -71,6 +70,12 @@ void ox_mobile_composer_event(uint64_t epoch, uint64_t revision, uint32_t action
 // pan scrolls the GPUI content, as a scroll view with on-drag dismissal would.
 void ox_ios_composer_end_editing(void);
 
+// Paste in the native composer when the clipboard holds an image and no text.
+// The encoded bytes are valid only for the call; a zero length means UIKit
+// could not read the image it offered.
+void ox_mobile_composer_paste_image(uint64_t epoch, uint64_t revision,
+                                    const uint8_t *bytes, size_t length);
+
 // The phone's light or dark appearance changed while OX Mobile is on screen.
 // Rust re-reads it on its own turn, and only acts on the System choice.
 void ox_mobile_appearance_changed(void);
@@ -85,6 +90,15 @@ void ox_ios_haptic(uint8_t kind);
 // The user completed a left-edge swipe-back gesture in UIKit. Rust handles the
 // navigation on its own turn using the same guards as the Back button.
 void ox_mobile_edge_back(void);
+
+// Show the keys of a changed keyboard type while a GPUI field keeps focus.
+void ox_ios_reload_keyboard(void);
+
+// Open a link with the app the system chose for it. Main thread only.
+bool ox_ios_open_url(const uint8_t *url, size_t length);
+
+// Empty the system clipboard. Main thread only.
+void ox_ios_clear_clipboard(void);
 
 // Copy exactly this UTF-8 slice to the system clipboard on the main thread.
 bool ox_ios_copy_patch(const uint8_t *text, size_t length);
