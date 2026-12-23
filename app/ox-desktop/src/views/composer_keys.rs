@@ -233,6 +233,7 @@ impl Workbench {
     /// The draft changed: start at the first row, and forget a dismissal of another word.
     pub(super) fn completion_changed(&mut self, editor: &Entity<TextareaState>, cx: &App) {
         self.keys.index = 0;
+        self.keys.scroll.scroll_to_item(0);
         let editor = editor.read(cx);
         let text = editor.value();
         let word = token(&text, editor.cursor()).map_or(text.as_ref(), |range| &text[range]);
