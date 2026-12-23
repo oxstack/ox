@@ -39,10 +39,15 @@
      }
  
      @Override protected void onDestroy() {
-@@ -66,6 +82,39 @@
+@@ -66,6 +82,44 @@
          return view;
      }
  
++    // Android 13 and newer calls the callback OxBack registers instead.
++    @Override public void onBackPressed() {
++        if (!oxBack()) super.onBackPressed();
++    }
++
 +    @Override public boolean dispatchTouchEvent(MotionEvent event) {
 +        if (terminalPinch == null) {
 +            terminalPinch = new ScaleGestureDetector(this,
@@ -79,7 +84,7 @@
      public void gpuiShowKeyboard(int keyboardType, long session) {
          runOnUiThread(() -> {
              if (input == null) {
-@@ -162,7 +211,9 @@
+@@ -162,7 +216,9 @@
          }
  
          @Override public boolean onKeyPreIme(int code, KeyEvent event) {
@@ -90,7 +95,7 @@
                  nativeIme(session, 4, "", 0, 0);
              }
              return super.onKeyPreIme(code, event);
-@@ -171,6 +222,10 @@
+@@ -171,6 +227,10 @@
          @Override public InputConnection onCreateInputConnection(EditorInfo info) {
              InputConnection connection = super.onCreateInputConnection(info);
              if (connection == null) return null;
@@ -101,11 +106,12 @@
              final long connectionSession = session;
              return new InputConnectionWrapper(connection, false) {
                  @Override public boolean beginBatchEdit() {
-@@ -260,6 +315,8 @@
+@@ -260,6 +320,9 @@
      }
  
      private static native void nativeIme(long session, int kind, String text, int start, int end);
 +    private static native boolean oxTerminalFocused();
++    private static native boolean oxBack();
 +    private static native boolean oxTerminalPinch(float x, float y, float delta);
  
      private static native void nativeA11yClients(boolean connected);

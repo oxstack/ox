@@ -10,11 +10,12 @@
 //! to a host, so all of it is tested on the build machine.
 use crate::{
     defined_projects::{self as defined, Recent, Status},
+    host_status::counted,
     live_sessions::LiveSessions,
     session_tree::{self, FoldState, TreeInput},
 };
 use ox_desk_core::{
-    host_protocol::{Scope, SessionView},
+    host_protocol::{Project, Scope, SessionView},
     live_catalog::{ActivityCounts, LiveCatalogEvent},
     overview::{self, Limits, State},
 };
@@ -466,6 +467,13 @@ impl HostSessions {
         }
     }
 
+    /// What needed the user when this list was last live. A saved copy does
+    /// not say.
+    #[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
+    pub(crate) fn waiting(&self) -> Option<usize> {
+        self.live.as_ref().map(LiveSessions::waiting_count)
+    }
+
     /// Projects whose draft waits for an approval, while the list is shown
     /// with its state.
     pub(crate) fn drafts(&self, connection: Connection) -> usize {
@@ -533,6 +541,8 @@ pub(crate) enum RowKey {
     NeedsYou,
     Drafts(String),
     Empty,
+    Search,
+    OtherWorkers(String),
     /// A host's card header.
     Host(String),
     /// A host with nothing listed, on one line.
@@ -592,7 +602,7 @@ pub(crate) enum LineAction {
 
 /// The two counts have different targets. Older threads live on the
 /// host's Home, while other workers open in place.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Counts {
     pub older: usize,
     pub other_workers: usize,
@@ -610,6 +620,17 @@ pub(crate) enum Row {
     },
     /// No host is included.
     Empty,
+    /// The first line of a search: how far it reaches, and how many threads
+    /// it found.
+    Search(usize),
+    /// In a search, the heading over a host's workers whose lead is not
+    /// listed there.
+    OtherWorkers {
+        host: usize,
+        count: usize,
+        waiting: usize,
+        edges: Edges,
+    },
     /// The header of a host's card: its name and connection, and what the
     /// overview left out. Tapping it opens that host's Home.
     Host {
@@ -637,6 +658,8 @@ impl Row {
             Self::NeedsYou(_) => RowKey::NeedsYou,
             Self::Drafts { host, .. } => RowKey::Drafts(pairing(host)),
             Self::Empty => RowKey::Empty,
+            Self::Search(_) => RowKey::Search,
+            Self::OtherWorkers { host, .. } => RowKey::OtherWorkers(pairing(host)),
             Self::Host { host, .. } => RowKey::Host(pairing(host)),
             // An otherwise empty host turns into a card when revealed.
             // Keep the header anchored while its worker rows come and go.
@@ -672,12 +695,9 @@ struct Item {
     detached: bool,
 }
 
-/// One host's items, in the order the phone first saw each of them, so a
-/// row moves only when its state changes.
-fn items(host: usize, input: &HostInput, order: &mut Order) -> Vec<Item> {
-    let inputs = input
-        .rows
-        .iter()
+/// A host's rows as the session tree reads them.
+fn tree_inputs(rows: &[Recent], matched: impl Fn(&Recent) -> bool) -> Vec<TreeInput<usize>> {
+    rows.iter()
         .enumerate()
         .map(|(index, row)| TreeInput {
             key: (row.scope.clone(), row.id.clone()),
@@ -688,9 +708,15 @@ fn items(host: usize, input: &HostInput, order: &mut Order) -> Vec<Item> {
             updated_at: row.updated_at,
             running: row.status == Status::Live,
             waiting: row.status == Status::NeedsApproval,
-            matched: true,
+            matched: matched(row),
         })
-        .collect();
+        .collect()
+}
+
+/// One host's items, in the order the phone first saw each of them, so a
+/// row moves only when its state changes.
+fn items(host: usize, input: &HostInput, order: &mut Order) -> Vec<Item> {
+    let inputs = tree_inputs(&input.rows, |_| true);
     // Normally the tree only needs to reveal paths to waiting workers. For an
     // explicit disclosure request all paths, keeping just the opened families.
     let reveal = order.expanded.contains_key(&input.pairing);
@@ -814,7 +840,7 @@ pub(crate) fn host_status(
     if let Some(counts) = counts {
         parts.push(format!("{} running", counts.running));
         if counts.approvals > 0 {
-            parts.push(format!("{} need you", counts.approvals));
+            parts.push(counted(counts.approvals, "needs you", "need you"));
         }
     }
     if let Some(age) = saved_age_secs {
@@ -898,13 +924,14 @@ pub(crate) fn host_accessibility(
     text
 }
 
-/// What a one-line host does when tapped. An old host explains itself; an
-/// unreachable one has nothing to open.
+/// What a one-line host does when tapped. An old host explains itself. An
+/// unreachable one still opens its Home, which shows what was saved there and
+/// is where to reconnect.
 pub(crate) fn line_action(connection: Connection, has_note: bool) -> LineAction {
     match connection {
         Connection::Outdated if has_note => LineAction::ToggleNote,
-        Connection::Outdated | Connection::Offline => LineAction::None,
-        Connection::Online | Connection::Connecting => LineAction::OpenHome,
+        Connection::Outdated => LineAction::None,
+        Connection::Online | Connection::Connecting | Connection::Offline => LineAction::OpenHome,
     }
 }
 
@@ -1008,7 +1035,7 @@ fn close_card(rows: &mut [Row]) {
         };
         match row {
             Row::Thread(row) => row.edges = edges,
-            Row::Drafts { edges: at, .. } => *at = edges,
+            Row::Drafts { edges: at, .. } | Row::OtherWorkers { edges: at, .. } => *at = edges,
             _ => {}
         }
     }
@@ -1142,6 +1169,135 @@ pub(crate) fn build(
     rows
 }
 
+/// The rows of a search across hosts: every host in its usual place, with the
+/// threads this phone already lists for it, each under its recorded lead. No host is asked, so a host's own
+/// Home, which its header opens, can find more.
+pub(crate) fn search(
+    hosts: &[HostInput],
+    projects: &[&[Project]],
+    query: &str,
+    now_ms: i64,
+) -> Vec<Row> {
+    if hosts.is_empty() {
+        return vec![Row::Empty];
+    }
+    let query = query.trim();
+    let mut rows = vec![Row::Search(0)];
+    let mut found = 0;
+    for (index, host) in hosts.iter().enumerate() {
+        let projects = projects.get(index).copied().unwrap_or_default();
+        let saved_age = host
+            .saved_at
+            .map(|saved_at| now_ms.saturating_sub(saved_at) / 1000);
+        let status = host_status(host.connection, host.latency_ms, saved_age, host.counts);
+        // Every family is open while searching, so a match keeps the leads
+        // above it, matched or not.
+        let (tree, tree_counts) = session_tree::build_tree(
+            tree_inputs(&host.rows, |recent| recent.matches(query, projects)),
+            crate::catalog_rows::Sort::Recent,
+            true,
+            &FoldState::default(),
+        );
+        let mut threads: Vec<Row> = tree
+            .into_iter()
+            .map(|node| {
+                let recent = host.rows[node.item].clone();
+                Row::Thread(Box::new(ThreadRow {
+                    host: index,
+                    depth: node.depth,
+                    status: recent.status,
+                    expanded: node.expanded,
+                    nested: node.depth > 0,
+                    workers: if node.depth == 0 {
+                        node.rollup.descendants
+                    } else {
+                        0
+                    },
+                    band: false,
+                    lead: None,
+                    parent_label: node.parent_label,
+                    edges: Edges::default(),
+                    recent,
+                }))
+            })
+            .collect();
+        // Workers without a listed lead form their own labelled group, ahead
+        // of the leads while one of them waits, as on the host's Home.
+        if let Some(first) = tree_counts.first_unattached {
+            let mut others = threads.split_off(first);
+            others.insert(
+                0,
+                Row::OtherWorkers {
+                    host: index,
+                    count: tree_counts.unattached,
+                    waiting: tree_counts.unattached_waiting,
+                    edges: Edges::default(),
+                },
+            );
+            if tree_counts.unattached_waiting > 0 {
+                others.append(&mut threads);
+                threads = others;
+            } else {
+                threads.append(&mut others);
+            }
+        }
+        if threads.is_empty() {
+            rows.push(Row::Line {
+                host: index,
+                status,
+                counts: Counts::default(),
+                action: line_action(host.connection, host.note.is_some()),
+                note: host.note.clone(),
+            });
+            continue;
+        }
+        found += tree_counts.matched;
+        close_card(&mut threads);
+        match threads.first_mut() {
+            Some(Row::Thread(first)) => first.edges.top = false,
+            Some(Row::OtherWorkers { edges, .. }) => edges.top = false,
+            _ => {}
+        }
+        rows.push(Row::Host {
+            host: index,
+            status,
+            counts: Counts::default(),
+        });
+        rows.extend(threads);
+    }
+    rows[0] = Row::Search(found);
+    rows
+}
+
+/// The first line of a search across hosts.
+#[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
+pub(crate) fn search_note(found: usize) -> &'static str {
+    if found == 0 {
+        "No matches in what this phone has seen. Tap a host to search all of its threads."
+    } else {
+        "Matches from what this phone has seen. Tap a host to search all of its threads."
+    }
+}
+
+/// How long another host's last count stays on the Home tab after its list
+/// stopped updating.
+pub(crate) const BADGE_KEEPS: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// What another host adds to the Home tab's badge: the Hosts tab's poll while
+/// it has one, or the overview's last live list and how long ago that was.
+pub(crate) fn badge_count(
+    polled: Option<usize>,
+    listed: Option<(usize, std::time::Duration)>,
+) -> usize {
+    polled
+        .or_else(|| {
+            listed
+                .filter(|(_, age)| *age < BADGE_KEEPS)
+                .map(|(count, _)| count)
+        })
+        .unwrap_or(0)
+}
+
 /// The same linked origin goes through the catalog decoder in the
 /// simulator and for every live/saved harness combination in tests.
 #[cfg(any(test, debug_assertions, all(target_os = "ios", target_abi = "sim")))]
@@ -1241,6 +1397,13 @@ mod tests {
                     format!("? {} {count}", hosts[*host].pairing)
                 }
                 Row::Empty => "empty".into(),
+                Row::Search(found) => format!("/ {found}"),
+                Row::OtherWorkers {
+                    host,
+                    count,
+                    waiting,
+                    ..
+                } => format!("+ {} {count} {waiting}", hosts[*host].pairing),
                 Row::Host {
                     host,
                     status,
@@ -1270,7 +1433,7 @@ mod tests {
             .map(|row| {
                 let edges = match row {
                     Row::Thread(row) => row.edges,
-                    Row::Drafts { edges, .. } => *edges,
+                    Row::Drafts { edges, .. } | Row::OtherWorkers { edges, .. } => *edges,
                     _ => return ' ',
                 };
                 match (edges.top, edges.bottom) {
@@ -1978,7 +2141,7 @@ mod tests {
             vec![
                 "# mini online",
                 "mini/x@0",
-                "= old needs an update · 80 ms · 2 running · 1 need you",
+                "= old needs an update · 80 ms · 2 running · 1 needs you",
             ]
         );
         // Its explanation waits behind a tap on the line.
@@ -1991,7 +2154,10 @@ mod tests {
             Some("Update OX on the host to list sessions across projects.")
         );
         assert_eq!(line_action(Connection::Outdated, false), LineAction::None);
-        assert_eq!(line_action(Connection::Offline, false), LineAction::None);
+        assert_eq!(
+            line_action(Connection::Offline, false),
+            LineAction::OpenHome
+        );
         assert_eq!(
             line_action(Connection::Connecting, false),
             LineAction::OpenHome
@@ -2051,6 +2217,152 @@ mod tests {
     #[test]
     fn no_hosts_shows_the_empty_row() {
         assert_eq!(pick(&[], &mut Order::default()), vec![Row::Empty]);
+    }
+
+    #[test]
+    fn a_search_lists_each_hosts_matches_and_keeps_every_host_reachable() {
+        let hosts = [
+            host(
+                "studio",
+                vec![
+                    recent("fix", Status::NeedsApproval, NOW),
+                    worker("fixer", Some("fix"), Status::Live, NOW),
+                    recent("other", Status::Idle, NOW - 90 * 86_400),
+                ],
+            ),
+            HostInput {
+                connection: Connection::Offline,
+                saved_at: Some(NOW_MS - 3_600_000),
+                ..host("mini", vec![recent("docs", Status::Idle, 5)])
+            },
+        ];
+        let none: [&[Project]; 2] = [&[], &[]];
+        assert_eq!(
+            shape(&hosts, &search(&hosts, &none, " THREAD fix ", NOW_MS)),
+            vec![
+                "/ 2",
+                "# studio online",
+                "studio/fix@0",
+                "studio/fixer@1",
+                "= mini offline · saved 1h ago",
+            ]
+        );
+        // Older than the overview's idle window, and still found.
+        let rows = search(&hosts, &none, "other", NOW_MS);
+        assert_eq!(shape(&hosts, &rows)[2], "studio/other@0");
+        assert_eq!(edges(&rows), "  B ");
+        let nothing = search(&hosts, &none, "nowhere", NOW_MS);
+        assert_eq!(nothing[0], Row::Search(0));
+        assert!(nothing[1..].iter().all(|row| matches!(
+            row,
+            Row::Line {
+                action: LineAction::OpenHome,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn a_search_keeps_matching_workers_under_their_leads() {
+        let titled = |mut row: Recent, title: &str| {
+            row.title = title.into();
+            row
+        };
+        let hosts = [host(
+            "studio",
+            vec![
+                recent("lead", Status::Idle, NOW - 100),
+                worker("middle", Some("lead"), Status::Idle, NOW - 90),
+                titled(
+                    worker("deep", Some("middle"), Status::Live, NOW - 80),
+                    "Load test",
+                ),
+                worker("sibling", Some("lead"), Status::Live, NOW),
+                titled(
+                    worker("orphan", Some("gone"), Status::Idle, NOW),
+                    "Load report",
+                ),
+            ],
+        )];
+        let none: [&[Project]; 1] = [&[]];
+        // Only the deepest worker and the orphan match. The leads above the
+        // first are context: listed, but not counted.
+        let rows = search(&hosts, &none, "load", NOW_MS);
+        assert_eq!(
+            shape(&hosts, &rows),
+            vec![
+                "/ 2",
+                "# studio online",
+                "studio/lead@0",
+                "studio/middle@1",
+                "studio/deep@2",
+                "+ studio 1 0",
+                "studio/orphan@0",
+            ]
+        );
+        assert_eq!(edges(&rows), "  ----B");
+        let Row::Thread(lead) = &rows[2] else {
+            panic!("the lead is a thread");
+        };
+        assert_eq!((lead.workers, lead.expanded, lead.nested), (2, true, false));
+        let Row::Thread(orphan) = &rows[6] else {
+            panic!("the orphan is a thread");
+        };
+        assert_eq!(orphan.parent_label.as_deref(), Some("Lead in ox"));
+
+        // A waiting worker without a lead comes first.
+        let hosts = [host(
+            "studio",
+            vec![
+                recent("lead", Status::Live, NOW),
+                worker("orphan", Some("gone"), Status::NeedsApproval, NOW - 50),
+            ],
+        )];
+        assert_eq!(
+            shape(&hosts, &search(&hosts, &none, "thread", NOW_MS)),
+            vec![
+                "/ 2",
+                "# studio online",
+                "+ studio 1 1",
+                "studio/orphan@0",
+                "studio/lead@0",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_search_reads_each_hosts_own_project_names() {
+        let hosts = [
+            host("a", vec![recent("one", Status::Idle, NOW)]),
+            host("b", vec![recent("two", Status::Idle, NOW)]),
+        ];
+        let named = [Project {
+            id: "p".into(),
+            name: "Arcade".into(),
+            repository: None,
+            repository_id: None,
+            folders: vec!["/work/ox".into()],
+            pinned_at: None,
+            workers: None,
+            new_session: None,
+            yolo_grant_folders: Vec::new(),
+        }];
+        let rows = search(&hosts, &[&named, &[]], "arcade", NOW_MS);
+        assert_eq!(rows[0], Row::Search(1));
+        assert_eq!(shape(&hosts, &rows)[2], "a/one@0");
+    }
+
+    #[test]
+    fn the_badge_forgets_a_host_it_has_not_heard_from() {
+        use std::time::Duration;
+        assert_eq!(badge_count(None, None), 0);
+        assert_eq!(badge_count(None, Some((2, Duration::ZERO))), 2);
+        assert_eq!(badge_count(None, Some((2, BADGE_KEEPS))), 0);
+        assert_eq!(
+            badge_count(Some(0), Some((2, Duration::ZERO))),
+            0,
+            "the newer poll wins"
+        );
     }
 
     #[test]

@@ -933,6 +933,11 @@ impl Terminal {
             cx.stop_propagation();
             return;
         }
+        // Back leaves the terminal; the shell must not read it as Escape.
+        #[cfg(target_os = "android")]
+        if event.keystroke.key == "escape" && crate::android_back::escape_is_back() {
+            return;
+        }
         match input::key(event, false, self.sticky_control, self.sticky_alt) {
             input::Input::Paste => self.paste_clipboard(cx),
             input::Input::Key(key) => {

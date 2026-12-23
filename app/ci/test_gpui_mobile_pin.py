@@ -36,6 +36,10 @@ class GpuiMobilePin(unittest.TestCase):
                 {"GpuiInputActivity.java", "GpuiClipboard.java", "GpuiPathPicker.java"})
             activity = (java / "GpuiInputActivity.java").read_text()
             self.assertIn("native boolean oxTerminalFocused()", activity)
+            # Android 9 to 12 deliver system Back only here. Without it Back
+            # leaves the app from a nested screen; the emulator runs Android 15.
+            self.assertRegex(
+                activity, r"void onBackPressed\(\) \{\s*if \(!oxBack\(\)\) super\.onBackPressed\(\)")
             # A hunk without context applies at a line number and never fails.
             self.assertNotRegex((ANDROID / "terminal-ime.patch").read_text(), r"(?m)^@@.*\n[^ ]")
             # Rust attaches the accessibility tree through this method. Without

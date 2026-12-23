@@ -1631,7 +1631,12 @@ fn field(
     let palette = Palette::get(cx);
     column()
         .child(div().text_sm().text_color(rgb(palette.muted)).child(label))
-        .child(keyboard_on_tap(Input::new(input).disabled(busy), focus))
+        .child(keyboard_on_tap(
+            Input::new(input)
+                .min_h(px(arcade::TOUCH_TARGET))
+                .disabled(busy),
+            focus,
+        ))
 }
 
 fn hint(text: impl Into<SharedString>, cx: &Context<Providers>) -> gpui::Div {

@@ -293,7 +293,10 @@ jobs:
         run: |
           set -euo pipefail
           target="x86_64-unknown-linux-musl"
-          asset="codex-${target}.tar.gz"
+          # The whole package, as the official installer lays it out. Since
+          # 0.180 Codex calls MCP tools through codex-code-mode-host, which
+          # the single-binary archive does not carry.
+          asset="codex-package-${target}.tar.gz"
           release_origin="https://releases.openai.com/codex"
           use_release_origin=false
           if [ "${OX_CI_CLIENT_TRACK}" = "latest" ]; then
@@ -315,11 +318,11 @@ jobs:
             ' <<< "${metadata}")"
           else
             version="0.171.0"
-            expected_sha256="01baa2e47809f8597be5b2f8abd4e4dfe3fb5bcb6e504c2fbaaad97056c15e8d"
+            expected_sha256="8391d67757496bfd14893eca6cbf0c96994bf2627566ff1f018f70600c9ef6b3"
           fi
           url="https://github.com/openai/codex/releases/download/rust-v${version}/${asset}"
           destination="${RUNNER_TEMP}/codex-${version}"
-          binary="${destination}/codex-${target}"
+          binary="${destination}/bin/codex"
           archive="${RUNNER_TEMP}/${asset}"
           mkdir -p "${destination}"
           echo "Fetching Codex ${version}"
