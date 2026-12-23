@@ -14,7 +14,7 @@ If you enter a provider key, the phone sends it to the paired host for storage a
 
 ## On your iPhone
 
-OX Mobile saves preferences and text drafts on your device so you can resume a conversation. The private draft file is excluded from iOS backup. Selected attachments are held separately from saved text drafts. The app uses the camera to read a pairing QR code when you choose to scan one. You can also paste a pairing link. When a protected action requests Face ID or your passcode, iOS performs the check and gives the app the result.
+OX Mobile saves preferences and text drafts on your device so you can resume a conversation. The private draft file is excluded from iOS backup. Selected attachments are held separately from saved text drafts. The app uses the camera to read a pairing QR code when you choose to scan one. You can also paste an invitation link. When a protected action requests Face ID or your passcode, iOS performs the check and gives the app the result.
 
 ## Optional notifications
 

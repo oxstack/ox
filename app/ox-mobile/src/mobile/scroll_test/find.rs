@@ -293,6 +293,9 @@ impl Mobile {
             }))
             .unwrap(),
         ]);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs() as i64);
         let mut history: Vec<_> = (0..SESSIONS)
             .map(|index| {
                 (
@@ -302,7 +305,8 @@ impl Mobile {
                         title: format!("Historical conversation {index}"),
                         parent: (index == 500).then(|| "history-499".into()),
                         status: "idle".into(),
-                        updated_at: index as i64,
+                        // One a minute, the newest just now, so rows show real ages.
+                        updated_at: now - (SESSIONS - 1 - index) as i64 * 60,
                         capabilities: vec!["open".into()],
                         detail: Value::Null,
                     },

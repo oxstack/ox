@@ -23,7 +23,7 @@ and build surfaces with the shared primitives in `src/arcade.rs`:
 | `arcade::tab_icon(palette, TabIcon::*, active)` | Crisp 7×7 pixel navigation icons (`Home`, `Hosts`, `Settings`) for the bottom tab bar. |
 | `arcade::keyboard_glyph(ink, hide)` | Pixel keyboard icon for show/hide keyboard key caps (the terminal key row). `hide` adds the down chevron. |
 | `arcade::section_rule(palette, "SECTION", cx)` | Every section heading (12px accent dash, uppercase monospaced label, crisp hairline). |
-| `arcade::status_pill(palette, Tone::*, "LABEL", cx)` | Every status indicator (`LIVE`, `RUNNING`, `READY`, `NEEDS YOU`, `PENDING`, `APPLIED`, `ACTIVE`, `CLOSED`). |
+| `arcade::status_pill(palette, Tone::*, "LABEL", cx)` | Every status indicator (`LIVE`, `RUNNING`, `NEEDS YOU`, `PENDING`, `APPLIED`, `ACTIVE`, `CLOSED`). |
 | `arcade::banner(palette, Tone::*, "LABEL", msg, cx)` | Errors, warnings, notices, and recovery prompts (`3px` semantic left stripe on a bordered `panel` card). |
 | `arcade::primary_keycap(button(...), palette)` | At most **one** primary CTA per screen (`48pt` tall, `accent` fill, `3pt` `accent_dim` bottom key-cap bevel). On Home, only **New thread** gets the bevel. **New project** shares its height. Never style destructive actions as primary. |
 | `arcade::mono_well(palette, cx)` | Shell commands, paths, patches and raw config use the theme mono. PTY screens use the same recessed surface and the [native terminal typeface and cell metrics](../../docs/design-system.md#native-terminal-typography). |
@@ -69,6 +69,24 @@ and always pair color with visible text.
   by default and can ask for reduced motion. The same choice sets GPUI's motion flag
   for component transitions. Objective-C uses `UIAccessibilityIsReduceMotionEnabled()`.
   Use a crisp still frame or non-animated transition when motion is reduced.
+- **Screen transitions:** `Mobile::navigate` records how a screen arrived. A deeper
+  screen slides in 20pt from the right, Back slides it in from the left, and tabs fade.
+  Each takes 160 ms and is over at once under Reduce Motion.
+- **Back:** The header button, the iOS edge swipe and Android's system Back all call
+  `Mobile::go_back`. It closes the nearest layer first (`back.rs`): the pocket game, an
+  open sheet, Home's **More**, project settings, then the screen. On Android an open
+  keyboard closes before any of them. At the root, Android's Back leaves the app.
+  Give a new sheet its own layer there.
+- **Tabs:** Tapping the tab in front returns its screen to the top. On Home, tapping it
+  again from the top refreshes. The Home badge counts what waits on every included host.
+- **Little height** (`layout.rs`): In landscape or a short split-screen window an approval
+  takes the whole body, with its decisions beside the detail when the window is wide, and
+  the controls and transcript return with the answer. The composer starts at one line.
+  When the keyboard leaves under 300pt, **Done** moves into the header and the
+  conversation controls step aside until it closes.
+- **Width:** Text and controls stay in a centered column of at most 720pt. Bars paint the
+  full width. Lists and `scroll` span the side gutters, so a drag there still scrolls.
+  The terminal uses every column it can get.
 - **Restraint:** No scanlines, glow, gradients over content, blurred drop shadows, or
   sentence-length pixel labels. Keep uppercase monospaced labels to 1–4 words.
 
@@ -82,19 +100,32 @@ Inside a conversation, one **Workers** control counts active work. It shares the
 
 The Home header has the OX mark, title and **More**. Three quick taps on the mark reveal the sky, star hunt and game mascot. **Hide** returns to a plain header. Five quick taps still open the cabinet. Keep these extras off the default screen.
 
+Search on the combined view looks through the threads of every included host and shows each match under its host and its recorded lead. Workers whose lead is not listed there follow under an **Other workers** heading. It covers what the phone holds: live lists, saved copies and the open host's history. Say so when older threads may be missing, and offer the host's own Home for the rest.
+
 **Hosts** is the only host picker on a paired Home. With two or more paired hosts, the first choice there is **All hosts**. It returns to the combined view without changing where new work starts. Opening a specific host switches to its own Home once the connection succeeds. Keep a fallback Hosts action during recovery if the tab bar is absent.
 
 **More** reveals **Routines**, **Refresh** and **Paste link** when supported. **Close** stays in the title bar. Selecting an action, leaving Home or backgrounding the app closes the tools.
 
 The list follows the [shared overview contract](../../docs/design-system.md#all-hosts-overview) using `ox_desk_core::overview`.
 
-- **NEEDS YOU** lists each waiting conversation with its host and project or its direct parent’s title. Tap the waiting conversation to open it. Approvals for threads that have yet to start share one row per host, which opens Activity’s Needs approval list. Count each waiting conversation and draft once.
+- **NEEDS YOU** lists each waiting conversation with its host and project or its direct parent’s title. Tap the waiting conversation to open it. Approvals for threads that have yet to start share one row per host, which opens Activity’s **Needs you** list. Count each waiting conversation and draft once.
 - **Host cards** start with the name, connection, saved age if applicable, and what the overview left out. Tap the header to open that host’s Home. A thread takes one line at least 44pt tall with a cartridge, title, and either `LIVE` or the idle age. A running worker makes its lead show `LIVE`. Tap the title to open the conversation or the worker count to reveal its family in place. The label shortens to a number and chevron when space is tight. Waiting workers remain directly reachable in NEEDS YOU. If a waiting lead is expanded there, its children appear under it and their separate shortcuts disappear.
 - **Other workers** is a separate touch target in the header, also on a host with no visible leads. Tap to reveal families without a local lead, live first and then newest saved activity. Tap a title to open that transcript on its own host. The host name and older count still open Home.
-- **One-line hosts** include quiet hosts, offline hosts without saved rows, and hosts too old to list their sessions. Tap a quiet host to open Home or an outdated host to show its explanation beside the activity counts.
+- **One-line hosts** include quiet hosts, offline hosts without saved rows, and hosts too old to list their sessions. Tap a quiet or offline host to open Home (its saved copy while it is unreachable) or an outdated host to show its explanation beside the activity counts.
 - Both views use the same creation bar above the tabs. **Start on** names the destination. The **New thread** keycap and its arrow form one split control. The arrow opens the harness and provider choices. **New project** sits next to it at the same height. Keep the arrow with its button when the row wraps at larger text sizes. Hide the bar when the search keyboard is up.
 
 A card is drawn as segments of one surface, one per virtual row, so rows measure alone and keep their identity. Tapping a thread on another host switches to that host, as Hosts does, and opens the thread there. A host the overview stopped following keeps its last list, with its running and waiting state, until the next snapshot replaces it; only a host known to be unreachable, or never seen live, shows the saved copy. The overview reads no session history from other hosts: their recent idle threads are the sessions their live list carries, plus the copy Home saved at the phone's last visit to that host and, for a host the phone just switched away from, the history Home had read there. A host never opened on this phone, or one with an old saved copy, can therefore show fewer recent idle threads than its own Home.
+
+## What Home and Activity know
+
+- Every thread row ends in one state: `LIVE`, `NEEDS YOU` or the age of its last activity.
+- A saved copy says when it was saved, in one line. While it refreshes, that line replaces the loading strip. When the host cannot be reached, the line offers **Retry**.
+- Session history that is still loading or failed to load has its own line with **Retry** beside the affected list. An empty list claims there are no sessions only after the history has been read.
+- **+ Project** appears once per folder without a project. **See all** opens Activity.
+
+## Pairing
+
+The first screen asks for one thing: scan the code or paste the invitation. **Paste invitation** reads the clipboard and starts pairing only for an invitation; anything else explains below the button what was expected. Submitting an empty field focuses it and says what to enter.
 
 ## Host order
 

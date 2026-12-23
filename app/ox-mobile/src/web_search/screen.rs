@@ -535,7 +535,9 @@ impl Render for WebSearch {
                             .child("Key environment variable"),
                     )
                     .child(keyboard_on_tap(
-                        Input::new(&self.credential_env).disabled(busy),
+                        Input::new(&self.credential_env)
+                            .min_h(px(arcade::TOUCH_TARGET))
+                            .disabled(busy),
                         env_focus,
                     ))
                     .child(
@@ -564,7 +566,9 @@ impl Render for WebSearch {
                             .child("Maximum results (1–20)"),
                     )
                     .child(keyboard_on_tap(
-                        Input::new(&self.max_results).disabled(busy),
+                        Input::new(&self.max_results)
+                            .min_h(px(arcade::TOUCH_TARGET))
+                            .disabled(busy),
                         max_focus,
                     )),
             );
@@ -587,7 +591,9 @@ impl Render for WebSearch {
                             .child("Timeout in seconds (1–120)"),
                     )
                     .child(keyboard_on_tap(
-                        Input::new(&self.timeout_seconds).disabled(busy),
+                        Input::new(&self.timeout_seconds)
+                            .min_h(px(arcade::TOUCH_TARGET))
+                            .disabled(busy),
                         timeout_focus,
                     )),
             );
