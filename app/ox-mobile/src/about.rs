@@ -16,10 +16,10 @@ const PLATFORM: &str = if cfg!(target_os = "ios") {
 
 /// The Settings row's subtitle.
 pub(crate) fn summary() -> String {
-    format!(
-        "Version {}",
-        settings_ui::version_or_unknown(device_identity::installed())
-    )
+    match device_identity::installed() {
+        "" => "Version unknown".to_owned(),
+        version => format!("Version {version}"),
+    }
 }
 
 pub(crate) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement {

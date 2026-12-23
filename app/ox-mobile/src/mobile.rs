@@ -11143,7 +11143,12 @@ impl Mobile {
                 .child(arcade::eyebrow(
                     palette,
                     Tone::Muted,
-                    format!("ON {}", host_label.to_uppercase()),
+                    // An address instead of a name would wrap over three lines.
+                    if host_label == self.origin {
+                        "ON THIS HOST".to_owned()
+                    } else {
+                        format!("ON {}", host_label.to_uppercase())
+                    },
                     cx,
                 ))
                 .children(self.new_threads_setting(cx))

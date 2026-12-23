@@ -5,8 +5,16 @@ use ox_host_web::devices::{ClientIdentity, pairing_label, platform};
 pub(crate) fn installed() -> &'static str {
     static INSTALLED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     INSTALLED.get_or_init(|| {
-        let (_, version) = native_details();
-        crate::settings_ui::installed_version(&version, &native_build())
+        let read = || {
+            let (_, version) = native_details();
+            crate::settings_ui::installed_version(&version, &native_build())
+        };
+        // Settings asks while it draws, and GPUI draws on a stack segment from
+        // the heap. Android's runtime refuses to enter Java from a stack that
+        // is not the thread's own, so ask from a thread that has one.
+        #[cfg(target_os = "android")]
+        let read = || std::thread::spawn(read).join().unwrap_or_default();
+        read()
     })
 }
 
