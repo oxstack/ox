@@ -52,6 +52,7 @@ use gpui_component::{
     switch::Switch,
     text::{TextView, TextViewState, TextViewStyle},
 };
+use gpui_mobile::KeyboardType;
 use ox_desk_core::worker_roster::{self, Counts as WorkerCounts};
 use ox_desk_core::{
     actions::Action,
@@ -522,6 +523,9 @@ pub(crate) struct Mobile {
     mention_task: Option<Task<()>>,
     #[cfg(target_os = "android")]
     android_mention_query: Option<(Option<String>, String)>,
+    /// The keyboard was still composing a word when the draft was last kept.
+    #[cfg(target_os = "android")]
+    android_composing: bool,
     provider_keys: Option<Entity<ProviderKeys>>,
     web_search: Option<Entity<crate::web_search::screen::WebSearch>>,
     web_search_enabled: Option<bool>,
@@ -888,7 +892,7 @@ impl Mobile {
             TextareaState::new(window, cx)
                 .submit_on_enter(enter_key == EnterKey::Send)
                 .input_action(gpui::TextInputAction::Enter)
-                .auto_grow(2, 5)
+                .auto_grow(1, 5)
                 .placeholder("Message")
         });
         let details = host_details::Details::new(window, cx);
@@ -914,7 +918,7 @@ impl Mobile {
                 }
             }),
             cx.subscribe_in(&address, window, |_, _, event, window, cx| {
-                keyboard(event, window, cx)
+                keyboard_for(KeyboardType::URL, event, window, cx)
             }),
             cx.subscribe_in(&code, window, |_, _, event, window, cx| {
                 keyboard(event, window, cx)
@@ -966,7 +970,8 @@ impl Mobile {
                 }
             }),
             #[cfg(target_os = "android")]
-            cx.observe_in(&composer, window, |this, input, _, cx| {
+            cx.observe_in(&composer, window, |this, input, window, cx| {
+                this.keep_composing_text(&input, window, cx);
                 this.observe_android_mention(&input, cx);
             }),
         ];
@@ -1143,6 +1148,8 @@ impl Mobile {
             mention_task: None,
             #[cfg(target_os = "android")]
             android_mention_query: None,
+            #[cfg(target_os = "android")]
+            android_composing: false,
             provider_keys: None,
             web_search: None,
             web_search_enabled: None,
@@ -1304,7 +1311,7 @@ impl Mobile {
             arrival: (Motion::None, 0),
             tab_scroll: ScrollHandle::new(),
             #[cfg(target_os = "android")]
-            composer_lines: (2, 5),
+            composer_lines: (1, 5),
             #[cfg(target_os = "android")]
             _keyboard_events: None,
             #[cfg(target_os = "android")]
@@ -2444,6 +2451,9 @@ impl Mobile {
             NativeAction::Attach(source) if self.screen == Screen::Conversation => {
                 self.pick_image(source, window, cx);
             }
+            NativeAction::PasteImage(image) if self.screen == Screen::Conversation => {
+                self.paste_image(image, cx);
+            }
             NativeAction::ReadTranscript if self.screen == Screen::Conversation => {
                 if let Some(store) = self.store()
                     && let Some(owner) = self.owner()
@@ -3019,7 +3029,7 @@ impl Mobile {
         if address.trim().is_empty() {
             self.pair_hint = Some(PairHint::NoAddress);
             self.address.read(cx).focus_handle(cx).focus(window, cx);
-            show_keyboard();
+            show_keyboard_for(KeyboardType::URL);
             cx.notify();
             return;
         }
@@ -5490,6 +5500,38 @@ impl Mobile {
             .collect()
     }
 
+    /// Keep the word an Android keyboard is composing in the draft. The editor
+    /// reports a change only once the word is accepted. Until then Send would
+    /// stay off, and the next event of a running turn would restore the older
+    /// draft over the word.
+    #[cfg(target_os = "android")]
+    fn keep_composing_text(
+        &mut self,
+        input: &Entity<TextareaState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let composing = input.update(cx, |state, cx| {
+            state.marked_text_range(window, cx).is_some()
+        });
+        let owner = self.owner().map(str::to_owned);
+        // The box holds another conversation's text until the refresh that
+        // follows a switch.
+        if !(composing || self.android_composing) || owner != self.list_owner {
+            return;
+        }
+        // A cancelled word is reported by this notification alone.
+        self.android_composing = composing;
+        let value = input.read(cx).value().to_string();
+        if let Some(store) = self.store_mut()
+            && store.draft(owner.as_deref()) != value
+        {
+            store.edit(owner.as_deref(), value);
+            self.schedule_draft_save(window, cx);
+            cx.notify();
+        }
+    }
+
     #[cfg(target_os = "android")]
     fn observe_android_mention(&mut self, input: &Entity<TextareaState>, cx: &mut Context<Self>) {
         let input = input.read(cx);
@@ -6815,6 +6857,8 @@ thread_local! {
     static KEYBOARD_ROOT_FOCUS: std::cell::RefCell<Option<gpui::FocusHandle>> =
         const { std::cell::RefCell::new(None) };
     static KEYBOARD_GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static KEYBOARD_TYPE: std::cell::Cell<KeyboardType> =
+        const { std::cell::Cell::new(KeyboardType::Default) };
 }
 
 fn next_keyboard_generation() -> u64 {
@@ -6836,8 +6880,29 @@ fn any_field_focused(window: &Window, cx: &App) -> bool {
 }
 
 pub(crate) fn show_keyboard() {
+    show_keyboard_for(KeyboardType::Default);
+}
+
+/// Bring back the keyboard of the field that already has focus.
+pub(crate) fn reopen_keyboard() {
+    show_keyboard_for(KEYBOARD_TYPE.with(std::cell::Cell::get));
+}
+
+fn show_keyboard_for(kind: KeyboardType) {
     next_keyboard_generation();
-    gpui_mobile::show_keyboard();
+    let previous = KEYBOARD_TYPE.with(|current| current.replace(kind));
+    gpui_mobile::show_keyboard_with_type(kind);
+    #[cfg(target_os = "ios")]
+    if previous != kind {
+        unsafe extern "C" {
+            fn ox_ios_reload_keyboard();
+        }
+        // Every field shares one UIKit view. While it stays the first
+        // responder, UIKit keeps the previous field's keys until told.
+        unsafe { ox_ios_reload_keyboard() };
+    }
+    #[cfg(not(target_os = "ios"))]
+    let _ = previous;
 }
 
 pub(crate) fn hide_keyboard_now() {
@@ -6861,8 +6926,19 @@ pub(crate) fn hide_keyboard_on_blur(window: &mut Window, cx: &mut App) {
 }
 
 pub(crate) fn keyboard(event: &InputEvent, window: &mut Window, cx: &mut App) {
+    keyboard_for(KeyboardType::Default, event, window, cx);
+}
+
+/// [`keyboard`] for a field whose content has a keyboard of its own, such as a
+/// number or an address.
+pub(crate) fn keyboard_for(
+    kind: KeyboardType,
+    event: &InputEvent,
+    window: &mut Window,
+    cx: &mut App,
+) {
     match event {
-        InputEvent::Focus => show_keyboard(),
+        InputEvent::Focus => show_keyboard_for(kind),
         InputEvent::Blur => hide_keyboard_on_blur(window, cx),
         _ => {}
     }
@@ -6923,6 +6999,8 @@ mod ios_appearance {
         fn ox_ios_set_appearance(style: i32);
         /// The same value for the native composer's editor and keyboard.
         fn ox_ios_composer_set_appearance(style: i32);
+        /// `TextSize` for the native composer: 0 default, 1 larger, 2 largest.
+        fn ox_ios_composer_set_text_size(size: i32);
         fn ox_ios_system_is_dark() -> bool;
     }
 
@@ -6960,6 +7038,10 @@ mod ios_appearance {
             ox_ios_set_appearance(style);
             ox_ios_composer_set_appearance(style);
         }
+    }
+
+    pub(super) fn apply_text_size(size: super::TextSize) {
+        unsafe { ox_ios_composer_set_text_size(size as i32) };
     }
 
     pub(super) fn system_is_dark() -> bool {
@@ -9195,7 +9277,10 @@ impl Mobile {
     fn apply_appearance(&self, cx: &mut Context<Self>) {
         let dark = self.appearance.resolves_dark(platform_is_dark());
         #[cfg(target_os = "ios")]
-        ios_appearance::apply(self.appearance.ios_style_code());
+        {
+            ios_appearance::apply(self.appearance.ios_style_code());
+            ios_appearance::apply_text_size(self.text_size);
+        }
         arcade::apply_theme(cx, dark, self.resolved_font_px(), self.motion_allowed());
         self.markdown_cache.borrow_mut().clear();
         #[cfg(target_os = "android")]
@@ -9284,6 +9369,8 @@ impl Mobile {
     }
 
     fn apply_text_size(&self, cx: &mut Context<Self>) {
+        #[cfg(target_os = "ios")]
+        ios_appearance::apply_text_size(self.text_size);
         let font_px = self.resolved_font_px();
         if cx.theme().font_size != px(font_px) {
             arcade::apply_font_size(cx, font_px);
@@ -9302,7 +9389,7 @@ impl Mobile {
     fn text_size_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::get(cx);
         #[cfg(target_os = "ios")]
-        let detail = "The message box follows your iPhone's system text size.";
+        let detail = "Default also follows your iPhone's text size in the message box.";
         #[cfg(target_os = "android")]
         let detail = "System follows Android. Larger and Largest use fixed sizes.";
         scroll("text-size")
@@ -13159,13 +13246,11 @@ impl Mobile {
         #[cfg(target_os = "android")]
         let running = transcript.is_some_and(|transcript| transcript.active_turn().is_some());
         #[cfg(target_os = "android")]
-        let can_send = self.can_submit()
-            && store.is_some_and(|store| {
-                native_transcript::has_draft_input(
-                    store.draft(owner),
-                    store.draft_images(owner).len(),
-                )
-            });
+        let has_input = store.is_some_and(|store| {
+            native_transcript::has_draft_input(store.draft(owner), store.draft_images(owner).len())
+        });
+        #[cfg(target_os = "android")]
+        let can_send = self.can_submit() && has_input;
         #[cfg(target_os = "android")]
         let suggestions = {
             let input = self.composer.read(cx);
@@ -13767,6 +13852,17 @@ impl Mobile {
                             div()
                                 .min_w_0()
                                 .when(room.short && room.wide, |field| field.flex_1())
+                                .capture_action(cx.listener(
+                                    |app, _: &gpui_component::input::Paste, _, cx| {
+                                        // The editor pastes text and ignores an image.
+                                        if app.paste_image(cx) {
+                                            cx.stop_propagation();
+                                            // Only a paste the editor handles closes its menu.
+                                            app.composer
+                                                .update(cx, |input, cx| input.close_edit_menu(cx));
+                                        }
+                                    },
+                                ))
                                 .child(keyboard_on_tap(
                                     Textarea::new(&self.composer),
                                     self.composer.read(cx).focus_handle(cx),
@@ -13822,16 +13918,21 @@ impl Mobile {
                                         ))
                                     },
                                 )
-                                .child(
-                                    self.primary_action(
-                                        button("send", if running { "Steer" } else { "Send" }),
-                                        palette,
+                                // During a turn, Steer appears once there is something to send.
+                                .when(!running || has_input, |row| {
+                                    row.child(
+                                        self.primary_action(
+                                            button("send", if running { "Steer" } else { "Send" }),
+                                            palette,
+                                        )
+                                        .disabled(!can_send)
+                                        .on_click(
+                                            cx.listener(|app, _, window, cx| {
+                                                app.submit(window, cx)
+                                            }),
+                                        ),
                                     )
-                                    .disabled(!can_send)
-                                    .on_click(
-                                        cx.listener(|app, _, window, cx| app.submit(window, cx)),
-                                    ),
-                                ),
+                                }),
                         )
                         .into_any_element(),
                 );

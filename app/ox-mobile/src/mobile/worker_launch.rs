@@ -17,6 +17,7 @@ use gpui_component::{
     Disableable as _, Selectable as _,
     input::{Input, InputState, Textarea, TextareaState},
 };
+use gpui_mobile::KeyboardType;
 use ox_desk_core::{
     host_protocol::WorktreeInfo,
     links::LinkEvent,
@@ -132,7 +133,7 @@ impl Mobile {
             });
             let max_minutes_input =
                 cx.subscribe_in(&max_minutes, window, |_, _, event, window, cx| {
-                    super::keyboard(event, window, cx);
+                    super::keyboard_for(KeyboardType::NumberPad, event, window, cx);
                     cx.notify();
                 });
             let subscription_model = cx.new(|cx| {

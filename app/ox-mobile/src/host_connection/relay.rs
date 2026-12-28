@@ -4,7 +4,7 @@
 use crate::{
     arcade::{self, Palette, Tone},
     keyboard_on_tap,
-    mobile::{Mobile, button, column, keyboard},
+    mobile::{Mobile, button, column, keyboard, keyboard_for},
 };
 use gpui::{
     AppContext as _, Context, Entity, Focusable as _, IntoElement, ParentElement as _,
@@ -15,6 +15,7 @@ use gpui_component::{
     Disableable as _,
     input::{Input, InputState},
 };
+use gpui_mobile::KeyboardType;
 use ox_host_web::{
     client::{self, PairedClient},
     relay::{Choice, Edit, Status},
@@ -213,10 +214,10 @@ pub(super) fn controls(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoEleme
                                 });
                                 let subscriptions = vec![
                                     cx.subscribe_in(&url, window, |_, _, event, window, cx| {
-                                        keyboard(event, window, cx)
+                                        keyboard_for(KeyboardType::URL, event, window, cx)
                                     }),
                                     cx.subscribe_in(&gate, window, |_, _, event, window, cx| {
-                                        keyboard(event, window, cx)
+                                        keyboard_for(KeyboardType::URL, event, window, cx)
                                     }),
                                     cx.subscribe_in(&token, window, |_, _, event, window, cx| {
                                         keyboard(event, window, cx)

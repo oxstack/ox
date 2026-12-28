@@ -275,8 +275,8 @@ and Dark. The choice applies at once to the GPUI screens, the system bars and
 the iPhone composer, and is stored on this phone. System follows the phone's
 own setting: a change made while OX Mobile is on screen is picked up at once,
 and one made while it was in the background when OX Mobile becomes active
-again. The iPhone composer keeps the system text size rather than OX Mobile's
-text size.
+again. **Text size** applies to the iPhone composer too: **Default** follows
+the iPhone's own text size there, and **Larger** and **Largest** are fixed.
 
 Type `/` in the composer to see the commands available for the current
 conversation. Tap a suggestion to put it in the draft, then tap **Send**.
@@ -287,7 +287,7 @@ Android; the token is replaced in place and the text after it is kept. A tap
 only changes the draft; it never sends, reads the file or acts on another
 conversation.
 
-On iPhone, open the attachment menu and choose **Photos** for a screenshot or **Files** for a PDF or another file. You can send up to four attachments totaling 6 MiB. On a compatible host, Files accepts any file type. Image-capable sessions receive supported images directly. For other files the host saves a copy under `uploads/` in its private state directory and includes its path in your message, so the agent can open the same file in a later turn. The host operator can remove these copies when they are no longer needed.
+On iPhone, open the attachment menu and choose **Photos** for a screenshot or **Files** for a PDF or another file. You can also copy an image and paste it into the message box on iPhone and Android. You can send up to ten attachments totaling 24 MiB. On a compatible host, Files accepts any file type. Image-capable sessions receive supported images directly. For other files the host saves a copy under `uploads/` in its private state directory and includes its path in your message, so the agent can open the same file in a later turn. The host operator can remove these copies when they are no longer needed.
 
 ## Sign in to ChatGPT from the phone
 
@@ -900,7 +900,11 @@ in issue #89.
   and rotate with a draft present. Check the caret and composer visibility.
 - Try autocorrect, dictation, selection handles, replacement, paste, a
   composed emoji, and a multistage IME if available. Check that characters
-  arrive exactly once. The pinned mobile backend currently disables autocorrect.
+  arrive exactly once. Autocorrect works in the iPhone message box. The pinned
+  mobile backend turns it off in the other fields and clears its document after
+  each word, so capitalization cannot be enabled there either.
+- Copy in another app and paste into the message box, a settings field and a
+  terminal. Copy from each and from a selected answer, then paste in another app.
 - Try a hardware keyboard's arrows, Shift-selection, Cmd+C/V, Backspace,
   Return, and modified Return.
 - Scroll and fling the list, stop momentum with a tap, and try long press.
@@ -1044,7 +1048,8 @@ Touch and hold terminal text, drag to extend the selection, then choose
 **Copy selection** in the menu. Pinch to zoom or change the font in **Display options**.
 Use **Find** to search the host’s scrollback. When the shell emits prompt
 marks, use **Previous prompt**, **Next prompt**, or select part of a command’s
-output and tap **Copy command output**. **New shell here** opens another
+output and tap **Copy command output**. A program can copy too; the terminal
+shows **Copied** for a moment when it does. **New shell here** opens another
 terminal in the working directory reported by the current shell.
 
 In a conversation, **Tools → Terminal in this conversation** opens a shell below the transcript in the agent's directory, and **Terminal** on a suggested shell command puts that command at its prompt. [Details](../README.md#open-a-terminal-in-the-conversation)

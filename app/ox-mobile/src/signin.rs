@@ -142,17 +142,6 @@ impl SubscriptionLogin {
     }
 }
 
-/// Hand the stock sign-in page to the system browser. GPUI's own mobile
-/// platform does not start an Android view intent, so use the app package on
-/// Android and the UIKit path everywhere else.
-fn open_stock_page(cx: &mut gpui::App, url: &str) {
-    #[cfg(target_os = "android")]
-    if gpui_mobile::packages::url_launcher::launch_url(url).is_ok_and(|opened| opened) {
-        return;
-    }
-    cx.open_url(url);
-}
-
 impl Mobile {
     /// Read the host's saved accounts and this device's terminal grant
     /// together, so a sign-in screen can refuse before opening a socket.
@@ -856,7 +845,7 @@ impl Mobile {
             };
             card = card.child(open_btn.on_click(cx.listener(move |_, _, _, cx| {
                 arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                open_stock_page(cx, &target);
+                cx.open_url(&target);
             })));
         }
         if asks_for_code && let Some(input) = &login.code {

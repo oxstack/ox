@@ -5,7 +5,7 @@ use super::{
 use crate::{
     arcade::{self, Palette, Tone},
     keyboard_on_tap,
-    mobile::{button, column, keyboard, scroll},
+    mobile::{button, column, keyboard_for, scroll},
     provider_key_prompt,
 };
 use gpui::{
@@ -19,6 +19,7 @@ use gpui_component::{
     input::{Input, InputState},
     switch::Switch,
 };
+use gpui_mobile::KeyboardType;
 use ox_desk_core::settings_protocol::{
     self as protocol,
     model::{Outcome, Secret, Snapshot},
@@ -66,15 +67,19 @@ impl WebSearch {
             cx.new(|cx| InputState::new(window, cx).placeholder(DEFAULT_CREDENTIAL_ENV));
         let max_results = cx.new(|cx| InputState::new(window, cx).placeholder("8 (1–20)"));
         let timeout_seconds = cx.new(|cx| InputState::new(window, cx).placeholder("30 (1–120)"));
-        let subscriptions = [&credential_env, &max_results, &timeout_seconds]
-            .into_iter()
-            .map(|input| {
-                cx.subscribe_in(input, window, |_, _, event, window, cx| {
-                    keyboard(event, window, cx);
-                    cx.notify();
-                })
+        let subscriptions = [
+            (&credential_env, KeyboardType::Default),
+            (&max_results, KeyboardType::NumberPad),
+            (&timeout_seconds, KeyboardType::NumberPad),
+        ]
+        .into_iter()
+        .map(|(input, kind)| {
+            cx.subscribe_in(input, window, move |_, _, event, window, cx| {
+                keyboard_for(kind, event, window, cx);
+                cx.notify();
             })
-            .collect();
+        })
+        .collect();
         let mut screen = Self {
             client,
             view: None,

@@ -83,7 +83,8 @@ and always pair color with visible text.
   again from the top refreshes. The Home badge counts what waits on every included host.
 - **Little height** (`layout.rs`): In landscape or a short split-screen window an approval
   takes the whole body, with its decisions beside the detail when the window is wide, and
-  the controls and transcript return with the answer. The composer starts at one line.
+  the controls and transcript return with the answer. The composer grows to at most two
+  lines on iPhone and three on Android, not five.
   When the keyboard leaves under 300pt, **Done** moves into the header and the
   conversation controls step aside until it closes.
 - **Width:** Text and controls stay in a centered column of at most 720pt. Bars paint the

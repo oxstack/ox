@@ -239,6 +239,16 @@ timeout 20 "$adb" shell input keyevent KEYCODE_BACK >> "$artifacts/nested-back.t
 wait_for "the process to end after Back at the root" 30 old_process_gone \
   || diagnose "Back at the root after a nested screen did not leave OX Mobile."
 
+timeout "$launch_timeout" "$adb" shell am start -S -W -n "$component" \
+  --ez ox-clipboard-test true > "$artifacts/clipboard-launch.txt" 2>&1 \
+  || diagnose "The clipboard check did not launch."
+clipboard_matched() {
+  timeout 15 "$adb" logcat -d -s ox-mobile:I 2>/dev/null \
+    | grep -F 'OX Mobile clipboard round trip matched' > /dev/null
+}
+wait_for "OX and the system clipboard to agree" 30 clipboard_matched \
+  || diagnose "OX Mobile did not copy to and paste from the Android clipboard."
+
 # Use a separate debug launch after the ordinary Back/relaunch assertions.
 timeout "$launch_timeout" "$adb" shell am start -S -W -n "$component" \
   --ez ox-terminal-grid-test true > "$artifacts/terminal-grid-launch.txt" 2>&1 \
