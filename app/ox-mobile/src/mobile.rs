@@ -803,6 +803,7 @@ pub(crate) struct Mobile {
     #[cfg(all(target_os = "android", feature = "android-fcm"))]
     _alert_events: Task<()>,
     arcade_runner: Entity<Runner>,
+    output_rate_expiry: Option<Task<()>>,
     lobby_ox: Entity<Runner>,
     /// Lazily instantiated Pocket Cabinet (zero entities & zero timers when closed).
     cabinet: Option<Entity<PocketCabinet>>,
@@ -1351,6 +1352,7 @@ impl Mobile {
             #[cfg(all(target_os = "android", feature = "android-fcm"))]
             _alert_events: alert_events,
             arcade_runner: cx.new(|_| Runner::new(Scene::Loading, 0)),
+            output_rate_expiry: None,
             lobby_ox: cx.new(|_| Runner::lobby()),
             cabinet: None,
             cabinet_sub: None,
@@ -7369,6 +7371,36 @@ impl Render for Mobile {
                 .when(!narrow_large_text, |title| title.truncate());
             (Some(title), None)
         };
+        // Spend only the existing status slot. At large type or in a cramped
+        // keyboard layout, leave that slot to the conversation status.
+        let now = Instant::now();
+        let rate_width = cx.theme().font_size * 5.2;
+        let status_width = window.viewport_size().width * 0.40;
+        let output_rate = (self.screen == Screen::Conversation
+            && !restoring_session
+            && !self.recovery.detached()
+            && !room.slim
+            && self.cabinet.is_none()
+            && window.is_window_active()
+            && status_width >= rate_width + px(52.)
+            && matches!(activity, Some((Scene::Typing, _))))
+        .then(|| self.store()?.output_rate(self.owner()?, now))
+        .flatten();
+        if let Some((_, expires)) = output_rate {
+            if self.output_rate_expiry.is_none() {
+                self.output_rate_expiry = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(expires.saturating_duration_since(now))
+                        .await;
+                    let _ = this.update(cx, |app, cx| {
+                        app.output_rate_expiry = None;
+                        cx.notify();
+                    });
+                }));
+            }
+        } else {
+            self.output_rate_expiry = None;
+        }
         let conversation_state =
             (self.screen == Screen::Conversation && !restoring_session).then(|| {
                 let owner = self.owner();
@@ -7421,7 +7453,20 @@ impl Render for Mobile {
                             .text_xs()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(rgb(status_tone.color(palette)))
-                            .child(label),
+                            .when_some(output_rate, |status, (estimate, _)| {
+                                status
+                                    .w(rate_width)
+                                    .text_right()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .child(
+                                        div()
+                                            .id("live-output-rate")
+                                            .role(gpui::Role::Label)
+                                            .aria_label(estimate.accessible_label())
+                                            .child(estimate.label()),
+                                    )
+                            })
+                            .when(output_rate.is_none(), |status| status.child(label)),
                     )
             });
         // The terminal's connection state and menu sit in the header, so the

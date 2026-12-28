@@ -633,7 +633,7 @@ impl Store {
                 self.transcripts
                     .entry(display.clone())
                     .or_default()
-                    .observe_delta(turn, id, target, text);
+                    .observe_live_delta(turn, id, target, text);
                 self.claude_activity_content(&display, was_active);
             }
             Event::Result(r) => {

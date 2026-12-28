@@ -6,6 +6,7 @@ use crate::platform::HostLink;
 use crate::platform::open_store;
 use crate::{activity, appearance::Palette, col, platform, row};
 use gpui::{prelude::FluentBuilder, *};
+use gpui_component::ActiveTheme as _;
 use ox_desk_core::actions::Action as DeskAction;
 use ox_desk_core::{
     inbox::Inbox,
@@ -465,6 +466,7 @@ pub struct Workbench {
         HashMap<ox_desk_core::runtime::RequestId, Vec<super::ask_sheet::AnswerField>>,
     pub(super) fire: Option<Entity<activity::Runner>>,
     pub(super) runner: Option<Entity<activity::Runner>>,
+    output_rate_expiry: Option<Task<()>>,
     pub(super) mascot_frame: u8,
     /// The selected thread's running turn at the last render, to notice it ending.
     last_turn: Option<(String, String)>,
@@ -702,6 +704,7 @@ impl Workbench {
             wake,
             waiting_frame: None,
             runner: None,
+            output_rate_expiry: None,
             last_turn: None,
             finale: None,
             finale_watch: None,
@@ -1887,6 +1890,32 @@ impl Workbench {
             self.runner = None;
             self.runner_play = None;
         }
+        let now = Instant::now();
+        let output_rate = live
+            .as_ref()
+            .filter(|(scene, _, _)| *scene == activity::Scene::Typing)
+            .filter(|_| seen && window.is_window_active() && !self.live_move_locked())
+            .filter(|_| self.pane_width >= px(360.))
+            .and_then(|_| {
+                let store = self.store.as_ref()?;
+                store.output_rate(store.selected()?, now)
+            });
+        if let Some((_, expires)) = output_rate {
+            if self.output_rate_expiry.is_none() {
+                self.output_rate_expiry = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(expires.saturating_duration_since(now))
+                        .await;
+                    let _ = this.update(cx, |workbench, cx| {
+                        workbench.output_rate_expiry = None;
+                        cx.notify();
+                    });
+                }));
+            }
+        } else {
+            self.output_rate_expiry = None;
+        }
+        let output_font = cx.theme().mono_font_family.clone();
         let activity_status = live
             .filter(|(scene, _, _)| *scene != activity::Scene::Loading)
             .map(|(scene, seed, detail)| {
@@ -1918,7 +1947,37 @@ impl Workbench {
                     .py_1()
                     .min_w_0()
                     .child(icon)
-                    .child(crate::kit::small(p, text).min_w_0().truncate())
+                    .child(crate::kit::small(p, text).flex_1().min_w_0().truncate())
+                    .when_some(output_rate, |strip, (estimate, _)| {
+                        let graph = p.motion.then(|| {
+                            row().items_end().gap(px(2.)).h(px(12.)).children(
+                                estimate.levels().into_iter().enumerate().map(|(i, level)| {
+                                    div()
+                                        .w(px(2.))
+                                        .h(px(f32::from(level) * 2.))
+                                        .bg(rgb(if i == 3 { p.accent_dim } else { p.quiet() }))
+                                }),
+                            )
+                        });
+                        strip.child(
+                            row().flex_shrink_0().gap_2().children(graph).child(
+                                crate::kit::micro_label(p, estimate.label())
+                                    .text_color(rgb(p.muted))
+                                    .font_family(output_font)
+                                    .text_right()
+                                    .w(p.text(Step::Label) * 7.)
+                                    .id("live-output-rate")
+                                    .role(gpui::Role::Label)
+                                    .aria_label(estimate.accessible_label())
+                                    .tooltip(|window, cx| {
+                                        gpui_component::tooltip::Tooltip::new(
+                                            "Estimated output tokens per second",
+                                        )
+                                        .build(window, cx)
+                                    }),
+                            ),
+                        )
+                    })
             });
         let ready = self.launch_error.is_none()
             && !self.connecting
