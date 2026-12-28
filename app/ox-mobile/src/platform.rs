@@ -26,17 +26,24 @@ use std::{
 
 pub(crate) struct MobilePlatform {
     inner: Rc<dyn Platform>,
-    #[cfg(target_os = "android")]
-    refused: std::cell::RefCell<crate::clipboard_fallback::Fallback>,
+}
+
+#[cfg(target_os = "android")]
+thread_local! {
+    /// A copy Android refused. GPUI and the message box, which asks for a
+    /// copied image before text, both run on the main thread.
+    static REFUSED: std::cell::RefCell<crate::clipboard_fallback::Fallback> = Default::default();
+}
+
+/// The newest copy, when Android refused it and still holds an older clip.
+#[cfg(target_os = "android")]
+pub(crate) fn refused_copy() -> Option<String> {
+    REFUSED.with_borrow_mut(|refused| refused.latest(clip_stamp))
 }
 
 impl MobilePlatform {
     pub(crate) fn wrap(inner: Rc<dyn Platform>) -> Rc<dyn Platform> {
-        Rc::new(Self {
-            inner,
-            #[cfg(target_os = "android")]
-            refused: Default::default(),
-        })
+        Rc::new(Self { inner })
     }
 }
 
@@ -129,9 +136,10 @@ impl Platform for MobilePlatform {
             return;
         };
         if write_text(&text) {
-            self.refused.borrow_mut().clear();
+            REFUSED.with_borrow_mut(|refused| refused.clear());
         } else {
-            self.refused.borrow_mut().keep(text, clip_stamp());
+            let stamp = clip_stamp();
+            REFUSED.with_borrow_mut(|refused| refused.keep(text, stamp));
         }
     }
 
@@ -142,9 +150,7 @@ impl Platform for MobilePlatform {
 
     #[cfg(target_os = "android")]
     fn read_from_clipboard(&self) -> Option<ClipboardItem> {
-        self.refused
-            .borrow_mut()
-            .latest(clip_stamp)
+        refused_copy()
             .or_else(|| gpui_mobile::packages::clipboard::get_text().ok().flatten())
             .map(ClipboardItem::new_string)
     }

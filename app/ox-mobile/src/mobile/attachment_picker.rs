@@ -354,10 +354,11 @@ impl Mobile {
         cx.notify();
     }
 
-    /// Attaches a copied image. False leaves Paste to the message box.
+    /// Attaches a copied image. False leaves Paste to the message box, also when
+    /// text too large for Android was copied after the image it still holds.
     #[cfg(target_os = "android")]
     pub(super) fn paste_image(&mut self, cx: &mut Context<Self>) -> bool {
-        if !self.can_attach_from_composer() {
+        if !self.can_attach_from_composer() || crate::platform::refused_copy().is_some() {
             return false;
         }
         let (Some(binding), Some(budget)) = (self.attachment_binding(), self.attachment_budget())
