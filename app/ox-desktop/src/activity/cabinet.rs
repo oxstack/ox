@@ -543,6 +543,7 @@ impl Render for PocketCabinet {
             .py(px(32.))
             .px_3()
             .track_focus(&self.focus)
+            .key_context(crate::views::composer_keys::OWN_ESCAPE)
             .on_key_down(cx.listener(|cabinet, event: &KeyDownEvent, _, cx| {
                 cabinet.handle_key(event, cx);
             }))

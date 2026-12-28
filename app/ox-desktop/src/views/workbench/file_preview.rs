@@ -8,7 +8,11 @@
 use super::Workbench;
 use crate::{
     appearance::{Palette, Step, mix},
-    kit::{SPACE_S, button, choice_button, col, row, small},
+    kit::{
+        SPACE_S, button, choice_button, col, row,
+        selectable::{self, Surface},
+        small,
+    },
 };
 use gpui::{prelude::FluentBuilder, *};
 use gpui_component::{ActiveTheme, scroll::ScrollableElement, text::TextView};
@@ -335,6 +339,28 @@ impl Workbench {
                 self.open_file_link(file, preview_local, window, cx);
             }
         }
+    }
+
+    /// Preview a file by its path in the selected thread's directory.
+    pub(in crate::views) fn preview_path(
+        &mut self,
+        path: &Path,
+        line: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cwd = self
+            .store
+            .as_ref()
+            .and_then(|store| store.catalog_row(store.selected()?))
+            .map_or(self.project.as_path(), |row| row.cwd.as_path());
+        let mut file = FileLink::from_exact_path(cwd.join(path));
+        file.line = line.map(|start| ox_desk_core::file_links::LineRange {
+            start,
+            end: None,
+            column: None,
+        });
+        self.open_file_link(file, true, window, cx);
     }
 
     fn open_file_link(
@@ -896,6 +922,11 @@ impl Workbench {
                         "Empty file."
                     }));
                 } else {
+                    let mut lines = selectable::Lines::new(
+                        "file-preview-lines",
+                        Surface::FilePreview.order(0, 0),
+                    );
+                    let mut rows = col().w_full().min_w_0();
                     for (offset, &(line_start, line_end)) in
                         preview.line_ranges[start..end].iter().enumerate()
                     {
@@ -923,10 +954,11 @@ impl Workbench {
                                 .flex_1()
                                 .min_w_0()
                                 .text_color(rgb(p.fg))
-                                .child(line.to_owned()),
+                                .child(lines.line(line.to_owned())),
                         );
-                        well = well.child(line_row);
+                        rows = rows.child(line_row);
                     }
+                    well = well.child(lines.around(rows));
                 }
 
                 let has_earlier = start > 0;
@@ -1104,13 +1136,7 @@ impl Workbench {
             .gap_2()
             .border_t_2()
             .border_color(rgb(p.line_strong))
-            .bg(rgb(p.panel))
-            .on_key_down(cx.listener(|s, e: &KeyDownEvent, _, cx| {
-                if e.keystroke.key == "escape" {
-                    s.close_file_preview(cx);
-                    cx.stop_propagation();
-                }
-            }));
+            .bg(rgb(p.panel));
 
         Some(
             frame

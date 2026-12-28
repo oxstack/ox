@@ -288,6 +288,11 @@ impl Palette {
         mix(self.muted, self.nav, 38)
     }
 
+    /// Column titles in a reply's table, readable on the raised header row in any theme.
+    fn table_head_ink(self) -> u32 {
+        nudge_to_contrast(self.muted, self.raised, self.fg).unwrap_or(self.fg)
+    }
+
     /// A calm raised surface for quiet controls on the sidebar or a panel.
     pub fn surface(self) -> u32 {
         mix(self.nav, self.fg, 7)
@@ -449,6 +454,15 @@ impl Palette {
             c.popover_foreground = c.foreground;
             c.secondary = c.muted;
             c.secondary_foreground = c.foreground;
+            c.secondary_hover = rgb(self.hover).into();
+            // Also the fill of an open or selected ghost button.
+            c.secondary_active = rgb(self.raised).into();
+            c.table_head = rgb(self.raised).into();
+            c.table_head_foreground = rgb(self.table_head_ink()).into();
+            c.table_foot = c.table_head;
+            c.table_foot_foreground = c.table_head_foreground;
+            c.table_hover = rgb(self.hover).into();
+            c.table_row_border = c.border;
             c.scrollbar_thumb = c.border;
             c.danger = rgb(self.error).into();
             c.danger_foreground = rgb(on_error).into();
@@ -458,9 +472,10 @@ impl Palette {
             c.button_primary_foreground = c.primary_foreground;
             c.button_primary_hover = rgb(mix(self.accent, self.on_accent, 12)).into();
             c.button_primary_active = rgb(mix(self.accent, self.on_accent, 20)).into();
-            c.button_secondary = c.secondary;
+            c.button_secondary = rgb(self.raised).into();
             c.button_secondary_foreground = c.secondary_foreground;
-            c.button_secondary_hover = c.accent;
+            // A secondary button rests on the raised fill, which `hover` often equals.
+            c.button_secondary_hover = rgb(mix(self.raised, self.fg, 8)).into();
             c.button_secondary_active = c.selection;
         });
         cx.set_global(self);
@@ -783,6 +798,18 @@ mod tests {
         assert!(legacy.light);
         assert_eq!((legacy.accent, legacy.on_accent), (0x202060, 0xffffff));
         assert!(Palette::parse("background='incorrect'\nforeground='#000'").is_none());
+    }
+
+    #[test]
+    fn table_headers_and_the_send_arrow_are_readable_in_every_theme() {
+        let custom = Palette::parse(
+            "background='#101010'\nforeground='#f0f0f0'\nmuted='#707070'\naccent='#4060d0'",
+        )
+        .unwrap();
+        for p in [Palette::house(false), Palette::house(true), custom] {
+            assert!(contrast(p.table_head_ink(), p.raised) >= 4.5, "{p:?}");
+            assert!(contrast(p.on_accent, p.accent) >= 4.5, "{p:?}");
+        }
     }
 
     #[test]

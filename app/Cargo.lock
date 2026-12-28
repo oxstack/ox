@@ -5894,6 +5894,7 @@ dependencies = [
  "flume",
  "futures-lite",
  "getrandom 0.3.4",
+ "gpui-base",
  "gpui-component",
  "gpui-kit-assets",
  "gpui-pre",

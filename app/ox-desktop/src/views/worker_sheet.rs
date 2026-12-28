@@ -1077,6 +1077,7 @@ impl Workbench {
             ));
         let frame = col()
             .id("launch-sheet")
+            .key_context(super::composer_keys::OWN_ESCAPE)
             .w_full()
             .flex_shrink_0()
             .max_h(max_height)
