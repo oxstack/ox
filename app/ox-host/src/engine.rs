@@ -3846,7 +3846,7 @@ impl Engine {
             live.store.clear_paused_output_rates();
         }
         let now = Instant::now();
-        let rates = dirty
+        let rates: Vec<_> = dirty
             .dirty_threads()
             .iter()
             .filter(|thread| live.state.transcripts.contains_key(*thread))
@@ -3860,7 +3860,9 @@ impl Engine {
             })
             .collect();
         if changes.is_empty() {
-            self.broadcast_with_rates(scope, changes, rates)?;
+            if !rates.is_empty() {
+                self.broadcast_with_rates(scope, changes, rates)?;
+            }
             if let Some((id, frame)) = handoff {
                 self.reply(id, frame)?;
             }
@@ -5573,16 +5575,14 @@ impl Engine {
         changes: Vec<Change>,
         rates: Vec<Change>,
     ) -> io::Result<()> {
-        if changes.is_empty() {
-            if !rates.is_empty() {
-                // There is no transcript state to replay, so keep the same cursor.
-                let packet = encode(&Server::Delta {
-                    cursor: self.replay.cursor.clone(),
-                    scope: scope.clone(),
-                    changes: rates,
-                })?;
-                self.send_scope_delta(scope, packet);
-            }
+        if changes.is_empty() && !rates.is_empty() {
+            // A rate-only delivery keeps the cursor of the last replayable delta.
+            let packet = encode(&Server::Delta {
+                cursor: self.replay.cursor.clone(),
+                scope: scope.clone(),
+                changes: rates,
+            })?;
+            self.send_scope_delta(scope, packet);
             return Ok(());
         }
         self.replay.cursor.seq = self.ledger.next_sequence(self.replay.cursor.seq)?;
