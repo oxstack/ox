@@ -165,7 +165,8 @@ class Fixture(BaseHTTPRequestHandler):
                     (
                         i.get("output")
                         for i in payload.get("input", [])
-                        if i.get("type") == "function_call_output"
+                        # Codex 0.180 answers a Code Mode call with its own type.
+                        if i.get("type") in ("function_call_output", "custom_tool_call_output")
                         and i.get("call_id") == "start-fixture-job"
                     ),
                     None,
