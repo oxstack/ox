@@ -1628,8 +1628,9 @@ impl Store {
                 if let Some(rate) = rate
                     && let Ok(sample) = serde_json::from_value(rate)
                     && let Some(t) = self.based(&thread)
+                    && t.receive_output_sample(sample, Instant::now())
                 {
-                    t.receive_output_sample(sample, Instant::now());
+                    self.changed.transcript_content(&thread);
                 }
             }
             Change::Items { thread, items } => {

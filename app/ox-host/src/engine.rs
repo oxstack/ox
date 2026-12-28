@@ -3838,7 +3838,29 @@ impl Engine {
                 }
             }
         }
+        let live = self.running.get_mut(scope).expect("live scope");
+        if changes
+            .iter()
+            .any(|change| matches!(change, Change::Asks { .. }))
+        {
+            live.store.clear_paused_output_rates();
+        }
+        let now = Instant::now();
+        let rates = dirty
+            .dirty_threads()
+            .iter()
+            .filter(|thread| live.state.transcripts.contains_key(*thread))
+            .filter_map(|thread| {
+                live.store
+                    .take_output_sample(thread, now)
+                    .map(|sample| Change::TimelineState {
+                        thread: thread.clone(),
+                        detail: json!({ox_desk_core::output_rate::DETAIL_KEY: sample}),
+                    })
+            })
+            .collect();
         if changes.is_empty() {
+            self.broadcast_with_rates(scope, changes, rates)?;
             if let Some((id, frame)) = handoff {
                 self.reply(id, frame)?;
             }
@@ -3930,7 +3952,7 @@ impl Engine {
                 .update(SavedScope::from_state(&self.running[scope].state))?;
         }
         self.observe_routine_threads(scope)?;
-        self.broadcast(scope, changes)?;
+        self.broadcast_with_rates(scope, changes, rates)?;
         if let Some((id, frame)) = handoff {
             self.reply(id, frame)?;
         }
@@ -5542,6 +5564,27 @@ impl Engine {
         self.expire_workers()
     }
     fn broadcast(&mut self, scope: &Scope, changes: Vec<Change>) -> io::Result<()> {
+        self.broadcast_with_rates(scope, changes, vec![])
+    }
+
+    fn broadcast_with_rates(
+        &mut self,
+        scope: &Scope,
+        changes: Vec<Change>,
+        rates: Vec<Change>,
+    ) -> io::Result<()> {
+        if changes.is_empty() {
+            if !rates.is_empty() {
+                // There is no transcript state to replay, so keep the same cursor.
+                let packet = encode(&Server::Delta {
+                    cursor: self.replay.cursor.clone(),
+                    scope: scope.clone(),
+                    changes: rates,
+                })?;
+                self.send_scope_delta(scope, packet);
+            }
+            return Ok(());
+        }
         self.replay.cursor.seq = self.ledger.next_sequence(self.replay.cursor.seq)?;
         if self.clients.values().any(catalog_only) {
             let mut catalog: Vec<_> = changes
@@ -5605,43 +5648,20 @@ impl Engine {
         let packet = encode(&frame)?;
         self.replay.append(scope.clone(), packet.clone());
 
-        // The replay log and snapshots carry conversation state. A live rate
-        // is valid only on the original delivery, after the text it describes.
-        let packet = if let Some(live) = self.running.get_mut(scope)
-            && let Server::Delta { changes, .. } = &mut frame
-        {
-            if changes
-                .iter()
-                .any(|change| matches!(change, Change::Asks { .. }))
-            {
-                live.store.clear_paused_output_rates();
-            }
-            let now = Instant::now();
-            let rates: Vec<_> = changes
-                .iter()
-                .filter_map(|change| match change {
-                    Change::Append {
-                        thread,
-                        target: wire::AppendTarget::Reply,
-                        ..
-                    } => live.store.take_output_sample(thread, now).map(|sample| {
-                        Change::TimelineState {
-                            thread: thread.clone(),
-                            detail: json!({ox_desk_core::output_rate::DETAIL_KEY: sample}),
-                        }
-                    }),
-                    _ => None,
-                })
-                .collect();
-            if rates.is_empty() {
-                packet
-            } else {
-                changes.extend(rates);
-                encode(&frame)?
-            }
-        } else {
+        // Append live readings only to the original delivery, after their text.
+        let packet = if rates.is_empty() {
             packet
+        } else {
+            if let Server::Delta { changes, .. } = &mut frame {
+                changes.extend(rates);
+            }
+            encode(&frame)?
         };
+        self.send_scope_delta(scope, packet);
+        Ok(())
+    }
+
+    fn send_scope_delta(&mut self, scope: &Scope, packet: crate::transport::Packet) {
         let what = format!("{} {}", scope.project.display(), scope.route.label());
         self.clients.retain(|_, c| {
             !c.supports_scope(scope)
@@ -5651,7 +5671,6 @@ impl Engine {
                     _ => true,
                 }
         });
-        Ok(())
     }
 }
 
@@ -17443,6 +17462,24 @@ for line in sys.stdin:
                 .iter()
                 .all(|change| change["detail"]["output_rate"].is_null())
         }));
+
+        let cursor = engine.replay.cursor.clone();
+        let rate = serde_json::from_value(delta["changes"][1].clone()).unwrap();
+        engine
+            .broadcast_with_rates(&scope, vec![], vec![rate])
+            .unwrap();
+        let rate_packet = frames.try_recv().expect("rate-only delta");
+        let rates: Value = serde_json::from_slice(&rate_packet).unwrap();
+        assert_eq!(rates["cursor"], json!(cursor));
+        assert_eq!(rates["changes"], json!([delta["changes"][1]]));
+        assert_eq!(
+            engine
+                .replay
+                .after(Some(&scope), &cursor, wire::VERSION)
+                .unwrap()
+                .count(),
+            0
+        );
     }
 
     /// Tests run engines side by side in one process. A reservation held by one

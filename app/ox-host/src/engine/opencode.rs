@@ -509,9 +509,12 @@ fn known_part(cached: &HashMap<Uuid, Cached>, id: Uuid, part: &str) -> bool {
         cached.timeline.detail["active"]
             .as_str()
             .is_some_and(|turn| {
-                cached.timeline.items.iter().rev().any(|p| {
-                    p.id == part && p.role == "assistant" && p.turn == turn && p.text.is_empty()
-                })
+                cached
+                    .timeline
+                    .items
+                    .iter()
+                    .rev()
+                    .any(|p| p.id == part && p.role == "assistant" && p.turn == turn)
             })
     })
 }

@@ -94,7 +94,7 @@ impl Stream {
         self.turn == turn && self.item == item && now.duration_since(self.last_text) < FRESHNESS
     }
 
-    pub(crate) fn observe(&mut self, text: &str, now: Instant) {
+    pub(crate) fn observe(&mut self, text: &str, now: Instant) -> bool {
         self.total += text.chars().count();
         self.last_text = now;
         let (last_at, last_total) = *self.points.back().expect("stream baseline");
@@ -105,7 +105,7 @@ impl Stream {
             if self.points.len() == 1 && interval < BASELINE_BURST {
                 self.points[0].1 = self.total;
             }
-            return;
+            return false;
         }
         self.points.push_back((now, self.total));
         while now.duration_since(self.points[0].0) > WINDOW {
@@ -124,6 +124,9 @@ impl Stream {
                 tokens_per_second: rate(self.total - initial_total, elapsed).round() as u32,
                 levels: self.levels,
             });
+            true
+        } else {
+            false
         }
     }
 

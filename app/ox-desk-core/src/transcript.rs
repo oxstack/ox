@@ -883,20 +883,20 @@ impl Transcript {
         self.observe_delta(turn, item, target, text);
     }
 
-    fn measure_delta(
+    pub(crate) fn measure_delta(
         &mut self,
         turn: &str,
         item: &str,
         target: DeltaTarget,
         text: &str,
         now: Instant,
-    ) {
+    ) -> bool {
         if self.active_turn() != Some(turn) || text.is_empty() {
-            return;
+            return false;
         }
         if !matches!(target, DeltaTarget::Agent) {
             self.clear_output_rate();
-            return;
+            return false;
         }
         if self
             .output_stream
@@ -908,7 +908,7 @@ impl Transcript {
         self.output_stream
             .as_mut()
             .expect("live output stream")
-            .observe(text, now);
+            .observe(text, now)
     }
 
     fn is_output_tail(&self, sample: &Sample) -> bool {
@@ -925,9 +925,12 @@ impl Transcript {
         self.is_output_tail(&sample).then_some(sample)
     }
 
-    pub(crate) fn receive_output_sample(&mut self, sample: Sample, now: Instant) {
+    pub(crate) fn receive_output_sample(&mut self, sample: Sample, now: Instant) -> bool {
         if self.host_based && self.is_output_tail(&sample) {
             self.output_reading = Some(Box::new(Reading::received(sample, now)));
+            true
+        } else {
+            false
         }
     }
 

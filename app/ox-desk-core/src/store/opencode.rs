@@ -734,7 +734,7 @@ impl Store {
                 part,
                 delta,
             } => {
-                self.opencode_stream_text(thread, part, delta);
+                self.opencode_stream_text(thread, part, delta, std::time::Instant::now());
             }
             Event::StreamLost => {
                 self.opencode_reset_streams()?;
@@ -776,36 +776,41 @@ impl Store {
         Ok(())
     }
 
-    fn opencode_stream_text(&mut self, thread: String, part: String, delta: String) {
+    fn opencode_stream_text(
+        &mut self,
+        thread: String,
+        part: String,
+        delta: String,
+        now: std::time::Instant,
+    ) {
+        use crate::transcript::DeltaTarget;
         // Oxa snapshots and deltas are ordered by one stdio stream. OpenCode
         // snapshots come from a separate poll and can already include a delta.
         let ordered = self.profile.route.runtime == crate::runtime::Runtime::Oxa;
-        let Some(turn) = self.opencode().timelines.get(&thread).and_then(|timeline| {
+        let Some((turn, append)) = self.opencode().timelines.get(&thread).and_then(|timeline| {
             let active = timeline.detail["active"].as_str()?;
             timeline
                 .items
                 .iter()
                 .rev()
-                .find(|item| {
-                    item.id == part
-                        && item.role == "assistant"
-                        && item.turn == active
-                        && (ordered || item.text.is_empty())
-                })
-                .map(|item| item.turn.clone())
+                .find(|item| item.id == part && item.role == "assistant" && item.turn == active)
+                .map(|item| (item.turn.clone(), ordered || item.text.is_empty()))
         }) else {
             return;
         };
         let Some(transcript) = self.transcripts.get_mut(&thread) else {
             return;
         };
-        transcript.observe_live_delta(
-            turn,
-            part.clone(),
-            crate::transcript::DeltaTarget::Agent,
-            delta,
-        );
-        self.changed.transcript_content(&thread);
+        let sampled = transcript.measure_delta(&turn, &part, DeltaTarget::Agent, &delta, now);
+        if sampled || append {
+            self.changed.transcript_content(&thread);
+        }
+        if !append {
+            // Reconciliation already supplies the transcript text. The SSE
+            // fragments still describe live output and keep the rate current.
+            return;
+        }
+        transcript.observe_delta(turn, part.clone(), DeltaTarget::Agent, delta);
         self.opencode_mut()
             .volatile
             .entry(thread)
@@ -814,6 +819,9 @@ impl Store {
     }
 
     fn opencode_reset_streams(&mut self) -> io::Result<()> {
+        for transcript in self.transcripts.values_mut() {
+            transcript.clear_output_rate();
+        }
         let pending = std::mem::take(&mut self.opencode_mut().volatile);
         for (thread, parts) in pending {
             self.opencode_reset_parts(&thread, &parts)?;
@@ -838,7 +846,6 @@ impl Store {
         let Some(t) = self.transcripts.get_mut(thread) else {
             return Ok(());
         };
-        t.clear_output_rate();
         for mut item in authoritative {
             let key = crate::transcript::ItemKey {
                 turn: item.turn.clone(),
@@ -1275,6 +1282,28 @@ mod tests {
         store.opencode_event(Event::StreamLost).unwrap();
         assert_eq!(display(&store), "");
         store.opencode_event(partial()).unwrap();
+        store
+            .opencode_event(snapshot("first restored", Some("turn")))
+            .unwrap();
+        store.opencode_event(Event::Ready(vec![])).unwrap();
+        let now = std::time::Instant::now();
+        store.drain(vec![], now);
+        for tick in 0..=2 {
+            store.opencode_stream_text(
+                "thread".into(),
+                "part".into(),
+                "an SSE fragment".into(),
+                now + std::time::Duration::from_millis(500 * tick),
+            );
+        }
+        let settled = now + std::time::Duration::from_secs(1);
+        assert_eq!(
+            display(&store),
+            "first restored",
+            "the authoritative reply must not gain duplicate text"
+        );
+        assert_eq!(store.drain(vec![], settled).dirty_threads(), &["thread"]);
+        assert!(store.take_output_sample("thread", settled).is_some());
         store
             .opencode_event(snapshot("first restored", None))
             .unwrap();
