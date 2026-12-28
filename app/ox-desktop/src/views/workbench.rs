@@ -1953,6 +1953,7 @@ impl Workbench {
                         strip.child(
                             row().flex_shrink_0().gap_2().children(graph).child(
                                 crate::kit::micro_label(p, estimate.label())
+                                    .text_color(rgb(p.muted))
                                     .font_family(output_font)
                                     .text_right()
                                     .w(p.text(Step::Label) * 7.)
