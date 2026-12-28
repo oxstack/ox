@@ -505,6 +505,20 @@ impl Host {
                 {
                     return;
                 }
+                let plain = key.modifiers == Modifiers::default();
+                let escape = plain && key.key == "escape";
+                let conversation = host.palette.is_none() && host.preferences.is_none();
+                let pane = host.panes[host.active].clone();
+                // Every Escape counts, whoever takes it, so that the next one does not stop
+                // a turn by accident.
+                let escape_on_its_own = escape && pane.update(cx, |pane, _| pane.escape_pressed());
+                if conversation
+                    && (crate::keymap::program_keeps(key, cfg!(target_os = "macos"))
+                        && pane.read(cx).inline_screen_focused(window, cx)
+                        || escape && pane.read(cx).escape_is_taken(window))
+                {
+                    return;
+                }
                 if toggle {
                     if host.palette.is_some() {
                         host.close_palette(window, cx);
@@ -534,32 +548,27 @@ impl Host {
                             cx.notify();
                         }
                     }
-                } else if key.key == "escape"
-                    && key.modifiers == Modifiers::default()
-                    && host.panes[host.active].update(cx, |pane, cx| pane.close_find(window, cx))
-                {
+                } else if escape && pane.update(cx, |pane, cx| pane.close_find(window, cx)) {
                     // Esc closed the transcript Find bar and returned focus.
-                } else if host.sidebar_edit.is_some()
-                    && key.key == "escape"
-                    && key.modifiers == Modifiers::default()
-                {
+                } else if host.sidebar_edit.is_some() && escape {
                     host.sidebar_edit = None;
                     window.focus(&host.list_focus, cx);
                     cx.notify();
-                } else if host.drawer_open
-                    && key.key == "escape"
-                    && key.modifiers == Modifiers::default()
-                {
+                } else if host.drawer_open && escape {
                     host.close_drawer(window, cx);
-                } else if !host.drawer_open
-                    && binding.is_none()
-                    && key.modifiers == Modifiers::default()
-                    && matches!(key.key.as_str(), "up" | "down" | "tab")
-                    && host.preferences.is_none()
-                    && host.panes[host.active]
-                        .update(cx, |pane, cx| pane.mention_key(&key.key, window, cx))
+                } else if escape
+                    && conversation
+                    && pane.update(cx, |pane, cx| pane.escape(escape_on_its_own, window, cx))
                 {
-                    // The composer consumed the key while its file list was open.
+                    // The conversation closed something, or stopped the running turn.
+                } else if !escape
+                    && plain
+                    && binding.is_none()
+                    && conversation
+                    && !host.drawer_open
+                    && pane.update(cx, |pane, cx| pane.composer_key(&key.key, window, cx))
+                {
+                    // The composer's list or its prompt history used the key.
                 } else if let Some(action) = binding {
                     if !host.shortcut(action, window, cx) {
                         return;

@@ -1,5 +1,7 @@
 mod ask_sheet;
 mod compose;
+mod composer_attachments;
+pub(crate) mod composer_keys;
 mod handoff_sheet;
 pub mod host;
 mod onboarding;

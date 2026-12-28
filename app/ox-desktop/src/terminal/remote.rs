@@ -1,7 +1,8 @@
 //! The same signed PTY review and screen stream used by paired phones.
 use super::{
-    DisplayAction, client_theme, display, input, measure_terminal, paste_confirmation,
-    terminal_font, terminal_metrics, terminal_shortcut, terminal_toolbar,
+    COPY_NEEDS_LINE, DisplayAction, OUTPUT_COPIED, OUTPUT_UNAVAILABLE, client_theme,
+    copy_selection, display, find_key, input, measure_terminal, paste_confirmation, quoted_paths,
+    screen_menu, terminal_font, terminal_metrics, terminal_shortcut, terminal_toolbar,
 };
 use crate::{
     appearance::Palette,
@@ -9,6 +10,7 @@ use crate::{
     platform::hosts::SavedHost,
 };
 use gpui::{prelude::*, *};
+use gpui_component::menu::ContextMenuExt as _;
 use ox_host_web::{
     client,
     terminal_protocol::{
@@ -96,6 +98,10 @@ const PROMPT_WAIT: std::time::Duration = std::time::Duration::from_millis(1200);
 
 pub(crate) struct Panel {
     inline: bool,
+    /// The paired host's name, or none for a shell on this computer.
+    host_name: Option<String>,
+    /// Files held over the screen by a drag from another application.
+    held_files: Option<Vec<std::path::PathBuf>>,
     /// Take the keyboard when the process starts without a review step.
     focus_on_start: bool,
     /// Text to place at the prompt once the shell can take it.
@@ -148,6 +154,11 @@ impl Panel {
         };
         let mut panel = Self {
             inline,
+            host_name: match &host {
+                Host::Local => None,
+                Host::Paired(host) => Some(host.name.clone()),
+            },
+            held_files: None,
             focus_on_start: false,
             insert: None,
             insert_deadline: None,
@@ -192,6 +203,15 @@ impl Panel {
 
     pub(crate) fn is_finished(&self) -> bool {
         self.finished
+    }
+
+    /// The screen, which gets the keys a program reads.
+    pub(crate) fn screen_focus(&self) -> &FocusHandle {
+        &self.focus
+    }
+
+    fn copy_key(&self) -> String {
+        format!("terminal-selection:{:?}", self.focus)
     }
 
     /// End the host's process. A project shell otherwise outlives this view.
@@ -419,11 +439,12 @@ impl Panel {
         match notice {
             TerminalNotice::Bell => self.status = "Terminal bell".into(),
             TerminalNotice::CopyUnavailable => {
-                self.status = "The command output could not be copied from this selection.".into()
+                self.status = OUTPUT_UNAVAILABLE.into();
             }
             TerminalNotice::Title { title } => self.title = (!title.is_empty()).then_some(title),
             TerminalNotice::CommandOutput { text } => {
-                cx.write_to_clipboard(ClipboardItem::new_string(text))
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                self.status = OUTPUT_COPIED.into();
             }
             TerminalNotice::ClipboardWrite { text } if focused => {
                 cx.write_to_clipboard(ClipboardItem::new_string(text))
@@ -464,6 +485,10 @@ impl Panel {
             self.paste_clipboard(cx);
             return;
         }
+        if matches!(action, DisplayAction::Copy) {
+            copy_selection(&self.display, self.grid.as_ref(), &self.copy_key(), cx);
+            return;
+        }
         let input = match action {
             DisplayAction::FindMatch(backwards) => {
                 self.display.query(cx).map(|query| Input::Find {
@@ -473,13 +498,15 @@ impl Panel {
             }
             DisplayAction::Prompt(backwards) => Some(Input::JumpPrompt { backwards }),
             DisplayAction::CopyOutput => {
-                self.display
-                    .selection_origin()
-                    .map(|position| Input::CopyCommandOutput {
-                        sequence: self.grid_sequence,
-                        row: position.row as u16,
-                        column: position.column as u16,
-                    })
+                let line = self.display.selection_origin();
+                if line.is_none() {
+                    self.status = COPY_NEEDS_LINE.into();
+                }
+                line.map(|position| Input::CopyCommandOutput {
+                    sequence: self.grid_sequence,
+                    row: position.row as u16,
+                    column: position.column as u16,
+                })
             }
             _ => None,
         };
@@ -534,12 +561,15 @@ impl Panel {
             .is_some_and(|tx| tx.try_send(frame).is_ok())
     }
     fn paste_clipboard(&mut self, cx: &mut Context<Self>) {
+        if let Some(text) = input::clipboard(cx) {
+            self.paste_text(text, cx);
+        }
+    }
+
+    fn paste_text(&mut self, text: String, cx: &mut Context<Self>) {
         if !self.running {
             return;
         }
-        let Some(text) = input::clipboard(cx) else {
-            return;
-        };
         let behavior = cx.global::<crate::preferences::behavior::Active>().0;
         let bracketed = self
             .grid
@@ -568,7 +598,7 @@ impl Panel {
             return;
         }
         if display::Display::copy_shortcut(e) {
-            self.display.copy(self.grid.as_ref(), cx);
+            self.display_action(DisplayAction::Copy, window, cx);
             cx.stop_propagation();
             return;
         }
@@ -598,6 +628,35 @@ impl Panel {
         cx.stop_propagation();
     }
 }
+impl crate::kit::file_drop::FileDrop for Panel {
+    fn held_files(&mut self) -> &mut Option<Vec<std::path::PathBuf>> {
+        &mut self.held_files
+    }
+
+    fn takes_files_at(&self, _: Point<Pixels>) -> bool {
+        self.running
+    }
+
+    fn drop_files(
+        &mut self,
+        paths: Vec<std::path::PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(host) = &self.host_name {
+            self.status = format!(
+                "This file is on this computer, not on {host}. Drop it on the conversation to attach it."
+            );
+            return;
+        }
+        match quoted_paths(&paths) {
+            Ok(text) => self.paste(text, cx),
+            Err(error) => self.status = error,
+        }
+        self.focus.focus(window, cx);
+    }
+}
+
 impl Render for Panel {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.focus_on_start && self.running {
@@ -658,12 +717,8 @@ impl Render for Panel {
                 }
                 if event.keystroke.key == "escape" {
                     terminal_shortcut(&mut s.display, &s.focus, event, w, cx);
-                } else if event.keystroke.key == "enter" {
-                    s.display_action(
-                        DisplayAction::FindMatch(event.keystroke.modifiers.shift),
-                        w,
-                        cx,
-                    );
+                } else if let Some(action) = find_key(&s.display, &s.focus, event, w) {
+                    s.display_action(action, w, cx);
                     cx.stop_propagation();
                 }
             }));
@@ -776,12 +831,25 @@ impl Render for Panel {
             ));
         }
         let (font, font_size, cells) = terminal_metrics(&self.display, p, w, cx);
+        let can_copy = self
+            .grid
+            .as_ref()
+            .is_some_and(|grid| self.display.selected_text(grid).is_some());
+        let can_paste = self.running;
+        // A program that reads the mouse gets the right and middle buttons too. Shift keeps
+        // the selection for the user there.
+        let tracks_mouse = self
+            .grid
+            .as_ref()
+            .is_some_and(|grid| grid.presentation.mouse_tracking);
+        let menu_owner = cx.entity();
         if self.grid.is_some() {
             let entity = cx.entity();
             content = content.child(terminal_toolbar(
                 p,
                 &self.display,
-                self.running,
+                (&self.copy_key(), can_copy),
+                can_paste,
                 close,
                 move |action, w, cx| {
                     entity.update(cx, |s, cx| s.display_action(action, w, cx));
@@ -793,14 +861,15 @@ impl Render for Panel {
         let resize = cx.entity().downgrade();
         col().size_full().child(
             content.child(
-                col()
-                    .id("remote-terminal-grid")
+                crate::kit::file_drop::target(col().id("remote-terminal-grid"), cx)
                     .role(Role::Terminal)
                     .aria_label("Terminal screen")
-                    .relative()
                     .flex_1()
                     .min_h_0()
                     .overflow_hidden()
+                    .when(self.held_files.is_some(), |grid| {
+                        grid.border_1().border_color(rgb(p.accent))
+                    })
                     .track_focus(&self.focus)
                     .capture_key_down(cx.listener(Self::key))
                     .child(measure_terminal(
@@ -823,6 +892,30 @@ impl Render for Panel {
                         MouseButton::Left,
                         cx.listener(|s, _, w, cx| s.focus.focus(w, cx)),
                     )
+                    .map(|grid| {
+                        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+                        let grid = grid
+                            .capture_any_mouse_up(cx.listener(|s, e: &MouseUpEvent, _, cx| {
+                                if e.button == MouseButton::Left {
+                                    super::offer_primary(&s.display, s.grid.as_ref(), cx);
+                                }
+                            }))
+                            .on_mouse_down(
+                                MouseButton::Middle,
+                                cx.listener(move |s, e: &MouseDownEvent, w, cx| {
+                                    if tracks_mouse && !e.modifiers.shift {
+                                        return;
+                                    }
+                                    s.focus.focus(w, cx);
+                                    if let Some(text) =
+                                        cx.read_from_primary().and_then(|item| item.text())
+                                    {
+                                        s.paste_text(text, cx);
+                                    }
+                                }),
+                            );
+                        grid
+                    })
                     .on_scroll(cx.listener(move |s, e: &ScrollEvent, _, cx| {
                         if !s.running {
                             return;
@@ -852,7 +945,19 @@ impl Render for Panel {
                             p.motion,
                             cx,
                         )
-                    })),
+                    }))
+                    .map(|grid| {
+                        if tracks_mouse {
+                            return grid.into_any_element();
+                        }
+                        grid.context_menu(move |menu, _, _| {
+                            let entity = menu_owner.clone();
+                            screen_menu(menu, can_copy, can_paste, move |action, w, cx| {
+                                entity.update(cx, |s, cx| s.display_action(action, w, cx));
+                            })
+                        })
+                        .into_any_element()
+                    }),
             ),
         )
     }

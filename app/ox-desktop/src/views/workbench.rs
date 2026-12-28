@@ -6,6 +6,7 @@ use crate::platform::HostLink;
 use crate::platform::open_store;
 use crate::{activity, appearance::Palette, col, platform, row};
 use gpui::{prelude::FluentBuilder, *};
+use gpui_component::ActiveTheme as _;
 use ox_desk_core::actions::Action as DeskAction;
 use ox_desk_core::{
     inbox::Inbox,
@@ -436,9 +437,15 @@ pub struct Workbench {
     pub(super) dismissed_handoff_attempts: std::collections::HashSet<String>,
     /// Mention search error the user already dismissed; clears when a different error arrives.
     pub(super) dismissed_mention_error: Option<String>,
-    pub(super) mention_index: usize,
     pub(super) mention_task: Option<Task<()>>,
-    pub(super) file_hover: Option<(Option<String>, Vec<PathBuf>)>,
+    /// Files held over the conversation by a drag from another application.
+    pub(super) file_hover: Option<Vec<PathBuf>>,
+    /// Where the inline terminal is on screen. It takes its own drops.
+    pub(super) inline_terminal_bounds: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
+    pub(super) keys: super::composer_keys::ComposerKeys,
+    pub(super) pasted_images: super::composer_attachments::PastedImages,
+    /// The attachment shown larger above the composer.
+    pub(super) attachment_preview: Option<super::composer_attachments::OpenAttachment>,
     pub(super) image_work: HashMap<Option<String>, usize>,
     pub(super) pending_command: Option<(Option<String>, String)>,
     pub(super) connecting: bool,
@@ -460,6 +467,7 @@ pub struct Workbench {
         HashMap<ox_desk_core::runtime::RequestId, Vec<super::ask_sheet::AnswerField>>,
     pub(super) fire: Option<Entity<activity::Runner>>,
     pub(super) runner: Option<Entity<activity::Runner>>,
+    output_rate_expiry: Option<Task<()>>,
     mascot: empty::Mascot,
     /// The selected thread's running turn at the last render, to notice it ending.
     last_turn: Option<(String, String)>,
@@ -690,9 +698,12 @@ impl Workbench {
             pending_local_command: None,
             inline_terminals: HashMap::new(),
             visible_inline_terminal: None,
-            mention_index: 0,
             mention_task: None,
             file_hover: None,
+            inline_terminal_bounds: Default::default(),
+            keys: Default::default(),
+            pasted_images: Default::default(),
+            attachment_preview: None,
             image_work: Default::default(),
             pending_command: None,
             connecting: front,
@@ -704,6 +715,7 @@ impl Workbench {
             wake,
             waiting_frame: None,
             runner: None,
+            output_rate_expiry: None,
             last_turn: None,
             finale: None,
             arcade_watch: Default::default(),
@@ -1916,6 +1928,32 @@ impl Workbench {
             self.runner = None;
             self.runner_play = None;
         }
+        let now = Instant::now();
+        let output_rate = live
+            .as_ref()
+            .filter(|(scene, _, _)| *scene == activity::Scene::Typing)
+            .filter(|_| seen && window.is_window_active() && !self.live_move_locked())
+            .filter(|_| self.pane_width >= px(360.))
+            .and_then(|_| {
+                let store = self.store.as_ref()?;
+                store.output_rate(store.selected()?, now)
+            });
+        if let Some((_, expires)) = output_rate {
+            if self.output_rate_expiry.is_none() {
+                self.output_rate_expiry = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(expires.saturating_duration_since(now))
+                        .await;
+                    let _ = this.update(cx, |workbench, cx| {
+                        workbench.output_rate_expiry = None;
+                        cx.notify();
+                    });
+                }));
+            }
+        } else {
+            self.output_rate_expiry = None;
+        }
+        let output_font = cx.theme().mono_font_family.clone();
         let activity_status = live
             .filter(|(scene, _, _)| *scene != activity::Scene::Loading)
             .map(|(scene, seed, detail)| {
@@ -1947,7 +1985,37 @@ impl Workbench {
                     .py_1()
                     .min_w_0()
                     .child(icon)
-                    .child(crate::kit::small(p, text).min_w_0().truncate())
+                    .child(crate::kit::small(p, text).flex_1().min_w_0().truncate())
+                    .when_some(output_rate, |strip, (estimate, _)| {
+                        let graph = p.motion.then(|| {
+                            row().items_end().gap(px(2.)).h(px(12.)).children(
+                                estimate.levels().into_iter().enumerate().map(|(i, level)| {
+                                    div()
+                                        .w(px(2.))
+                                        .h(px(f32::from(level) * 2.))
+                                        .bg(rgb(if i == 3 { p.accent_dim } else { p.quiet() }))
+                                }),
+                            )
+                        });
+                        strip.child(
+                            row().flex_shrink_0().gap_2().children(graph).child(
+                                crate::kit::micro_label(p, estimate.label())
+                                    .text_color(rgb(p.muted))
+                                    .font_family(output_font)
+                                    .text_right()
+                                    .w(p.text(Step::Label) * 7.)
+                                    .id("live-output-rate")
+                                    .role(gpui::Role::Label)
+                                    .aria_label(estimate.accessible_label())
+                                    .tooltip(|window, cx| {
+                                        gpui_component::tooltip::Tooltip::new(
+                                            "Estimated output tokens per second",
+                                        )
+                                        .build(window, cx)
+                                    }),
+                            ),
+                        )
+                    })
             });
         let ready = self.launch_error.is_none()
             && !self.connecting
@@ -1955,6 +2023,7 @@ impl Workbench {
                 s.state() == &Connection::Ready && s.selected().is_none() && s.asks().is_empty()
             });
         let transcript = (!ready).then(|| self.transcript_panel(cx));
+        self.inline_terminal_bounds.set(None);
         let inline_terminal = self.inline_terminal_panel(window, cx);
         if self.pending_row_action.is_some() {
             self.finish_pending_row_action(window, cx);
@@ -2064,6 +2133,23 @@ impl Workbench {
         let terminal_owns_input = self.sync_inline_terminal_focus(window, cx);
         let composer = (!source_reserved && !terminal_owns_input)
             .then(|| self.composer((detail_width - gutter * 2.).min(measure), window, cx));
+        // A sent picture can be opened while a terminal has the composer's place.
+        let picture = if composer.is_none() {
+            self.sync_attachments(cx);
+            // The terminal keeps most of the height.
+            let height = (window.viewport_size().height * 0.2).min(px(360.));
+            self.attachment_preview(height, cx).map(|picture| {
+                div()
+                    .p(px(SPACE_M))
+                    .rounded(px(crate::kit::OVERLAY_RADIUS))
+                    .border_1()
+                    .border_color(rgb(p.line_strong))
+                    .bg(rgb(p.panel))
+                    .child(picture)
+            })
+        } else {
+            None
+        };
         use crate::platform::restore_probe::{self, Milestone};
         if self.front
             && let Some(store) = &self.store
@@ -2605,6 +2691,7 @@ impl Workbench {
                         .children(move_panel)
                         .children(asks)
                         .children(composer)
+                        .children(picture)
                         .children(usage);
                     if ready {
                         view.child(self.empty_state(p, dock, window.viewport_size().height, cx))
@@ -2619,7 +2706,8 @@ impl Workbench {
             .w_full()
             .when_some(conversation, |layout, conversation| {
                 layout.child(
-                    col()
+                    // The whole conversation takes files, not only the composer.
+                    crate::kit::file_drop::target(col(), cx)
                         .flex_1()
                         .min_w_0()
                         .h_full()

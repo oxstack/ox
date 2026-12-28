@@ -367,11 +367,7 @@ impl Store {
                 let text = draft.unsent_text()?;
                 (!text.trim().is_empty()).then_some((owner.clone(), text.to_owned()))
             })
-            .filter(|(owner, _)| {
-                !self
-                    .remote()
-                    .is_some_and(|remote| remote.has_restored_unconfirmed(owner.as_deref()))
-            })
+            .filter(|(owner, _)| !self.holds_unconfirmed(owner.as_deref()))
             .collect();
         drafts.sort_by(|left, right| left.0.cmp(&right.0));
         drafts
@@ -847,7 +843,7 @@ impl Store {
     }
     pub fn stop(&mut self, id: &str) -> io::Result<()> {
         if self.remote().is_some() {
-            return self.forward(crate::actions::Action::Stop(id.into()));
+            return self.stop_replica(id.into());
         }
         if self.is_antigravity() {
             return self.antigravity_stop(id);

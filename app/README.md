@@ -90,7 +90,7 @@ OX no longer uses Tailscale. A phone or desktop paired through Tailscale shows t
 
 **Settings → Appearance & input** controls the theme source, text size, animation and Enter behavior. With **Enter** selected, Shift+Enter inserts a line break. Drag the sidebar or review divider to resize it. OX restores the window size, pane widths, open projects and selected thread on restart.
 
-On Omarchy, OX reads the active desktop palette and follows theme changes while the window is open. A running pixel ox marks history loads. During a turn, the activity sprite changes as the agent thinks, writes, uses tools or runs a worker. Omarchy’s disabled-animations toggle or `OXA_REDUCED_MOTION=1` keeps the sprites still. Click a tool row or thinking summary to see its details. A code card shows the language and offers Copy.
+On Omarchy, OX reads the active desktop palette and follows theme changes while the window is open. A running pixel ox marks history loads. During a turn, the activity sprite changes as the agent thinks, writes, uses tools or runs a worker. Omarchy’s disabled-animations toggle or `OXA_REDUCED_MOTION=1` keeps the sprites still. While a reply streams, the trailing edge of the activity strip shows an estimated output rate in tokens per second. The rate follows visible reply text and clears when generation pauses. Click a tool row or thinking summary to see its details. A code card shows the language and offers Copy.
 
 With **Theme source → System** selected, you can override the Desktop palette by saving `theme.toml` beside `preferences.json`. The directory is `$XDG_STATE_HOME/ox/desktop` when set, otherwise `~/.local/state/ox/desktop` on Linux or `~/Library/Application Support/ox/desktop` on macOS.
 

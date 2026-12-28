@@ -52,6 +52,8 @@ stacksafe = "1"
 base64 = "0.22"
 ox-desk-core = { path = "../ox-desk-core" }
 libc = "0.2"
+# The channel type in GPUI's `Platform` file prompts (src/platform.rs).
+futures-channel = "0.3"
 
 flume = { version = "0.12", default-features = false, features = ["async"] }
 ox-host-web = { path = "../ox-host-web", features = ["client"] }

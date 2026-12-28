@@ -17,6 +17,52 @@ impl Store {
         self.transcripts.get(id)
     }
 
+    /// A recent estimate for the selected conversation. The deadline is on this
+    /// client's clock so the view can retire it even if the stream goes quiet.
+    pub fn output_rate(
+        &self,
+        id: &str,
+        now: std::time::Instant,
+    ) -> Option<(crate::output_rate::Estimate, std::time::Instant)> {
+        if self.state != Connection::Ready
+            || self.stop_state(id).is_some()
+            || self
+                .asks
+                .iter()
+                .any(|ask| ask.thread.as_deref() == Some(id))
+        {
+            return None;
+        }
+        self.transcript(id)?.output_rate(now)
+    }
+
+    pub fn clear_paused_output_rates(&mut self) {
+        for thread in self.asks.iter().filter_map(|ask| ask.thread.as_deref()) {
+            if let Some(t) = self.transcripts.get_mut(thread) {
+                t.clear_output_rate();
+            }
+        }
+    }
+
+    /// Take a due sample for an assistant append the host is about to publish.
+    pub fn take_output_sample(
+        &mut self,
+        thread: &str,
+        now: std::time::Instant,
+    ) -> Option<crate::output_rate::Sample> {
+        let transcript = self.transcripts.get_mut(thread)?;
+        if self.state != Connection::Ready
+            || self
+                .asks
+                .iter()
+                .any(|ask| ask.thread.as_deref() == Some(thread))
+        {
+            transcript.clear_output_rate();
+            return None;
+        }
+        transcript.take_output_sample(now)
+    }
+
     /// Move an idle thread's heavy transcript entries and diff reviews out of
     /// memory for disk swapping while leaving all lightweight metadata intact.
     pub fn take_swappable_transcript(
