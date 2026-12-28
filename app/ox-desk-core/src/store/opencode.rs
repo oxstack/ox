@@ -799,7 +799,7 @@ impl Store {
         let Some(transcript) = self.transcripts.get_mut(&thread) else {
             return;
         };
-        transcript.observe_delta(
+        transcript.observe_live_delta(
             turn,
             part.clone(),
             crate::transcript::DeltaTarget::Agent,
@@ -838,6 +838,7 @@ impl Store {
         let Some(t) = self.transcripts.get_mut(thread) else {
             return Ok(());
         };
+        t.clear_output_rate();
         for mut item in authoritative {
             let key = crate::transcript::ItemKey {
                 turn: item.turn.clone(),

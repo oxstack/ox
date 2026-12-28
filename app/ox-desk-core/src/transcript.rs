@@ -4,9 +4,10 @@ pub mod older;
 pub mod review;
 use crate::codex::history::TurnPage;
 use crate::host_protocol::{AppendTarget, SessionOutcome, SessionResult};
+use crate::output_rate::{Estimate, Reading, Sample, Stream};
 use item::Item;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::io;
+use std::{io, time::Instant};
 
 #[derive(Clone, Copy, Debug)]
 pub enum DeltaTarget {
@@ -77,6 +78,8 @@ pub struct Transcript {
     pub(crate) guardian_review: bool,
     pub reviews: review::Reviews,
     pub usage: Option<crate::usage::TokenUsage>,
+    output_stream: Option<Box<Stream>>,
+    output_reading: Option<Box<Reading>>,
     order: VecDeque<Row>,
     entries: HashMap<ItemKey, Entry>,
     // A summary-part notification can arrive before any visible text. Keep its
@@ -270,6 +273,7 @@ impl Transcript {
 
     pub(crate) fn set_active_turn(&mut self, turn: Option<String>) {
         if self.active_turn != turn {
+            self.clear_output_rate();
             for affected in [self.active_turn.take(), turn.clone()]
                 .into_iter()
                 .flatten()
@@ -819,6 +823,12 @@ impl Transcript {
             crate::codex::guardian::format_decision(&mut item);
         }
         let key = ItemKey { turn, item: id };
+        if !matches!(item, Item::AgentMessage { .. })
+            && self.active_turn() == Some(key.turn.as_str())
+            && !self.entries.contains_key(&key)
+        {
+            self.clear_output_rate();
+        }
         if item.is_blank_reasoning() {
             if completed {
                 self.pending_summaries.remove(&key);
@@ -854,6 +864,84 @@ impl Transcript {
             entry.appending_since = entry.revision;
         }
     }
+    pub(crate) fn apply_live_activity(&mut self, event: crate::codex::activity::Activity) {
+        use crate::codex::activity::Change;
+        if let Change::Delta { item, target, text } = &event.change {
+            self.measure_delta(&event.turn, item, *target, text, Instant::now());
+        }
+        self.apply_activity(event);
+    }
+
+    pub(crate) fn observe_live_delta(
+        &mut self,
+        turn: String,
+        item: String,
+        target: DeltaTarget,
+        text: String,
+    ) {
+        self.measure_delta(&turn, &item, target, &text, Instant::now());
+        self.observe_delta(turn, item, target, text);
+    }
+
+    fn measure_delta(
+        &mut self,
+        turn: &str,
+        item: &str,
+        target: DeltaTarget,
+        text: &str,
+        now: Instant,
+    ) {
+        if self.active_turn() != Some(turn) || text.is_empty() {
+            return;
+        }
+        if !matches!(target, DeltaTarget::Agent) {
+            self.clear_output_rate();
+            return;
+        }
+        if self
+            .output_stream
+            .as_ref()
+            .is_none_or(|stream| !stream.continues(turn, item, now))
+        {
+            self.output_stream = Some(Box::new(Stream::new(turn, item, now)));
+        }
+        self.output_stream
+            .as_mut()
+            .expect("live output stream")
+            .observe(text, now);
+    }
+
+    fn is_output_tail(&self, sample: &Sample) -> bool {
+        self.active_turn() == Some(sample.turn.as_str())
+            && !self.loading
+            && self.error.is_none()
+            && matches!(self.order.back(), Some(Row::Message(key))
+                if key.turn == sample.turn && key.item == sample.item
+                    && self.entry(key).is_some_and(|entry| matches!(entry.item, Item::AgentMessage { .. })))
+    }
+
+    pub(crate) fn take_output_sample(&mut self, now: Instant) -> Option<Sample> {
+        let sample = self.output_stream.as_mut()?.take(now)?;
+        self.is_output_tail(&sample).then_some(sample)
+    }
+
+    pub(crate) fn receive_output_sample(&mut self, sample: Sample, now: Instant) {
+        if self.host_based && self.is_output_tail(&sample) {
+            self.output_reading = Some(Box::new(Reading::received(sample, now)));
+        }
+    }
+
+    pub(crate) fn clear_output_rate(&mut self) {
+        self.output_stream = None;
+        self.output_reading = None;
+    }
+
+    pub(crate) fn output_rate(&self, now: Instant) -> Option<(Estimate, Instant)> {
+        let reading = self.output_reading.as_ref()?;
+        (now < reading.expires && self.is_output_tail(&reading.sample))
+            .then_some((reading.sample.estimate, reading.expires))
+    }
+
     pub(crate) fn observe_delta(
         &mut self,
         turn: String,

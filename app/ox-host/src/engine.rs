@@ -5597,12 +5597,51 @@ impl Engine {
         // Items go out slim, and a whole timeline as its tail.
         let mut changes = changes;
         changes.iter_mut().for_each(wire::slim::wire);
-        let packet = encode(&Server::Delta {
+        let mut frame = Server::Delta {
             cursor: self.replay.cursor.clone(),
             scope: scope.clone(),
             changes,
-        })?;
+        };
+        let packet = encode(&frame)?;
         self.replay.append(scope.clone(), packet.clone());
+
+        // The replay log and snapshots carry conversation state. A live rate
+        // is valid only on the original delivery, after the text it describes.
+        let packet = if let Some(live) = self.running.get_mut(scope)
+            && let Server::Delta { changes, .. } = &mut frame
+        {
+            if changes
+                .iter()
+                .any(|change| matches!(change, Change::Asks { .. }))
+            {
+                live.store.clear_paused_output_rates();
+            }
+            let now = Instant::now();
+            let rates: Vec<_> = changes
+                .iter()
+                .filter_map(|change| match change {
+                    Change::Append {
+                        thread,
+                        target: wire::AppendTarget::Reply,
+                        ..
+                    } => live.store.take_output_sample(thread, now).map(|sample| {
+                        Change::TimelineState {
+                            thread: thread.clone(),
+                            detail: json!({ox_desk_core::output_rate::DETAIL_KEY: sample}),
+                        }
+                    }),
+                    _ => None,
+                })
+                .collect();
+            if rates.is_empty() {
+                packet
+            } else {
+                changes.extend(rates);
+                encode(&frame)?
+            }
+        } else {
+            packet
+        };
         let what = format!("{} {}", scope.project.display(), scope.route.label());
         self.clients.retain(|_, c| {
             !c.supports_scope(scope)
@@ -17358,6 +17397,47 @@ for line in sys.stdin:
                 .any(|r| r.id == "recovered-only"),
             "recovered row must remain in live state"
         );
+
+        let before_live_rate = engine.replay.cursor.clone();
+        for _ in 0..2 {
+            // Distinct observations are needed for a rate. A burst processed in
+            // one batch never becomes a reading.
+            thread::sleep(Duration::from_millis(520));
+            engine
+                .process(
+                    &scope,
+                    vec![read(json!({
+                        "method": "item/agentMessage/delta",
+                        "params": {
+                            "threadId": "lead", "turnId": "turn-1", "itemId": "reply",
+                            "delta": " Here is more of the reply."
+                        }
+                    }))],
+                    false,
+                )
+                .unwrap();
+        }
+        let rate_packet = frames.try_iter().last().expect("live delta");
+        let delta: Value = serde_json::from_slice(&rate_packet).unwrap();
+        assert_eq!(delta["changes"][0]["kind"], "append");
+        assert!(
+            delta["changes"][1]["detail"]["output_rate"]["estimate"]["tokens_per_second"].is_u64()
+        );
+
+        let replay: Vec<_> = engine
+            .replay
+            .after(Some(&scope), &before_live_rate, wire::VERSION)
+            .unwrap()
+            .map(|packet| serde_json::from_slice::<Value>(&packet).unwrap())
+            .collect();
+        assert_eq!(replay.len(), 2);
+        assert!(replay.iter().all(|frame| {
+            frame["changes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|change| change["detail"]["output_rate"].is_null())
+        }));
     }
 
     /// Tests run engines side by side in one process. A reservation held by one

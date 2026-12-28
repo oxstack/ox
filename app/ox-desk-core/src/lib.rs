@@ -57,6 +57,7 @@ pub mod unconfirmed_sends;
 pub mod activity;
 pub mod cartridge;
 pub mod home_scene;
+pub mod output_rate;
 pub mod pocket_arcade;
 pub mod sky_clock;
 

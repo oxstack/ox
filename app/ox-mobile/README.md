@@ -210,6 +210,9 @@ prompt on Android are system dialogs and keep the system's behaviour.
 3. On **Home**, tap **New thread** to start a conversation in a fresh scratch
    folder. OX uses the host default when available, then the phone’s last route, or asks you to choose. The arrow next to **New thread** opens the route picker directly. Open a conversation or start a new one, and verify
    that the streamed transcript is also visible on desktop.
+   While a reply streams and the header has room, its status shows an estimated
+   output rate in tokens per second. It returns to the current status when
+   generation pauses.
 4. Steer a running turn, stop it, and answer a host approval or question.
    If the connection drops, the app reopens the session, and keeps trying for as long as one of the session's screens is in front: at once, then after 1, 3 and 10 seconds, then every 30 seconds. Returning to the app starts over. After two failed attempts a muted **OFFLINE** card names the host, says when it was last heard from, and lists messages it has not confirmed. **Reconnect** tries at once. Home and Activity reopen their live list the same way. A host that has removed this phone is not asked again; the card offers **Pair again**. Runtime errors and sign-in prompts stay visible. Unconfirmed drafts come back to the composer and are never resent by OX. Typed answers and a chosen attachment stay through a reconnect.
    Text typed in a conversation composer is also kept in app-private
