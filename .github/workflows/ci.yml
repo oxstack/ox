@@ -1136,30 +1136,18 @@ jobs:
     needs: [version, docs, fast, verify, release, native, focused, desktop-release, mobile, release-assets]
     runs-on: ubuntu-24.04
     timeout-minutes: 2
+    permissions:
+      actions: read
+      contents: read
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Require each selected lane to have passed
         env:
+          GH_TOKEN: ${{ github.token }}
           RESULTS: ${{ toJSON(needs) }}
-        run: |
-          python3 - <<'PYTHON'
-          import json, os
-          jobs = json.loads(os.environ["RESULTS"])
-          scope = jobs["version"]["outputs"]
-          selected = {"version", "docs"}
-          if scope["docs_only"] != "true":
-              selected.update(("fast", "verify", "release"))
-          for job, flag in [("native", "native"), ("desktop-release", "packages"), ("mobile", "mobile"),
-                            ("release-assets", "full")]:
-              if scope[flag] == "true":
-                  selected.add(job)
-          if json.loads(scope["focused"]):
-              selected.add("focused")
-          for name, job in jobs.items():
-              expected = "success" if name in selected else "skipped"
-              print(f"{name}: {job['result']} (expected {expected})")
-              if job["result"] != expected:
-                  raise SystemExit(1)
-          PYTHON
+        run: python3 app/ci/merge_check.py
 
   publish-dev:
     name: Publish the rolling dev pre-release
