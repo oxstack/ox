@@ -17297,8 +17297,12 @@ for line in sys.stdin:
         );
         store.apply(read(json!({
             "method": "turn/started",
-            "params": {"threadId": "lead", "turn": {"id": "turn-1"}}
+            "params": {"threadId": "lead", "turn": {"id": "turn-1", "status": "inProgress"}}
         })));
+        assert_eq!(
+            store.transcript("lead").unwrap().active_turn(),
+            Some("turn-1")
+        );
         store.apply(read(json!({
             "method": "item/agentMessage/delta",
             "params": {"threadId": "lead", "turnId": "turn-1", "itemId": "reply", "delta": "First"}
@@ -17421,7 +17425,8 @@ for line in sys.stdin:
         let delta: Value = serde_json::from_slice(&rate_packet).unwrap();
         assert_eq!(delta["changes"][0]["kind"], "append");
         assert!(
-            delta["changes"][1]["detail"]["output_rate"]["estimate"]["tokens_per_second"].is_u64()
+            delta["changes"][1]["detail"]["output_rate"]["estimate"]["tokens_per_second"].is_u64(),
+            "live delta: {delta}"
         );
 
         let replay: Vec<_> = engine
