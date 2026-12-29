@@ -94,7 +94,7 @@ public final class OXQrScanner {
                     activity.startActivity(new Intent(activity, OXQrScannerActivity.class));
                 } catch (Exception error) {
                     current.complete(RESULT_FAILED,
-                            "The pairing camera cannot open right now. Paste the pairing link instead.");
+                            "The pairing camera cannot open right now. Paste the invitation link instead.");
                 }
             });
 
@@ -103,7 +103,7 @@ public final class OXQrScanner {
         } catch (InterruptedException error) {
             Thread.currentThread().interrupt();
             return result(RESULT_FAILED,
-                    "The pairing camera was interrupted. Paste the pairing link instead.");
+                    "The pairing camera was interrupted. Paste the invitation link instead.");
         } finally {
             synchronized (OXQrScanner.class) {
                 if (pending == current) pending = null;

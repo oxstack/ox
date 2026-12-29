@@ -22,13 +22,22 @@ static const NSUInteger OXMaxResponseIdentifierLength = 256;
 - (BOOL)consumeRequest:(uint64_t)sequence;
 - (void)setReadSequence:(uint64_t)sequence;
 - (BOOL)consumeRead:(uint64_t)sequence;
+- (void)setVisibleRequests:(NSSet<NSString *> *)references;
 @end
+
+// The string an alert carries under one of the app's own keys.
+static NSString *OXAlertString(UNNotification *notification, NSString *key) {
+    id container = notification.request.content.userInfo[OXApprovalContainerKey];
+    id value = [container isKindOfClass:NSDictionary.class] ? ((NSDictionary *)container)[key] : nil;
+    return [value isKindOfClass:NSString.class] ? value : nil;
+}
 
 @implementation OXPushBridge {
     uint64_t _requestSequence;
     uint64_t _requestFloor;
     uint64_t _readSequence;
     NSMutableArray<NSString *> *_seenResponses;
+    NSSet<NSString *> *_visibleRequests;
 }
 
 - (instancetype)init {
@@ -78,6 +87,33 @@ static const NSUInteger OXMaxResponseIdentifierLength = 256;
         _readSequence = 0;
         return YES;
     }
+}
+
+- (void)setVisibleRequests:(NSSet<NSString *> *)references {
+    @synchronized (self) {
+        _visibleRequests = [references copy];
+    }
+}
+
+// Without this method iOS drops every alert that arrives while OX is open.
+- (void)userNotificationCenter:(UNUserNotificationCenter *)center
+       willPresentNotification:(UNNotification *)notification
+         withCompletionHandler:(void (^)(UNNotificationPresentationOptions))completionHandler {
+    (void)center;
+    NSString *reference = OXAlertString(notification, OXApprovalRefKey);
+    if (reference == nil) {
+        // A finished turn waits for no one: keep it in Notification Center.
+        completionHandler(UNNotificationPresentationOptionList);
+        return;
+    }
+    BOOL visible;
+    @synchronized (self) {
+        visible = [_visibleRequests containsObject:reference];
+    }
+    completionHandler(visible
+        ? UNNotificationPresentationOptionNone
+        : UNNotificationPresentationOptionBanner | UNNotificationPresentationOptionList
+            | UNNotificationPresentationOptionSound);
 }
 
 - (BOOL)rememberResponse:(NSString *)identifier {
@@ -314,6 +350,48 @@ void ox_ios_push_register_for_remote_notifications(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         [UIApplication.sharedApplication registerForRemoteNotifications];
     });
+}
+
+static NSString *OXStringFromBytes(const uint8_t *bytes, uintptr_t length) {
+    if (bytes == NULL || length == 0) {
+        return nil;
+    }
+    return [[NSString alloc] initWithBytes:bytes length:length encoding:NSUTF8StringEncoding];
+}
+
+void ox_ios_push_set_visible_requests(const uint8_t *bytes, uintptr_t length) {
+    NSString *lines = OXStringFromBytes(bytes, length);
+    NSArray<NSString *> *references =
+        lines == nil ? @[] : [lines componentsSeparatedByString:@"\n"];
+    [OXSharedPushBridge() setVisibleRequests:[NSSet setWithArray:references]];
+}
+
+// Remove the delivered request alerts whose value under `key` is `value`.
+static void OXRemoveRequests(NSString *key, NSString *value) {
+    if (value == nil) {
+        return;
+    }
+    UNUserNotificationCenter *center = UNUserNotificationCenter.currentNotificationCenter;
+    [center getDeliveredNotificationsWithCompletionHandler:^(NSArray<UNNotification *> *delivered) {
+        NSMutableArray<NSString *> *identifiers = [NSMutableArray array];
+        for (UNNotification *notification in delivered) {
+            if (OXAlertString(notification, OXApprovalRefKey) != nil
+                && [OXAlertString(notification, key) isEqualToString:value]) {
+                [identifiers addObject:notification.request.identifier];
+            }
+        }
+        if (identifiers.count > 0) {
+            [center removeDeliveredNotificationsWithIdentifiers:identifiers];
+        }
+    }];
+}
+
+void ox_ios_push_remove_request(const uint8_t *bytes, uintptr_t length) {
+    OXRemoveRequests(OXApprovalRefKey, OXStringFromBytes(bytes, length));
+}
+
+void ox_ios_push_remove_requests_from(const uint8_t *hintBytes, uintptr_t length) {
+    OXRemoveRequests(OXPairingHintKey, OXStringFromBytes(hintBytes, length));
 }
 
 void ox_ios_push_open_settings(void) {

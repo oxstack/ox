@@ -1,5 +1,6 @@
-use super::{Message, Providers, button, field, hint, keyboard};
+use super::{Message, Providers, button, field, hint};
 use crate::arcade::{self, Palette};
+use crate::mobile::keyboard;
 use gpui::{
     AppContext as _, Context, Entity, ParentElement as _, Styled as _, Subscription, Window,
 };

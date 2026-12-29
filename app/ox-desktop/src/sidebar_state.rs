@@ -410,6 +410,20 @@ impl SidebarState {
         }
     }
 
+    /// Take a thread off the list and return what the list held about it, for
+    /// `restore_thread`.
+    pub fn remove_thread(&mut self, key: &ThreadMetaKey) -> ThreadMeta {
+        let before = self.thread(key).cloned().unwrap_or_default();
+        self.set_hidden(key, true);
+        before
+    }
+
+    /// Put a removed thread back as it was, with its pin.
+    pub fn restore_thread(&mut self, key: &ThreadMetaKey, before: ThreadMeta) {
+        *self.thread_mut(key) = before;
+        self.compact_thread(key);
+    }
+
     pub fn set_hidden(&mut self, key: &ThreadMetaKey, hidden: bool) {
         let meta = self.thread_mut(key);
         meta.hidden = hidden;
@@ -702,6 +716,28 @@ mod tests {
             "updatedAt": 1700000000
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn undoing_a_removal_brings_the_pin_and_its_saved_title_back() {
+        let mut state = SidebarState::default();
+        let key = ThreadMetaKey::new("/work/ox", Runtime::Claude, "one");
+        let meta = state.thread_mut(&key);
+        meta.pinned_at = Some(40);
+        meta.custom_title = Some("Release notes".into());
+        let pinned = state.thread(&key).cloned();
+
+        let before = state.remove_thread(&key);
+        assert!(state.thread(&key).unwrap().hidden);
+        assert_eq!(state.thread(&key).unwrap().pinned_at, None);
+        state.restore_thread(&key, before);
+        assert_eq!(state.thread(&key).cloned(), pinned);
+
+        // A thread the list knew nothing about leaves nothing behind.
+        let plain = ThreadMetaKey::new("/work/ox", Runtime::Codex, "two");
+        let before = state.remove_thread(&plain);
+        state.restore_thread(&plain, before);
+        assert_eq!(state.thread(&plain), None);
     }
 
     #[test]

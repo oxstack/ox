@@ -1,7 +1,7 @@
 use super::{Message, Providers, SaveKind, button, field, hint, wire_label};
 use crate::{
     arcade::{self, Palette, Tone},
-    mobile::keyboard,
+    mobile::keyboard_for,
     preferences::TextSize,
     provider_setup::{WIRE_CHOICES, adapter, provider_edit},
 };
@@ -13,6 +13,7 @@ use gpui_component::{
     ActiveTheme as _, Disableable as _, Selectable as _, button::Button, input::InputState,
     switch::Switch,
 };
+use gpui_mobile::KeyboardType;
 use ox_desk_core::settings_protocol::{self as protocol, model::Key};
 use std::collections::BTreeMap;
 
@@ -158,13 +159,18 @@ impl Providers {
             .collect();
         let subscriptions = name
             .iter()
-            .chain(base_url.iter())
             .chain(env_key.iter())
-            .chain(models_url.iter())
             .chain(advanced_inputs.values())
-            .map(|input| {
-                cx.subscribe_in(input, window, |_, _, event, window, cx| {
-                    keyboard(event, window, cx);
+            .map(|input| (input, KeyboardType::Default))
+            .chain(
+                base_url
+                    .iter()
+                    .chain(models_url.iter())
+                    .map(|input| (input, KeyboardType::URL)),
+            )
+            .map(|(input, kind)| {
+                cx.subscribe_in(input, window, move |_, _, event, window, cx| {
+                    keyboard_for(kind, event, window, cx);
                     cx.notify();
                 })
             })

@@ -34,7 +34,7 @@ const SESSION_REF_PREFIX = 's1_';
 const APNS_ORIGIN = 'https://api.push.apple.com';
 const MAX_BODY_BYTES = 4096;
 const REQUEST_TIMEOUT_MS = 10_000;
-/** The host's alerts live two minutes; nothing is accepted far past that. */
+/** The host's alerts live nine minutes, which leaves room for clock skew. */
 const MAX_LIFETIME_MS = 10 * 60_000;
 /** A Live Activity end is only useful while the activity is still current. */
 const MAX_ACTIVITY_LIFETIME_MS = 120_000;
@@ -292,7 +292,9 @@ export function buildApnsPayload(eventRef, pairingHint, kind = 'approval', appro
     && BASE64URL_32.test(pairingHint)
     && BASE64URL_32.test(sessionRef);
   return {
-    aps: { alert: { title, body }, ...category },
+    // Without a sound iOS shows the alert silently and does not vibrate. The
+    // user turns it off per app in iOS Settings.
+    aps: { alert: { title, body }, sound: 'default', ...category },
     ox: {
       ...(ASKS.has(kind) ? { approval_ref: eventRef } : {}),
       ...(routedSession ? { session_ref: sessionRef } : {}),

@@ -4,8 +4,6 @@ use crate::{
     device_invitation::{Owner, PairingCode},
     turn_review,
 };
-#[cfg(target_os = "android")]
-use gpui::ClipboardItem;
 use gpui::{
     AppContext as _, Context, IntoElement, ParentElement as _, Styled as _, Task, Window, div, rgb,
 };
@@ -182,7 +180,7 @@ pub(super) fn controls(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoEleme
                     div()
                         .text_sm()
                         .text_color(rgb(p.muted))
-                        .child("On the other device, enter this address and code under Pair a host on a phone or Add host in OX Desktop. The code works once."),
+                        .child("On the other device, open Pair a host (under Hosts) and enter this address and code. The code works once."),
                 )
                 .child(
                     arcade::mono_well(p, cx)
@@ -371,10 +369,6 @@ fn copy_to_clipboard(
     cx: &mut Context<Mobile>,
 ) {
     let ok = turn_review::write_clipboard(text);
-    #[cfg(target_os = "android")]
-    if ok {
-        cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
-    }
     if ok {
         arcade::haptics::trigger(arcade::haptics::Haptic::Light);
         app.notice = Some(copied_notice.into());

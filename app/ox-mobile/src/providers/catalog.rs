@@ -403,7 +403,7 @@ mod native {
                 )
                 .when(matches!(self.result, Some(ResultView::Ids(_))), |view| {
                     view.child(keyboard_on_tap(
-                        Input::new(&self.filter),
+                        Input::new(&self.filter).min_h(px(arcade::TOUCH_TARGET)),
                         self.filter.read(cx).focus_handle(cx),
                     ))
                 })

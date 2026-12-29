@@ -1,10 +1,15 @@
 #import "Composer.h"
 #import "ArcadeColors.h"
 #import "Embedding.h"
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <stdio.h>
 
 extern void ox_ios_haptic(uint8_t kind);
 extern UIViewController *OXMakeTranscriptReader(NSArray<NSString *> *rows, BOOL limited);
+
+// The widest the composer's content gets, so it lines up with the readable
+// column GPUI centers above it (READABLE_WIDTH in layout.rs, less its padding).
+static const CGFloat OXComposerReadableWidth = 696.0;
 
 typedef NS_ENUM(uint32_t, OXComposerAction) {
     OXComposerEdit,
@@ -13,6 +18,9 @@ typedef NS_ENUM(uint32_t, OXComposerAction) {
     OXComposerFiles,
     OXComposerPhotos,
     OXComposerReadTranscript,
+    OXComposerFocus,
+    OXComposerReturn,
+    OXComposerBackspace,
 };
 
 // One suggestion row is an array of these fields. A command row has an empty
@@ -29,10 +37,13 @@ enum {
 @interface OXComposer () <UITextViewDelegate>
 - (void)setAppearanceStyle:(int32_t)style;
 - (void)dismissKeyboard;
+- (void)beginEditing;
+- (BOOL)forwardEmptyBackspace;
 - (void)showWithEpoch:(uint64_t)epoch
              revision:(uint64_t)revision
               visible:(BOOL)visible
          conversation:(BOOL)conversation
+             terminal:(BOOL)terminal
             canSubmit:(BOOL)canSubmit
               running:(BOOL)running
           enterSends:(BOOL)enterSends
@@ -42,23 +53,55 @@ enum {
                 text:(NSString *)text
           suggestions:(NSArray<NSArray *> *)suggestions;
 - (void)showTranscript:(NSArray<NSString *> *)rows limited:(BOOL)limited epoch:(uint64_t)epoch;
+- (void)setTextSize:(int32_t)size;
+- (BOOL)acceptsImages;
+- (void)pasteImage;
 @end
 
 // The actions stack can change the editor width after the composer's layout
 // pass. Measure again once UIKit has wrapped the text at its actual width.
 @interface OXComposerEditor : UITextView
-@property(nonatomic, weak) UIView *composerView;
+@property(nonatomic, weak) OXComposer *composerView;
 @end
 
 @implementation OXComposerEditor {
     CGFloat _measuredWidth;
 }
+
+// Text wins, as a copied web selection can carry both. The `has` checks read
+// no contents, so they never ask the person for paste permission.
+- (BOOL)pastesImage {
+    UIPasteboard *pasteboard = UIPasteboard.generalPasteboard;
+    return self.composerView.acceptsImages && pasteboard.hasImages && !pasteboard.hasStrings;
+}
+
+- (BOOL)canPerformAction:(SEL)action withSender:(id)sender {
+    if (action == @selector(paste:) && [self pastesImage]) {
+        return YES;
+    }
+    return [super canPerformAction:action withSender:sender];
+}
+
+- (void)paste:(id)sender {
+    if ([self pastesImage]) {
+        [self.composerView pasteImage];
+    } else {
+        [super paste:sender];
+    }
+}
+
 - (void)layoutSubviews {
     [super layoutSubviews];
     CGFloat width = CGRectGetWidth(self.bounds);
     if (_measuredWidth != width) {
         _measuredWidth = width;
         [self.composerView setNeedsLayout];
+    }
+}
+- (void)deleteBackward {
+    // UIKit calls this for an empty document too, without telling the delegate.
+    if (![self.composerView forwardEmptyBackspace]) {
+        [super deleteBackward];
     }
 }
 @end
@@ -69,6 +112,11 @@ static UIColor *OXCMuted(void) { return OXArcadeDynamicColor(0xb4b7ce, 0x47516d,
 static UIColor *OXCOnAccent(void) { return OXArcadeDynamicColor(0x12131f, 0xffffff, 1.0); }
 static UIColor *OXCError(void) { return OXArcadeDynamicColor(0xf3a598, 0xa82f35, 1.0); }
 static UIColor *OXCErrorFill(void) { return OXArcadeDynamicColor(0xf3a598, 0xa82f35, 0.16); }
+
+// The font at the composer's own text size, which can differ from the phone's.
+static UIFont *OXCFont(UIFontTextStyle style, UIView *view) {
+    return [UIFont preferredFontForTextStyle:style compatibleWithTraitCollection:view.traitCollection];
+}
 
 static UIView *OXMakeFlexSpacer(void) {
     UIView *spacer = [[UIView alloc] init];
@@ -153,6 +201,8 @@ static __weak OXComposer *composer;
     BOOL _canAttach;
     BOOL _canReadTranscript;
     BOOL _mentionRows;
+    // The editor was asked to take the keyboard before it was shown.
+    BOOL _beginsEditing;
     BOOL _showingInputTest;
     BOOL _reportedInputTest;
 #if TARGET_OS_SIMULATOR
@@ -189,6 +239,11 @@ static __weak OXComposer *composer;
     _editor.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
     _editor.adjustsFontForContentSizeCategory = YES;
     _editor.autocorrectionType = UITextAutocorrectionTypeDefault;
+    // Prompts carry flags and code, where "--" and straight quotes are literal.
+    _editor.smartDashesType = UITextSmartDashesTypeNo;
+    _editor.smartQuotesType = UITextSmartQuotesTypeNo;
+    // Send accepts composing text. A grey prediction must never be part of it.
+    _editor.inlinePredictionType = UITextInlinePredictionTypeNo;
     _editor.accessibilityLabel = @"Message";
     _editor.backgroundColor = UIColor.clearColor;
     _editor.textColor = OXArcadeForeground();
@@ -208,6 +263,7 @@ static __weak OXComposer *composer;
     _placeholder.isAccessibilityElement = NO;
     [_editor addSubview:_placeholder];
 
+    __weak OXComposer *weakSelf = self;
     UIButtonConfiguration *sendConfig = [UIButtonConfiguration filledButtonConfiguration];
     sendConfig.cornerStyle = UIButtonConfigurationCornerStyleFixed;
     sendConfig.background.cornerRadius = 12;
@@ -217,7 +273,7 @@ static __weak OXComposer *composer;
     sendConfig.titleTextAttributesTransformer =
         ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *attributes) {
             NSMutableDictionary<NSAttributedStringKey, id> *updated = [attributes mutableCopy];
-            UIFont *base = [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];
+            UIFont *base = OXCFont(UIFontTextStyleHeadline, weakSelf);
             updated[NSFontAttributeName] = [UIFont systemFontOfSize:base.pointSize weight:UIFontWeightBold];
             return updated;
         };
@@ -228,7 +284,6 @@ static __weak OXComposer *composer;
     [_send setContentHuggingPriority:UILayoutPriorityDefaultHigh forAxis:UILayoutConstraintAxisHorizontal];
     [_send setContentCompressionResistancePriority:UILayoutPriorityRequired
                                            forAxis:UILayoutConstraintAxisHorizontal];
-    __weak OXComposer *weakSelf = self;
     _send.configurationUpdateHandler = ^(UIButton *button) {
         UIButtonConfiguration *updated = [button.configuration copy];
         if (!updated) {
@@ -252,7 +307,7 @@ static __weak OXComposer *composer;
     stopConfig.titleTextAttributesTransformer =
         ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *attributes) {
             NSMutableDictionary<NSAttributedStringKey, id> *updated = [attributes mutableCopy];
-            UIFont *base = [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];
+            UIFont *base = OXCFont(UIFontTextStyleHeadline, weakSelf);
             updated[NSFontAttributeName] = [UIFont systemFontOfSize:base.pointSize weight:UIFontWeightSemibold];
             return updated;
         };
@@ -386,6 +441,9 @@ static __weak OXComposer *composer;
     NSLayoutConstraint *stopWidth = [_stop.widthAnchor constraintGreaterThanOrEqualToConstant:48];
     NSLayoutConstraint *sendWidth = [_send.widthAnchor constraintGreaterThanOrEqualToConstant:48];
     NSLayoutConstraint *readerHeight = [_readTranscript.heightAnchor constraintGreaterThanOrEqualToConstant:44];
+    // Fill the width up to the readable column, then stay centered in it.
+    NSLayoutConstraint *contentWidth = [_content.widthAnchor constraintEqualToAnchor:margins.widthAnchor];
+    contentWidth.priority = UILayoutPriorityRequired - 1;
     sendWidth.priority = stopWidth.priority = UILayoutPriorityRequired - 1;
     footerBottom.priority = UILayoutPriorityRequired - 1;
     attachHeight.priority = UILayoutPriorityRequired - 1;
@@ -402,8 +460,10 @@ static __weak OXComposer *composer;
         [_topHairline.heightAnchor constraintEqualToConstant:1],
         [_content.topAnchor constraintEqualToAnchor:margins.topAnchor],
         footerBottom,
-        [_content.leadingAnchor constraintEqualToAnchor:margins.leadingAnchor],
-        [_content.trailingAnchor constraintEqualToAnchor:margins.trailingAnchor],
+        [_content.centerXAnchor constraintEqualToAnchor:margins.centerXAnchor],
+        [_content.widthAnchor constraintLessThanOrEqualToAnchor:margins.widthAnchor],
+        [_content.widthAnchor constraintLessThanOrEqualToConstant:OXComposerReadableWidth],
+        contentWidth,
         [_placeholder.topAnchor constraintEqualToAnchor:_editor.frameLayoutGuide.topAnchor constant:12],
         [_placeholder.leadingAnchor constraintEqualToAnchor:_editor.frameLayoutGuide.leadingAnchor constant:4],
         [_placeholder.trailingAnchor constraintLessThanOrEqualToAnchor:_editor.frameLayoutGuide.trailingAnchor constant:-12],
@@ -431,6 +491,19 @@ static __weak OXComposer *composer;
         (void)environment;
         (void)previous;
         [weakSelf updateArcadeLayerColors];
+    }];
+    // Rotating changes how many lines the editor may take.
+    [self registerForTraitChanges:@[UITraitVerticalSizeClass.class]
+                      withHandler:^(id<UITraitEnvironment> environment, UITraitCollection *previous) {
+        (void)environment;
+        (void)previous;
+        [weakSelf setNeedsLayout];
+    }];
+    [self registerForTraitChanges:@[UITraitPreferredContentSizeCategory.class]
+                      withHandler:^(id<UITraitEnvironment> environment, UITraitCollection *previous) {
+        (void)environment;
+        (void)previous;
+        [weakSelf textSizeChanged];
     }];
     return self;
 }
@@ -487,8 +560,8 @@ static __weak OXComposer *composer;
 
 - (void)updateFooterLayout {
     BOOL stacked = [self shouldStackFooter];
-    CGFloat availableWidth = CGRectGetWidth(self.bounds)
-        - self.layoutMargins.left - self.layoutMargins.right
+    CGFloat availableWidth = MIN(OXComposerReadableWidth, CGRectGetWidth(self.bounds)
+        - self.layoutMargins.left - self.layoutMargins.right)
         - _footer.layoutMargins.left - _footer.layoutMargins.right;
     CGFloat attachW = OXButtonFittingWidth(_attach, 48.0);
     CGFloat dismissW = OXButtonFittingWidth(_dismissKeyboard, 44.0);
@@ -626,7 +699,8 @@ static __weak OXComposer *composer;
 }
 
 - (NSArray<UIKeyCommand *> *)keyCommands {
-    if (!_editor.isFirstResponder || !_send.enabled) {
+    // Return confirms a candidate while text is being composed.
+    if (!_editor.isFirstResponder || !_send.enabled || _editor.markedTextRange) {
         return @[];
     }
     UIKeyCommand *send = [UIKeyCommand keyCommandWithInput:@"\r"
@@ -653,7 +727,9 @@ static __weak OXComposer *composer;
     CGFloat padding = inset.top + inset.bottom;
     CGFloat ideal = ceil([_editor sizeThatFits:CGSizeMake(width, CGFLOAT_MAX)].height);
     CGFloat minHeight = MAX(48.0, ceil(line + padding));
-    CGFloat maxHeight = ceil(5 * line + padding);
+    // In landscape the keyboard leaves room for little more than the editor.
+    BOOL compact = self.traitCollection.verticalSizeClass == UIUserInterfaceSizeClassCompact;
+    CGFloat maxHeight = MAX(minHeight, ceil((compact ? 2 : 5) * line + padding));
     // TextKit can initially fit using the pre-Steer width. For short drafts
     // include the last wrapped line as laid out at the actual editor width.
     if (ideal < maxHeight && _editor.text.length) {
@@ -671,7 +747,7 @@ static __weak OXComposer *composer;
     _attach.enabled = _canAttach && _pendingSubmit == 0;
     BOOL hasInput = _hasAttachments ||
         [_editor.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length != 0;
-    _send.enabled = _canSubmit && _pendingSubmit == 0 && !_editor.markedTextRange && hasInput;
+    _send.enabled = _canSubmit && _pendingSubmit == 0 && hasInput;
     _send.hidden = !_conversation || (!_stop.hidden && !hasInput);
     [self updateFooterLayout];
     [self updateSuggestions];
@@ -682,6 +758,7 @@ static __weak OXComposer *composer;
         return;
     }
     _suggestions = [suggestions copy];
+    __weak OXComposer *weakSelf = self;
     for (UIView *row in [_suggestionsStack.arrangedSubviews copy]) {
         [_suggestionsStack removeArrangedSubview:row];
         [row removeFromSuperview];
@@ -711,7 +788,7 @@ static __weak OXComposer *composer;
             ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *attributes) {
                 NSMutableDictionary<NSAttributedStringKey, id> *updated = [attributes mutableCopy];
                 updated[NSFontAttributeName] =
-                    [UIFont monospacedSystemFontOfSize:[UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline].pointSize
+                    [UIFont monospacedSystemFontOfSize:OXCFont(UIFontTextStyleSubheadline, weakSelf).pointSize
                                                  weight:UIFontWeightSemibold];
                 updated[NSForegroundColorAttributeName] = OXArcadeAccent();
                 return updated;
@@ -719,7 +796,7 @@ static __weak OXComposer *composer;
         configuration.subtitleTextAttributesTransformer =
             ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *attributes) {
                 NSMutableDictionary<NSAttributedStringKey, id> *updated = [attributes mutableCopy];
-                updated[NSFontAttributeName] = [UIFont preferredFontForTextStyle:UIFontTextStyleCaption1];
+                updated[NSFontAttributeName] = OXCFont(UIFontTextStyleCaption1, weakSelf);
                 updated[NSForegroundColorAttributeName] = OXCMuted();
                 return updated;
             };
@@ -767,7 +844,9 @@ static __weak OXComposer *composer;
     CGFloat fitted = [_suggestionsStack systemLayoutSizeFittingSize:CGSizeMake(targetWidth, UILayoutFittingCompressedSize.height)
                                       withHorizontalFittingPriority:UILayoutPriorityRequired
                                             verticalFittingPriority:UILayoutPriorityFittingSizeLevel].height;
-    CGFloat maxHeight = 220.0;
+    // One row in landscape, so the list never covers the header.
+    BOOL compact = self.traitCollection.verticalSizeClass == UIUserInterfaceSizeClassCompact;
+    CGFloat maxHeight = compact ? 50.0 : 220.0;
     _suggestionsHeight.constant = fitted > 0 ? MIN(ceil(fitted), maxHeight) : MIN(_suggestions.count, (NSUInteger)4) * 50 - 6;
 }
 
@@ -820,6 +899,7 @@ static __weak OXComposer *composer;
              revision:(uint64_t)revision
               visible:(BOOL)visible
          conversation:(BOOL)conversation
+             terminal:(BOOL)terminal
             canSubmit:(BOOL)canSubmit
               running:(BOOL)running
           enterSends:(BOOL)enterSends
@@ -856,8 +936,13 @@ static __weak OXComposer *composer;
     if (_pendingSubmit && revision >= _pendingSubmit) {
         _pendingSubmit = 0;
     }
+    [self setTerminal:terminal];
     _showingInputTest = visible && !conversation;
     self.hidden = !visible;
+    if (_beginsEditing && visible) {
+        _beginsEditing = NO;
+        [_editor becomeFirstResponder];
+    }
     _canSubmit = canSubmit;
     _enterSends = enterSends;
     _hasAttachments = attachments;
@@ -881,7 +966,8 @@ static __weak OXComposer *composer;
     _conversation = conversation;
     _attach.hidden = !conversation || !canAttach;
     _stop.hidden = !conversation || !running;
-    _placeholder.text = conversation ? @"Message" : @"Type, dictate or paste a prompt";
+    _placeholder.text = terminal ? @"Write to the terminal"
+        : conversation ? @"Message" : @"Type, dictate or paste a prompt";
     _editor.accessibilityLabel = _placeholder.text;
     NSString *expectedTitle = running ? @"Steer" : @"Send";
     if (![_send.accessibilityLabel isEqualToString:expectedTitle]) {
@@ -902,8 +988,65 @@ static __weak OXComposer *composer;
     [self updateEditorHeight];
 }
 
+- (BOOL)editing {
+    return !self.hidden && _editor.isFirstResponder;
+}
+
+- (BOOL)composing {
+    return _editor.markedTextRange != nil;
+}
+
+- (BOOL)hasDraft {
+    return _editor.text.length != 0;
+}
+
+// Quotes and dashes stay literal for every message. A command line also wants
+// no space added or removed around a paste. Correction and capitals stay as the
+// person set them.
+- (void)setTerminal:(BOOL)terminal {
+    if (_terminal == terminal) {
+        return;
+    }
+    _terminal = terminal;
+    _editor.smartInsertDeleteType =
+        terminal ? UITextSmartInsertDeleteTypeNo : UITextSmartInsertDeleteTypeDefault;
+    if (_editor.isFirstResponder) {
+        [_editor reloadInputViews];
+    }
+}
+
+- (void)beginEditing {
+    if (self.hidden) {
+        _beginsEditing = YES;
+    } else {
+        [_editor becomeFirstResponder];
+    }
+}
+
+// In a terminal, Return and Backspace with nothing written are for the program.
+- (BOOL)forwardEmptyBackspace {
+    if (!_terminal || _editor.text.length != 0 || _editor.markedTextRange) {
+        return NO;
+    }
+    [self emit:OXComposerBackspace text:nil];
+    return YES;
+}
+
+- (BOOL)textView:(UITextView *)textView shouldChangeTextInRange:(NSRange)range
+    replacementText:(NSString *)text {
+    (void)range;
+    if (_terminal && textView.text.length == 0 && [text isEqualToString:@"\n"]) {
+        [self emit:OXComposerReturn text:nil];
+        return NO;
+    }
+    return YES;
+}
+
 - (void)textViewDidBeginEditing:(UITextView *)textView {
     (void)textView;
+    if (_terminal) {
+        [self emit:OXComposerFocus text:nil];
+    }
     [self updateDismissKeyboardVisibilityAnimated:YES];
     [self updateArcadeLayerColors];
 }
@@ -922,6 +1065,7 @@ static __weak OXComposer *composer;
 }
 
 - (void)dismissKeyboard {
+    _beginsEditing = NO;
     [_editor resignFirstResponder];
 }
 
@@ -990,9 +1134,20 @@ static __weak OXComposer *composer;
                                  selection.location, selection.length);
 }
 
+// UIKit holds the last word's autocorrection, and a composition, until the
+// text or the selection changes. Send uses what the editor shows as accepted.
+- (void)acceptPendingInput {
+    if (_editor.markedTextRange) {
+        [_editor unmarkText];
+    }
+    [_editor.inputDelegate selectionWillChange:_editor];
+    [_editor.inputDelegate selectionDidChange:_editor];
+}
+
 - (void)send {
-    if (_send.enabled && !_editor.markedTextRange) {
+    if (_send.enabled) {
         ox_ios_haptic(0);
+        [self acceptPendingInput];
         NSString *text = _editor.text;
         // Begin the next draft now, even if the host's reply takes a moment.
         // The shared store restores the submitted text on failure.
@@ -1001,6 +1156,28 @@ static __weak OXComposer *composer;
         [self emit:OXComposerSubmit text:text];
         [self updateEditorHeight];
     }
+}
+
+- (BOOL)acceptsImages {
+    return !_attach.hidden && _attach.enabled;
+}
+
+- (void)pasteImage {
+    UIPasteboard *pasteboard = UIPasteboard.generalPasteboard;
+    NSData *data = nil;
+    for (UTType *type in @[UTTypePNG, UTTypeJPEG, UTTypeGIF, UTTypeWebP]) {
+        data = [pasteboard dataForPasteboardType:type.identifier];
+        if (data.length) {
+            break;
+        }
+    }
+    if (!data.length) {
+        // HEIC and other formats the hosts do not take.
+        UIImage *image = pasteboard.image;
+        data = image ? UIImageJPEGRepresentation(image, 0.9) : nil;
+    }
+    ox_ios_haptic(0);
+    ox_mobile_composer_paste_image(_epoch, _revision, data.bytes, data.length);
 }
 
 - (void)stop {
@@ -1015,6 +1192,35 @@ static __weak OXComposer *composer;
     ox_ios_haptic(0);
     [_editor resignFirstResponder];
     [self emit:source text:nil];
+}
+
+// Default follows the phone's Dynamic Type. The body sizes of the other two are
+// the closest to OX's 20 and 24 px that are not accessibility sizes, which
+// would also stack the composer.
+- (void)setTextSize:(int32_t)size {
+    switch (size) {
+        case 1:
+            self.traitOverrides.preferredContentSizeCategory = UIContentSizeCategoryExtraExtraLarge;
+            break;
+        case 2:
+            self.traitOverrides.preferredContentSizeCategory = UIContentSizeCategoryExtraExtraExtraLarge;
+            break;
+        default:
+            if ([self.traitOverrides containsTrait:UITraitPreferredContentSizeCategory.class]) {
+                [self.traitOverrides removeTrait:UITraitPreferredContentSizeCategory.class];
+            }
+            break;
+    }
+}
+
+// Buttons and suggestion rows compute their fonts instead of asking UIKit to.
+- (void)textSizeChanged {
+    [_send setNeedsUpdateConfiguration];
+    [_stop setNeedsUpdateConfiguration];
+    NSArray<NSArray *> *suggestions = _suggestions;
+    _suggestions = nil;
+    [self rebuildSuggestions:suggestions];
+    [self setNeedsLayout];
 }
 
 // The editor's colours are dynamic OX Arcade colours, so the view's interface
@@ -1055,7 +1261,7 @@ static __weak OXComposer *composer;
 @end
 
 void ox_ios_show_composer(uint64_t epoch, uint64_t revision, bool visible,
-                          bool conversation, bool can_submit, bool running, bool enter_sends,
+                          bool conversation, bool terminal, bool can_submit, bool running, bool enter_sends,
                           bool attachments, bool can_attach, bool can_read_transcript,
                           const uint8_t *text, size_t text_len,
                           const OXComposerSuggestion *suggestions, size_t suggestion_count) {
@@ -1084,6 +1290,7 @@ void ox_ios_show_composer(uint64_t epoch, uint64_t revision, bool visible,
     // Keyboard focus can synchronously lay out the embedded GPUI view.
     dispatch_async(dispatch_get_main_queue(), ^{
         [composer showWithEpoch:epoch revision:revision visible:visible conversation:conversation
+                       terminal:terminal
                       canSubmit:can_submit running:running enterSends:enter_sends
                     attachments:attachments canAttach:can_attach canReadTranscript:can_read_transcript
                            text:value ?: @"" suggestions:rows];
@@ -1107,6 +1314,18 @@ void ox_ios_composer_end_editing(void) {
     // embedded GPUI view, so it runs on the next turn of the main queue.
     dispatch_async(dispatch_get_main_queue(), ^{
         [composer dismissKeyboard];
+    });
+}
+
+void ox_ios_composer_set_text_size(int32_t size) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [composer setTextSize:size];
+    });
+}
+
+void ox_ios_composer_begin_editing(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [composer beginEditing];
     });
 }
 

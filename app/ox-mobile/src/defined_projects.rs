@@ -409,6 +409,26 @@ pub(crate) fn recent_rows(
     rows
 }
 
+/// The lead rows that come first for a folder no project owns, where Home
+/// offers to put that folder in one.
+pub(crate) fn unowned_folder_rows<'a>(
+    rows: &'a [RecentRow],
+    activity: &'a [Recent],
+    projects: &'a [Project],
+) -> impl Iterator<Item = usize> + 'a {
+    let mut seen = std::collections::HashSet::new();
+    rows.iter().enumerate().filter_map(move |(index, row)| {
+        let RecentRow::Thread(node) = row else {
+            return None;
+        };
+        let folder = activity[node.item].scope.project.as_path();
+        (!node.role.is_subordinate()
+            && projects::owner(projects, folder).is_none()
+            && seen.insert(folder))
+        .then_some(index)
+    })
+}
+
 fn update(project: &str) -> ProjectEdit {
     ProjectEdit::Update {
         project: project.to_owned(),
@@ -861,6 +881,29 @@ mod tests {
             parent: None,
             handoff: false,
         }
+    }
+
+    #[test]
+    fn an_unowned_folder_offers_a_project_once_on_its_first_lead() {
+        use crate::session_tree::Role;
+        let mut worker = recent("/work/loose", "worker", 9, true);
+        worker.role = Role::Worker { job_id: Some(1) };
+        let activity = [
+            worker,
+            recent("/work/ox", "owned", 8, false),
+            recent("/work/loose", "first", 7, false),
+            recent("/work/loose", "second", 6, false),
+            recent("/work/other", "elsewhere", 5, false),
+        ];
+        let projects = [project("OX", &["/work/ox"])];
+        let rows = recent_rows(&activity, &projects, None, "", &FoldState::default(), true);
+        let offered: Vec<_> = unowned_folder_rows(&rows, &activity, &projects)
+            .map(|index| match &rows[index] {
+                RecentRow::Thread(node) => activity[node.item].id.as_str(),
+                _ => panic!("only a thread carries the offer"),
+            })
+            .collect();
+        assert_eq!(offered, ["first", "elsewhere"]);
     }
 
     #[test]

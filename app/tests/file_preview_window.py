@@ -9,6 +9,7 @@ import socket
 import statistics
 import subprocess
 import tempfile
+import time
 import tomllib
 import zlib
 
@@ -159,6 +160,21 @@ def run(gui, harness, claude, root, image, capture, legacy_host, phone_harness):
             control = next(c for c in found["layout"] if c["id"].startswith(prefix) and text in c["label"] and c["enabled"])
             window.press(control["id"])
 
+        def scroll_to(name):
+            # Turn the wheel over the page until the control is drawn in full.
+            # The layout lists only the visible part of a control.
+            target = window.window()
+            _, height = map(int, window.command("xdotool", "getwindowgeometry", "--shell", target)
+                            .split("WIDTH=")[1].split("\nSCREEN")[0].split("\nHEIGHT="))
+            window.command("xdotool", "mousemove", "--window", target, "560", str(height // 2))
+            for _ in range(20):
+                shown = next((c for c in window.snapshot()["layout"] if name in (c["id"], c["label"])), None)
+                if shown and shown["y"] + shown["h"] < height - 8:
+                    return
+                window.command("xdotool", "click", "5")
+                time.sleep(.15)
+            raise AssertionError(f"Scrolling the page never showed {name}")
+
         window.wait(lambda s: s["connected"] and any(c["id"] == "show-fleet-tree" for c in s["layout"]),
                     "the connected native workspace")
         window.press("show-fleet-tree")
@@ -234,7 +250,11 @@ def run(gui, harness, claude, root, image, capture, legacy_host, phone_harness):
         studio = "select-host-" + (host_state / "host-id").read_text().strip()
         window.press(studio)
         window.press("manage-hosts")
+        window.control("Host name and labels")
+        scroll_to("host-file-preview-settings")
         window.press("host-file-preview-settings")
+        window.control("host-file-preview-settings")
+        scroll_to("Workspace only")
         window.press("Workspace only")
         window.wait(lambda _: not configured(profile), "turning off outside previews on Preview studio")
         assert not configured(local_profile)

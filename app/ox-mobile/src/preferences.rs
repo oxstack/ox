@@ -373,6 +373,34 @@ pub(crate) fn save_all_hosts(preferences: &crate::all_hosts::Preferences) -> std
     store::save_all_hosts(&preferences.encode())
 }
 
+/// Whether this kind of terminal opens with the compose line.
+#[cfg(any(target_os = "ios", target_os = "android"))]
+pub(crate) fn terminal_composes(kind: crate::terminal_touch::Kind) -> bool {
+    crate::terminal_touch::composes(&store::load_terminal_input(kind).unwrap_or_default())
+}
+
+#[cfg(any(target_os = "ios", target_os = "android"))]
+pub(crate) fn save_terminal_composes(
+    kind: crate::terminal_touch::Kind,
+    compose: bool,
+) -> std::io::Result<()> {
+    store::save_terminal_input(kind, crate::terminal_touch::Kind::choice(compose))
+}
+
+/// Zoom steps from the text size, as the last terminal was left.
+#[cfg(any(target_os = "ios", target_os = "android"))]
+pub(crate) fn terminal_zoom() -> i8 {
+    store::load_terminal_zoom()
+        .ok()
+        .and_then(|zoom| zoom.trim().parse().ok())
+        .unwrap_or_default()
+}
+
+#[cfg(any(target_os = "ios", target_os = "android"))]
+pub(crate) fn save_terminal_zoom(zoom: i8) -> std::io::Result<()> {
+    store::save_terminal_zoom(&zoom.to_string())
+}
+
 #[cfg(any(target_os = "ios", target_os = "android"))]
 pub(crate) fn confirm_multiline_terminal_paste() -> bool {
     store::load_confirm_multiline_terminal_paste().unwrap_or(false)
@@ -484,6 +512,32 @@ mod store {
 
     pub(super) fn save_terminal_font(font: &str) -> io::Result<()> {
         write("OXPhoneTerminalFont", font)
+    }
+
+    pub(super) fn load_terminal_input(kind: crate::terminal_touch::Kind) -> io::Result<String> {
+        read(terminal_input_key(kind))
+    }
+
+    pub(super) fn save_terminal_input(
+        kind: crate::terminal_touch::Kind,
+        choice: &str,
+    ) -> io::Result<()> {
+        write(terminal_input_key(kind), choice)
+    }
+
+    fn terminal_input_key(kind: crate::terminal_touch::Kind) -> &'static str {
+        match kind {
+            crate::terminal_touch::Kind::Agent => "OXPhoneTerminalInputAgent",
+            crate::terminal_touch::Kind::Shell => "OXPhoneTerminalInputShell",
+        }
+    }
+
+    pub(super) fn load_terminal_zoom() -> io::Result<String> {
+        read("OXPhoneTerminalZoom")
+    }
+
+    pub(super) fn save_terminal_zoom(zoom: &str) -> io::Result<()> {
+        write("OXPhoneTerminalZoom", zoom)
     }
 
     pub(super) fn load_confirm_multiline_terminal_paste() -> io::Result<bool> {
@@ -640,6 +694,32 @@ mod store {
 
     pub(super) fn save_terminal_font(font: &str) -> io::Result<()> {
         write_cached("phone-terminal-font.json", font)
+    }
+
+    pub(super) fn load_terminal_input(kind: crate::terminal_touch::Kind) -> io::Result<String> {
+        read(terminal_input_key(kind))
+    }
+
+    pub(super) fn save_terminal_input(
+        kind: crate::terminal_touch::Kind,
+        choice: &str,
+    ) -> io::Result<()> {
+        write_cached(terminal_input_key(kind), choice)
+    }
+
+    fn terminal_input_key(kind: crate::terminal_touch::Kind) -> &'static str {
+        match kind {
+            crate::terminal_touch::Kind::Agent => "phone-terminal-input-agent.json",
+            crate::terminal_touch::Kind::Shell => "phone-terminal-input-shell.json",
+        }
+    }
+
+    pub(super) fn load_terminal_zoom() -> io::Result<String> {
+        read("phone-terminal-zoom.json")
+    }
+
+    pub(super) fn save_terminal_zoom(zoom: &str) -> io::Result<()> {
+        write_cached("phone-terminal-zoom.json", zoom)
     }
 
     pub(super) fn load_confirm_multiline_terminal_paste() -> io::Result<bool> {

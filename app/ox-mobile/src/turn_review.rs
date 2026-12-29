@@ -75,6 +75,8 @@ pub(crate) struct State {
     instance: Uuid,
     open: Option<OpenFile>,
     copy_feedback: Option<CopyFeedback>,
+    /// Which copy the feedback belongs to, so only its own timer clears it.
+    copy_stamp: Uuid,
     line_selection: LineSelection,
 }
 
@@ -85,6 +87,7 @@ impl State {
             instance: Uuid::new_v4(),
             open: None,
             copy_feedback: None,
+            copy_stamp: Uuid::nil(),
             line_selection: LineSelection::Off,
         }
     }
@@ -131,12 +134,24 @@ impl State {
         self.copy_feedback == Some(CopyFeedback::Failed)
     }
 
-    pub(crate) fn record_copy(&mut self, kind: CopyKind, succeeded: bool) {
+    /// Returns the stamp to pass to [`Self::expire_copy`].
+    pub(crate) fn record_copy(&mut self, kind: CopyKind, succeeded: bool) -> Uuid {
         self.copy_feedback = Some(if succeeded {
             CopyFeedback::Copied(kind)
         } else {
             CopyFeedback::Failed
         });
+        self.copy_stamp = Uuid::new_v4();
+        self.copy_stamp
+    }
+
+    /// Put the button back after a successful copy. A failure stays until it
+    /// is dismissed or tried again, and a later copy keeps its own time.
+    #[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
+    pub(crate) fn expire_copy(&mut self, stamp: Uuid) {
+        if self.copy_stamp == stamp && matches!(self.copy_feedback, Some(CopyFeedback::Copied(_))) {
+            self.copy_feedback = None;
+        }
     }
 
     pub(crate) fn picking_line(&self) -> bool {

@@ -301,16 +301,18 @@ impl Decoder {
                 };
                 let async_agent = matches!(tool.name.as_str(), "Agent" | "Task")
                     && result["status"] == "async_launched";
+                let output = tools::text(&b["content"]);
                 let status = if b["is_error"] == true {
                     "failed"
                 } else if async_agent {
                     "inProgress"
                 } else if result["interrupted"] == true {
                     "interrupted"
+                } else if tool.left_running(result, output.as_deref()) {
+                    "background"
                 } else {
                     "completed"
                 };
-                let output = tools::text(&b["content"]);
                 let item = tool.item(
                     scope
                         .parent_tool_use_id

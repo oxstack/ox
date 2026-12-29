@@ -1,12 +1,10 @@
 use super::{Mobile, Screen, button, scroll};
 use crate::{
     arcade::{self, Palette, Tone},
-    keyboard_on_tap, remote,
+    keyboard_on_tap, reconnect, remote,
     signin_policy::{Outcome, Reattach, SignInResult, SignInRuntime},
     turn_review,
 };
-#[cfg(target_os = "android")]
-use gpui::ClipboardItem;
 use gpui::{
     AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
     ParentElement as _, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
@@ -20,7 +18,14 @@ use ox_host_web::{
     client::{Operator, PairedClient},
     terminal_protocol::{Event, OpenTerminal, codex_device_code},
 };
-use std::{cell::Cell, io, path::PathBuf, rc::Rc, sync::Arc, time::Instant};
+use std::{
+    cell::Cell,
+    io,
+    path::PathBuf,
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 /// The host's saved agent accounts, read from the `ReadRows` snapshot.
 #[derive(Default)]
@@ -53,8 +58,8 @@ pub(super) struct SubscriptionLogin {
     /// The host's ID for this sign-in. An older host sends none and ends the
     /// process with the connection.
     kept: Option<String>,
-    /// Set while the connection to a kept sign-in is lost.
-    reattach: Option<Reattach>,
+    /// When to try a lost connection to a kept sign-in again.
+    reattach: Reattach,
     /// Set when the person leaves before the opening connection is ready.
     abandoned: Rc<Cell<bool>>,
     result: Option<SignInResult>,
@@ -98,7 +103,7 @@ impl SubscriptionLogin {
             phase: LoginPhase::Opening,
             client,
             kept: None,
-            reattach: None,
+            reattach: Reattach::default(),
             abandoned: Rc::default(),
             result: None,
             exit: None,
@@ -186,17 +191,6 @@ impl SubscriptionLogin {
             self.sign_in_url = Some(url);
         }
     }
-}
-
-/// Hand the stock sign-in page to the system browser. GPUI's own mobile
-/// platform does not start an Android view intent, so use the app package on
-/// Android and the UIKit path everywhere else.
-fn open_stock_page(cx: &mut gpui::App, url: &str) {
-    #[cfg(target_os = "android")]
-    if gpui_mobile::packages::url_launcher::launch_url(url).is_ok_and(|opened| opened) {
-        return;
-    }
-    cx.open_url(url);
 }
 
 impl Mobile {
@@ -361,7 +355,7 @@ impl Mobile {
                         | LoginPhase::Reconnecting
                 ) {
                     login.phase = LoginPhase::Running;
-                    login.reattach = None;
+                    login.reattach.shown(Instant::now());
                 }
             }
             Event::Login { login: id } => login.kept = Some(id),
@@ -447,9 +441,7 @@ impl Mobile {
         login.operator = None;
         if login.kept.is_some() {
             login.phase = LoginPhase::Reconnecting;
-            login
-                .reattach
-                .get_or_insert_with(|| Reattach::lost(Instant::now()));
+            login.reattach.lost(Instant::now());
             self.attach_login(window, cx);
         } else {
             login.fail(
@@ -465,18 +457,23 @@ impl Mobile {
 
     /// Try a lost sign-in again at once, now that the app is in front.
     pub(super) fn reconnect_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(reattach) = self
+        let Some(login) = self
             .login
             .as_mut()
-            .filter(|login| login.operator.is_none())
-            .and_then(|login| login.reattach.as_mut())
-        {
-            reattach.retry_now();
+            .filter(|login| login.phase == LoginPhase::Reconnecting)
+        else {
+            return;
+        };
+        let now = Instant::now();
+        login.reattach.activated(now);
+        // An attempt in flight has no wait. It goes on, or fails and is retried.
+        if login.reattach.wait(now).is_some() {
             self.attach_login(window, cx);
         }
     }
 
-    /// Attach to the kept sign-in again.
+    /// Attach to the kept sign-in again, for as long as OX is in front.
+    /// [`Self::reconnect_login`] resumes when it returns there.
     fn attach_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(login) = self
             .login
@@ -492,34 +489,85 @@ impl Mobile {
         login._opening = Some(cx.spawn_in(window, async move |this, cx| {
             // The count stays with the sign-in: a connection that opens and
             // drops again continues it instead of starting over.
-            while let Ok(Some(delay)) = this.update(cx, |app, _| {
-                app.login.as_mut()?.reattach.as_mut()?.next(Instant::now())
-            }) {
-                cx.background_executor().timer(delay).await;
+            while let Ok(Some(wait)) =
+                this.update_in(cx, |app, window, cx| app.next_attach(window, cx))
+            {
+                cx.background_executor().timer(wait).await;
+                if !this
+                    .update_in(cx, |app, window, _| app.start_attach(window))
+                    .unwrap_or(false)
+                {
+                    return;
+                }
                 let (client, session) = (client.clone(), session.clone());
                 let attached = cx
                     .background_spawn(async move {
                         remote::login(client, OpenTerminal::Attach { session })
                     })
                     .await;
-                if attached.is_ok() {
-                    let _ = this
-                        .update_in(cx, |app, window, cx| app.login_opened(attached, window, cx));
-                    return;
-                }
+                let error = match attached {
+                    Ok(operator) => {
+                        let _ = this.update_in(cx, |app, window, cx| {
+                            app.login_opened(Ok(operator), window, cx)
+                        });
+                        return;
+                    }
+                    Err(error) => error,
+                };
+                let _ = this.update_in(cx, |app, window, cx| app.attach_failed(error, window, cx));
             }
-            let _ = this.update_in(cx, |app, window, cx| {
-                if let Some(login) = app.login.as_mut() {
-                    login.fail(
-                        "The host could not be reached in time, so it ended the sign-in."
-                            .to_owned(),
-                        window,
-                        cx,
-                    );
-                }
-                cx.notify();
-            });
         }));
+    }
+
+    /// How long until the next attempt to return to the sign-in, or `None`
+    /// once there is none: it is over, or OX is behind another app.
+    fn next_attach(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Duration> {
+        let now = Instant::now();
+        let login = self
+            .login
+            .as_mut()
+            .filter(|login| login.phase == LoginPhase::Reconnecting)?;
+        if !window.is_window_active() {
+            return None;
+        }
+        if login.reattach.expired(now) {
+            login.fail(
+                "The host could not be reached in time, so it ended the sign-in.".to_owned(),
+                window,
+                cx,
+            );
+            cx.notify();
+            return None;
+        }
+        login.reattach.wait(now)
+    }
+
+    fn start_attach(&mut self, window: &Window) -> bool {
+        let Some(login) = self
+            .login
+            .as_mut()
+            .filter(|login| login.phase == LoginPhase::Reconnecting && window.is_window_active())
+        else {
+            return false;
+        };
+        login.reattach.opening();
+        true
+    }
+
+    /// Only an answer that another attempt cannot change ends the sign-in.
+    fn attach_failed(&mut self, error: io::Error, window: &mut Window, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let host = self.home_host_name();
+        let Some(login) = self.login.as_mut() else {
+            return;
+        };
+        login.reattach.failed(error.kind(), now);
+        if login.reattach.refused() {
+            login.fail(reconnect::refused_text(&host), window, cx);
+        } else if login.reattach.wait(now).is_none() {
+            login.fail(error.to_string(), window, cx);
+        }
+        cx.notify();
     }
 
     fn run_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1044,8 +1092,21 @@ impl Mobile {
             };
             card = card.child(open_btn.on_click(cx.listener(move |_, _, _, cx| {
                 arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                open_stock_page(cx, &target);
+                cx.open_url(&target);
             })));
+            // For signing in with a browser on another device.
+            let link = url.clone();
+            card = card.child(button("copy-sign-in-link", "Copy link").w_full().on_click(
+                cx.listener(move |app, _, _, cx| {
+                    copy_sign_in_text(
+                        app,
+                        &link,
+                        "Copied sign-in link.",
+                        "Could not copy the sign-in link.",
+                        cx,
+                    );
+                }),
+            ));
         }
         if asks_for_code && let Some(input) = &login.code {
             let value = input.read(cx).value();
@@ -1062,7 +1123,7 @@ impl Mobile {
             card = card
                 .child(div().text_sm().text_color(rgb(palette.fg)).child(label))
                 .child(keyboard_on_tap(
-                    Input::new(input),
+                    Input::new(input).min_h(px(arcade::TOUCH_TARGET)),
                     input.read(cx).focus_handle(cx),
                 ))
                 .child(
@@ -1172,10 +1233,6 @@ fn copy_sign_in_text(
     cx: &mut Context<Mobile>,
 ) {
     let ok = turn_review::write_clipboard(text);
-    #[cfg(target_os = "android")]
-    if ok {
-        cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
-    }
     if ok {
         arcade::haptics::trigger(arcade::haptics::Haptic::Light);
         app.notice = Some(copied_notice.into());

@@ -296,6 +296,10 @@ async fn serve(app: App, grant: Grant, mut ws: Transport, request: Request) {
         .send(Control::Selected {
             version: selected.version,
             capability: selected.capability.into(),
+            features: crate::terminal_protocol::HOST_FEATURES
+                .iter()
+                .map(|feature| (*feature).to_owned())
+                .collect(),
         })
         .await
     {
@@ -792,6 +796,7 @@ async fn attach(
     let mut last = None;
     let mut sequence = 0u64;
     let mut announced_running = false;
+    let mut announced_scrolled_back = false;
     let mut viewport_changed = true;
     let mut pty_closed = false;
     let mut paste: Option<(
@@ -933,6 +938,14 @@ async fn attach(
                                     Err(_) => break,
                                 }
                             }
+                            Ok(Input::ScrollToBottom { .. }) => {
+                                if session.scrolled.swap(false, Ordering::Relaxed) {
+                                    if screen.lock().unwrap().scroll_to_bottom().is_err() { break; }
+                                    session.refresh();
+                                    viewport_changed = true;
+                                }
+                                continue;
+                            }
                             Ok(Input::Mouse { pointer: event }) => {
                                 let mut screen = screen.lock().unwrap();
                                 let event = pointer(event, screen.size());
@@ -1073,6 +1086,14 @@ async fn attach(
                     if let Some(login) = login
                         && !ws.send(Control::Login { login: login.to_owned() }).await { break; }
                     announced_running = true;
+                }
+                // The mark stays set after scrolling back down by hand, or when
+                // there was nothing to scroll, so ask the terminal itself.
+                let scrolled_back = session.scrolled.load(Ordering::Relaxed)
+                    && screen.lock().unwrap().scrolled_back().unwrap_or(false);
+                if scrolled_back != announced_scrolled_back {
+                    if !ws.send(Control::ScrolledBack { scrolled_back }).await { break; }
+                    announced_scrolled_back = scrolled_back;
                 }
                 let frame = frame.encode();
                 if frame.len() > MAX_OUTPUT_BYTES || !allowed(app, grant) {

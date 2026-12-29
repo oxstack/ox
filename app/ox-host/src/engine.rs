@@ -3838,7 +3838,31 @@ impl Engine {
                 }
             }
         }
+        let live = self.running.get_mut(scope).expect("live scope");
+        if changes
+            .iter()
+            .any(|change| matches!(change, Change::Asks { .. }))
+        {
+            live.store.clear_paused_output_rates();
+        }
+        let now = Instant::now();
+        let rates: Vec<_> = dirty
+            .dirty_threads()
+            .iter()
+            .filter(|thread| live.state.transcripts.contains_key(*thread))
+            .filter_map(|thread| {
+                live.store
+                    .take_output_sample(thread, now)
+                    .map(|sample| Change::TimelineState {
+                        thread: thread.clone(),
+                        detail: json!({ox_desk_core::output_rate::DETAIL_KEY: sample}),
+                    })
+            })
+            .collect();
         if changes.is_empty() {
+            if !rates.is_empty() {
+                self.broadcast_with_rates(scope, changes, rates)?;
+            }
             if let Some((id, frame)) = handoff {
                 self.reply(id, frame)?;
             }
@@ -3930,7 +3954,7 @@ impl Engine {
                 .update(SavedScope::from_state(&self.running[scope].state))?;
         }
         self.observe_routine_threads(scope)?;
-        self.broadcast(scope, changes)?;
+        self.broadcast_with_rates(scope, changes, rates)?;
         if let Some((id, frame)) = handoff {
             self.reply(id, frame)?;
         }
@@ -5542,6 +5566,25 @@ impl Engine {
         self.expire_workers()
     }
     fn broadcast(&mut self, scope: &Scope, changes: Vec<Change>) -> io::Result<()> {
+        self.broadcast_with_rates(scope, changes, vec![])
+    }
+
+    fn broadcast_with_rates(
+        &mut self,
+        scope: &Scope,
+        changes: Vec<Change>,
+        rates: Vec<Change>,
+    ) -> io::Result<()> {
+        if changes.is_empty() && !rates.is_empty() {
+            // A rate-only delivery keeps the cursor of the last replayable delta.
+            let packet = encode(&Server::Delta {
+                cursor: self.replay.cursor.clone(),
+                scope: scope.clone(),
+                changes: rates,
+            })?;
+            self.send_scope_delta(scope, packet);
+            return Ok(());
+        }
         self.replay.cursor.seq = self.ledger.next_sequence(self.replay.cursor.seq)?;
         if self.clients.values().any(catalog_only) {
             let mut catalog: Vec<_> = changes
@@ -5597,12 +5640,28 @@ impl Engine {
         // Items go out slim, and a whole timeline as its tail.
         let mut changes = changes;
         changes.iter_mut().for_each(wire::slim::wire);
-        let packet = encode(&Server::Delta {
+        let mut frame = Server::Delta {
             cursor: self.replay.cursor.clone(),
             scope: scope.clone(),
             changes,
-        })?;
+        };
+        let packet = encode(&frame)?;
         self.replay.append(scope.clone(), packet.clone());
+
+        // Append live readings only to the original delivery, after their text.
+        let packet = if rates.is_empty() {
+            packet
+        } else {
+            if let Server::Delta { changes, .. } = &mut frame {
+                changes.extend(rates);
+            }
+            encode(&frame)?
+        };
+        self.send_scope_delta(scope, packet);
+        Ok(())
+    }
+
+    fn send_scope_delta(&mut self, scope: &Scope, packet: crate::transport::Packet) {
         let what = format!("{} {}", scope.project.display(), scope.route.label());
         self.clients.retain(|_, c| {
             !c.supports_scope(scope)
@@ -5612,7 +5671,6 @@ impl Engine {
                     _ => true,
                 }
         });
-        Ok(())
     }
 }
 
@@ -17258,8 +17316,12 @@ for line in sys.stdin:
         );
         store.apply(read(json!({
             "method": "turn/started",
-            "params": {"threadId": "lead", "turn": {"id": "turn-1"}}
+            "params": {"threadId": "lead", "turn": {"id": "turn-1", "status": "inProgress"}}
         })));
+        assert_eq!(
+            store.transcript("lead").unwrap().active_turn(),
+            Some("turn-1")
+        );
         store.apply(read(json!({
             "method": "item/agentMessage/delta",
             "params": {"threadId": "lead", "turnId": "turn-1", "itemId": "reply", "delta": "First"}
@@ -17357,6 +17419,66 @@ for line in sys.stdin:
                 .iter()
                 .any(|r| r.id == "recovered-only"),
             "recovered row must remain in live state"
+        );
+
+        let before_live_rate = engine.replay.cursor.clone();
+        for _ in 0..2 {
+            // Distinct observations are needed for a rate. A burst processed in
+            // one batch never becomes a reading.
+            thread::sleep(Duration::from_millis(520));
+            engine
+                .process(
+                    &scope,
+                    vec![read(json!({
+                        "method": "item/agentMessage/delta",
+                        "params": {
+                            "threadId": "lead", "turnId": "turn-1", "itemId": "reply",
+                            "delta": " Here is more of the reply."
+                        }
+                    }))],
+                    false,
+                )
+                .unwrap();
+        }
+        let rate_packet = frames.try_iter().last().expect("live delta");
+        let delta: Value = serde_json::from_slice(&rate_packet).unwrap();
+        assert_eq!(delta["changes"][0]["kind"], "append");
+        assert!(
+            delta["changes"][1]["detail"]["output_rate"]["estimate"]["tokens_per_second"].is_u64(),
+            "live delta: {delta}"
+        );
+
+        let replay: Vec<_> = engine
+            .replay
+            .after(Some(&scope), &before_live_rate, wire::VERSION)
+            .unwrap()
+            .map(|packet| serde_json::from_slice::<Value>(&packet).unwrap())
+            .collect();
+        assert_eq!(replay.len(), 2);
+        assert!(replay.iter().all(|frame| {
+            frame["changes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|change| change["detail"]["output_rate"].is_null())
+        }));
+
+        let cursor = engine.replay.cursor.clone();
+        let rate = serde_json::from_value(delta["changes"][1].clone()).unwrap();
+        engine
+            .broadcast_with_rates(&scope, vec![], vec![rate])
+            .unwrap();
+        let rate_packet = frames.try_recv().expect("rate-only delta");
+        let rates: Value = serde_json::from_slice(&rate_packet).unwrap();
+        assert_eq!(rates["cursor"], json!(cursor));
+        assert_eq!(rates["changes"], json!([delta["changes"][1]]));
+        assert_eq!(
+            engine
+                .replay
+                .after(Some(&scope), &cursor, wire::VERSION)
+                .unwrap()
+                .count(),
+            0
         );
     }
 

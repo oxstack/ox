@@ -1,4 +1,4 @@
-use super::{Mobile, Screen, button, keyboard, scroll};
+use super::{Mobile, Screen, button, conversation_rows, keyboard, scroll};
 use crate::{
     arcade::{self, Palette, Tone},
     keyboard_on_tap,
@@ -76,13 +76,17 @@ impl ProjectMemoryState {
         }
     }
 
-    /// Close the note being written, unless its save is already on the way.
-    pub(super) fn step_back(&mut self) -> bool {
-        let covered = self.pending.is_none() && self.draft.take().is_some();
-        if covered {
+    /// Whether a note is being written. One already on its way to the host is
+    /// no longer a form that Back could close.
+    pub(super) fn has_form(&self) -> bool {
+        self.pending.is_none() && self.draft.is_some()
+    }
+
+    pub(super) fn close_form(&mut self) {
+        if self.has_form() {
+            self.draft = None;
             self.error = None;
         }
-        covered
     }
 
     fn editing(&self, id: EntityId) -> bool {
@@ -928,12 +932,12 @@ impl Mobile {
                     view = view.children(filtered.into_iter().enumerate().map(|(index, entry)| {
                         let mut row = arcade::card(palette)
                             .gap(px(6.))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(rgb(palette.fg))
-                                    .child(entry.text.clone()),
-                            )
+                            .child(div().text_sm().text_color(rgb(palette.fg)).child(
+                                conversation_rows::selectable(
+                                    format!("memory-text-{index}"),
+                                    entry.text.clone(),
+                                ),
+                            ))
                             .child(
                                 div()
                                     .text_xs()

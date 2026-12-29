@@ -327,10 +327,14 @@ impl Mobile {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(div().flex_1().min_w_0().child(keyboard_on_tap(
-                        Input::new(&self.route_picker.search).disabled(disabled),
-                        self.route_picker.search.read(cx).focus_handle(cx),
-                    )))
+                    .child(
+                        div().flex_1().min_w_0().child(keyboard_on_tap(
+                            Input::new(&self.route_picker.search)
+                                .min_h(px(arcade::TOUCH_TARGET))
+                                .disabled(disabled),
+                            self.route_picker.search.read(cx).focus_handle(cx),
+                        )),
+                    )
                     .when(!query.trim().is_empty(), |row| {
                         row.child(
                             button(ElementId::from(format!("{prefix}-clear-search")), "Clear")
@@ -543,20 +547,12 @@ impl Mobile {
             (ActionMode::ToggleMulti, true) => {
                 arcade::status_pill(p, Tone::Success, "ALLOWED", cx).into_any_element()
             }
-            (ActionMode::SelectSingle, false) => div()
-                .flex_shrink_0()
-                .font_family(cx.theme().mono_font_family.clone())
-                .text_sm()
-                .text_color(rgb(p.muted))
-                .child(SharedString::from("○"))
-                .into_any_element(),
-            (ActionMode::ToggleMulti, false) => div()
-                .flex_shrink_0()
-                .font_family(cx.theme().mono_font_family.clone())
-                .text_sm()
-                .text_color(rgb(p.muted))
-                .child(SharedString::from("☐"))
-                .into_any_element(),
+            (ActionMode::SelectSingle, false) => {
+                arcade::choice_mark(p, false, false).into_any_element()
+            }
+            (ActionMode::ToggleMulti, false) => {
+                arcade::choice_mark(p, false, true).into_any_element()
+            }
         }
     }
 }

@@ -4,11 +4,15 @@
 //! device: which reviewed preset to open, whether the provider asks for a
 //! pasted code, whether its raw terminal may be drawn, and which complete
 //! sign-in page may be handed to the system browser.
+use crate::reconnect::Recovery;
 use ox_host_web::terminal_protocol::{
     OpenTerminal, antigravity_auth_code, antigravity_login_url, capture_login_url,
     claude_auth_code, claude_login_url, codex_device_url,
 };
-use std::time::{Duration, Instant};
+use std::{
+    io,
+    time::{Duration, Instant},
+};
 
 /// Which stock subscription sign-in a login screen drives.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -34,47 +38,63 @@ pub(super) struct SignInResult {
     pub(super) detail: Option<String>,
 }
 
-/// How long to wait before the given attempt to return to a sign-in, or `None`
-/// once the host has ended it. The phone waits as long as the host keeps the
-/// sign-in for it. The first attempt is immediate: the connection usually died
-/// while OX was suspended and works again the moment it is back.
-fn reattach_delay(attempt: u32, away: Duration) -> Option<Duration> {
-    const KEPT_BY_HOST: Duration = Duration::from_secs(10 * 60);
-    (away < KEPT_BY_HOST).then(|| match attempt {
-        0 => Duration::ZERO,
-        1..=3 => Duration::from_secs(1 << (attempt - 1)),
-        _ => Duration::from_secs(8),
-    })
-}
+/// How long the host keeps a sign-in whose phone is away.
+const KEPT_BY_HOST: Duration = Duration::from_secs(10 * 60);
 
-/// The attempts to return to one sign-in the host keeps. Only the host's own
-/// screen counts as back: a connection that opens and drops before it is one
-/// more failed attempt.
-#[derive(Clone, Copy, Debug)]
+/// The way back to a sign-in the host keeps. The open session's rules decide
+/// when to try and which answers end it; the host's lease ends it as well.
+/// Only the host's own screen counts as back: a connection that opens and
+/// drops before it is one more failed attempt.
+#[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Reattach {
-    since: Instant,
-    attempt: u32,
+    since: Option<Instant>,
+    link: Recovery,
 }
 
 impl Reattach {
-    pub(super) fn lost(now: Instant) -> Self {
-        Self {
-            since: now,
-            attempt: 0,
+    /// The host showed the sign-in on the current connection.
+    pub(super) fn shown(&mut self, now: Instant) {
+        self.since = None;
+        self.link.opened(now);
+    }
+
+    /// The connection closed, before or after the host showed the sign-in.
+    pub(super) fn lost(&mut self, now: Instant) {
+        if self.link.detached() {
+            self.link.failed(io::ErrorKind::UnexpectedEof, now);
+        } else {
+            self.since = Some(now);
+            self.link.transport_closed(now);
         }
     }
 
-    /// How long to wait before the next attempt, or `None` once the host has
-    /// ended the sign-in.
-    pub(super) fn next(&mut self, now: Instant) -> Option<Duration> {
-        let delay = reattach_delay(self.attempt, now.saturating_duration_since(self.since))?;
-        self.attempt += 1;
-        Some(delay)
+    pub(super) fn opening(&mut self) {
+        self.link.opening();
+    }
+
+    pub(super) fn failed(&mut self, kind: io::ErrorKind, now: Instant) {
+        self.link.failed(kind, now);
     }
 
     /// OX is in front again, so the next attempt does not sit out an old delay.
-    pub(super) fn retry_now(&mut self) {
-        self.attempt = 0;
+    pub(super) fn activated(&mut self, now: Instant) {
+        self.link.activated(now);
+    }
+
+    /// How long until the next attempt, while one is planned.
+    pub(super) fn wait(&self, now: Instant) -> Option<Duration> {
+        self.link.wait(now)
+    }
+
+    /// The host no longer knows this phone.
+    pub(super) fn refused(&self) -> bool {
+        self.link.refused()
+    }
+
+    /// The host has ended the sign-in by now.
+    pub(super) fn expired(&self, now: Instant) -> bool {
+        self.since
+            .is_some_and(|since| now.saturating_duration_since(since) >= KEPT_BY_HOST)
     }
 }
 
@@ -247,29 +267,79 @@ mod tests {
         assert!(detail.contains("device sign-in"), "{detail}");
     }
 
+    /// Attempts that all fail the same way, as the seconds before each.
+    fn waits(reattach: &mut Reattach, now: &mut Instant, attempts: usize) -> Vec<u64> {
+        (0..attempts)
+            .map(|_| {
+                let wait = reattach.wait(*now).unwrap();
+                *now += wait;
+                reattach.opening();
+                assert!(reattach.wait(*now).is_none(), "one attempt at a time");
+                reattach.failed(io::ErrorKind::TimedOut, *now);
+                wait.as_secs()
+            })
+            .collect()
+    }
+
     #[test]
     fn a_lost_sign_in_is_tried_at_once_and_until_the_host_lets_go() {
-        assert_eq!(reattach_delay(0, Duration::ZERO), Some(Duration::ZERO));
-        let seconds: Vec<_> = (1..6)
-            .map(|attempt| reattach_delay(attempt, Duration::ZERO).unwrap().as_secs())
-            .collect();
-        assert_eq!(seconds, [1, 2, 4, 8, 8]);
-        assert!(reattach_delay(0, Duration::from_secs(599)).is_some());
-        assert_eq!(reattach_delay(0, Duration::from_secs(600)), None);
+        let lost = Instant::now();
+        let mut now = lost;
+        let mut reattach = Reattach::default();
+        reattach.shown(now);
+        reattach.lost(now);
+        assert_eq!(waits(&mut reattach, &mut now, 6), [0, 1, 3, 10, 30, 30]);
+        assert!(!reattach.expired(lost + Duration::from_secs(599)));
+        // Coming back to the front retries at once, within the same lease.
+        reattach.activated(now);
+        assert_eq!(reattach.wait(now), Some(Duration::ZERO));
+        assert!(reattach.expired(lost + Duration::from_secs(600)));
     }
 
     #[test]
     fn a_connection_that_drops_before_the_sign_in_shows_does_not_restart_the_wait() {
         let lost = Instant::now();
-        let mut reattach = Reattach::lost(lost);
-        let seconds: Vec<_> = (0..5)
-            .map(|_| reattach.next(lost).unwrap().as_secs())
-            .collect();
-        assert_eq!(seconds, [0, 1, 2, 4, 8]);
-        reattach.retry_now();
-        assert_eq!(reattach.next(lost), Some(Duration::ZERO));
-        // Coming back to the front does not extend the host's lease.
-        assert_eq!(reattach.next(lost + Duration::from_secs(600)), None);
+        let mut reattach = Reattach::default();
+        reattach.lost(lost);
+        for seconds in [0, 1, 3, 10] {
+            assert_eq!(reattach.wait(lost), Some(Duration::from_secs(seconds)));
+            // It connects, and closes before the host's first frame.
+            reattach.opening();
+            reattach.lost(lost);
+        }
+        assert!(reattach.expired(lost + Duration::from_secs(600)));
+    }
+
+    #[test]
+    fn a_sign_in_that_shows_and_drops_at_once_still_backs_off() {
+        let mut now = Instant::now();
+        let mut reattach = Reattach::default();
+        for seconds in [0, 1, 3] {
+            reattach.lost(now);
+            assert_eq!(reattach.wait(now), Some(Duration::from_secs(seconds)));
+            reattach.opening();
+            now += Duration::from_secs(1);
+            reattach.shown(now);
+        }
+        // Each time it showed, the host started a new lease.
+        reattach.lost(now);
+        assert!(!reattach.expired(now + Duration::from_secs(599)));
+    }
+
+    #[test]
+    fn an_answer_from_the_host_ends_the_wait() {
+        let now = Instant::now();
+        for (kind, refused) in [
+            (io::ErrorKind::PermissionDenied, true),
+            (io::ErrorKind::Unsupported, false),
+        ] {
+            let mut reattach = Reattach::default();
+            reattach.lost(now);
+            reattach.opening();
+            reattach.failed(kind, now);
+            assert_eq!(reattach.wait(now), None);
+            assert_eq!(reattach.refused(), refused);
+        }
     }
 
     #[test]

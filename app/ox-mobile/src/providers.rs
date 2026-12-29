@@ -11,7 +11,7 @@ use crate::provider_setup::ProviderPreset;
 use crate::{
     arcade::{self, Palette, Tone},
     keyboard_on_tap,
-    mobile::keyboard,
+    mobile::keyboard_for,
     provider_setup::{
         self, InputTypes, ModelInputTypes, ModelView, NewProvider, ProviderView, StaticModelDraft,
         WIRE_CHOICES,
@@ -28,6 +28,7 @@ use gpui_component::{
     input::{Input, InputState},
     switch::Switch,
 };
+use gpui_mobile::KeyboardType;
 use ox_desk_core::{
     reasoning_levels::REASONING_LEVELS,
     settings_protocol::{
@@ -161,19 +162,19 @@ impl Providers {
         let context_window =
             cx.new(|cx| InputState::new(window, cx).placeholder("Optional, e.g. 131072"));
         let subscriptions = [
-            &id,
-            &name,
-            &base_url,
-            &env_key,
-            &models_url,
-            &model_id,
-            &model_name,
-            &context_window,
+            (&id, KeyboardType::Default),
+            (&name, KeyboardType::Default),
+            (&base_url, KeyboardType::URL),
+            (&env_key, KeyboardType::Default),
+            (&models_url, KeyboardType::URL),
+            (&model_id, KeyboardType::Default),
+            (&model_name, KeyboardType::Default),
+            (&context_window, KeyboardType::NumberPad),
         ]
         .into_iter()
-        .map(|field| {
-            cx.subscribe_in(field, window, |_, _, event, window, cx| {
-                keyboard(event, window, cx);
+        .map(|(field, kind)| {
+            cx.subscribe_in(field, window, move |_, _, event, window, cx| {
+                keyboard_for(kind, event, window, cx);
                 cx.notify();
             })
         })
@@ -441,14 +442,16 @@ impl Providers {
             ModelTarget::Existing(model) => model.reasoning_mandatory.editable(),
             ModelTarget::New(_) => None,
         };
-        let subscriptions = [&name, &context]
+        let subscriptions = [&name]
             .into_iter()
             .chain(id_input)
             .chain(alias.as_ref())
             .chain(reasoning.as_ref())
-            .map(|input| {
-                cx.subscribe_in(input, window, |_, _, event, window, cx| {
-                    keyboard(event, window, cx);
+            .map(|input| (input, KeyboardType::Default))
+            .chain([(&context, KeyboardType::NumberPad)])
+            .map(|(input, kind)| {
+                cx.subscribe_in(input, window, move |_, _, event, window, cx| {
+                    keyboard_for(kind, event, window, cx);
                     cx.notify();
                 })
             })
@@ -472,21 +475,29 @@ impl Providers {
         cx.notify();
     }
 
-    /// Close the form or catalog that covers the provider list. Returns whether
-    /// there was one, so Back leaves the screen only from the list itself.
-    pub(crate) fn step_back(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        // An edit already on its way to the host still owns its form.
-        let covered = self.catalog.take().is_some()
+    /// Whether a form or catalog covers the provider list, so Back closes that
+    /// first. An edit already on its way to the host still owns its form.
+    pub(crate) fn has_form(&self) -> bool {
+        self.catalog.is_some()
             || (!self.busy
-                && (self.model_editor.take().is_some()
-                    || self.provider_editor.take().is_some()
-                    || self.legacy_editor.take().is_some()));
-        if covered {
-            self.message = None;
-            window.blur(cx);
-            cx.notify();
+                && (self.model_editor.is_some()
+                    || self.provider_editor.is_some()
+                    || self.legacy_editor.is_some()))
+    }
+
+    /// Close the nearest form or catalog that covers the provider list.
+    pub(crate) fn close_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.has_form() {
+            return;
         }
-        covered
+        // The catalog lies over an open form, so it goes first and alone.
+        let _closed = self.catalog.take().is_some()
+            || self.model_editor.take().is_some()
+            || self.provider_editor.take().is_some()
+            || self.legacy_editor.take().is_some();
+        self.message = None;
+        window.blur(cx);
+        cx.notify();
     }
 
     /// Open the form for a model the provider reported: the entry the host
@@ -1799,7 +1810,12 @@ fn field(
     let palette = Palette::get(cx);
     column()
         .child(div().text_sm().text_color(rgb(palette.muted)).child(label))
-        .child(keyboard_on_tap(Input::new(input).disabled(busy), focus))
+        .child(keyboard_on_tap(
+            Input::new(input)
+                .min_h(px(arcade::TOUCH_TARGET))
+                .disabled(busy),
+            focus,
+        ))
 }
 
 fn hint(text: impl Into<SharedString>, cx: &Context<Providers>) -> gpui::Div {
