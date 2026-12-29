@@ -21,6 +21,9 @@ impl Mobile {
         if self.tool_page == next {
             return;
         }
+        if next.is_some() {
+            self.hold_place();
+        }
         if let Some(t) = self.owner().and_then(|id| self.store()?.transcript(id)) {
             for key in self.tool_page.iter().chain(next.iter()) {
                 if let Some(i) = t.row_index(key) {
@@ -52,55 +55,67 @@ impl Mobile {
         let mut failed = 0;
         let mut running = 0;
         for entry in keys.iter().filter_map(|k| transcript.entry(k)) {
-            let status = match &entry.item {
+            let (status, exit_code) = match &entry.item {
                 Item::CommandExecution {
-                    exit_code: Some(code),
-                    ..
-                } if *code != 0 => "failed",
-                Item::CommandExecution { status, .. }
-                | Item::FileChange { status, .. }
+                    status, exit_code, ..
+                } => (status, *exit_code),
+                Item::FileChange { status, .. }
                 | Item::AgentOperation { status, .. }
                 | Item::McpToolCall { status, .. }
                 | Item::ToolCall { status, .. }
-                | Item::Unknown { status, .. } => status,
+                | Item::Unknown { status, .. } => (status, None),
                 _ => continue,
             };
-            if matches!(status, "failed" | "error" | "declined" | "denied") {
-                failed += 1;
-            } else if patch_pending(status) {
-                running += 1;
+            match conversation_view::activity_status(status, exit_code).1 {
+                Tone::Error | Tone::Warning => failed += 1,
+                Tone::Accent => running += 1,
+                _ => {}
             }
         }
-        let mut label = format!("{} tool calls", keys.len());
-        if failed > 0 {
-            label.push_str(&format!(" · {failed} failed"));
-        }
-        if running > 0 {
-            label.push_str(&format!(" · {running} running"));
-        }
+        let calls = format!("{} tool calls", keys.len());
+        let failures = (failed > 0).then(|| format!(" · {failed} failed"));
+        let active = (running > 0).then(|| format!(" · {running} running"));
+        let spoken = [Some(&calls), failures.as_ref(), active.as_ref()]
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
+            .collect::<String>();
         let action = if start.is_some() {
             "Collapse"
         } else {
             "Expand"
         };
         let mut group = column().gap_0().child(
-            button(
-                ("tool-group", index),
-                format!("{} {label}", if start.is_some() { "▾" } else { "▸" }),
-            )
-            .ghost()
-            .justify_start()
-            .max_w_full()
-            .text_color(rgb(if failed > 0 {
-                palette.error
-            } else {
-                palette.muted
-            }))
-            .accessibility_label(format!("{action} {label}"))
-            .on_click(window.listener_for(entity, move |app, _, _, cx| {
-                app.set_tool_page(next.clone());
-                cx.notify();
-            })),
+            Button::new(("tool-group", index))
+                .h(px(arcade::TOUCH_TARGET))
+                .min_h(px(arcade::TOUCH_TARGET))
+                .flex_shrink_0()
+                .ghost()
+                .justify_start()
+                .w_full()
+                // Only the failure is red, so a mostly green group stays calm.
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .min_w_0()
+                        .text_color(rgb(palette.muted))
+                        .child(
+                            div()
+                                .mr(px(8.))
+                                .child(arcade::disclosure(palette.muted, start.is_some())),
+                        )
+                        .child(calls)
+                        .children(
+                            failures.map(|text| div().text_color(rgb(palette.error)).child(text)),
+                        )
+                        .children(active),
+                )
+                .accessibility_label(format!("{action} {spoken}"))
+                .on_click(window.listener_for(entity, move |app, _, _, cx| {
+                    app.set_tool_page(next.clone());
+                    cx.notify();
+                })),
         );
         if let Some(start) = start {
             let end = (start + PAGE).min(keys.len());

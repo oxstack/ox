@@ -6038,6 +6038,7 @@ dependencies = [
  "flume",
  "futures-channel",
  "getrandom 0.3.4",
+ "gpui-base",
  "gpui-component",
  "gpui-kit-assets",
  "gpui-mobile",
