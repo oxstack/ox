@@ -80,8 +80,8 @@ and always pair color with visible text.
   Each takes 160 ms and is over at once under Reduce Motion.
 - **Back:** The header button, the iOS edge swipe and Android's system Back all call
   `Mobile::go_back`. It closes the nearest layer first (`back.rs`): the pocket game, an
-  open sheet, Home's **More**, project settings, a terminal's menu, bar or key panel, then
-  the screen. Back on the game does
+  open sheet, Home's **More**, project settings, a terminal's menu, fix actions, bar or key panel,
+  then the screen. Back on the game does
   what its **Close** does and keeps an unfinished run with a score. On Android an open
   keyboard closes before any of them. At the root, Android's Back leaves the app.
   Give a new sheet its own layer there. Activity opened from a conversation's
@@ -110,6 +110,9 @@ and always pair color with visible text.
 - The compose line is the platform's own text field with correction, on iPhone
   the UIKit composer below the GPUI view. Direct typing turns correction and
   smart punctuation off. Keep the switch between them one tap away.
+- A spelling fix has its own fixed place between the scrolling keys and the
+  pinned ones. It is empty when there is no fix, so a fix never moves a key.
+  Show one fix, at the full height of a key cap.
 - While the user types in a small space, give it to the rows around the prompt.
 
 ## Session hierarchy

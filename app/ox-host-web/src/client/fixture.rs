@@ -272,7 +272,7 @@ fn native_desktop() {
             serde_json::from_str::<Control>(&selection).unwrap(),
             Control::Selected { version: 3, capability, features }
                 if capability == "zstd-binary-viewport-rich-delta"
-                    && features == ["scroll-to-bottom"]
+                    && features == ["scroll-to-bottom", "replace-text"]
         ));
         let Message::Text(running) = frame(&mut socket).await else {
             panic!("expected terminal startup");

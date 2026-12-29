@@ -88,7 +88,10 @@ MOBILE = {
 FAILURES = {"failure", "timed_out", "action_required", "startup_failure"}
 # continue-on-error outside the nightly run: fast.yml's latest protocol job and
 # ci.yml's latest stock clients report an upstream release and never block a merge.
-OPTIONAL = {"Stock clients (latest)", "Fast lane / Stock-client protocol (latest)"}
+CORRECTIONS = {f"Corrections in agent prompts ({client}, {track})"
+               for client in ("claude", "codex", "opencode") for track in ("baseline", "latest")}
+OPTIONAL = {"Stock clients (latest)", "Fast lane / Stock-client protocol (latest)"} | {
+    name for name in CORRECTIONS if name.endswith(", latest)")}
 # macOS Intel reports on a pull request and a merge candidate without deciding them.
 ADVISORY = OPTIONAL | {"Native process and host tests (macos-26-intel)"}
 
@@ -109,6 +112,9 @@ def scoped_jobs(scope):
                      for runner in runners for task in ("package", "clean-account")}
     if scope["mobile"]:
         selected |= MOBILE
+    # Runs from before this lane existed do not name it.
+    if scope.get("corrections"):
+        selected |= CORRECTIONS
     return selected | {f"Desktop application tests ({runner})" for runner in scope["focused"]}
 
 
@@ -276,7 +282,7 @@ def summarize(samples, events):
         verdicts[verdict] += 1
         if scope:
             plan = ("docs" if scope["docs_only"] else "full" if scope["full"] else " + ".join(
-                ["base"] + [key for key in ("packages", "native", "mobile") if scope[key]]
+                ["base"] + [key for key in ("packages", "native", "mobile", "corrections") if scope.get(key)]
                 + (["focused"] if scope["focused"] else [])))
             workflow_classes[plan] += 1
             if saved is not None:

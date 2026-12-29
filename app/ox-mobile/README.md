@@ -1047,8 +1047,8 @@ Tap **Host terminal** to start the host’s configured shell or resume a
 running terminal. **Project terminal** opens it in the project. The list of
 running terminals names each by its title, kind and directory. The terminal
 fills the screen; the header shows the connection state, the directory and a
-**⋯** menu with the actions below. **Back** closes an open menu, Find or key
-panel, then detaches. **Close terminal** ends the process.
+**⋯** menu with the actions below. **Back** closes an open menu, the actions
+of a spelling fix, Find or the key panel, then detaches. **Close terminal** ends the process.
 
 Tap the screen to open the keyboard. Scrolling back leaves it open, and
 **Live** returns to the prompt. When a program reads the mouse, the tap is also
@@ -1069,8 +1069,25 @@ pastes the draft and presses Enter; **Insert draft** in the menu pastes it
 without Enter. Return and, on iPhone, Backspace in an empty compose line go to
 the program, and the key row always does. Direct typing is the default, because
 agent menus, slash commands and @-files answer each key as it arrives. OX
-remembers the last choice for agent sessions and for shells separately. On
+remembers the last choice for agent sessions and for shells separately. A
+swiped or dictated word goes to Claude Code and Codex as one paste, so Return
+right after it submits the prompt. Shells, OpenCode and Antigravity get its
+letters as keys. On
 Android the compose line corrects the word being typed and adds no capitals.
+
+**Settings → Workspace → Terminal → Spelling in agent terminals** is **Off** by
+default. **Suggest** adds a place for one fix to the key row while you type
+straight into Claude Code, Codex or OpenCode. When you finish a word that the
+phone's own spell checker would change, the fix waits there until you finish the
+next word. Tap it to change the word, and tap **undo** to put yours back. Touch
+and hold it for **Ignore this word** and **Turn off**. OX offers no fix for a
+command, a file, a word with a digit, symbol or later capital, or a word that is
+also elsewhere on the screen. Nor does it offer one before your first Return in
+a terminal you just opened, because the prompt may already hold text. The host
+checks that the word is still at the cursor before it changes it. If not,
+**Prompt changed, nothing sent.** appears. Words are checked on the phone. The
+place is hidden in shells, in Antigravity, while the compose line is open, and on
+hosts that cannot replace a word.
 
 A connected keyboard’s arrows, Escape, Tab, page keys and Control keys work in
 the terminal, on iPhone also while the on-screen keyboard is hidden.

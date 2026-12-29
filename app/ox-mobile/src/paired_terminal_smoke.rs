@@ -13,6 +13,9 @@ pub(crate) struct Config {
     port: u16,
     code: String,
     pub(crate) preview: Option<crate::mobile::preview_smoke::Fixture>,
+    /// Open this agent session instead of a shell, with fixes for misspelled
+    /// words on, and type what the runner writes to `terminal-smoke-type`.
+    session: Option<(ox_desk_core::host_protocol::Scope, String)>,
 }
 
 impl Config {
@@ -86,6 +89,8 @@ pub(crate) fn report(message: &str) {
 pub(crate) struct Smoke {
     terminal: Option<Entity<Terminal>>,
     stage: u8,
+    /// The fix last reported to the runner.
+    fix: Option<serde_json::Value>,
     /// The software keyboard's inset, as `Mobile` follows it.
     #[cfg(target_os = "android")]
     keyboard_px: i32,
@@ -96,7 +101,14 @@ pub(crate) struct Smoke {
 }
 
 impl Smoke {
-    pub(crate) fn new(config: Config, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(mut config: Config, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let session = config.session.take();
+        let input = if session.is_some() {
+            crate::preferences::save_terminal_spelling(true).expect("save the spelling choice");
+            Self::typing(window, cx)
+        } else {
+            Self::input(window, cx)
+        };
         let executor = cx.background_executor().clone();
         // Lay the terminal out against the status bar, navigation bar and
         // keyboard as the app's terminal screen does, so the screenshots show
@@ -108,6 +120,7 @@ impl Smoke {
         Self {
             terminal: None,
             stage: 0,
+            fix: None,
             #[cfg(target_os = "android")]
             keyboard_px,
             #[cfg(target_os = "android")]
@@ -128,8 +141,12 @@ impl Smoke {
                 let result = executor.spawn(async move { config.pair() }).await;
                 let _ = this.update_in(cx, |smoke, window, cx| match result {
                     Ok(client) => {
-                        let terminal =
-                            cx.new(|cx| Terminal::new_host(client, "CI host".into(), window, cx));
+                        let terminal = cx.new(|cx| match session {
+                            Some((scope, thread)) => {
+                                Terminal::new_session(client, scope, thread, None, window, cx)
+                            }
+                            None => Terminal::new_host(client, "CI host".into(), window, cx),
+                        });
                         cx.observe(&terminal, |_, _, cx| cx.notify()).detach();
                         smoke.terminal = Some(terminal);
                         cx.notify();
@@ -137,7 +154,7 @@ impl Smoke {
                     Err(error) => report(&format!("failed pairing: {error}")),
                 });
             }),
-            _input: Self::input(window, cx),
+            _input: input,
         }
     }
 
@@ -163,6 +180,41 @@ impl Smoke {
                 }
             }
         })
+    }
+
+    /// Type each text the runner leaves, one letter at a time.
+    fn typing(window: &mut Window, cx: &mut Context<Self>) -> Task<()> {
+        let executor = cx.background_executor().clone();
+        cx.spawn_in(window, async move |_, _| {
+            gpui_mobile::show_keyboard();
+            let path = crate::storage::path("terminal-smoke-type").expect("private smoke path");
+            loop {
+                executor.timer(std::time::Duration::from_millis(100)).await;
+                let Ok(text) = std::fs::read_to_string(&path) else {
+                    continue;
+                };
+                std::fs::remove_file(&path).expect("take the typed text");
+                for character in text.chars() {
+                    if let Err(error) = type_text(&character.to_string()) {
+                        report(&format!("failed to type: {error}"));
+                        return;
+                    }
+                    executor.timer(std::time::Duration::from_millis(30)).await;
+                }
+            }
+        })
+    }
+
+    /// Tell the runner what the chip offers and where it is.
+    fn report_fix(&mut self, window: &Window, cx: &gpui::App) {
+        let Some(terminal) = &self.terminal else {
+            return;
+        };
+        let fix = terminal.read(cx).smoke_fix(window.scale_factor());
+        if self.fix.as_ref() != Some(&fix) {
+            report(&format!("fix {fix}"));
+            self.fix = Some(fix);
+        }
     }
 
     /// Photograph the compose line. The program keeps the focus, so the last
@@ -255,6 +307,7 @@ impl Render for Smoke {
         if let Some(message) = self.checkpoint(cx) {
             window.on_next_frame(move |_, _| report(&message));
         }
+        self.report_fix(window, cx);
         #[cfg(target_os = "ios")]
         self.show_composer(cx);
         #[cfg(target_os = "android")]
@@ -313,6 +366,40 @@ fn submit_input(index: usize) -> Result<(), String> {
             jni_str!("commit"),
             jni_sig!("(Landroid/app/Activity;Z)V"),
             &[JValue::Object(&activity), JValue::Bool(index == 0)],
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(())
+    })
+}
+
+#[cfg(target_os = "ios")]
+fn type_text(text: &str) -> Result<(), String> {
+    use core_foundation::{base::TCFType as _, string::CFString};
+    use gpui_mobile::ios::ffi::{gpui_ios_get_window, gpui_ios_handle_text_input};
+
+    let window = gpui_ios_get_window();
+    if window.is_null() {
+        return Err("paired terminal window is unavailable".into());
+    }
+    let text = CFString::new(text);
+    gpui_ios_handle_text_input(window, text.as_concrete_TypeRef().cast_mut().cast());
+    Ok(())
+}
+
+#[cfg(target_os = "android")]
+fn type_text(text: &str) -> Result<(), String> {
+    use gpui_mobile::android::jni::{activity, find_app_class, with_env};
+    use jni::{jni_sig, jni_str, objects::JValue};
+
+    with_env(|env| {
+        let activity = activity(env)?;
+        let class = find_app_class(env, "dev.ox.mobile.PairedTerminalInput")?;
+        let text = env.new_string(text).map_err(|error| error.to_string())?;
+        env.call_static_method(
+            &class,
+            jni_str!("type"),
+            jni_sig!("(Landroid/app/Activity;Ljava/lang/String;)V"),
+            &[JValue::Object(&activity), JValue::Object(&text)],
         )
         .map_err(|error| error.to_string())?;
         Ok(())

@@ -15,6 +15,7 @@ pub(super) const OPT_SCROLLBACK_MAX_BYTES: c_int = 28;
 pub(super) const DATA_MODE: c_int = 37;
 pub(super) const MODE_CURSOR_KEYS: u16 = 1;
 pub(super) const MODE_BRACKETED_PASTE: u16 = 2004;
+pub(super) const MODE_SYNCHRONIZED_OUTPUT: u16 = 2026;
 
 pub(super) const SCROLL_BOTTOM: c_int = 1;
 pub(super) const SCROLL_DELTA: c_int = 2;
