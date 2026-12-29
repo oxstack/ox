@@ -12,6 +12,12 @@ import os
 import subprocess
 
 INTEL = ("(macos-x86_64)", "(macos-26-intel)")
+# The lanes with an Intel leg, and how the names of their jobs begin.
+INTEL_LANES = {
+    "release": "Release binaries (",
+    "native": "Native process and host tests (",
+    "desktop-release": "Build matching desktop packages / ",
+}
 
 
 def selected_lanes(scope):
@@ -27,10 +33,15 @@ def selected_lanes(scope):
     return lanes
 
 
-def only_intel_lost(jobs):
-    """True when an Intel job was cancelled and every other finished job passed."""
+def only_intel_lost(lane, jobs):
+    """True when the lane lost an Intel job and its other jobs passed.
+
+    The other lanes answer for themselves: a job of theirs may fail and be advisory.
+    """
     lost = False
     for job in jobs:
+        if not job["name"].startswith(INTEL_LANES[lane]):
+            continue
         if job["status"] != "completed" or job["conclusion"] in ("success", "skipped"):
             continue
         if not job["name"].endswith(INTEL):
@@ -47,7 +58,7 @@ def refused(needs, jobs):
         print(f"{name}: {need['result']} (expected {expected})")
         if need["result"] == expected:
             continue
-        if name in selected and need["result"] == "cancelled" and only_intel_lost(jobs()):
+        if name in selected and name in INTEL_LANES and need["result"] == "cancelled" and only_intel_lost(name, jobs()):
             print(f"::warning::{name}: a macOS Intel runner was lost. It does not decide a merge.")
             continue
         return name

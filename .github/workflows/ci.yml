@@ -1068,7 +1068,15 @@ jobs:
   release-assets:
     name: Check the release asset list
     needs: [version, release, desktop-release]
-    if: needs.version.outputs.full == 'true'
+    # A lost macOS Intel runner cancels its lane. On a pull request and a merge
+    # candidate this still checks every other file; the merge check decides
+    # whether Intel was all that was lost.
+    if: >-
+      !cancelled() && needs.version.outputs.full == 'true' &&
+      ((needs.release.result == 'success' && needs.desktop-release.result == 'success') ||
+      (contains(fromJSON('["pull_request","merge_group"]'), github.event_name) &&
+      contains(fromJSON('["success","cancelled"]'), needs.release.result) &&
+      contains(fromJSON('["success","cancelled"]'), needs.desktop-release.result)))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

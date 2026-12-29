@@ -1,6 +1,7 @@
 import unittest
+from pathlib import Path
 
-from merge_check import refused
+from merge_check import INTEL_LANES, refused
 
 SCOPE = {"docs_only": "false", "native": "true", "packages": "true", "mobile": "false", "full": "false", "focused": "[]"}
 
@@ -37,11 +38,39 @@ class MergeCheck(unittest.TestCase):
         self.assertIsNone(self.verdict({"release": "cancelled"}, PASSED, LOST, package, CHECK))
 
     def test_another_platform_still_decides(self):
-        for name in ("Release binaries (macos-aarch64)", "Release binaries (linux-x86_64)",
-                     "Build matching desktop packages / package (macos-26)",
-                     "Build matching desktop packages / Build macOS Intel on Apple silicon"):
-            for conclusion in ("failure", "cancelled", "timed_out"):
-                self.assertEqual(self.verdict({"release": "cancelled"}, LOST, job(name, conclusion)), "release")
+        package = "Build matching desktop packages / "
+        for lane, lost, names in (
+            ("release", LOST, ("Release binaries (macos-aarch64)", "Release binaries (linux-x86_64)")),
+            ("desktop-release", job(package + "package (macos-26-intel)", "cancelled"),
+             (package + "package (macos-26)", package + "Build macOS Intel on Apple silicon",
+              package + "clean-account (ubuntu-24.04)")),
+        ):
+            self.assertIsNone(self.verdict({lane: "cancelled"}, lost))
+            for name in names:
+                for conclusion in ("failure", "cancelled", "timed_out"):
+                    self.assertEqual(self.verdict({lane: "cancelled"}, lost, job(name, conclusion)), lane)
+
+    def test_an_advisory_failure_in_another_lane_does_not_veto(self):
+        latest = job("Stock clients (latest)", "failure")
+        self.assertIsNone(self.verdict({"release": "cancelled"}, PASSED, LOST, latest, CHECK))
+        # The lane says whether it was advisory.
+        self.assertEqual(self.verdict({"release": "cancelled", "verify": "failure"}, LOST, latest), "verify")
+
+    def test_a_lane_without_an_intel_leg_may_not_be_cancelled(self):
+        self.assertEqual(self.verdict({"verify": "cancelled"}, LOST), "verify")
+
+    def test_a_full_run_still_needs_its_asset_list(self):
+        scope = {**SCOPE, "full": "true"}
+        for assets, blocked in (("success", None), ("skipped", "release-assets"), ("failure", "release-assets")):
+            full = needs(**{"release": "cancelled", "release-assets": assets})
+            full["version"]["outputs"] = scope
+            self.assertEqual(refused(full, lambda: [LOST]), blocked)
+
+    def test_the_lanes_begin_as_the_workflow_names_them(self):
+        workflow = Path(__file__).parents[2].joinpath(".github/workflows/ci.yml").read_text()
+        for lane, prefix in INTEL_LANES.items():
+            name = workflow.split(f"\n  {lane}:\n", 1)[1].split("name: ", 1)[1].split("\n", 1)[0]
+            self.assertTrue(name.startswith(prefix.removesuffix(" / ")), (lane, name))
 
     def test_a_failed_lane_is_refused_whatever_intel_did(self):
         self.assertEqual(self.verdict({"release": "failure"}, LOST), "release")
