@@ -555,6 +555,17 @@ impl Inventory {
             .map(|p| p.waiting.len() + usize::from(p.draft_waiting))
             .sum()
     }
+    pub fn running(&self) -> usize {
+        self.projects
+            .values()
+            .map(|project| {
+                let live = |(id, row): &(&String, &CatalogRow)| {
+                    row.running && !project.archived.contains(*id)
+                };
+                project.titles.iter().filter(live).count()
+            })
+            .sum()
+    }
     pub fn online(&self) -> bool {
         self.online
     }
@@ -755,6 +766,20 @@ pub(super) struct PageCache {
 }
 
 impl super::Workspace {
+    /// What the threads of every host are doing. A host that is offline adds nothing: its last
+    /// answer may no longer be true.
+    pub(crate) fn scene_fleet(&self, cx: &App) -> ox_desk_core::home_scene::Fleet {
+        let mut fleet = ox_desk_core::home_scene::Fleet::default();
+        for entry in self.inventory.values() {
+            let entry = entry.read(cx);
+            if entry.online() {
+                fleet.live += entry.running();
+                fleet.waiting += entry.waiting();
+            }
+        }
+        fleet
+    }
+
     pub(super) fn ensure_library(&mut self, query: Option<&Query>, cx: &mut Context<Self>) {
         if query.is_none_or(Query::scoped)
             && self.local.is_some()

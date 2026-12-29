@@ -226,11 +226,13 @@ async fn answered(done: Option<watch::Receiver<()>>) {
     }
 }
 
-/// A short lifetime keeps a queued alert from outliving the approval it points
-/// at. The relay client may enforce a shorter bound; this is the cap.
-const NATIVE_TTL: Duration = Duration::from_secs(120);
-/// A finished or failed session stays worth knowing about for longer.
-const NATIVE_SESSION_TTL: Duration = Duration::from_secs(600);
+/// How long an alert may wait for a phone without a network. An approval is
+/// blocking work, so it waits as long as the push worker allows; a tap on one
+/// that was answered meanwhile is resolved by the signed lookup. The worker
+/// refuses anything more than ten minutes ahead of its own clock, so this
+/// leaves a minute for a host clock that runs fast. The relay client may
+/// enforce a shorter bound; this is the cap.
+const NATIVE_TTL: Duration = Duration::from_secs(9 * 60);
 /// Bounded per-connection native queue. A full queue drops the alert.
 const NATIVE_QUEUE: usize = 32;
 
@@ -518,12 +520,7 @@ async fn native_notifications<F>(
             {
                 continue;
             }
-            let ttl = if ask.done.is_some() {
-                NATIVE_TTL
-            } else {
-                NATIVE_SESSION_TTL
-            };
-            let Some(expires_at) = native_expiry(ttl, relay.lifetime()) else {
+            let Some(expires_at) = native_expiry(NATIVE_TTL, relay.lifetime()) else {
                 continue;
             };
             let mut alert = match session_kind {
@@ -579,6 +576,7 @@ async fn native_notifications<F>(
             if let Some(thread) = &ask.session
                 && let Some(reference) = session_alert::reference_suffix(&ask.reference)
             {
+                let now = epoch_ms();
                 service.session_alerts.lock().unwrap().remember(
                     target.device.clone(),
                     reference.to_owned(),
@@ -588,9 +586,10 @@ async fn native_notifications<F>(
                             thread: thread.clone(),
                         },
                         installation: target.installation_id.clone(),
-                        expires_at,
+                        lookup_until: now
+                            .saturating_add(session_alert::LOOKUP_TTL.as_millis() as i64),
                     },
-                    epoch_ms(),
+                    now,
                 );
             }
             let mut attempt = 0;

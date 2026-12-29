@@ -143,7 +143,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.inference_reply("gpt-5.1-codex", "native fixture reply")
             elif b"vendor fixture reply" in body:
                 self.inference_reply("gpt-5.1-codex", "native worker completed")
-            elif any(item.get("type") == "function_call_output" and item.get("call_id") == "call_worker_fixture"
+            elif any(item.get("type") in ("function_call_output", "custom_tool_call_output") and item.get("call_id") == "call_worker_fixture"
                      for item in json.loads(body).get("input", [])):
                 self.inference_reply("gpt-5.1-codex", "worker call failed")
             else:

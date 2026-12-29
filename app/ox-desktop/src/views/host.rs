@@ -193,8 +193,10 @@ pub struct Host {
     model_picker: Option<(Entity<ModelPicker>, Subscription)>,
     /// Lazy Pocket Cabinet overlay (zero entities and zero timers when closed).
     cabinet: Option<(Entity<activity::cabinet::PocketCabinet>, Subscription)>,
-    /// Paused Pocket Cabinet game (< 256 bytes, zero timers) stashed to review an approval.
-    stashed_cabinet: Option<ox_desk_core::pocket_arcade::PocketGame>,
+    /// Where the keyboard was before the cabinet took it.
+    before_cabinet: Option<FocusHandle>,
+    /// The unfinished run of a closed Pocket Cabinet (< 256 bytes, zero timers).
+    stashed_cabinet: Option<ox_desk_core::pocket_arcade::Stash>,
     cabinet_seed: u32,
     marquee_egg: activity::cabinet::MarqueeEasterEgg,
     marquee_shimmer_task: Option<Task<()>>,
@@ -371,6 +373,7 @@ impl Host {
             _palette_keys: Self::palette_keys(window, cx),
             model_picker: None,
             cabinet: None,
+            before_cabinet: None,
             stashed_cabinet: None,
             cabinet_seed: 1,
             marquee_egg: activity::cabinet::MarqueeEasterEgg::default(),
@@ -1399,7 +1402,19 @@ impl Host {
             pane,
             window,
             |s, _, event: &super::workbench::OpenArcade, window, cx| {
-                s.open_cabinet(event.0, window, cx);
+                s.open_cabinet(Some(event.0), window, cx);
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            pane,
+            window,
+            |s, _, event: &super::workbench::PausedGame, window, cx| match event {
+                super::workbench::PausedGame::Resume => s.open_cabinet(None, window, cx),
+                super::workbench::PausedGame::Dismiss => {
+                    s.stashed_cabinet = None;
+                    cx.notify();
+                }
             },
         )
         .detach();
@@ -4216,6 +4231,8 @@ impl Host {
                         div()
                             .id("host-strip-marquee")
                             .cursor_pointer()
+                            // A press here is not the start of a window drag.
+                            .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
                             .on_click(cx.listener(|s, _, w, cx| s.click_marquee(w, cx)))
                             .child(activity::marquee(p, hot, true)),
                     )
@@ -4225,15 +4242,15 @@ impl Host {
                 })
                 .child(div().flex_1())
                 .when(show_tools, |bar| {
-                    bar.child(crate::kit::icon(
+                    bar.child(over_sky(p).child(crate::kit::icon(
                         p,
                         "hide-sidebar",
                         gpui_component::IconName::PanelLeftClose,
                         "Hide sidebar",
                         true,
                         cx.listener(|s, _, w, cx| s.toggle_sidebar(w, cx)),
-                    ))
-                    .child(self.palette_button(cx))
+                    )))
+                    .child(over_sky(p).child(self.palette_button(cx)))
                 })
                 .into_any_element(),
         )
@@ -4541,10 +4558,20 @@ impl Host {
             let status = self
                 .panes
                 .get(self.active)
-                .map(|pane| pane.read(cx).arcade_turn_status())
+                .map(|pane| pane.update(cx, |pane, _| pane.arcade_turn_status()))
                 .unwrap_or_default();
             cabinet.update(cx, |c, cx| c.sync_turn_status(status, cx));
         }
+        let paused_game = self
+            .stashed_cabinet
+            .filter(|stash| stash.remind && self.cabinet.is_none())
+            .map(|stash| (stash.game.kind(), stash.game.score()));
+        self.panes[self.active].update(cx, |pane, cx| {
+            if pane.paused_game != paused_game {
+                pane.paused_game = paused_game;
+                cx.notify();
+            }
+        });
         let sidebar_header = if let Some(leading) = sidebar_leading {
             // Continuous edge-to-edge Living Sky with native traffic lights (macOS) or
             // left-side Linux CSD buttons floating cleanly in the upper 40 px drag band.
@@ -4563,7 +4590,7 @@ impl Host {
                         .gap(px(SPACE_S))
                         .child(leading)
                         .child(div().flex_1())
-                        .children(hide_sidebar_button),
+                        .children(hide_sidebar_button.map(|hide| over_sky(p).child(hide))),
                 )
                 .child(
                     row()
@@ -4576,21 +4603,25 @@ impl Host {
                             div()
                                 .id("sidebar-marquee-chrome")
                                 .cursor_pointer()
+                                // A press here is not the start of a window drag.
+                                .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
                                 .on_click(cx.listener(|s, _, w, cx| s.click_marquee(w, cx)))
                                 .child(activity::marquee(p, marquee_hot, false)),
                         )
-                        .child(row().gap(px(SPACE_XS)).child(self.palette_button(cx)).when(
-                            compact,
-                            |bar| {
-                                bar.child(crate::kit::icon_button(
-                                    p,
-                                    "close-threads",
-                                    "×",
-                                    "Close threads",
-                                    cx.listener(|s, _, w, cx| s.close_drawer(w, cx)),
-                                ))
-                            },
-                        )),
+                        .child(
+                            over_sky(p)
+                                .gap(px(SPACE_XS))
+                                .child(self.palette_button(cx))
+                                .when(compact, |bar| {
+                                    bar.child(crate::kit::icon_button(
+                                        p,
+                                        "close-threads",
+                                        "×",
+                                        "Close threads",
+                                        cx.listener(|s, _, w, cx| s.close_drawer(w, cx)),
+                                    ))
+                                }),
+                        ),
                 )
                 .into_any_element()
         } else {
@@ -4617,12 +4648,14 @@ impl Host {
                     div()
                         .id("sidebar-marquee-plain")
                         .cursor_pointer()
+                        // A press here is not the start of a window drag.
+                        .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
                         .on_click(cx.listener(|s, _, w, cx| s.click_marquee(w, cx)))
                         .child(activity::marquee(p, marquee_hot, false)),
                 )
                 .child(div().flex_1())
                 .child(
-                    row()
+                    over_sky(p)
                         .gap(px(SPACE_XS))
                         .children(hide_sidebar_button)
                         .child(self.palette_button(cx))
@@ -4987,6 +5020,10 @@ impl Host {
                                     div()
                                         .id("compact-marquee")
                                         .cursor_pointer()
+                                        // A press here is not the start of a window drag.
+                                        .on_mouse_down(MouseButton::Left, |_, w, _| {
+                                            w.prevent_default()
+                                        })
                                         .on_click(cx.listener(|s, _, w, cx| s.click_marquee(w, cx)))
                                         .child(activity::marquee(p, marquee_hot, true)),
                                 )
@@ -5023,52 +5060,97 @@ impl Host {
     }
 }
 
+/// A solid backing for controls drawn over the header's sky, so clouds and hills stay behind.
+fn over_sky(p: Palette) -> Div {
+    row()
+        .flex_shrink_0()
+        .rounded(px(crate::kit::CONTROL_RADIUS))
+        .bg(rgb(p.nav))
+}
+
 impl Host {
+    /// Open the cabinet on `kind`, or on whatever run was left when no game is asked for.
     fn open_cabinet(
         &mut self,
-        kind: ox_desk_core::pocket_arcade::CartridgeGame,
+        kind: Option<ox_desk_core::pocket_arcade::CartridgeGame>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.cabinet.is_some() {
-            self.cabinet = None;
-            cx.notify();
+        if self.leave_cabinet(window, cx) {
             return;
         }
         let status = self
             .panes
             .get(self.active)
-            .map(|pane| pane.read(cx).arcade_turn_status())
+            .map(|pane| {
+                pane.update(cx, |pane, _| {
+                    pane.arcade_watch = Default::default();
+                    pane.arcade_turn_status()
+                })
+            })
             .unwrap_or_default();
-        let game = if let Some(mut saved) = self.stashed_cabinet.take() {
-            saved.resume();
-            saved
-        } else {
-            self.cabinet_seed = self.cabinet_seed.wrapping_add(1);
-            ox_desk_core::pocket_arcade::PocketGame::new(kind, self.cabinet_seed)
-        };
+        let game = ox_desk_core::pocket_arcade::Stash::open(
+            &mut self.stashed_cabinet,
+            kind,
+            &mut self.cabinet_seed,
+        );
+        self.before_cabinet = window.focused(cx);
         let entity = cx.new(|cx| activity::cabinet::PocketCabinet::new(game, status, cx));
         let focus = entity.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
-        let sub = cx.subscribe(
+        let sub = cx.subscribe_in(
             &entity,
-            |s, _, event: &activity::cabinet::CabinetEvent, cx| match event {
-                activity::cabinet::CabinetEvent::Close => {
-                    s.cabinet = None;
-                    cx.notify();
-                }
-                activity::cabinet::CabinetEvent::StashForApproval(paused) => {
-                    s.stashed_cabinet = Some(*paused);
-                    s.cabinet = None;
-                    cx.notify();
-                }
+            window,
+            |s, _, left: &activity::cabinet::Left, window, cx| {
+                s.close_cabinet(left, window, cx);
             },
         );
         self.cabinet = Some((entity, sub));
         cx.notify();
     }
 
+    /// Close an open cabinet and keep its run. Returns whether one was open.
+    fn leave_cabinet(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some((cabinet, _)) = &self.cabinet else {
+            return false;
+        };
+        let left = cabinet.read(cx).left();
+        self.close_cabinet(&left, window, cx);
+        true
+    }
+
+    fn close_cabinet(
+        &mut self,
+        left: &activity::cabinet::Left,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        ox_desk_core::pocket_arcade::Stash::leave(
+            &mut self.stashed_cabinet,
+            left.game,
+            left.interrupted,
+        );
+        self.cabinet = None;
+        // Typing goes on where it was, or in the composer.
+        if let Some(previous) = self.before_cabinet.take() {
+            previous.focus(window, cx);
+        } else {
+            self.panes[self.active].update(cx, |pane, cx| {
+                pane.focus_editor_for = Some(
+                    pane.store
+                        .as_ref()
+                        .and_then(|store| store.selected())
+                        .map(str::to_owned),
+                );
+                cx.notify();
+            });
+        }
+        cx.notify();
+    }
+
     fn click_marquee(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Two quick clicks would also reach the title bar behind it, which zooms the window.
+        cx.stop_propagation();
         let unlocked = self.marquee_egg.tap(std::time::Instant::now());
         self.marquee_shimmer_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()
@@ -5083,11 +5165,7 @@ impl Host {
             });
         }));
         if unlocked {
-            self.open_cabinet(
-                ox_desk_core::pocket_arcade::CartridgeGame::Breakout,
-                window,
-                cx,
-            );
+            self.open_cabinet(None, window, cx);
         } else {
             cx.notify();
         }

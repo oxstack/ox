@@ -6,6 +6,8 @@ pub enum Command {
     Next,
     Previous,
     Composer,
+    /// Between the conversation's running terminal and its composer.
+    TerminalOrComposer,
     Find,
     Stop,
     Sidebar,
@@ -31,6 +33,11 @@ keys![
         "Open or close the command palette"
     ),
     (
+        "mod-shift-k",
+        Command::Palette,
+        "Open or close the command palette, also from the conversation’s terminal"
+    ),
+    (
         "mod-n",
         Command::New,
         "Start a thread in the open project hub or the current conversation’s project"
@@ -51,6 +58,11 @@ keys![
         "Find text in the current transcript"
     ),
     ("mod-l", Command::Composer, "Focus the current composer"),
+    (
+        "mod-shift-l",
+        Command::TerminalOrComposer,
+        "Switch between the conversation’s terminal and the composer"
+    ),
     (
         "mod-shift-x",
         Command::Stop,
@@ -121,7 +133,9 @@ pub fn reference() -> String {
         ));
     }
     page.push_str("\nIn the command palette, use ↑ and ↓ to select a result, Enter to open it, and Esc to return to your previous focus.\n");
-    page.push_str("\nIn the composer, type `@` and a filename, use ↑ and ↓ to select a match, and Tab to insert it. Paste images with Ctrl+V or Cmd+V. Enter sends the draft. Shift+Enter inserts a new line. Ctrl+Enter or Cmd+Enter also sends. In Settings → Appearance & input, choose Ctrl / Cmd + Enter if you prefer plain Enter to insert a new line.\n");
+    page.push_str("\nIn the composer, type `@` and a filename, or `/` and a command. Use ↑ and ↓ to select a match, Enter or Tab to insert it, and Esc to close the list. In an empty composer, ↑ brings back your earlier prompts in the conversation and ↓ returns to the empty draft. Paste images with Ctrl+V or Cmd+V. Enter sends the draft. Shift+Enter inserts a new line. Ctrl+Enter or Cmd+Enter also sends. In Settings → Appearance & input, choose Ctrl / Cmd + Enter if you prefer plain Enter to insert a new line.\n");
+    page.push_str("\nEsc closes what is open on top: a list or menu, the Find bar, a file preview, or the changes pane. With nothing open and the cursor in the composer, it stops the running turn and keeps your draft.\n");
+    page.push_str("\nWhile a program runs in the conversation’s terminal, that terminal gets Esc and, on Linux, Ctrl with a letter. Cmd+F or Ctrl+Shift+F searches the terminal.\n");
     page
 }
 #[cfg(test)]

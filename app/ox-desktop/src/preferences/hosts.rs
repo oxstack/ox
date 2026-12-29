@@ -620,7 +620,7 @@ impl Hosts {
                         cx.set_global(HostDirectory::new(s.hosts.clone()));
                         s.select(Some(host), cx);
                         let mut notes = vec![format!(
-                            "Paired with {}.",
+                            "PLAYER 2 HAS JOINED · Paired with {}.",
                             s.selected
                                 .as_ref()
                                 .map_or("host", |host| host.name.as_str())

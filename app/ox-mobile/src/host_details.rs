@@ -12,7 +12,7 @@ use crate::{
 };
 use gpui::{
     AppContext as _, Context, Entity, Focusable as _, IntoElement, ParentElement as _, Styled as _,
-    Subscription, Task, Window, div, prelude::FluentBuilder as _, rgb,
+    Subscription, Task, Window, div, prelude::FluentBuilder as _, px, rgb,
 };
 use gpui_component::{
     Disableable as _,
@@ -370,7 +370,9 @@ pub(crate) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
                     arcade::card(palette)
                         .child(arcade::eyebrow(palette, Tone::Accent, "HOST NAME", cx))
                         .child(keyboard_on_tap(
-                            Input::new(&app.details.name).disabled(busy),
+                            Input::new(&app.details.name)
+                                .min_h(px(arcade::TOUCH_TARGET))
+                                .disabled(busy),
                             name_focus,
                         ))
                         .child(
@@ -386,7 +388,9 @@ pub(crate) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement
                             cx,
                         ))
                         .child(keyboard_on_tap(
-                            Input::new(&app.details.labels).disabled(busy),
+                            Input::new(&app.details.labels)
+                                .min_h(px(arcade::TOUCH_TARGET))
+                                .disabled(busy),
                             labels_focus,
                         ))
                         .child(

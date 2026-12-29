@@ -22,6 +22,11 @@ pub(crate) fn resource_summary(resources: &HostResources) -> String {
     readings.join(" · ")
 }
 
+/// `1 worker running`, `3 workers running`: a count with the words it needs.
+pub(crate) fn counted(count: usize, one: &str, many: &str) -> String {
+    format!("{count} {}", if count == 1 { one } else { many })
+}
+
 /// The counts a host's fleet summary carries.
 pub(crate) use ox_desk_core::live_catalog::ActivityCounts;
 
@@ -76,8 +81,7 @@ impl ConnectionOverview {
     pub(crate) fn workers(&self) -> Option<String> {
         self.workers.map(|workers| match workers {
             0 => "No workers running".to_owned(),
-            1 => "1 worker running".to_owned(),
-            count => format!("{count} workers running"),
+            count => counted(count, "worker running", "workers running"),
         })
     }
 }

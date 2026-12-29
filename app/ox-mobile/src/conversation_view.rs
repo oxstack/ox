@@ -58,6 +58,7 @@ pub(crate) fn activity_status(status: &str, exit_code: Option<i32>) -> (String, 
         "completed" | "complete" | "success" | "succeeded" => ("DONE".into(), Tone::Success),
         "failed" | "error" => ("FAILED".into(), Tone::Error),
         "declined" | "denied" => ("DECLINED".into(), Tone::Warning),
+        "background" => ("IN BACKGROUND".into(), Tone::Muted),
         other => (other.to_uppercase(), Tone::Muted),
     }
 }
@@ -168,6 +169,7 @@ pub(crate) struct History {
 }
 
 /// `history` is the open thread's transcript, once the phone has one.
+/// `connected` includes a link that is just being opened or reopened.
 pub(crate) fn empty_stage(saved: bool, connected: bool, history: Option<History>) -> EmptyStage {
     match history {
         _ if !saved => EmptyStage::Ready,
@@ -265,6 +267,10 @@ mod tests {
         assert_eq!(activity_status("completed", Some(0)).1, Tone::Success);
         assert_eq!(activity_status("", None), (String::new(), Tone::Muted));
         assert_eq!(activity_status("cancelled", None).1, Tone::Muted);
+        assert_eq!(
+            activity_status("background", None),
+            ("IN BACKGROUND".into(), Tone::Muted)
+        );
     }
 
     fn part(text: Option<&str>, path: Option<&str>) -> Content {

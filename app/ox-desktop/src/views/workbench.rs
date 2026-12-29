@@ -6,10 +6,12 @@ use crate::platform::HostLink;
 use crate::platform::open_store;
 use crate::{activity, appearance::Palette, col, platform, row};
 use gpui::{prelude::FluentBuilder, *};
+use gpui_component::ActiveTheme as _;
 use ox_desk_core::actions::Action as DeskAction;
 use ox_desk_core::{
     inbox::Inbox,
     links::LinkEvent,
+    pocket_arcade::{TurnStatus, TurnView, TurnWatch},
     store::{Connection, Route, Store},
 };
 use std::{
@@ -435,9 +437,15 @@ pub struct Workbench {
     pub(super) dismissed_handoff_attempts: std::collections::HashSet<String>,
     /// Mention search error the user already dismissed; clears when a different error arrives.
     pub(super) dismissed_mention_error: Option<String>,
-    pub(super) mention_index: usize,
     pub(super) mention_task: Option<Task<()>>,
-    pub(super) file_hover: Option<(Option<String>, Vec<PathBuf>)>,
+    /// Files held over the conversation by a drag from another application.
+    pub(super) file_hover: Option<Vec<PathBuf>>,
+    /// Where the inline terminal is on screen. It takes its own drops.
+    pub(super) inline_terminal_bounds: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
+    pub(super) keys: super::composer_keys::ComposerKeys,
+    pub(super) pasted_images: super::composer_attachments::PastedImages,
+    /// The attachment shown larger above the composer.
+    pub(super) attachment_preview: Option<super::composer_attachments::OpenAttachment>,
     pub(super) image_work: HashMap<Option<String>, usize>,
     pub(super) pending_command: Option<(Option<String>, String)>,
     pub(super) connecting: bool,
@@ -459,11 +467,16 @@ pub struct Workbench {
         HashMap<ox_desk_core::runtime::RequestId, Vec<super::ask_sheet::AnswerField>>,
     pub(super) fire: Option<Entity<activity::Runner>>,
     pub(super) runner: Option<Entity<activity::Runner>>,
-    pub(super) mascot_frame: u8,
+    output_rate_expiry: Option<Task<()>>,
+    mascot: empty::Mascot,
     /// The selected thread's running turn at the last render, to notice it ending.
     last_turn: Option<(String, String)>,
     /// A just-ended turn's one-shot scene, kept until it has been seen once.
-    finale: Option<(String, activity::Scene)>,
+    /// The thread, the scene and the ended turn's seed.
+    finale: Option<(String, activity::Scene, u64)>,
+    pub(super) arcade_watch: TurnWatch,
+    /// A game the agent interrupted, and its score. `Host` keeps the run itself.
+    pub(super) paused_game: Option<(ox_desk_core::pocket_arcade::CartridgeGame, u16)>,
     finale_watch: Option<Subscription>,
     runner_play: Option<Subscription>,
     pub(super) transcript_views: HashMap<String, super::transcript::TranscriptView>,
@@ -490,6 +503,12 @@ impl EventEmitter<OpenOnPhone> for Workbench {}
 
 pub(super) struct OpenMemory;
 impl EventEmitter<OpenMemory> for Workbench {}
+
+pub(super) enum PausedGame {
+    Resume,
+    Dismiss,
+}
+impl EventEmitter<PausedGame> for Workbench {}
 
 pub(super) struct OpenArcade(pub ox_desk_core::pocket_arcade::CartridgeGame);
 impl EventEmitter<OpenArcade> for Workbench {}
@@ -679,9 +698,12 @@ impl Workbench {
             pending_local_command: None,
             inline_terminals: HashMap::new(),
             visible_inline_terminal: None,
-            mention_index: 0,
             mention_task: None,
             file_hover: None,
+            inline_terminal_bounds: Default::default(),
+            keys: Default::default(),
+            pasted_images: Default::default(),
+            attachment_preview: None,
             image_work: Default::default(),
             pending_command: None,
             connecting: front,
@@ -693,15 +715,18 @@ impl Workbench {
             wake,
             waiting_frame: None,
             runner: None,
+            output_rate_expiry: None,
             last_turn: None,
             finale: None,
+            arcade_watch: Default::default(),
+            paused_game: None,
             finale_watch: None,
             runner_play: None,
             fire: None,
             approval_focus: cx.focus_handle(),
             visible_request: None,
             focused_ask: None,
-            mascot_frame: 0,
+            mascot: Default::default(),
             focus_editor_for: None,
             editors: HashMap::new(),
             editor_order: VecDeque::new(),
@@ -1533,40 +1558,62 @@ impl Workbench {
         })
         .detach();
     }
-    /// What the activity slot shows: the live scene, or the finale of a turn that just ended.
-    pub(super) fn arcade_turn_status(&self) -> activity::cabinet::TurnStatus {
+    /// The state of the open thread as the Pocket Cabinet shows it. With no thread open, how
+    /// many requests wait on this host.
+    pub(super) fn arcade_turn_status(&mut self) -> TurnStatus {
         use activity::Scene;
-        use activity::cabinet::TurnStatus;
         let Some(store) = self.store.as_ref() else {
             return TurnStatus::Idle;
         };
-        if let Some((scene, _, _)) = current_activity(store, false) {
-            return match scene {
-                Scene::Waiting => TurnStatus::NeedsApproval,
-                Scene::Done => TurnStatus::Done,
-                Scene::GameOver | Scene::Stopped => TurnStatus::Failed,
-                other => TurnStatus::Running(other.label()),
+        let Some(thread) = store.selected() else {
+            return match store.asks().len() {
+                0 => TurnStatus::Idle,
+                waiting => TurnStatus::Waiting(waiting),
             };
+        };
+        let scene = current_activity(store, false).map(|(scene, _, _)| scene);
+        let transcript = store.transcript(thread);
+        self.arcade_watch.observe(TurnView {
+            thread,
+            waiting: scene == Some(Scene::Waiting),
+            active: transcript.and_then(|t| t.active_turn()),
+            label: scene.unwrap_or(Scene::Thinking).label(),
+            result: store.last_result(thread),
+            error: transcript.is_some_and(|t| t.error().is_some()),
+        })
+    }
+
+    /// Offer the way back to a game an approval or a finished turn interrupted.
+    fn paused_game_strip(&self, p: Palette, cx: &Context<Self>) -> Option<Div> {
+        let (game, score) = self.paused_game?;
+        let store = self.store.as_ref()?;
+        if !store.asks().is_empty() {
+            return None;
         }
-        if let Some((thread, scene)) = &self.finale
-            && store.selected() == Some(thread.as_str())
-        {
-            return match scene {
-                Scene::Done => TurnStatus::Done,
-                Scene::GameOver | Scene::Stopped => TurnStatus::Failed,
-                _ => TurnStatus::Idle,
-            };
-        }
-        if let Some(id) = store.selected()
-            && let Some(result) = store.last_result(id)
-        {
-            return match result.outcome {
-                ox_desk_core::host_protocol::SessionOutcome::Completed => TurnStatus::Done,
-                ox_desk_core::host_protocol::SessionOutcome::Failed
-                | ox_desk_core::host_protocol::SessionOutcome::Stopped => TurnStatus::Failed,
-            };
-        }
-        TurnStatus::Idle
+        Some(
+            row()
+                .gap(px(SPACE_XS))
+                .min_w_0()
+                .child(
+                    crate::kit::small(p, format!("Paused game · {} · Score {score}", game.title()))
+                        .min_w_0()
+                        .truncate(),
+                )
+                .child(crate::kit::toolbar_button(
+                    p,
+                    "resume-paused-game",
+                    "Resume",
+                    true,
+                    cx.listener(|_, _, _, cx| cx.emit(PausedGame::Resume)),
+                ))
+                .child(crate::kit::toolbar_button(
+                    p,
+                    "dismiss-paused-game",
+                    "Dismiss",
+                    true,
+                    cx.listener(|_, _, _, cx| cx.emit(PausedGame::Dismiss)),
+                )),
+        )
     }
 
     fn activity_scene(&mut self) -> Option<(activity::Scene, u64, Option<String>)> {
@@ -1579,19 +1626,20 @@ impl Workbench {
             .map(|(id, turn)| (id.to_owned(), turn.to_owned()));
         if turn != self.last_turn {
             self.finale = match (self.last_turn.take(), &turn) {
-                (Some((thread, _)), None) if id == Some(thread.as_str()) => {
+                (Some((thread, ended)), None) if id == Some(thread.as_str()) => {
                     let failed = transcript.is_some_and(|t| t.error().is_some());
                     let stopped = transcript.is_some_and(|t| t.interrupted());
-                    Some((
-                        thread,
-                        if stopped {
-                            Scene::Stopped
-                        } else if failed {
-                            Scene::GameOver
-                        } else {
-                            Scene::Done
-                        },
-                    ))
+                    let scene = if stopped {
+                        Scene::Stopped
+                    } else if failed {
+                        Scene::GameOver
+                    } else {
+                        transcript.map_or(Scene::Done, |t| {
+                            ox_desk_core::activity::finale_for(t, &ended)
+                        })
+                    };
+                    let seed = activity::seed(&thread, &ended);
+                    Some((thread, scene, seed))
                 }
                 _ => None,
             };
@@ -1600,15 +1648,17 @@ impl Workbench {
         if self
             .finale
             .as_ref()
-            .is_some_and(|(thread, _)| id != Some(thread.as_str()))
+            .is_some_and(|(thread, _, _)| id != Some(thread.as_str()))
         {
             self.finale = None;
         }
         let show_reasoning = id
             .and_then(|id| self.transcript_views.get(id))
             .is_none_or(|view| !view.hide_thinking);
-        current_activity(store, show_reasoning)
-            .or(self.finale.as_ref().map(|(_, scene)| (*scene, 0, None)))
+        current_activity(store, show_reasoning).or(self
+            .finale
+            .as_ref()
+            .map(|(_, scene, seed)| (*scene, *seed, None)))
     }
     /// Release cached transcript views, empty editors, file metadata, and
     /// inactive replica transcripts when a pane leaves the foreground so
@@ -1878,6 +1928,32 @@ impl Workbench {
             self.runner = None;
             self.runner_play = None;
         }
+        let now = Instant::now();
+        let output_rate = live
+            .as_ref()
+            .filter(|(scene, _, _)| *scene == activity::Scene::Typing)
+            .filter(|_| seen && window.is_window_active() && !self.live_move_locked())
+            .filter(|_| self.pane_width >= px(360.))
+            .and_then(|_| {
+                let store = self.store.as_ref()?;
+                store.output_rate(store.selected()?, now)
+            });
+        if let Some((_, expires)) = output_rate {
+            if self.output_rate_expiry.is_none() {
+                self.output_rate_expiry = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(expires.saturating_duration_since(now))
+                        .await;
+                    let _ = this.update(cx, |workbench, cx| {
+                        workbench.output_rate_expiry = None;
+                        cx.notify();
+                    });
+                }));
+            }
+        } else {
+            self.output_rate_expiry = None;
+        }
+        let output_font = cx.theme().mono_font_family.clone();
         let activity_status = live
             .filter(|(scene, _, _)| *scene != activity::Scene::Loading)
             .map(|(scene, seed, detail)| {
@@ -1909,7 +1985,37 @@ impl Workbench {
                     .py_1()
                     .min_w_0()
                     .child(icon)
-                    .child(crate::kit::small(p, text).min_w_0().truncate())
+                    .child(crate::kit::small(p, text).flex_1().min_w_0().truncate())
+                    .when_some(output_rate, |strip, (estimate, _)| {
+                        let graph = p.motion.then(|| {
+                            row().items_end().gap(px(2.)).h(px(12.)).children(
+                                estimate.levels().into_iter().enumerate().map(|(i, level)| {
+                                    div()
+                                        .w(px(2.))
+                                        .h(px(f32::from(level) * 2.))
+                                        .bg(rgb(if i == 3 { p.accent_dim } else { p.quiet() }))
+                                }),
+                            )
+                        });
+                        strip.child(
+                            row().flex_shrink_0().gap_2().children(graph).child(
+                                crate::kit::micro_label(p, estimate.label())
+                                    .text_color(rgb(p.muted))
+                                    .font_family(output_font)
+                                    .text_right()
+                                    .w(p.text(Step::Label) * 7.)
+                                    .id("live-output-rate")
+                                    .role(gpui::Role::Label)
+                                    .aria_label(estimate.accessible_label())
+                                    .tooltip(|window, cx| {
+                                        gpui_component::tooltip::Tooltip::new(
+                                            "Estimated output tokens per second",
+                                        )
+                                        .build(window, cx)
+                                    }),
+                            ),
+                        )
+                    })
             });
         let ready = self.launch_error.is_none()
             && !self.connecting
@@ -1917,6 +2023,7 @@ impl Workbench {
                 s.state() == &Connection::Ready && s.selected().is_none() && s.asks().is_empty()
             });
         let transcript = (!ready).then(|| self.transcript_panel(cx));
+        self.inline_terminal_bounds.set(None);
         let inline_terminal = self.inline_terminal_panel(window, cx);
         if self.pending_row_action.is_some() {
             self.finish_pending_row_action(window, cx);
@@ -2026,6 +2133,23 @@ impl Workbench {
         let terminal_owns_input = self.sync_inline_terminal_focus(window, cx);
         let composer = (!source_reserved && !terminal_owns_input)
             .then(|| self.composer((detail_width - gutter * 2.).min(measure), window, cx));
+        // A sent picture can be opened while a terminal has the composer's place.
+        let picture = if composer.is_none() {
+            self.sync_attachments(cx);
+            // The terminal keeps most of the height.
+            let height = (window.viewport_size().height * 0.2).min(px(360.));
+            self.attachment_preview(height, cx).map(|picture| {
+                div()
+                    .p(px(SPACE_M))
+                    .rounded(px(crate::kit::OVERLAY_RADIUS))
+                    .border_1()
+                    .border_color(rgb(p.line_strong))
+                    .bg(rgb(p.panel))
+                    .child(picture)
+            })
+        } else {
+            None
+        };
         use crate::platform::restore_probe::{self, Milestone};
         if self.front
             && let Some(store) = &self.store
@@ -2551,6 +2675,7 @@ impl Workbench {
                     let dock = col()
                         .w_full()
                         .gap(px(SPACE_S))
+                        .children(self.paused_game_strip(p, cx))
                         .children(activity_status.filter(|_| !source_reserved))
                         .children(self.workers_line(p, cx))
                         .when_some(self.worker_update.as_deref(), |line, update| {
@@ -2566,6 +2691,7 @@ impl Workbench {
                         .children(move_panel)
                         .children(asks)
                         .children(composer)
+                        .children(picture)
                         .children(usage);
                     if ready {
                         view.child(self.empty_state(p, dock, window.viewport_size().height, cx))
@@ -2580,7 +2706,8 @@ impl Workbench {
             .w_full()
             .when_some(conversation, |layout, conversation| {
                 layout.child(
-                    col()
+                    // The whole conversation takes files, not only the composer.
+                    crate::kit::file_drop::target(col(), cx)
                         .flex_1()
                         .min_w_0()
                         .h_full()

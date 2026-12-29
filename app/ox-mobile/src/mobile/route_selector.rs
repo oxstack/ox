@@ -327,10 +327,14 @@ impl Mobile {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(div().flex_1().min_w_0().child(keyboard_on_tap(
-                        Input::new(&self.route_picker.search).disabled(disabled),
-                        self.route_picker.search.read(cx).focus_handle(cx),
-                    )))
+                    .child(
+                        div().flex_1().min_w_0().child(keyboard_on_tap(
+                            Input::new(&self.route_picker.search)
+                                .min_h(px(arcade::TOUCH_TARGET))
+                                .disabled(disabled),
+                            self.route_picker.search.read(cx).focus_handle(cx),
+                        )),
+                    )
                     .when(!query.trim().is_empty(), |row| {
                         row.child(
                             button(ElementId::from(format!("{prefix}-clear-search")), "Clear")

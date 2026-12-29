@@ -4,8 +4,8 @@ use crate::android_qr as qr;
 mod android_alerts;
 use crate::arcade::{
     self, Palette, TabIcon, Tone,
-    cabinet::{CabinetEvent, MarqueeEasterEgg, PocketCabinet, TurnStatus},
-    runner::{Finished, PlayRequested, Runner},
+    cabinet::{Left, MarqueeEasterEgg, PocketCabinet},
+    runner::{Finished, PetOx, PlayRequested, Runner},
     scene::{self, Scene},
 };
 use crate::defined_projects::Status as WorkerStatus;
@@ -16,11 +16,13 @@ use crate::ios_composer;
 #[cfg(target_os = "ios")]
 use crate::ios_qr as qr;
 use crate::key_transfer;
+use crate::layout::{Motion, Room};
 #[cfg(target_os = "android")]
 use crate::native_transcript;
+use crate::pairing_open::{self, PairHint, Pasted};
 use crate::preferences::{self, Appearance, ReduceMotion, TextSize};
 use crate::{
-    catalog, catalog_rows, code_copy, composer_mentions,
+    back, catalog, catalog_rows, code_copy, composer_mentions,
     conversation_view::{self, CopyPart, EmptyStage},
     destination_review, handoff, host_connection, keyboard_on_tap, move_destinations, move_open,
     move_status,
@@ -32,15 +34,15 @@ use crate::{
     terminal::Terminal,
     turn_review, updates,
 };
-use gpui::{
-    AnyElement, App, AppContext, ClickEvent, Context, Entity, Focusable as _,
-    InteractiveElement as _, IntoElement, ListAlignment, ListState, MouseButton,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, StyleRefinement,
-    Styled as _, Subscription, Task, WeakEntity, Window, div, prelude::FluentBuilder, px, relative,
-    rgb,
-};
 #[cfg(target_os = "android")]
-use gpui::{ClipboardItem, EntityInputHandler as _};
+use gpui::EntityInputHandler as _;
+use gpui::{
+    Animation, AnimationExt as _, AnyElement, App, AppContext, ClickEvent, Context, Entity,
+    Focusable as _, InteractiveElement as _, IntoElement, ListAlignment, ListState, MouseButton,
+    ParentElement as _, Render, ScrollHandle, SharedString, StatefulInteractiveElement as _,
+    StyleRefinement, Styled as _, Subscription, Task, WeakEntity, Window, div,
+    prelude::FluentBuilder, px, relative, rgb,
+};
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Selectable as _,
     button::{Button, ButtonVariants as _},
@@ -50,16 +52,22 @@ use gpui_component::{
     switch::Switch,
     text::{TextView, TextViewState, TextViewStyle},
 };
+use gpui_mobile::KeyboardType;
 use ox_desk_core::worker_roster::{self, Counts as WorkerCounts};
 use ox_desk_core::{
     actions::Action,
+    activity,
     asks::{choice_selected, toggle_choice},
     changed::Changed,
     host_protocol::Scope,
     origin::{LinkedWorkerSummary, linked_worker_roster},
+    pocket_arcade::{CartridgeGame, Stash, TurnStatus, TurnView, TurnWatch},
     runtime::{RequestId, Route},
     slash::{self, Suggestion},
-    store::{Connection, Store, ThreadRow, replica::ReplicaDrafts},
+    store::{
+        Connection, Store, ThreadRow,
+        replica::{ReplicaDrafts, StopState},
+    },
     transcript::{
         Entry, ItemKey, Row, Transcript,
         item::{FileChange, Item, reasoning_parts},
@@ -76,6 +84,7 @@ use std::{
 };
 
 use crate::{
+    ask_arrival::AskArrival,
     devices,
     drafts::{DraftKey, DraftStorage, DraftWriter},
     file_change,
@@ -105,8 +114,11 @@ const SIGN_IN_TO_RUNTIME: &str = "Sign in to this runtime on the OX host, then r
 
 mod all_hosts;
 pub(crate) mod conversation_rows;
+#[cfg(target_os = "ios")]
+mod delivered_alerts;
 mod fleet;
 mod host_push;
+mod link_recovery;
 mod linked_worker;
 mod literal_view;
 mod memory_view;
@@ -382,6 +394,9 @@ struct HandoffForm {
     _discover_task: Option<Task<()>>,
 }
 
+/// The conversation an ask belongs to and its questions.
+type Asked = (Option<String>, Vec<ox_desk_core::asks::Question>);
+
 /// Key-transfer review and explicit send state.
 ///
 /// One request is outstanding at a time. `generation` is bumped whenever the
@@ -515,6 +530,9 @@ pub(crate) struct Mobile {
     mention_task: Option<Task<()>>,
     #[cfg(target_os = "android")]
     android_mention_query: Option<(Option<String>, String)>,
+    /// The keyboard was still composing a word when the draft was last kept.
+    #[cfg(target_os = "android")]
+    android_composing: bool,
     provider_keys: Option<Entity<ProviderKeys>>,
     web_search: Option<Entity<crate::web_search::screen::WebSearch>>,
     web_search_enabled: Option<bool>,
@@ -554,11 +572,16 @@ pub(crate) struct Mobile {
     /// Wakes when UIKit recognizes a left-edge swipe-back gesture.
     #[cfg(target_os = "ios")]
     _edge_back_events: Task<()>,
+    /// Wakes when Android hands its system Back to the app.
+    #[cfg(target_os = "android")]
+    _system_back_events: Task<()>,
     #[cfg(target_os = "ios")]
     _composer_events: Task<()>,
     image_picker: attachment_picker::Picker,
     _image_picker_events: Task<()>,
     question_fields: Option<(ReviewedAsk, Vec<Entity<InputState>>)>,
+    /// What `question_fields` answers, to know the same ask after a reconnect.
+    question_asked: Option<Asked>,
     question_subscriptions: Vec<Subscription>,
     session_actions: session_actions::SessionActions,
     access_picker: access_picker::AccessPicker,
@@ -587,9 +610,17 @@ pub(crate) struct Mobile {
     /// Where the pair screen came from, so adding a host can be abandoned
     /// without losing the host list.
     pair_back: Option<Screen>,
+    /// Why the last Paste or Pair tap sent nothing.
+    pair_hint: Option<PairHint>,
     /// Where the Paired hosts screen returns. It is Settings when the host was
     /// changed from Settings, Projects otherwise.
     hosts_back: Screen,
+    /// The Hosts tab's read of the saved list. It has its own slot, so
+    /// reading a list never disables what is already on screen.
+    hosts_refresh: Option<Task<()>>,
+    /// The saved pairing is still being read after launch: which screen comes
+    /// first is not known yet.
+    booting: bool,
     catalog_back: Screen,
     worker_links_back: Screen,
     /// True while a host switch or pairing request has already been sent and
@@ -717,6 +748,13 @@ pub(crate) struct Mobile {
     request: Option<Task<()>>,
     events: Option<Task<()>>,
     recovery: Recovery,
+    ask_arrival: AskArrival,
+    #[cfg(target_os = "ios")]
+    delivered_alerts: delivered_alerts::DeliveredAlerts,
+    /// Wakes the view when the next attempt to reach the host is due.
+    recovery_timer: Option<Task<()>>,
+    /// When the open session last heard from its host, in Unix milliseconds.
+    host_seen: Option<i64>,
     #[cfg(all(target_os = "ios", feature = "live-activity"))]
     preview: Option<crate::live_activity::Preview<PreviewKey>>,
     #[cfg(all(target_os = "ios", feature = "live-activity"))]
@@ -733,6 +771,13 @@ pub(crate) struct Mobile {
     /// resizes for the keyboard. See `crate::android_ime`.
     #[cfg(target_os = "android")]
     keyboard_px: i32,
+    /// How the screen in front arrived, and how many arrived before it.
+    arrival: (Motion, u64),
+    /// Hosts and Settings scroll through this, so tapping their tab again can
+    /// return to the top. Each visit starts with a new one.
+    tab_scroll: ScrollHandle,
+    #[cfg(target_os = "android")]
+    composer_lines: (usize, usize),
     #[cfg(target_os = "android")]
     _keyboard_events: Option<Task<()>>,
     #[cfg(target_os = "android")]
@@ -755,6 +800,9 @@ pub(crate) struct Mobile {
     opened_ask: Option<tap::OpenedAsk>,
     #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
     tap_task: Option<Task<()>>,
+    /// The last alert tapped, for "Try again".
+    #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+    tap_again: Option<tap::Again>,
     #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
     recovering_tap_startup: bool,
     #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
@@ -770,12 +818,16 @@ pub(crate) struct Mobile {
     #[cfg(all(target_os = "android", feature = "android-fcm"))]
     _alert_events: Task<()>,
     arcade_runner: Entity<Runner>,
+    output_rate_expiry: Option<Task<()>>,
     lobby_ox: Entity<Runner>,
+    /// The ox on an empty list, for petting.
+    pet_ox: Entity<PetOx>,
     /// Lazily instantiated Pocket Cabinet (zero entities & zero timers when closed).
     cabinet: Option<Entity<PocketCabinet>>,
     cabinet_sub: Option<Subscription>,
-    /// Paused game stashed (< 256 bytes, zero timers) when jumping out to review an approval.
-    stashed_cabinet: Option<ox_desk_core::pocket_arcade::PocketGame>,
+    /// The run left unfinished when the cabinet closed (< 256 bytes, zero timers).
+    stashed_cabinet: Option<Stash>,
+    arcade_watch: TurnWatch,
     cabinet_seed: u32,
     marquee_egg: MarqueeEasterEgg,
     marquee_shimmer_task: Option<Task<()>>,
@@ -863,7 +915,7 @@ impl Mobile {
             TextareaState::new(window, cx)
                 .submit_on_enter(enter_key == EnterKey::Send)
                 .input_action(gpui::TextInputAction::Enter)
-                .auto_grow(2, 5)
+                .auto_grow(1, 5)
                 .placeholder("Message")
         });
         let details = host_details::Details::new(window, cx);
@@ -889,7 +941,7 @@ impl Mobile {
                 }
             }),
             cx.subscribe_in(&address, window, |_, _, event, window, cx| {
-                keyboard(event, window, cx)
+                keyboard_for(KeyboardType::URL, event, window, cx)
             }),
             cx.subscribe_in(&code, window, |_, _, event, window, cx| {
                 keyboard(event, window, cx)
@@ -941,7 +993,8 @@ impl Mobile {
                 }
             }),
             #[cfg(target_os = "android")]
-            cx.observe_in(&composer, window, |this, input, _, cx| {
+            cx.observe_in(&composer, window, |this, input, window, cx| {
+                this.keep_composing_text(&input, window, cx);
                 this.observe_android_mention(&input, cx);
             }),
         ];
@@ -1001,6 +1054,20 @@ impl Mobile {
                 while swipes.recv_async().await.is_ok() {
                     if this
                         .update_in(cx, |app, window, cx| app.handle_edge_back(window, cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+        };
+        #[cfg(target_os = "android")]
+        let system_back_events = {
+            let presses = crate::android_back::watch();
+            cx.spawn_in(window, async move |this, cx| {
+                while presses.recv_async().await.is_ok() {
+                    if this
+                        .update_in(cx, |app, window, cx| app.system_back(window, cx))
                         .is_err()
                     {
                         break;
@@ -1104,6 +1171,8 @@ impl Mobile {
             mention_task: None,
             #[cfg(target_os = "android")]
             android_mention_query: None,
+            #[cfg(target_os = "android")]
+            android_composing: false,
             provider_keys: None,
             web_search: None,
             web_search_enabled: None,
@@ -1133,11 +1202,14 @@ impl Mobile {
             _appearance_events: appearance_events,
             #[cfg(target_os = "ios")]
             _edge_back_events: edge_back_events,
+            #[cfg(target_os = "android")]
+            _system_back_events: system_back_events,
             #[cfg(target_os = "ios")]
             _composer_events: composer_task,
             image_picker: attachment_picker::Picker::default(),
             _image_picker_events: image_picker_events,
             question_fields: None,
+            question_asked: None,
             question_subscriptions: Vec::new(),
             session_actions: session_actions::SessionActions::default(),
             access_picker: access_picker::AccessPicker::default(),
@@ -1159,7 +1231,10 @@ impl Mobile {
             fleet: fleet::Fleet::default(),
             overview: all_hosts::Overview::default(),
             pair_back: None,
+            pair_hint: None,
             hosts_back: Screen::Projects,
+            hosts_refresh: None,
+            booting: false,
             catalog_back: Screen::Projects,
             worker_links_back: Screen::Settings,
             navigation_locked: false,
@@ -1244,6 +1319,11 @@ impl Mobile {
             request: None,
             events: None,
             recovery: Recovery::default(),
+            ask_arrival: AskArrival::default(),
+            #[cfg(target_os = "ios")]
+            delivered_alerts: delivered_alerts::DeliveredAlerts::default(),
+            recovery_timer: None,
+            host_seen: None,
             #[cfg(all(target_os = "ios", feature = "live-activity"))]
             preview: None,
             #[cfg(all(target_os = "ios", feature = "live-activity"))]
@@ -1255,6 +1335,10 @@ impl Mobile {
             root_focus: cx.focus_handle(),
             #[cfg(target_os = "android")]
             keyboard_px: 0,
+            arrival: (Motion::None, 0),
+            tab_scroll: ScrollHandle::new(),
+            #[cfg(target_os = "android")]
+            composer_lines: (1, 5),
             #[cfg(target_os = "android")]
             _keyboard_events: None,
             #[cfg(target_os = "android")]
@@ -1278,6 +1362,8 @@ impl Mobile {
             #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
             tap_task: None,
             #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+            tap_again: None,
+            #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
             recovering_tap_startup: false,
             #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
             opening_cross_host_tap: false,
@@ -1292,10 +1378,13 @@ impl Mobile {
             #[cfg(all(target_os = "android", feature = "android-fcm"))]
             _alert_events: alert_events,
             arcade_runner: cx.new(|_| Runner::new(Scene::Loading, 0)),
+            output_rate_expiry: None,
             lobby_ox: cx.new(|_| Runner::lobby()),
+            pet_ox: cx.new(|_| PetOx::default()),
             cabinet: None,
             cabinet_sub: None,
             stashed_cabinet: None,
+            arcade_watch: TurnWatch::default(),
             cabinet_seed: 1,
             marquee_egg: MarqueeEasterEgg::default(),
             marquee_shimmer_task: None,
@@ -1371,7 +1460,7 @@ impl Mobile {
                 for broker in app.handoff_brokers.values() {
                     broker.resume();
                 }
-                app.recovery.activated();
+                app.recovery.activated(Instant::now());
                 match app.screen {
                     Screen::Projects => {
                         app.watch_home_routines(window, cx);
@@ -1380,13 +1469,9 @@ impl Mobile {
                     Screen::Hosts => app.watch_fleet(window, cx),
                     _ => {}
                 }
-                if matches!(
-                    app.screen,
-                    Screen::Projects | Screen::Project | Screen::Catalog
-                ) && app.catalog.disconnected()
-                {
-                    app.retry_catalog(window, cx);
-                }
+                // A link closed in the background is opened again by the next
+                // frame; Home reads what it still lacks once it is back.
+                app.catalog.activated();
                 app.warm_session_link_if_picking(cx);
                 #[cfg(all(target_os = "ios", feature = "live-activity"))]
                 app.start_live_activity_refresh(window, cx, true);
@@ -1418,14 +1503,14 @@ impl Mobile {
             &app.arcade_runner,
             window,
             |app, _, event: &PlayRequested, window, cx| {
-                app.open_pocket_cabinet(event.game, window, cx);
+                app.open_pocket_cabinet(Some(event.game), window, cx);
             },
         );
         let lobby_play = cx.subscribe_in(
             &app.lobby_ox,
             window,
             |app, _, event: &PlayRequested, window, cx| {
-                app.open_pocket_cabinet(event.game, window, cx);
+                app.open_pocket_cabinet(Some(event.game), window, cx);
             },
         );
         app._subscriptions.push(arcade_finished);
@@ -1483,7 +1568,7 @@ impl Mobile {
             return app;
         }
         #[cfg(all(target_os = "ios", target_abi = "sim"))]
-        if alignment_test::start(&mut app, cx) {
+        if alignment_test::start(&mut app, window, cx) {
             return app;
         }
         #[cfg(all(target_os = "ios", target_abi = "sim"))]
@@ -1501,12 +1586,22 @@ impl Mobile {
             app.run_find_navigation_test(window, cx);
             return app;
         }
+        #[cfg(all(target_os = "android", debug_assertions))]
+        if crate::terminal_grid_smoke::launch_flag("ox-nested-back-test") {
+            // check-android-relaunch.sh presses the system Back here.
+            app.text_size_back = Screen::Pair;
+            app.navigate(Screen::TextSize, window, cx);
+            log::info!("OX Mobile opened a nested screen");
+            return app;
+        }
         let task = cx.background_spawn(async { remote::cached_client() });
         app.busy = true;
+        app.booting = true;
         app.request = Some(cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |app, window, cx| {
                 app.busy = false;
+                app.booting = false;
                 #[cfg(all(target_os = "android", feature = "android-fcm"))]
                 {
                     app.android_tap_booting = false;
@@ -1567,7 +1662,8 @@ impl Mobile {
         };
         let drafts = session.store.unsent_drafts();
         let restored = session.store.applied_restores();
-        storage.replace_scope(scope.clone(), drafts, restored);
+        let unconfirmed = session.store.unconfirmed_sends();
+        storage.replace_scope(scope.clone(), drafts, restored, unconfirmed);
     }
 
     fn flush_drafts(&mut self) {
@@ -1604,12 +1700,13 @@ impl Mobile {
         let Some(storage) = &self.draft_storage else {
             return;
         };
-        let (drafts, restored) = storage.restore(scope);
+        let (drafts, restored, unconfirmed) = storage.restore(scope);
         for draft in drafts {
             if store.draft(draft.thread()).is_empty() {
                 store.edit(draft.thread(), draft.text().to_owned());
             }
         }
+        store.restore_unconfirmed_sends(unconfirmed);
         // Before the first host snapshot is drained, remember which host
         // restores this pairing already reviewed. Editing or clearing the text
         // keeps its marker, so the snapshot cannot put the same text back.
@@ -1620,15 +1717,26 @@ impl Mobile {
         );
     }
 
-    /// Clear this composer from private storage before a send is queued. A
-    /// crash after the host may have taken the prompt then cannot rehydrate it.
-    /// Draft writes are best effort: if the phone storage refuses this write,
-    /// the send still happens and a relaunch can restore that prompt.
-    fn clear_persisted_draft(&self, owner: Option<&str>) {
-        let (Some(storage), Some(scope)) = (&self.draft_storage, &self.scope) else {
+    /// Move this composer from the saved drafts to the saved sends before it
+    /// is queued. If the process dies before the host answers, the next one
+    /// shows the message as unconfirmed, unless the conversation holds it.
+    /// Writes are best effort: the send still happens if the phone refuses one.
+    fn persist_send(&self, owner: Option<&str>) {
+        let (Some(storage), Some(scope), Some(session)) =
+            (&self.draft_storage, &self.scope, &self.session)
+        else {
             return;
         };
-        storage.remove_and_flush(scope.clone(), owner.map(str::to_owned));
+        let store = &session.store;
+        let mut drafts = store.unsent_drafts();
+        drafts.retain(|(thread, _)| thread.as_deref() != owner);
+        let mut unconfirmed = store.unconfirmed_sends();
+        // A message that came back unconfirmed is sent again as itself.
+        unconfirmed
+            .retain(|send| send.thread.as_deref() != owner || send.text != store.draft(owner));
+        unconfirmed.extend(store.send_record(owner));
+        storage.replace_scope(scope.clone(), drafts, store.applied_restores(), unconfirmed);
+        storage.flush();
     }
 
     pub(crate) fn owner(&self) -> Option<&str> {
@@ -2373,6 +2481,9 @@ impl Mobile {
             NativeAction::Attach(source) if self.screen == Screen::Conversation => {
                 self.pick_image(source, window, cx);
             }
+            NativeAction::PasteImage(image) if self.screen == Screen::Conversation => {
+                self.paste_image(image, cx);
+            }
             NativeAction::ReadTranscript if self.screen == Screen::Conversation => {
                 if let Some(store) = self.store()
                     && let Some(owner) = self.owner()
@@ -2580,6 +2691,16 @@ impl Mobile {
         }
         if from != screen {
             self.leave_host_list_extras(from);
+            let tab =
+                |screen| matches!(screen, Screen::Projects | Screen::Hosts | Screen::Settings);
+            self.arrival = (
+                Motion::between(
+                    self.screen_back(cx) == Some(screen),
+                    self.has_host_tab() && tab(from) && tab(screen),
+                ),
+                self.arrival.1 + 1,
+            );
+            self.tab_scroll = ScrollHandle::new();
         }
         #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
         if self.opening_cross_host_tap && self.tap.phase().is_some() && self.screen != screen {
@@ -2596,18 +2717,25 @@ impl Mobile {
             self.flush_drafts();
             self.image_picker.invalidate();
             self.finale.clear();
-            self.stashed_cabinet = None;
         }
         if self.screen != screen {
-            self.cabinet = None;
-            self.cabinet_sub = None;
+            self.leave_pocket_cabinet(cx);
         }
-        if self.recovery == Recovery::Opening
-            && !matches!(screen, Screen::Sessions | Screen::Conversation)
+        // The offer to go back to a game belongs to the conversation that interrupted it. The
+        // run stays for the next time the cabinet opens.
+        if self.screen == Screen::Conversation
+            && screen != Screen::Conversation
+            && let Some(stash) = &mut self.stashed_cabinet
         {
+            stash.remind = false;
+        }
+        if self.recovery.is_opening() && !link_recovery::shows_session(screen) {
             self.request = None;
             self.busy = false;
-            self.recovery = Recovery::Interrupted;
+            self.recovery.abandoned(Instant::now());
+        }
+        if link_recovery::shows_session(screen) && !link_recovery::shows_session(from) {
+            self.recovery.activated(Instant::now());
         }
         self.session_actions.navigate();
         self.access_picker.navigate();
@@ -2785,6 +2913,11 @@ impl Mobile {
         }
         if screen == Screen::Conversation {
             match self.screen {
+                // Activity opened over a conversation is a detour. Both
+                // screens leading to each other would trap Back between them.
+                Screen::Catalog if self.catalog_back == Screen::Conversation => {
+                    self.catalog_back = Screen::Projects;
+                }
                 Screen::Projects
                 | Screen::Project
                 | Screen::Catalog
@@ -2890,6 +3023,35 @@ impl Mobile {
         self.pair_values(address, code, false, window, cx);
     }
 
+    /// Fill the form from the clipboard, and pair at once when it holds a
+    /// complete invitation.
+    fn paste_pairing_invitation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.interrupt_tap();
+        self.error = None;
+        let pasted = pairing_open::pasted(Self::read_clipboard(cx).as_deref());
+        let (address, hint) = match pasted {
+            Pasted::Invitation(link) => (link, None),
+            Pasted::Address(address) => (address, Some(PairHint::AddressNeedsCode)),
+            Pasted::Other(hint) => {
+                self.pair_hint = Some(hint);
+                cx.notify();
+                return;
+            }
+        };
+        self.address
+            .update(cx, |input, cx| input.set_value(address, window, cx));
+        self.code
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.pair_hint = hint;
+        if hint.is_none() {
+            self.start_pair(window, cx);
+        }
+        cx.notify();
+    }
+
     fn pair_values(
         &mut self,
         address: String,
@@ -2902,8 +3064,13 @@ impl Mobile {
             return;
         }
         if address.trim().is_empty() {
+            self.pair_hint = Some(PairHint::NoAddress);
+            self.address.read(cx).focus_handle(cx).focus(window, cx);
+            show_keyboard_for(KeyboardType::URL);
+            cx.notify();
             return;
         }
+        self.pair_hint = None;
         // A fresh pairing is saved inside this request; drop alerts that
         // arrived for no current host before that can happen.
         #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
@@ -2940,6 +3107,11 @@ impl Mobile {
                             window,
                             cx,
                         );
+                        arcade::haptics::trigger(arcade::haptics::Haptic::Success);
+                        app.notice = Some(format!(
+                            "PLAYER 2 HAS JOINED · {} is paired.",
+                            app.home_host_name()
+                        ));
                     }
                     Err(error) => {
                         if error.kind() == io::ErrorKind::InvalidData {
@@ -2978,6 +3150,7 @@ impl Mobile {
             return;
         }
         self.interrupt_tap();
+        self.pair_hint = None;
         self.qr_scanning = true;
         self.error = None;
         window.blur(cx);
@@ -2995,14 +3168,14 @@ impl Mobile {
             qr::Event::Cancelled => cx.notify(),
             qr::Event::Denied => {
                 self.error = Some(
-                    "Camera access is off. Allow camera access in Settings, then scan again, or paste the pairing link."
+                    "Camera access is off. Allow camera access in Settings, then scan again, or paste the invitation link."
                         .into(),
                 );
                 cx.notify();
             }
             qr::Event::Unavailable => {
                 self.error = Some(
-                    "This device cannot open the pairing camera. Paste the pairing link.".into(),
+                    "This device cannot open the pairing camera. Paste the invitation link.".into(),
                 );
                 cx.notify();
             }
@@ -3179,17 +3352,7 @@ impl Mobile {
 
     /// Read the system clipboard from an explicit user action.
     pub(crate) fn read_clipboard(cx: &gpui::App) -> Option<String> {
-        #[cfg(target_os = "android")]
-        {
-            let _ = cx;
-            // GPUI's Android store is in-process; the package reads the system
-            // clipboard a link was copied to.
-            gpui_mobile::packages::clipboard::get_text().ok().flatten()
-        }
-        #[cfg(target_os = "ios")]
-        {
-            cx.read_from_clipboard().and_then(|item| item.text())
-        }
+        cx.read_from_clipboard().and_then(|item| item.text())
     }
 
     fn sync_handoff_brokers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3350,6 +3513,7 @@ impl Mobile {
             self.opened_ask = None;
         }
         self.question_fields = None;
+        self.question_asked = None;
         self.question_subscriptions.clear();
         // Host settings, the handoff form and the process list belong to the
         // host being left, and a status read still in flight must not fill
@@ -3450,16 +3614,12 @@ impl Mobile {
     }
 
     fn refresh_hosts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy {
-            return;
-        }
-        self.busy = true;
         self.error = None;
         let task = cx.background_spawn(async move { remote::hosts() });
-        self.request = Some(cx.spawn_in(window, async move |this, cx| {
+        self.hosts_refresh = Some(cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |app, window, cx| {
-                app.busy = false;
+                app.hosts_refresh = None;
                 if app.screen != Screen::Hosts {
                     if app.screen == Screen::Projects
                         && matches!(app.projects_refresh, ProjectsRefresh::Interrupted)
@@ -3606,14 +3766,18 @@ impl Mobile {
         if self.navigation_locked {
             return;
         }
-        let Some(back) = self.pair_back.take() else {
+        let Some(back) = self.pair_back else {
             return;
         };
         self.address
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.code
             .update(cx, |input, cx| input.set_value("", window, cx));
+        self.pair_hint = None;
+        // `navigate` reads `pair_back` to tell that this is Back, so it is
+        // cleared only afterwards.
         self.navigate(back, window, cx);
+        self.pair_back = None;
     }
 
     /// Silently read the host's starred model aliases so the mobile route
@@ -3692,8 +3856,14 @@ impl Mobile {
                         let revoked = error.kind() == io::ErrorKind::PermissionDenied;
                         if revoked {
                             app.forget_saved_home();
+                            app.catalog.refuse();
                         }
-                        if app.screen == Screen::Projects || revoked {
+                        // The saved copy's own line says that the host did not
+                        // answer, and the live list keeps asking.
+                        let away = crate::reconnect::transient(error.kind())
+                            && app.projects_ui.saved_at().is_some();
+                        // Home's own card says that this phone must pair again.
+                        if app.screen == Screen::Projects && !away && !revoked {
                             app.failure(error, cx);
                         }
                     }
@@ -3868,16 +4038,16 @@ impl Mobile {
         let binding = client.local_pairing_id().to_owned();
         let source_epoch = self.pairing_epoch;
         self.busy = true;
-        if !switching_for_tap && !matches!(&intent, SessionOpen::LinkedWorker(_)) {
+        let recovering = matches!(intent, SessionOpen::Recover);
+        // An attempt nobody asked for leaves what is on screen alone.
+        if !recovering && !switching_for_tap && !matches!(&intent, SessionOpen::LinkedWorker(_)) {
             self.error = None;
         }
         let from_catalog = matches!(&intent, SessionOpen::Catalog(_));
-        let recovering = matches!(intent, SessionOpen::Recover);
         // A replica whose link closed continues from where it stopped.
         let resume = recovering
             .then(|| self.store().and_then(Store::resume_point))
             .flatten();
-        let executor = cx.background_executor().clone();
         let subscribing = scope.clone();
         let target = match &intent {
             SessionOpen::Moved(opening) => {
@@ -3912,11 +4082,8 @@ impl Mobile {
                     .map(|subscription| (subscription, None));
             }
             if recovering {
-                return remote::read_with_retry(executor, || {
-                    remote::resubscribe(&client, subscribing.clone(), resume.clone())
-                })
-                .await
-                .map(|subscription| (subscription, None));
+                return remote::resubscribe(&client, subscribing, resume)
+                    .map(|subscription| (subscription, None));
             }
             if let Some((origin, thread)) = invitation_task {
                 return remote::subscribe_invitation(&client, &origin, subscribing, thread)
@@ -4035,7 +4202,8 @@ impl Mobile {
                     Ok(connection) => connection,
                     Err(error) => {
                         if recovering {
-                            app.recovery = Recovery::Offline;
+                            app.recovery_failed(error, window, cx);
+                            return;
                         }
                         if worker.is_some() {
                             app.linked_worker_unavailable(cx);
@@ -4286,6 +4454,7 @@ impl Mobile {
                         app.restore_persisted_drafts(&resolved, &mut session.store);
                     }
                     app.question_fields = None;
+                    app.question_asked = None;
                     app.question_subscriptions.clear();
                     app.turn_review = None;
                     // The memory screen read the previous scope's project.
@@ -4299,7 +4468,9 @@ impl Mobile {
                         != 0
                 });
                 app.events = None;
-                app.image_picker.invalidate();
+                if !reconnecting {
+                    app.image_picker.invalidate();
+                }
                 if app.scope.as_ref() != Some(&resolved) {
                     app.markdown_cache.borrow_mut().clear();
                     app.sessions_list.replace(Vec::new());
@@ -4310,11 +4481,10 @@ impl Mobile {
                     app.sessions_counts = TreeCounts::default();
                 }
                 app.sessions_signature = None;
-                app.recovery = if recovering {
-                    Recovery::Reopened
-                } else {
-                    Recovery::Attached
-                };
+                if !recovering {
+                    app.recovery = Recovery::default();
+                }
+                app.recovery.opened(Instant::now());
                 let pending_report = match &intent {
                     SessionOpen::ErrorReport(report) => {
                         Some(report.prompt(None, session.host_info.as_ref()))
@@ -4329,8 +4499,17 @@ impl Mobile {
                     app.schedule_draft_save(window, cx);
                 }
                 // The subscription this form sent through is gone. Its reply
-                // cannot arrive on the new one, so the form must not act.
-                app.handoff = None;
+                // cannot arrive on the new one, so a sent request is unknown.
+                // A form not sent yet is still the user's.
+                if !reconnecting {
+                    app.handoff = None;
+                } else if app
+                    .handoff
+                    .as_ref()
+                    .is_some_and(|form| form.request_id.is_some())
+                {
+                    app.finish_handoff(handoff::Reply::Unknown, window, cx);
+                }
                 app.worker_connection_replaced();
                 // A destination review belongs to the connection that read it.
                 app.move_destinations.close();
@@ -4516,6 +4695,12 @@ impl Mobile {
         let transport_closed = events
             .iter()
             .any(|event| matches!(event, ox_desk_core::links::LinkEvent::Closed { .. }));
+        if events
+            .iter()
+            .any(|event| matches!(event, ox_desk_core::links::LinkEvent::Host(_)))
+        {
+            self.host_seen = Some(projects_view::now_millis());
+        }
         self.apply_move_control_reply(&events);
         let was_opening = self.store().is_some_and(Store::opening_thread);
         let old_selection = self.store().and_then(Store::selected).map(str::to_owned);
@@ -4532,6 +4717,7 @@ impl Mobile {
                 .find_map(|event| move_destinations::reply(id, event))
         });
         let worker_reply = self.worker_reply(&events);
+        let unconfirmed = self.store().map(Store::unconfirmed_sends);
         let (draft_changed, replaced_active) = match self.store_mut() {
             Some(store) => {
                 let changed = store.drain(events, Instant::now());
@@ -4571,7 +4757,7 @@ impl Mobile {
                 .store()
                 .is_some_and(|store| matches!(store.state(), Connection::Closed(_)))
         {
-            self.recovery.transport_closed();
+            self.recovery.transport_closed(Instant::now());
         }
         if let Some(reply) = handoff_reply {
             self.finish_handoff(reply, window, cx);
@@ -4630,7 +4816,8 @@ impl Mobile {
             #[cfg(target_os = "ios")]
             self.continue_new_conversation(window, cx);
         }
-        if draft_changed {
+        // The host confirmed a send, or its connection closed before it could.
+        if draft_changed || self.store().map(Store::unconfirmed_sends) != unconfirmed {
             self.flush_drafts();
         }
         let owner = self.owner().map(str::to_owned);
@@ -4640,6 +4827,8 @@ impl Mobile {
                 .reconcile(&session.store, scope.as_ref(), owner.as_deref());
         }
         self.refresh_conversation(window, cx);
+        self.release_held_attachment(cx);
+        self.feel_new_ask();
         #[cfg(target_os = "android")]
         self.publish_native_transcript();
         if from_catalog {
@@ -4668,7 +4857,7 @@ impl Mobile {
     }
 
     /// Home's "N conversations need you": the Activity screen's ordinary
-    /// navigation, with its existing Needs approval filter chosen and the old
+    /// navigation, with its existing Needs you filter chosen and the old
     /// search cleared. It approves nothing, opens no session and switches no
     /// host; the sort and the running catalog watch are left alone.
     fn open_needs_approval(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -4687,7 +4876,7 @@ impl Mobile {
 
     /// The compact secondary action Home shows while this paired host's ready
     /// catalog lists sessions waiting for the user. It is the same waiting and
-    /// per-scope archived row facts as Activity's Needs approval filter.
+    /// per-scope archived row facts as Activity's Needs you filter.
     fn needs_you_action(&self, entity: &Entity<Self>, window: &Window) -> Option<impl IntoElement> {
         if self.client.is_none()
             || self.busy
@@ -4704,7 +4893,7 @@ impl Mobile {
             1 => "1 conversation needs you".to_owned(),
             count => format!("{count} conversations need you"),
         };
-        let spoken = format!("{label}. Open Activity showing sessions that need approval.");
+        let spoken = format!("{label}. Open Activity showing sessions that need you.");
         Some(
             div().flex().flex_wrap().gap_2().child(
                 button("home-needs-you", label)
@@ -4718,11 +4907,49 @@ impl Mobile {
         )
     }
 
+    /// The same shortcut inside a conversation, for the others. An alert is
+    /// easily missed while OX itself is open.
+    fn needs_you_elsewhere(
+        &self,
+        entity: &Entity<Self>,
+        window: &Window,
+    ) -> Option<impl IntoElement> {
+        if self.screen != Screen::Conversation || self.navigation_locked {
+            return None;
+        }
+        let count = self
+            .catalog
+            .waiting_elsewhere(self.scope.as_ref()?, self.owner());
+        let label = match count {
+            0 => return None,
+            1 => "1 other conversation needs you".to_owned(),
+            count => format!("{count} other conversations need you"),
+        };
+        Some(
+            button("conversation-needs-you", label)
+                .w_full()
+                .flex_shrink_0()
+                .min_h(px(arcade::TOUCH_TARGET))
+                .disabled(self.busy)
+                .on_click(window.listener_for(entity, |app, _, window, cx| {
+                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                    app.open_needs_approval(window, cx);
+                    if app.screen == Screen::Catalog {
+                        app.catalog_back = Screen::Conversation;
+                    }
+                })),
+        )
+    }
+
     fn catalog_reconnect_action(
         &self,
         entity: &Entity<Self>,
         window: &Window,
+        cx: &App,
     ) -> Option<AnyElement> {
+        if self.catalog.refused() {
+            return Some(self.refused_card(entity, true, window, cx));
+        }
         self.catalog.disconnected().then(|| {
             button("reconnect-live-sessions", "Reconnect live sessions")
                 .w_full()
@@ -4992,20 +5219,44 @@ impl Mobile {
             .filter(|ask| !ask.questions.is_empty())
             .and_then(|ask| {
                 self.reviewed_ask(&ask.id)
-                    .map(|review| (review, ask.questions.clone()))
+                    .map(|review| (review, (ask.thread.clone(), ask.questions.clone())))
             });
+        // A closed link clears the asks but not what the user has typed.
+        if current.is_none()
+            && self
+                .store()
+                .is_some_and(|store| store.state() != &Connection::Ready)
+        {
+            return;
+        }
         if current.as_ref().map(|(review, _)| review)
             == self.question_fields.as_ref().map(|(review, _)| review)
         {
             return;
         }
         self.question_subscriptions.clear();
-        self.question_fields = current.map(|(review, questions)| {
+        let asked = current.as_ref().map(|(_, asked)| asked.clone());
+        // A new connection gives the same ask another review token.
+        let same = asked.is_some() && asked == self.question_asked;
+        let kept: Vec<_> = self
+            .question_fields
+            .take()
+            .filter(|(before, _)| {
+                same && current
+                    .as_ref()
+                    .is_some_and(|(review, _)| review.id == before.id)
+            })
+            .map(|(_, fields)| fields.iter().map(|field| field.read(cx).value()).collect())
+            .unwrap_or_default();
+        self.question_asked = asked;
+        self.question_fields = current.map(|(review, (_, questions))| {
             let fields: Vec<_> = questions
                 .iter()
-                .map(|question| {
+                .enumerate()
+                .map(|(index, question)| {
                     cx.new(|cx| {
                         InputState::new(window, cx)
+                            .default_value(kept.get(index).cloned().unwrap_or_default())
                             .placeholder(
                                 if question.is_other
                                     && question.options.as_ref().is_some_and(|q| !q.is_empty())
@@ -5028,6 +5279,30 @@ impl Mobile {
                 }));
             (review, fields)
         });
+    }
+
+    /// A request that stops the conversation on screen is felt, as a finished
+    /// turn is. A game in front has its own signal.
+    fn feel_new_ask(&mut self) {
+        if self.screen != Screen::Conversation {
+            self.ask_arrival.clear();
+            return;
+        }
+        let Some(store) = self
+            .store()
+            .filter(|store| store.state() == &Connection::Ready)
+        else {
+            return;
+        };
+        let owner = self.owner().map(str::to_owned);
+        let ask = store
+            .asks()
+            .iter()
+            .find(|ask| ask.thread == owner)
+            .map(|ask| format!("{:?}", ask.id));
+        if self.ask_arrival.observe(owner.as_deref(), ask) && self.cabinet.is_none() {
+            arcade::haptics::trigger(arcade::haptics::Haptic::Warning);
+        }
     }
 
     fn reviewed_ask(&self, id: &RequestId) -> Option<ReviewedAsk> {
@@ -5228,7 +5503,7 @@ impl Mobile {
     }
 
     fn can_submit(&self) -> bool {
-        self.can_compose_turn() && !self.image_picker.is_encoding()
+        self.can_compose_turn() && !self.attachment_on_its_way()
     }
 
     /// Slash commands the phone can run from the conversation itself. The
@@ -5288,6 +5563,38 @@ impl Mobile {
             .into_iter()
             .map(SuggestionRow::File)
             .collect()
+    }
+
+    /// Keep the word an Android keyboard is composing in the draft. The editor
+    /// reports a change only once the word is accepted. Until then Send would
+    /// stay off, and the next event of a running turn would restore the older
+    /// draft over the word.
+    #[cfg(target_os = "android")]
+    fn keep_composing_text(
+        &mut self,
+        input: &Entity<TextareaState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let composing = input.update(cx, |state, cx| {
+            state.marked_text_range(window, cx).is_some()
+        });
+        let owner = self.owner().map(str::to_owned);
+        // The box holds another conversation's text until the refresh that
+        // follows a switch.
+        if !(composing || self.android_composing) || owner != self.list_owner {
+            return;
+        }
+        // A cancelled word is reported by this notification alone.
+        self.android_composing = composing;
+        let value = input.read(cx).value().to_string();
+        if let Some(store) = self.store_mut()
+            && store.draft(owner.as_deref()) != value
+        {
+            store.edit(owner.as_deref(), value);
+            self.schedule_draft_save(window, cx);
+            cx.notify();
+        }
     }
 
     #[cfg(target_os = "android")]
@@ -5500,7 +5807,7 @@ impl Mobile {
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.image_picker.is_encoding() {
+        if self.attachment_on_its_way() {
             return;
         }
         self.image_picker.invalidate();
@@ -5534,11 +5841,11 @@ impl Mobile {
                 return;
             }
             Some(_) => {
-                self.clear_persisted_draft(owner.as_deref());
+                self.persist_send(owner.as_deref());
                 Action::ExecuteCommand(owner)
             }
             None => {
-                self.clear_persisted_draft(owner.as_deref());
+                self.persist_send(owner.as_deref());
                 Action::Submit(owner)
             }
         };
@@ -6241,6 +6548,7 @@ impl Mobile {
             }
         };
         let identity = client.local_pairing_id().to_owned();
+        self.tap_again = Some(tap::Again::new(kind, reference, hint));
         let generation = self.tap.begin(reference, &identity, kind);
         self.opening_cross_host_tap = destination
             .as_ref()
@@ -6299,6 +6607,39 @@ impl Mobile {
                 window,
                 cx,
             );
+        }
+    }
+
+    /// Follow the alert whose host did not answer once more. It opens for
+    /// review only, whatever its first tap asked for.
+    fn follow_tap_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(again) = self.tap_again.clone() else {
+            return;
+        };
+        self.follow_notification(
+            again.kind,
+            &again.reference,
+            &again.hint,
+            AlertIntent::Default,
+            window,
+            cx,
+        );
+        // Following it counts as the one automatic attempt.
+        if let Some(next) = &mut self.tap_again {
+            next.take_automatic(Some(tap::Notice::Offline));
+        }
+    }
+
+    /// The host answers again: open what the user already asked for.
+    fn retry_tap_when_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let notice = self.tap.notice();
+        if self.tap.phase().is_none()
+            && self
+                .tap_again
+                .as_mut()
+                .is_some_and(|again| again.take_automatic(notice))
+        {
+            self.follow_tap_again(window, cx);
         }
     }
 
@@ -6593,6 +6934,8 @@ thread_local! {
     static KEYBOARD_ROOT_FOCUS: std::cell::RefCell<Option<gpui::FocusHandle>> =
         const { std::cell::RefCell::new(None) };
     static KEYBOARD_GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static KEYBOARD_TYPE: std::cell::Cell<KeyboardType> =
+        const { std::cell::Cell::new(KeyboardType::Default) };
 }
 
 fn next_keyboard_generation() -> u64 {
@@ -6614,8 +6957,29 @@ fn any_field_focused(window: &Window, cx: &App) -> bool {
 }
 
 pub(crate) fn show_keyboard() {
+    show_keyboard_for(KeyboardType::Default);
+}
+
+/// Bring back the keyboard of the field that already has focus.
+pub(crate) fn reopen_keyboard() {
+    show_keyboard_for(KEYBOARD_TYPE.with(std::cell::Cell::get));
+}
+
+fn show_keyboard_for(kind: KeyboardType) {
     next_keyboard_generation();
-    gpui_mobile::show_keyboard();
+    let previous = KEYBOARD_TYPE.with(|current| current.replace(kind));
+    gpui_mobile::show_keyboard_with_type(kind);
+    #[cfg(target_os = "ios")]
+    if previous != kind {
+        unsafe extern "C" {
+            fn ox_ios_reload_keyboard();
+        }
+        // Every field shares one UIKit view. While it stays the first
+        // responder, UIKit keeps the previous field's keys until told.
+        unsafe { ox_ios_reload_keyboard() };
+    }
+    #[cfg(not(target_os = "ios"))]
+    let _ = previous;
 }
 
 pub(crate) fn hide_keyboard_now() {
@@ -6639,8 +7003,19 @@ pub(crate) fn hide_keyboard_on_blur(window: &mut Window, cx: &mut App) {
 }
 
 pub(crate) fn keyboard(event: &InputEvent, window: &mut Window, cx: &mut App) {
+    keyboard_for(KeyboardType::Default, event, window, cx);
+}
+
+/// [`keyboard`] for a field whose content has a keyboard of its own, such as a
+/// number or an address.
+pub(crate) fn keyboard_for(
+    kind: KeyboardType,
+    event: &InputEvent,
+    window: &mut Window,
+    cx: &mut App,
+) {
     match event {
-        InputEvent::Focus => show_keyboard(),
+        InputEvent::Focus => show_keyboard_for(kind),
         InputEvent::Blur => hide_keyboard_on_blur(window, cx),
         _ => {}
     }
@@ -6659,7 +7034,7 @@ pub(crate) fn column() -> gpui::Div {
 }
 
 pub(crate) fn scroll(id: &'static str) -> gpui::Stateful<gpui::Div> {
-    column().id(id).flex_1().overflow_y_scroll()
+    scroll_rows::across_gutters(column().id(id).flex_1().overflow_y_scroll())
 }
 
 /// Whether the phone itself is in dark appearance right now.
@@ -6701,6 +7076,8 @@ mod ios_appearance {
         fn ox_ios_set_appearance(style: i32);
         /// The same value for the native composer's editor and keyboard.
         fn ox_ios_composer_set_appearance(style: i32);
+        /// `TextSize` for the native composer: 0 default, 1 larger, 2 largest.
+        fn ox_ios_composer_set_text_size(size: i32);
         fn ox_ios_system_is_dark() -> bool;
     }
 
@@ -6738,6 +7115,10 @@ mod ios_appearance {
             ox_ios_set_appearance(style);
             ox_ios_composer_set_appearance(style);
         }
+    }
+
+    pub(super) fn apply_text_size(size: super::TextSize) {
+        unsafe { ox_ios_composer_set_text_size(size as i32) };
     }
 
     pub(super) fn system_is_dark() -> bool {
@@ -6860,17 +7241,12 @@ async fn send_review(
 impl Render for Mobile {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_inline_terminal(window, cx);
-        let session_visible = matches!(self.screen, Screen::Sessions | Screen::Conversation);
-        if session_visible
-            && self.recovery == Recovery::Interrupted
-            && window.is_window_active()
-            && !self.busy
-            && let Some(scope) = self.scope.clone()
-        {
-            self.recovery = Recovery::Opening;
-            self.connect(scope, SessionOpen::Recover, window, cx);
-        }
-        let restoring_session = session_visible && self.recovery.in_progress();
+        self.drive_recovery(window, cx);
+        self.drive_catalog(window, cx);
+        #[cfg(target_os = "ios")]
+        self.follow_delivered_alerts();
+        let restoring_session = matches!(self.screen, Screen::Sessions | Screen::Conversation)
+            && self.recovery.in_progress();
         #[cfg(target_os = "ios")]
         self.sync_native_composer();
         #[cfg(target_os = "android")]
@@ -6954,6 +7330,24 @@ impl Render for Mobile {
         };
         let error_location = format!("Mobile → {title}");
         let back = self.screen_back(cx);
+        let room = self.room(window);
+        // The terminal uses every column it can get.
+        let gutter = if self.screen == Screen::Terminal {
+            0.
+        } else {
+            room.gutter
+        };
+        scroll_rows::set_gutter(gutter);
+        #[cfg(target_os = "android")]
+        if self.composer_lines != room.composer_lines() {
+            self.composer_lines = room.composer_lines();
+            let (least, most) = self.composer_lines;
+            self.composer
+                .update(cx, |composer, cx| composer.set_auto_grow(least, most, cx));
+        }
+        let keyboard_done = self.keyboard_done_offered(window, cx);
+        #[cfg(target_os = "android")]
+        crate::android_back::set_enabled(self.back_step(cx).is_some(), cx);
         let palette = Palette::get(cx);
         let mut activity = match self.screen {
             _ if restoring_session => Some((Scene::Loading, 0)),
@@ -6966,6 +7360,14 @@ impl Render for Mobile {
                 Some((Scene::Waiting, 0))
             }
             Screen::Pair => Some((Scene::Loading, 0)),
+            // The saved-copy line already says what Home is waiting for.
+            Screen::Projects
+                if self.projects_ui.saved_at().is_some()
+                    && !self.navigation_locked
+                    && self.catalog.pending().is_none() =>
+            {
+                None
+            }
             _ if self.busy => Some((Scene::Loading, 0)),
             _ => None,
         };
@@ -6979,23 +7381,27 @@ impl Render for Mobile {
             && let Some(session) = &self.session
             && let Some(id) = session.store.selected()
         {
-            let finale = self.finale.observe(
+            let transcript = session.store.transcript(id);
+            let result = session.store.last_result(id);
+            let mut finale = self.finale.observe(
                 id,
-                session
-                    .store
-                    .transcript(id)
-                    .and_then(Transcript::active_turn),
-                session.store.last_result(id),
+                transcript.and_then(Transcript::active_turn),
+                result,
                 palette.motion,
             );
             if let Some((scene, seed)) = finale
                 && seed != self.last_finale_haptic_seed
             {
                 self.last_finale_haptic_seed = seed;
-                match scene {
-                    Scene::Done => arcade::haptics::trigger(arcade::haptics::Haptic::Success),
-                    Scene::GameOver => arcade::haptics::trigger(arcade::haptics::Haptic::Error),
-                    _ => {}
+                if scene.is_success() {
+                    arcade::haptics::trigger(arcade::haptics::Haptic::Success);
+                    if let (Some(transcript), Some(result)) = (transcript, result) {
+                        self.finale
+                            .celebrate(activity::finale_for(transcript, &result.turn));
+                        finale = self.finale.shown();
+                    }
+                } else if scene == Scene::GameOver {
+                    arcade::haptics::trigger(arcade::haptics::Haptic::Error);
                 }
             }
             if activity.is_none() {
@@ -7003,10 +7409,6 @@ impl Render for Mobile {
             }
         } else {
             self.finale.clear();
-        }
-        if let Some(cabinet) = &self.cabinet {
-            let status = self.current_turn_status(activity);
-            cabinet.update(cx, |cabinet, cx| cabinet.sync_turn_status(status, cx));
         }
         if let Some((scene, seed)) = activity {
             let needs_update = {
@@ -7056,6 +7458,36 @@ impl Render for Mobile {
                 .when(!narrow_large_text, |title| title.truncate());
             (Some(title), None)
         };
+        // Spend only the existing status slot. At large type or in a cramped
+        // keyboard layout, leave that slot to the conversation status.
+        let now = Instant::now();
+        let rate_width = cx.theme().font_size * 5.2;
+        let status_width = window.viewport_size().width * 0.40;
+        let output_rate = (self.screen == Screen::Conversation
+            && !restoring_session
+            && !self.recovery.detached()
+            && !room.slim
+            && self.cabinet.is_none()
+            && window.is_window_active()
+            && status_width >= rate_width + px(52.)
+            && matches!(activity, Some((Scene::Typing, _))))
+        .then(|| self.store()?.output_rate(self.owner()?, now))
+        .flatten();
+        if let Some((_, expires)) = output_rate {
+            if self.output_rate_expiry.is_none() {
+                self.output_rate_expiry = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(expires.saturating_duration_since(now))
+                        .await;
+                    let _ = this.update(cx, |app, cx| {
+                        app.output_rate_expiry = None;
+                        cx.notify();
+                    });
+                }));
+            }
+        } else {
+            self.output_rate_expiry = None;
+        }
         let conversation_state =
             (self.screen == Screen::Conversation && !restoring_session).then(|| {
                 let owner = self.owner();
@@ -7073,14 +7505,24 @@ impl Render for Mobile {
                         Connection::Closed(_) | Connection::SignInRequired
                     )
                 });
-                let status = scene::status_label(has_ask, active_turn, ended);
+                // Without a link nothing is known to have ended.
+                let link_status = if self.recovery.detached() {
+                    Some("OFFLINE")
+                } else {
+                    owner
+                        .and_then(|id| store?.stop_state(id))
+                        .filter(|stop| *stop == StopState::Sent && !has_ask)
+                        .map(|_| "STOPPING")
+                };
+                let status =
+                    link_status.unwrap_or_else(|| scene::status_label(has_ask, active_turn, ended));
                 let status_tone = match status {
                     "NEEDS YOU" => Tone::Warning,
                     "LIVE" => Tone::Success,
                     "ENDED" => Tone::Error,
                     _ => Tone::Muted,
                 };
-                let label = if has_ask {
+                let label = if has_ask || link_status.is_some() {
                     status
                 } else {
                     activity.map_or(status, |(scene, _)| scene.label())
@@ -7098,7 +7540,20 @@ impl Render for Mobile {
                             .text_xs()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(rgb(status_tone.color(palette)))
-                            .child(label),
+                            .when_some(output_rate, |status, (estimate, _)| {
+                                status
+                                    .w(rate_width)
+                                    .text_right()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .child(
+                                        div()
+                                            .id("live-output-rate")
+                                            .role(gpui::Role::Label)
+                                            .aria_label(estimate.accessible_label())
+                                            .child(estimate.label()),
+                                    )
+                            })
+                            .when(output_rate.is_none(), |status| status.child(label)),
                     )
             });
         // The terminal's connection state and menu sit in the header, so the
@@ -7119,7 +7574,7 @@ impl Render for Mobile {
             .justify_between()
             .items_center()
             .gap_2()
-            .when_some(back, |header, back| {
+            .when(back.is_some(), |header| {
                 header.child(
                     button("back", "Back")
                         .when(
@@ -7129,23 +7584,9 @@ impl Render for Mobile {
                         // A switch or pairing request is already in flight; its
                         // reply owns this screen, so Back waits for it.
                         .disabled(back_locked)
-                        .on_click(cx.listener(move |app, _, window, cx| {
+                        .on_click(cx.listener(|app, _, window, cx| {
                             arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                            app.interrupt_tap();
-                            if app.screen == Screen::Routines {
-                                app.routines_back(window, cx);
-                            } else if app.screen == Screen::Pair {
-                                app.leave_pair(window, cx);
-                            } else if app.screen == Screen::Project && app.projects_ui.show_settings
-                            {
-                                // Back steps out of Project Settings first, the
-                                // way the "Done" button does, so one Back never
-                                // skips the hub.
-                                app.projects_ui.show_settings = false;
-                                cx.notify();
-                            } else {
-                                app.navigate(back, window, cx);
-                            }
+                            app.go_back(window, cx);
                         })),
                 )
             })
@@ -7178,7 +7619,7 @@ impl Render for Mobile {
                                     .child(arcade::home_scene::mascot(palette, self.overview.hunt))
                                     .on_click(cx.listener(|app, _, window, cx| {
                                         app.open_pocket_cabinet(
-                                            ox_desk_core::pocket_arcade::CartridgeGame::OxJump,
+                                            Some(CartridgeGame::OxJump),
                                             window,
                                             cx,
                                         );
@@ -7214,6 +7655,10 @@ impl Render for Mobile {
             })
             .children(conversation_state)
             .children(terminal_controls)
+            // With little height left the header carries Done, not a second bar.
+            .when(keyboard_done && room.slim, |header| {
+                header.child(Self::keyboard_done_button(cx))
+            })
             .when(show_header_settings, |header| {
                 let settings =
                     button("settings", "Settings").on_click(cx.listener(|app, _, window, cx| {
@@ -7230,6 +7675,7 @@ impl Render for Mobile {
             Screen::Usage => usage::screen(self, cx).into_any_element(),
             Screen::SessionDetails => session_details::screen(self, cx).into_any_element(),
             Screen::Model => model_picker::screen(self, cx).into_any_element(),
+            Screen::Pair if self.booting => self.booting_screen(cx).into_any_element(),
             Screen::Pair => self.pair_screen(cx).into_any_element(),
             Screen::Appearance => self.appearance_screen(cx).into_any_element(),
             Screen::TextSize => self.text_size_screen(cx).into_any_element(),
@@ -7256,10 +7702,12 @@ impl Render for Mobile {
                 let approval = self
                     .visible_approval()
                     .map(|ask| self.approval(ask, window, cx).into_any_element());
+                // A short screen shows the approval alone, then the list.
+                let list = approval.is_none() || !room.short;
                 column()
                     .size_full()
                     .children(approval)
-                    .child(self.sessions_screen(cx))
+                    .when(list, |view| view.child(self.sessions_screen(cx)))
                     .into_any_element()
             }
             Screen::Conversation => self.conversation(window, cx).into_any_element(),
@@ -7337,9 +7785,21 @@ impl Render for Mobile {
         };
         #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
         let tap_notice = self.tap.notice().map(tap::Notice::text);
+        #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+        let tap_retry =
+            self.tap_again.is_some() && self.tap.notice().is_some_and(tap::Notice::can_retry);
+        #[cfg(not(any(target_os = "ios", all(target_os = "android", feature = "android-fcm"))))]
+        let tap_retry = false;
         #[cfg(not(any(target_os = "ios", all(target_os = "android", feature = "android-fcm"))))]
         let tap_notice: Option<&'static str> = None;
         let padding = px(12.);
+        // Bars paint the whole width; what they hold stays in the column.
+        let side = gpui::Edges {
+            left: insets.left + padding + px(gutter),
+            right: insets.right + padding + px(gutter),
+            ..insets
+        };
+        let bar_padding = if room.slim { px(2.) } else { px(8.) };
         let header_bar = div()
             .relative()
             .overflow_hidden()
@@ -7350,14 +7810,24 @@ impl Render for Mobile {
             .bg(rgb(palette.nav))
             .border_b_1()
             .border_color(rgb(palette.line))
-            .pt(insets.top + px(8.))
-            .pr(insets.right + padding)
-            .pb(px(8.))
-            .pl(insets.left + padding)
+            .pt(insets.top + bar_padding)
+            .pr(side.right)
+            .pb(bar_padding)
+            .pl(side.left)
             .when(show_marquee && self.overview.prefs.scene(), |bar| {
+                let text_scale = f32::from(cx.theme().font_size) / 16.;
+                // A slim header carries the keyboard's Done as well.
+                let done = if keyboard_done && room.slim {
+                    40. + 40. * text_scale
+                } else {
+                    0.
+                };
                 bar.child(arcade::sky::horizon(
                     palette,
                     ox_desk_core::sky_clock::ClockSky::now(),
+                    // The marquee and the title, then the ox, Hide and More.
+                    f32::from(side.left) + 56. + 72. * text_scale,
+                    f32::from(side.right) + 60. + 112. * text_scale + done,
                 ))
             })
             .child(header)
@@ -7370,7 +7840,7 @@ impl Render for Mobile {
             .map(|(scene, _)| {
                 let tone = match scene {
                     Scene::Waiting => Tone::Warning,
-                    Scene::Done => Tone::Success,
+                    scene if scene.is_success() => Tone::Success,
                     Scene::GameOver => Tone::Error,
                     Scene::Stopped => Tone::Muted,
                     _ => Tone::Accent,
@@ -7380,7 +7850,8 @@ impl Render for Mobile {
                     .items_center()
                     .flex_shrink_0()
                     .gap(px(10.))
-                    .px(padding)
+                    .pl(side.left)
+                    .pr(side.right)
                     .py(px(6.))
                     .bg(rgb(palette.panel))
                     .border_b_1()
@@ -7397,6 +7868,8 @@ impl Render for Mobile {
                             .text_color(rgb(tone.color(palette)))
                             .child(if restoring_session {
                                 "Reconnecting to host…"
+                            } else if scene == Scene::Loading {
+                                self.busy_label()
                             } else {
                                 scene.label()
                             }),
@@ -7408,10 +7881,16 @@ impl Render for Mobile {
         let alert_offer: Option<AnyElement> = None;
         // While the keyboard is up its Done bar takes the bottom edge, and the
         // tab bar waits under the keyboard as a UIKit tab bar does.
-        let done_bar = self.keyboard_done_bar(window, padding, insets.bottom, cx);
-        let bottom_bar = done_bar
-            .is_none()
-            .then(|| self.bottom_nav_bar(palette, insets, cx))
+        let done_bar = (keyboard_done && !room.slim).then(|| Self::keyboard_done_bar(side, cx));
+        let bottom_bar = (!keyboard_done)
+            .then(|| {
+                let tabs = gpui::Edges {
+                    left: insets.left + px(gutter),
+                    right: insets.right + px(gutter),
+                    ..insets
+                };
+                self.bottom_nav_bar(palette, tabs, cx)
+            })
             .flatten();
         // The terminal fills the screen edge to edge, less a hairline margin.
         let body_padding = if self.screen == Screen::Terminal {
@@ -7424,6 +7903,51 @@ impl Render for Mobile {
         } else {
             insets.bottom + body_padding
         };
+        let (body_top, body_bottom) = if room.slim {
+            (px(4.), body_bottom - body_padding + px(4.))
+        } else {
+            (body_padding, body_bottom)
+        };
+        let (arrived, arrivals) = self.arrival;
+        let body = if arrived == Motion::None {
+            body
+        } else {
+            // One animation per arrival; it is over at once under Reduce Motion.
+            column()
+                .relative()
+                .flex_1()
+                .child(body)
+                .with_animation(
+                    ("screen", arrivals),
+                    Animation::new(std::time::Duration::from_millis(160))
+                        .with_easing(gpui::ease_out_quint()),
+                    move |body, delta| {
+                        body.left(px(arrived.offset() * (1. - delta)))
+                            .opacity(0.3 + 0.7 * delta)
+                    },
+                )
+                .into_any_element()
+        };
+        // After the body, whose build brings the counts below up to date. Watched with the cabinet
+        // closed too, so a game opened later knows which turn a result belongs to.
+        let status = self.arcade_turn_status(activity);
+        if let Some(cabinet) = &self.cabinet {
+            let viewport = window.viewport_size();
+            let header = insets.top + bar_padding * 2. + px(arcade::TOUCH_TARGET + 1.);
+            let tabs = if bottom_bar.is_some() {
+                insets.bottom + px(54.)
+            } else {
+                px(0.)
+            };
+            let space = gpui::size(
+                viewport.width - side.left - side.right,
+                viewport.height - header - tabs - padding - body_bottom,
+            );
+            cabinet.update(cx, |cabinet, cx| {
+                cabinet.sync_turn_status(status, cx);
+                cabinet.set_room(space, cx);
+            });
+        }
         div()
             .flex()
             .flex_col()
@@ -7441,10 +7965,10 @@ impl Render for Mobile {
                     .relative()
                     .flex_1()
                     .min_h_0()
-                    .pt(body_padding)
-                    .pr(insets.right + body_padding)
+                    .pt(body_top)
+                    .pr(insets.right + body_padding + px(gutter))
                     .pb(body_bottom)
-                    .pl(insets.left + body_padding)
+                    .pl(insets.left + body_padding + px(gutter))
                     .when_some(tap_notice, |root, notice| {
                         root.child(arcade::banner_dismiss(
                             palette,
@@ -7467,6 +7991,24 @@ impl Render for Mobile {
                             }),
                             cx,
                         ))
+                        .when(tap_retry, |root| {
+                            root.child(button("retry-tapped-alert", "Try again").w_full().on_click(
+                                cx.listener(|app, _, _window, cx| {
+                                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                    #[cfg(any(
+                                        target_os = "ios",
+                                        all(target_os = "android", feature = "android-fcm")
+                                    ))]
+                                    app.follow_tap_again(_window, cx);
+                                    #[cfg(not(any(
+                                        target_os = "ios",
+                                        all(target_os = "android", feature = "android-fcm")
+                                    )))]
+                                    let _ = app;
+                                    cx.notify();
+                                }),
+                            ))
+                        })
                     })
                     .when_some(self.open_note.as_ref(), |root, note| {
                         root.child(
@@ -7513,6 +8055,7 @@ impl Render for Mobile {
                             )
                         },
                     )
+                    .children(self.child_connection(&cx.entity(), window, cx))
                     .when_some(self.error.as_ref(), |root, error| {
                         root.child(arcade::error_banner_dismiss(
                             palette,
@@ -7550,7 +8093,14 @@ impl Render for Mobile {
                     .when_some(alert_offer, |root, offer| root.child(offer))
                     .when_some(
                         self.stashed_cabinet
-                            .filter(|_| self.cabinet.is_none() && self.ask().is_none()),
+                            .filter(|stash| {
+                                stash.remind
+                                    && self.cabinet.is_none()
+                                    && self.ask().is_none()
+                                    && (self.screen == Screen::Conversation
+                                        || self.home_badge() == 0)
+                            })
+                            .map(|stash| stash.game),
                         |root, saved| {
                             root.child(
                                 arcade::banner(
@@ -7571,7 +8121,7 @@ impl Render for Mobile {
                                                 arcade::haptics::trigger(
                                                     arcade::haptics::Haptic::Light,
                                                 );
-                                                app.resume_stashed_cabinet(window, cx);
+                                                app.open_pocket_cabinet(None, window, cx);
                                             }),
                                         ))
                                         .child(
@@ -7602,9 +8152,9 @@ impl Render for Mobile {
                                 .flex_col()
                                 .min_h_0()
                                 .pt(padding)
-                                .pr(insets.right + padding)
+                                .pr(side.right)
                                 .pb(body_bottom)
-                                .pl(insets.left + padding)
+                                .pl(side.left)
                                 .child(scroll("pocket-cabinet-scroll").child(cabinet)),
                         )
                     }),
@@ -7615,91 +8165,76 @@ impl Render for Mobile {
 }
 
 impl Mobile {
-    fn current_turn_status(&self, activity: Option<(Scene, u64)>) -> TurnStatus {
+    /// The agent's state for the Pocket Cabinet: the open conversation's turn, or on any other
+    /// screen how many requests the HOME badge counts.
+    fn arcade_turn_status(&mut self, activity: Option<(Scene, u64)>) -> TurnStatus {
         if self.screen != Screen::Conversation {
-            return TurnStatus::Idle;
+            return match self.home_badge() {
+                0 => TurnStatus::Idle,
+                waiting => TurnStatus::Waiting(waiting),
+            };
         }
-        let owner = self.owner();
-        let store = self.store();
-        let transcript = owner.and_then(|id| store?.transcript(id));
-        let has_ask = self.ask().is_some()
-            || matches!(activity.map(|(scene, _)| scene), Some(Scene::Waiting));
-        let active_turn = transcript.and_then(Transcript::active_turn).is_some();
-        let active_label = active_turn.then(|| {
-            activity.map_or("Thinking", |(scene, _)| match scene {
-                Scene::Done | Scene::GameOver | Scene::Stopped => "Thinking",
-                other => other.label(),
-            })
+        let mut watch = std::mem::take(&mut self.arcade_watch);
+        let (Some(id), Some(store)) = (self.owner(), self.store()) else {
+            return TurnStatus::Idle;
+        };
+        let transcript = store.transcript(id);
+        let scene = activity.map(|(scene, _)| scene);
+        let status = watch.observe(TurnView {
+            thread: id,
+            waiting: self.ask().is_some() || scene == Some(Scene::Waiting),
+            active: transcript.and_then(Transcript::active_turn),
+            label: scene
+                .filter(|scene| scene.one_shot().is_none())
+                .unwrap_or(Scene::Thinking)
+                .label(),
+            result: store.last_result(id),
+            error: transcript.is_some_and(|transcript| transcript.error().is_some()),
         });
-        let last_outcome = owner
-            .and_then(|id| store?.last_result(id))
-            .map(|result| result.outcome);
-        let transcript_ended = transcript.is_some_and(|t| t.error().is_some() || t.interrupted());
-        TurnStatus::for_conversation(has_ask, active_label, last_outcome, transcript_ended)
+        self.arcade_watch = watch;
+        status
     }
 
-    fn mount_pocket_cabinet(
-        &mut self,
-        game: ox_desk_core::pocket_arcade::PocketGame,
-        status: TurnStatus,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        Self::dismiss_keyboard(window, cx);
-        let cabinet = cx.new(|_| PocketCabinet::new(game, status));
-        let sub = cx.subscribe(&cabinet, |app, _, event: &CabinetEvent, cx| match event {
-            CabinetEvent::Close => {
-                app.cabinet = None;
-                app.cabinet_sub = None;
-                cx.notify();
-            }
-            CabinetEvent::StashForApproval(paused) => {
-                app.stashed_cabinet = Some(*paused);
-                app.cabinet = None;
-                app.cabinet_sub = None;
-                cx.notify();
-            }
-        });
-        self.cabinet = Some(cabinet);
-        self.cabinet_sub = Some(sub);
-        cx.notify();
-    }
-
+    /// Open the cabinet on `kind`, or on whichever run was left when no game was asked for.
     fn open_pocket_cabinet(
         &mut self,
-        kind: ox_desk_core::pocket_arcade::CartridgeGame,
+        kind: Option<CartridgeGame>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.cabinet.is_some() {
-            self.cabinet = None;
-            self.cabinet_sub = None;
-            cx.notify();
+            self.leave_pocket_cabinet(cx);
             return;
         }
         let live = self
             .owner()
             .and_then(|id| scene::live_for_thread(self.store()?, id));
-        let status = self.current_turn_status(live);
-        let game = if let Some(mut saved) = self.stashed_cabinet.take() {
-            saved.resume();
-            saved
-        } else {
-            self.cabinet_seed = self.cabinet_seed.wrapping_add(1);
-            ox_desk_core::pocket_arcade::PocketGame::new(kind, self.cabinet_seed)
-        };
-        self.mount_pocket_cabinet(game, status, window, cx);
+        let status = self.arcade_turn_status(live);
+        let in_chat = self.screen == Screen::Conversation;
+        let game = Stash::open(&mut self.stashed_cabinet, kind, &mut self.cabinet_seed);
+        Self::dismiss_keyboard(window, cx);
+        let cabinet = cx.new(|_| PocketCabinet::new(game, status, in_chat));
+        self.cabinet_sub = Some(cx.subscribe(&cabinet, |app, _, left: &Left, cx| {
+            app.put_cabinet_away(left);
+            cx.notify();
+        }));
+        self.cabinet = Some(cabinet);
+        cx.notify();
     }
 
-    fn resume_stashed_cabinet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(mut saved) = self.stashed_cabinet.take() {
-            saved.resume();
-            let live = self
-                .owner()
-                .and_then(|id| scene::live_for_thread(self.store()?, id));
-            let status = self.current_turn_status(live);
-            self.mount_pocket_cabinet(saved, status, window, cx);
+    /// Take the cabinet down, if it is open, and keep the run.
+    fn leave_pocket_cabinet(&mut self, cx: &mut Context<Self>) {
+        if let Some(cabinet) = &self.cabinet {
+            let left = cabinet.read(cx).left();
+            self.put_cabinet_away(&left);
+            cx.notify();
         }
+    }
+
+    fn put_cabinet_away(&mut self, left: &Left) {
+        Stash::leave(&mut self.stashed_cabinet, left.game, left.interrupted);
+        self.cabinet = None;
+        self.cabinet_sub = None;
     }
 
     fn tap_home_marquee(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -7728,11 +8263,7 @@ impl Mobile {
         }));
         if unlocked {
             arcade::haptics::trigger(arcade::haptics::Haptic::Success);
-            self.open_pocket_cabinet(
-                ox_desk_core::pocket_arcade::CartridgeGame::Breakout,
-                window,
-                cx,
-            );
+            self.open_pocket_cabinet(None, window, cx);
         } else {
             cx.notify();
         }
@@ -7814,15 +8345,9 @@ impl Mobile {
             && self.composer.read(cx).focus_handle(cx).is_focused(window)
     }
 
-    /// A Done bar directly above the keyboard while a GPUI form field holds it.
+    /// Whether a GPUI form field holds the keyboard and needs a Done button.
     /// Conversation and terminal inputs integrate keyboard dismissal inline.
-    fn keyboard_done_bar(
-        &self,
-        window: &Window,
-        padding: gpui::Pixels,
-        bottom: gpui::Pixels,
-        cx: &mut Context<Self>,
-    ) -> Option<gpui::Div> {
+    fn keyboard_done_offered(&self, window: &Window, cx: &App) -> bool {
         // The TalkBack conversation panel is a system dialog with its own
         // field and keyboard; nothing behind it may compete for focus.
         #[cfg(target_os = "android")]
@@ -7837,37 +8362,40 @@ impl Mobile {
         let composer_inline_dismiss = self.android_composer_inline_dismiss(window, cx);
         #[cfg(not(target_os = "android"))]
         let composer_inline_dismiss = false;
-        if !crate::keyboard_dismiss::done_bar(
+        crate::keyboard_dismiss::done_bar(
             self.field_focused(window, cx),
             visible,
             composer_inline_dismiss || self.terminal_inline_dismiss(window, cx),
-        ) {
-            return None;
-        }
-        let palette = Palette::get(cx);
-        Some(
-            div()
-                .flex()
-                .flex_wrap()
-                .flex_shrink_0()
-                .justify_end()
-                .items_center()
-                .gap_2()
-                .px(padding)
-                .pt(px(4.))
-                .pb(bottom + px(4.))
-                .bg(rgb(palette.nav))
-                .border_t_1()
-                .border_color(rgb(palette.line))
-                .child(
-                    button("keyboard-done", "Done")
-                        .accessibility_label("Hide keyboard")
-                        .on_click(cx.listener(|_, _, window, cx| {
-                            Self::dismiss_keyboard(window, cx);
-                            cx.notify();
-                        })),
-                ),
         )
+    }
+
+    fn keyboard_done_button(cx: &mut Context<Self>) -> Button {
+        button("keyboard-done", "Done")
+            .accessibility_label("Hide keyboard")
+            .on_click(cx.listener(|_, _, window, cx| {
+                Self::dismiss_keyboard(window, cx);
+                cx.notify();
+            }))
+    }
+
+    /// The Done bar directly above the keyboard, inside `edges`.
+    fn keyboard_done_bar(edges: gpui::Edges<gpui::Pixels>, cx: &mut Context<Self>) -> gpui::Div {
+        let palette = Palette::get(cx);
+        div()
+            .flex()
+            .flex_wrap()
+            .flex_shrink_0()
+            .justify_end()
+            .items_center()
+            .gap_2()
+            .pl(edges.left)
+            .pr(edges.right)
+            .pt(px(4.))
+            .pb(edges.bottom + px(4.))
+            .bg(rgb(palette.nav))
+            .border_t_1()
+            .border_color(rgb(palette.line))
+            .child(Self::keyboard_done_button(cx))
     }
 
     #[cfg(all(target_os = "ios", target_abi = "sim"))]
@@ -7945,9 +8473,7 @@ impl Mobile {
         let approvals = if gallery_projects {
             2
         } else {
-            self.catalog
-                .approval_count()
-                .max(self.store().map_or(0, |store| store.asks().len()))
+            self.home_badge()
         };
         let locked = self.navigation_locked;
         let mono = cx.theme().mono_font_family.clone();
@@ -7984,8 +8510,12 @@ impl Mobile {
                 })
                 .active(move |style| style.bg(rgb(active_tab_bg)))
                 .child(
+                    // The badge is taller than the icon. It may overlap the
+                    // padding, but it must not move this tab's label or
+                    // make the whole bar taller.
                     div()
                         .flex()
+                        .h(px(14.))
                         .items_center()
                         .justify_center()
                         .gap(px(4.))
@@ -7993,8 +8523,9 @@ impl Mobile {
                         .when_some(badge.filter(|count| *count > 0), |row, count| {
                             row.child(
                                 div()
+                                    .flex_shrink_0()
                                     .px(px(5.))
-                                    .py(px(1.))
+                                    .line_height(gpui::relative(1.2))
                                     .rounded(px(4.))
                                     .bg(rgb(arcade::mix(palette.panel, palette.warning, 22)))
                                     .border_1()
@@ -8040,10 +8571,9 @@ impl Mobile {
                         Some(approvals),
                     )
                     .on_click(cx.listener(move |app, _, window, cx| {
-                        if !locked
-                            && app.screen != Screen::Projects
-                            && app.screen != Screen::ArcadeGallery
-                        {
+                        if app.screen == Screen::Projects {
+                            app.retap_tab(window, cx);
+                        } else if !locked && app.screen != Screen::ArcadeGallery {
                             arcade::haptics::trigger(arcade::haptics::Haptic::Light);
                             app.interrupt_tap();
                             app.navigate(Screen::Projects, window, cx);
@@ -8059,10 +8589,9 @@ impl Mobile {
                         None,
                     )
                     .on_click(cx.listener(move |app, _, window, cx| {
-                        if !locked
-                            && app.screen != Screen::Hosts
-                            && app.screen != Screen::ArcadeGallery
-                        {
+                        if app.screen == Screen::Hosts {
+                            app.retap_tab(window, cx);
+                        } else if !locked && app.screen != Screen::ArcadeGallery {
                             arcade::haptics::trigger(arcade::haptics::Haptic::Light);
                             app.interrupt_tap();
                             app.open_hosts(window, cx);
@@ -8078,10 +8607,9 @@ impl Mobile {
                         None,
                     )
                     .on_click(cx.listener(move |app, _, window, cx| {
-                        if !locked
-                            && app.screen != Screen::Settings
-                            && app.screen != Screen::ArcadeGallery
-                        {
+                        if app.screen == Screen::Settings {
+                            app.retap_tab(window, cx);
+                        } else if !locked && app.screen != Screen::ArcadeGallery {
                             arcade::haptics::trigger(arcade::haptics::Haptic::Light);
                             app.interrupt_tap();
                             app.navigate(Screen::Settings, window, cx);
@@ -8093,47 +8621,127 @@ impl Mobile {
     }
     #[cfg(target_os = "ios")]
     fn handle_edge_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.navigation_locked {
-            return;
+        if self.go_back(window, cx) {
+            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
         }
-        // Dismiss open conversation sheets before popping the screen.
-        if self.screen == Screen::Conversation {
-            if self.session_actions.thread().is_some() {
-                self.session_actions.close();
-                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                cx.notify();
-                return;
-            }
-            if self.access_picker.belongs_to(self.owner()) {
-                self.access_picker.close();
-                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                cx.notify();
-                return;
-            }
-            if self.file_preview.is_open() {
-                self.close_file_preview(cx);
-                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                return;
-            }
-            if self.conversation_tools_open {
-                self.conversation_tools_open = false;
-                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                cx.notify();
-                return;
-            }
-        }
-        let Some(back) = self.screen_back(cx) else {
-            return;
-        };
+    }
+
+    /// The tab in front was tapped again: return to the top, and from there
+    /// read Home's hosts again.
+    fn retap_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-        self.interrupt_tap();
-        if self.screen == Screen::Routines {
-            self.routines_back(window, cx);
-        } else if self.screen == Screen::Pair {
-            self.leave_pair(window, cx);
-        } else {
-            self.navigate(back, window, cx);
+        if self.screen != Screen::Projects {
+            self.tab_scroll.set_offset(gpui::Point::default());
+        } else if !self.home_at_top() {
+            self.reveal_home_header();
+        } else if !self.busy {
+            self.refresh_all_hosts(window, cx);
         }
+        cx.notify();
+    }
+
+    /// The room between the system bars, and what the keyboard takes of it.
+    fn room(&self, window: &Window) -> Room {
+        let size = window.viewport_size();
+        #[cfg(target_os = "android")]
+        {
+            let bars = window.insets().effective();
+            let open = crate::screen_insets::android(window, self.keyboard_px);
+            Room::new(
+                f32::from(size.width - bars.left - bars.right),
+                f32::from(size.height - bars.top - bars.bottom),
+                f32::from(open.bottom - bars.bottom),
+            )
+        }
+        #[cfg(target_os = "ios")]
+        {
+            Room::iphone(
+                f32::from(size.width),
+                f32::from(size.height),
+                gpui_mobile::keyboard_height(),
+            )
+        }
+    }
+
+    /// Android asked to go back, by gesture or by key.
+    #[cfg(target_os = "android")]
+    fn system_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The keyboard closes before anything behind it moves.
+        if self.keyboard_px > 0 && self.field_focused(window, cx) {
+            Self::dismiss_keyboard(window, cx);
+            cx.notify();
+            return;
+        }
+        if self.go_back(window, cx) {
+            log::info!("OX Mobile went back inside the app");
+        }
+    }
+
+    /// Where Back leads from this screen. Android's Back also returns Home from
+    /// the Settings tab before it leaves the app; no other platform draws or
+    /// swipes Back on that root.
+    fn back_destination(&self, cx: &App) -> Option<Screen> {
+        self.screen_back(cx).or_else(|| {
+            (cfg!(target_os = "android") && self.screen == Screen::Settings)
+                .then_some(Screen::Projects)
+        })
+    }
+
+    fn back_step(&self, cx: &App) -> Option<back::Step> {
+        let conversation = self.screen == Screen::Conversation;
+        let layers = back::Layers {
+            cabinet: self.cabinet.is_some(),
+            session_actions: conversation && self.session_actions.thread().is_some(),
+            access_picker: conversation && self.access_picker.belongs_to(self.owner()),
+            file_preview: conversation && self.file_preview.is_open(),
+            conversation_tools: conversation && self.conversation_tools_open,
+            home_actions: self.screen == Screen::Projects && self.overview.more_open,
+            project_settings: self.screen == Screen::Project && self.projects_ui.show_settings,
+        };
+        // The configuration editor hides Back until it is saved or cancelled.
+        let editing =
+            self.screen == Screen::AdvancedConfiguration && self.screen_back(cx).is_none();
+        back::next(
+            layers,
+            editing || self.back_destination(cx).is_some(),
+            editing || self.navigation_locked,
+        )
+    }
+
+    /// Back, from the header button, the iOS edge swipe or Android's system
+    /// Back. Returns whether anything changed.
+    fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        use back::Step;
+
+        let Some(step) = self.back_step(cx) else {
+            return false;
+        };
+        match step {
+            Step::Held => return false,
+            // The same as the cabinet's Close: an unfinished run is kept.
+            Step::Cabinet => self.leave_pocket_cabinet(cx),
+            Step::SessionActions => self.session_actions.close(),
+            Step::AccessPicker => self.access_picker.close(),
+            Step::FilePreview => self.close_file_preview(cx),
+            Step::ConversationTools => self.conversation_tools_open = false,
+            Step::HomeActions => self.overview.more_open = false,
+            // Back steps out of Project Settings first, the way its Done
+            // button does, so one Back never skips the project.
+            Step::ProjectSettings => self.projects_ui.show_settings = false,
+            Step::Screen => {
+                let Some(back) = self.back_destination(cx) else {
+                    return false;
+                };
+                self.interrupt_tap();
+                match self.screen {
+                    Screen::Routines => self.routines_back(window, cx),
+                    Screen::Pair => self.leave_pair(window, cx),
+                    _ => self.navigate(back, window, cx),
+                }
+            }
+        }
+        cx.notify();
+        true
     }
 
     fn screen_back(&self, cx: &App) -> Option<Screen> {
@@ -8285,8 +8893,49 @@ impl Mobile {
         cx.notify();
     }
 
+    /// What the strip under the header says while a request holds the screen.
+    fn busy_label(&self) -> &'static str {
+        if self.navigation_locked {
+            "Connecting to the host…"
+        } else if self.recovery.is_opening() {
+            "Reconnecting to host…"
+        } else if self.catalog.pending().is_some() {
+            "Opening the conversation…"
+        } else {
+            "Working…"
+        }
+    }
+
+    /// The moment before the saved pairing is read. Showing the pair form
+    /// here would flash it at everyone who has paired already.
+    fn booting_screen(&self, cx: &Context<Self>) -> impl IntoElement {
+        let palette = Palette::get(cx);
+        column()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .child(arcade::marquee(palette, false, false))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(palette.muted))
+                    .child("Opening OX…"),
+            )
+    }
+
     fn pair_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::get(cx);
+        let muted = |text: &'static str| div().text_sm().text_color(rgb(palette.muted)).child(text);
+        let hint = |about_form| {
+            self.pair_hint
+                .filter(|hint| hint.about_form() == about_form)
+                .map(|hint| {
+                    div()
+                        .text_sm()
+                        .text_color(rgb(palette.warning))
+                        .child(hint.text())
+                })
+        };
         let hero = arcade::card(palette)
             .child(
                 div()
@@ -8302,21 +8951,20 @@ impl Mobile {
                             .child(arcade::marquee(palette, false, false))
                             .child(self.arcade_runner.clone()),
                     )
-                    .child(arcade::status_pill(
-                        palette,
-                        if self.busy { Tone::Warning } else { Tone::Accent },
-                        if self.busy { "CONNECTING" } else { "READY" },
-                        cx,
-                    )),
+                    .when(self.busy, |row| {
+                        row.child(arcade::status_pill(
+                            palette,
+                            Tone::Warning,
+                            "CONNECTING",
+                            cx,
+                        ))
+                    }),
             )
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(rgb(palette.muted))
-                    .child(
-                        "Run ox host pair on your host, or open Remote access in OX Desktop, then scan or paste the invitation. It reaches the host by its key, from any network.",
-                    ),
-            )
+            .child(muted(
+                "Pair with your host, the computer your agents run on. In OX Desktop there, open Settings → Remote access and choose Pair a device. On a server, run:",
+            ))
+            .child(arcade::mono_well(palette, cx).child("ox host pair"))
+            .child(muted("Then scan the QR code, or paste the invitation link."))
             .child(
                 arcade::primary_keycap(
                     button(
@@ -8331,7 +8979,15 @@ impl Mobile {
                 )
                 .disabled(self.busy || self.qr_scanning)
                 .on_click(cx.listener(|app, _, window, cx| app.open_qr_scanner(window, cx))),
-            );
+            )
+            .child(
+                button("pair-paste", "Paste invitation")
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|app, _, window, cx| {
+                        app.paste_pairing_invitation(window, cx);
+                    })),
+            )
+            .children(hint(false));
         let pair = button(
             "pair",
             if self.busy {
@@ -8344,19 +9000,17 @@ impl Mobile {
         .on_click(cx.listener(|app, _, window, cx| app.start_pair(window, cx)));
         let manual = arcade::card(palette)
             .child(keyboard_on_tap(
-                Input::new(&self.address).disabled(self.busy),
+                Input::new(&self.address).min_h(px(arcade::TOUCH_TARGET)).disabled(self.busy),
                 self.address.read(cx).focus_handle(cx),
             ))
             .child(keyboard_on_tap(
-                Input::new(&self.code).disabled(self.busy),
+                Input::new(&self.code).min_h(px(arcade::TOUCH_TARGET)).disabled(self.busy),
                 self.code.read(cx).focus_handle(cx),
             ))
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(rgb(palette.muted))
-                    .child("Paste an invitation link or enter the host address and code. For an open pairing window, leave the code blank."),
-            )
+            .child(muted(
+                "Paste an invitation link, or enter the host address and its pairing code. Leave the code blank if the host is waiting for a device.",
+            ))
+            .children(hint(true))
             .child(pair);
         let display = arcade::card(palette)
             .child(self.text_size_button(cx))
@@ -8458,9 +9112,9 @@ impl Mobile {
                             app.open_browse(window, cx)
                         }))),
             )
-            .children(self.saved_home_note(cx))
+            .children(self.saved_home_note(entity, window, cx))
             .children(self.needs_you_action(entity, window))
-            .children(self.catalog_reconnect_action(entity, window))
+            .children(self.catalog_reconnect_action(entity, window, cx))
             .when(self.browsing_unavailable, |view| {
                 view.child(arcade::banner(
                     palette,
@@ -8476,7 +9130,7 @@ impl Mobile {
                     arcade::card(palette)
                         .items_center()
                         .py(px(18.))
-                        .child(arcade::ox(palette, 0, 2.))
+                        .child(self.pet_ox.clone())
                         .child(arcade::eyebrow(palette, Tone::Accent, "NO PROJECTS YET", cx))
                         .child(
                             div()
@@ -8766,7 +9420,10 @@ impl Mobile {
     fn apply_appearance(&self, cx: &mut Context<Self>) {
         let dark = self.appearance.resolves_dark(platform_is_dark());
         #[cfg(target_os = "ios")]
-        ios_appearance::apply(self.appearance.ios_style_code());
+        {
+            ios_appearance::apply(self.appearance.ios_style_code());
+            ios_appearance::apply_text_size(self.text_size);
+        }
         arcade::apply_theme(cx, dark, self.resolved_font_px(), self.motion_allowed());
         self.markdown_cache.borrow_mut().clear();
         #[cfg(target_os = "android")]
@@ -8855,6 +9512,8 @@ impl Mobile {
     }
 
     fn apply_text_size(&self, cx: &mut Context<Self>) {
+        #[cfg(target_os = "ios")]
+        ios_appearance::apply_text_size(self.text_size);
         let font_px = self.resolved_font_px();
         if cx.theme().font_size != px(font_px) {
             arcade::apply_font_size(cx, font_px);
@@ -8873,7 +9532,7 @@ impl Mobile {
     fn text_size_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::get(cx);
         #[cfg(target_os = "ios")]
-        let detail = "The message box follows your iPhone's system text size.";
+        let detail = "Default also follows your iPhone's text size in the message box.";
         #[cfg(target_os = "android")]
         let detail = "System follows Android. Larger and Largest use fixed sizes.";
         scroll("text-size")
@@ -8927,6 +9586,7 @@ impl Mobile {
     fn hosts_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::get(cx);
         scroll("paired-hosts")
+            .track_scroll(&self.tab_scroll)
             .when(self.all_hosts_offered() && !self.reordering(Screen::Hosts), |view| {
                 view.child(
                     button("all-hosts-home", "All hosts")
@@ -8945,17 +9605,21 @@ impl Mobile {
             .when(self.reordering(Screen::Hosts), |view| {
                 view.child(self.host_order_editor(cx))
             })
-            .when(self.busy, |view| {
+            .when(self.hosts.is_empty() && self.hosts_refresh.is_some(), |view| {
                 view.child(arcade::card(palette).child("Loading hosts…"))
             })
-            .when(self.hosts.is_empty() && !self.busy, |view| {
+            .when(self.hosts.is_empty() && self.hosts_refresh.is_none(), |view| {
                 view.child(
-                    arcade::card(palette).child(
-                        div()
-                            .text_sm()
-                            .text_color(rgb(palette.muted))
-                            .child("No hosts are saved on this phone yet."),
-                    ),
+                    arcade::card(palette)
+                        .items_center()
+                        .py(px(18.))
+                        .child(self.pet_ox.clone())
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(rgb(palette.muted))
+                                .child("No hosts are saved on this phone yet."),
+                        ),
                 )
             })
             .children(
@@ -9866,8 +10530,9 @@ impl Mobile {
                 view.child(self.connection(entity, window, cx))
             })
             .child(
-                arcade::primary_keycap(button("new-conversation", "New conversation"), palette)
+                self.primary_action(button("new-conversation", "New conversation"), palette)
                     .w_full()
+                    .disabled(self.recovery.refused())
                     .on_click(window.listener_for(entity, |app, _, window, cx| {
                         app.interrupt_tap();
                         app.creating = true;
@@ -9920,7 +10585,7 @@ impl Mobile {
                         arcade::card(palette)
                             .items_center()
                             .py(px(20.))
-                            .child(arcade::ox(palette, 0, 2.))
+                            .child(self.pet_ox.clone())
                             .child(arcade::eyebrow(
                                 palette,
                                 Tone::Accent,
@@ -11017,6 +11682,7 @@ impl Mobile {
         // well within the main-thread stack budget while scrolling. Rows are
         // direct children, never nested inside a second card.
         scroll("host-settings")
+            .track_scroll(&self.tab_scroll)
             .child(switch_host)
             .child(arcade::section_rule(palette, "HOST & FLEET", cx))
             .child(self.outside_preview_setting(cx))
@@ -11509,7 +12175,7 @@ impl Mobile {
             return;
         };
         let request = Self::read_clipboard(cx)
-            .ok_or("Copy a pairing link from the destination host first.")
+            .ok_or("Copy an invitation link from the destination host first.")
             .and_then(key_transfer::PairDestination::from_clipboard);
         let request = match request {
             Ok(request) => request,
@@ -12201,95 +12867,6 @@ impl Mobile {
         view
     }
 
-    fn connection(&self, entity: &Entity<Self>, window: &Window, cx: &App) -> AnyElement {
-        let palette = Palette::get(cx);
-        let banner = match self.store().map(Store::state) {
-            Some(Connection::Connecting) => {
-                return arcade::banner(
-                    palette,
-                    Tone::Accent,
-                    "CONNECTING",
-                    "Connecting to the host…",
-                    cx,
-                )
-                .into_any_element();
-            }
-            Some(Connection::SignInRequired) => (!self.dismissed_sign_in).then(|| {
-                arcade::banner_dismiss(
-                    palette,
-                    Tone::Warning,
-                    "SIGN IN",
-                    SIGN_IN_TO_RUNTIME,
-                    "dismiss-connection-sign-in",
-                    window.listener_for(entity, |app, _, _, cx| {
-                        app.dismissed_sign_in = true;
-                        cx.notify();
-                    }),
-                    cx,
-                )
-            }),
-            Some(Connection::Closed(reason)) => {
-                (self.dismissed_connection_error.as_deref() != Some(reason.as_str())).then(|| {
-                    let dismissed = reason.clone();
-                    arcade::banner_dismiss(
-                        palette,
-                        Tone::Error,
-                        "DISCONNECTED",
-                        reason.clone(),
-                        "dismiss-connection-closed",
-                        window.listener_for(entity, move |app, _, _, cx| {
-                            app.dismissed_connection_error = Some(dismissed.clone());
-                            cx.notify();
-                        }),
-                        cx,
-                    )
-                })
-            }
-            _ => return div().into_any_element(),
-        };
-        column()
-            .flex_shrink_0()
-            .children(banner)
-            .child(
-                button(
-                    "reconnect",
-                    if self.busy {
-                        "Reconnecting…"
-                    } else {
-                        "Reconnect"
-                    },
-                )
-                .w_full()
-                .disabled(self.busy)
-                .on_click(window.listener_for(entity, |app, _, window, cx| {
-                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                    app.dismissed_connection_error = None;
-                    app.dismissed_sign_in = false;
-                    app.interrupt_tap();
-                    if let Some(scope) = app.scope.clone() {
-                        app.connect_scope(scope, window, cx);
-                    }
-                })),
-            )
-            .when(
-                self.screen == Screen::Conversation
-                    && self.terminal_project().is_some()
-                    && self.client.is_some(),
-                |view| {
-                    view.child(
-                        button("connection-terminal", "Open project terminal")
-                            .w_full()
-                            .min_h(px(arcade::TOUCH_TARGET))
-                            .disabled(self.busy)
-                            .on_click(window.listener_for(entity, |app, _, window, cx| {
-                                app.open_project_terminal(window, cx);
-                            })),
-                    )
-                },
-            )
-            .into_any_element()
-    }
-
     fn worker_binding(&self) -> Option<crate::session_usage::Binding> {
         Some(crate::session_usage::Binding::new(
             self.client.as_ref()?.local_pairing_id().to_owned(),
@@ -12780,6 +13357,7 @@ impl Mobile {
             // its flex row. Give the open sheet its own visible touch surface.
             return column().flex_1().min_h_0().child(sheet);
         }
+        let room = self.room(window);
         let inline_terminal = self.inline_terminal_is_current();
         // A reviewed command stands in for its approval. A shell does not, so
         // a request that arrives while one is open stays answerable.
@@ -12787,8 +13365,6 @@ impl Mobile {
         let store = self.store();
         let owner = self.owner();
         let transcript = owner.and_then(|id| store?.transcript(id));
-        // A phone on its side has no room for the transcript above a request.
-        let ask_fills = short_window(window) && !inline_review && self.ask().is_some();
         let workers = self.worker_counts();
         let inline_workers = workers.active > 0
             && window.viewport_size().width
@@ -12828,13 +13404,11 @@ impl Mobile {
         #[cfg(target_os = "android")]
         let running = transcript.is_some_and(|transcript| transcript.active_turn().is_some());
         #[cfg(target_os = "android")]
-        let can_send = self.can_submit()
-            && store.is_some_and(|store| {
-                native_transcript::has_draft_input(
-                    store.draft(owner),
-                    store.draft_images(owner).len(),
-                )
-            });
+        let has_input = store.is_some_and(|store| {
+            native_transcript::has_draft_input(store.draft(owner), store.draft_images(owner).len())
+        });
+        #[cfg(target_os = "android")]
+        let can_send = self.can_submit() && has_input;
         #[cfg(target_os = "android")]
         let suggestions = {
             let input = self.composer.read(cx);
@@ -13148,15 +13722,22 @@ impl Mobile {
             drawer
         });
 
+        // With little height, what is being typed or answered comes first: the
+        // controls and the transcript return with the keyboard or the answer.
+        let answering = room.short && !inline_review && self.ask().is_some();
         column()
             .flex_1()
             .min_h_0()
-            .child(header_card)
+            .when(!room.slim && !answering, |view| {
+                view.child(header_card)
+                    .children(self.needs_you_elsewhere(&cx.entity(), window))
+            })
             .when_some(self.find_match_bar(cx), |view, bar| view.child(bar))
             .when_some(tools_drawer, |view, drawer| view.child(drawer))
             .children(
                 owner
                     .zip(session_messages)
+                    .filter(|_| !room.slim && !answering)
                     .and_then(|(owner, messages)| self.sent_messages(owner, messages, cx)),
             )
             .when(!self.recovery.in_progress(), |view| {
@@ -13192,7 +13773,7 @@ impl Mobile {
                             |progress, name| {
                                 let generation = self.move_offer_generation;
                                 progress.child(
-                                    arcade::primary_keycap(
+                                    self.primary_action(
                                         button(
                                             "open-moved-conversation",
                                             format!("Open on {name}"),
@@ -13278,11 +13859,14 @@ impl Mobile {
                 },
             )
             .when(
-                !has_transcript && guardian.is_none() && !ask_fills,
+                !has_transcript && guardian.is_none() && !answering,
                 |view| {
                     let stage = conversation_view::empty_stage(
                         owner.is_some(),
-                        store.is_some_and(|store| store.state() == &Connection::Ready),
+                        self.recovery.in_progress()
+                            || store.is_some_and(|store| {
+                                matches!(store.state(), Connection::Ready | Connection::Connecting)
+                            }),
                         transcript.map(|transcript| conversation_view::History {
                             ready: transcript.is_ready() && !transcript.is_loading(),
                             failed: transcript.error().is_some(),
@@ -13348,7 +13932,7 @@ impl Mobile {
                     )
                 },
             )
-            .when(has_transcript && !ask_fills, |view| {
+            .when(has_transcript && !answering, |view| {
                 // Snapshot list layout before GPUI's `List::prepaint` borrows `self.list` mutably
                 // to invoke the row callback; borrowing `self.list` inside the callback panics.
                 let viewport_h = self.list.viewport_bounds().size.height;
@@ -13404,8 +13988,11 @@ impl Mobile {
                 #[cfg(target_os = "android")]
                 let mut controls = controls;
                 #[cfg(target_os = "android")]
-                if !suggestions.is_empty() {
-                    controls.push(self.suggestion_list(suggestions, cx).into_any_element());
+                if !suggestions.is_empty() && room.suggestions_height() >= arcade::TOUCH_TARGET {
+                    controls.push(
+                        self.suggestion_list(suggestions, room.suggestions_height(), cx)
+                            .into_any_element(),
+                    );
                 }
                 #[cfg(target_os = "android")]
                 let composer_inline_dismiss = self.android_composer_inline_dismiss(window, cx);
@@ -13415,14 +14002,36 @@ impl Mobile {
                         .flex_shrink_0()
                         .gap(px(8.))
                         .p(px(10.))
+                        .when(room.short, |composer| {
+                            composer.gap(px(4.)).px(px(6.)).py(px(4.))
+                        })
+                        .when(room.short && room.wide, |composer| {
+                            composer.flex_row().items_end()
+                        })
                         .rounded(px(arcade::CARD_RADIUS))
                         .bg(rgb(palette.nav))
                         .border_1()
                         .border_color(rgb(palette.line))
-                        .child(keyboard_on_tap(
-                            Textarea::new(&self.composer),
-                            self.composer.read(cx).focus_handle(cx),
-                        ))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .when(room.short && room.wide, |field| field.flex_1())
+                                .capture_action(cx.listener(
+                                    |app, _: &gpui_component::input::Paste, _, cx| {
+                                        // The editor pastes text and ignores an image.
+                                        if app.paste_image(cx) {
+                                            cx.stop_propagation();
+                                            // Only a paste the editor handles closes its menu.
+                                            app.composer
+                                                .update(cx, |input, cx| input.close_edit_menu(cx));
+                                        }
+                                    },
+                                ))
+                                .child(keyboard_on_tap(
+                                    Textarea::new(&self.composer),
+                                    self.composer.read(cx).focus_handle(cx),
+                                )),
+                        )
                         .child(
                             div()
                                 .flex()
@@ -13473,16 +14082,21 @@ impl Mobile {
                                         ))
                                     },
                                 )
-                                .child(
-                                    arcade::primary_keycap(
-                                        button("send", if running { "Steer" } else { "Send" }),
-                                        palette,
+                                // During a turn, Steer appears once there is something to send.
+                                .when(!running || has_input, |row| {
+                                    row.child(
+                                        self.primary_action(
+                                            button("send", if running { "Steer" } else { "Send" }),
+                                            palette,
+                                        )
+                                        .disabled(!can_send)
+                                        .on_click(
+                                            cx.listener(|app, _, window, cx| {
+                                                app.submit(window, cx)
+                                            }),
+                                        ),
                                     )
-                                    .disabled(!can_send)
-                                    .on_click(
-                                        cx.listener(|app, _, window, cx| app.submit(window, cx)),
-                                    ),
-                                ),
+                                }),
                         )
                         .into_any_element(),
                 );
@@ -13497,6 +14111,7 @@ impl Mobile {
     fn suggestion_list(
         &self,
         rows: Vec<SuggestionRow>,
+        height: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let palette = Palette::get(cx);
@@ -13505,7 +14120,7 @@ impl Mobile {
             .id("composer-suggestions")
             .p(px(6.))
             .gap(px(4.))
-            .max_h(px(224.))
+            .max_h(px(height))
             .overflow_y_scroll();
         for (index, row) in rows.into_iter().enumerate() {
             let title = row.title().to_owned();
@@ -13642,6 +14257,11 @@ impl Mobile {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let palette = Palette::get(cx);
+        let room = self.room(window);
+        // In landscape the decisions sit beside the detail; in a short, narrow
+        // window they share a row under it.
+        let beside = room.short && room.wide;
+        let in_a_row = room.short && !room.wide;
         let review = self.reviewed_ask(&ask.id);
         let asks = self.store().map(|store| store.asks()).unwrap_or_default();
         let total = asks.len();
@@ -13732,17 +14352,23 @@ impl Mobile {
         if let Some(changes) = changes {
             content = content.child(self.approval_changes(ask, changes, cx));
         }
+        if in_a_row {
+            content = content.children(ask.decisions().iter().filter_map(|decision| {
+                let detail = decision.detail.as_ref()?;
+                Some(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(palette.muted))
+                        .child(format!("{}: {detail}", decision.label)),
+                )
+            }));
+        }
         let primary_allow_index = ask.decisions().iter().position(|d| {
             arcade::haptics::approval_haptic(&d.label) == arcade::haptics::Haptic::Success
         });
-        let size = window.viewport_size();
-        let short = short_window(window);
-        let side_by_side = short && size.width >= px(560.);
-        // Buttons in a row keep every decision in view where height is scarce.
-        let wrap_decisions = short && !side_by_side;
         let decisions = column()
             .gap_2()
-            .when(wrap_decisions, |row| row.flex_row().flex_wrap().items_end())
+            .when(in_a_row, |row| row.flex_row().flex_wrap())
             .children(ask.decisions().iter().enumerate().map(|(index, decision)| {
                 let review = review.clone();
                 let haptic = arcade::haptics::approval_haptic(&decision.label);
@@ -13754,7 +14380,7 @@ impl Mobile {
                 };
                 let base = button(("decision", index), decision.label.clone()).w_full();
                 let decision_btn = if is_primary {
-                    arcade::primary_keycap(base, palette)
+                    self.primary_action(base, palette)
                 } else if is_negative {
                     base.danger().h(px(arcade::PRIMARY_HEIGHT))
                 } else {
@@ -13764,15 +14390,18 @@ impl Mobile {
                     .store()
                     .is_some_and(|store| store.answering_ask(&ask.id));
                 column()
-                    .when(wrap_decisions, |choice| choice.flex_1().min_w(px(120.)))
-                    .when_some(decision.detail.as_ref(), |choice, detail| {
-                        choice.child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(palette.muted))
-                                .child(detail.clone()),
-                        )
-                    })
+                    .when(in_a_row, |choice| choice.flex_1().min_w(px(120.)))
+                    .when_some(
+                        decision.detail.as_ref().filter(|_| !in_a_row),
+                        |choice, detail| {
+                            choice.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(palette.muted))
+                                    .child(detail.clone()),
+                            )
+                        },
+                    )
                     .child(
                         decision_btn
                             .accessibility_label(label)
@@ -13851,7 +14480,7 @@ impl Mobile {
                         }))
                         .when(choices.is_empty() || question.is_other, |row| {
                             row.child(keyboard_on_tap(
-                                Input::new(field),
+                                Input::new(field).min_h(px(arcade::TOUCH_TARGET)),
                                 field.read(cx).focus_handle(cx),
                             ))
                         })
@@ -13930,23 +14559,23 @@ impl Mobile {
             .child(content);
         // Shrink the detail first to keep ordinary decisions pinned. If the
         // controls alone exceed the available space, scroll the whole pane.
-        let height = size.height.as_f32();
-        let detail_cap = if short {
-            height
-        } else if changes_shown {
+        let height = window.viewport_size().height.as_f32();
+        let detail_cap = px(if changes_shown {
             // A diff needs lines around it to be judged.
             (height * 0.45).clamp(120., 420.)
         } else {
             (height * 0.36).clamp(120., 280.)
-        };
+        });
         let detail = div()
             .id("approval-detail")
             .flex_shrink_1()
             .min_h(px(arcade::TOUCH_TARGET))
             .overflow_y_scroll()
             .child(pane);
-        let controls =
+        let sheet = column().id("approval").flex_shrink_1().gap_2();
+        let answers =
             column()
+                .gap_2()
                 .when_some(self.interactive_terminal_button(ask, cx), |view, button| {
                     view.child(button)
                 })
@@ -13962,31 +14591,25 @@ impl Mobile {
                         }),
                     ))
                 });
-        if side_by_side {
-            return div()
-                .id("approval")
-                .flex()
-                .flex_row()
+        if beside {
+            sheet
                 .flex_1()
-                .min_h_0()
-                .gap_2()
+                .flex_row()
                 .child(detail.flex_1().min_w_0().h_full())
                 .child(
-                    controls
-                        .id("approval-controls")
-                        .w(px(260.))
+                    answers
+                        .id("approval-answers")
+                        .w(relative(0.4))
                         .h_full()
                         .overflow_y_scroll(),
-                );
+                )
+        } else {
+            sheet
+                .max_h(relative(if room.short { 1. } else { 0.55 }))
+                .overflow_y_scroll()
+                .child(detail.when(!room.short, |detail| detail.max_h(detail_cap)))
+                .child(answers)
         }
-        column()
-            .id("approval")
-            .flex_shrink_1()
-            .max_h(relative(if short { 1. } else { 0.55 }))
-            .overflow_y_scroll()
-            .gap_2()
-            .child(detail.max_h(px(detail_cap)))
-            .child(controls)
     }
 
     /// What an approval is about: the exact command, or the changes it applies
@@ -14281,7 +14904,7 @@ impl Mobile {
                         .items_center()
                         .gap_2()
                         .child(div().flex_1().min_w_0().child(keyboard_on_tap(
-                            Input::new(&self.find_input),
+                            Input::new(&self.find_input).min_h(px(arcade::TOUCH_TARGET)),
                             self.find_input.read(cx).focus_handle(cx),
                         )))
                         .when(has_query, |row| {
@@ -15990,11 +16613,6 @@ impl Mobile {
         if succeeded {
             arcade::haptics::trigger(arcade::haptics::Haptic::Light);
         }
-        // GPUI's Android editor reads its own clipboard store for in-app paste.
-        #[cfg(target_os = "android")]
-        if succeeded {
-            cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
-        }
         let stamp = state.record_copy(kind, succeeded);
         cx.notify();
         cx.spawn(async move |view, cx| {
@@ -16269,12 +16887,6 @@ fn link_activated(event: &ClickEvent) -> bool {
         ClickEvent::Keyboard(_) => true,
         ClickEvent::Touch(click) => !click.long_press,
     }
-}
-
-/// A phone on its side, or half of a split screen: too short for a request
-/// stacked above its decisions.
-fn short_window(window: &Window) -> bool {
-    window.viewport_size().height < px(480.)
 }
 
 fn patch_pending(status: &str) -> bool {

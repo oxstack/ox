@@ -65,6 +65,18 @@ impl Store {
         ))
     }
 
+    /// Whether a turn was running in `id` when this replica's link closed. The host
+    /// goes on without a client, so it may well be running still.
+    pub fn was_running(&self, id: &str) -> bool {
+        self.remote()
+            .and_then(|remote| remote.resume.kept.as_ref())
+            .is_some_and(|kept| {
+                kept.threads
+                    .iter()
+                    .any(|(thread, kept)| thread == id && kept.active_turn.is_some())
+            })
+    }
+
     /// This connection subscribed with `after`, and `resubscribe` asks the same
     /// connection for a snapshot instead.
     pub(in crate::store) fn set_resume(&mut self, after: Option<Cursor>, resubscribe: Resubscribe) {
@@ -216,6 +228,7 @@ impl Store {
         let remote = self.remote_mut();
         remote.answering_asks.clear();
         remote.await_new = None;
+        remote.stopping = lost_stops(std::mem::take(&mut remote.stopping));
         let options: Vec<_> = remote.unconfirmed_options.drain().map(|(_, t)| t).collect();
         for thread in options {
             self.changed.transcript(&thread);
@@ -369,6 +382,25 @@ mod tests {
         resumed.recover_from(&mut store);
         assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), 1);
         assert_ne!(resumed.state(), &Connection::Closed("gone".into()));
+    }
+
+    #[test]
+    fn a_resumed_replica_still_knows_a_stop_the_closed_link_carried() {
+        let mut previous = ready_replica();
+        previous
+            .transcripts
+            .entry("t".into())
+            .or_default()
+            .active_turn = Some("turn-1".into());
+        previous.dispatch(Action::Stop("t".into())).unwrap();
+        assert_eq!(previous.stop_state("t"), Some(StopState::Sent));
+        previous.apply(closed());
+        let (mut store, _) = resuming(at(3));
+        assert!(store.recover_from(&mut previous));
+        assert_eq!(store.stop_state("t"), Some(StopState::Lost));
+        // Stopping again follows the new request.
+        store.dispatch(Action::Stop("t".into())).unwrap();
+        assert_eq!(store.stop_state("t"), Some(StopState::Sent));
     }
 
     #[test]

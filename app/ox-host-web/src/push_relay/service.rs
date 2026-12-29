@@ -169,10 +169,10 @@ pub(crate) struct ActiveDelivery {
 impl Service {
     pub(crate) fn new(dir: PathBuf) -> Self {
         Self {
+            session_alerts: Mutex::new(session_alert::Cache::load(&dir)),
             dir,
             store: Arc::new(Mutex::new(None)),
             notify: Notify::new(),
-            session_alerts: Mutex::default(),
             live_activities: Default::default(),
         }
     }
@@ -459,6 +459,9 @@ impl Service {
             return Outcome::Done;
         };
         let present = member(device.as_str());
+        if !present {
+            self.session_alerts.lock().unwrap().forget(device.as_str());
+        }
         let local = match self.local_step(&device, present).await {
             Ok(local) => local,
             Err(_) => return Outcome::Retry,

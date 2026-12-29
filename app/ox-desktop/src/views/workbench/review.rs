@@ -3,14 +3,18 @@ use super::Workbench;
 use crate::appearance::Step;
 use crate::{
     appearance::Palette,
-    kit::{DropdownMenu, button, col, row, small},
+    kit::{
+        DropdownMenu, button, col, row,
+        selectable::{self, Surface},
+        small,
+    },
 };
 use gpui::{prelude::FluentBuilder, *};
-use gpui_component::{input::RopeExt, menu::PopupMenu};
+use gpui_component::{ActiveTheme, input::RopeExt, menu::PopupMenu};
 use ox_desk_core::actions::Action;
 use std::collections::HashMap;
 mod patch;
-use patch::{Cursor, Excerpt, Selection};
+use patch::{Excerpt, Selection};
 
 type FileKey = (String, String, String);
 
@@ -86,16 +90,9 @@ pub(super) struct ReviewPane {
     close_button: Option<FocusHandle>,
     previous_focus: Option<FocusHandle>,
     pinned: HashMap<String, String>,
-    expanded: HashMap<FileKey, Vec<Cursor>>,
+    /// Open files, with how many pages of each patch are shown.
+    expanded: HashMap<FileKey, usize>,
     selection: Option<FileSelection>,
-}
-
-impl ReviewPane {
-    fn clear_range(&mut self, key: &FileKey) {
-        if let Some(selection) = self.selection.as_mut().filter(|s| &s.key == key) {
-            selection.range = None;
-        }
-    }
 }
 
 fn review_turn_menu(
@@ -439,7 +436,7 @@ impl Workbench {
         let mut selection_bar = None;
         for (index, (path, patches)) in files.into_iter().enumerate() {
             let key = (owner.to_owned(), turn.to_owned(), path.to_owned());
-            let pages = self.review.expanded.get(&key);
+            let pages = self.review.expanded.get(&key).copied();
             let expanded = pages.is_some();
             let toggle_key = key.clone();
             let path_label = std::path::Path::new(path)
@@ -456,6 +453,8 @@ impl Workbench {
             let copy_thread = owner.to_owned();
             let copy_turn = turn.to_owned();
             let copy_path = path.to_owned();
+            let open_path = std::path::PathBuf::from(path);
+            let open_line = patch::first_changed_line(&patches);
             let mut file = col()
                 .gap_1()
                 .border_t_1()
@@ -475,7 +474,7 @@ impl Workbench {
                                 true,
                                 cx.listener(move |s, _, _, cx| {
                                     if s.review.expanded.remove(&toggle_key).is_none() {
-                                        s.review.expanded.insert(toggle_key.clone(), Vec::new());
+                                        s.review.expanded.insert(toggle_key.clone(), 1);
                                     } else if s
                                         .review
                                         .selection
@@ -495,7 +494,7 @@ impl Workbench {
                                 crate::kit::row()
                                     .flex_shrink_0()
                                     .gap(px(4.))
-                                    .font_family("monospace")
+                                    .font_family(cx.theme().mono_font_family.clone())
                                     .text_size(p.text(Step::Meta))
                                     .child(
                                         div().text_color(rgb(p.success)).child(format!("+{added}")),
@@ -505,36 +504,54 @@ impl Workbench {
                                     ),
                             )
                         })
-                        .child(button(
-                            p,
-                            ("copy-file-patch", index),
-                            if file_copied {
-                                "Copied ✓"
-                            } else {
-                                "Copy patch"
-                            },
-                            false,
-                            has_patch,
-                            cx.listener(move |s, _, _, cx| {
-                                if let Some(review) = s
-                                    .store
-                                    .as_ref()
-                                    .and_then(|store| store.transcript(&copy_thread))
-                                    .and_then(|t| t.reviews.get(&copy_turn))
-                                {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        review.file_patch(&copy_path),
-                                    ));
-                                    crate::kit::mark_copied(file_mark_key.clone(), cx);
-                                }
-                            }),
-                        )),
+                        .child(
+                            crate::kit::row()
+                                .flex_shrink_0()
+                                .gap_1()
+                                .child(
+                                    button(
+                                        p,
+                                        ("open-review-file", index),
+                                        "Open",
+                                        false,
+                                        true,
+                                        cx.listener(move |s, _, window, cx| {
+                                            s.preview_path(&open_path, open_line, window, cx)
+                                        }),
+                                    )
+                                    .tooltip("Open the file at its first change"),
+                                )
+                                .child(button(
+                                    p,
+                                    ("copy-file-patch", index),
+                                    if file_copied {
+                                        "Copied ✓"
+                                    } else {
+                                        "Copy patch"
+                                    },
+                                    false,
+                                    has_patch,
+                                    cx.listener(move |s, _, _, cx| {
+                                        if let Some(review) = s
+                                            .store
+                                            .as_ref()
+                                            .and_then(|store| store.transcript(&copy_thread))
+                                            .and_then(|t| t.reviews.get(&copy_turn))
+                                        {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                review.file_patch(&copy_path),
+                                            ));
+                                            crate::kit::mark_copied(file_mark_key.clone(), cx);
+                                        }
+                                    }),
+                                )),
+                        ),
                 );
             if let Some(pages) = pages {
                 if !has_patch {
                     file = file.child(small(p, "The runtime recorded this file without a patch."));
                 }
-                let page = patch::page(&patches, pages.last().cloned().unwrap_or_default());
+                let page = patch::pages(&patches, pages);
                 let selecting = self.review.selection.as_ref().filter(|s| s.key == key);
                 if let Some(selection) = selecting {
                     let excerpt = selection
@@ -590,16 +607,22 @@ impl Workbench {
                         ),
                     );
                 }
+                let more = page.next.is_some();
+                let mut lines = selectable::Lines::new(
+                    ("review-lines", index),
+                    Surface::Review.order(index, 0),
+                );
+                let mut rows = col().w_full().min_w_0();
                 for (line_index, line) in page.lines.into_iter().enumerate() {
                     let (ink, tint) = diff_line_style(&line.text, p);
                     let color = ink.unwrap_or(p.fg);
                     let content = div()
                         .w_full()
                         .min_w_0()
-                        .font_family("monospace")
+                        .font_family(cx.theme().mono_font_family.clone())
                         .text_size(p.text(Step::Meta))
                         .text_color(rgb(color))
-                        .child(line.text);
+                        .child(lines.line(line.text));
                     let selected = selecting.is_some_and(|selecting| {
                         selecting
                             .range
@@ -638,7 +661,7 @@ impl Workbench {
                             .h(px(21.))
                             .px_1()
                             .flex_shrink_0()
-                            .font_family("monospace")
+                            .font_family(cx.theme().mono_font_family.clone())
                             .text_size(p.text(Step::Meta))
                             .accessibility_label(description)
                             .into_any_element()
@@ -648,7 +671,7 @@ impl Workbench {
                                 .h(px(21.))
                                 .px_1()
                                 .flex_shrink_0()
-                                .font_family("monospace")
+                                .font_family(cx.theme().mono_font_family.clone())
                                 .text_size(p.text(Step::Meta))
                                 .text_color(rgb(p.muted))
                                 .child(number)
@@ -657,7 +680,7 @@ impl Workbench {
                     } else {
                         div().w(px(46.)).flex_shrink_0().into_any_element()
                     };
-                    file = file.child(
+                    rows = rows.child(
                         row()
                             .items_start()
                             .when(selected, |line| line.bg(rgb(p.hover)).rounded_sm())
@@ -668,42 +691,21 @@ impl Workbench {
                             .child(content),
                     );
                 }
-                if page.next.is_some() || !pages.is_empty() {
-                    let back = key.clone();
-                    file = file.child(
-                        row()
-                            .gap_1()
-                            .child(button(
-                                p,
-                                ("prev-patch", index),
-                                "Previous lines",
-                                false,
-                                !pages.is_empty(),
-                                cx.listener(move |s, _, _, cx| {
-                                    if let Some(stack) = s.review.expanded.get_mut(&back) {
-                                        stack.pop();
-                                    }
-                                    s.review.clear_range(&back);
-                                    cx.notify()
-                                }),
-                            ))
-                            .child(button(
-                                p,
-                                ("next-patch", index),
-                                "Next lines",
-                                false,
-                                page.next.is_some(),
-                                cx.listener(move |s, _, _, cx| {
-                                    if let (Some(stack), Some(next)) =
-                                        (s.review.expanded.get_mut(&key), page.next.clone())
-                                    {
-                                        stack.push(next);
-                                    }
-                                    s.review.clear_range(&key);
-                                    cx.notify()
-                                }),
-                            )),
-                    );
+                file = file.child(lines.around(rows));
+                if more {
+                    file = file.child(button(
+                        p,
+                        ("more-patch", index),
+                        "Show more lines",
+                        false,
+                        true,
+                        cx.listener(move |s, _, _, cx| {
+                            if let Some(pages) = s.review.expanded.get_mut(&key) {
+                                *pages += 1;
+                            }
+                            cx.notify()
+                        }),
+                    ));
                 }
             }
             pane = pane.child(file);
