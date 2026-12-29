@@ -162,6 +162,10 @@ pub(super) struct Discovery {
     // Cold host rows carry worker updates even before native discovery supplies their titles.
     worker_notices: HashMap<ox_desk_core::host_protocol::Scope, HashMap<String, String>>,
     archived: HashMap<ox_desk_core::host_protocol::Scope, HashSet<String>>,
+    /// Folders whose unsent first message waits for an approval.
+    drafts_waiting: HashSet<HostScope>,
+    /// The live list is current. After a disconnect it keeps its last rows.
+    connected: bool,
     watch: Option<platform::CatalogWatch>,
     pub revision: usize,
     pub indexed: Option<IndexState>,
@@ -634,6 +638,28 @@ impl Discovery {
             })
             .count()
     }
+    /// What this host's threads are doing, for the Home scene. Nothing while the host is
+    /// offline: its last answer may no longer be true.
+    pub(super) fn fleet(&self) -> ox_desk_core::home_scene::Fleet {
+        let mut fleet = ox_desk_core::home_scene::Fleet::default();
+        if !self.connected {
+            return fleet;
+        }
+        fleet.waiting = self.drafts_waiting.len();
+        for h in &self.hosted {
+            let archived = self.archived.iter().any(|(origin, ids)| {
+                origin.route == h.route
+                    && origin.project == h.saved.row.cwd
+                    && ids.contains(&h.saved.row.id)
+            });
+            match h.status.as_str() {
+                "running" if !archived => fleet.live += 1,
+                "needs_input" => fleet.waiting += 1,
+                _ => {}
+            }
+        }
+        fleet
+    }
     /// Fold or unfold one day group of the sidebar.
     pub(super) fn toggle_day(&mut self, day: Option<chrono::NaiveDate>) {
         if !self.folded_days.remove(&day) {
@@ -662,7 +688,13 @@ impl Discovery {
         };
         self.worker_notices.get(&scope)?.get(id).map(String::as_str)
     }
+    /// Take one event of the live list. Returns whether anything shown from it changed.
     fn live_event(&mut self, event: platform::CatalogEvent) -> bool {
+        let connected = !matches!(event, platform::CatalogEvent::Disconnected(_));
+        let switched = std::mem::replace(&mut self.connected, connected) != connected;
+        self.apply_live(event) || switched
+    }
+    fn apply_live(&mut self, event: platform::CatalogEvent) -> bool {
         use platform::CatalogEvent;
         let summary = |view: &ox_desk_core::host_protocol::SessionView| {
             let event = &view.detail["worker_notice"];
@@ -681,15 +713,18 @@ impl Discovery {
             CatalogEvent::Projects(_)
             | CatalogEvent::NoHostStatus
             | CatalogEvent::Host(_)
-            | CatalogEvent::DraftWaiting(..)
             | CatalogEvent::Waiting(..)
             | CatalogEvent::Disconnected(_)
             | CatalogEvent::Notice(_) => false,
+            CatalogEvent::DraftWaiting(scope, true) => self.drafts_waiting.insert(scope),
+            CatalogEvent::DraftWaiting(scope, false) => self.drafts_waiting.remove(&scope),
             CatalogEvent::Reset => {
                 let changed = !self.hosted.is_empty()
                     || !self.archived.is_empty()
+                    || !self.drafts_waiting.is_empty()
                     || !self.worker_notices.is_empty();
                 self.worker_notices.clear();
+                self.drafts_waiting.clear();
                 self.archived.clear();
                 self.hosted.clear();
                 self.hosted_by_id.clear();
@@ -3099,6 +3134,24 @@ mod tests {
             Some((route.clone(), Some("Needs you")))
         );
         assert_eq!(library.waiting_count(project, &route), 1);
+        // The Home scene shows what the host says now, and nothing once it is offline.
+        let waiting = |library: &Discovery| (library.fleet().live, library.fleet().waiting);
+        assert_eq!(waiting(&library), (0, 1));
+        assert!(library.live_event(CatalogEvent::DraftWaiting(origin.clone(), true)));
+        assert_eq!(waiting(&library), (0, 2));
+        let lost = || CatalogEvent::Disconnected(std::io::ErrorKind::BrokenPipe);
+        assert!(library.live_event(lost()));
+        assert!(!library.live_event(lost()));
+        assert_eq!(waiting(&library), (0, 0));
+        assert!(library.live_event(CatalogEvent::DraftWaiting(origin.clone(), false)));
+        assert_eq!(waiting(&library), (0, 1));
+        session.status = "running".into();
+        assert!(library.live_event(CatalogEvent::Update(origin.clone(), session)));
+        assert_eq!(waiting(&library), (1, 0));
+        let archived = std::collections::HashSet::from(["phone".to_owned()]);
+        assert!(library.live_event(CatalogEvent::Archived(origin.clone(), archived)));
+        assert_eq!(waiting(&library), (0, 0));
+
         library.replace(Runtime::Codex, Some(true), vec![]);
         assert_eq!(library.all().count(), 1);
         assert!(library.live_event(CatalogEvent::Replace(origin, vec![])));

@@ -4,8 +4,8 @@ use crate::android_qr as qr;
 mod android_alerts;
 use crate::arcade::{
     self, Palette, TabIcon, Tone,
-    cabinet::{CabinetEvent, MarqueeEasterEgg, PocketCabinet, TurnStatus},
-    runner::{Finished, PlayRequested, Runner},
+    cabinet::{Left, MarqueeEasterEgg, PocketCabinet},
+    runner::{Finished, PetOx, PlayRequested, Runner},
     scene::{self, Scene},
 };
 use crate::defined_projects::Status as WorkerStatus;
@@ -56,10 +56,12 @@ use gpui_mobile::KeyboardType;
 use ox_desk_core::worker_roster::{self, Counts as WorkerCounts};
 use ox_desk_core::{
     actions::Action,
+    activity,
     asks::{choice_selected, toggle_choice},
     changed::Changed,
     host_protocol::Scope,
     origin::{LinkedWorkerSummary, linked_worker_roster},
+    pocket_arcade::{CartridgeGame, Stash, TurnStatus, TurnView, TurnWatch},
     runtime::{RequestId, Route},
     slash::{self, Suggestion},
     store::{
@@ -805,11 +807,14 @@ pub(crate) struct Mobile {
     arcade_runner: Entity<Runner>,
     output_rate_expiry: Option<Task<()>>,
     lobby_ox: Entity<Runner>,
+    /// The ox on an empty list, for petting.
+    pet_ox: Entity<PetOx>,
     /// Lazily instantiated Pocket Cabinet (zero entities & zero timers when closed).
     cabinet: Option<Entity<PocketCabinet>>,
     cabinet_sub: Option<Subscription>,
-    /// Paused game stashed (< 256 bytes, zero timers) when jumping out to review an approval.
-    stashed_cabinet: Option<ox_desk_core::pocket_arcade::PocketGame>,
+    /// The run left unfinished when the cabinet closed (< 256 bytes, zero timers).
+    stashed_cabinet: Option<Stash>,
+    arcade_watch: TurnWatch,
     cabinet_seed: u32,
     marquee_egg: MarqueeEasterEgg,
     marquee_shimmer_task: Option<Task<()>>,
@@ -1354,9 +1359,11 @@ impl Mobile {
             arcade_runner: cx.new(|_| Runner::new(Scene::Loading, 0)),
             output_rate_expiry: None,
             lobby_ox: cx.new(|_| Runner::lobby()),
+            pet_ox: cx.new(|_| PetOx::default()),
             cabinet: None,
             cabinet_sub: None,
             stashed_cabinet: None,
+            arcade_watch: TurnWatch::default(),
             cabinet_seed: 1,
             marquee_egg: MarqueeEasterEgg::default(),
             marquee_shimmer_task: None,
@@ -1475,14 +1482,14 @@ impl Mobile {
             &app.arcade_runner,
             window,
             |app, _, event: &PlayRequested, window, cx| {
-                app.open_pocket_cabinet(event.game, window, cx);
+                app.open_pocket_cabinet(Some(event.game), window, cx);
             },
         );
         let lobby_play = cx.subscribe_in(
             &app.lobby_ox,
             window,
             |app, _, event: &PlayRequested, window, cx| {
-                app.open_pocket_cabinet(event.game, window, cx);
+                app.open_pocket_cabinet(Some(event.game), window, cx);
             },
         );
         app._subscriptions.push(arcade_finished);
@@ -2688,11 +2695,17 @@ impl Mobile {
             self.flush_drafts();
             self.image_picker.invalidate();
             self.finale.clear();
-            self.stashed_cabinet = None;
         }
         if self.screen != screen {
-            self.cabinet = None;
-            self.cabinet_sub = None;
+            self.leave_pocket_cabinet(cx);
+        }
+        // The offer to go back to a game belongs to the conversation that interrupted it. The
+        // run stays for the next time the cabinet opens.
+        if self.screen == Screen::Conversation
+            && screen != Screen::Conversation
+            && let Some(stash) = &mut self.stashed_cabinet
+        {
+            stash.remind = false;
         }
         if self.recovery.is_opening() && !link_recovery::shows_session(screen) {
             self.request = None;
@@ -3072,6 +3085,11 @@ impl Mobile {
                             window,
                             cx,
                         );
+                        arcade::haptics::trigger(arcade::haptics::Haptic::Success);
+                        app.notice = Some(format!(
+                            "PLAYER 2 HAS JOINED · {} is paired.",
+                            app.home_host_name()
+                        ));
                     }
                     Err(error) => {
                         if error.kind() == io::ErrorKind::InvalidData {
@@ -7306,23 +7324,27 @@ impl Render for Mobile {
             && let Some(session) = &self.session
             && let Some(id) = session.store.selected()
         {
-            let finale = self.finale.observe(
+            let transcript = session.store.transcript(id);
+            let result = session.store.last_result(id);
+            let mut finale = self.finale.observe(
                 id,
-                session
-                    .store
-                    .transcript(id)
-                    .and_then(Transcript::active_turn),
-                session.store.last_result(id),
+                transcript.and_then(Transcript::active_turn),
+                result,
                 palette.motion,
             );
             if let Some((scene, seed)) = finale
                 && seed != self.last_finale_haptic_seed
             {
                 self.last_finale_haptic_seed = seed;
-                match scene {
-                    Scene::Done => arcade::haptics::trigger(arcade::haptics::Haptic::Success),
-                    Scene::GameOver => arcade::haptics::trigger(arcade::haptics::Haptic::Error),
-                    _ => {}
+                if scene.is_success() {
+                    arcade::haptics::trigger(arcade::haptics::Haptic::Success);
+                    if let (Some(transcript), Some(result)) = (transcript, result) {
+                        self.finale
+                            .celebrate(activity::finale_for(transcript, &result.turn));
+                        finale = self.finale.shown();
+                    }
+                } else if scene == Scene::GameOver {
+                    arcade::haptics::trigger(arcade::haptics::Haptic::Error);
                 }
             }
             if activity.is_none() {
@@ -7330,10 +7352,6 @@ impl Render for Mobile {
             }
         } else {
             self.finale.clear();
-        }
-        if let Some(cabinet) = &self.cabinet {
-            let status = self.current_turn_status(activity);
-            cabinet.update(cx, |cabinet, cx| cabinet.sync_turn_status(status, cx));
         }
         if let Some((scene, seed)) = activity {
             let needs_update = {
@@ -7532,7 +7550,7 @@ impl Render for Mobile {
                                     .child(arcade::home_scene::mascot(palette, self.overview.hunt))
                                     .on_click(cx.listener(|app, _, window, cx| {
                                         app.open_pocket_cabinet(
-                                            ox_desk_core::pocket_arcade::CartridgeGame::OxJump,
+                                            Some(CartridgeGame::OxJump),
                                             window,
                                             cx,
                                         );
@@ -7728,9 +7746,19 @@ impl Render for Mobile {
             .pb(bar_padding)
             .pl(side.left)
             .when(show_marquee && self.overview.prefs.scene(), |bar| {
+                let text_scale = f32::from(cx.theme().font_size) / 16.;
+                // A slim header carries the keyboard's Done as well.
+                let done = if keyboard_done && room.slim {
+                    40. + 40. * text_scale
+                } else {
+                    0.
+                };
                 bar.child(arcade::sky::horizon(
                     palette,
                     ox_desk_core::sky_clock::ClockSky::now(),
+                    // The marquee and the title, then the ox, Hide and More.
+                    f32::from(side.left) + 56. + 72. * text_scale,
+                    f32::from(side.right) + 60. + 112. * text_scale + done,
                 ))
             })
             .child(header)
@@ -7743,7 +7771,7 @@ impl Render for Mobile {
             .map(|(scene, _)| {
                 let tone = match scene {
                     Scene::Waiting => Tone::Warning,
-                    Scene::Done => Tone::Success,
+                    scene if scene.is_success() => Tone::Success,
                     Scene::GameOver => Tone::Error,
                     Scene::Stopped => Tone::Muted,
                     _ => Tone::Accent,
@@ -7831,6 +7859,26 @@ impl Render for Mobile {
                 )
                 .into_any_element()
         };
+        // After the body, whose build brings the counts below up to date. Watched with the cabinet
+        // closed too, so a game opened later knows which turn a result belongs to.
+        let status = self.arcade_turn_status(activity);
+        if let Some(cabinet) = &self.cabinet {
+            let viewport = window.viewport_size();
+            let header = insets.top + bar_padding * 2. + px(arcade::TOUCH_TARGET + 1.);
+            let tabs = if bottom_bar.is_some() {
+                insets.bottom + px(54.)
+            } else {
+                px(0.)
+            };
+            let space = gpui::size(
+                viewport.width - side.left - side.right,
+                viewport.height - header - tabs - padding - body_bottom,
+            );
+            cabinet.update(cx, |cabinet, cx| {
+                cabinet.sync_turn_status(status, cx);
+                cabinet.set_room(space, cx);
+            });
+        }
         div()
             .flex()
             .flex_col()
@@ -7976,7 +8024,14 @@ impl Render for Mobile {
                     .when_some(alert_offer, |root, offer| root.child(offer))
                     .when_some(
                         self.stashed_cabinet
-                            .filter(|_| self.cabinet.is_none() && self.ask().is_none()),
+                            .filter(|stash| {
+                                stash.remind
+                                    && self.cabinet.is_none()
+                                    && self.ask().is_none()
+                                    && (self.screen == Screen::Conversation
+                                        || self.home_badge() == 0)
+                            })
+                            .map(|stash| stash.game),
                         |root, saved| {
                             root.child(
                                 arcade::banner(
@@ -7997,7 +8052,7 @@ impl Render for Mobile {
                                                 arcade::haptics::trigger(
                                                     arcade::haptics::Haptic::Light,
                                                 );
-                                                app.resume_stashed_cabinet(window, cx);
+                                                app.open_pocket_cabinet(None, window, cx);
                                             }),
                                         ))
                                         .child(
@@ -8041,91 +8096,76 @@ impl Render for Mobile {
 }
 
 impl Mobile {
-    fn current_turn_status(&self, activity: Option<(Scene, u64)>) -> TurnStatus {
+    /// The agent's state for the Pocket Cabinet: the open conversation's turn, or on any other
+    /// screen how many requests the HOME badge counts.
+    fn arcade_turn_status(&mut self, activity: Option<(Scene, u64)>) -> TurnStatus {
         if self.screen != Screen::Conversation {
-            return TurnStatus::Idle;
+            return match self.home_badge() {
+                0 => TurnStatus::Idle,
+                waiting => TurnStatus::Waiting(waiting),
+            };
         }
-        let owner = self.owner();
-        let store = self.store();
-        let transcript = owner.and_then(|id| store?.transcript(id));
-        let has_ask = self.ask().is_some()
-            || matches!(activity.map(|(scene, _)| scene), Some(Scene::Waiting));
-        let active_turn = transcript.and_then(Transcript::active_turn).is_some();
-        let active_label = active_turn.then(|| {
-            activity.map_or("Thinking", |(scene, _)| match scene {
-                Scene::Done | Scene::GameOver | Scene::Stopped => "Thinking",
-                other => other.label(),
-            })
+        let mut watch = std::mem::take(&mut self.arcade_watch);
+        let (Some(id), Some(store)) = (self.owner(), self.store()) else {
+            return TurnStatus::Idle;
+        };
+        let transcript = store.transcript(id);
+        let scene = activity.map(|(scene, _)| scene);
+        let status = watch.observe(TurnView {
+            thread: id,
+            waiting: self.ask().is_some() || scene == Some(Scene::Waiting),
+            active: transcript.and_then(Transcript::active_turn),
+            label: scene
+                .filter(|scene| scene.one_shot().is_none())
+                .unwrap_or(Scene::Thinking)
+                .label(),
+            result: store.last_result(id),
+            error: transcript.is_some_and(|transcript| transcript.error().is_some()),
         });
-        let last_outcome = owner
-            .and_then(|id| store?.last_result(id))
-            .map(|result| result.outcome);
-        let transcript_ended = transcript.is_some_and(|t| t.error().is_some() || t.interrupted());
-        TurnStatus::for_conversation(has_ask, active_label, last_outcome, transcript_ended)
+        self.arcade_watch = watch;
+        status
     }
 
-    fn mount_pocket_cabinet(
-        &mut self,
-        game: ox_desk_core::pocket_arcade::PocketGame,
-        status: TurnStatus,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        Self::dismiss_keyboard(window, cx);
-        let cabinet = cx.new(|_| PocketCabinet::new(game, status));
-        let sub = cx.subscribe(&cabinet, |app, _, event: &CabinetEvent, cx| match event {
-            CabinetEvent::Close => {
-                app.cabinet = None;
-                app.cabinet_sub = None;
-                cx.notify();
-            }
-            CabinetEvent::StashForApproval(paused) => {
-                app.stashed_cabinet = Some(*paused);
-                app.cabinet = None;
-                app.cabinet_sub = None;
-                cx.notify();
-            }
-        });
-        self.cabinet = Some(cabinet);
-        self.cabinet_sub = Some(sub);
-        cx.notify();
-    }
-
+    /// Open the cabinet on `kind`, or on whichever run was left when no game was asked for.
     fn open_pocket_cabinet(
         &mut self,
-        kind: ox_desk_core::pocket_arcade::CartridgeGame,
+        kind: Option<CartridgeGame>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.cabinet.is_some() {
-            self.cabinet = None;
-            self.cabinet_sub = None;
-            cx.notify();
+            self.leave_pocket_cabinet(cx);
             return;
         }
         let live = self
             .owner()
             .and_then(|id| scene::live_for_thread(self.store()?, id));
-        let status = self.current_turn_status(live);
-        let game = if let Some(mut saved) = self.stashed_cabinet.take() {
-            saved.resume();
-            saved
-        } else {
-            self.cabinet_seed = self.cabinet_seed.wrapping_add(1);
-            ox_desk_core::pocket_arcade::PocketGame::new(kind, self.cabinet_seed)
-        };
-        self.mount_pocket_cabinet(game, status, window, cx);
+        let status = self.arcade_turn_status(live);
+        let in_chat = self.screen == Screen::Conversation;
+        let game = Stash::open(&mut self.stashed_cabinet, kind, &mut self.cabinet_seed);
+        Self::dismiss_keyboard(window, cx);
+        let cabinet = cx.new(|_| PocketCabinet::new(game, status, in_chat));
+        self.cabinet_sub = Some(cx.subscribe(&cabinet, |app, _, left: &Left, cx| {
+            app.put_cabinet_away(left);
+            cx.notify();
+        }));
+        self.cabinet = Some(cabinet);
+        cx.notify();
     }
 
-    fn resume_stashed_cabinet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(mut saved) = self.stashed_cabinet.take() {
-            saved.resume();
-            let live = self
-                .owner()
-                .and_then(|id| scene::live_for_thread(self.store()?, id));
-            let status = self.current_turn_status(live);
-            self.mount_pocket_cabinet(saved, status, window, cx);
+    /// Take the cabinet down, if it is open, and keep the run.
+    fn leave_pocket_cabinet(&mut self, cx: &mut Context<Self>) {
+        if let Some(cabinet) = &self.cabinet {
+            let left = cabinet.read(cx).left();
+            self.put_cabinet_away(&left);
+            cx.notify();
         }
+    }
+
+    fn put_cabinet_away(&mut self, left: &Left) {
+        Stash::leave(&mut self.stashed_cabinet, left.game, left.interrupted);
+        self.cabinet = None;
+        self.cabinet_sub = None;
     }
 
     fn tap_home_marquee(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -8154,11 +8194,7 @@ impl Mobile {
         }));
         if unlocked {
             arcade::haptics::trigger(arcade::haptics::Haptic::Success);
-            self.open_pocket_cabinet(
-                ox_desk_core::pocket_arcade::CartridgeGame::Breakout,
-                window,
-                cx,
-            );
+            self.open_pocket_cabinet(None, window, cx);
         } else {
             cx.notify();
         }
@@ -8613,7 +8649,8 @@ impl Mobile {
         };
         match step {
             Step::Held => return false,
-            Step::Cabinet => self.stash_cabinet(cx),
+            // The same as the cabinet's Close: an unfinished run is kept.
+            Step::Cabinet => self.leave_pocket_cabinet(cx),
             Step::SessionActions => self.session_actions.close(),
             Step::AccessPicker => self.access_picker.close(),
             Step::FilePreview => self.close_file_preview(cx),
@@ -8636,14 +8673,6 @@ impl Mobile {
         }
         cx.notify();
         true
-    }
-
-    /// Close the game but keep the board: the paused-game banner resumes it.
-    fn stash_cabinet(&mut self, cx: &mut Context<Self>) {
-        if let Some(cabinet) = self.cabinet.take() {
-            self.stashed_cabinet = cabinet.read(cx).paused_game();
-        }
-        self.cabinet_sub = None;
     }
 
     fn screen_back(&self, cx: &App) -> Option<Screen> {
@@ -9032,7 +9061,7 @@ impl Mobile {
                     arcade::card(palette)
                         .items_center()
                         .py(px(18.))
-                        .child(arcade::ox(palette, 0, 2.))
+                        .child(self.pet_ox.clone())
                         .child(arcade::eyebrow(palette, Tone::Accent, "NO PROJECTS YET", cx))
                         .child(
                             div()
@@ -9512,12 +9541,16 @@ impl Mobile {
             })
             .when(self.hosts.is_empty() && self.hosts_refresh.is_none(), |view| {
                 view.child(
-                    arcade::card(palette).child(
-                        div()
-                            .text_sm()
-                            .text_color(rgb(palette.muted))
-                            .child("No hosts are saved on this phone yet."),
-                    ),
+                    arcade::card(palette)
+                        .items_center()
+                        .py(px(18.))
+                        .child(self.pet_ox.clone())
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(rgb(palette.muted))
+                                .child("No hosts are saved on this phone yet."),
+                        ),
                 )
             })
             .children(
@@ -10483,7 +10516,7 @@ impl Mobile {
                         arcade::card(palette)
                             .items_center()
                             .py(px(20.))
-                            .child(arcade::ox(palette, 0, 2.))
+                            .child(self.pet_ox.clone())
                             .child(arcade::eyebrow(
                                 palette,
                                 Tone::Accent,
@@ -15003,6 +15036,7 @@ impl Mobile {
                             "completed" => ("DONE".into(), Tone::Success),
                             "failed" => ("FAILED".into(), Tone::Error),
                             "declined" => ("DECLINED".into(), Tone::Warning),
+                            "background" => ("IN BACKGROUND".into(), Tone::Muted),
                             status => (status.to_uppercase(), Tone::Muted),
                         }
                     };

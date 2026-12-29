@@ -46,7 +46,7 @@ static GLOBAL: Counting = Counting;
 
 #[test]
 fn stepping_and_drawing_a_stage_never_allocates() {
-    let mut stages: [Stage; 18] = Scene::ALL.map(|scene| Stage::new(scene, 0x5eed));
+    let mut stages: [Stage; 21] = Scene::ALL.map(|scene| Stage::new(scene, 0x5eed));
     let mut quads = 0usize;
     let mut cells = 0i64;
     MEASURING.with(|measuring| measuring.set(true));

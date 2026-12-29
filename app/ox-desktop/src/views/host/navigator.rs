@@ -421,7 +421,7 @@ impl Host {
                                 true,
                                 cx.listener(|s, _, w, cx| {
                                     s.open_cabinet(
-                                        ox_desk_core::pocket_arcade::CartridgeGame::OxJump,
+                                        Some(ox_desk_core::pocket_arcade::CartridgeGame::OxJump),
                                         w,
                                         cx,
                                     )
@@ -445,13 +445,18 @@ impl Host {
             .when(expanded, |d| {
                 let view = cx.weak_entity();
                 d.child(
-                    crate::kit::home_scene::postcard(p, self.navigator.hunt, move |zone, _, cx| {
-                        let _ = view.update(cx, |s, cx| {
-                            if s.navigator.hunt.tap(zone) {
-                                cx.notify();
-                            }
-                        });
-                    })
+                    crate::kit::home_scene::postcard(
+                        p,
+                        self.navigator.hunt,
+                        self.scene_fleet(overview, cx),
+                        move |zone, _, cx| {
+                            let _ = view.update(cx, |s, cx| {
+                                if s.navigator.hunt.tap(zone) {
+                                    cx.notify();
+                                }
+                            });
+                        },
+                    )
                     .h((viewport_height * 0.14).clamp(px(60.), px(120.))),
                 )
             })
@@ -500,6 +505,19 @@ impl Host {
                 }),
             )
             .children(self.launch_actions(p, cx))
+    }
+
+    /// What the threads listed under the scene are doing: this host's, or every host's in the
+    /// overview.
+    fn scene_fleet(&self, overview: bool, cx: &App) -> ox_desk_core::home_scene::Fleet {
+        if !overview {
+            return self.discovery.fleet();
+        }
+        self.workspace
+            .as_ref()
+            .and_then(WeakEntity::upgrade)
+            .map(|ws| ws.read(cx).scene_fleet(cx))
+            .unwrap_or_default()
     }
 
     /// This host's Home or the All hosts overview, for this device.
