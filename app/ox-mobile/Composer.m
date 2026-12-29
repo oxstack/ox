@@ -18,6 +18,9 @@ typedef NS_ENUM(uint32_t, OXComposerAction) {
     OXComposerFiles,
     OXComposerPhotos,
     OXComposerReadTranscript,
+    OXComposerFocus,
+    OXComposerReturn,
+    OXComposerBackspace,
 };
 
 // One suggestion row is an array of these fields. A command row has an empty
@@ -34,10 +37,13 @@ enum {
 @interface OXComposer () <UITextViewDelegate>
 - (void)setAppearanceStyle:(int32_t)style;
 - (void)dismissKeyboard;
+- (void)beginEditing;
+- (BOOL)forwardEmptyBackspace;
 - (void)showWithEpoch:(uint64_t)epoch
              revision:(uint64_t)revision
               visible:(BOOL)visible
          conversation:(BOOL)conversation
+             terminal:(BOOL)terminal
             canSubmit:(BOOL)canSubmit
               running:(BOOL)running
           enterSends:(BOOL)enterSends
@@ -90,6 +96,12 @@ enum {
     if (_measuredWidth != width) {
         _measuredWidth = width;
         [self.composerView setNeedsLayout];
+    }
+}
+- (void)deleteBackward {
+    // UIKit calls this for an empty document too, without telling the delegate.
+    if (![self.composerView forwardEmptyBackspace]) {
+        [super deleteBackward];
     }
 }
 @end
@@ -189,6 +201,8 @@ static __weak OXComposer *composer;
     BOOL _canAttach;
     BOOL _canReadTranscript;
     BOOL _mentionRows;
+    // The editor was asked to take the keyboard before it was shown.
+    BOOL _beginsEditing;
     BOOL _showingInputTest;
     BOOL _reportedInputTest;
 #if TARGET_OS_SIMULATOR
@@ -885,6 +899,7 @@ static __weak OXComposer *composer;
              revision:(uint64_t)revision
               visible:(BOOL)visible
          conversation:(BOOL)conversation
+             terminal:(BOOL)terminal
             canSubmit:(BOOL)canSubmit
               running:(BOOL)running
           enterSends:(BOOL)enterSends
@@ -921,8 +936,13 @@ static __weak OXComposer *composer;
     if (_pendingSubmit && revision >= _pendingSubmit) {
         _pendingSubmit = 0;
     }
+    [self setTerminal:terminal];
     _showingInputTest = visible && !conversation;
     self.hidden = !visible;
+    if (_beginsEditing && visible) {
+        _beginsEditing = NO;
+        [_editor becomeFirstResponder];
+    }
     _canSubmit = canSubmit;
     _enterSends = enterSends;
     _hasAttachments = attachments;
@@ -946,7 +966,8 @@ static __weak OXComposer *composer;
     _conversation = conversation;
     _attach.hidden = !conversation || !canAttach;
     _stop.hidden = !conversation || !running;
-    _placeholder.text = conversation ? @"Message" : @"Type, dictate or paste a prompt";
+    _placeholder.text = terminal ? @"Write to the terminal"
+        : conversation ? @"Message" : @"Type, dictate or paste a prompt";
     _editor.accessibilityLabel = _placeholder.text;
     NSString *expectedTitle = running ? @"Steer" : @"Send";
     if (![_send.accessibilityLabel isEqualToString:expectedTitle]) {
@@ -967,8 +988,65 @@ static __weak OXComposer *composer;
     [self updateEditorHeight];
 }
 
+- (BOOL)editing {
+    return !self.hidden && _editor.isFirstResponder;
+}
+
+- (BOOL)composing {
+    return _editor.markedTextRange != nil;
+}
+
+- (BOOL)hasDraft {
+    return _editor.text.length != 0;
+}
+
+// Quotes and dashes stay literal for every message. A command line also wants
+// no space added or removed around a paste. Correction and capitals stay as the
+// person set them.
+- (void)setTerminal:(BOOL)terminal {
+    if (_terminal == terminal) {
+        return;
+    }
+    _terminal = terminal;
+    _editor.smartInsertDeleteType =
+        terminal ? UITextSmartInsertDeleteTypeNo : UITextSmartInsertDeleteTypeDefault;
+    if (_editor.isFirstResponder) {
+        [_editor reloadInputViews];
+    }
+}
+
+- (void)beginEditing {
+    if (self.hidden) {
+        _beginsEditing = YES;
+    } else {
+        [_editor becomeFirstResponder];
+    }
+}
+
+// In a terminal, Return and Backspace with nothing written are for the program.
+- (BOOL)forwardEmptyBackspace {
+    if (!_terminal || _editor.text.length != 0 || _editor.markedTextRange) {
+        return NO;
+    }
+    [self emit:OXComposerBackspace text:nil];
+    return YES;
+}
+
+- (BOOL)textView:(UITextView *)textView shouldChangeTextInRange:(NSRange)range
+    replacementText:(NSString *)text {
+    (void)range;
+    if (_terminal && textView.text.length == 0 && [text isEqualToString:@"\n"]) {
+        [self emit:OXComposerReturn text:nil];
+        return NO;
+    }
+    return YES;
+}
+
 - (void)textViewDidBeginEditing:(UITextView *)textView {
     (void)textView;
+    if (_terminal) {
+        [self emit:OXComposerFocus text:nil];
+    }
     [self updateDismissKeyboardVisibilityAnimated:YES];
     [self updateArcadeLayerColors];
 }
@@ -987,6 +1065,7 @@ static __weak OXComposer *composer;
 }
 
 - (void)dismissKeyboard {
+    _beginsEditing = NO;
     [_editor resignFirstResponder];
 }
 
@@ -1182,7 +1261,7 @@ static __weak OXComposer *composer;
 @end
 
 void ox_ios_show_composer(uint64_t epoch, uint64_t revision, bool visible,
-                          bool conversation, bool can_submit, bool running, bool enter_sends,
+                          bool conversation, bool terminal, bool can_submit, bool running, bool enter_sends,
                           bool attachments, bool can_attach, bool can_read_transcript,
                           const uint8_t *text, size_t text_len,
                           const OXComposerSuggestion *suggestions, size_t suggestion_count) {
@@ -1211,6 +1290,7 @@ void ox_ios_show_composer(uint64_t epoch, uint64_t revision, bool visible,
     // Keyboard focus can synchronously lay out the embedded GPUI view.
     dispatch_async(dispatch_get_main_queue(), ^{
         [composer showWithEpoch:epoch revision:revision visible:visible conversation:conversation
+                       terminal:terminal
                       canSubmit:can_submit running:running enterSends:enter_sends
                     attachments:attachments canAttach:can_attach canReadTranscript:can_read_transcript
                            text:value ?: @"" suggestions:rows];
@@ -1240,6 +1320,12 @@ void ox_ios_composer_end_editing(void) {
 void ox_ios_composer_set_text_size(int32_t size) {
     dispatch_async(dispatch_get_main_queue(), ^{
         [composer setTextSize:size];
+    });
+}
+
+void ox_ios_composer_begin_editing(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [composer beginEditing];
     });
 }
 

@@ -13,6 +13,8 @@ pub(crate) struct Layers {
     /// Home's expanded More row.
     pub(crate) home_actions: bool,
     pub(crate) project_settings: bool,
+    /// The menu, a bar or the key panel of the terminal on screen.
+    pub(crate) terminal: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,6 +29,7 @@ pub(crate) enum Step {
     ConversationTools,
     HomeActions,
     ProjectSettings,
+    Terminal,
     /// Leave for the screen before this one.
     Screen,
 }
@@ -42,6 +45,7 @@ pub(crate) fn next(layers: Layers, leaves_screen: bool, held: bool) -> Option<St
         (layers.conversation_tools, Step::ConversationTools),
         (layers.home_actions, Step::HomeActions),
         (layers.project_settings, Step::ProjectSettings),
+        (layers.terminal, Step::Terminal),
         (leaves_screen, Step::Screen),
     ]
     .into_iter()
@@ -84,6 +88,20 @@ mod tests {
             ..Layers::default()
         };
         assert_eq!(next(layers, true, false), Some(Step::ProjectSettings));
+    }
+
+    #[test]
+    fn a_terminals_menu_closes_before_the_terminal_and_after_a_sheet() {
+        let mut layers = Layers {
+            conversation_tools: true,
+            terminal: true,
+            ..Layers::default()
+        };
+        assert_eq!(next(layers, true, false), Some(Step::ConversationTools));
+        layers.conversation_tools = false;
+        assert_eq!(next(layers, true, false), Some(Step::Terminal));
+        layers.terminal = false;
+        assert_eq!(next(layers, true, false), Some(Step::Screen));
     }
 
     #[test]

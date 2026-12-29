@@ -145,20 +145,64 @@ impl Smoke {
         use std::time::Duration;
 
         let executor = cx.background_executor().clone();
-        cx.spawn_in(window, async move |_, _| {
-            for index in 0..2 {
-                let path = crate::storage::path(&format!("terminal-smoke-input-{index}"))
+        cx.spawn_in(window, async move |this, cx| {
+            for step in 0..3 {
+                let path = crate::storage::path(&format!("terminal-smoke-input-{step}"))
                     .expect("private smoke input path");
                 // Wait until the runner has captured the rendered checkpoint.
                 while !path.is_file() {
                     executor.timer(Duration::from_millis(150)).await;
                 }
-                if let Err(error) = submit_input(index) {
+                if step == 1 {
+                    let _ = this.update_in(cx, |smoke, window, cx| smoke.compose(window, cx));
+                    continue;
+                }
+                if let Err(error) = submit_input(step) {
                     report(&format!("failed to submit keyboard input: {error}"));
                     return;
                 }
             }
         })
+    }
+
+    /// Photograph the compose line. The program keeps the focus, so the last
+    /// input still reaches it.
+    fn compose(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(terminal) = &self.terminal {
+            terminal.update(cx, |terminal, cx| {
+                terminal.smoke_compose("Explain why the last test failed", window, cx);
+            });
+        }
+        window.on_next_frame(|_, _| report("compose"));
+        cx.notify();
+    }
+
+    /// The iPhone's compose line is UIKit's, which `Mobile` shows in the app.
+    #[cfg(target_os = "ios")]
+    fn show_composer(&self, cx: &gpui::App) {
+        use crate::ios_composer::{self, Controls};
+        let draft = self
+            .terminal
+            .as_ref()
+            .and_then(|terminal| terminal.read(cx).composer());
+        let shown = draft.is_some();
+        ios_composer::show(
+            1,
+            0,
+            Controls {
+                visible: shown,
+                conversation: shown,
+                terminal: shown,
+                can_submit: shown,
+                running: false,
+                enter_sends: false,
+                attachments: false,
+                can_attach: false,
+                can_read_transcript: false,
+            },
+            draft.unwrap_or_default(),
+            &[],
+        );
     }
 
     fn checkpoint(&mut self, cx: &Context<Self>) -> Option<String> {
@@ -211,6 +255,8 @@ impl Render for Smoke {
         if let Some(message) = self.checkpoint(cx) {
             window.on_next_frame(move |_, _| report(&message));
         }
+        #[cfg(target_os = "ios")]
+        self.show_composer(cx);
         #[cfg(target_os = "android")]
         let insets = crate::screen_insets::android(window, self.keyboard_px);
         #[cfg(target_os = "ios")]

@@ -1941,6 +1941,7 @@ where
     let (resync, recovery) = flume::bounded(1);
     let (mut out, mut incoming) = socket.split();
     tokio::spawn(async move {
+        let scrolls_to_bottom = std::sync::atomic::AtomicBool::new(false);
         let send = async {
             loop {
                 let frame = tokio::select! {
@@ -1954,6 +1955,16 @@ where
                         frame
                     }
                 };
+                if let Input::ScrollToBottom { scrolled_rows } = frame
+                    && !scrolls_to_bottom.load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    for step in crate::terminal_protocol::scroll_steps(scrolled_rows) {
+                        out.send(Message::text(serde_json::to_string(&step)?))
+                            .await
+                            .map_err(io::Error::other)?;
+                    }
+                    continue;
+                }
                 if let Input::Paste { text } = &frame
                     && !frame.fits_frame()
                 {
@@ -1974,6 +1985,7 @@ where
             let mut started = false;
             let mut selected = false;
             let mut viewport = operator::RemoteViewport::default();
+            let mut scrolled_back = None;
             let mut stream = crate::stream_compression::Decompressor::new()?;
             while let Some(frame) = incoming.next().await {
                 let frame = match frame {
@@ -1990,12 +2002,19 @@ where
                             Control::Selected {
                                 version,
                                 capability,
+                                features,
                             } if !selected
                                 && TERMINAL_PROTOCOLS.iter().any(|protocol| {
                                     protocol.version == version && protocol.capability == capability
                                 }) =>
                             {
                                 selected = true;
+                                let named = features.iter().any(|feature| {
+                                    feature == crate::terminal_protocol::SCROLL_TO_BOTTOM
+                                });
+                                scrolls_to_bottom
+                                    .store(named, std::sync::atomic::Ordering::Relaxed);
+                                scrolled_back = named.then_some(false);
                                 continue;
                             }
                             Control::Error { error } => Event::Error { error },
@@ -2015,6 +2034,12 @@ where
                             Control::Sessions { sessions } => Event::Sessions { sessions },
                             Control::Notice { notice } => Event::Notice { notice },
                             Control::Closed { closed } => Event::Closed { closed },
+                            Control::ScrolledBack {
+                                scrolled_back: scrolled,
+                            } => {
+                                scrolled_back = Some(scrolled);
+                                continue;
+                            }
                             Control::Unknown => Event::Unknown(serde::de::IgnoredAny),
                             Control::Selected { .. } => break,
                         }
@@ -2028,7 +2053,12 @@ where
                             ));
                         };
                         match viewport.apply(frame) {
-                            operator::ViewportAction::Show(viewport) => Event::Viewport(viewport),
+                            operator::ViewportAction::Show(viewport) => {
+                                Event::Viewport(crate::terminal_protocol::Viewport {
+                                    scrolled_back,
+                                    ..viewport
+                                })
+                            }
                             operator::ViewportAction::Resync => {
                                 resync.send_async(()).await.map_err(io::Error::other)?;
                                 continue;
@@ -2061,6 +2091,131 @@ where
         tokio::select! {_=send=>(),_=receive=>()}
     });
     (keys, events)
+}
+
+#[cfg(test)]
+mod live_end_tests {
+    use super::*;
+    use crate::terminal_protocol::MAX_ROWS;
+    use tokio_tungstenite::tungstenite::protocol::Role;
+
+    /// What a host receives when the client asks for the live end, after
+    /// answering with `selected`.
+    async fn frames(selected: serde_json::Value, count: usize) -> Vec<serde_json::Value> {
+        let (client, host) = tokio::io::duplex(4096);
+        let mut host = WebSocketStream::from_raw_socket(host, Role::Server, None).await;
+        let (input, events) =
+            terminal_channels(WebSocketStream::from_raw_socket(client, Role::Client, None).await);
+        for frame in [
+            selected,
+            serde_json::json!({"type": "running", "running": true}),
+        ] {
+            host.send(Message::text(frame.to_string())).await.unwrap();
+        }
+        // The client has read the answer once the next event is out.
+        events.recv_async().await.unwrap();
+        input
+            .send_async(Input::ScrollToBottom {
+                scrolled_rows: u32::from(MAX_ROWS) + 5,
+            })
+            .await
+            .unwrap();
+        let mut frames = Vec::new();
+        while frames.len() < count {
+            let Message::Text(text) = host.next().await.unwrap().unwrap() else {
+                continue;
+            };
+            frames.push(serde_json::from_str(&text).unwrap());
+        }
+        frames
+    }
+
+    #[tokio::test]
+    async fn only_a_host_that_names_the_feature_gets_the_new_frame() {
+        let protocol = TERMINAL_PROTOCOLS[0];
+        let old = serde_json::json!({
+            "type": "selected",
+            "version": protocol.version,
+            "capability": protocol.capability,
+        });
+        let steps = frames(old.clone(), 2).await;
+        let rows: i64 = steps
+            .iter()
+            .map(|step| {
+                assert_eq!(step["type"], "scroll", "{step}");
+                step["rows"].as_i64().unwrap()
+            })
+            .sum();
+        assert_eq!(rows, i64::from(MAX_ROWS) + 5);
+
+        let mut new = old;
+        new["features"] = serde_json::json!(["scroll-to-bottom", "something-newer"]);
+        assert_eq!(
+            frames(new, 1).await,
+            [serde_json::json!({"type": "scroll_to_bottom"})]
+        );
+    }
+
+    /// Where each viewport says it is, from a host that answers with
+    /// `features` and then scrolls away from the live end.
+    async fn positions(features: &[&str], scrolls: bool) -> Vec<Option<bool>> {
+        use crate::terminal_protocol::{MIN_COLS, MIN_ROWS, Viewport, WireViewport};
+        use ox_terminal_grid::{Cell, Grid, Row, ViewportUpdate};
+
+        let (client, host) = tokio::io::duplex(1 << 16);
+        let mut host = WebSocketStream::from_raw_socket(host, Role::Server, None).await;
+        let (_input, events) =
+            terminal_channels(WebSocketStream::from_raw_socket(client, Role::Client, None).await);
+        let protocol = TERMINAL_PROTOCOLS[0];
+        let mut stream = crate::stream_compression::Compressor::new().unwrap();
+        for frame in [
+            serde_json::json!({
+                "type": "selected", "version": protocol.version,
+                "capability": protocol.capability, "features": features,
+            }),
+            serde_json::json!({"type": "running", "running": true}),
+        ] {
+            host.send(Message::text(frame.to_string())).await.unwrap();
+        }
+        for sequence in 1..=2 {
+            if sequence == 2 && scrolls {
+                let moved = serde_json::json!({"type": "scrolled_back", "scrolled_back": true});
+                host.send(Message::text(moved.to_string())).await.unwrap();
+            }
+            let row = Row {
+                cells: vec![Cell::default(); MIN_COLS.into()],
+                ..Row::default()
+            };
+            let frame = WireViewport {
+                sequence,
+                update: ViewportUpdate::Full(Grid {
+                    size: (MIN_ROWS, MIN_COLS),
+                    rows: vec![row; MIN_ROWS.into()],
+                    ..Grid::default()
+                }),
+                echo: None,
+                login_url: None,
+            };
+            let frame = stream.message(&frame.encode()).unwrap();
+            host.send(Message::Binary(frame.into())).await.unwrap();
+        }
+        let mut positions = Vec::new();
+        while positions.len() < 2 {
+            if let Event::Viewport(Viewport { scrolled_back, .. }) =
+                events.recv_async().await.unwrap()
+            {
+                positions.push(scrolled_back);
+            }
+        }
+        positions
+    }
+
+    #[tokio::test]
+    async fn a_viewport_says_where_it_is_when_the_host_does() {
+        let new = positions(&["scroll-to-bottom"], true).await;
+        assert_eq!(new, [Some(false), Some(true)]);
+        assert_eq!(positions(&[], false).await, [None, None]);
+    }
 }
 
 #[cfg(test)]

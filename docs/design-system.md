@@ -87,7 +87,7 @@ Settings use the **exact same 4 groups** on Desktop (fixed left Settings rail + 
 | --- | --- | --- | --- |
 | **`HOST & FLEET`** | Machine identity, connectivity, remote devices, active processes, updates, worker links, idle lifecycle, file preview access | `Hosts`, `Remote access`, `Sessions`, `Updates & about` | Top `Switch host` card, `Host details`, `Host connection`, `Running processes`, `Host updates`, `Paired devices`, `Worker links` |
 | **`ACCOUNTS & MODELS`** | Subscriptions, API providers, keys, model ordering, web search | `Accounts`, `Providers & models`, `API keys`, `Starred models`, `Web search` | Compact `Accounts` rows (with one shared `Refresh`), `Providers`, `API keys`, `Starred models`, `Review key transfer` |
-| **`WORKSPACE`** | Appearance, motion, text size, input, notifications, new-thread defaults, memory, device security | `Appearance & input`, `Notifications`, `New threads`, `Memory` | `Notifications`, `New threads`, `Appearance`, `Text size`, `Hardware Enter key`, `Reduce motion`, iOS Face ID protection |
+| **`WORKSPACE`** | Appearance, motion, text size, input, notifications, new-thread defaults, memory, device security | `Appearance & input`, `Notifications`, `New threads`, `Memory` | `Notifications`, `New threads`, `Appearance`, `Text size`, `Hardware Enter key`, `Reduce motion`, `Terminal` card, iOS Face ID protection |
 | **`ADVANCED`** | Raw config editors, legacy compatibility, host removal | `Advanced configuration`, `Legacy Codex provider` | `Advanced configuration`, `Remove paired host` (with inline confirmation) |
 
 ### Settings placement & UX rules

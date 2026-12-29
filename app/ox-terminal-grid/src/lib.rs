@@ -1,5 +1,6 @@
 //! Owned terminal viewport shared by the VT engine and remote clients.
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 
 /// Defaults sent by the client before launch and when its appearance changes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,6 +62,24 @@ pub struct Row {
     pub wrapped: bool,
     #[serde(default, rename = "p", skip_serializing_if = "PromptMark::is_none")]
     pub prompt: PromptMark,
+}
+
+/// The text a search for `query` reads: unchanged when the query names an
+/// uppercase letter, lowercased otherwise. Every byte offset stays valid for
+/// the original text, so a match can be mapped back to its cells.
+pub fn smart_case<'a>(query: &str, text: &'a str) -> Cow<'a, str> {
+    fn lower(character: char) -> char {
+        let mut lower = character.to_lowercase();
+        match (lower.next(), lower.next()) {
+            (Some(one), None) if one.len_utf8() == character.len_utf8() => one,
+            _ => character,
+        }
+    }
+    if query.chars().any(char::is_uppercase) || !text.chars().any(char::is_uppercase) {
+        Cow::Borrowed(text)
+    } else {
+        text.chars().map(lower).collect()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize, Hash)]

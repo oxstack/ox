@@ -125,7 +125,7 @@ The mobile lane runs on every pull request that changes the phone app or what it
 | Arcade gallery: projects, conversation, approval, permissions, dark, light, largest text ([`gallery.rs`](../app/ox-mobile/src/arcade/gallery.rs)) | `gallery-*` | not captured |
 | Pairing in both orientations | not captured | `pair-portrait`, `pair-landscape` |
 | Terminal grid | `terminal-grid` | `terminal-grid` |
-| Paired host terminal and file preview ([`paired_terminal.py`](../app/ox-mobile/tests/fixtures/paired_terminal.py)) | `paired-terminal/ready`, `input-ok`, `file-preview/*` | the same names |
+| Paired host terminal and file preview ([`paired_terminal.py`](../app/ox-mobile/tests/fixtures/paired_terminal.py)) | `paired-terminal/ready`, `input-ok`, `compose`, `file-preview/*` | the same names |
 
 Fetch both sides once the pull request's mobile jobs have finished:
 

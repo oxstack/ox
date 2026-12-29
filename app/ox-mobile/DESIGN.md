@@ -80,7 +80,8 @@ and always pair color with visible text.
   Each takes 160 ms and is over at once under Reduce Motion.
 - **Back:** The header button, the iOS edge swipe and Android's system Back all call
   `Mobile::go_back`. It closes the nearest layer first (`back.rs`): the pocket game, an
-  open sheet, Home's **More**, project settings, then the screen. Back on the game does
+  open sheet, Home's **More**, project settings, a terminal's menu, bar or key panel, then
+  the screen. Back on the game does
   what its **Close** does and keeps an unfinished run with a score. On Android an open
   keyboard closes before any of them. At the root, Android's Back leaves the app.
   Give a new sheet its own layer there. Activity opened from a conversation's
@@ -91,7 +92,7 @@ and always pair color with visible text.
 - **Little height** (`layout.rs`): In landscape or a short split-screen window an approval
   takes the whole body, with its decisions beside the detail when the window is wide, and
   the controls and transcript return with the answer. The composer grows to at most two
-  lines on iPhone and three on Android, not five.
+  lines on iPhone and three on Android, not five. A terminal's compose line follows it.
   When the keyboard leaves under 300pt, **Done** moves into the header and the
   conversation controls step aside until it closes.
 - **Width:** Text and controls stay in a centered column of at most 720pt. Bars paint the
@@ -99,6 +100,17 @@ and always pair color with visible text.
   The terminal uses every column it can get.
 - **Restraint:** No scanlines, glow, gradients over content, blurred drop shadows, or
   sentence-length pixel labels. Keep uppercase monospaced labels to 1–4 words.
+
+## Terminal input
+
+- The terminal screen asks for the keyboard when tapped and keeps it while the
+  user scrolls. Actions on a selection sit beside it, never only in the menu.
+- Put the keys an agent's menus need first in the key row: a narrow phone shows
+  about five. **Aa**, **•••** and the keyboard key stay pinned at its end.
+- The compose line is the platform's own text field with correction, on iPhone
+  the UIKit composer below the GPUI view. Direct typing turns correction and
+  smart punctuation off. Keep the switch between them one tap away.
+- While the user types in a small space, give it to the rows around the prompt.
 
 ## Session hierarchy
 

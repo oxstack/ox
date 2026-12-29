@@ -14,6 +14,12 @@ pub(crate) enum Action {
     ReadTranscript,
     /// The encoded image UIKit read from the clipboard, or why there is none.
     PasteImage(Result<Vec<u8>, &'static str>),
+    /// The editor of a terminal's compose line took the keyboard.
+    Focus,
+    /// Return in an empty compose line.
+    Return,
+    /// Backspace in an empty compose line.
+    Backspace,
     /// The UIKit editor's selection together with the exact draft it sits in.
     /// `caret` is a collapsed insertion point in UTF-8 bytes, or `None` for a
     /// multi-character or otherwise unusable selection.
@@ -27,6 +33,9 @@ pub(crate) enum Action {
 pub(crate) struct Controls {
     pub visible: bool,
     pub conversation: bool,
+    /// The compose line of a terminal: the conversation's editor without its
+    /// attachments and turn controls.
+    pub terminal: bool,
     pub can_submit: bool,
     pub running: bool,
     pub enter_sends: bool,
@@ -84,6 +93,7 @@ unsafe extern "C" {
         revision: u64,
         visible: bool,
         conversation: bool,
+        terminal: bool,
         can_submit: bool,
         running: bool,
         enter_sends: bool,
@@ -188,6 +198,7 @@ pub(crate) fn show(
                 revision,
                 controls.visible,
                 controls.conversation,
+                controls.terminal,
                 controls.can_submit,
                 controls.running,
                 controls.enter_sends,
@@ -304,6 +315,9 @@ unsafe extern "C" fn ox_mobile_composer_event(
         3 => Action::Attach(crate::mobile::attachment_picker::Source::Files),
         4 => Action::Attach(crate::mobile::attachment_picker::Source::Photos),
         5 => Action::ReadTranscript,
+        6 => Action::Focus,
+        7 => Action::Return,
+        8 => Action::Backspace,
         _ => return,
     };
     EVENTS.with_borrow(|events| {
