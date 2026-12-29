@@ -193,6 +193,13 @@ impl Workspace {
         let Some(host) = self.workbench_host().cloned() else {
             return;
         };
+        // Give focus back now, not on the next frame: a command that opens Settings or
+        // another view sets its own focus, and that has to be the last word.
+        if self.terminal.is_some()
+            && let Some(focus) = self.terminal_return.take()
+        {
+            focus.focus(window, cx);
+        }
         self.close_terminal(window, cx);
         if self.searching {
             self.toggle_search(window, cx);
