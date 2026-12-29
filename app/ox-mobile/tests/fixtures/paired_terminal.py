@@ -59,7 +59,7 @@ class Simulator:
         if self.ios:
             if self.container is None:
                 self.container = Path(self.simctl_container(args.device, args.bundle))
-            for index in range(2):
+            for index in range(3):
                 self.input_file(index).unlink(missing_ok=True)
             self.stderr.write_bytes(b"")
             stdout = artifacts / "app-stdout.log"
@@ -71,7 +71,7 @@ class Simulator:
             ])
         else:
             self.command(self.adb, "shell", "run-as dev.ox.mobile rm -f "
-                         "files/terminal-smoke-input-0 files/terminal-smoke-input-1")
+                         + " ".join(f"files/terminal-smoke-input-{index}" for index in range(3)))
             self.launch([
                 *self.adb, "shell", "am start -S -W -n dev.ox.mobile/dev.gpui.mobile.GpuiInputActivity"
                 " --es ox-paired-terminal-smoke " + shlex.quote(config),
@@ -124,7 +124,7 @@ class Simulator:
                 message = line.split(MARKER, 1)[1]
                 if message.startswith("failed"):
                     raise AssertionError(message)
-                if label in ("preview image", "preview disabled") and message == label:
+                if label in ("compose", "preview image", "preview disabled") and message == label:
                     return True
                 if label == "exit" and message == "exit 0":
                     return True
@@ -235,6 +235,19 @@ def check_preview(args, artifacts, root, env, state, origin, port, container=Non
         screen.diagnostics()
 
 
+def system_path():
+    """The system directories, with the real git ahead of Apple's /usr/bin/git.
+
+    That one is a wrapper: its first use on a runner starts xcodebuild to find git. It took
+    over 15 s, so the host's repository lookup outlived the host (#744). Find git here
+    instead, before anything has a deadline.
+    """
+    if sys.platform != "darwin":
+        return os.defpath
+    git = subprocess.run(["xcrun", "--find", "git"], check=True, capture_output=True, text=True).stdout.strip()
+    return f"{Path(git).parent}:{os.defpath}"
+
+
 def run(args):
     artifacts = args.artifacts.resolve()
     artifacts.mkdir(parents=True, exist_ok=True)
@@ -250,7 +263,7 @@ def run(args):
         # The production HostShell launches this fixture in a real PTY.
         env = {
             "HOME": str(home), "CODEX_HOME": str(home / ".codex"), "SHELL": str(shell),
-            "PATH": os.defpath, "XDG_STATE_HOME": str(root / "state"),
+            "PATH": system_path(), "XDG_STATE_HOME": str(root / "state"),
             "XDG_CONFIG_HOME": str(home / "config"), "XDG_DATA_HOME": str(home / "data"),
             "OX_NO_BACKGROUND_UPDATE": "1",
         }
@@ -294,6 +307,10 @@ def run(args):
                 simulator.screenshot(name, required=False, attempts=1, timeout=10)
                 check_grid(grid, label)
                 simulator.input(index)
+            simulator.checkpoint("compose")
+            time.sleep(1)  # UIKit lays its editor out after the app's own frame.
+            simulator.screenshot("compose", required=False, attempts=1, timeout=10)
+            simulator.input(2)
             simulator.checkpoint("exit")
             assert process.poll() is None, "Disposable host exited during the smoke"
             devices = admin(state, {"type": "status"})["devices"]

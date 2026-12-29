@@ -97,7 +97,7 @@ fn destinations(inventory: Option<&Value>, route: &Route) -> Vec<MoveDestination
             let unavailable = match row["status"].as_str() {
                 Some("online") if row["supports_session_moves"] != true => Some("OX update needed"),
                 Some("online") if row["grant"]["may_accept_moves"] != true => {
-                    Some("Accept session moves is off")
+                    Some("Session moves are off on this host")
                 }
                 Some("online")
                     if !row["routes"].as_array().is_some_and(|routes| {

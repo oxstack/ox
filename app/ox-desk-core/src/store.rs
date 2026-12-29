@@ -937,6 +937,7 @@ impl Store {
                 }
                 let mut kept = vec![];
                 for (id, thread) in &mut self.transcripts {
+                    thread.clear_output_rate();
                     let active_turn = thread.active_turn.take();
                     let was_busy = active_turn.is_some() || thread.is_loading();
                     if self.selected.as_ref() == Some(id)
@@ -1203,7 +1204,7 @@ impl Store {
                         } else {
                             self.changed.transcript(&activity.thread);
                         }
-                        t.apply_activity(activity);
+                        t.apply_live_activity(activity);
                         if active != t.active_turn.is_some() || unread || completed {
                             self.changed.mark(Changed::THREADS);
                         }

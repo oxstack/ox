@@ -1258,7 +1258,8 @@ impl PairedClient {
         Ok((socket, since))
     }
 
-    /// Dropping the input detaches from a host-owned session and ends a provider login.
+    /// Dropping the input detaches from a host-owned session and ends a
+    /// provider login, unless it was opened with [`PairedClient::keep_login`].
     pub async fn terminal(
         &self,
         request: OpenTerminal,
@@ -1271,10 +1272,17 @@ impl PairedClient {
         request: OpenTerminal,
         theme: Option<ClientTheme>,
     ) -> io::Result<(flume::Sender<Input>, flume::Receiver<Event>)> {
-        let request = serde_json::to_string(&VersionedOpenTerminal {
-            protocols: Offers::with_theme(theme),
-            request,
-        })?;
+        self.terminal_with_offers(request, Offers::with_theme(theme))
+            .await
+    }
+
+    async fn terminal_with_offers(
+        &self,
+        request: OpenTerminal,
+        protocols: Offers,
+    ) -> io::Result<(flume::Sender<Input>, flume::Receiver<Event>)> {
+        let returning = protocols.keep_login && matches!(request, OpenTerminal::Attach { .. });
+        let request = serde_json::to_string(&VersionedOpenTerminal { protocols, request })?;
         // The host reads the signed request after the upgrade (it waits five
         // seconds, as for the session socket), so the challenge round trip
         // overlaps the dial and the upgrade instead of preceding them.
@@ -1291,7 +1299,7 @@ impl PairedClient {
             .await?;
         guard.disarm();
         let socket = ready.send().await?;
-        Ok(terminal_channels(socket))
+        Ok(terminal_channels_for(socket, returning))
     }
 
     pub async fn list_terminals(
@@ -1326,6 +1334,23 @@ impl PairedClient {
     ) -> io::Result<Operator> {
         let review = operator_review(&request);
         let (input, events) = self.terminal_with_theme(request, theme).await?;
+        Ok(Operator::with_review(input, events, review))
+    }
+
+    /// Start a provider sign-in, or attach to one again, on a connection the
+    /// sign-in may outlive. The host names it with [`Event::Login`]; attach
+    /// with [`OpenTerminal::Attach`] and that ID. A host from before this
+    /// sends no ID and ends the sign-in with the connection.
+    ///
+    /// An attachment that is lost before the host answers just ends. An
+    /// [`Event::Error`] on one is the host's own refusal.
+    pub async fn keep_login(&self, request: OpenTerminal) -> io::Result<Operator> {
+        let review = operator_review(&request);
+        let offers = Offers {
+            keep_login: true,
+            ..Offers::with_theme(None)
+        };
+        let (input, events) = self.terminal_with_offers(request, offers).await?;
         Ok(Operator::with_review(input, events, review))
     }
 
@@ -1935,12 +1960,26 @@ pub(crate) fn terminal_channels<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    terminal_channels_for(socket, false)
+}
+
+/// `returning` is a client that attaches to its own sign-in again and retries
+/// until it is back. A socket that closes before the host answered is one more
+/// lost connection to it, so it gets no error that reads like a refusal.
+pub(crate) fn terminal_channels_for<S>(
+    socket: WebSocketStream<S>,
+    returning: bool,
+) -> (flume::Sender<Input>, flume::Receiver<Event>)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     let (keys, input) = flume::bounded::<Input>(64);
     let (updates, events) = flume::bounded(8);
     // Recovery does not enqueue behind user input or keep its owner alive.
     let (resync, recovery) = flume::bounded(1);
     let (mut out, mut incoming) = socket.split();
     tokio::spawn(async move {
+        let scrolls_to_bottom = std::sync::atomic::AtomicBool::new(false);
         let send = async {
             loop {
                 let frame = tokio::select! {
@@ -1954,6 +1993,16 @@ where
                         frame
                     }
                 };
+                if let Input::ScrollToBottom { scrolled_rows } = frame
+                    && !scrolls_to_bottom.load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    for step in crate::terminal_protocol::scroll_steps(scrolled_rows) {
+                        out.send(Message::text(serde_json::to_string(&step)?))
+                            .await
+                            .map_err(io::Error::other)?;
+                    }
+                    continue;
+                }
                 if let Input::Paste { text } = &frame
                     && !frame.fits_frame()
                 {
@@ -1974,6 +2023,7 @@ where
             let mut started = false;
             let mut selected = false;
             let mut viewport = operator::RemoteViewport::default();
+            let mut scrolled_back = None;
             let mut stream = crate::stream_compression::Decompressor::new()?;
             while let Some(frame) = incoming.next().await {
                 let frame = match frame {
@@ -1990,12 +2040,19 @@ where
                             Control::Selected {
                                 version,
                                 capability,
+                                features,
                             } if !selected
                                 && TERMINAL_PROTOCOLS.iter().any(|protocol| {
                                     protocol.version == version && protocol.capability == capability
                                 }) =>
                             {
                                 selected = true;
+                                let named = features.iter().any(|feature| {
+                                    feature == crate::terminal_protocol::SCROLL_TO_BOTTOM
+                                });
+                                scrolls_to_bottom
+                                    .store(named, std::sync::atomic::Ordering::Relaxed);
+                                scrolled_back = named.then_some(false);
                                 continue;
                             }
                             Control::Error { error } => Event::Error { error },
@@ -2015,6 +2072,13 @@ where
                             Control::Sessions { sessions } => Event::Sessions { sessions },
                             Control::Notice { notice } => Event::Notice { notice },
                             Control::Closed { closed } => Event::Closed { closed },
+                            Control::ScrolledBack {
+                                scrolled_back: scrolled,
+                            } => {
+                                scrolled_back = Some(scrolled);
+                                continue;
+                            }
+                            Control::Login { login } => Event::Login { login },
                             Control::Unknown => Event::Unknown(serde::de::IgnoredAny),
                             Control::Selected { .. } => break,
                         }
@@ -2028,7 +2092,12 @@ where
                             ));
                         };
                         match viewport.apply(frame) {
-                            operator::ViewportAction::Show(viewport) => Event::Viewport(viewport),
+                            operator::ViewportAction::Show(viewport) => {
+                                Event::Viewport(crate::terminal_protocol::Viewport {
+                                    scrolled_back,
+                                    ..viewport
+                                })
+                            }
                             operator::ViewportAction::Resync => {
                                 resync.send_async(()).await.map_err(io::Error::other)?;
                                 continue;
@@ -2049,7 +2118,7 @@ where
                 );
                 updates.send_async(event).await.map_err(io::Error::other)?;
             }
-            if !started {
+            if !started && !returning {
                 let _ = updates
                     .send_async(Event::Error {
                         error: "The host closed the terminal before startup. Check that OX on the host and this device are both up to date.".into(),
@@ -2061,6 +2130,131 @@ where
         tokio::select! {_=send=>(),_=receive=>()}
     });
     (keys, events)
+}
+
+#[cfg(test)]
+mod live_end_tests {
+    use super::*;
+    use crate::terminal_protocol::MAX_ROWS;
+    use tokio_tungstenite::tungstenite::protocol::Role;
+
+    /// What a host receives when the client asks for the live end, after
+    /// answering with `selected`.
+    async fn frames(selected: serde_json::Value, count: usize) -> Vec<serde_json::Value> {
+        let (client, host) = tokio::io::duplex(4096);
+        let mut host = WebSocketStream::from_raw_socket(host, Role::Server, None).await;
+        let (input, events) =
+            terminal_channels(WebSocketStream::from_raw_socket(client, Role::Client, None).await);
+        for frame in [
+            selected,
+            serde_json::json!({"type": "running", "running": true}),
+        ] {
+            host.send(Message::text(frame.to_string())).await.unwrap();
+        }
+        // The client has read the answer once the next event is out.
+        events.recv_async().await.unwrap();
+        input
+            .send_async(Input::ScrollToBottom {
+                scrolled_rows: u32::from(MAX_ROWS) + 5,
+            })
+            .await
+            .unwrap();
+        let mut frames = Vec::new();
+        while frames.len() < count {
+            let Message::Text(text) = host.next().await.unwrap().unwrap() else {
+                continue;
+            };
+            frames.push(serde_json::from_str(&text).unwrap());
+        }
+        frames
+    }
+
+    #[tokio::test]
+    async fn only_a_host_that_names_the_feature_gets_the_new_frame() {
+        let protocol = TERMINAL_PROTOCOLS[0];
+        let old = serde_json::json!({
+            "type": "selected",
+            "version": protocol.version,
+            "capability": protocol.capability,
+        });
+        let steps = frames(old.clone(), 2).await;
+        let rows: i64 = steps
+            .iter()
+            .map(|step| {
+                assert_eq!(step["type"], "scroll", "{step}");
+                step["rows"].as_i64().unwrap()
+            })
+            .sum();
+        assert_eq!(rows, i64::from(MAX_ROWS) + 5);
+
+        let mut new = old;
+        new["features"] = serde_json::json!(["scroll-to-bottom", "something-newer"]);
+        assert_eq!(
+            frames(new, 1).await,
+            [serde_json::json!({"type": "scroll_to_bottom"})]
+        );
+    }
+
+    /// Where each viewport says it is, from a host that answers with
+    /// `features` and then scrolls away from the live end.
+    async fn positions(features: &[&str], scrolls: bool) -> Vec<Option<bool>> {
+        use crate::terminal_protocol::{MIN_COLS, MIN_ROWS, Viewport, WireViewport};
+        use ox_terminal_grid::{Cell, Grid, Row, ViewportUpdate};
+
+        let (client, host) = tokio::io::duplex(1 << 16);
+        let mut host = WebSocketStream::from_raw_socket(host, Role::Server, None).await;
+        let (_input, events) =
+            terminal_channels(WebSocketStream::from_raw_socket(client, Role::Client, None).await);
+        let protocol = TERMINAL_PROTOCOLS[0];
+        let mut stream = crate::stream_compression::Compressor::new().unwrap();
+        for frame in [
+            serde_json::json!({
+                "type": "selected", "version": protocol.version,
+                "capability": protocol.capability, "features": features,
+            }),
+            serde_json::json!({"type": "running", "running": true}),
+        ] {
+            host.send(Message::text(frame.to_string())).await.unwrap();
+        }
+        for sequence in 1..=2 {
+            if sequence == 2 && scrolls {
+                let moved = serde_json::json!({"type": "scrolled_back", "scrolled_back": true});
+                host.send(Message::text(moved.to_string())).await.unwrap();
+            }
+            let row = Row {
+                cells: vec![Cell::default(); MIN_COLS.into()],
+                ..Row::default()
+            };
+            let frame = WireViewport {
+                sequence,
+                update: ViewportUpdate::Full(Grid {
+                    size: (MIN_ROWS, MIN_COLS),
+                    rows: vec![row; MIN_ROWS.into()],
+                    ..Grid::default()
+                }),
+                echo: None,
+                login_url: None,
+            };
+            let frame = stream.message(&frame.encode()).unwrap();
+            host.send(Message::Binary(frame.into())).await.unwrap();
+        }
+        let mut positions = Vec::new();
+        while positions.len() < 2 {
+            if let Event::Viewport(Viewport { scrolled_back, .. }) =
+                events.recv_async().await.unwrap()
+            {
+                positions.push(scrolled_back);
+            }
+        }
+        positions
+    }
+
+    #[tokio::test]
+    async fn a_viewport_says_where_it_is_when_the_host_does() {
+        let new = positions(&["scroll-to-bottom"], true).await;
+        assert_eq!(new, [Some(false), Some(true)]);
+        assert_eq!(positions(&[], false).await, [None, None]);
+    }
 }
 
 #[cfg(test)]

@@ -8,9 +8,9 @@ use crate::{
     provider_key_prompt,
 };
 use gpui::{
-    AppContext as _, Context, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Task, Window, div,
-    prelude::FluentBuilder, px, rgb,
+    AppContext as _, Context, EventEmitter, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Task,
+    Window, div, prelude::FluentBuilder, px, rgb,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _,
@@ -30,7 +30,15 @@ pub(crate) struct ProviderKeys {
     message: Option<Message>,
     busy: bool,
     request: Option<Task<()>>,
+    /// The key variable a provider asked for. Its prompt opens once the host
+    /// has said where that key goes.
+    wanted: Option<String>,
 }
+
+/// The person wants to add the provider that would use a key.
+pub(crate) struct OpenProviders;
+
+impl EventEmitter<OpenProviders> for ProviderKeys {}
 
 struct Row {
     label: String,
@@ -104,7 +112,12 @@ impl Message {
 }
 
 impl ProviderKeys {
-    pub(crate) fn new(client: PairedClient, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(
+        client: PairedClient,
+        wanted: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut view = Self {
             client,
             rows: Vec::new(),
@@ -112,6 +125,7 @@ impl ProviderKeys {
             message: None,
             busy: false,
             request: None,
+            wanted,
         };
         view.load(window, cx);
         view
@@ -134,7 +148,7 @@ impl ProviderKeys {
         });
         self.request = Some(cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
-            let _ = this.update_in(cx, |this, _, cx| {
+            let _ = this.update_in(cx, |this, window, cx| {
                 this.busy = false;
                 match result {
                     Ok(snapshot) => {
@@ -144,6 +158,12 @@ impl ProviderKeys {
                         if !issues.is_empty() {
                             this.message = Some(Message::error(issues));
                         }
+                        if let Some(name) = this.wanted.take()
+                            && let Some(target) =
+                                only_destination(&this.rows, &name).map(|row| this.target(row))
+                        {
+                            this.prompt(target, window, cx);
+                        }
                     }
                     Err(error) => this.message = Some(Message::error(error.to_string())),
                 }
@@ -151,6 +171,14 @@ impl ProviderKeys {
             });
         }));
         cx.notify();
+    }
+
+    fn target(&self, row: &Row) -> KeyTarget {
+        KeyTarget {
+            revision: self.revision.clone(),
+            name: row.name.clone(),
+            scope: row.scope.clone(),
+        }
     }
 
     fn destination(&self, target: &KeyTarget) -> Option<&Row> {
@@ -357,6 +385,12 @@ fn credentials(snapshot: &Snapshot) -> Vec<Row> {
         .collect()
 }
 
+/// The one endpoint that uses this key. With several, the person chooses.
+fn only_destination<'a>(rows: &'a [Row], name: &str) -> Option<&'a Row> {
+    let mut matches = rows.iter().filter(|row| row.configured && row.name == name);
+    matches.next().filter(|_| matches.next().is_none())
+}
+
 fn display_scope(scope: &str) -> &str {
     scope.split_once('?').map_or(scope, |(url, _)| url)
 }
@@ -457,10 +491,18 @@ impl Render for ProviderKeys {
                     view.child(arcade::banner(
                         palette,
                         Tone::Muted,
-                        "NO DESTINATIONS",
-                        "Configure a provider or Brave Search on the host to add its API key.",
+                        "NO KEYS NEEDED YET",
+                        "A provider that names a key variable gets a row here. Web search adds one for Brave Search.",
                         cx,
                     ))
+                    .child(
+                        button("open-providers-for-key", "Open Providers")
+                            .w_full()
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                cx.emit(OpenProviders);
+                            })),
+                    )
                 },
             )
             .when(!self.rows.is_empty(), |view| {
@@ -507,11 +549,7 @@ impl Render for ProviderKeys {
                             .text_color(rgb(palette.muted))
                             .child(row.status()),
                     );
-                let target = KeyTarget {
-                    revision: self.revision.clone(),
-                    name: row.name.clone(),
-                    scope: row.scope.clone(),
-                };
+                let target = self.target(row);
                 if row.configured || row.saved {
                     let mut actions = div().flex().flex_wrap().gap_2();
                     if row.configured {

@@ -5,13 +5,13 @@
 //! replying, matching `ox host uninstall`.
 use crate::{
     arcade::{self, Palette, Tone},
-    mobile::{Mobile, button, column},
+    mobile::{Mobile, button},
 };
 use gpui::{
-    AppContext as _, Context, IntoElement, ParentElement as _, Styled as _, Task, Window, div,
-    prelude::FluentBuilder as _, px, rgb,
+    AppContext as _, Context, IntoElement, ParentElement as _, Styled as _, Task, Window, div, px,
+    rgb,
 };
-use gpui_component::{Disableable as _, Selectable as _, switch::Switch};
+use gpui_component::{Disableable as _, switch::Switch};
 use ox_host_web::{
     client::{self, PairedClient},
     host_service::{self, Status},
@@ -279,114 +279,4 @@ pub(crate) fn settings_card(app: &Mobile, cx: &mut Context<Mobile>) -> impl Into
         ));
     }
     card
-}
-
-/// Full section inside Host details, alongside Starting permissions.
-pub(super) fn controls(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement {
-    let palette = Palette::get(cx);
-    let state = &app.details.service;
-    let busy = state.request.is_some();
-    let generation = state.generation;
-    let (pill_tone, pill_label) = status_badge(state);
-    let mut card = arcade::card(palette).child(
-        div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .child(arcade::eyebrow(palette, Tone::Muted, "ON THIS HOST", cx))
-            .child(arcade::status_pill(palette, pill_tone, pill_label, cx)),
-    );
-    if state.unsupported {
-        card = card.child(
-            div()
-                .text_sm()
-                .text_color(rgb(palette.muted))
-                .child("Update OX on this host to enable or disable the login service here."),
-        );
-    } else if let Some(current) = &state.current {
-        let installed = current.installed;
-        if current.managed {
-            card = card.child(div().flex().flex_wrap().gap_2().children(
-                [("On", true), ("Off", false)].into_iter().enumerate().map(
-                    |(index, (label, target))| {
-                        button(("host-login-service", index), label)
-                            .selected(installed == target)
-                            .disabled(busy)
-                            .on_click(cx.listener(move |app, _, window, cx| {
-                                if app.details.service.generation == generation
-                                    && app.details.service.request.is_none()
-                                    && installed != target
-                                {
-                                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                                    set(app, target, window, cx);
-                                }
-                            }))
-                    },
-                ),
-            ));
-        }
-        card = card.child(
-            div()
-                .text_sm()
-                .text_color(rgb(palette.muted))
-                .child(current.summary()),
-        );
-    } else if !busy {
-        card = card.child(
-            div()
-                .text_sm()
-                .text_color(rgb(palette.muted))
-                .child("Keep this host running at login so mobile and remote workers can reach it without OX Desktop open."),
-        );
-    }
-    column().child(super::section("Background host", cx)).child(
-        card.when(busy, |view| {
-            view.child(arcade::banner(
-                palette,
-                Tone::Accent,
-                "CONTACTING HOST",
-                "Contacting host…",
-                cx,
-            ))
-        })
-        .when(state.saved, |view| {
-            view.child(arcade::banner_dismiss(
-                palette,
-                Tone::Success,
-                "SAVED",
-                "Updated on the host.",
-                "dismiss-host-service-saved",
-                cx.listener(|app, _, _, cx| {
-                    app.details.service.saved = false;
-                    cx.notify();
-                }),
-                cx,
-            ))
-        })
-        .when_some(state.error.clone(), |view, error| {
-            view.child(arcade::banner_dismiss(
-                palette,
-                Tone::Error,
-                "SERVICE ERROR",
-                error,
-                "dismiss-host-service-error",
-                cx.listener(|app, _, _, cx| {
-                    app.details.service.error = None;
-                    cx.notify();
-                }),
-                cx,
-            ))
-        })
-        .child(
-            button("refresh-host-service", "Refresh background host")
-                .w_full()
-                .disabled(busy)
-                .on_click(cx.listener(|app, _, window, cx| {
-                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                    read(app, window, cx);
-                })),
-        ),
-    )
 }

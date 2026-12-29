@@ -11,6 +11,7 @@ use gpui_component::input::{InputState, Textarea, TextareaState};
 use ox_desk_core::{
     routines::{
         RoutineDefinition, RoutineRoute, RoutineSchedule, RoutineSubscription, RoutineTime,
+        WEEKDAYS, editor_timezone,
     },
     runtime::Access,
     store::Route,
@@ -25,8 +26,6 @@ enum Calendar {
     Weekly,
     Interval,
 }
-
-pub(super) const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 
 struct Agent {
     route: Route,
@@ -138,9 +137,7 @@ impl Draft {
                 cx,
             ),
             timezone: field(
-                base.schedule
-                    .as_ref()
-                    .map_or("UTC", |s| s.timezone.as_str()),
+                &editor_timezone(base.schedule.as_ref(), iana_time_zone::get_timezone().ok()),
                 "Europe/Oslo",
                 false,
                 w,
@@ -219,7 +216,7 @@ impl Draft {
         use chrono::Timelike;
         let value = self.time.read(cx).value();
         let local = chrono::NaiveTime::parse_from_str(value.trim(), "%H:%M")
-            .map_err(|_| "Enter a 24-hour local time such as 09:00.".to_owned())?;
+            .map_err(|_| "Enter a 24-hour time such as 09:00.".to_owned())?;
         let hour = local.hour() as u8;
         let minute = local.minute() as u8;
         let time = match self.calendar {
@@ -412,10 +409,7 @@ impl Library {
                         p,
                         format!("Current instruction · {}", latest.instructions),
                     ))
-                    .child(small(
-                        p,
-                        format!("Current trigger · {}", super::trigger(latest)),
-                    ))
+                    .child(small(p, format!("Current trigger · {}", latest.trigger())))
                     .child(
                         row()
                             .gap_2()
@@ -666,13 +660,13 @@ impl Library {
                 schedule.child(label(p, "Hours between runs", input(&draft.hours)).w(px(168.)))
             } else {
                 schedule
-                    .child(label(p, "Local time", input(&draft.time)).w(px(100.)))
+                    .child(label(p, "Time", input(&draft.time)).w(px(100.)))
                     .child(label(p, "Timezone", input(&draft.timezone)).w(px(216.)))
             };
             form = form.child(schedule);
             if draft.calendar == Calendar::Weekly {
                 let mut days = row().gap_1().flex_wrap();
-                for (index, day) in DAYS.into_iter().enumerate() {
+                for (index, day) in WEEKDAYS.into_iter().enumerate() {
                     let number = index as u8 + 1;
                     days = days.child(choice_button(
                         p,

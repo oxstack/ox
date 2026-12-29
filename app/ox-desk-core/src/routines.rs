@@ -80,6 +80,73 @@ pub enum RoutineTime {
     },
 }
 
+/// Short weekday names, Monday first, as `RoutineTime::Weekly` numbers them.
+pub const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+
+/// The zone an editor shows for a schedule: the stored one for a clock time,
+/// and `device`, the reader's own, for a new routine or one that repeats by the
+/// hour. UTC when the device does not name its zone.
+pub fn editor_timezone(schedule: Option<&RoutineSchedule>, device: Option<String>) -> String {
+    schedule
+        .filter(|schedule| !matches!(schedule.time, RoutineTime::Interval { .. }))
+        .map(|schedule| schedule.timezone.clone())
+        .or(device.filter(|zone| !zone.trim().is_empty()))
+        .unwrap_or_else(|| "UTC".into())
+}
+
+impl RoutineSchedule {
+    /// When it runs, in words: "Weekdays at 09:00 Europe/Oslo". A clock time
+    /// always names its zone, because the reader may be in another one.
+    pub fn summary(&self) -> String {
+        let at = |day: &str, hour: &u8, minute: &u8| {
+            format!("{day} at {hour:02}:{minute:02} {}", self.timezone)
+        };
+        match &self.time {
+            RoutineTime::Interval { hours: 1 } => "Every hour".into(),
+            RoutineTime::Interval { hours } => format!("Every {hours} hours"),
+            RoutineTime::Once { date, hour, minute } => at(date, hour, minute),
+            RoutineTime::Daily { hour, minute } => at("Every day", hour, minute),
+            RoutineTime::Weekly {
+                weekdays,
+                hour,
+                minute,
+            } => at(&weekdays_label(weekdays), hour, minute),
+        }
+    }
+}
+
+fn weekdays_label(weekdays: &[u8]) -> String {
+    let on = |day: usize| weekdays.contains(&(day as u8 + 1));
+    let days: Vec<_> = (0..WEEKDAYS.len()).filter(|day| on(*day)).collect();
+    match days.as_slice() {
+        [0, 1, 2, 3, 4, 5, 6] => "Every day".into(),
+        [0, 1, 2, 3, 4] => "Weekdays".into(),
+        [5, 6] => "Weekends".into(),
+        [] => "Weekly".into(),
+        days => days
+            .iter()
+            .map(|day| WEEKDAYS[*day])
+            .collect::<Vec<_>>()
+            .join(", "),
+    }
+}
+
+impl RoutineDefinition {
+    /// Everything that starts it, the same on Desktop and on the phone.
+    pub fn trigger(&self) -> String {
+        let calendar = self.schedule.as_ref().map(RoutineSchedule::summary);
+        let event = self
+            .event
+            .as_ref()
+            .map(|event| format!("{} / {}", event.source, event.name));
+        match (calendar, event) {
+            (Some(calendar), Some(event)) => format!("{calendar} · {event}"),
+            (Some(trigger), None) | (None, Some(trigger)) => trigger,
+            (None, None) => "Run on demand".into(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RoutineSubscription {
@@ -422,6 +489,60 @@ mod tests {
         assert!(manual_event("ox.worker", "done", "", "f", None, "").is_err());
         assert!(manual_event("ci", "", "", "f", None, "").is_err());
         assert!(manual_event("ci", "done", "", "f", None, "{bad").is_err());
+    }
+
+    fn schedule(time: RoutineTime) -> RoutineSchedule {
+        RoutineSchedule {
+            timezone: "Asia/Tokyo".into(),
+            skip_missed: false,
+            time,
+        }
+    }
+
+    #[test]
+    fn a_trigger_names_its_days_its_time_and_its_zone() {
+        let weekly = |weekdays: &[u8]| {
+            schedule(RoutineTime::Weekly {
+                weekdays: weekdays.to_vec(),
+                hour: 9,
+                minute: 5,
+            })
+            .summary()
+        };
+        assert_eq!(weekly(&[1, 2, 3, 4, 5]), "Weekdays at 09:05 Asia/Tokyo");
+        assert_eq!(weekly(&[7, 6]), "Weekends at 09:05 Asia/Tokyo");
+        assert_eq!(weekly(&[4, 1]), "Mon, Thu at 09:05 Asia/Tokyo");
+        assert_eq!(
+            weekly(&[1, 2, 3, 4, 5, 6, 7]),
+            schedule(RoutineTime::Daily { hour: 9, minute: 5 }).summary()
+        );
+        // A one-time run is nothing without its date.
+        assert_eq!(
+            schedule(RoutineTime::Once {
+                date: "2026-12-24".into(),
+                hour: 18,
+                minute: 0,
+            })
+            .summary(),
+            "2026-12-24 at 18:00 Asia/Tokyo"
+        );
+        assert_eq!(
+            schedule(RoutineTime::Interval { hours: 6 }).summary(),
+            "Every 6 hours"
+        );
+    }
+
+    #[test]
+    fn an_editor_keeps_a_stored_zone_and_starts_new_clocks_in_this_devices() {
+        let daily = schedule(RoutineTime::Daily { hour: 9, minute: 0 });
+        let device = || Some("Europe/Oslo".to_owned());
+        assert_eq!(editor_timezone(Some(&daily), device()), "Asia/Tokyo");
+        assert_eq!(editor_timezone(None, device()), "Europe/Oslo");
+        assert_eq!(editor_timezone(None, None), "UTC");
+        assert_eq!(editor_timezone(None, Some(" ".into())), "UTC");
+        // An hourly routine stores a zone nobody chose.
+        let hourly = schedule(RoutineTime::Interval { hours: 1 });
+        assert_eq!(editor_timezone(Some(&hourly), device()), "Europe/Oslo");
     }
 
     #[test]

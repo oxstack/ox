@@ -64,7 +64,7 @@ impl Room {
         } else if self.short {
             (1, 3)
         } else {
-            (2, 5)
+            (1, 5)
         }
     }
 
@@ -131,7 +131,7 @@ mod tests {
         let closed = Room::new(390., 763., 0.);
         assert!(!closed.short && !closed.slim && !closed.wide);
         assert_eq!(closed.gutter, 0.);
-        assert_eq!(closed.composer_lines(), (2, 5));
+        assert_eq!(closed.composer_lines(), (1, 5));
         assert_eq!(closed.suggestions_height(), 224.);
         // The keyboard on the smallest supported iPhone.
         let typing = Room::new(375., 647., 260.);

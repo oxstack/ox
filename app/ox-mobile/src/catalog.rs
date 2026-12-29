@@ -944,7 +944,7 @@ impl Catalog {
                 .child(arcade::section_rule(Palette::get(cx), caption, cx))
                 .into_any_element();
         }
-        let arrow = if self.detached_expanded { "▾" } else { "▸" };
+        let arrow = session_tree::chevron(self.detached_expanded);
         view.child(
             button("catalog-detached-workers", format!("{arrow} {caption}"))
                 .min_h(px(arcade::TOUCH_TARGET))
@@ -1319,7 +1319,7 @@ impl Catalog {
                     .bg(rgb(recessed))
                     .border_1()
                     .border_color(rgb(border))
-                    .child(div().w(px(3.)).flex_shrink_0().bg(rgb(rail)))
+                    .child(arcade::stripe(rail))
                     .child(
                         div()
                             .flex()

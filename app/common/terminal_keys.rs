@@ -15,6 +15,14 @@ pub(crate) struct Key {
 }
 
 impl Key {
+    /// Whether holding the key repeats it, as on a hardware keyboard.
+    pub(crate) fn repeats(self) -> bool {
+        matches!(
+            self.name,
+            "left" | "right" | "up" | "down" | "backspace" | "delete"
+        )
+    }
+
     pub(crate) const fn named(name: &'static str) -> Self {
         Self {
             name,
@@ -213,23 +221,50 @@ const fn modifier(
 }
 
 /// One horizontally scrolling row, in reach of the thumb above the keyboard.
+/// A narrow phone shows about five keys, so the ones an agent's menus need come
+/// first. Return and Backspace are on the system keyboard as well and close it.
 pub(crate) const ACCESSORY: &[SoftKey] = &[
     key("terminal-escape", "esc", "Escape", Key::named("escape")),
-    key("terminal-tab", "tab", "Tab", Key::named("tab")),
+    drawn("terminal-up", Glyph::Up, "Up arrow", Key::named("up")),
     drawn(
-        "terminal-back-tab",
-        Glyph::BackTab,
-        "Shift Tab",
-        Key::shifted("tab"),
+        "terminal-down",
+        Glyph::Down,
+        "Down arrow",
+        Key::named("down"),
     ),
     modifier("terminal-control", "ctrl", "Control", Action::StickyControl),
-    modifier("terminal-alt", "alt", "Alt", Action::StickyAlt),
+    key("terminal-tab", "tab", "Tab", Key::named("tab")),
+    drawn(
+        "terminal-left",
+        Glyph::Left,
+        "Left arrow",
+        Key::named("left"),
+    ),
+    drawn(
+        "terminal-right",
+        Glyph::Right,
+        "Right arrow",
+        Key::named("right"),
+    ),
     key(
         "terminal-interrupt",
         "^C",
         "Interrupt, Control C",
         Key::control("c"),
     ),
+    text("terminal-slash", "/", "Slash"),
+    drawn(
+        "terminal-back-tab",
+        Glyph::BackTab,
+        "Shift Tab",
+        Key::shifted("tab"),
+    ),
+    modifier("terminal-alt", "alt", "Alt", Action::StickyAlt),
+    text("terminal-dash", "-", "Hyphen"),
+    text("terminal-pipe", "|", "Vertical bar"),
+    text("terminal-tilde", "~", "Tilde"),
+    text("terminal-question", "?", "Question mark"),
+    modifier("terminal-paste", "paste", "Paste", Action::Paste),
     drawn(
         "terminal-enter",
         Glyph::Return,
@@ -242,31 +277,6 @@ pub(crate) const ACCESSORY: &[SoftKey] = &[
         "Backspace",
         Key::named("backspace"),
     ),
-    drawn(
-        "terminal-left",
-        Glyph::Left,
-        "Left arrow",
-        Key::named("left"),
-    ),
-    drawn("terminal-up", Glyph::Up, "Up arrow", Key::named("up")),
-    drawn(
-        "terminal-down",
-        Glyph::Down,
-        "Down arrow",
-        Key::named("down"),
-    ),
-    drawn(
-        "terminal-right",
-        Glyph::Right,
-        "Right arrow",
-        Key::named("right"),
-    ),
-    text("terminal-slash", "/", "Slash"),
-    text("terminal-question", "?", "Question mark"),
-    text("terminal-pipe", "|", "Vertical bar"),
-    text("terminal-tilde", "~", "Tilde"),
-    text("terminal-dash", "-", "Hyphen"),
-    modifier("terminal-paste", "paste", "Paste", Action::Paste),
 ];
 
 /// The extended key panel, grouped under short section labels.
@@ -486,6 +496,34 @@ mod soft_key_tests {
             Action::Paste,
         ] {
             assert!(actions.contains(&expected), "{expected:?}");
+        }
+    }
+
+    #[test]
+    fn a_narrow_phone_shows_the_menu_keys_first() {
+        let first: Vec<&str> = ACCESSORY.iter().take(5).map(|key| key.id).collect();
+        assert_eq!(
+            first,
+            [
+                "terminal-escape",
+                "terminal-up",
+                "terminal-down",
+                "terminal-control",
+                "terminal-tab"
+            ]
+        );
+    }
+
+    #[test]
+    fn only_moving_and_deleting_keys_repeat() {
+        for key in all() {
+            let Action::Key(name) = key.action else {
+                continue;
+            };
+            let expected = ["arrow", "Backspace", "Delete"]
+                .iter()
+                .any(|part| key.accessible.contains(part));
+            assert_eq!(name.repeats(), expected, "{}", key.id);
         }
     }
 

@@ -481,8 +481,8 @@ impl Host {
                 "browse-projects",
                 "Browse projects",
                 true,
-                move |_, _, cx| {
-                    let _ = workspace.update(cx, |s, cx| s.browse_from_navigator(true, cx));
+                move |_, w, cx| {
+                    let _ = workspace.update(cx, |s, cx| s.browse_from_navigator(true, w, cx));
                 },
             )
             .into_any_element(),

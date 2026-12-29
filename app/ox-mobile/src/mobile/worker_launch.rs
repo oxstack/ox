@@ -17,6 +17,7 @@ use gpui_component::{
     Disableable as _, Selectable as _,
     input::{Input, InputState, Textarea, TextareaState},
 };
+use gpui_mobile::KeyboardType;
 use ox_desk_core::{
     host_protocol::WorktreeInfo,
     links::LinkEvent,
@@ -35,9 +36,23 @@ enum Submission {
         request: String,
         target: Option<worker_launch::Target>,
     },
-    Complete(&'static str),
+    Complete,
+    /// The host holds the worker until a person answers its request.
+    NeedsApproval,
     PreparingLinked,
     Unknown,
+}
+
+impl Submission {
+    /// Whether the Workers screen has, or will have, this worker. A local
+    /// request the host never confirmed may not exist at all.
+    fn lists_worker(&self, linked: bool) -> bool {
+        match self {
+            Self::Complete => true,
+            Self::PreparingLinked | Self::Unknown => linked,
+            Self::Waiting { .. } | Self::NeedsApproval => false,
+        }
+    }
 }
 
 pub(super) struct WorkerForm {
@@ -107,7 +122,11 @@ impl Mobile {
             form.binding != binding
                 || matches!(
                     form.submission,
-                    Some(Submission::Complete(_) | Submission::PreparingLinked)
+                    Some(
+                        Submission::Complete
+                            | Submission::NeedsApproval
+                            | Submission::PreparingLinked
+                    )
                 )
         }) {
             let task = cx.new(|cx| {
@@ -132,7 +151,7 @@ impl Mobile {
             });
             let max_minutes_input =
                 cx.subscribe_in(&max_minutes, window, |_, _, event, window, cx| {
-                    super::keyboard(event, window, cx);
+                    super::keyboard_for(KeyboardType::NumberPad, event, window, cx);
                     cx.notify();
                 });
             let subscription_model = cx.new(|cx| {
@@ -227,13 +246,9 @@ impl Mobile {
             return;
         };
         form.submission = match reply {
-            worker_launch::Reply::Accepted => Some(Submission::Complete(
-                "The host accepted the worker. Find it in Activity.",
-            )),
+            worker_launch::Reply::Accepted => Some(Submission::Complete),
             worker_launch::Reply::PreparingLinked => Some(Submission::PreparingLinked),
-            worker_launch::Reply::NeedsApproval => Some(Submission::Complete(
-                "The worker needs a person. Check the conversation and Activity for the request.",
-            )),
+            worker_launch::Reply::NeedsApproval => Some(Submission::NeedsApproval),
             worker_launch::Reply::Unknown => Some(Submission::Unknown),
             worker_launch::Reply::Refused(error) => {
                 if let Some(linked) = &mut form.linked {
@@ -360,8 +375,16 @@ impl Mobile {
     }
 
     pub(super) fn worker_launch_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        column()
+            .flex_1()
+            .min_h_0()
+            .child(self.worker_launch_body(cx))
+            .children(self.worker_launch_footer(cx))
+    }
+
+    fn worker_launch_body(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let p = Palette::get(cx);
-        let mut view = scroll("worker-launch");
+        let view = scroll("worker-launch");
         let Some(form) = self
             .worker_form
             .as_ref()
@@ -383,7 +406,16 @@ impl Mobile {
                     "STARTING WORKER",
                     "Waiting for the host to confirm the worker.",
                 ),
-                Submission::Complete(message) => (Tone::Success, "WORKER READY", *message),
+                Submission::Complete => (
+                    Tone::Success,
+                    "WORKER STARTED",
+                    "The worker reports back to this conversation.",
+                ),
+                Submission::NeedsApproval => (
+                    Tone::Warning,
+                    "NEEDS YOU",
+                    "The worker waits for your answer before it starts.",
+                ),
                 Submission::PreparingLinked => (
                     Tone::Accent,
                     "PREPARING CHECKOUT",
@@ -402,24 +434,34 @@ impl Mobile {
             };
             return view
                 .child(arcade::banner(p, tone, title, message, cx))
-                .when(
-                    linked
-                        && matches!(
-                            submission,
-                            Submission::PreparingLinked | Submission::Unknown
-                        ),
-                    |view| {
-                        view.child(
-                            arcade::primary_keycap(
-                                button("check-worker-roster", "View Workers"),
-                                p,
-                            )
-                            .on_click(cx.listener(
-                                |app, _, window, cx| app.open_placement_workers(window, cx),
-                            )),
+                .when(submission.lists_worker(linked), |view| {
+                    view.child(
+                        arcade::primary_keycap(button("check-worker-roster", "View Workers"), p)
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                app.open_placement_workers(window, cx)
+                            })),
+                    )
+                })
+                .when(matches!(submission, Submission::NeedsApproval), |view| {
+                    view.child(
+                        arcade::primary_keycap(
+                            button("review-worker-request", "Review request"),
+                            p,
                         )
-                    },
-                )
+                        .on_click(cx.listener(|app, _, window, cx| {
+                            app.navigate(Screen::Conversation, window, cx)
+                        })),
+                    )
+                })
+                .when(matches!(submission, Submission::Complete), |view| {
+                    view.child(
+                        button("worker-back-to-conversation", "Back to conversation").on_click(
+                            cx.listener(|app, _, window, cx| {
+                                app.navigate(Screen::Conversation, window, cx)
+                            }),
+                        ),
+                    )
+                })
                 .when(matches!(submission, Submission::Unknown), |view| {
                     view.child(
                         button("new-worker-form", "Start a separate worker").on_click(cx.listener(
@@ -437,29 +479,6 @@ impl Mobile {
                     )
                 });
         }
-        if let Some(error) = &form.error {
-            view = view.child(arcade::error_banner_dismiss(
-                p,
-                ("worker-error", "Worker error"),
-                error,
-                (
-                    "Mobile → Start worker",
-                    self.scope.as_ref().map(|scope| scope.project.clone()),
-                ),
-                !self.busy,
-                (
-                    "dismiss-worker-error",
-                    Box::new(
-                        |app: &mut Mobile, _: &mut Window, _: &mut Context<Mobile>| {
-                            if let Some(form) = app.worker_form.as_mut() {
-                                form.error = None;
-                            }
-                        },
-                    ),
-                ),
-                cx,
-            ));
-        }
         if let Some(linked) = &form.linked {
             return view.child(self.linked_placement_screen(form, linked, cx));
         }
@@ -475,7 +494,6 @@ impl Mobile {
         let offered: Vec<Route> = worker_launch::routes(&self.directory.routes)
             .cloned()
             .collect();
-        let local_route_offered = offered.iter().any(|candidate| candidate == route);
         let on_pick: RouteCallback = Rc::new(|app, picked, _, cx| {
             if let Some(form) = app.editable_worker_form() {
                 if let ModeRequest::Level(level) = form.permission {
@@ -610,15 +628,61 @@ impl Mobile {
                 }),
         )
         .child(self.worker_options_card(form, route, cx))
-        .child(
-            arcade::primary_keycap(button("submit-worker", "Start worker"), p)
-                .disabled(
-                    !local_route_offered
-                        || self.ready_worker_parent().is_none()
-                        || form.task.read(cx).value().trim().is_empty(),
-                )
-                .on_click(cx.listener(|app, _, window, cx| app.submit_worker(None, window, cx))),
-        )
+    }
+
+    /// Why the worker did not start, and Start itself, below the form so a
+    /// failure shows next to the button that asked for it. A worker for another
+    /// host has its own Start, beside the destination it names.
+    fn worker_launch_footer(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        let p = Palette::get(cx);
+        let form = self.worker_form.as_ref().filter(|form| {
+            form.submission.is_none() && self.worker_binding().as_ref() == Some(&form.binding)
+        })?;
+        let route = form.local_route.as_ref().filter(|_| form.linked.is_none());
+        if form.error.is_none() && route.is_none() {
+            return None;
+        }
+        let mut footer = column().pt_2();
+        if let Some(error) = &form.error {
+            footer = footer.child(arcade::error_banner_dismiss(
+                p,
+                ("worker-error", "Worker error"),
+                error,
+                (
+                    "Mobile → Start worker",
+                    self.scope.as_ref().map(|scope| scope.project.clone()),
+                ),
+                !self.busy,
+                (
+                    "dismiss-worker-error",
+                    Box::new(
+                        |app: &mut Mobile, _: &mut Window, _: &mut Context<Mobile>| {
+                            if let Some(form) = app.worker_form.as_mut() {
+                                form.error = None;
+                            }
+                        },
+                    ),
+                ),
+                cx,
+            ));
+        }
+        if let Some(route) = route {
+            let offered =
+                worker_launch::routes(&self.directory.routes).any(|candidate| candidate == route);
+            footer = footer.child(
+                arcade::primary_keycap(button("submit-worker", "Start worker"), p)
+                    .w_full()
+                    .disabled(
+                        !offered
+                            || self.ready_worker_parent().is_none()
+                            || form.task.read(cx).value().trim().is_empty(),
+                    )
+                    .on_click(
+                        cx.listener(|app, _, window, cx| app.submit_worker(None, window, cx)),
+                    ),
+            );
+        }
+        Some(footer)
     }
 
     pub(super) fn worker_options_card(

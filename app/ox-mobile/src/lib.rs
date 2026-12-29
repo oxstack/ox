@@ -3,6 +3,8 @@
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod arcade;
 
+#[cfg(any(target_os = "ios", target_os = "android"))]
+mod about;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod all_hosts;
 
@@ -34,6 +36,13 @@ mod ask_arrival;
 mod back;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod catalog;
+#[cfg(any(target_os = "android", test))]
+mod clipboard_fallback;
+#[cfg(any(
+    all(target_os = "ios", target_abi = "sim"),
+    all(target_os = "android", debug_assertions)
+))]
+mod clipboard_smoke;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod code_copy;
 #[cfg(any(target_os = "ios", test))]
@@ -42,6 +51,8 @@ mod composer_caret;
 mod composer_mentions;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod conversation_options;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod conversation_view;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod credentials;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
@@ -84,6 +95,8 @@ mod launch_cache;
 mod layout;
 mod linked_worker_open;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
+mod literal_text;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
 mod live_sessions;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod markdown_cache;
@@ -109,6 +122,8 @@ mod paired_terminal_smoke;
 mod pairing_expiry;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod pairing_open;
+#[cfg(any(target_os = "ios", target_os = "android"))]
+mod platform;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod preferences;
 #[cfg(any(target_os = "ios", target_os = "android"))]
@@ -132,6 +147,10 @@ mod remote;
 mod rotation;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod route_picker;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod routine_drafts;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod routine_times;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod routine_tools;
 #[cfg(any(target_os = "ios", target_os = "android"))]
@@ -170,6 +189,8 @@ compile_error!("paired-terminal-smoke is for simulator and debug builds only");
 #[cfg(any(target_os = "ios", target_os = "android"))]
 #[path = "../../common/terminal_view.rs"]
 mod terminal_grid_view;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod terminal_touch;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod transcript_find;
 #[cfg(any(target_os = "ios", target_os = "android"))]
@@ -242,7 +263,7 @@ fn keyboard_on_tap(input: impl IntoElement, focus: FocusHandle) -> impl IntoElem
         .child(input)
         .capture_any_mouse_down(move |event, window, _| {
             if event.button == MouseButton::Left && focus.is_focused(window) {
-                crate::mobile::show_keyboard();
+                crate::mobile::reopen_keyboard();
             }
         })
 }
@@ -282,9 +303,18 @@ fn launch(cx: &mut App) {
     stacksafe::set_minimum_stack_size(MINIMUM_STACK);
     stacksafe::set_stack_allocation_size(STACK_SEGMENT);
     gpui_component::init(cx);
+    #[cfg(target_os = "android")]
+    arcade::install_bold_faces(cx);
     ox_host_web::iroh_link::set_key_source(endpoint_key);
     if let Ok(path) = storage::path("iroh-addresses.json") {
         ox_host_web::iroh_link::set_address_cache(path);
+    }
+    #[cfg(any(
+        all(target_os = "ios", target_abi = "sim"),
+        all(target_os = "android", debug_assertions)
+    ))]
+    if clipboard_smoke::requested() {
+        clipboard_smoke::run(cx);
     }
     cx.open_window(WindowOptions::default(), |window, cx| {
         #[cfg(any(
@@ -348,15 +378,33 @@ fn sigpipe_test() {
     eprintln!("OX Mobile survived a write to a closed socket: {error}");
 }
 
+/// Starts GPUI inside the UIKit host. gpui-mobile's own `run_app` does the same
+/// but builds the platform itself, which leaves no place for OX's layer, and
+/// takes no asset source, which leaves every icon blank on iPhone.
 #[cfg(target_os = "ios")]
 #[unsafe(no_mangle)]
-pub extern "C" fn gpui_ios_register_app() {
+pub extern "C" fn ox_ios_run_app() {
+    use gpui_mobile::ios::{IosPlatform, ffi};
+    use std::{cell::RefCell, rc::Rc};
+
+    thread_local! {
+        // UIKit owns the run loop. Dropping this handle would release the app.
+        static APPLICATION: RefCell<Option<gpui::ApplicationHandle>> = const { RefCell::new(None) };
+    }
+
     ignore_sigpipe();
     #[cfg(all(target_os = "ios", target_abi = "sim"))]
     if std::env::args_os().any(|arg| arg == "--sigpipe-test") {
         sigpipe_test();
     }
-    gpui_mobile::ios::ffi::set_app_callback(Box::new(launch));
+    ffi::gpui_ios_initialize();
+    let platform = platform::MobilePlatform::wrap(Rc::new(IosPlatform::new()));
+    let application = gpui::Application::with_platform(platform)
+        .with_assets(gpui_kit_assets::Assets)
+        .run_embedded(launch);
+    APPLICATION.with(|slot| slot.replace(Some(application)));
+    // `run_embedded` only stored `launch`; this runs it.
+    ffi::gpui_ios_did_finish_launching(std::ptr::null_mut());
 }
 
 #[cfg(target_os = "android")]
@@ -378,7 +426,7 @@ fn android_main(app: android_activity::AndroidApp) {
     #[cfg(feature = "android-fcm")]
     android_fcm::capture_launch_intent();
     let platform = jni::shared_platform().expect("Android GPUI platform");
-    gpui::Application::with_platform(platform.into_rc())
+    gpui::Application::with_platform(platform::MobilePlatform::wrap(platform.into_rc()))
         .with_assets(gpui_kit_assets::Assets)
         .run(launch);
     // The Android GPUI platform and its native activity are process-scoped.

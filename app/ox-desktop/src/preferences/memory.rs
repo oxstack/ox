@@ -1,7 +1,7 @@
 //! Editable library over the same store used by the worker gateway and the session host.
 use super::forms;
 use crate::{
-    appearance::{Palette, Step},
+    appearance::Palette,
     kit::{button, choice_button, col, danger_button, row, small},
     platform::{
         HostLink,
@@ -249,6 +249,15 @@ impl Library {
         this
     }
 
+    /// A memory being written or edited that has not been saved.
+    pub(super) fn unsaved(&self, cx: &App) -> bool {
+        let text = self.text.read(cx).value();
+        match &self.editing {
+            Some(entry) => text.as_ref() != entry.text.as_str(),
+            None => !text.trim().is_empty() || !self.tags.read(cx).value().trim().is_empty(),
+        }
+    }
+
     fn set_all_scopes(&mut self, all_scopes: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.all_scopes == all_scopes || self.loading {
             return;
@@ -351,10 +360,8 @@ impl Render for Library {
             .child(
                 row()
                     .flex_wrap()
-                    .justify_between()
                     .items_center()
                     .gap_2()
-                    .child(div().text_size(p.text(Step::Title)).child("OX Memory"))
                     .child(
                         row()
                             .flex_wrap()

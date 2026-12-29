@@ -1589,6 +1589,7 @@ impl Store {
                         }
                     })
                     .collect();
+                self.clear_paused_output_rates();
                 let remote = self.remote_mut();
                 remote.answering_asks.retain(|id, (token, _)| {
                     remote
@@ -1617,8 +1618,20 @@ impl Store {
             }
             // A thread's state (running, error, unread) is kept for every thread,
             // whether or not the host sent its items: its row shows it.
-            Change::TimelineState { thread, detail } => {
-                self.apply_thread_state(&thread, detail, false);
+            Change::TimelineState { thread, mut detail } => {
+                let rate = detail
+                    .as_object_mut()
+                    .and_then(|detail| detail.remove(crate::output_rate::DETAIL_KEY));
+                if rate.is_none() || !detail.as_object().is_some_and(serde_json::Map::is_empty) {
+                    self.apply_thread_state(&thread, detail, false);
+                }
+                if let Some(rate) = rate
+                    && let Ok(sample) = serde_json::from_value(rate)
+                    && let Some(t) = self.based(&thread)
+                    && t.receive_output_sample(sample, Instant::now())
+                {
+                    self.changed.transcript_content(&thread);
+                }
             }
             Change::Items { thread, items } => {
                 if let Some(t) = self.based(&thread) {
@@ -2355,6 +2368,69 @@ mod local_command_tests {
             })
             .unwrap();
         assert!(!store.opening_thread(), "its own error stops the wait");
+    }
+
+    #[test]
+    fn an_optional_live_output_rate_does_not_become_timeline_state() {
+        use crate::host_protocol::Timeline;
+        use serde_json::json;
+
+        let mut store = Store::remote_client(profile(), |_, _| Ok("sent".into()));
+        store.state = Connection::Ready;
+        store
+            .apply_change(Change::Transcript {
+                thread: "lead".into(),
+                timeline: Timeline {
+                    detail: json!({"active": "turn", "ready": true}),
+                    items: vec![TimelineItem {
+                        turn: "turn".into(),
+                        id: "reply".into(),
+                        role: "assistant".into(),
+                        revision: 1,
+                        text: "Writing a reply".into(),
+                        detail: Value::Null,
+                    }],
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+
+        let now = Instant::now();
+        assert!(store.output_rate("lead", now).is_none());
+        let apply_rate = |store: &mut Store, turn| {
+            store
+                .apply_change(Change::TimelineState {
+                    thread: "lead".into(),
+                    detail: json!({"output_rate": {
+                        "turn": turn, "item": "reply",
+                        "estimate": {"tokens_per_second": 42, "levels": [2, 3, 4, 3]},
+                    }}),
+                })
+                .unwrap()
+        };
+        apply_rate(&mut store, "prior");
+        assert!(store.output_rate("lead", now).is_none());
+
+        apply_rate(&mut store, "turn");
+        let (rate, expires) = store.output_rate("lead", now).unwrap();
+        assert_eq!(rate.label(), "~42 tok/s");
+        assert!(store.output_rate("lead", expires).is_none());
+        assert!(
+            store
+                .transcript("lead")
+                .unwrap()
+                .host_detail
+                .get("output_rate")
+                .is_none()
+        );
+
+        store
+            .apply_change(Change::TimelineState {
+                thread: "lead".into(),
+                detail: json!({"active": null}),
+            })
+            .unwrap();
+        assert!(store.output_rate("lead", now).is_none());
     }
 
     #[test]

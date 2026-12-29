@@ -159,7 +159,7 @@ impl Layout {
     }
     pub(super) fn side_width(&self) -> u32 {
         if self.sidebar_width == 0 {
-            254
+            SIDEBAR_WIDTH
         } else {
             self.sidebar_width.clamp(190, 540)
         }
@@ -178,6 +178,9 @@ impl SavedPane {
         });
     }
 }
+/// The sidebar's width until it is dragged.
+const SIDEBAR_WIDTH: u32 = 254;
+
 impl Host {
     pub(super) fn restore_layout(
         &mut self,
@@ -323,6 +326,7 @@ impl Host {
             crate::workspace_state::remember_layout(self.link.state_file("layout.json"), saved);
         }
     }
+    /// Drag to size the sidebar; double-click for its usual width.
     pub(super) fn divider(&self, p: Palette, cx: &Context<Self>) -> impl IntoElement {
         let active = self.resizing_sidebar;
         let line = if active {
@@ -350,8 +354,11 @@ impl Host {
             )
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|s, _, _, cx| {
-                    s.resizing_sidebar = true;
+                cx.listener(|s, event: &MouseDownEvent, _, cx| {
+                    s.resizing_sidebar = event.click_count < 2;
+                    if !s.resizing_sidebar {
+                        s.sidebar_width = SIDEBAR_WIDTH;
+                    }
                     cx.notify()
                 }),
             )

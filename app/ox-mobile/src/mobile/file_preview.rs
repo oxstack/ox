@@ -1,7 +1,6 @@
 //! Mobile conversation link activation and workspace file preview sheet.
 //!
-//! External web links open in the system browser (using `url_launcher` on
-//! Android where GPUI's built-in `open_url` is a no-op, and UIKit on iOS).
+//! External web links open in the system browser.
 //! Workspace file links open a read-only OX Arcade sheet backed by the paired
 //! host's `ReadWorkspaceFile` frame, with Copy path always available.
 use super::{Mobile, Screen, button, column};
@@ -23,14 +22,6 @@ use gpui_component::{
 use ox_desk_core::file_links::{FileLink, LinkTarget, classify};
 use std::path::Path;
 
-fn open_external_url(cx: &mut gpui::App, url: &str) {
-    #[cfg(target_os = "android")]
-    if gpui_mobile::packages::url_launcher::launch_url(url).is_ok_and(|opened| opened) {
-        return;
-    }
-    cx.open_url(url);
-}
-
 impl Mobile {
     pub(super) fn close_file_preview(&mut self, cx: &mut Context<Self>) {
         self.file_preview_task = None;
@@ -47,7 +38,7 @@ impl Mobile {
         cx: &mut Context<Self>,
     ) {
         match classify(href, cwd) {
-            LinkTarget::External(url) => open_external_url(cx, &url),
+            LinkTarget::External(url) => cx.open_url(&url),
             LinkTarget::Fragment(_) | LinkTarget::Unsupported => {}
             LinkTarget::File(file) => self.open_file_preview(file, window, cx),
         }
@@ -160,7 +151,9 @@ impl Mobile {
         );
         let content_key = format!("mobile-file-content:{}:{}", self.origin, preview.generation);
         let content_copy_state = code_copy::state(&content_key);
+        let partial = matches!(&preview.state, LoadState::Loaded(file) if file.truncated);
         let content_label = match content_copy_state {
+            CopyState::Idle if partial => "Copy loaded part",
             CopyState::Idle => "Copy contents",
             CopyState::Copied => "Copied ✓",
             CopyState::Failed => "Copy failed",
@@ -490,13 +483,14 @@ impl Mobile {
                                     .child(format!("{line_no:>4}")),
                             );
                         }
-                        line_row = line_row.child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_color(rgb(p.fg))
-                                .child(bounded_line(line)),
-                        );
+                        line_row =
+                            line_row.child(div().flex_1().min_w_0().text_color(rgb(p.fg)).child(
+                                super::selectable_line::selectable_line(
+                                    format!("file-line-{}-{line_no}", preview.generation),
+                                    bounded_line(line),
+                                    line_no as u64,
+                                ),
+                            ));
                         well = well.child(line_row);
                     }
                 }

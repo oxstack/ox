@@ -71,7 +71,7 @@ The setting shows **On** after the host confirms enrollment. If permission is
 off, **Open iOS Settings** takes you to the app's system settings. **Turn off**
 saves your choice on the phone and updates the current host. Use **Check
 again** after reconnecting if an update could not reach the host. Once alerts
-are on, **Approval actions** lets this phone show **Allow once** and **Deny**
+are on, **Allow and Deny buttons** lets this phone show **Allow once** and **Deny**
 on eligible approval alerts. It is off by default. The switch appears when the
 paired host supports it and sends through the built-in OX relay. This first
 release does not verify approval-action delivery for a self-operated relay or
@@ -114,6 +114,8 @@ this phone. New hosts follow the ones you ordered, sorted by name.
 Tap the **OX** mark three times in three seconds to reveal a local-time
 sky and a star hunt. Tap the little ox for Pocket Arcade or **Hide** to
 tuck the scene away. Five quick taps on **OX** open the cabinet directly.
+A game waits for your first move. Slide on the board to play, or swipe in
+Snake. An unfinished run is kept until you close OX.
 
 On a host that stores projects, Home lists the projects defined on that host,
 not every folder it has seen. A project is a name, an optional GitHub
@@ -210,6 +212,9 @@ prompt on Android are system dialogs and keep the system's behaviour.
 3. On **Home**, tap **New thread** to start a conversation in a fresh scratch
    folder. OX uses the host default when available, then the phone’s last route, or asks you to choose. The arrow next to **New thread** opens the route picker directly. Open a conversation or start a new one, and verify
    that the streamed transcript is also visible on desktop.
+   While a reply streams and the header has room, its status shows an estimated
+   output rate in tokens per second. It returns to the current status when
+   generation pauses.
 4. Steer a running turn, stop it, and answer a host approval or question.
    If the connection drops, the app reopens the session, and keeps trying for as long as one of the session's screens is in front: at once, then after 1, 3 and 10 seconds, then every 30 seconds. Returning to the app starts over. After two failed attempts a muted **OFFLINE** card names the host, says when it was last heard from, and lists messages it has not confirmed. **Reconnect** tries at once. Home and Activity reopen their live list the same way. A host that has removed this phone is not asked again; the card offers **Pair again**. Runtime errors and sign-in prompts stay visible. Unconfirmed drafts come back to the composer and are never resent by OX. Typed answers and a chosen attachment stay through a reconnect.
    Text typed in a conversation composer is also kept in app-private
@@ -275,8 +280,8 @@ and Dark. The choice applies at once to the GPUI screens, the system bars and
 the iPhone composer, and is stored on this phone. System follows the phone's
 own setting: a change made while OX Mobile is on screen is picked up at once,
 and one made while it was in the background when OX Mobile becomes active
-again. The iPhone composer keeps the system text size rather than OX Mobile's
-text size.
+again. **Text size** applies to the iPhone composer too: **Default** follows
+the iPhone's own text size there, and **Larger** and **Largest** are fixed.
 
 Type `/` in the composer to see the commands available for the current
 conversation. Tap a suggestion to put it in the draft, then tap **Send**.
@@ -287,17 +292,24 @@ Android; the token is replaced in place and the text after it is kept. A tap
 only changes the draft; it never sends, reads the file or acts on another
 conversation.
 
-On iPhone, open the attachment menu and choose **Photos** for a screenshot or **Files** for a PDF or another file. You can send up to four attachments totaling 6 MiB. On a compatible host, Files accepts any file type. Image-capable sessions receive supported images directly. For other files the host saves a copy under `uploads/` in its private state directory and includes its path in your message, so the agent can open the same file in a later turn. The host operator can remove these copies when they are no longer needed.
+On iPhone, open the attachment menu and choose **Photos** for a screenshot or **Files** for a PDF or another file. You can also copy an image and paste it into the message box on iPhone and Android. You can send up to ten attachments totaling 24 MiB. On a compatible host, Files accepts any file type. Image-capable sessions receive supported images directly. For other files the host saves a copy under `uploads/` in its private state directory and includes its path in your message, so the agent can open the same file in a later turn. The host operator can remove these copies when they are no longer needed.
 
 ## Sign in to ChatGPT from the phone
 
-**Settings → Sign in with ChatGPT** opens the host's stock
+**Settings → ChatGPT** opens the host's stock
 `ox login chatgpt --device-auth` terminal: the phone shows the reviewed
 command and folder, starts nothing until you tap Run, then shows the printed
 device page and one-time code. After a tap it opens only
 `https://auth.openai.com/codex/device` in the system browser. The app keeps
 the terminal output in memory only while the process runs, discards it when
-the process exits, and then reads the host's saved account again.
+the process exits, and then reads the host's saved account again. The result
+is that account: a command that fails, or ends without saving one, says so.
+
+The phone may suspend OX while the browser is in front. The host keeps the
+sign-in for the same device for ten minutes after the connection drops, and OX
+attaches to it again when you return, with the page and the code field as they
+were. Leaving the screen ends it at once. A host from before this ends the
+sign-in with the connection; OX then says so and offers **Try again**.
 
 The device needs terminal access: allow it in **OX Desktop → Settings →
 Remote access**, or on a headless host run `ox host devices` and then
@@ -305,7 +317,7 @@ Remote access**, or on a headless host run `ox host devices` and then
 the ChatGPT account's security settings or workspace permissions. A general
 terminal is a later change.
 
-**Settings → Sign in with Claude** does the same for the host's stock
+**Settings → Claude** does the same for the host's stock
 `ox login claude`: review the command, tap Run, then open only the official
 Claude sign-in page the terminal printed. The phone accepts the same page as
 the browser operator. It uses HTTPS with a `/oauth/` path on `claude.ai`,
@@ -316,7 +328,7 @@ back and when the sign-in restarts. The terminal output, sign-in page and
 pasted code stay in memory only while the process runs and are discarded when
 it exits.
 
-**Settings → Sign in with Google** runs the host's `agy acp --login`.
+**Settings → Antigravity** runs the host's `agy acp --login`.
 After the host captures the complete Google sign-in link, tap to open it in
 your browser. Paste the authorization code into the masked field. The app
 clears the code when you send it, leave the screen, or restart sign-in.
@@ -772,17 +784,16 @@ that the enrolled client supports actions before selecting the format.
 
 ### Opt-in approval alerts in Android Settings
 
-The pilot adds an **Approval alerts** card to Host settings. It reads the
+The pilot adds a **Notifications** card to Settings. It reads the
 paired host's signed `native_push_status` action and enables **Turn on** only
 when the host reports `disabled`, `pending` or `enabled`; a host without the
 action or without `mobile-push-relay.json` never gets a working toggle. The
 card is compiled only with the `android-fcm` Cargo feature, so the normal APK
 has no such control and no Firebase class on its source path.
 
-On Android 12 or later, once alerts are active, **Enable approval buttons**
+On Android 12 or later, once alerts are active, **Allow and Deny buttons**
 opts this host pairing into lock-screen actions. The host confirms the mode
-through the Firebase relay before sending buttons. **Turn off approval
-buttons** keeps ordinary tap-through alerts. A button from an older
+through the Firebase relay before sending buttons. Turning it off keeps ordinary tap-through alerts. A button from an older
 notification opens review if the pairing no longer has confirmed button delivery.
 
 Turning on is the only path that asks Android 13+ for
@@ -900,7 +911,11 @@ in issue #89.
   and rotate with a draft present. Check the caret and composer visibility.
 - Try autocorrect, dictation, selection handles, replacement, paste, a
   composed emoji, and a multistage IME if available. Check that characters
-  arrive exactly once. The pinned mobile backend currently disables autocorrect.
+  arrive exactly once. Autocorrect works in the iPhone message box. The pinned
+  mobile backend turns it off in the other fields and clears its document after
+  each word, so capitalization cannot be enabled there either.
+- Copy in another app and paste into the message box, a settings field and a
+  terminal. Copy from each and from a selected answer, then paste in another app.
 - Try a hardware keyboard's arrows, Shift-selection, Cmd+C/V, Backspace,
   Return, and modified Return.
 - Scroll and fling the list, stop momentum with a tap, and try long press.
@@ -1029,23 +1044,53 @@ environment either way. `AppAttest.m` and `src/relay_vouch.rs` are the client;
 ## Open a terminal
 
 Tap **Host terminal** to start the host’s configured shell or resume a
-running terminal. **Project terminal** opens it in the project. The terminal fills the
-screen; the header shows the connection state and a **⋯** menu with
-**Paste**, **Copy selection**, **Display options** and **Close terminal**.
-One scrolling key row sits above the keyboard, or at the bottom while it is
-hidden: esc, tab, shift-tab, sticky ctrl and alt, ^C, return, backspace,
-arrows, common shell symbols and paste. The keyboard key at its end shows or
-hides the system keyboard. **•••** swaps the keyboard for a key panel with
-control keys, home/end/page keys, more symbols and F1–F12; **ABC** brings the
-keyboard back. The app asks before pasting multiple lines when bracketed
-paste is off. **Back** detaches and **Close terminal** ends the process.
+running terminal. **Project terminal** opens it in the project. The list of
+running terminals names each by its title, kind and directory. The terminal
+fills the screen; the header shows the connection state, the directory and a
+**⋯** menu with the actions below. **Back** closes an open menu, Find or key
+panel, then detaches. **Close terminal** ends the process.
 
-Touch and hold terminal text, drag to extend the selection, then choose
-**Copy selection** in the menu. Pinch to zoom or change the font in **Display options**.
-Use **Find** to search the host’s scrollback. When the shell emits prompt
-marks, use **Previous prompt**, **Next prompt**, or select part of a command’s
-output and tap **Copy command output**. **New shell here** opens another
+Tap the screen to open the keyboard. Scrolling back leaves it open, and
+**Live** returns to the prompt. When a program reads the mouse, the tap is also
+a click for it.
+
+One scrolling key row sits above the keyboard, or at the bottom while it is
+hidden: esc, up, down, sticky ctrl, tab, left, right, ^C, slash, shift-tab,
+sticky alt, more shell symbols, paste, return and backspace. Hold an arrow or
+backspace to repeat it. Three keys stay at its end:
+
+- **Aa** switches between the compose line and direct typing.
+- **•••** swaps the keyboard for a key panel with control keys, home/end/page
+  keys, more symbols and F1–F12; **ABC** brings the keyboard back.
+- The keyboard key shows or hides the system keyboard.
+
+The compose line is a text field with autocorrect and an editable draft. Send
+pastes the draft and presses Enter; **Insert draft** in the menu pastes it
+without Enter. Return and, on iPhone, Backspace in an empty compose line go to
+the program, and the key row always does. Direct typing is the default, because
+agent menus, slash commands and @-files answer each key as it arrives. OX
+remembers the last choice for agent sessions and for shells separately. On
+Android the compose line corrects the word being typed and adds no capitals.
+
+A connected keyboard’s arrows, Escape, Tab, page keys and Control keys work in
+the terminal, on iPhone also while the on-screen keyboard is hidden.
+
+Touch and hold terminal text and drag to extend the selection. **Copy**,
+**Select all** and **Paste** appear beside it. The menu has **Find in
+terminal**, which searches the host’s scrollback upwards from the newest output
+and ignores case until you type a capital letter. When the shell emits prompt
+marks, use **Prompt up** and **Prompt down**, or select part of a command’s
+output and tap **Copy command output**. A program can copy too; the terminal
+shows **Copied** for a moment when it does. **New shell here** opens another
 terminal in the working directory reported by the current shell.
+
+Pinch to zoom, or use the menu. The text size, font, compose line and the
+question before pasting lines that may run are also in **Settings → Workspace**.
+The app pastes them without asking by default.
+
+When the connection drops, for example while the phone sleeps, OX opens it
+again as soon as the app is in front. It tries once and then offers
+**Reconnect**. With device protection on it always waits for your tap.
 
 In a conversation, **Tools → Terminal in this conversation** opens a shell below the transcript in the agent's directory, and **Terminal** on a suggested shell command puts that command at its prompt. [Details](../README.md#open-a-terminal-in-the-conversation)
 
@@ -1084,7 +1129,7 @@ program received both input steps through the PTY.
 ## Send selected keys to another host
 
 Run `ox host pair` on the destination and copy its full invitation link. On the phone,
-open **Host settings → Review key transfer** on the source host and tap
+open **Settings → Send API keys** on the source host and tap
 **Pair from clipboard**. The source host pairs with the destination.
 You can also choose a destination it already knows.
 
@@ -1094,9 +1139,9 @@ The originals stay on this host. People with access to the destination’s
 key store can use the copies.
 
 On iPhone, transfer requires Face ID or your device passcode by default. Use
-**Require Face ID or passcode for key transfer** in Host settings to change
-this preference after verifying the device owner. On Android, enable
-**Require device lock for key transfer** to verify the device owner before
+**Require Face ID or passcode to send API keys** under **Settings → Device
+unlock** to change this preference after verifying the device owner. On Android, enable
+**Require device lock to send API keys** to verify the device owner before
 sending selected keys.
 
 ## Link a worker host

@@ -53,6 +53,11 @@ pub(crate) struct Updates {
 }
 
 impl Updates {
+    /// Whether a reply is still out, for the row on Settings.
+    pub(crate) fn reading(&self) -> bool {
+        self.request.is_some()
+    }
+
     /// Stop waiting for a reply. The next load starts from the host again.
     pub(crate) fn cancel(&mut self) {
         self.request = None;
@@ -199,6 +204,7 @@ fn perform(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mobile>, comm
                 return;
             }
             app.updates.busy = false;
+            app.updates.request = None;
             match result {
                 Ok(status) => {
                     let keep_polling = status_in_progress(&status);
@@ -217,6 +223,33 @@ fn perform(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mobile>, comm
         });
     }));
     cx.notify();
+}
+
+/// Read the installed version for the Settings row. Unlike [`refresh`], it
+/// starts no polling, and a host that cannot answer leaves the last status.
+pub(crate) fn read_quietly(app: &mut Mobile, window: &mut Window, cx: &mut Context<Mobile>) {
+    let Some(client) = app.client.clone().filter(|_| !app.updates.busy) else {
+        return;
+    };
+    let origin = app.origin.clone();
+    let generation = app.updates.generation;
+    let task =
+        cx.background_spawn(
+            async move { client::runtime()?.block_on(send(client, Command::Status)) },
+        );
+    app.updates.request = Some(cx.spawn_in(window, async move |view, cx| {
+        let result = task.await;
+        let _ = view.update_in(cx, |app, _, cx| {
+            if app.origin != origin || app.updates.generation != generation {
+                return;
+            }
+            app.updates.request = None;
+            if let Ok(status) = result {
+                app.updates.status = Some(status);
+            }
+            cx.notify();
+        });
+    }));
 }
 
 fn mode_label(mode: Mode) -> &'static str {

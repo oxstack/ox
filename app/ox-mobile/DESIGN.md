@@ -26,11 +26,17 @@ and build surfaces with the shared primitives in `src/arcade.rs`:
 | `arcade::status_pill(palette, Tone::*, "LABEL", cx)` | Every status indicator (`LIVE`, `RUNNING`, `NEEDS YOU`, `PENDING`, `APPLIED`, `ACTIVE`, `CLOSED`). |
 | `arcade::banner(palette, Tone::*, "LABEL", msg, cx)` | Errors, warnings, notices, and recovery prompts (`3px` semantic left stripe on a bordered `panel` card). |
 | `arcade::primary_keycap(button(...), palette)` | At most **one** primary CTA per screen (`48pt` tall, `accent` fill, `3pt` `accent_dim` bottom key-cap bevel). On Home, only **New thread** gets the bevel. **New project** shares its height. Never style destructive actions as primary. |
-| `arcade::mono_well(palette, cx)` | Shell commands, paths, patches and raw config use the theme mono. PTY screens use the same recessed surface and the [native terminal typeface and cell metrics](../../docs/design-system.md#native-terminal-typography). |
+| `arcade::stripe(color)` | The `3pt` semantic edge inside a card or banner. It is inset by the card radius, so the corners stay round. |
+| `arcade::disclosure(ink, open)` | Pixel chevron for a row that folds. Text glyphs such as `▸` are missing from the Android fonts. |
+| `arcade::choice_mark(palette, selected, multi)` | Round (one answer) or square (several) mark before an option. |
+| `conversation_rows::prompt_card(…)`, `option_row(…)`, `selectable(…)` | A sent message, an answer with its description, and plain text the reader can select. Use `selectable_line` for the lines of a file. `gpui_base::SelectableText` has no Copy menu on a phone. |
+| `code_copy::quiet_copy(…)` | Copy without a pill, for a message, plan, output or name. Use `copy_pill` inside a code or command well. |
+| `arcade::mono_well(palette, cx)` | Shell commands, paths, patches and raw config use the theme mono, which is the terminal's typeface. PTY screens use the same recessed surface and the [native terminal typeface and cell metrics](../../docs/design-system.md#native-terminal-typography). |
 | `arcade::eyebrow(palette, Tone::*, "LABEL", cx)` | Uppercase monospaced role/card eyebrow (`YOU`, `AGENT`, `PLAN`, `COMMAND`, `FILES`, `PROJECT`). |
 | `arcade::cartridge(palette, kind, vivid)` | 7×7 provider/worker icon (`arcade::cartridge_for_route(&route)` or `Cartridge::Worker`). |
 | `arcade::marquee(palette, hot, compact)` | Pixel OX cabinet marquee — root headers (`Home`) and the `Pair` hero only; never duplicate on the same screen. |
-| `arcade::runner::Runner` | Paints the shared `ox_desk_core::activity::Stage` at 8 fps, the same scenes as Desktop: Snake, Invaders, Breakout and Pong played continuously, plus reading, building, shell, test, worker, `INSERT COIN` and `HIGH SCORE` acts. Automatically pauses when inactive or when the phone or this app asks for reduced motion. |
+| `arcade::runner::PetOx` | The ox on an empty list. A tap makes it trot for a second, and every tenth earns a heart. It stands still otherwise, and always with reduced motion. |
+| `arcade::runner::Runner` | Paints the shared `ox_desk_core::activity::Stage` at 8 fps, the same scenes as Desktop: Snake, Invaders, Breakout and Pong played continuously, plus reading, building, shell, test, worker, `INSERT COIN` and finale acts. The sprite sits in a `44pt` touch target and opens Pocket Arcade. Automatically pauses when inactive or when the phone or this app asks for reduced motion. |
 
 ## 2. Semantic color roles (Dark & Light)
 
@@ -74,7 +80,9 @@ and always pair color with visible text.
   Each takes 160 ms and is over at once under Reduce Motion.
 - **Back:** The header button, the iOS edge swipe and Android's system Back all call
   `Mobile::go_back`. It closes the nearest layer first (`back.rs`): the pocket game, an
-  open sheet, Home's **More**, project settings, then the screen. On Android an open
+  open sheet, Home's **More**, project settings, a terminal's menu, bar or key panel, then
+  the screen. Back on the game does
+  what its **Close** does and keeps an unfinished run with a score. On Android an open
   keyboard closes before any of them. At the root, Android's Back leaves the app.
   Give a new sheet its own layer there. Activity opened from a conversation's
   "N other conversations need you" returns to a conversation, which keeps the way
@@ -83,7 +91,8 @@ and always pair color with visible text.
   again from the top refreshes. The Home badge counts what waits on every included host.
 - **Little height** (`layout.rs`): In landscape or a short split-screen window an approval
   takes the whole body, with its decisions beside the detail when the window is wide, and
-  the controls and transcript return with the answer. The composer starts at one line.
+  the controls and transcript return with the answer. The composer grows to at most two
+  lines on iPhone and three on Android, not five. A terminal's compose line follows it.
   When the keyboard leaves under 300pt, **Done** moves into the header and the
   conversation controls step aside until it closes.
 - **Width:** Text and controls stay in a centered column of at most 720pt. Bars paint the
@@ -91,6 +100,17 @@ and always pair color with visible text.
   The terminal uses every column it can get.
 - **Restraint:** No scanlines, glow, gradients over content, blurred drop shadows, or
   sentence-length pixel labels. Keep uppercase monospaced labels to 1–4 words.
+
+## Terminal input
+
+- The terminal screen asks for the keyboard when tapped and keeps it while the
+  user scrolls. Actions on a selection sit beside it, never only in the menu.
+- Put the keys an agent's menus need first in the key row: a narrow phone shows
+  about five. **Aa**, **•••** and the keyboard key stay pinned at its end.
+- The compose line is the platform's own text field with correction, on iPhone
+  the UIKit composer below the GPUI view. Direct typing turns correction and
+  smart punctuation off. Keep the switch between them one tap away.
+- While the user types in a small space, give it to the rows around the prompt.
 
 ## Session hierarchy
 
@@ -100,7 +120,9 @@ Inside a conversation, one **Workers** control counts active work. It shares the
 
 ## All hosts scope on Home
 
-The Home header has the OX mark, title and **More**. Three quick taps on the mark reveal the sky, star hunt and game mascot. **Hide** returns to a plain header. Five quick taps still open the cabinet. Keep these extras off the default screen.
+The Home header has the OX mark, title and **More**. Three quick taps on the mark reveal the sky, star hunt and game mascot. **Hide** returns to a plain header. Five quick taps still open the cabinet, on the run left in it if there is one. Keep these extras off the default screen. The sun or moon, stars and ridge keep to the gap between the title and the buttons, and only the sky tint is left when that gap is too narrow.
+
+Pocket Arcade stacks its board and controls. On a phone held sideways the controls stand beside the board, and on a tablet the board grows to `14pt` cells.
 
 Search on the combined view looks through the threads of every included host and shows each match under its host and its recorded lead. Workers whose lead is not listed there follow under an **Other workers** heading. It covers what the phone holds: live lists, saved copies and the open host's history. Say so when older threads may be missing, and offer the host's own Home for the rest.
 

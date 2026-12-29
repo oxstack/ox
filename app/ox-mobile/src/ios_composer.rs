@@ -12,6 +12,14 @@ pub(crate) enum Action {
     Stop,
     Attach(crate::mobile::attachment_picker::Source),
     ReadTranscript,
+    /// The encoded image UIKit read from the clipboard, or why there is none.
+    PasteImage(Result<Vec<u8>, &'static str>),
+    /// The editor of a terminal's compose line took the keyboard.
+    Focus,
+    /// Return in an empty compose line.
+    Return,
+    /// Backspace in an empty compose line.
+    Backspace,
     /// The UIKit editor's selection together with the exact draft it sits in.
     /// `caret` is a collapsed insertion point in UTF-8 bytes, or `None` for a
     /// multi-character or otherwise unusable selection.
@@ -25,6 +33,9 @@ pub(crate) enum Action {
 pub(crate) struct Controls {
     pub visible: bool,
     pub conversation: bool,
+    /// The compose line of a terminal: the conversation's editor without its
+    /// attachments and turn controls.
+    pub terminal: bool,
     pub can_submit: bool,
     pub running: bool,
     pub enter_sends: bool,
@@ -82,6 +93,7 @@ unsafe extern "C" {
         revision: u64,
         visible: bool,
         conversation: bool,
+        terminal: bool,
         can_submit: bool,
         running: bool,
         enter_sends: bool,
@@ -186,6 +198,7 @@ pub(crate) fn show(
                 revision,
                 controls.visible,
                 controls.conversation,
+                controls.terminal,
                 controls.can_submit,
                 controls.running,
                 controls.enter_sends,
@@ -247,6 +260,32 @@ unsafe extern "C" fn ox_mobile_composer_selection(
 }
 
 #[unsafe(no_mangle)]
+unsafe extern "C" fn ox_mobile_composer_paste_image(
+    epoch: u64,
+    revision: u64,
+    bytes: *const u8,
+    len: usize,
+) {
+    let image = if len == 0 {
+        Err("Could not read the copied image. Try copying it again.")
+    } else if len > crate::image_attachments::MAX_BYTES {
+        Err(crate::image_attachments::LIMIT_MESSAGE)
+    } else {
+        // UIKit owns these bytes and keeps them alive until we return.
+        Ok(unsafe { slice::from_raw_parts(bytes, len) }.to_vec())
+    };
+    EVENTS.with_borrow(|events| {
+        if let Some(sender) = events {
+            let _ = sender.send(Event {
+                epoch,
+                revision,
+                action: Action::PasteImage(image),
+            });
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
 unsafe extern "C" fn ox_mobile_composer_event(
     epoch: u64,
     revision: u64,
@@ -276,6 +315,9 @@ unsafe extern "C" fn ox_mobile_composer_event(
         3 => Action::Attach(crate::mobile::attachment_picker::Source::Files),
         4 => Action::Attach(crate::mobile::attachment_picker::Source::Photos),
         5 => Action::ReadTranscript,
+        6 => Action::Focus,
+        7 => Action::Return,
+        8 => Action::Backspace,
         _ => return,
     };
     EVENTS.with_borrow(|events| {

@@ -1,10 +1,10 @@
 use crate::{
     arcade::{self, Palette, Tone},
     host_behavior::{
-        agent_start_choices, automatic_titles_choices, idle_minutes_choices,
-        terminal_worker_ceiling_choices, worker_request_choices,
+        agent_start_choices, automatic_titles_choices, idle_minutes_choices, policy_after,
+        sessions_summary, terminal_worker_ceiling_choices, worker_request_choices,
     },
-    mobile::{Mobile, button, column},
+    mobile::{Mobile, button, scroll},
 };
 use gpui::{
     AppContext as _, Context, IntoElement, ParentElement as _, Styled as _, Task, Window, div,
@@ -37,18 +37,32 @@ pub(super) struct State {
 }
 
 impl State {
-    pub(super) fn cancel(&mut self) {
+    /// Drop everything shown for the previous host.
+    pub(super) fn reset(&mut self) {
         *self = Self {
             generation: self.generation.wrapping_add(1),
             ..Self::default()
         };
     }
 
-    pub(super) fn needs_initial_read(&self) -> bool {
-        (self.current.is_none() && self.error.is_none() && self.request.is_none())
-            || (self.behavior.is_none()
-                && self.behavior_error.is_none()
-                && self.behavior_request.is_none())
+    /// Stop waiting for replies and drop an unsaved choice and its messages.
+    /// The host's last values stay for the row on Settings.
+    pub(super) fn leave(&mut self) {
+        *self = Self {
+            current: self.current,
+            selected: self.current,
+            behavior: self.behavior,
+            generation: self.generation.wrapping_add(1),
+            ..Self::default()
+        };
+    }
+
+    pub(super) fn summary(&self) -> Option<String> {
+        sessions_summary(self.current, self.behavior)
+    }
+
+    pub(super) fn reading(&self) -> bool {
+        self.request.is_some() || self.behavior_request.is_some()
     }
 
     fn edit(&self) -> Option<(HostPolicy, HostPolicy)> {
@@ -249,15 +263,16 @@ fn send(
                 return;
             }
             state.request = None;
+            state.current =
+                policy_after(state.current, result.as_ref().ok().copied(), edit.is_some());
             match result {
                 Ok(policy) => {
-                    state.current = Some(policy);
                     state.selected = Some(policy);
                     state.saved = edit.is_some();
                 }
                 Err(error) => {
-                    state.current = None;
-                    state.selected = None;
+                    // A choice not yet saved survives a failed refresh.
+                    state.selected = state.current.and(state.selected);
                     state.error = Some(if error.kind() == io::ErrorKind::AlreadyExists {
                         "This host's starting mode changed. Refresh and choose again.".into()
                     } else if edit.is_some() && error.kind() == io::ErrorKind::InvalidInput {
@@ -273,11 +288,11 @@ fn send(
     cx.notify();
 }
 
-pub(super) fn controls(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement {
+/// The host's default starting mode for every agent.
+fn start_mode_card(app: &Mobile, cx: &mut Context<Mobile>) -> gpui::Div {
     let palette = Palette::get(cx);
     let state = &app.details.policy;
     let busy = state.request.is_some();
-    let behavior_busy = state.behavior_request.is_some();
     let generation = state.generation;
     let edit = state.edit();
     let pairing = app
@@ -380,286 +395,311 @@ pub(super) fn controls(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoEleme
             );
     }
 
-    let mut agents_card = arcade::card(palette)
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child(arcade::eyebrow(
-                    palette,
-                    Tone::Muted,
-                    "PER-AGENT DEFAULTS",
-                    cx,
-                ))
-                .when(state.behavior_saving, |row| {
-                    row.child(arcade::status_pill(palette, Tone::Accent, "SYNCING", cx))
-                })
-                .when(!state.behavior_saving && state.behavior_saved, |row| {
-                    row.child(arcade::status_pill(palette, Tone::Success, "SAVED", cx))
-                }),
-        )
-        .child(
-            div()
-                .text_sm()
-                .text_color(rgb(palette.muted))
-                .child(
-                    "Default start mode for each agent when this host follows interface settings. Overridable per conversation.",
-                ),
-        );
-    if let Some(behavior) = state.behavior {
-        for (runtime_index, (runtime, heading)) in [
-            (Runtime::Claude, "NEW CLAUDE SESSIONS"),
-            (Runtime::Codex, "NEW CODEX SESSIONS"),
-            (Runtime::Antigravity, "NEW ANTIGRAVITY SESSIONS"),
-            (Runtime::OpenCode, "NEW OPENCODE SESSIONS"),
-            (Runtime::Oxa, "NEW OXA SESSIONS"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let options = agent_start_choices(runtime, behavior);
-            agents_card =
-                agents_card
-                    .child(arcade::eyebrow(palette, Tone::Accent, heading, cx))
-                    .child(div().flex().flex_wrap().gap_2().children(
-                        options.into_iter().enumerate().map(
-                            |(choice_index, (label, mode, next))| {
-                                let is_yolo = mode.is_some_and(Access::bypasses_permissions);
-                                button(
-                                    ("agent-start-default", runtime_index * 16 + choice_index),
-                                    label,
-                                )
-                                .selected(next == behavior)
-                                .disabled(behavior_busy)
-                                .on_click(cx.listener(
-                                    move |app, _, window, cx| {
-                                        if app.details.policy.generation == generation
-                                            && app.details.policy.behavior == Some(behavior)
-                                            && app.details.policy.behavior_request.is_none()
-                                        {
-                                            arcade::haptics::trigger(if is_yolo {
-                                                arcade::haptics::Haptic::Warning
-                                            } else {
-                                                arcade::haptics::Haptic::Light
-                                            });
-                                            save_behavior(app, behavior, next, window, cx);
-                                        }
-                                    },
-                                ))
-                            },
-                        ),
-                    ));
-        }
-        agents_card = agents_card
-            .child(arcade::eyebrow(palette, Tone::Accent, "WORKER REQUESTS", cx))
-            .child(div().flex().flex_wrap().gap_2().children(
-                worker_request_choices(behavior).into_iter().enumerate().map(
-                    |(index, (label, next))| {
-                        button(("worker-requests", index), label)
-                            .selected(next == behavior)
-                            .disabled(behavior_busy)
-                            .on_click(cx.listener(move |app, _, window, cx| {
-                                if app.details.policy.generation == generation
-                                    && app.details.policy.behavior == Some(behavior)
-                                    && app.details.policy.behavior_request.is_none()
-                                {
-                                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                                    save_behavior(app, behavior, next, window, cx);
-                                }
-                            }))
-                    },
-                ),
-            ))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(palette.muted))
-                    .child(
-                        "A parent agent answers its workers' questions, and approves their actions when its own mode runs without asking you (Auto, Auto-review or YOLO). Read-only workers, secrets, lasting rules and YOLO always ask you. You can still answer any request yourself. A project's worker rules can override this.",
-                    ),
-            )
-            .child(arcade::eyebrow(
-                palette,
-                Tone::Accent,
-                "END IDLE SESSIONS",
-                cx,
-            ))
-            .child(div().flex().flex_wrap().gap_2().children(
-                idle_minutes_choices(behavior).into_iter().enumerate().map(
-                    |(index, (label, next))| {
-                        button(("host-idle-minutes", index), label)
-                            .selected(next == behavior)
-                            .disabled(behavior_busy)
-                            .on_click(cx.listener(move |app, _, window, cx| {
-                                if app.details.policy.generation == generation
-                                    && app.details.policy.behavior == Some(behavior)
-                                    && app.details.policy.behavior_request.is_none()
-                                {
-                                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                                    save_behavior(app, behavior, next, window, cx);
-                                }
-                            }))
-                    },
-                ),
-            ))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(palette.muted))
-                    .child(
-                        "Sessions with a running turn, a pending approval or a worker are never ended.",
-                    ),
-            )
-            .child(arcade::eyebrow(
-                palette,
-                Tone::Accent,
-                "AUTOMATIC SESSION TITLES",
-                cx,
-            ))
-            .child(div().flex().flex_wrap().gap_2().children(
-                automatic_titles_choices(behavior)
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, (label, next))| {
-                        button(("host-automatic-titles", index), label)
-                            .selected(next == behavior)
-                            .disabled(behavior_busy)
-                            .on_click(cx.listener(move |app, _, window, cx| {
-                                if app.details.policy.generation == generation
-                                    && app.details.policy.behavior == Some(behavior)
-                                    && app.details.policy.behavior_request.is_none()
-                                {
-                                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                                    save_behavior(app, behavior, next, window, cx);
-                                }
-                            }))
-                    }),
-            ))
-            .child(arcade::eyebrow(
-                palette,
-                Tone::Accent,
-                "TERMINAL WORKER PERMISSION CEILING",
-                cx,
-            ))
-            .child(div().flex().flex_wrap().gap_2().children(
-                terminal_worker_ceiling_choices(behavior)
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, (label, level, next))| {
-                        button(("host-terminal-worker-ceiling", index), label)
-                            .selected(next == behavior)
-                            .disabled(behavior_busy)
-                            .on_click(cx.listener(move |app, _, window, cx| {
-                                if app.details.policy.generation == generation
-                                    && app.details.policy.behavior == Some(behavior)
-                                    && app.details.policy.behavior_request.is_none()
-                                {
-                                    arcade::haptics::trigger(if level == Level::Yolo {
-                                        arcade::haptics::Haptic::Warning
-                                    } else {
-                                        arcade::haptics::Haptic::Light
-                                    });
-                                    save_behavior(app, behavior, next, window, cx);
-                                }
-                            }))
-                    }),
-            ))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(palette.muted))
-                    .child(
-                        "Highest permission mode allowed for workers started from a terminal session on this host.",
-                    ),
-            );
-    } else if behavior_busy {
-        agents_card = agents_card.child(arcade::banner(
+    card.when(busy, |view| {
+        view.child(arcade::banner(
             palette,
             Tone::Accent,
-            "LOADING",
-            "Loading per-agent defaults from host…",
+            "CONTACTING HOST",
+            "Contacting host…",
             cx,
-        ));
-    }
-    if let Some(error) = state.behavior_error.clone() {
-        agents_card = agents_card.child(arcade::banner_dismiss(
+        ))
+    })
+    .when(state.saved, |view| {
+        view.child(arcade::banner_dismiss(
             palette,
-            Tone::Error,
-            "DEFAULTS ERROR",
-            error,
-            "dismiss-host-defaults-error",
+            Tone::Success,
+            "SAVED",
+            "Saved on the host.",
+            "dismiss-host-policy-saved",
             cx.listener(|app, _, _, cx| {
-                app.details.policy.behavior_error = None;
+                app.details.policy.saved = false;
                 cx.notify();
             }),
             cx,
-        ));
-    }
-    agents_card = agents_card.child(
-        button("refresh-agent-start-defaults", "Refresh per-agent defaults")
+        ))
+    })
+    .when_some(state.error.clone(), |view, error| {
+        view.child(arcade::banner_dismiss(
+            palette,
+            Tone::Error,
+            "POLICY ERROR",
+            error,
+            "dismiss-host-policy-error",
+            cx.listener(|app, _, _, cx| {
+                app.details.policy.error = None;
+                cx.notify();
+            }),
+            cx,
+        ))
+    })
+    .child(
+        button("refresh-host-start-mode", "Refresh default starting mode")
             .w_full()
-            .disabled(behavior_busy)
+            .disabled(busy)
             .on_click(cx.listener(|app, _, window, cx| {
                 arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                read_behavior(app, window, cx);
+                send(app, None, window, cx);
             })),
-    );
+    )
+}
 
-    column()
-        .child(super::section("Default starting mode", cx))
+/// One choice that replaces the host's saved behavior. `careful` choices, such
+/// as YOLO, answer the tap with a warning haptic.
+struct Choice {
+    label: &'static str,
+    next: Behavior,
+    careful: bool,
+}
+
+impl Choice {
+    fn plain((label, next): (&'static str, Behavior)) -> Self {
+        Self {
+            label,
+            next,
+            careful: false,
+        }
+    }
+}
+
+fn choice_row(
+    id: &'static str,
+    app: &Mobile,
+    behavior: Behavior,
+    choices: impl IntoIterator<Item = Choice>,
+    cx: &mut Context<Mobile>,
+) -> gpui::Div {
+    let state = &app.details.policy;
+    let busy = state.behavior_request.is_some();
+    let generation = state.generation;
+    let mut row = div().flex().flex_wrap().gap_2();
+    for (index, choice) in choices.into_iter().enumerate() {
+        let Choice {
+            label,
+            next,
+            careful,
+        } = choice;
+        row = row.child(
+            button((id, index), label)
+                .selected(next == behavior)
+                .disabled(busy)
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    let state = &app.details.policy;
+                    if state.generation == generation
+                        && state.behavior == Some(behavior)
+                        && state.behavior_request.is_none()
+                    {
+                        arcade::haptics::trigger(if careful {
+                            arcade::haptics::Haptic::Warning
+                        } else {
+                            arcade::haptics::Haptic::Light
+                        });
+                        save_behavior(app, behavior, next, window, cx);
+                    }
+                })),
+        );
+    }
+    row
+}
+
+fn caption(palette: Palette, text: &'static str) -> gpui::Div {
+    div().text_xs().text_color(rgb(palette.muted)).child(text)
+}
+
+fn agents_card(app: &Mobile, behavior: Behavior, cx: &mut Context<Mobile>) -> gpui::Div {
+    let palette = Palette::get(cx);
+    let fixed = app
+        .details
+        .policy
+        .current
+        .is_some_and(|policy| policy != HostPolicy::FollowInterface);
+    let mut card = arcade::card(palette).child(
+        div()
+            .text_sm()
+            .text_color(rgb(palette.muted))
+            .child(if fixed {
+                "Not used now: this host's default starting mode above applies to every agent. Choose Follow interface there to use these."
+            } else {
+                "How each agent starts a new session on this host. You can still choose any mode per session."
+            }),
+    );
+    for (id, runtime, heading) in [
+        ("agent-start-claude", Runtime::Claude, "NEW CLAUDE SESSIONS"),
+        ("agent-start-codex", Runtime::Codex, "NEW CODEX SESSIONS"),
+        (
+            "agent-start-antigravity",
+            Runtime::Antigravity,
+            "NEW ANTIGRAVITY SESSIONS",
+        ),
+        (
+            "agent-start-opencode",
+            Runtime::OpenCode,
+            "NEW OPENCODE SESSIONS",
+        ),
+        ("agent-start-oxa", Runtime::Oxa, "NEW OXA SESSIONS"),
+    ] {
+        let choices =
+            agent_start_choices(runtime, behavior)
+                .into_iter()
+                .map(|(label, mode, next)| Choice {
+                    label,
+                    next,
+                    careful: mode.is_some_and(Access::bypasses_permissions),
+                });
+        card = card
+            .child(arcade::eyebrow(palette, Tone::Accent, heading, cx))
+            .child(choice_row(id, app, behavior, choices, cx));
+    }
+    card
+}
+
+fn workers_card(app: &Mobile, behavior: Behavior, cx: &mut Context<Mobile>) -> gpui::Div {
+    let palette = Palette::get(cx);
+    arcade::card(palette)
+        .child(arcade::eyebrow(palette, Tone::Accent, "WORKER REQUESTS", cx))
+        .child(choice_row(
+            "worker-requests",
+            app,
+            behavior,
+            worker_request_choices(behavior).map(Choice::plain),
+            cx,
+        ))
+        .child(caption(
+            palette,
+            "A parent agent answers its workers' questions, and approves their actions when its own mode runs without asking you (Auto, Auto-review or YOLO). Read-only workers, secrets, lasting rules and YOLO always ask you. You can still answer any request yourself. A project's worker rules can override this.",
+        ))
+        .child(arcade::eyebrow(
+            palette,
+            Tone::Accent,
+            "TERMINAL WORKER PERMISSION CEILING",
+            cx,
+        ))
+        .child(choice_row(
+            "host-terminal-worker-ceiling",
+            app,
+            behavior,
+            terminal_worker_ceiling_choices(behavior)
+                .into_iter()
+                .map(|(label, level, next)| Choice {
+                    label,
+                    next,
+                    careful: level == Level::Yolo,
+                }),
+            cx,
+        ))
+        .child(caption(
+            palette,
+            "Highest permission mode allowed for workers started from a terminal session on this host.",
+        ))
+}
+
+fn sessions_card(app: &Mobile, behavior: Behavior, cx: &mut Context<Mobile>) -> gpui::Div {
+    let palette = Palette::get(cx);
+    arcade::card(palette)
+        .child(arcade::eyebrow(
+            palette,
+            Tone::Accent,
+            "END IDLE SESSIONS",
+            cx,
+        ))
+        .child(choice_row(
+            "host-idle-minutes",
+            app,
+            behavior,
+            idle_minutes_choices(behavior).map(Choice::plain),
+            cx,
+        ))
+        .child(caption(
+            palette,
+            "Sessions with a running turn, a pending approval or a worker are never ended.",
+        ))
+        .child(arcade::eyebrow(
+            palette,
+            Tone::Accent,
+            "AUTOMATIC SESSION TITLES",
+            cx,
+        ))
+        .child(choice_row(
+            "host-automatic-titles",
+            app,
+            behavior,
+            automatic_titles_choices(behavior).map(Choice::plain),
+            cx,
+        ))
+}
+
+/// Whether the per-agent, worker and session choices reached the host, and
+/// the way to read them again.
+fn behavior_status(app: &Mobile, cx: &mut Context<Mobile>) -> gpui::Div {
+    let palette = Palette::get(cx);
+    let state = &app.details.policy;
+    let busy = state.behavior_request.is_some();
+    let pill = if state.behavior_saving {
+        Some((Tone::Accent, "SYNCING"))
+    } else if state.behavior_saved {
+        Some((Tone::Success, "SAVED"))
+    } else {
+        None
+    };
+    arcade::card(palette)
+        .when_some(pill, |card, (tone, label)| {
+            card.child(
+                div()
+                    .flex()
+                    .child(arcade::status_pill(palette, tone, label, cx)),
+            )
+        })
+        .when(busy && state.behavior.is_none(), |card| {
+            card.child(arcade::banner(
+                palette,
+                Tone::Accent,
+                "LOADING",
+                "Loading agent and session settings from the host…",
+                cx,
+            ))
+        })
+        .when_some(state.behavior_error.clone(), |card, error| {
+            card.child(arcade::banner_dismiss(
+                palette,
+                Tone::Error,
+                "SETTINGS ERROR",
+                error,
+                "dismiss-host-defaults-error",
+                cx.listener(|app, _, _, cx| {
+                    app.details.policy.behavior_error = None;
+                    cx.notify();
+                }),
+                cx,
+            ))
+        })
         .child(
-            card.when(busy, |view| {
-                view.child(arcade::banner(
-                    palette,
-                    Tone::Accent,
-                    "CONTACTING HOST",
-                    "Contacting host…",
-                    cx,
-                ))
-            })
-            .when(state.saved, |view| {
-                view.child(arcade::banner_dismiss(
-                    palette,
-                    Tone::Success,
-                    "SAVED",
-                    "Saved on the host.",
-                    "dismiss-host-policy-saved",
-                    cx.listener(|app, _, _, cx| {
-                        app.details.policy.saved = false;
-                        cx.notify();
-                    }),
-                    cx,
-                ))
-            })
-            .when_some(state.error.clone(), |view, error| {
-                view.child(arcade::banner_dismiss(
-                    palette,
-                    Tone::Error,
-                    "POLICY ERROR",
-                    error,
-                    "dismiss-host-policy-error",
-                    cx.listener(|app, _, _, cx| {
-                        app.details.policy.error = None;
-                        cx.notify();
-                    }),
-                    cx,
-                ))
-            })
-            .child(
-                button("refresh-host-start-mode", "Refresh default starting mode")
-                    .w_full()
-                    .disabled(busy)
-                    .on_click(cx.listener(|app, _, window, cx| {
-                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                        send(app, None, window, cx);
-                    })),
-            ),
+            button("refresh-agent-start-defaults", "Refresh agent settings")
+                .w_full()
+                .disabled(busy)
+                .on_click(cx.listener(|app, _, window, cx| {
+                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                    read_behavior(app, window, cx);
+                })),
         )
-        .child(super::section("Per-agent defaults", cx))
-        .child(agents_card)
+}
+
+/// Settings › Agents & sessions. Each card is a direct child of the scroll
+/// container, as on Settings.
+pub(super) fn screen(app: &Mobile, cx: &mut Context<Mobile>) -> impl IntoElement {
+    let mut view = scroll("agents-sessions")
+        .child(super::section("Default starting mode", cx))
+        .child(start_mode_card(app, cx));
+    if let Some(behavior) = app.details.policy.behavior {
+        view = view
+            .child(super::section("Per agent", cx))
+            .child(agents_card(app, behavior, cx))
+            .child(super::section("Workers", cx))
+            .child(workers_card(app, behavior, cx))
+            .child(super::section("Sessions", cx))
+            .child(sessions_card(app, behavior, cx));
+    }
+    view.child(behavior_status(app, cx))
+        .child(super::section("Remote terminals", cx))
+        .child(super::confirm_terminal_card(app, cx))
 }
 
 #[cfg(test)]

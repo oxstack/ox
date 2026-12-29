@@ -80,7 +80,7 @@ enum ObservedEvent {
     Text(Frame),
     /// Text part closed: flush final text state AND mark the session dirty so
     /// the host reconciles committed history promptly.
-    TextCloseAndDirty(Frame),
+    TextAndDirty(Frame),
     /// Non-text state change (tool part, permission/question ask, session status,
     /// message update, etc.) for one native session ID.
     DirtySession(String),
@@ -115,17 +115,17 @@ fn classify_event(event: &Event) -> ObservedEvent {
                     (session, part["messageID"].as_str(), part["id"].as_str())
                 && [session, message, part_id].iter().all(|id| id.len() <= 256)
             {
-                let is_open = part["text"] == "" && part["time"]["end"].is_null();
+                let is_open = part["time"]["end"].is_null();
                 let frame = Frame {
                     session: session.into(),
                     message: message.into(),
                     part: part_id.into(),
                     change: if is_open { Change::Open } else { Change::Close },
                 };
-                return if is_open {
+                return if is_open && part["text"] == "" {
                     ObservedEvent::Text(frame)
                 } else {
-                    ObservedEvent::TextCloseAndDirty(frame)
+                    ObservedEvent::TextAndDirty(frame)
                 };
             }
             match session {
@@ -191,7 +191,7 @@ impl Observer {
                                 return;
                             }
                         }
-                        ObservedEvent::TextCloseAndDirty(frame) => {
+                        ObservedEvent::TextAndDirty(frame) => {
                             let session = frame.session.clone();
                             dirty_writer
                                 .lock()
@@ -421,7 +421,27 @@ mod tests {
                     }
                 })
             )),
-            ObservedEvent::TextCloseAndDirty(_)
+            ObservedEvent::TextAndDirty(Frame {
+                change: Change::Close,
+                ..
+            })
+        ));
+        assert!(matches!(
+            classify_event(&event(
+                "message.part.updated",
+                json!({
+                    "sessionID": "ses_1",
+                    "part": {
+                        "id": "prt_1", "messageID": "msg_1",
+                        "type": "text", "text": "in progress",
+                        "time": {"start": 123}
+                    }
+                })
+            )),
+            ObservedEvent::TextAndDirty(Frame {
+                change: Change::Open,
+                ..
+            })
         ));
         assert_eq!(
             classify_event(&event(

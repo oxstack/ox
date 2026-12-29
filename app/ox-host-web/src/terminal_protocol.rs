@@ -1,6 +1,6 @@
 //! Reviewed actions and screen updates exchanged on the operator WebSocket.
 pub use ox_terminal_grid::{
-    CellWidth, ClientTheme, CursorShape, Grid, Position, Row, Selection, Underline,
+    CellWidth, ClientTheme, CursorShape, Grid, Position, Row, Selection, Underline, smart_case,
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -33,6 +33,15 @@ pub(crate) const TERMINAL_PROTOCOLS: &[ProtocolSelection] = &[ProtocolSelection 
     capability: "zstd-binary-viewport-rich-delta",
 }];
 
+/// Input frames added after version 3 that this host understands, named in
+/// its `Selected` frame. A host closes the connection on an input frame it
+/// does not know, so a client sends one of these only after it was named.
+#[cfg(any(feature = "server", test))]
+pub(crate) const HOST_FEATURES: &[&str] = &[SCROLL_TO_BOTTOM];
+/// Returns to the live end on request, and tells the client when the viewport
+/// leaves and reaches it.
+pub(crate) const SCROLL_TO_BOTTOM: &str = "scroll-to-bottom";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ProtocolSelection {
     pub version: u16,
@@ -49,6 +58,11 @@ pub(crate) struct Offers {
     /// `Control::Review` on launch presets when host confirmation is off.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub immediate_start: bool,
+    /// The client can attach to its provider sign-in again after its socket
+    /// closes, so the host keeps the process for it. A client that does not
+    /// offer this would leave the process behind.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_login: bool,
 }
 
 impl Offers {
@@ -61,6 +75,7 @@ impl Offers {
         Self {
             theme,
             immediate_start: true,
+            keep_login: false,
             versions: TERMINAL_PROTOCOLS
                 .iter()
                 .map(|protocol| protocol.version)
@@ -106,6 +121,9 @@ pub struct Viewport {
     pub echo: Option<bool>,
     /// A complete provider sign-in line captured before terminal wrapping.
     pub login_url: Option<String>,
+    /// Whether the grid shows history above the live end. `None` from a host
+    /// without [`SCROLL_TO_BOTTOM`], which does not say.
+    pub scrolled_back: Option<bool>,
 }
 
 pub fn size_allowed(rows: u16, cols: u16) -> bool {
@@ -402,6 +420,13 @@ pub enum Input {
         rows: i16,
         pointer: Pointer,
     },
+    /// Return to the live end of the terminal.
+    ScrollToBottom {
+        /// How far this client scrolled up. It stays on the client, which
+        /// scrolls down as far on a host without [`SCROLL_TO_BOTTOM`].
+        #[serde(skip)]
+        scrolled_rows: u32,
+    },
     Mouse {
         pointer: Pointer,
     },
@@ -452,6 +477,16 @@ pub(crate) fn key_sequence_fits(events: &[TerminalKey]) -> bool {
         && events.iter().all(|event| {
             matches!(event.name.as_str(), "backspace" | "delete") && event.fits_frame()
         })
+}
+
+/// The same distance for a host that has no `ScrollToBottom`.
+#[cfg(any(feature = "client", test))]
+pub(crate) fn scroll_steps(mut rows: u32) -> impl Iterator<Item = Input> {
+    std::iter::from_fn(move || {
+        let step = rows.min(u32::from(MAX_ROWS));
+        rows -= step;
+        (step != 0).then_some(Input::Scroll { rows: step as i16 })
+    })
 }
 
 /// Split only at UTF-8 boundaries and budget for worst-case JSON escaping.
@@ -601,6 +636,8 @@ pub(crate) enum Control {
     Selected {
         version: u16,
         capability: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        features: Vec<String>,
     },
     Review {
         review: String,
@@ -617,11 +654,21 @@ pub(crate) enum Control {
     Sessions {
         sessions: Vec<TerminalSession>,
     },
+    /// The ID that attaches to this provider sign-in again. Sent only to a
+    /// client that offers `keep_login`.
+    Login {
+        login: String,
+    },
     Notice {
         notice: TerminalNotice,
     },
     Closed {
         closed: bool,
+    },
+    /// Whether the viewports that follow show history. Sent before the first
+    /// one it changed for; a client without this frame ignores it.
+    ScrolledBack {
+        scrolled_back: bool,
     },
     Error {
         error: String,
@@ -660,7 +707,10 @@ pub enum Event {
     Closed {
         closed: bool,
     },
-
+    /// This provider sign-in can be attached to again with this ID.
+    Login {
+        login: String,
+    },
     Error {
         error: String,
     },
@@ -718,6 +768,26 @@ mod tests {
     }
 
     #[test]
+    fn keeping_a_login_is_offered_only_by_a_client_that_can_return_to_it() {
+        // An older client says nothing, and its sign-in ends with its socket.
+        let older: Offers =
+            serde_json::from_value(json!({"versions": [3], "capabilities": []})).unwrap();
+        assert!(!older.keep_login);
+        // Clients that did not ask send the bytes they always sent.
+        let plain = serde_json::to_value(Offers::local()).unwrap();
+        assert!(plain.get("keep_login").is_none());
+        let kept = Offers {
+            keep_login: true,
+            ..Offers::local()
+        };
+        assert_eq!(serde_json::to_value(kept).unwrap()["keep_login"], true);
+        assert!(matches!(
+            serde_json::from_str::<Control>(r#"{"type":"login","login":"id"}"#).unwrap(),
+            Control::Login { login } if login == "id"
+        ));
+    }
+
+    #[test]
     fn terminal_events_require_tags_and_ignore_unknown_tags() {
         assert!(serde_json::from_str::<Control>(r#"{"exit":null}"#).is_err());
         assert!(serde_json::from_str::<Control>(r#"{"type":"exit"}"#).is_err());
@@ -742,6 +812,45 @@ mod tests {
         assert!(!scroll_allowed(0));
         assert!(!scroll_allowed(MAX_ROWS as i16 + 1));
         assert!(!scroll_allowed(i16::MIN));
+    }
+
+    #[test]
+    fn returning_to_the_live_end_works_on_every_host_generation() {
+        // The distance is the client's own and never reaches the host.
+        assert_eq!(
+            serde_json::to_value(Input::ScrollToBottom { scrolled_rows: 9 }).unwrap(),
+            json!({"type": "scroll_to_bottom"})
+        );
+        assert!(matches!(
+            serde_json::from_str(r#"{"type":"scroll_to_bottom"}"#).unwrap(),
+            Input::ScrollToBottom { .. }
+        ));
+        let steps: Vec<_> = scroll_steps(450)
+            .map(|step| match step {
+                Input::Scroll { rows } => {
+                    assert!(scroll_allowed(rows));
+                    rows
+                }
+                _ => panic!("an older host only knows scroll"),
+            })
+            .collect();
+        assert_eq!(steps, [200, 200, 50]);
+        assert_eq!(scroll_steps(0).count(), 0);
+    }
+
+    #[test]
+    fn a_selection_frame_without_features_is_an_older_host() {
+        let selected = |frame: &str| match serde_json::from_str(frame).unwrap() {
+            Control::Selected { features, .. } => features,
+            _ => panic!("expected the selection frame"),
+        };
+        assert!(selected(r#"{"type":"selected","version":3,"capability":"c"}"#).is_empty());
+        assert_eq!(
+            selected(
+                r#"{"type":"selected","version":3,"capability":"c","features":["scroll-to-bottom","later"]}"#
+            ),
+            ["scroll-to-bottom", "later"]
+        );
     }
 
     #[test]

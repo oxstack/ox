@@ -29,6 +29,9 @@ pub(crate) const OLDER_HOST: &str =
 pub(crate) const NO_HOSTS: &str = "Link a host before moving this session.";
 /// Linked hosts exist, none can take moves right now.
 pub(crate) const NONE_AVAILABLE: &str = "No connected host can receive this session right now.";
+/// The destination turned session moves off for this link.
+const MOVES_OFF: &str = "Session moves are off on this host";
+
 /// Every linked host predates session moves.
 pub(crate) const ALL_NEED_UPDATE: &str =
     "Update OX on every linked host before it can accept a move.";
@@ -107,9 +110,7 @@ pub(crate) fn destinations(inventory: &Value, route: &Route) -> Vec<Destination>
         .filter_map(|row| {
             let unavailable = match row["status"].as_str() {
                 Some("online") if row["supports_session_moves"] != true => Some("OX update needed"),
-                Some("online") if row["grant"]["may_accept_moves"] != true => {
-                    Some("Accept session moves is off")
-                }
+                Some("online") if row["grant"]["may_accept_moves"] != true => Some(MOVES_OFF),
                 Some("online") if !has_route(row, route) => Some("Runtime or account unavailable"),
                 Some("online") => None,
                 Some("access_denied") => Some("Host link denied"),
@@ -195,10 +196,10 @@ pub(crate) fn guidance(destinations: &[Destination]) -> Option<String> {
     }
     if let Some(blocked) = destinations
         .iter()
-        .find(|destination| destination.unavailable == Some("Accept session moves is off"))
+        .find(|destination| destination.unavailable == Some(MOVES_OFF))
     {
         return Some(format!(
-            "On {}, enable Accept session moves in Worker host links.",
+            "On {}, open Settings → Worker links and choose Allow session moves.",
             blocked.name
         ));
     }
@@ -602,7 +603,7 @@ mod tests {
                     value["grant"]["may_accept_moves"] = json!(false);
                     value
                 },
-                Some("Accept session moves is off"),
+                Some(MOVES_OFF),
             ),
             (
                 {
@@ -696,7 +697,7 @@ mod tests {
         blocked["grant"]["may_accept_moves"] = json!(false);
         assert_eq!(
             guidance(&one(blocked)).as_deref(),
-            Some("On A, enable Accept session moves in Worker host links.")
+            Some("On A, open Settings → Worker links and choose Allow session moves.")
         );
 
         let mut mixed_offline = row("a", "A");

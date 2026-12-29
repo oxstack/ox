@@ -91,27 +91,30 @@
 -            if (code == KeyEvent.KEYCODE_BACK && event.getAction() == KeyEvent.ACTION_UP) {
 +            // Let Android dismiss the terminal IME without synthesizing Escape.
 +            if (code == KeyEvent.KEYCODE_BACK && event.getAction() == KeyEvent.ACTION_UP
-+                    && !oxTerminalFocused()) {
++                    && !oxTerminalFocused() && !oxProseFocused()) {
                  nativeIme(session, 4, "", 0, 0);
              }
              return super.onKeyPreIme(code, event);
-@@ -171,6 +227,10 @@
+@@ -171,6 +227,12 @@
          @Override public InputConnection onCreateInputConnection(EditorInfo info) {
              InputConnection connection = super.onCreateInputConnection(info);
              if (connection == null) return null;
-+            if (oxTerminalFocused()) {
++            if (oxProseFocused()) {
++                info.inputType |= InputType.TYPE_TEXT_FLAG_AUTO_CORRECT;
++            } else if (oxTerminalFocused()) {
 +                info.inputType = (info.inputType & ~InputType.TYPE_TEXT_FLAG_AUTO_CORRECT)
 +                        | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
 +            }
              final long connectionSession = session;
              return new InputConnectionWrapper(connection, false) {
                  @Override public boolean beginBatchEdit() {
-@@ -260,6 +320,9 @@
+@@ -260,6 +322,10 @@
      }
  
      private static native void nativeIme(long session, int kind, String text, int start, int end);
 +    private static native boolean oxTerminalFocused();
 +    private static native boolean oxBack();
++    private static native boolean oxProseFocused();
 +    private static native boolean oxTerminalPinch(float x, float y, float delta);
  
      private static native void nativeA11yClients(boolean connected);

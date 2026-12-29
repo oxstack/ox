@@ -212,16 +212,38 @@ Both screens edit the same provider file and saved keys as ox setup. Use
 whichever is at hand.
 
 OX Desktop
-  Open Settings with Ctrl+, (Cmd+, on macOS) or the sidebar footer.
-  Accounts                Sign in with ChatGPT or Claude; Configure provider.
+  Open Settings with Ctrl+, (Cmd+, on macOS) or the sidebar footer. Search at
+  the top of its page list finds single settings, as does the command palette
+  (Ctrl+K or Cmd+K). Ctrl+/ or Cmd+/ lists the keyboard shortcuts.
+  Host and fleet
+  Hosts                   Pair and name hosts, file previews, push alerts,
+                          start at login, worker links, a paired host's updates.
+  Remote access           Pair a phone or another host with this host's key,
+                          allow terminal access, choose the relay.
+  Sessions                End idle sessions, session titles and the permission
+                          ceiling for terminal workers.
+  Updates & about         OX version, release channel, automatic updates and
+                          the ox command in PATH.
+  Accounts and models
+  Accounts                Sign in with ChatGPT, Claude or Antigravity.
   Providers & models      Add, edit or remove a provider and its models.
   API keys                Save, replace or remove a provider key.
-  Web search              Brave Search for both clients.
   Starred models          Order the model lists; any model still runs.
-  Appearance & input      Theme, text size and the Enter key.
-  Remote access           Pair a device by this host's key, and allow
-                          terminal access for a paired phone.
+  Web search              Brave Search for both clients.
+  Workspace
+  Appearance & input      Theme, text size, animation, weather, the Enter key,
+                          terminal paste and the All hosts overview.
+  Notifications           Desktop alerts and what they show.
+  New threads             Default model, how each agent starts (permissions)
+                          and who answers a worker's requests.
+  Memory                  What agents remember about you and each project.
+  Advanced
   Advanced configuration  Edit the provider registry and favorites as text.
+  Legacy Codex provider   Only with an older provider file.
+
+Phone (the OX app)
+  Settings has the same groups as OX Desktop: Host & Fleet, Accounts & Models,
+  Workspace and Advanced. What belongs to a host is saved on the connected host.
 
 Phone (the paired web app)
   Sessions → ••• → Settings
@@ -417,4 +439,39 @@ pub(crate) fn dispatch(args: &[OsString]) -> Option<Result<u8, RelayError>> {
         _ => return None,
     }
     Some(Ok(0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SETTINGS;
+
+    /// Agents read `ox help settings` to answer questions about OX Desktop, so it names
+    /// every page the Settings rail shows.
+    #[test]
+    fn settings_help_names_every_desktop_settings_page() {
+        let rail = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/app/ox-desktop/src/preferences/rail.rs"
+        ))
+        .unwrap();
+        let pages = rail
+            .split_once("RAIL_GROUPS: ")
+            .and_then(|(_, rest)| rest.split_once("\n];"))
+            .unwrap()
+            .0;
+        let titles: Vec<_> = pages
+            .split("rail(")
+            .skip(1)
+            .map(|entry| entry.split('"').nth(1).unwrap())
+            .collect();
+        assert!(titles.len() > 10, "{titles:?}");
+        for title in titles {
+            assert!(
+                SETTINGS
+                    .lines()
+                    .any(|line| line.trim_start().starts_with(title)),
+                "{title} is missing from ox help settings"
+            );
+        }
+    }
 }

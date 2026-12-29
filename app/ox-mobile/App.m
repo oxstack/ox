@@ -8,6 +8,19 @@
 #import "Composer.h"
 #import "PushBridge.h"
 
+bool ox_ios_open_url(const uint8_t *bytes, size_t length) {
+    if (bytes == NULL || !NSThread.isMainThread) return false;
+    NSString *text = [[NSString alloc] initWithBytes:bytes length:length encoding:NSUTF8StringEncoding];
+    NSURL *url = text == nil ? nil : [NSURL URLWithString:text];
+    if (url == nil) return false;
+    [UIApplication.sharedApplication openURL:url options:@{} completionHandler:nil];
+    return true;
+}
+
+void ox_ios_clear_clipboard(void) {
+    UIPasteboard.generalPasteboard.items = @[];
+}
+
 bool ox_ios_copy_patch(const uint8_t *bytes, size_t length) {
     if (bytes == NULL || length == 0 || !NSThread.isMainThread) return false;
     @autoreleasepool {
@@ -35,16 +48,41 @@ static UIColor *OXArcadeColor(uint32_t darkHex, uint32_t lightHex) {
     }];
 }
 
-static BOOL OXViewContainsFirstResponder(UIView *view) {
+static UIView *OXFirstResponder(UIView *view) {
     if (view.isFirstResponder) {
-        return YES;
+        return view;
     }
     for (UIView *subview in view.subviews) {
-        if (OXViewContainsFirstResponder(subview)) {
-            return YES;
+        UIView *responder = OXFirstResponder(subview);
+        if (responder != nil) {
+            return responder;
         }
     }
-    return NO;
+    return nil;
+}
+
+static UIView *OXFindView(UIView *view, Class kind) {
+    if ([view isKindOfClass:kind]) {
+        return view;
+    }
+    for (UIView *subview in view.subviews) {
+        UIView *found = OXFindView(subview, kind);
+        if (found) {
+            return found;
+        }
+    }
+    return nil;
+}
+
+// GPUI's text view takes names, paths, searches and terminal input. iOS would
+// turn a typed " or -- in it into a curly quote or a long dash.
+static UITextView *OXUseTypedPunctuation(UIView *root) {
+    Class kind = NSClassFromString(@"GPUITextInputView");
+    UITextView *input = kind ? (UITextView *)OXFindView(root, kind) : nil;
+    input.smartQuotesType = UITextSmartQuotesTypeNo;
+    input.smartDashesType = UITextSmartDashesTypeNo;
+    input.smartInsertDeleteType = UITextSmartInsertDeleteTypeNo;
+    return input;
 }
 
 @interface ProbeViewController : UIViewController
@@ -58,6 +96,7 @@ static void OXResumeFrames(void *context);
     UIViewController *_gpuiController;
     OXComposer *_composer;
     void *_gpuiWindow;
+    __weak UITextView *_gpuiInput;
     CADisplayLink *_displayLink;
 }
 
@@ -75,7 +114,7 @@ static void OXResumeFrames(void *context);
     content.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:content];
     UITapGestureRecognizer *dismissKeyboard =
-        [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(dismissComposerKeyboard)];
+        [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(tapOutsideComposer)];
     dismissKeyboard.cancelsTouchesInView = NO;
     dismissKeyboard.delaysTouchesEnded = NO;
     [container addGestureRecognizer:dismissKeyboard];
@@ -96,8 +135,7 @@ static void OXResumeFrames(void *context);
     ]];
 
     gpui_ios_set_embedded();
-    gpui_ios_register_app();
-    gpui_ios_run_demo();
+    ox_ios_run_app();
     _gpuiWindow = gpui_ios_get_window();
     _gpuiController = (__bridge UIViewController *)gpui_ios_view_controller(_gpuiWindow);
     NSAssert(_gpuiWindow && _gpuiController, @"GPUI did not create an embedded window");
@@ -107,6 +145,7 @@ static void OXResumeFrames(void *context);
     _gpuiController.view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     [container addSubview:_gpuiController.view];
     [_gpuiController didMoveToParentViewController:self];
+    _gpuiInput = OXUseTypedPunctuation(_gpuiController.view);
 
     // UIKit reports a light or dark change of the phone here while OX Mobile
     // is on screen, and the pinned GPUI platform passes no appearance callback
@@ -118,6 +157,14 @@ static void OXResumeFrames(void *context);
         (void)previous;
         ox_mobile_appearance_changed();
     }];
+}
+
+- (void)tapOutsideComposer {
+    // The key row and the screen of a terminal are used while writing to it.
+    // GPUI puts the keyboard away when a tap takes the focus elsewhere.
+    if (!_composer.terminal) {
+        [self dismissComposerKeyboard];
+    }
 }
 
 - (void)dismissComposerKeyboard {
@@ -188,33 +235,144 @@ static void OXResumeFrames(void *context) {
         return [super keyCommands];
     }
 
-    UIKeyCommand *copy = [UIKeyCommand keyCommandWithInput:@"c"
-                                           modifierFlags:UIKeyModifierCommand
-                                                  action:@selector(copyTerminalSelection)];
+    // An input method picks its candidates with the same keys.
+    if (_gpuiInput.markedTextRange || _composer.composing) {
+        return [super keyCommands];
+    }
+    // While the compose line is edited its keys are its own, except the two
+    // that always mean the program. Without a draft there is nothing to edit.
+    BOOL editing = _composer.terminal && _composer.editing;
+    if (editing && _composer.hasDraft) {
+        return @[
+            [self terminalKey:UIKeyInputEscape flags:0],
+            [self terminalKey:@"c" flags:UIKeyModifierControl],
+        ];
+    }
+
+    NSMutableArray<UIKeyCommand *> *commands = [NSMutableArray array];
+    UIKeyCommand *copy = [self terminalKey:@"c" flags:UIKeyModifierCommand];
     copy.discoverabilityTitle = @"Copy terminal selection";
-    copy.wantsPriorityOverSystemBehavior = YES;
-    UIKeyCommand *paste = [UIKeyCommand keyCommandWithInput:@"v"
-                                            modifierFlags:UIKeyModifierCommand
-                                                   action:@selector(pasteIntoTerminal)];
-    paste.discoverabilityTitle = @"Paste into terminal";
-    paste.wantsPriorityOverSystemBehavior = YES;
-    return @[copy, paste];
+    [commands addObject:copy];
+    if (!editing) {
+        UIKeyCommand *paste = [self terminalKey:@"v" flags:UIKeyModifierCommand];
+        paste.discoverabilityTitle = @"Paste into terminal";
+        [commands addObject:paste];
+    }
+    UIKeyCommand *find = [self terminalKey:@"f" flags:UIKeyModifierCommand];
+    find.discoverabilityTitle = @"Find in terminal";
+    [commands addObject:find];
+    for (NSString *input in @[@"=", @"+", @"-", @"0"]) {
+        [commands addObject:[self terminalKey:input flags:UIKeyModifierCommand]];
+    }
+    for (NSString *input in @[UIKeyInputUpArrow, UIKeyInputDownArrow, UIKeyInputLeftArrow,
+                              UIKeyInputRightArrow]) {
+        for (NSNumber *flags in @[@0, @(UIKeyModifierShift), @(UIKeyModifierAlternate),
+                                  @(UIKeyModifierControl)]) {
+            [commands addObject:[self terminalKey:input flags:flags.integerValue]];
+        }
+    }
+    for (NSString *input in @[UIKeyInputEscape, UIKeyInputHome, UIKeyInputEnd, UIKeyInputPageUp,
+                              UIKeyInputPageDown, @"\t"]) {
+        [commands addObject:[self terminalKey:input flags:0]];
+    }
+    [commands addObject:[self terminalKey:@"\t" flags:UIKeyModifierShift]];
+    for (unichar letter = 'a'; letter <= 'z'; letter++) {
+        [commands addObject:[self terminalKey:[NSString stringWithCharacters:&letter length:1]
+                                        flags:UIKeyModifierControl]];
+    }
+    return commands;
 }
 
-- (void)copyTerminalSelection {
-    [self sendTerminalShortcut:UIKeyboardHIDUsageKeyboardC];
+- (UIKeyCommand *)terminalKey:(NSString *)input flags:(UIKeyModifierFlags)flags {
+    UIKeyCommand *command = [UIKeyCommand keyCommandWithInput:input
+                                                modifierFlags:flags
+                                                       action:@selector(pressTerminalKey:)];
+    // UIKit would otherwise move focus or the text view's own caret with them.
+    command.wantsPriorityOverSystemBehavior = YES;
+    return command;
 }
 
-- (void)pasteIntoTerminal {
-    [self sendTerminalShortcut:UIKeyboardHIDUsageKeyboardV];
+- (void)pressTerminalKey:(UIKeyCommand *)command {
+    static NSDictionary<NSString *, NSNumber *> *named;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        named = @{
+            UIKeyInputEscape: @(UIKeyboardHIDUsageKeyboardEscape),
+            UIKeyInputUpArrow: @(UIKeyboardHIDUsageKeyboardUpArrow),
+            UIKeyInputDownArrow: @(UIKeyboardHIDUsageKeyboardDownArrow),
+            UIKeyInputLeftArrow: @(UIKeyboardHIDUsageKeyboardLeftArrow),
+            UIKeyInputRightArrow: @(UIKeyboardHIDUsageKeyboardRightArrow),
+            UIKeyInputHome: @(UIKeyboardHIDUsageKeyboardHome),
+            UIKeyInputEnd: @(UIKeyboardHIDUsageKeyboardEnd),
+            UIKeyInputPageUp: @(UIKeyboardHIDUsageKeyboardPageUp),
+            UIKeyInputPageDown: @(UIKeyboardHIDUsageKeyboardPageDown),
+            @"\t": @(UIKeyboardHIDUsageKeyboardTab),
+            @"=": @(UIKeyboardHIDUsageKeyboardEqualSign),
+            @"+": @(UIKeyboardHIDUsageKeyboardEqualSign),
+            @"-": @(UIKeyboardHIDUsageKeyboardHyphen),
+            @"0": @(UIKeyboardHIDUsageKeyboard0),
+        };
+    });
+    NSNumber *key = named[command.input];
+    if (!key) {
+        unichar letter = [command.input characterAtIndex:0];
+        key = @(UIKeyboardHIDUsageKeyboardA + (letter - 'a'));
+    }
+    [self sendTerminalKey:(UIKeyboardHIDUsage)key.integerValue flags:command.modifierFlags];
 }
 
-- (void)sendTerminalShortcut:(UIKeyboardHIDUsage)key {
+- (void)sendTerminalKey:(UIKeyboardHIDUsage)key flags:(UIKeyModifierFlags)flags {
     if (!ox_mobile_terminal_shortcuts_active()) {
         return;
     }
-    gpui_ios_handle_key_event(_gpuiWindow, (uint32_t)key, UIKeyModifierCommand, true);
-    gpui_ios_handle_key_event(_gpuiWindow, (uint32_t)key, UIKeyModifierCommand, false);
+    gpui_ios_handle_key_event(_gpuiWindow, (uint32_t)key, (uint32_t)flags, true);
+    gpui_ios_handle_key_event(_gpuiWindow, (uint32_t)key, (uint32_t)flags, false);
+}
+
+// With the on-screen keyboard hidden no text view is there to type into, and
+// this controller is the first responder. Key commands do not cover text, so
+// what a hardware keyboard types arrives here.
+- (void)pressesBegan:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
+    if (!self.isFirstResponder || !ox_mobile_terminal_shortcuts_active()) {
+        [super pressesBegan:presses withEvent:event];
+        return;
+    }
+    NSMutableSet<UIPress *> *unhandled = [NSMutableSet set];
+    for (UIPress *press in presses) {
+        if (![self typeIntoTerminal:press.key]) {
+            [unhandled addObject:press];
+        }
+    }
+    if (unhandled.count != 0) {
+        [super pressesBegan:unhandled withEvent:event];
+    }
+}
+
+- (BOOL)typeIntoTerminal:(UIKey *)key {
+    if (!key || (key.modifierFlags & UIKeyModifierCommand)) {
+        return NO;
+    }
+    switch (key.keyCode) {
+        case UIKeyboardHIDUsageKeyboardReturnOrEnter:
+        case UIKeyboardHIDUsageKeyboardDeleteOrBackspace:
+        case UIKeyboardHIDUsageKeyboardDeleteForward:
+            [self sendTerminalKey:key.keyCode flags:key.modifierFlags];
+            return YES;
+        case UIKeyboardHIDUsageKeypadEnter:
+            [self sendTerminalKey:UIKeyboardHIDUsageKeyboardReturnOrEnter flags:key.modifierFlags];
+            return YES;
+        default:
+            break;
+    }
+    // `characters` follows the keyboard's layout, Option included. A key that
+    // types nothing is reported by a name such as UIKeyInputF1.
+    NSString *text = key.characters;
+    if (text.length == 0 || [text hasPrefix:@"UIKeyInput"]
+        || (key.modifierFlags & UIKeyModifierControl)) {
+        return NO;
+    }
+    gpui_ios_handle_text_input(_gpuiWindow, (__bridge void *)text);
+    return YES;
 }
 
 - (void)drawFrame {
@@ -233,7 +391,7 @@ static void OXResumeFrames(void *context) {
         if (!self.isFirstResponder
             && self.viewIfLoaded.window != nil
             && self.presentedViewController == nil
-            && !OXViewContainsFirstResponder(self.view)) {
+            && OXFirstResponder(self.view) == nil) {
             [self becomeFirstResponder];
         }
     } else if (!shortcuts && self.isFirstResponder) {
@@ -315,6 +473,14 @@ static void OXPresentPendingApprovalNotice(void);
     self.window = nil;
 }
 @end
+
+void ox_ios_reload_keyboard(void) {
+    // GPUI makes its text view first responder on a later turn of the queue.
+    dispatch_async(dispatch_get_main_queue(), ^{
+        ProbeAppDelegate *app = (ProbeAppDelegate *)UIApplication.sharedApplication.delegate;
+        [OXFirstResponder(app.mobileController.viewIfLoaded) reloadInputViews];
+    });
+}
 
 static void OXPresentPendingApprovalNotice(void) {
     if (OXPendingApprovalNotice == nil) {
@@ -507,6 +673,16 @@ void ox_ios_haptic(uint8_t kind) {
         dispatch_async(dispatch_get_main_queue(), ^{
             ox_ios_fire_haptic(kind);
         });
+    }
+}
+
+size_t ox_ios_app_build(uint8_t *buffer, size_t capacity) {
+    @autoreleasepool {
+        NSString *value = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleVersion"];
+        NSData *bytes = [value dataUsingEncoding:NSUTF8StringEncoding];
+        if (bytes.length == 0 || bytes.length > capacity) return 0;
+        memcpy(buffer, bytes.bytes, bytes.length);
+        return bytes.length;
     }
 }
 

@@ -11,6 +11,8 @@
 //!   with on-drag dismissal. On iOS the same pan also ends editing in the
 //!   native message composer, whose integrated hide-keyboard control and the
 //!   tap recogniser in `App.m` cover the rest.
+//! - A terminal is the exception to both: a tap on its screen asks for the
+//!   keyboard, and a pan that starts there reads back while the keyboard stays.
 //! - While a GPUI form field holds the keyboard, a Done bar sits right above
 //!   it. Conversation and terminal inputs keep the hide-keyboard button inline.
 //!

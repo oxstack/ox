@@ -36,6 +36,17 @@ pub enum Level {
 impl Level {
     pub const ALL: [Self; 4] = [Self::Read, Self::Write, Self::Classifier, Self::Yolo];
 
+    /// The name a settings choice shows, the same for every setting that picks
+    /// a level.
+    pub fn choice_label(self) -> &'static str {
+        match self {
+            Self::Read => "Read only",
+            Self::Write => "Workspace",
+            Self::Classifier => "Auto-review",
+            Self::Yolo => "YOLO",
+        }
+    }
+
     /// The level of a confirmed native preset. `None` means unverified.
     pub fn of(runtime: Runtime, access: Access) -> Option<Self> {
         Some(match (runtime, access) {
