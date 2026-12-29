@@ -1630,11 +1630,7 @@ impl Host {
                     removed_keys.insert((project, scope.runtime, r.id.as_str()));
                 }
                 // A removed thread that asks for something is listed again until it is answered.
-                if !listed(
-                    hidden,
-                    state == Some("Needs you"),
-                    status_filter == Some(StatusFilter::Removed),
-                ) {
+                if !candidate(hidden, state == Some("Needs you"), status_filter) {
                     continue;
                 }
                 let mut owner_route = row_route.clone();
@@ -1666,7 +1662,7 @@ impl Host {
                 let result = self.result_at(loc, r, cx);
                 let running = matches!(state, Some("Running")) || result.is_some();
                 let needs = matches!(state, Some("Needs you"));
-                if text_match && listed(hidden, needs, false) {
+                if text_match && listed(hidden, needs) {
                     count_keys
                         .entry((
                             project.to_owned(),
@@ -3323,14 +3319,16 @@ impl Host {
     }
 }
 
-/// Whether a thread appears in the list. A removed one does under its own filter, and
-/// while it waits for an answer.
-fn listed(hidden: bool, waiting: bool, removed_only: bool) -> bool {
-    if removed_only {
-        hidden
-    } else {
-        !hidden || waiting
-    }
+/// Whether a thread appears in the list. A removed one does while it waits for an answer.
+fn listed(hidden: bool, waiting: bool) -> bool {
+    !hidden || waiting
+}
+
+/// Whether a thread takes part in building the tree. `is:removed` keeps every one, as the
+/// other filters do, so a removed worker still finds a lead that was not removed. The
+/// filter itself then decides which of them match.
+fn candidate(hidden: bool, waiting: bool, filter: Option<StatusFilter>) -> bool {
+    filter == Some(StatusFilter::Removed) || listed(hidden, waiting)
 }
 
 /// Split a leading or trailing `is:` token from the catalog search text.
@@ -3370,21 +3368,49 @@ pub(super) fn matches_all_words<'a>(
 
 #[cfg(test)]
 mod status_filter_tests {
-    use super::{StatusFilter, listed, matches_all_words, split_status_filter};
+    use super::{StatusFilter, candidate, listed, matches_all_words, split_status_filter};
 
     #[test]
-    fn a_removed_thread_shows_under_its_filter_and_while_it_waits() {
+    fn a_removed_thread_has_a_filter_and_shows_while_it_waits() {
         assert_eq!(
             split_status_filter("is:removed notes"),
             (Some(StatusFilter::Removed), "notes".into())
         );
-        for waiting in [false, true] {
-            assert!(listed(false, waiting, false));
-            assert!(!listed(false, waiting, true));
-            assert!(listed(true, waiting, true));
-        }
-        assert!(listed(true, true, false));
-        assert!(!listed(true, false, false));
+        assert!(listed(false, false) && listed(false, true));
+        assert!(listed(true, true));
+        assert!(!listed(true, false));
+        assert!(!candidate(true, false, None));
+    }
+
+    #[test]
+    fn a_removed_worker_stays_under_a_lead_that_was_not_removed() {
+        // (key, parent, removed): a lead, its removed worker, and an unrelated thread.
+        let threads = [
+            ("lead", None, false),
+            ("worker", Some("lead"), true),
+            ("other", None, false),
+        ];
+        let filter = Some(StatusFilter::Removed);
+        let forest: Vec<_> = threads
+            .iter()
+            .filter(|(_, _, removed)| candidate(*removed, false, filter))
+            .map(|&(key, parent, removed)| (key, parent, parent.is_some(), removed))
+            .collect();
+        let rows = crate::session_forest::project(&forest);
+        let shown: Vec<_> = rows
+            .iter()
+            .map(|row| {
+                (
+                    forest[row.index].0,
+                    row.parent.map(|p| forest[p].0),
+                    row.detached,
+                )
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [("lead", None, false), ("worker", Some("lead"), false)]
+        );
     }
 
     #[test]
