@@ -389,7 +389,7 @@ struct HandoffForm {
     error: Option<String>,
     /// This attempt finished or its delivery could not be confirmed.
     done: bool,
-    /// The session this form started.
+    /// The session this form started, until it is opened or left behind.
     started: Option<(Scope, String)>,
     _discover_task: Option<Task<()>>,
 }
@@ -5960,9 +5960,10 @@ impl Mobile {
             return;
         }
         // Keep a form that still belongs to this conversation, so going back
-        // and returning does not lose a pending request or its typed text.
+        // and returning does not lose a pending request, its typed text or the
+        // way to a session that started meanwhile.
         let reusable = self.handoff.as_ref().is_some_and(|form| {
-            !form.done
+            handoff::keeps_form(form.done, form.started.is_some())
                 && form
                     .binding
                     .is_current(Some(&scope), Some(&thread), &self.origin)
@@ -6298,6 +6299,9 @@ impl Mobile {
                 form.binding
                     .is_current(self.scope.as_ref(), self.owner(), &self.origin)
             });
+        // Opening does nothing while another one is under way; the button stays then.
+        let opens =
+            watching && !self.busy && self.catalog.pending().is_none() && self.client.is_some();
         let Some(form) = self.handoff.as_mut() else {
             return;
         };
@@ -6306,10 +6310,10 @@ impl Mobile {
             handoff::Reply::Started { scope, session } => {
                 form.status = Some(format!("Continued in {}.", scope.route.label()));
                 form.done = true;
-                form.started = Some((scope.clone(), session.clone()));
+                form.started = (!opens).then(|| (scope.clone(), session.clone()));
                 self.handoff_request
                     .update(cx, |input, cx| input.set_value("", window, cx));
-                if watching {
+                if opens {
                     self.open_catalog_row(scope, session, window, cx);
                 }
             }
@@ -12149,6 +12153,9 @@ impl Mobile {
                     .disabled(self.busy || self.catalog.pending().is_some())
                     .on_click(cx.listener(move |app, _, window, cx| {
                         arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                        if let Some(form) = app.handoff.as_mut() {
+                            form.started = None;
+                        }
                         app.open_catalog_row(scope.clone(), session.clone(), window, cx);
                     })),
             )
@@ -12158,6 +12165,10 @@ impl Mobile {
                 button("handoff-back", "Back to conversation")
                     .w_full()
                     .on_click(cx.listener(|app, _, window, cx| {
+                        // Seen and declined: the next handoff starts a new form.
+                        if let Some(form) = app.handoff.as_mut() {
+                            form.started = None;
+                        }
                         app.navigate(Screen::Conversation, window, cx)
                     })),
             )

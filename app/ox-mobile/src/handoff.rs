@@ -290,6 +290,12 @@ pub(crate) enum Reply {
     Unknown,
 }
 
+/// Whether "Continue in…" returns to the form it had. A finished one stays while the
+/// session it started has not been opened.
+pub(crate) fn keeps_form(done: bool, unopened_session: bool) -> bool {
+    !done || unopened_session
+}
+
 /// Read a reply only for this operation on the same signed subscription.
 /// An acknowledgment confirms receipt, while a matching WorkerReply carries
 /// the handoff result.
@@ -327,6 +333,16 @@ pub(crate) fn reply(request: &str, event: &LinkEvent) -> Option<Reply> {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn a_finished_handoff_stays_until_its_session_is_opened() {
+        assert!(keeps_form(false, false), "a request under way");
+        assert!(
+            keeps_form(true, true),
+            "it started while the person was away"
+        );
+        assert!(!keeps_form(true, false), "opened, declined or unconfirmed");
+    }
 
     fn scope(runtime: Runtime, alias: Option<&str>) -> Scope {
         Scope {
