@@ -36,7 +36,8 @@ class Model(BaseHTTPRequestHandler):
     """Anthropic Messages, OpenAI Responses and Chat Completions."""
     prompts = []  # every text a client sent as the last user message
     results = 0  # how often a client returned a tool result
-    writing = False  # a slow reply is under way
+    writing = 0  # slow replies under way
+    lock = threading.Lock()
 
     def log_message(self, *_):
         pass
@@ -97,10 +98,12 @@ class Model(BaseHTTPRequestHandler):
                                "usage": {"input_tokens": 5, "output_tokens": 1}})
         slow = any("SLOWREPLY" in text for text in texts)
         words = ["fix teh "] * 100 if slow else ["done"]
-        Model.writing = slow
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
+        # A client may ask for a title meanwhile: only the slow replies count.
+        with Model.lock:
+            Model.writing += slow
         try:
             for part in self.parts(call and (tool, json.dumps(call)), words):
                 self.event(part)
@@ -110,7 +113,9 @@ class Model(BaseHTTPRequestHandler):
                 self.wfile.write(b"data: [DONE]\n\n")
         except OSError:
             pass  # the client was closed while the model wrote
-        Model.writing = False
+        finally:
+            with Model.lock:
+                Model.writing -= slow
 
     def parts(self, call, words):
         if self.path.split("?")[0].endswith("/messages"):
