@@ -285,6 +285,8 @@ you call it done.
   Intel job leaves `OX merge check` green and the asset check leaves Intel
   out. `main` still requires it, so read a red Intel job before you merge.
   Intel no longer compiles (next entry), which is where those runners were lost.
+  A runner that is lost ends as cancelled at the time limit, not failed;
+  `app/ci/merge_check.py` accepts that when Intel is all that did not pass.
 - **macOS Intel tests and packages; it does not compile. This is deliberate.**
   The same test build took 15-26 minutes on `macos-26-intel` and 6-8 on
   `macos-26`, the tests ran equally fast, and every Intel runner we lost was
