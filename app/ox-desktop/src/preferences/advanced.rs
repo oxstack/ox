@@ -8,13 +8,20 @@ pub(super) struct Advanced {
     selected: usize,
     conflict_revision: Option<String>,
 }
+impl Advanced {
+    pub(super) fn unsaved(&self, cx: &App) -> bool {
+        self.documents
+            .iter()
+            .any(|(doc, field)| field.read(cx).value().as_ref() != doc.text.as_str())
+    }
+}
 impl Preferences {
     pub(super) fn open_advanced(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.saving {
             return;
         }
         self.goto(Page::Advanced, cx);
-        self.saving = true;
+        self.begin(Activity::Reading, Page::Advanced, cx);
         let link = self.link.clone();
         cx.spawn_in(w, async move |view, cx| {
             let docs = cx
@@ -28,7 +35,7 @@ impl Preferences {
                         s.install_documents(docs, None, w, cx);
                         cx.notify();
                     }
-                    Err(e) => s.report(Err(e), "", cx),
+                    Err(e) => s.report(Page::Advanced, Err(e), "", cx),
                 }
             });
         })
@@ -95,9 +102,7 @@ impl Preferences {
             text: field.read(cx).value().to_string(),
         };
         let id = d.id.clone();
-        self.saving = true;
-        self.saved = false;
-        cx.notify();
+        self.begin(Activity::Saving, Page::Advanced, cx);
         let link = self.link.clone();
         cx.spawn_in(w, async move |view, cx| {
             let result = cx.background_executor().spawn(async move {
@@ -114,9 +119,9 @@ impl Preferences {
                 match result {
                     Ok(Ok((docs, rows))) => {
                         s.install_documents(docs, Some(&id), window, cx);
-                        s.install(rows, Some(Page::Advanced), window, cx);
-                        if !s.error {
-                            s.report(Ok(()), "Document saved.", cx);
+                        s.install(rows, Refresh::Page(Page::Advanced), window, cx);
+                        if s.notices.unreadable.is_none() {
+                            s.report(Page::Advanced, Ok(()), "Document saved.", cx);
                             s.saved = true;
                         }
                     }
@@ -124,20 +129,30 @@ impl Preferences {
                         if let Some(a) = &mut s.advanced {
                             a.conflict_revision = Some(revision);
                         }
-                        s.report(Err("Changed on disk. Your text is still here. Save again to reapply your edits to the new revision, or discard the text and reload.".into()), "", cx);
+                        s.report(Page::Advanced, Err("Changed on disk. Your text is still here. Save again to reapply your edits to the new revision, or discard the text and reload.".into()), "", cx);
                     }
-                    Err(e) => s.report(Err(e), "", cx),
+                    Err(e) => s.report(Page::Advanced, Err(e), "", cx),
                 }
             });
         }).detach();
     }
     pub(super) fn advanced_page(&self, p: Palette, cx: &mut Context<Self>) -> Div {
         let Some(a) = &self.advanced else {
-            return div().child(if self.saving {
-                "Loading settings documents…"
-            } else {
-                "Settings documents unavailable."
-            });
+            if self.saving {
+                return div().child("Loading settings documents…");
+            }
+            return crate::kit::col()
+                .gap_3()
+                .items_start()
+                .child("Settings documents unavailable.")
+                .child(crate::kit::button(
+                    p,
+                    "retry-documents",
+                    "Retry",
+                    false,
+                    true,
+                    cx.listener(|s, _, w, cx| s.open_advanced(w, cx)),
+                ));
         };
         let mut tabs = div().flex().flex_wrap().gap_1();
         for (i, (doc, _)) in a.documents.iter().enumerate() {
@@ -155,7 +170,7 @@ impl Preferences {
                         a.selected = i;
                         a.conflict_revision = None;
                     }
-                    s.message.clear();
+                    s.notices.clear(Page::Advanced);
                     cx.notify();
                 }),
             ));

@@ -59,7 +59,7 @@ The same installer adds **OX Desktop** to your application launcher. It runs on 
 ### Pair a phone
 
 1. Install OX Mobile on your phone. Use the [iPhone TestFlight beta or the Android Google Play beta](#install-and-first-run), or the [Android build guide](app/ox-mobile/README.md#run-on-android).
-2. On the host, open **Settings → Remote access**, turn on **Remote access by host key**, then choose **Pair a device**. Or run `ox host pair`.
+2. On the host, open **Settings → Remote access**, turn on **Access by host key**, then choose **Pair a device**. Or run `ox host pair`.
 3. Open OX Mobile and choose **Scan pairing QR code**. Scan the QR shown on the host. You can also copy the invitation and choose **Paste invitation**.
 4. On iPhone, open **Host settings → Notifications** to turn alerts on and choose which events send them.
 
@@ -90,7 +90,7 @@ to use the same OX API providers from OpenCode's terminal interface. Run
 
 ## Upgrade
 
-For a macOS DMG install, choose **Settings → Appearance & input → OX updates → Check manually** to turn off automatic updates. You can still use **Settings → Accounts → Check for updates**. [macOS update details](app/README.md#install-on-macos)
+For a macOS DMG install, choose **Settings → Updates & about → Check manually** to turn off automatic updates. **Check for updates** on the same page still works. [macOS update details](app/README.md#install-on-macos)
 
 Installer-managed copies of OX Desktop download and verify a complete release in the background. Choose **Restart to update** to switch the desktop, CLI, session host and bundled phone interface together, **Restart when idle** to switch automatically once all host-managed agents finish, or **Later** to defer the decision. You can bring the prompt back from **Settings → Accounts → Restart to update**.
 

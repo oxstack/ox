@@ -20,6 +20,11 @@ pub fn bindings(cx: &App) -> Vec<(Keystroke, Command)> {
         .collect()
 }
 
+/// The keys for `command`, as this platform writes them.
+pub fn label(command: Command) -> String {
+    command.keys(cfg!(target_os = "macos"))
+}
+
 /// Keys a program in a focused terminal keeps, although the app binds them elsewhere: Escape,
 /// Ctrl with a letter where Ctrl is the app's own modifier, and Cmd+F, which searches the
 /// terminal. Chords with Alt or Shift stay with the app.

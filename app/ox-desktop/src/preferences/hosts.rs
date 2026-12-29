@@ -1,6 +1,7 @@
 mod add;
 mod overview;
 mod worker_links;
+use super::rail::SearchField;
 use crate::{
     appearance::{Palette, Step},
     kit::{self, button, col, field, row},
@@ -22,9 +23,27 @@ pub(crate) struct ShowHostOrder;
 pub(crate) type OrderLink = std::rc::Rc<dyn Fn(&App) -> bool>;
 impl EventEmitter<ShowHostOrder> for Hosts {}
 
+/// Open the page of Settings that holds this setting.
+pub(crate) struct OpenSetting(pub(super) SearchField);
+impl EventEmitter<OpenSetting> for Hosts {}
+
+/// A row that shows its value and opens its choices below.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Row {
+    Previews,
+    StartingMode,
+    Push,
+}
+
 pub(crate) struct Hosts {
     links: Option<worker_links::Directory>,
-    pub(super) search_startup: Option<ScrollAnchor>,
+    /// The setting Settings' filter found on this page.
+    pub(super) search: Option<(SearchField, ScrollAnchor)>,
+    /// The host Settings is open on, when this page is part of it: its other
+    /// settings have a page of their own there.
+    pub(super) settings_of: Option<Option<String>>,
+    /// The row whose choices are shown.
+    open: Option<Row>,
     worker_address: Entity<InputState>,
     worker_code: Entity<InputState>,
     host_use_editor: Option<(String, Entity<InputState>)>,
@@ -59,7 +78,9 @@ impl Hosts {
         let loaded = hosts::list();
         Self {
             links: None,
-            search_startup: None,
+            search: None,
+            settings_of: None,
+            open: None,
             worker_address: field("", "Host invitation or host URL", false, w, cx),
             worker_code: field("", "Code (for a host URL)", true, w, cx),
             host_use_editor: None,
@@ -163,6 +184,7 @@ impl Hosts {
         self.host_use_editor = None;
         self.project_check_editor = None;
         self.selected = host;
+        self.open = None;
         self.policy = None;
         self.file_preview = None;
         self.push = None;
@@ -190,26 +212,112 @@ impl Hosts {
         );
     }
 
+    /// Whether host name or labels were edited and not saved.
+    pub(super) fn unsaved(&self, cx: &App) -> bool {
+        self.profile_fields
+            .as_ref()
+            .is_some_and(|(profile, name, labels)| {
+                name.read(cx).value().trim() != profile.name
+                    || labels.read(cx).value().as_ref() != profile.labels.join(", ")
+            })
+    }
+
+    /// Whether a form here has text or a review that closing the page would lose.
+    pub(crate) fn holds_draft(&self, cx: &App) -> bool {
+        self.unsaved(cx)
+            || self.review.is_some()
+            || self.host_use_editor.is_some()
+            || [&self.address, &self.worker_address, &self.worker_code]
+                .into_iter()
+                .any(|field| !field.read(cx).value().is_empty())
+    }
+
+    /// Settings shows this page for the host it is open on.
+    fn is_settings_host(&self) -> bool {
+        self.settings_of
+            .as_ref()
+            .is_some_and(|id| *id == self.selected.as_ref().map(|host| host.id.clone()))
+    }
+
+    fn anchor(&self, field: SearchField) -> Option<ScrollAnchor> {
+        self.search
+            .as_ref()
+            .filter(|(target, _)| *target == field)
+            .map(|(_, anchor)| anchor.clone())
+    }
+
+    /// Open or close a row. Choices not read yet are read first.
+    fn toggle(&mut self, row: Row, cx: &mut Context<Self>) {
+        if self.open == Some(row) {
+            self.open = None;
+            cx.notify();
+            return;
+        }
+        self.open = Some(row);
+        match row {
+            Row::Previews if self.file_preview.is_none() => self.change_file_preview(None, cx),
+            Row::StartingMode if self.policy.is_none() => self.edit_policy(None, cx),
+            Row::Push if self.push.is_none() => self.edit_push(None, cx),
+            _ => cx.notify(),
+        }
+    }
+
+    /// Read the values the closed rows show. A host that cannot say leaves
+    /// its row without one, and opening the row says why.
+    pub(crate) fn load_values(&mut self, cx: &mut Context<Self>) {
+        if self.selected.is_none() && cx.global::<crate::app::ClientOnly>().0 {
+            return;
+        }
+        let host = self.selected.clone();
+        let generation = self.selection_gen;
+        let task = cx.background_spawn(async move {
+            let link = host.clone().map_or(
+                crate::platform::HostLink::Local,
+                crate::platform::HostLink::Remote,
+            );
+            (
+                starting_mode(host.as_ref(), None).ok(),
+                Self::push_service(host.as_ref(), None).ok(),
+                link.workspace_preview_setting(None).ok(),
+            )
+        });
+        cx.spawn(async move |this, cx| {
+            let (policy, push, preview) = task.await;
+            let _ = this.update(cx, |s, cx| {
+                // A choice made meanwhile is newer than what was read.
+                if s.selection_gen != generation || s.busy {
+                    return;
+                }
+                s.policy = s.policy.or(policy);
+                if s.push.is_none() {
+                    s.push = push;
+                }
+                if s.file_preview.is_none() {
+                    s.file_preview = preview;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn file_preview_controls(&self, p: Palette, cx: &Context<Self>) -> Div {
+        let open = self.open == Some(Row::Previews);
+        let value = match self.file_preview {
+            _ if open => "Close",
+            Some(status) if status.configured => "Allowed",
+            Some(_) => "Workspace only",
+            None => "Manage",
+        };
         let mut section = col().min_w_0().gap_1().child(overview::setting(
             p,
             "host-file-preview-settings",
-            "File previews",
-            if self.file_preview.is_some() {
-                "Close"
-            } else {
-                "Manage"
-            },
+            "Previews outside workspaces",
+            value,
             !self.busy,
-            cx.listener(|s, _, _, cx| {
-                if s.file_preview.take().is_some() {
-                    cx.notify();
-                } else {
-                    s.change_file_preview(None, cx);
-                }
-            }),
+            cx.listener(|s, _, _, cx| s.toggle(Row::Previews, cx)),
         ));
-        if let Some(status) = self.file_preview {
+        if let Some(status) = self.file_preview.filter(|_| open) {
             let owner = self
                 .selected
                 .as_ref()
@@ -227,7 +335,7 @@ impl Hosts {
                     )
                 });
             section = section
-                .child(kit::small(p, format!("Saved file preview access for devices paired with {owner}.")))
+                .child(kit::small(p, format!("Which files devices paired with {owner} can preview.")))
                 .child(row().flex_wrap().gap_1().children(choices))
                 .when(self.selected.is_some() && status.environment, |v| {
                     v.child(kit::small(p, "This host's environment also enables outside previews with OX_ALLOW_OUTSIDE_WORKSPACE_PREVIEW."))
@@ -321,35 +429,20 @@ impl Hosts {
             move || {
                 // Check update status first so an unreachable remote host fails
                 // after a single timeout instead of two back-to-back timeouts.
-                let status = match host.as_ref() {
-                    Some(host) => host.updates(Command::Status)?,
-                    None => {
-                        let paths = ox_host_service::Paths::discover()?;
-                        ox_host_web::access::status(&paths).map_err(io::Error::other)?;
-                        ox_host_web::admin::request(
-                            &paths.state_dir,
-                            &ox_host_web::admin::Request::Update {
-                                command: Command::Status,
-                            },
-                        )?
-                        .update
-                        .ok_or_else(|| {
-                            io::Error::other("The host needs an update to manage its settings here")
-                        })?
-                    }
-                };
+                let status = update_command(host.as_ref(), Command::Status)?;
                 let service = match host.as_ref() {
                     Some(host) => Self::fetch_host_service(Some(host), None).ok(),
                     None => Some(ox_host_web::host_service::status_for_reply()),
                 };
                 Ok((status, service))
             },
-            move |s, (status, service), _| {
+            move |s, (status, service), cx| {
                 if s.selection_gen != selection_gen {
                     return;
                 }
                 s.status = Some(status);
                 s.host_service = service;
+                s.load_values(cx);
             },
         );
     }
@@ -357,44 +450,15 @@ impl Hosts {
         let host = self.selected.clone();
         self.work(
             cx,
-            move || match host {
-                Some(host) => host.updates(command),
-                None => {
-                    let paths = ox_host_service::Paths::discover()?;
-                    ox_host_web::access::status(&paths).map_err(io::Error::other)?;
-                    ox_host_web::admin::request(
-                        &paths.state_dir,
-                        &ox_host_web::admin::Request::Update { command },
-                    )?
-                    .update
-                    .ok_or_else(|| {
-                        io::Error::other("The host needs an update to manage its settings here")
-                    })
-                }
-            },
+            move || update_command(host.as_ref(), command),
             |s, status, _| s.status = Some(status),
         )
-    }
-    fn host_policy(host: Option<&SavedHost>, set: Option<HostPolicy>) -> io::Result<HostPolicy> {
-        if let Some(h) = host {
-            let response =
-                h.settings(serde_json::json!({"action":"host_mode_policy","set":set}))?;
-            serde_json::from_value(response["policy"].clone())
-                .map_err(|_| io::Error::other("Update the host to manage its mode policy."))
-        } else {
-            let paths = ox_host_service::Paths::discover()?;
-            if let Some(policy) = set {
-                policy.save(&paths.state_dir)?;
-                return Ok(policy);
-            }
-            HostPolicy::read(&paths.state_dir)
-        }
     }
     fn edit_policy(&mut self, set: Option<HostPolicy>, cx: &mut Context<Self>) {
         let host = self.selected.clone();
         self.work(
             cx,
-            move || Self::host_policy(host.as_ref(), set),
+            move || starting_mode(host.as_ref(), set),
             |s, policy, _| s.policy = Some(policy),
         );
     }
@@ -544,6 +608,8 @@ impl Hosts {
                     .then(ox_host_web::host_service::status_for_reply);
                 s.review = None;
                 s.status = None;
+                s.open = None;
+                s.file_preview = None;
                 cx.set_global(HostDirectory::new(s.hosts.clone()));
                 s.notice = if revoke {
                     "This desktop has been revoked."
@@ -595,7 +661,7 @@ impl Hosts {
         let task = cx.background_spawn(async move {
             let (host, notice) = paired()?;
             let policy = choice
-                .map(|selected| Self::host_policy(Some(&host), Some(selected)))
+                .map(|selected| starting_mode(Some(&host), Some(selected)))
                 .transpose();
             Ok::<_, io::Error>((host, notice, policy))
         });
@@ -646,6 +712,135 @@ impl Hosts {
         .detach()
     }
 }
+/// The mode a host starts sessions in: read it, or set it.
+pub(super) fn starting_mode(
+    host: Option<&SavedHost>,
+    set: Option<HostPolicy>,
+) -> io::Result<HostPolicy> {
+    if let Some(h) = host {
+        let response = h.settings(serde_json::json!({"action":"host_mode_policy","set":set}))?;
+        serde_json::from_value(response["policy"].clone())
+            .map_err(|_| io::Error::other("Update the host to manage its mode policy."))
+    } else {
+        let paths = ox_host_service::Paths::discover()?;
+        if let Some(policy) = set {
+            policy.save(&paths.state_dir)?;
+            return Ok(policy);
+        }
+        HostPolicy::read(&paths.state_dir)
+    }
+}
+
+/// Ask a host about its updates, or change how it installs them.
+pub(super) fn update_command(host: Option<&SavedHost>, command: Command) -> io::Result<Status> {
+    if let Some(host) = host {
+        return host.updates(command);
+    }
+    let paths = ox_host_service::Paths::discover()?;
+    ox_host_web::access::status(&paths).map_err(io::Error::other)?;
+    ox_host_web::admin::request(
+        &paths.state_dir,
+        &ox_host_web::admin::Request::Update { command },
+    )?
+    .update
+    .ok_or_else(|| io::Error::other("The host needs an update to manage its settings here"))
+}
+
+/// How a host with a package store installs updates, and from where. `mode`
+/// is the one in force, which can differ from the stored one.
+pub(super) fn update_controls<V: 'static>(
+    p: Palette,
+    status: &Status,
+    mode: Mode,
+    enabled: bool,
+    run: impl Fn(&mut V, Command, &mut Context<V>) + Copy + 'static,
+    cx: &Context<V>,
+) -> Div {
+    let choice = |label: &'static str, selected: bool, command: Command| {
+        kit::choice_button(
+            p,
+            label,
+            label,
+            selected,
+            enabled,
+            cx.listener(move |s, _, _, cx| run(s, command, cx)),
+        )
+    };
+    let action = |id: &'static str, label: &'static str, command: Command| {
+        button(
+            p,
+            id,
+            label,
+            false,
+            enabled,
+            cx.listener(move |s, _, _, cx| run(s, command, cx)),
+        )
+    };
+    let set_mode = |mode| Command::SetMode { mode };
+    let set_channel = |channel| Command::SetChannel { channel };
+    col()
+        .gap(px(kit::SPACE_S))
+        .child(super::layout::field(
+            p,
+            "Install updates",
+            row()
+                .flex_wrap()
+                .gap_1()
+                .child(choice(
+                    "Automatic when idle",
+                    mode == Mode::Automatic,
+                    set_mode(Mode::Automatic),
+                ))
+                .child(choice(
+                    "Download only",
+                    mode == Mode::Download,
+                    set_mode(Mode::Download),
+                ))
+                .child(choice(
+                    "Manual",
+                    mode == Mode::Manual,
+                    set_mode(Mode::Manual),
+                )),
+        ))
+        .child(super::layout::field(
+            p,
+            "Channel",
+            row()
+                .flex_wrap()
+                .gap_1()
+                .child(choice(
+                    "Stable",
+                    status.channel == Channel::Stable,
+                    set_channel(Channel::Stable),
+                ))
+                .child(choice(
+                    "Dev",
+                    status.channel == Channel::Dev,
+                    set_channel(Channel::Dev),
+                )),
+        ))
+        .child(
+            row()
+                .flex_wrap()
+                .gap(px(kit::SPACE_S))
+                .child(action("host-update-now", "Update now", Command::UpdateNow))
+                .child(if status.scheduled {
+                    action(
+                        "cancel-host-update",
+                        "Cancel scheduled update",
+                        Command::Cancel,
+                    )
+                } else {
+                    action(
+                        "host-update-idle",
+                        "Update when idle",
+                        Command::UpdateWhenIdle,
+                    )
+                })
+                .child(action("host-update-refresh", "Refresh", Command::Status)),
+        )
+}
+
 /// Background host (start at login) editor for the inspected host.
 fn login_service_control<F>(
     p: Palette,
@@ -668,7 +863,7 @@ where
                 div()
                     .text_size(p.text(Step::Ui))
                     .text_color(rgb(p.fg))
-                    .child("Start background host at login"),
+                    .child(SearchField::Startup.label()),
             )
             .child(kit::small(p, service.summary())),
     );
@@ -731,6 +926,122 @@ pub(crate) fn host_renamed(host: &SavedHost, name: &str, cx: &mut App) {
     })
     .detach();
 }
+impl Hosts {
+    /// How sessions start on the shown host. Settings has a page for its own
+    /// host, where each agent's mode is chosen too.
+    fn starting_mode_controls(&self, p: Palette, cx: &Context<Self>) -> Div {
+        const TITLE: &str = "Starting mode for new sessions";
+        let value = self.policy.map(HostPolicy::choice_label);
+        if self.is_settings_host() {
+            return div().child(overview::setting(
+                p,
+                "edit-host-mode",
+                TITLE,
+                value.unwrap_or("New threads"),
+                true,
+                cx.listener(|_, _, _, cx| cx.emit(OpenSetting(SearchField::StartingMode))),
+            ));
+        }
+        let open = self.open == Some(Row::StartingMode);
+        let section = col().gap_1().child(overview::setting(
+            p,
+            "edit-host-mode",
+            TITLE,
+            if open {
+                "Close"
+            } else {
+                value.unwrap_or("Configure")
+            },
+            !self.busy,
+            cx.listener(|s, _, _, cx| s.toggle(Row::StartingMode, cx)),
+        ));
+        let Some(current) = self.policy.filter(|_| open) else {
+            return section;
+        };
+        let choices = HostPolicy::ALL
+            .into_iter()
+            .enumerate()
+            .map(|(index, mode)| {
+                kit::choice_button(
+                    p,
+                    ("host-mode", index),
+                    mode.choice_label(),
+                    current == mode,
+                    !self.busy,
+                    cx.listener(move |s, _, _, cx| s.edit_policy(Some(mode), cx)),
+                )
+            });
+        section
+            .child(row().flex_wrap().gap_1().children(choices))
+            .child(kit::small(p, current.precedence()))
+    }
+
+    /// Whether the shown host alerts paired phones, and through which service.
+    fn push_controls(&self, p: Palette, cx: &Context<Self>) -> Div {
+        let open = self.open == Some(Row::Push);
+        let value = match &self.push {
+            _ if open => "Close",
+            Some(push) if push.enabled => "On",
+            Some(_) => "Off",
+            None => "Configure",
+        };
+        let section = col().gap_1().child(overview::setting(
+            p,
+            "edit-host-push",
+            SearchField::PushAlerts.label(),
+            value,
+            !self.busy,
+            cx.listener(|s, _, _, cx| s.toggle(Row::Push, cx)),
+        ));
+        let Some(current) = self.push.clone().filter(|_| open) else {
+            return section;
+        };
+        let mut choices = row().flex_wrap().gap_1();
+        for (index, (label, enabled)) in [("On", true), ("Off", false)].into_iter().enumerate() {
+            let after = PushService {
+                enabled,
+                ..current.clone()
+            };
+            choices = choices.child(kit::choice_button(
+                p,
+                ("host-push", index),
+                label,
+                current.enabled == enabled,
+                !self.busy,
+                cx.listener(move |s, _, _, cx| s.edit_push(Some(after.clone()), cx)),
+            ));
+        }
+        if current.origin != push_service::DEFAULT_ORIGIN {
+            let after = PushService {
+                origin: push_service::DEFAULT_ORIGIN.into(),
+                credential: false,
+                ..current.clone()
+            };
+            choices = choices.child(button(
+                p,
+                "host-push-built-in",
+                "Use the built-in service",
+                false,
+                !self.busy,
+                cx.listener(move |s, _, _, cx| s.edit_push(Some(after.clone()), cx)),
+            ));
+        }
+        section.child(choices).child(kit::small(
+            p,
+            format!(
+                "Service: {}{}",
+                current.origin,
+                if current.credential {
+                    " (relay with a host credential)"
+                } else if push_service::is_built_in_origin(&current.origin) {
+                    " (built in)"
+                } else {
+                    ""
+                }
+            ),
+        ))
+    }
+}
 impl Render for Hosts {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::get(cx);
@@ -744,7 +1055,9 @@ impl Render for Hosts {
                 col()
                     .flex_1()
                     .min_w_0()
-                    .child(super::layout::heading(p, "Hosts"))
+                    .when(self.settings_of.is_none(), |title| {
+                        title.child(super::layout::heading(p, "Hosts"))
+                    })
                     .child(kit::small(
                         p,
                         match (local, self.hosts.len()) {
@@ -867,86 +1180,40 @@ impl Render for Hosts {
                     .child(kit::micro_label(p, "HOST SETTINGS"))
                     .child(super::layout::heading(p, name.to_owned())),
             );
-            list = list
-                .child(self.worker_controls(p, cx))
-                .child(self.file_preview_controls(p, cx));
+            list = list.child(super::layout::section(p, "Identity"));
         }
-        if let Some(host) = self.selected.clone() {
-            let revoke = host.clone();
-            let forget = host.clone();
+        if let Some(host) = &self.selected {
             let origin = host.origin.clone();
-            list = list
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap_2()
-                        .items_center()
-                        .child(
-                            div()
-                                .min_w_0()
-                                .flex_1()
-                                .truncate()
-                                .font_family(crate::appearance::LABEL_FONT)
-                                .text_size(p.text(Step::Meta))
-                                .text_color(rgb(p.muted))
-                                .child(host.origin.clone()),
-                        )
-                        .child(button(
-                            p,
-                            "copy-host-address",
-                            "Copy address",
-                            false,
-                            true,
-                            move |_, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(origin.clone()))
-                            },
-                        )),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap_2()
-                        .child(button(
-                            p,
-                            "review-keys",
-                            "Send API keys…",
-                            false,
-                            !self.busy,
-                            cx.listener(move |s, _, _, cx| {
-                                let host = host.clone();
-                                s.work(
-                                    cx,
-                                    move || {
-                                        KeyReview::prepare(
-                                            host,
-                                            crate::settings::load().map_err(io::Error::other)?,
-                                        )
-                                    },
-                                    |s, r, _| s.review = Some(r),
-                                );
-                            }),
-                        ))
-                        .child(kit::danger_button(
-                            p,
-                            "revoke-desktop",
-                            "Revoke this desktop",
-                            !self.busy,
-                            cx.listener(move |s, _, _, cx| {
-                                s.remove(revoke.clone(), true, cx);
-                            }),
-                        ))
-                        .child(kit::danger_button(
-                            p,
-                            "forget-host",
-                            "Forget on this desktop",
-                            !self.busy,
-                            cx.listener(move |s, _, _, cx| s.remove(forget.clone(), false, cx)),
-                        )),
-                );
+            list = list.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .truncate()
+                            .font_family(crate::appearance::LABEL_FONT)
+                            .text_size(p.text(Step::Meta))
+                            .text_color(rgb(p.muted))
+                            .child(host.origin.clone()),
+                    )
+                    .child(button(
+                        p,
+                        "copy-host-address",
+                        "Copy address",
+                        false,
+                        true,
+                        move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(origin.clone()))
+                        },
+                    )),
+            );
         }
-        if self.selected.is_some() || !cx.global::<crate::app::ClientOnly>().0 {
+        let managed = self.selected.is_some() || local;
+        if managed {
             if let Some((_, name, labels)) = &self.profile_fields {
                 list = list
                     .child(super::layout::field(
@@ -984,15 +1251,80 @@ impl Render for Hosts {
                             )),
                     );
             } else {
-                list = list.child(overview::setting(
+                list = list.child(super::layout::search_target(
                     p,
-                    "edit-host-details",
-                    "Host name and labels",
-                    "Edit",
-                    !self.busy,
-                    cx.listener(|s, _, w, cx| s.edit_profile(w, cx)),
+                    self.anchor(SearchField::HostName),
+                    div().child(overview::setting(
+                        p,
+                        "edit-host-details",
+                        SearchField::HostName.label(),
+                        "Edit",
+                        !self.busy,
+                        cx.listener(|s, _, w, cx| s.edit_profile(w, cx)),
+                    )),
                 ));
             }
+            list = list
+                .child(super::layout::section(p, "Agents"))
+                .child(self.starting_mode_controls(p, cx))
+                .child(super::layout::search_target(
+                    p,
+                    self.anchor(SearchField::WorkerLinks),
+                    self.worker_controls(p, cx),
+                ))
+                .child(super::layout::section(p, "Access"));
+            let service = if let Some(service) = self.host_service.clone() {
+                login_service_control(p, "host-login-service", &service, self.busy, |target| {
+                    cx.listener(move |s, _, _, cx| s.edit_host_service(Some(target), cx))
+                })
+            } else {
+                div().child(overview::setting(
+                    p,
+                    "check-host-login-service",
+                    "Background host at login",
+                    "Configure",
+                    !self.busy,
+                    cx.listener(|s, _, _, cx| s.edit_host_service(None, cx)),
+                ))
+            };
+            list = list
+                .child(super::layout::search_target(
+                    p,
+                    self.anchor(SearchField::Startup),
+                    service,
+                ))
+                .child(super::layout::search_target(
+                    p,
+                    self.anchor(SearchField::FilePreviews),
+                    self.file_preview_controls(p, cx),
+                ))
+                .child(super::layout::search_target(
+                    p,
+                    self.anchor(SearchField::PushAlerts),
+                    self.push_controls(p, cx),
+                ));
+        }
+        if let Some(host) = self.selected.clone() {
+            list = list.child(row().child(button(
+                p,
+                "review-keys",
+                "Send API keys…",
+                false,
+                !self.busy,
+                cx.listener(move |s, _, _, cx| {
+                    let host = host.clone();
+                    s.work(
+                        cx,
+                        move || {
+                            KeyReview::prepare(
+                                host,
+                                crate::settings::load().map_err(io::Error::other)?,
+                            )
+                        },
+                        |s, r, _| s.review = Some(r),
+                    );
+                }),
+            )));
         }
         if let Some(review) = &self.review {
             list=list.child(div().text_color(rgb(p.warning)).child(format!("Send selected API keys to {} ({}). Anyone with access to that host’s OX key store can use the keys and incur charges. Revoking this desktop later leaves the copies on the host.",review.host.name,ox_host_web::short_address(&review.host.origin))));
@@ -1063,182 +1395,59 @@ impl Render for Hosts {
                     )),
             );
         }
-        if self.selected.is_some() || !cx.global::<crate::app::ClientOnly>().0 {
-            let service = if let Some(service) = self.host_service.clone() {
-                login_service_control(p, "host-login-service", &service, self.busy, |target| {
-                    cx.listener(move |s, _, _, cx| s.edit_host_service(Some(target), cx))
-                })
-            } else {
-                div().child(overview::setting(
-                    p,
-                    "check-host-login-service",
-                    "Background host at login",
-                    "Configure",
-                    !self.busy,
-                    cx.listener(|s, _, _, cx| s.edit_host_service(None, cx)),
-                ))
-            };
-            list = list.child(super::layout::search_target(
-                p,
-                self.search_startup.clone(),
-                service,
-            ));
-        }
-        if self.selected.is_some() || !cx.global::<crate::app::ClientOnly>().0 {
-            if let Some(current) = self.policy {
-                let mut choices = div().flex().gap_2().flex_wrap();
-                for (index, mode) in HostPolicy::ALL.into_iter().enumerate() {
-                    choices = choices.child(crate::kit::choice_button(
-                        p,
-                        ("host-mode", index),
-                        mode.label(),
-                        current == mode,
-                        !self.busy,
-                        cx.listener(move |s, _, _, cx| s.edit_policy(Some(mode), cx)),
-                    ));
-                }
-                list = list
-                    .child("Default starting mode")
-                    .child(
-                        div()
-                            .text_size(p.text(Step::Meta))
-                            .text_color(rgb(p.muted))
-                            .child("Default mode for new sessions on this host. You can still choose any mode per session."),
-                    )
-                    .child(choices);
-            } else {
-                list = list.child(overview::setting(
-                    p,
-                    "edit-host-mode",
-                    "Default starting mode",
-                    "Configure",
-                    !self.busy,
-                    cx.listener(|s, _, _, cx| s.edit_policy(None, cx)),
-                ));
-            }
-        }
-        if self.selected.is_some() || !cx.global::<crate::app::ClientOnly>().0 {
-            if let Some(current) = self.push.clone() {
-                let mut choices = div().flex().gap_2().flex_wrap();
-                for (index, (label, enabled)) in
-                    [("On", true), ("Off", false)].into_iter().enumerate()
-                {
-                    let after = PushService {
-                        enabled,
-                        ..current.clone()
-                    };
-                    choices = choices.child(kit::choice_button(
-                        p,
-                        ("host-push", index),
-                        label,
-                        current.enabled == enabled,
-                        !self.busy,
-                        cx.listener(move |s, _, _, cx| s.edit_push(Some(after.clone()), cx)),
-                    ));
-                }
-                if current.origin != push_service::DEFAULT_ORIGIN {
-                    let after = PushService {
-                        origin: push_service::DEFAULT_ORIGIN.into(),
-                        credential: false,
-                        ..current.clone()
-                    };
-                    choices = choices.child(button(
-                        p,
-                        "host-push-built-in",
-                        "Use the built-in service",
-                        false,
-                        !self.busy,
-                        cx.listener(move |s, _, _, cx| s.edit_push(Some(after.clone()), cx)),
-                    ));
-                }
-                list = list
-                    .child("Push alerts to paired phones")
-                    .child(choices)
-                    .child(format!(
-                        "Service: {}{}",
-                        current.origin,
-                        if current.credential {
-                            " (relay with a host credential)"
-                        } else if push_service::is_built_in_origin(&current.origin) {
-                            " (built in)"
-                        } else {
-                            ""
-                        }
-                    ));
-            } else {
-                list = list.child(overview::setting(
-                    p,
-                    "edit-host-push",
-                    "Phone push alerts",
-                    "Configure",
-                    !self.busy,
-                    cx.listener(|s, _, _, cx| s.edit_push(None, cx)),
-                ));
-            }
-        }
         if let Some(status) = &self.status {
-            list = list.child(format!("OX {} · {}", status.installed, status.message));
-            if status.managed {
-                let mut controls = div().flex().gap_2().flex_wrap();
-                for (label, command, selected) in [
-                    (
-                        "Automatic when idle",
-                        Command::SetMode {
-                            mode: Mode::Automatic,
-                        },
-                        status.mode == Mode::Automatic,
-                    ),
-                    (
-                        "Download only",
-                        Command::SetMode {
-                            mode: Mode::Download,
-                        },
-                        status.mode == Mode::Download,
-                    ),
-                    (
-                        "Manual",
-                        Command::SetMode { mode: Mode::Manual },
-                        status.mode == Mode::Manual,
-                    ),
-                    (
-                        "Stable",
-                        Command::SetChannel {
-                            channel: Channel::Stable,
-                        },
-                        status.channel == Channel::Stable,
-                    ),
-                    (
-                        "Dev",
-                        Command::SetChannel {
-                            channel: Channel::Dev,
-                        },
-                        status.channel == Channel::Dev,
-                    ),
-                    ("Update now", Command::UpdateNow, false),
-                    ("Update when idle", Command::UpdateWhenIdle, false),
-                    ("Refresh", Command::Status, false),
-                ] {
-                    controls = controls.child(kit::choice_button(
-                        p,
-                        label,
-                        label,
-                        selected,
-                        !self.busy,
-                        cx.listener(move |s, _, _, cx| s.update(command, cx)),
-                    ));
-                }
-                if status.scheduled {
-                    controls = controls.child(button(
-                        p,
-                        "cancel-host-update",
-                        "Cancel scheduled update",
-                        false,
-                        !self.busy,
-                        cx.listener(|s, _, _, cx| s.update(Command::Cancel, cx)),
-                    ));
-                }
-                list = list.child(controls);
+            list = list
+                .child(super::layout::section(p, "Updates"))
+                .child(kit::small(
+                    p,
+                    format!("OX {} · {}", status.installed, status.message),
+                ));
+            if self.is_settings_host() {
+                list = list.child(overview::setting(
+                    p,
+                    "open-host-updates",
+                    "How this host updates",
+                    "Updates & about",
+                    true,
+                    cx.listener(|_, _, _, cx| cx.emit(OpenSetting(SearchField::Updates))),
+                ));
+            } else if status.managed {
+                list = list.child(update_controls(
+                    p,
+                    status,
+                    status.mode,
+                    !self.busy,
+                    Self::update,
+                    cx,
+                ));
             }
+        }
+        if let Some(host) = self.selected.clone() {
+            let revoke = host.clone();
+            let forget = host;
+            list = list
+                .child(super::layout::section(p, "Remove this pairing"))
+                .child(
+                    row()
+                        .flex_wrap()
+                        .gap(px(kit::SPACE_S))
+                        .child(kit::danger_button(
+                            p,
+                            "revoke-desktop",
+                            "Revoke this desktop",
+                            !self.busy,
+                            cx.listener(move |s, _, _, cx| {
+                                s.remove(revoke.clone(), true, cx);
+                            }),
+                        ))
+                        .child(kit::danger_button(
+                            p,
+                            "forget-host",
+                            "Forget on this desktop",
+                            !self.busy,
+                            cx.listener(move |s, _, _, cx| s.remove(forget.clone(), false, cx)),
+                        )),
+                );
         }
         let detail = list;
         let mut page = col().min_w_0().gap(px(kit::SPACE_M)).child(header);
@@ -1309,9 +1518,9 @@ impl Render for Hosts {
             p,
             "pair-mode",
             format!(
-                "Mode policy · {}",
+                "Starting mode · {}",
                 self.pair_policy
-                    .map_or("Use host setting", HostPolicy::label)
+                    .map_or("Use host setting", HostPolicy::choice_label)
             ),
             !self.busy,
             cx.listener(|s, _, _, cx| {
@@ -1329,7 +1538,7 @@ impl Render for Hosts {
                 modes = modes.child(crate::kit::choice_button(
                     p,
                     ("new-host-mode", index),
-                    choice.map_or("Use host setting", HostPolicy::label),
+                    choice.map_or("Use host setting", HostPolicy::choice_label),
                     choice == self.pair_policy,
                     !self.busy,
                     cx.listener(move |s, _, _, cx| {
@@ -1347,8 +1556,10 @@ impl Render for Hosts {
                 p, "add-host", "Pair host", self.review.is_none(), !self.busy,
                 cx.listener(|s, _, w, cx| s.add(w, cx)),
             )).child(kit::toolbar_button(p, "cancel-pair-host", "Cancel", !self.busy,
-                cx.listener(|s, _, _, cx| {
+                cx.listener(|s, _, w, cx| {
                     s.pairing = false;
+                    // Cancelled, so there is no form left to come back to.
+                    s.address.update(cx, |field, cx| field.set_value("", w, cx));
                     cx.notify();
                 }))));
         page.child(list).child(detail)

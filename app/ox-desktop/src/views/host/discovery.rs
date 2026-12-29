@@ -1546,6 +1546,7 @@ impl Host {
         // Counts for the filter menu, over the deduplicated rows the text
         // query leaves, before the `is:` status filter narrows the list.
         let mut count_keys: HashMap<Key, (Option<&'static str>, bool, bool)> = HashMap::new();
+        let removed_count;
         let defined = self.discovery.defined.as_ref();
         {
             // Pre-index panes, archived IDs, and defined project names once per pass
@@ -1580,6 +1581,7 @@ impl Host {
             let track_pinned = !self.discovery.pinned_cache.is_empty();
             let mut seen_non_pinned: HashSet<(&Path, Runtime, &str)> = HashSet::new();
             let mut defined_names: HashMap<&Path, &str> = HashMap::new();
+            let mut removed_keys: HashSet<(&Path, Runtime, &str)> = HashSet::new();
 
             for loc in locations {
                 let Some((r, project, scope)) = self.located(loc, cx) else {
@@ -1608,9 +1610,7 @@ impl Host {
                 let meta_key =
                     ThreadMetaKey::new(project.to_path_buf(), scope.runtime, r.id.clone());
                 let meta = self.sidebar.thread(&meta_key);
-                if meta.is_some_and(|m| m.hidden) {
-                    continue;
-                }
+                let hidden = meta.is_some_and(|m| m.hidden);
                 if matches!(loc, Location::PinnedCache(_)) {
                     if seen_non_pinned.contains(&(project, scope.runtime, r.id.as_str())) {
                         continue;
@@ -1626,6 +1626,13 @@ impl Host {
                     .unwrap_or_default();
                 let (row_route, state) =
                     self.project_row_state_for_panes(project, r, scope, matching_panes, models);
+                if hidden {
+                    removed_keys.insert((project, scope.runtime, r.id.as_str()));
+                }
+                // A removed thread that asks for something is listed again until it is answered.
+                if !candidate(hidden, state == Some("Needs you"), status_filter) {
+                    continue;
+                }
                 let mut owner_route = row_route.clone();
                 if let Location::Saved(index) = loc
                     && let Some(verified) = &self.discovery.rows[index].available_route
@@ -1655,7 +1662,7 @@ impl Host {
                 let result = self.result_at(loc, r, cx);
                 let running = matches!(state, Some("Running")) || result.is_some();
                 let needs = matches!(state, Some("Needs you"));
-                if text_match {
+                if text_match && listed(hidden, needs) {
                     count_keys
                         .entry((
                             project.to_owned(),
@@ -1677,6 +1684,7 @@ impl Host {
                         StatusFilter::Waiting => needs,
                         StatusFilter::Finished => !matches!(state, Some("Running" | "Needs you")),
                         StatusFilter::Pinned => meta.and_then(|m| m.pinned_at).is_some(),
+                        StatusFilter::Removed => hidden,
                     },
                 };
                 let matched = text_match && status_match;
@@ -1724,6 +1732,7 @@ impl Host {
                     }
                 }
             }
+            removed_count = removed_keys.len();
         }
         let mut all_ordered: Vec<_> = entries.keys().collect();
         all_ordered.sort_unstable_by(|a, b| {
@@ -1921,6 +1930,7 @@ impl Host {
                     .is_some_and(|meta| meta.pinned_at.is_some())
             })
             .count();
+        counts.removed = removed_count;
         self.discovery.filter_counts = counts;
         // A receiving catalog row replaces the dispatch roster entry only when
         // its actual local edge already points to this lead.
@@ -1955,7 +1965,7 @@ impl Host {
                         Some(StatusFilter::Running) => running,
                         Some(StatusFilter::Waiting) => waiting,
                         Some(StatusFilter::Finished) => !running && !waiting,
-                        Some(StatusFilter::Pinned) => false,
+                        Some(StatusFilter::Pinned | StatusFilter::Removed) => false,
                         None => true,
                     };
                     status_match
@@ -3198,6 +3208,8 @@ pub(super) enum StatusFilter {
     Waiting,
     Finished,
     Pinned,
+    /// Threads taken off the list with "Remove from list".
+    Removed,
 }
 
 /// Live counts behind the sidebar's arcade filter chips.
@@ -3207,6 +3219,7 @@ pub(super) struct FilterCounts {
     pub live: usize,
     pub needs: usize,
     pub pinned: usize,
+    pub removed: usize,
 }
 
 impl Host {
@@ -3260,8 +3273,20 @@ impl Host {
                 Some(StatusFilter::Pinned),
             ),
         ];
+        let removed = (
+            "Removed",
+            "is:removed",
+            counts.removed,
+            Some(StatusFilter::Removed),
+        );
+        let offered = choices.into_iter().chain(
+            // Listed once something was removed, so it can be put back.
+            (counts.removed > 0 || status == Some(StatusFilter::Removed)).then_some(removed),
+        );
         let label = if status == Some(StatusFilter::Finished) {
             "Finished"
+        } else if status == Some(StatusFilter::Removed) {
+            "Removed"
         } else {
             choices
                 .iter()
@@ -3273,7 +3298,7 @@ impl Host {
         };
         crate::kit::toolbar_button(p, "thread-filter", label, true, |_, _, _| {}).dropdown_menu(
             move |mut menu, _, _| {
-                for (label, token, count, choice) in choices {
+                for (label, token, count, choice) in offered.clone() {
                     let filter = filter.clone();
                     menu = menu.item(
                         crate::kit::menu_item(format!("{label} · {count}"))
@@ -3294,6 +3319,18 @@ impl Host {
     }
 }
 
+/// Whether a thread appears in the list. A removed one does while it waits for an answer.
+fn listed(hidden: bool, waiting: bool) -> bool {
+    !hidden || waiting
+}
+
+/// Whether a thread takes part in building the tree. `is:removed` keeps every one, as the
+/// other filters do, so a removed worker still finds a lead that was not removed. The
+/// filter itself then decides which of them match.
+fn candidate(hidden: bool, waiting: bool, filter: Option<StatusFilter>) -> bool {
+    filter == Some(StatusFilter::Removed) || listed(hidden, waiting)
+}
+
 /// Split a leading or trailing `is:` token from the catalog search text.
 pub(super) fn split_status_filter(query: &str) -> (Option<StatusFilter>, String) {
     let mut filter = None;
@@ -3305,6 +3342,7 @@ pub(super) fn split_status_filter(query: &str) -> (Option<StatusFilter>, String)
                 "is:waiting" | "is:approval" => Some(StatusFilter::Waiting),
                 "is:finished" | "is:done" => Some(StatusFilter::Finished),
                 "is:pinned" => Some(StatusFilter::Pinned),
+                "is:removed" => Some(StatusFilter::Removed),
                 _ => None,
             };
             filter = filter.or(found);
@@ -3330,7 +3368,51 @@ pub(super) fn matches_all_words<'a>(
 
 #[cfg(test)]
 mod status_filter_tests {
-    use super::{StatusFilter, matches_all_words, split_status_filter};
+    use super::{StatusFilter, candidate, listed, matches_all_words, split_status_filter};
+
+    #[test]
+    fn a_removed_thread_has_a_filter_and_shows_while_it_waits() {
+        assert_eq!(
+            split_status_filter("is:removed notes"),
+            (Some(StatusFilter::Removed), "notes".into())
+        );
+        assert!(listed(false, false) && listed(false, true));
+        assert!(listed(true, true));
+        assert!(!listed(true, false));
+        assert!(!candidate(true, false, None));
+    }
+
+    #[test]
+    fn a_removed_worker_stays_under_a_lead_that_was_not_removed() {
+        // (key, parent, removed): a lead, its removed worker, and an unrelated thread.
+        let threads = [
+            ("lead", None, false),
+            ("worker", Some("lead"), true),
+            ("other", None, false),
+        ];
+        let filter = Some(StatusFilter::Removed);
+        let forest: Vec<_> = threads
+            .iter()
+            .filter(|(_, _, removed)| candidate(*removed, false, filter))
+            .map(|&(key, parent, removed)| (key, parent, parent.is_some(), removed))
+            .collect();
+        let rows = crate::session_forest::project(&forest);
+        let shown: Vec<_> = rows
+            .iter()
+            .map(|row| {
+                (
+                    forest[row.index].0,
+                    row.parent.map(|p| forest[p].0),
+                    row.detached,
+                )
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [("lead", None, false), ("worker", Some("lead"), false)]
+        );
+    }
+
     #[test]
     fn status_tokens_leave_the_text_query() {
         assert_eq!(

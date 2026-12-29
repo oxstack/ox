@@ -69,3 +69,15 @@ pub(super) fn search_target(
         })
         .child(field)
 }
+
+impl super::Preferences {
+    /// A setting the rail's filter can find: marked and scrolled to when it was.
+    pub(super) fn target(
+        &self,
+        p: Palette,
+        field: super::rail::SearchField,
+        control: Div,
+    ) -> impl IntoElement + use<> {
+        search_target(p, self.anchor_for(field), control)
+    }
+}
