@@ -154,7 +154,11 @@ class Fixture(BaseHTTPRequestHandler):
                 ],
             }
             naming = b"Name a conversation using its first user message" in body
-            if naming:
+            if json.loads(body).get("input", [])[-1:] == [{"type": "compaction_trigger"}]:
+                # Codex 0.180 compacts a thread before some model changes and
+                # accepts nothing but one compaction item in reply.
+                item = {"id": "cmp_fixture", "type": "compaction", "encrypted_content": "fixture"}
+            elif naming:
                 assert not json.loads(body).get("tools")
                 item["content"][0]["text"] = "Fixture conversation"
             elif self.server.mode == "host-cut":
