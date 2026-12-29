@@ -1,6 +1,8 @@
 //! Shared keyboard-accessible controls for the workspace and preferences.
+pub(crate) mod file_drop;
 #[path = "../../../common/home_scene.rs"]
 pub(crate) mod home_scene;
+pub(crate) mod selectable;
 use crate::appearance::{AccentColor, Palette, Step, mix};
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -44,8 +46,8 @@ pub const SPACE_M: f32 = 12.;
 pub const SPACE_L: f32 = 16.;
 
 /// The two text buttons: `primary` (accent fill, 32 px, a 2 px `accent_dim`
-/// key-cap bevel, at most one per screen) or quiet (a calm raised surface,
-/// 28 px, no border).
+/// key-cap bevel, at most one per screen) or quiet (a calm raised surface
+/// with a 1 px line, 28 px).
 pub fn button(
     palette: Palette,
     id: impl Into<ElementId>,
@@ -75,10 +77,22 @@ pub fn button(
         button
             .border_b(px(KEYCAP_BEVEL))
             .border_color(rgb(palette.accent_dim))
+    } else if enabled {
+        // The line keeps the button visible on a card that shares its fill.
+        button.border_1().border_color(rgb(palette.line))
     } else {
         button
     };
     crate::platform::layout_probe::mark(button, &id, &label, enabled)
+}
+
+/// Text on a disabled ghost control. The muted ink of an enabled one would look pressable.
+fn ghost_ink(p: Palette, enabled: bool) -> u32 {
+    if enabled {
+        p.muted
+    } else {
+        mix(p.nav, p.muted, 55)
+    }
 }
 
 /// How a choice toggle paints. Selected wears the raised fill and accent
@@ -100,7 +114,7 @@ pub fn choice_style(palette: Palette, selected: bool) -> ChoiceStyle {
     } else {
         ChoiceStyle {
             background: None,
-            border: None,
+            border: Some(palette.line),
             foreground: palette.muted,
         }
     }
@@ -173,7 +187,7 @@ pub fn toolbar_button(
         .h(px(ICON_SIZE))
         .px(px(SPACE_S))
         .rounded(px(CONTROL_RADIUS))
-        .text_color(rgb(p.muted))
+        .text_color(rgb(ghost_ink(p, enabled)))
         .disabled(!enabled)
         .tab_stop(enabled)
         .on_click(click);
@@ -256,6 +270,22 @@ pub fn micro_label(p: Palette, text: impl Into<SharedString>) -> gpui::Div {
         .child(text.into())
 }
 
+/// The keys of a shortcut, drawn as a key.
+pub fn keycap(p: Palette, keys: impl Into<SharedString>) -> gpui::Div {
+    gpui::div()
+        .flex_shrink_0()
+        .px(px(6.))
+        .py(px(1.))
+        .rounded(px(4.))
+        .border_1()
+        .border_color(rgb(p.line_strong))
+        .bg(rgb(p.nav))
+        .font_family(crate::appearance::LABEL_FONT)
+        .text_size(p.text(Step::Label))
+        .text_color(rgb(p.muted))
+        .child(keys.into())
+}
+
 /// A text input on the control grid that grows with the native editor at large text sizes.
 pub fn input(editor: &gpui::Entity<gpui_component::input::InputState>) -> gpui::Div {
     gpui::div()
@@ -284,6 +314,23 @@ pub fn menu_item(label: impl Into<SharedString>) -> PopupMenuItem {
             true,
         )
     })
+}
+
+/// A sentence inside a menu. Plain menu labels stay on one line and run past the menu's
+/// edge, so anything longer than a few words goes here and wraps.
+pub fn menu_note(text: impl Into<SharedString>) -> PopupMenuItem {
+    let text: SharedString = text.into();
+    PopupMenuItem::element(move |_, cx| {
+        let p = Palette::get(cx);
+        gpui::div()
+            .max_w(px(320.))
+            .py(px(SPACE_XS))
+            .whitespace_normal()
+            .text_size(p.text(Step::Meta))
+            .text_color(rgb(p.muted))
+            .child(text.clone())
+    })
+    .disabled(true)
 }
 
 pub fn row() -> gpui::Div {
@@ -558,7 +605,7 @@ fn icon_base(
         .size(px(ICON_SIZE))
         .p_0()
         .rounded(px(CONTROL_RADIUS))
-        .text_color(rgb(p.muted))
+        .text_color(rgb(ghost_ink(p, enabled)))
         .accessibility_label(label.clone())
         .tooltip(label)
         .disabled(!enabled)
@@ -1020,7 +1067,7 @@ mod test {
 
         let idle = choice_style(p, false);
         assert_eq!(idle.background, None);
-        assert_eq!(idle.border, None);
+        assert_eq!(idle.border, Some(p.line));
         assert_eq!(idle.foreground, p.muted);
 
         let selected = choice_style(p, true);

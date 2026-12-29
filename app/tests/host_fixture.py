@@ -74,7 +74,9 @@ def session_host(binary, root, env, log=subprocess.DEVNULL):
                 raise RuntimeError("Session host failed to shut down on SIGTERM")
             # Never hide the test's own failure behind this one.
             if (survivors := wait_gone(children)) and sys.exc_info()[0] is None:
-                raise RuntimeError(f"Stock processes outlived the session host: {sorted(survivors)}")
+                names = subprocess.run(["ps", "-p", ",".join(map(str, survivors)), "-o", "pid=,ppid=,etime=,stat=,command="],
+                                       capture_output=True, text=True).stdout
+                raise RuntimeError(f"Stock processes outlived the session host: {sorted(survivors)}\n{names}")
 
 
 if __name__ == "__main__" and "__file__" in globals():

@@ -30,7 +30,7 @@ pub(crate) fn key(event: &KeyDownEvent, option_as_alt: bool, control: bool, alt:
     );
     if cfg!(any(target_os = "ios", target_os = "android"))
         && event.prefer_character_input
-        && key.text.is_some()
+        && key.text.as_deref().is_some_and(arrives_as_text)
         && !key.control
         && !key.alt
     {
@@ -38,6 +38,13 @@ pub(crate) fn key(event: &KeyDownEvent, option_as_alt: bool, control: bool, alt:
     } else {
         Input::Key(key)
     }
+}
+
+/// Whether the platform's text input delivers a key's text after the key. It
+/// leaves out control characters, so Android's Enter and Tab, which carry one,
+/// have to be sent as keys.
+fn arrives_as_text(text: &str) -> bool {
+    !text.is_empty() && !text.chars().any(char::is_control)
 }
 
 fn terminal_key(
@@ -100,6 +107,16 @@ mod tests {
             assert_eq!(meta.text, None);
             assert!(meta.alt);
             assert!(terminal_key(&stroke, false, false, false, false, false).alt);
+        }
+    }
+
+    #[test]
+    fn enter_and_tab_do_not_wait_for_text_input() {
+        for text in ["a", "7", "å", " "] {
+            assert!(arrives_as_text(text), "{text:?}");
+        }
+        for text in ["\n", "\r", "\t", ""] {
+            assert!(!arrives_as_text(text), "{text:?}");
         }
     }
 

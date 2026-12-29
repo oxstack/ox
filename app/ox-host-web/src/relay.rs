@@ -224,7 +224,7 @@ impl Status {
             Choice::Ox => match admitted {
                 Some(admitted) => format!("{admitted}{fallback}"),
                 None => {
-                    "Not admitted yet — open OX on your iPhone. Using public relays until then."
+                    "Using public relays. OX on an iPhone, or a linked host that is already admitted, can add this computer to the OX relay."
                         .to_owned()
                 }
             },

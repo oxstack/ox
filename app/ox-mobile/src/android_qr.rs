@@ -64,10 +64,10 @@ fn run() -> Event {
         Ok(Some((3, _))) => Event::Unavailable,
         Ok(Some((_, Some(message)))) if !message.is_empty() => Event::Failed(message),
         Ok(Some(_)) | Ok(None) => Event::Failed(
-            "The pairing camera cannot open right now. Paste the pairing link instead.".into(),
+            "The pairing camera cannot open right now. Paste the invitation link instead.".into(),
         ),
         Err(_) => Event::Failed(
-            "The pairing camera cannot open right now. Paste the pairing link instead.".into(),
+            "The pairing camera cannot open right now. Paste the invitation link instead.".into(),
         ),
     }
 }

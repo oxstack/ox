@@ -29,8 +29,9 @@ sends that kind's fixed alert to the device; without `kind` it is “OX needs
 your approval”. An approval or a question carries the reference as data so a
 tap can look the request up; the other kinds only open the app. The hint is
 data on all of them. Any other field is refused, so no caller text
-reaches a lock screen. `expiresAt` is Unix milliseconds, at most ten minutes
-ahead.
+reaches a lock screen. Every alert plays the default sound. `expiresAt` is
+Unix milliseconds, at most ten minutes ahead. The host sends nine, so a clock
+that runs fast is not refused.
 
 `approvalActions: true` is accepted only for an approval (with `kind` omitted
 or `"approval"`) whose `eventRef` is a canonical 43-character approval

@@ -72,6 +72,14 @@ fn load_terminal_fonts(cx: &mut App) {
     });
 }
 
+/// The installed monospace family for code, commands and pixel labels. Loads
+/// the terminal faces once, so both surfaces share one choice.
+#[cfg(any(target_os = "ios", target_os = "android"))]
+pub(crate) fn mono_family(cx: &mut App) -> &'static str {
+    load_terminal_fonts(cx);
+    cx.global::<TerminalFonts>().mobile_family
+}
+
 pub(crate) fn cell_advance(window: &gpui::Window, font: &Font, font_size: Pixels) -> Pixels {
     // Use the same cached native shaper and logical size that paint the glyphs.
     // In particular CoreText's shaped positions are already in points on Retina.
@@ -246,7 +254,6 @@ impl Row {
 
 /// The run of non-blank cells around `position`. A soft-wrapped word continues
 /// on the next row, which is common for paths and URLs at phone widths.
-#[cfg(any(target_os = "ios", target_os = "android", test))]
 fn word_at(rows: &[Rc<Row>], position: Position) -> Selection {
     let blank = |row: &Row, cell: &Cell| row.text[cell.bytes.clone()].trim().is_empty();
     // A wrap spacer has no text and stands between the halves of a wrapped word.
@@ -296,6 +303,29 @@ fn word_at(rows: &[Rc<Row>], position: Position) -> Selection {
         Position {
             row: end.0,
             column: rows[end.0].cells[end.1].columns.end - 1,
+        },
+    )
+}
+
+/// Every cell of the line at `position`, over its soft wraps.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+fn line_at(rows: &[Rc<Row>], position: Position) -> Selection {
+    let mut first = position.row;
+    while first > 0 && rows[first - 1].wrapped {
+        first -= 1;
+    }
+    let mut last = position.row;
+    while rows[last].wrapped && last + 1 < rows.len() {
+        last += 1;
+    }
+    Selection(
+        Position {
+            row: first,
+            column: 0,
+        },
+        Position {
+            row: last,
+            column: rows[last].col_count.saturating_sub(1),
         },
     )
 }
@@ -418,8 +448,7 @@ impl Display {
 
     #[cfg(any(target_os = "ios", target_os = "android"))]
     pub(crate) fn mobile_font(&self, cx: &mut App) -> Font {
-        load_terminal_fonts(cx);
-        let default = cx.global::<TerminalFonts>().mobile_family;
+        let default = mono_family(cx);
         let mut font = self.font(default);
         if font.family.eq_ignore_ascii_case("monospace") {
             font.family = default.into();
@@ -1500,6 +1529,7 @@ fn register_selection(
         let motion = pointer.clone();
         let up = pointer;
         let start = gesture.clone();
+        let text = rows.to_vec();
         let repaint = notify.clone();
         let down_hitbox = hitbox.clone();
         let motion_hitbox = hitbox.clone();
@@ -1530,9 +1560,16 @@ fn register_selection(
                 return;
             }
             let mut gesture = start.borrow_mut();
-            gesture.anchor = Some(Selection(target, target));
-            gesture.selection = None;
-            gesture.suppress_link = false;
+            // A double click takes the word and a triple click the line. A drag from
+            // either extends it.
+            let unit = match event.click_count {
+                2 => Some(word_at(&text, target)),
+                3 => Some(line_at(&text, target)),
+                _ => None,
+            };
+            gesture.anchor = Some(unit.unwrap_or(Selection(target, target)));
+            gesture.selection = unit;
+            gesture.suppress_link = unit.is_some();
             repaint(cx);
         });
         let drag = gesture.clone();
@@ -1558,10 +1595,14 @@ fn register_selection(
                 return;
             }
             let mut gesture = drag.borrow_mut();
-            if let Some(Selection(anchor, _)) = gesture.anchor {
+            if let Some(Selection(first, last)) = gesture.anchor {
                 let target = position(event.position);
-                if target != anchor || gesture.selection.is_some() {
-                    gesture.selection = Some(Selection(anchor, target));
+                if target != first || gesture.selection.is_some() {
+                    gesture.selection = Some(if target < first {
+                        Selection(target, last)
+                    } else {
+                        Selection(first, last.max(target))
+                    });
                     gesture.suppress_link = true;
                     notify(cx);
                 }
@@ -1903,5 +1944,25 @@ mod tests {
             )),
             "A \n\nB C"
         );
+    }
+
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[test]
+    fn double_and_triple_clicks_take_the_word_and_the_wrapped_line() {
+        let grid: Grid = serde_json::from_str(
+            r#"{"size":[3,4],"cursor":null,"rows":[
+                {"w":true,"cells":[{"t":"$"},{},{"t":"/"},{"t":"a"}]},
+                {"cells":[{"t":"b"},{},{"t":"c"},{}]},
+                {"cells":[{"t":"d"},{},{},{}]}
+            ]}"#,
+        )
+        .unwrap();
+        let rows = prepare(&grid).rows;
+        let at = |row, column| Position { row, column };
+        let text = |selection| grid.selected_text(selection);
+        assert_eq!(text(word_at(&rows, at(0, 3))), "/ab");
+        assert_eq!(text(word_at(&rows, at(1, 2))), "c");
+        assert_eq!(text(line_at(&rows, at(1, 0))), "$ /ab c");
+        assert_eq!(text(line_at(&rows, at(2, 3))), "d");
     }
 }

@@ -571,6 +571,16 @@ pub fn perform_action(cx: &mut App) {
     }
 }
 
+/// Look for a release now, unless one is already found or being installed.
+pub fn check_now(cx: &mut App) {
+    if matches!(
+        cx.try_global::<Updates>().map(|u| &u.state),
+        Some(State::Idle | State::Current | State::Failed(_))
+    ) {
+        check(true, cx);
+    }
+}
+
 pub fn about(cx: &App) -> String {
     match &cx.global::<Updates>().state {
         State::Idle => String::new(),

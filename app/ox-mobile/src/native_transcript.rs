@@ -1,6 +1,8 @@
 //! A bounded reader for message text already loaded in the selected transcript.
 
 use ox_desk_core::{
+    handoff,
+    origin::Origin,
     session_message::{self, Message},
     transcript::{Row, Transcript, item::Item},
 };
@@ -22,7 +24,13 @@ pub(crate) fn has_draft_input(text: &str, attachments: usize) -> bool {
     !text.trim().is_empty() || attachments != 0
 }
 
-pub(crate) fn snapshot(transcript: &Transcript, sent: Vec<Message>) -> Snapshot {
+/// `origin` tells a continued thread apart, whose first message carries the
+/// earlier conversation. The reader folds that part as the screen does.
+pub(crate) fn snapshot(
+    transcript: &Transcript,
+    sent: Vec<Message>,
+    origin: Option<&Origin>,
+) -> Snapshot {
     let first = transcript.len().saturating_sub(MAX_SCANNED_ROWS);
     let mut limited = first > 0 || transcript.has_older();
     let mut messages = Vec::new();
@@ -38,10 +46,17 @@ pub(crate) fn snapshot(transcript: &Transcript, sent: Vec<Message>) -> Snapshot 
                 let mut parts = content.iter().filter_map(|part| part.text.as_deref());
                 match parts.next().and_then(session_message::received) {
                     Some(message) => excerpt(&message.from_label(), [message.text.as_str()]),
-                    None => excerpt(
-                        "You",
-                        content.iter().filter_map(|part| part.text.as_deref()),
-                    ),
+                    None => {
+                        let text = content
+                            .iter()
+                            .filter_map(|part| part.text.as_deref())
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        match handoff::fold(origin, transcript, key, &text) {
+                            Some((_, request)) => excerpt("You", [request]),
+                            None => excerpt("You", [text.as_str()]),
+                        }
+                    }
                 }
             }
             Item::AgentMessage { text, is_update } => excerpt(
@@ -467,6 +482,14 @@ mod tests {
     }
 
     fn snapshot_with_outgoing(items: Vec<TimelineItem>, sent: Vec<Message>) -> Snapshot {
+        snapshot_continued(items, sent, None)
+    }
+
+    fn snapshot_continued(
+        items: Vec<TimelineItem>,
+        sent: Vec<Message>,
+        origin: Option<&Origin>,
+    ) -> Snapshot {
         let scope = Scope {
             project: "/fixture".into(),
             route: Route::CODEX_SUBSCRIPTION,
@@ -503,7 +526,7 @@ mod tests {
                 synced: Default::default(),
             }],
         })));
-        snapshot(store.transcript("open-thread").unwrap(), sent)
+        snapshot(store.transcript("open-thread").unwrap(), sent, origin)
     }
 
     fn item(id: &str, role: &str, text: &str, detail: Value) -> TimelineItem {
@@ -543,6 +566,35 @@ mod tests {
             ["You\nFirst\nSecond", "Agent\nLatest answer"]
         );
         assert!(!shown.limited);
+    }
+
+    #[test]
+    fn a_continued_thread_reads_the_request_without_the_carried_history() {
+        let scope = json!({"project": "/fixture", "route": Route::CODEX_SUBSCRIPTION});
+        let origin: Origin = serde_json::from_value(json!({
+            "relation": "handoff",
+            "parent": {"project": "/fixture", "scope": null, "session": "s", "runtime": "claude"},
+            "launch": "operator:x", "by_operator": true, "runtime": "codex",
+            "route": Route::CODEX_SUBSCRIPTION, "mode": "session", "job_id": 0,
+            "requested": "read", "ceiling": "read", "source": null,
+            "handoff": {
+                "scope": scope, "session": "s", "native": null, "title": "Earlier",
+                "runtime": "claude", "route": Route::CODEX_SUBSCRIPTION,
+                "source_access": null, "source_level": null, "decision": "inherited",
+                "selection": {
+                    "total": 1, "carried": 1, "omitted": 0, "items": [], "cut": [],
+                    "ranges": [], "window": 0, "window_known": false
+                }
+            }
+        }))
+        .unwrap();
+        let first = "<ox-handoff>\ncarried history\n</ox-handoff>\n\nFinish the job";
+        let content = json!({"UserMessage": {"content": [{"text": first}]}});
+        let items = || vec![item("first", "user", first, content.clone())];
+        let shown = snapshot_continued(items(), vec![], Some(&origin));
+        assert_eq!(shown.messages, ["You\nFinish the job"]);
+        // Without the host's handoff record the text is the person's own.
+        assert_eq!(snapshot_from(items()).messages, [format!("You\n{first}")]);
     }
 
     #[test]

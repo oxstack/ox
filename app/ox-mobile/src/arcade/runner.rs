@@ -9,14 +9,17 @@
 //!
 //! Tapping the sprite opens the Pocket Cabinet on the game that matches the act on screen.
 
-use super::{Palette, flame, ox, scene};
+use super::{Palette, TOUCH_TARGET, flame, ox, scene};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, Bounds, Context, EventEmitter, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Task, Window, canvas,
-    div, fill, point, px, rgb, size,
+    ParentElement as _, Render, Role, StatefulInteractiveElement as _, Styled as _, Task, Window,
+    canvas, div, fill, point, px, rgb, size,
 };
-use ox_desk_core::pocket_arcade::CartridgeGame;
+use ox_desk_core::{
+    activity::{HEART, Pet},
+    pocket_arcade::CartridgeGame,
+};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -33,10 +36,26 @@ pub(crate) fn seed(thread: &str, turn: &str) -> u64 {
 
 /// Paint one frame of the stage on the 20x11 pixel grid: a few quads, no allocation.
 fn cabinet(p: Palette, stage: Stage) -> impl IntoElement {
+    grid(p, move |pen| {
+        stage.draw(&mut |x, y, w, h, ink| pen(x, y, w, h, ink))
+    })
+}
+
+/// The 1UP badge for a new best score, on the activity grid.
+pub(crate) fn one_up(p: Palette, frame: u8) -> impl IntoElement {
+    grid(p, move |pen| {
+        ox_desk_core::activity::draw_one_up(frame, &mut |x, y, w, h, ink| pen(x, y, w, h, ink))
+    })
+}
+
+fn grid(
+    p: Palette,
+    draw: impl FnOnce(&mut dyn FnMut(i32, i32, i32, i32, Ink)) + 'static,
+) -> impl IntoElement {
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
-            stage.draw(&mut |x: i32, y: i32, w: i32, h: i32, ink: Ink| {
+            draw(&mut |x: i32, y: i32, w: i32, h: i32, ink: Ink| {
                 let color = match ink {
                     Ink::Fg => p.fg,
                     Ink::Accent => p.accent,
@@ -190,12 +209,27 @@ impl Render for Runner {
         }
         div()
             .id(("ox-arcade-sprite", self.id))
-            .when(self.lobby, |ox| {
-                ox.w(px(72.))
-                    .h(px(48.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
+            .role(Role::Button)
+            .aria_label(if self.lobby {
+                "Play Ox Jump"
+            } else {
+                "Play Pocket Arcade"
+            })
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(super::CONTROL_RADIUS))
+            .active(move |style| style.bg(rgb(p.raised)))
+            .map(|touch| {
+                if self.lobby {
+                    touch.w(px(72.)).h(px(48.))
+                } else {
+                    // A full touch target around a 22pt sprite, without making its row taller.
+                    touch
+                        .w(px(TOUCH_TARGET))
+                        .h(px(TOUCH_TARGET))
+                        .my(px((scene::GRID.1 as f32 * 2. - TOUCH_TARGET) / 2.))
+                }
             })
             .child(sprite)
             .on_click(cx.listener(move |runner, _, _, cx| {
@@ -205,4 +239,84 @@ impl Render for Runner {
             }))
             .into_any_element()
     }
+}
+
+/// The ox on an empty list. Petting it earns eight frames of trotting, and every tenth pet a
+/// heart. It schedules a frame only while it trots.
+#[derive(Default)]
+pub(crate) struct PetOx {
+    pet: Pet,
+    /// Frames left of the trot.
+    left: u8,
+    tick: Option<Task<()>>,
+}
+
+impl PetOx {
+    const TROT: u8 = 8;
+}
+
+impl Render for PetOx {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = Palette::get(cx);
+        if !p.motion || !window.is_window_active() {
+            self.left = 0;
+            self.tick = None;
+        } else if self.left > 0 && self.tick.is_none() {
+            self.tick = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(125))
+                    .await;
+                let _ = this.update(cx, |ox, cx| {
+                    ox.tick = None;
+                    ox.left = ox.left.saturating_sub(1);
+                    cx.notify();
+                });
+            }));
+        }
+        let frame = (Self::TROT - self.left) % Self::TROT;
+        div()
+            .id("pet-ox")
+            .role(Role::Button)
+            .aria_label("Pet the ox")
+            .relative()
+            .w(px(64.))
+            .h(px(TOUCH_TARGET))
+            .my(px((scene::GRID.1 as f32 * 2. - TOUCH_TARGET) / 2.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(ox(p, frame, 2.))
+            .when(self.pet.heart(), |ox| {
+                ox.child(div().absolute().top_0().right_0().child(heart(p)))
+            })
+            .on_click(cx.listener(|ox, _, _, cx| {
+                ox.pet.pet();
+                super::haptics::trigger(if ox.pet.heart() {
+                    super::haptics::Haptic::Success
+                } else {
+                    super::haptics::Haptic::Light
+                });
+                if ox.left == 0 {
+                    ox.left = PetOx::TROT;
+                }
+                cx.notify();
+            }))
+    }
+}
+
+fn heart(p: Palette) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            for (x, y, w, h) in HEART {
+                let at = bounds.origin + point(px(x as f32 * 2.), px(y as f32 * 2.));
+                window.paint_quad(fill(
+                    Bounds::new(at, size(px(w as f32 * 2.), px(h as f32 * 2.))),
+                    rgb(p.error),
+                ));
+            }
+        },
+    )
+    .w(px(10.))
+    .h(px(10.))
 }

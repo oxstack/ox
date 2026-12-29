@@ -70,7 +70,46 @@
     cell.accessibilityLabel = content.secondaryText.length
         ? [NSString stringWithFormat:@"%@. %@", content.text, content.secondaryText]
         : content.text;
+    NSString *message = [self messageAtRow:indexPath.row];
+    __weak OXTranscriptReader *reader = self;
+    cell.accessibilityCustomActions = !message ? nil : @[
+        [[UIAccessibilityCustomAction alloc] initWithName:@"Copy message"
+            actionHandler:^BOOL(UIAccessibilityCustomAction *action) {
+                [reader copyMessage:message];
+                return reader != nil;
+            }],
+    ];
     return cell;
+}
+
+// The message a row shows, without its role line. Nil for a note about the list.
+- (NSString *)messageAtRow:(NSInteger)row {
+    NSInteger index = row - (_limited ? 1 : 0);
+    if (index < 0 || index >= (NSInteger)_rows.count) return nil;
+    NSString *message = _rows[index];
+    NSRange separator = [message rangeOfString:@"\n"];
+    return separator.location == NSNotFound ? message : [message substringFromIndex:NSMaxRange(separator)];
+}
+
+- (void)copyMessage:(NSString *)message {
+    UIPasteboard.generalPasteboard.string = message;
+    // The reader shortens a very long message and ends it with an ellipsis.
+    UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification,
+        [message hasSuffix:@"…"] ? @"Copied the shown part of the message" : @"Copied message");
+}
+
+- (UIContextMenuConfiguration *)tableView:(UITableView *)tableView
+    contextMenuConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath
+                                        point:(CGPoint)point {
+    NSString *message = [self messageAtRow:indexPath.row];
+    if (!message) return nil;
+    __weak OXTranscriptReader *reader = self;
+    return [UIContextMenuConfiguration configurationWithIdentifier:nil previewProvider:nil
+        actionProvider:^UIMenu *(NSArray<UIMenuElement *> *suggested) {
+            UIAction *copy = [UIAction actionWithTitle:@"Copy" image:[UIImage systemImageNamed:@"doc.on.doc"]
+                identifier:nil handler:^(UIAction *action) { [reader copyMessage:message]; }];
+            return [UIMenu menuWithTitle:@"" children:@[copy]];
+        }];
 }
 
 - (void)closeReader {
