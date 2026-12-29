@@ -1,4 +1,4 @@
-use super::Preferences;
+use super::{Page, Preferences, rail::Activity};
 use gpui::{Context, prelude::*};
 use ox_desk_core::desktop_behavior::Behavior;
 
@@ -179,12 +179,7 @@ impl Preferences {
         if self.saving {
             return;
         }
-        self.saving = true;
-        self.saved = false;
-        self.error = false;
-        self.message.clear();
-        self.local_error = None;
-        cx.notify();
+        self.begin(Activity::Reading, Page::Behavior, cx);
         let pending = cx.background_spawn(async { locate() });
         cx.spawn(async move |view, cx| {
             let result = pending.await;
@@ -218,7 +213,7 @@ impl Preferences {
                 },
                 cx,
             ),
-            Err(message) => self.report_local_error(message, location, cx),
+            Err(message) => self.report_local_error(Page::Behavior, message, location, cx),
         }
     }
 }

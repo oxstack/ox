@@ -20,7 +20,7 @@ const REQUEST_TIMEOUT_MS = 10_000;
 /** The alert copy is fixed. Its data carries the opaque reference and optional hint. */
 export function buildApnsPayload(approvalRef, pairingHint) {
   return {
-    aps: { alert: { title: NOTIFICATION_TITLE, body: NOTIFICATION_BODY } },
+    aps: { alert: { title: NOTIFICATION_TITLE, body: NOTIFICATION_BODY }, sound: 'default' },
     ox: {
       approval_ref: approvalRef,
       ...(pairingHint === undefined ? {} : { pairing_hint: pairingHint }),

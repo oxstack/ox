@@ -18,6 +18,7 @@ use crate::{
     kit::{DropdownMenu, button, col, row, small},
 };
 use gpui::{prelude::FluentBuilder, *};
+use gpui_component::menu::ContextMenuExt as _;
 use std::{
     collections::VecDeque,
     path::PathBuf,
@@ -52,6 +53,8 @@ pub(crate) struct Panel {
     scroll_remainder: f32,
     size: Option<pty::Size>,
     theme: Option<ox_host_web::terminal_protocol::ClientTheme>,
+    /// Files held over the screen by a drag from another application.
+    held_files: Option<Vec<PathBuf>>,
 }
 
 pub(crate) fn inline(
@@ -204,8 +207,96 @@ fn terminal_shortcut<V: 'static>(
     true
 }
 
+/// Enter in the Find field steps to the next match and Shift+Enter to the previous one.
+/// With the screen focused, Enter belongs to the program.
+fn find_key(
+    display: &display::Display,
+    screen: &FocusHandle,
+    event: &KeyDownEvent,
+    window: &Window,
+) -> Option<DisplayAction> {
+    (display.search_open() && event.keystroke.key == "enter" && !screen.is_focused(window))
+        .then_some(DisplayAction::FindMatch(event.keystroke.modifiers.shift))
+}
+
+/// Dropped files as text for a shell prompt: quoted, separated by spaces, and without a
+/// newline that would run something.
+fn quoted_paths(paths: &[PathBuf]) -> Result<String, String> {
+    let mut text = String::new();
+    for path in paths {
+        let quoted = path
+            .to_str()
+            .filter(|path| !path.chars().any(char::is_control))
+            .and_then(|path| shlex::try_quote(path).ok())
+            .ok_or_else(|| {
+                format!(
+                    "The name of {} cannot be typed at a prompt.",
+                    path.display()
+                )
+            })?;
+        text.push_str(&quoted);
+        text.push(' ');
+    }
+    Ok(text)
+}
+
+/// The words a terminal shows for "Copy command output" without a selected line.
+const COPY_NEEDS_LINE: &str = "Select a line in the output first.";
+const OUTPUT_COPIED: &str = "Command output copied";
+const OUTPUT_UNAVAILABLE: &str = "The command output could not be copied from this selection.";
+
+/// Copy the selection and confirm it on the toolbar button named by `key`.
+fn copy_selection(
+    display: &display::Display,
+    grid: Option<&ox_host_web::terminal_protocol::Grid>,
+    key: &str,
+    cx: &mut App,
+) -> bool {
+    let copied = display.copy(grid, cx);
+    if copied {
+        crate::kit::mark_copied(key, cx);
+    }
+    copied
+}
+
+/// Keep the primary selection in step with the terminal's, as other Linux terminals do.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+fn offer_primary(
+    display: &display::Display,
+    grid: Option<&ox_host_web::terminal_protocol::Grid>,
+    cx: &App,
+) {
+    if let Some(text) = grid.and_then(|grid| display.selected_text(grid)) {
+        cx.write_to_primary(ClipboardItem::new_string(text));
+    }
+}
+
+fn screen_menu(
+    menu: gpui_component::menu::PopupMenu,
+    can_copy: bool,
+    can_paste: bool,
+    handle: impl Fn(DisplayAction, &mut Window, &mut App) + Clone + 'static,
+) -> gpui_component::menu::PopupMenu {
+    [
+        ("Copy", DisplayAction::Copy, can_copy),
+        ("Paste", DisplayAction::Paste, can_paste),
+        ("Find", DisplayAction::Find, true),
+        ("Copy command output", DisplayAction::CopyOutput, true),
+    ]
+    .into_iter()
+    .fold(menu, |menu, (label, action, enabled)| {
+        let handle = handle.clone();
+        menu.item(
+            crate::kit::menu_item(label)
+                .disabled(!enabled)
+                .on_click(move |_, w, cx| handle(action, w, cx)),
+        )
+    })
+}
+
 #[derive(Clone, Copy)]
 enum DisplayAction {
+    Copy,
     Paste,
     Find,
     Font,
@@ -242,7 +333,7 @@ impl DisplayAction {
                 focus.focus(window, cx);
             }
             Self::Zoom(delta) => display.zoom(delta),
-            Self::Paste | Self::FindMatch(_) | Self::Prompt(_) | Self::CopyOutput => {}
+            Self::Copy | Self::Paste | Self::FindMatch(_) | Self::Prompt(_) | Self::CopyOutput => {}
         }
         cx.notify();
     }
@@ -251,10 +342,12 @@ impl DisplayAction {
 fn terminal_toolbar(
     p: Palette,
     display: &display::Display,
+    (copy_key, can_copy): (&str, bool),
     can_paste: bool,
     trailing: Option<AnyElement>,
     handle: impl Fn(DisplayAction, &mut Window, &mut App) + Clone + 'static,
 ) -> impl IntoElement {
+    let copy = handle.clone();
     let paste = handle.clone();
     let handle_font = handle.clone();
     let handle_search = handle.clone();
@@ -270,6 +363,17 @@ fn terminal_toolbar(
             row()
                 .flex_wrap()
                 .gap_1()
+                .child(crate::kit::toolbar_button(
+                    p,
+                    "terminal-copy-selection",
+                    if crate::kit::copied_recently(copy_key) {
+                        "Copied ✓"
+                    } else {
+                        "Copy"
+                    },
+                    can_copy,
+                    move |_, w, cx| copy(DisplayAction::Copy, w, cx),
+                ))
                 .child(crate::kit::toolbar_button(
                     p,
                     "terminal-paste",
@@ -400,6 +504,7 @@ impl Panel {
             scroll_remainder: 0.,
             size: None,
             theme: None,
+            held_files: None,
         }
     }
 
@@ -407,8 +512,23 @@ impl Panel {
         self.terminal.is_some()
     }
 
+    /// Whether the command is over. A review waiting for Run, and one waiting for the host
+    /// to decline the original command, are not.
+    pub(crate) fn is_finished(&self) -> bool {
+        self.prepare.is_none() && !self.awaiting_approval && self.terminal.is_none()
+    }
+
+    /// The screen, which gets the keys a program reads.
+    pub(crate) fn screen_focus(&self) -> &FocusHandle {
+        &self.focus
+    }
+
     pub(crate) fn inline_focus(&self) -> Option<FocusHandle> {
         self.is_running().then(|| self.focus.clone())
+    }
+
+    fn copy_key(&self) -> String {
+        format!("terminal-selection:{:?}", self.focus)
     }
 
     fn probe(&self) -> TerminalProbe<'_> {
@@ -566,6 +686,11 @@ impl Panel {
             self.paste_clipboard(cx);
             return;
         }
+        if matches!(action, DisplayAction::Copy) {
+            self.refresh_viewport();
+            copy_selection(&self.display, self.viewport.grid(), &self.copy_key(), cx);
+            return;
+        }
         if let Some(screen) = &self.screen {
             match action {
                 DisplayAction::FindMatch(backwards) => {
@@ -581,14 +706,23 @@ impl Panel {
                         .jump_prompt(backwards);
                 }
                 DisplayAction::CopyOutput => {
-                    if let Some(position) = self.display.selection_origin()
-                        && let Ok(Some(text)) = screen
+                    let output = self.display.selection_origin().map(|position| {
+                        screen
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .command_output(position.row as u16, position.column as u16)
-                    {
-                        cx.write_to_clipboard(ClipboardItem::new_string(text));
-                    }
+                    });
+                    self.status = Some(
+                        match output {
+                            None => COPY_NEEDS_LINE,
+                            Some(Ok(Some(text))) => {
+                                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                OUTPUT_COPIED
+                            }
+                            Some(_) => OUTPUT_UNAVAILABLE,
+                        }
+                        .into(),
+                    );
                 }
                 _ => {}
             }
@@ -645,8 +779,7 @@ impl Panel {
             return;
         }
         if display::Display::copy_shortcut(event) {
-            self.refresh_viewport();
-            self.display.copy(self.viewport.grid(), cx);
+            self.display_action(DisplayAction::Copy, window, cx);
             cx.stop_propagation();
             return;
         }
@@ -705,9 +838,13 @@ impl Panel {
     }
 
     fn paste_clipboard(&mut self, cx: &mut Context<Self>) {
-        let (Some(_), Some(screen), Some(text)) =
-            (&self.terminal, &self.screen, input::clipboard(cx))
-        else {
+        if let Some(text) = input::clipboard(cx) {
+            self.paste_text(text, cx);
+        }
+    }
+
+    fn paste_text(&mut self, text: String, cx: &mut Context<Self>) {
+        let (Some(_), Some(screen)) = (&self.terminal, &self.screen) else {
             return;
         };
         let behavior = cx.global::<crate::preferences::behavior::Active>().0;
@@ -755,6 +892,24 @@ impl Panel {
             self.status = Some("Terminal input is full. Try again.".into());
         }
         cx.notify();
+    }
+}
+
+impl crate::kit::file_drop::FileDrop for Panel {
+    fn held_files(&mut self) -> &mut Option<Vec<PathBuf>> {
+        &mut self.held_files
+    }
+
+    fn takes_files_at(&self, _: Point<Pixels>) -> bool {
+        self.is_running()
+    }
+
+    fn drop_files(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        match quoted_paths(&paths) {
+            Ok(text) => self.paste(&text, cx),
+            Err(error) => self.status = Some(error),
+        }
+        self.focus.focus(window, cx);
     }
 }
 
@@ -837,9 +992,17 @@ impl Render for Panel {
                 .into_any_element()
             };
             let entity = cx.entity();
+            let can_copy = self
+                .viewport
+                .grid()
+                .is_some_and(|grid| self.display.selected_text(grid).is_some());
+            let can_paste = self.terminal.is_some();
+            let menu_owner = entity.clone();
+            let copy_key = self.copy_key();
             let toolbar = terminal_toolbar(
                 p,
                 &self.display,
+                (&copy_key, can_copy),
                 self.terminal.is_some(),
                 None,
                 move |action, w, cx| {
@@ -851,6 +1014,9 @@ impl Render for Panel {
                 .capture_key_down(cx.listener(|s, event: &KeyDownEvent, w, cx| {
                     if s.display.search_open() && event.keystroke.key == "escape" {
                         terminal_shortcut(&mut s.display, &s.focus, event, w, cx);
+                    } else if let Some(action) = find_key(&s.display, &s.focus, event, w) {
+                        s.display_action(action, w, cx);
+                        cx.stop_propagation();
                     }
                 }))
                 .child(header)
@@ -873,19 +1039,41 @@ impl Render for Panel {
                     },
                 )
                 .child(
-                    col()
-                        .id("terminal-grid")
+                    crate::kit::file_drop::target(col().id("terminal-grid"), cx)
                         .role(Role::Terminal)
                         .aria_label("Terminal screen")
-                        .relative()
                         .track_focus(&self.focus)
                         .p(px(12.))
                         .flex_1()
                         .overflow_hidden()
+                        .when(self.held_files.is_some(), |grid| {
+                            grid.border_1().border_color(rgb(p.accent))
+                        })
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|s, _, w, cx| s.focus.focus(w, cx)),
                         )
+                        .map(|grid| {
+                            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+                            let grid = grid
+                                .capture_any_mouse_up(cx.listener(|s, e: &MouseUpEvent, _, cx| {
+                                    if e.button == MouseButton::Left {
+                                        offer_primary(&s.display, s.viewport.grid(), cx);
+                                    }
+                                }))
+                                .on_mouse_down(
+                                    MouseButton::Middle,
+                                    cx.listener(|s, _, w, cx| {
+                                        s.focus.focus(w, cx);
+                                        if let Some(text) =
+                                            cx.read_from_primary().and_then(|item| item.text())
+                                        {
+                                            s.paste_text(text, cx);
+                                        }
+                                    }),
+                                );
+                            grid
+                        })
                         .on_scroll(cx.listener(move |s, e: &ScrollEvent, _, cx| {
                             if let Some(screen) = &s.screen {
                                 s.scroll_remainder -=
@@ -943,10 +1131,17 @@ impl Render for Panel {
                                 p.motion,
                                 cx,
                             )
-                        })),
+                        }))
+                        .context_menu(move |menu, _, _| {
+                            let entity = menu_owner.clone();
+                            screen_menu(menu, can_copy, can_paste, move |action, w, cx| {
+                                entity.update(cx, |s, cx| s.display_action(action, w, cx));
+                            })
+                        }),
                 );
         } else if self.prepare.is_some() {
             let preview = self.preview.clone();
+            let copy_command = format!("terminal-command:{:?}", self.focus);
             body = body
                 .when(!self.inline, |body| {
                     body.child(crate::chrome::secondary_titlebar(
@@ -995,13 +1190,18 @@ impl Render for Panel {
                                 .child(button(
                                     p,
                                     "terminal-copy",
-                                    "Copy command",
+                                    if crate::kit::copied_recently(&copy_command) {
+                                        "Copied ✓"
+                                    } else {
+                                        "Copy command"
+                                    },
                                     false,
                                     true,
                                     move |_, _, cx| {
                                         cx.write_to_clipboard(ClipboardItem::new_string(
                                             preview.clone(),
-                                        ))
+                                        ));
+                                        crate::kit::mark_copied(copy_command.clone(), cx);
                                     },
                                 ))
                                 .when(!self.inline, |row| {
@@ -1079,4 +1279,23 @@ fn paste_confirmation(
             true,
             cancel,
         ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::quoted_paths;
+    use std::path::PathBuf;
+
+    #[test]
+    fn dropped_files_arrive_quoted_and_never_run() {
+        let paths = ["/work/a.txt", "/work/two words; rm -rf x", "/work/it's"].map(PathBuf::from);
+        let text = quoted_paths(&paths).unwrap();
+        assert!(text.ends_with(' ') && !text.contains('\n'));
+        assert_eq!(
+            shlex::split(&text).unwrap(),
+            ["/work/a.txt", "/work/two words; rm -rf x", "/work/it's"]
+        );
+        // A newline in a name would press Enter in a shell without bracketed paste.
+        assert!(quoted_paths(&[PathBuf::from("/work/a\nb")]).is_err());
+    }
 }

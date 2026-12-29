@@ -104,6 +104,18 @@ impl Palette {
         mix(self.muted, self.nav, 30)
     }
 
+    /// The track of a switch that is off, and the thumb of every switch. The
+    /// thumb sits on the accent when the switch is on, so one colour has to
+    /// stand out from both tracks.
+    #[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
+    pub(crate) const fn switch(self) -> (u32, u32) {
+        if self.light {
+            (0x8490b5, 0xffffff)
+        } else {
+            (0x686c8c, 0x12131f)
+        }
+    }
+
     /// Best high-contrast ink (`#12131f` or `#ffffff`) on top of `surface`.
     pub(crate) fn on_color(surface: u32) -> u32 {
         let dark = 0x12131f;
@@ -198,6 +210,16 @@ impl TabIcon {
     }
 }
 
+/// 5x5 pixel arrow for rows that expand: right when closed, down when open.
+#[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
+pub(crate) const fn disclosure_pixels(open: bool) -> [u8; 5] {
+    if open {
+        [0b00000, 0b11111, 0b01110, 0b00100, 0b00000]
+    } else {
+        [0b01000, 0b01100, 0b01110, 0b01100, 0b01000]
+    }
+}
+
 /// 11x10 pixel keyboard glyph for show/hide keyboard key caps. The hide
 /// variant adds a down chevron under the keys, as the system symbol does.
 #[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
@@ -214,6 +236,13 @@ pub(crate) const fn keyboard_pixels(hide: bool) -> [u16; 10] {
         if hide { 0b00011111000 } else { 0 }, // ...#####...
         if hide { 0b00000100000 } else { 0 }, // .....#.....
     ]
+}
+
+/// How much of its own ink a status pill mixes into the card, in percent. A
+/// light card needs less before the label drops under 4.5:1.
+#[allow(dead_code)]
+pub(crate) const fn pill_tint(p: Palette) -> u32 {
+    if p.light { 10 } else { 16 }
 }
 
 /// Pressed touch-down surface for tappable arcade cards.
@@ -299,7 +328,7 @@ mod gpui_impl {
     use gpui::{
         App, Bounds, Div, ElementId, FontWeight, Global, InteractiveElement as _, IntoElement,
         ParentElement as _, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
-        canvas, div, fill, point, px, rgb, size,
+        canvas, div, fill, point, prelude::FluentBuilder as _, px, rgb, size,
     };
     use gpui_component::{
         ActiveTheme as _, Theme, ThemeMode,
@@ -354,8 +383,12 @@ mod gpui_impl {
         let primary_hover = mix(palette.accent, palette.fg, 14);
         let primary_active = palette.accent_dim;
         let selection = mix(palette.bg, palette.accent, 38);
+        // The component library's own default names a desktop font, which both
+        // phones replace with their proportional system face.
+        let mono = crate::terminal_grid_view::mono_family(cx);
 
         Theme::update(cx, |theme| {
+            theme.mono_font_family = mono.into();
             theme.font_size = px(font_size);
             theme.mono_font_size = px((font_size - 1.).max(12.));
             theme.radius = px(CONTROL_RADIUS);
@@ -420,8 +453,9 @@ mod gpui_impl {
             c.progress_bar = rgb(palette.accent).into();
             c.slider_bar = rgb(palette.accent).into();
             c.slider_thumb = rgb(palette.fg).into();
-            c.switch = rgb(palette.line_strong).into();
-            c.switch_thumb = rgb(palette.fg).into();
+            let (switch_off, switch_thumb) = palette.switch();
+            c.switch = rgb(switch_off).into();
+            c.switch_thumb = rgb(switch_thumb).into();
             c.scrollbar = rgb(palette.nav).into();
             c.scrollbar_thumb = rgb(palette.line_strong).into();
             c.scrollbar_thumb_hover = rgb(palette.accent).into();
@@ -503,6 +537,21 @@ mod gpui_impl {
             c.blue = rgb(palette.accent).into();
         });
         cx.set_global(palette);
+    }
+
+    /// Android 12 and later ship Roboto as one variable file, which the text
+    /// system can only draw at its regular weight. Static faces of the same
+    /// family give headings and labels their real weight.
+    #[cfg(target_os = "android")]
+    pub(crate) fn install_bold_faces(cx: &App) {
+        use std::borrow::Cow;
+        let faces = vec![
+            Cow::Borrowed(include_bytes!("../../common/assets/Roboto-Medium.ttf").as_slice()),
+            Cow::Borrowed(include_bytes!("../../common/assets/Roboto-Bold.ttf").as_slice()),
+        ];
+        if let Err(error) = cx.text_system().add_fonts(faces) {
+            log::warn!("Could not load the bold Roboto faces: {error:#}");
+        }
     }
 
     /// Update only the base font size while preserving the OX Arcade palette
@@ -803,6 +852,66 @@ mod gpui_impl {
         .flex_shrink_0()
     }
 
+    /// Pixel disclosure arrow (10x10pt on a 2pt grid) for rows that expand.
+    /// Android's fonts lack the small triangles, and iOS draws them tiny.
+    pub(crate) fn disclosure(ink: u32, open: bool) -> impl IntoElement {
+        let rows = disclosure_pixels(open);
+        canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                for (y, line) in rows.iter().enumerate() {
+                    for x in 0..5 {
+                        if line & (1 << (4 - x)) != 0 {
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    bounds.origin + point(px((x * 2) as f32), px((y * 2) as f32)),
+                                    size(px(2.), px(2.)),
+                                ),
+                                rgb(ink),
+                            ));
+                        }
+                    }
+                }
+            },
+        )
+        .w(px(10.))
+        .h(px(10.))
+        .flex_shrink_0()
+    }
+
+    /// The mark beside a choice: a round mark picks one, a square mark toggles.
+    pub(crate) fn choice_mark(p: Palette, selected: bool, multi: bool) -> Div {
+        let radius = if multi { 3. } else { 9. };
+        div()
+            .size(px(18.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(radius))
+            .border_2()
+            .border_color(rgb(if selected { p.accent } else { p.muted }))
+            .when(selected, |mark| {
+                mark.child(
+                    div()
+                        .size(px(8.))
+                        .rounded(px(if multi { 1. } else { 4. }))
+                        .bg(rgb(p.accent)),
+                )
+            })
+    }
+
+    /// The 3pt semantic bar on a card's left edge. It stops short of the
+    /// rounded corners, because GPUI clips children to a rectangle.
+    pub(crate) fn stripe(color: u32) -> Div {
+        div()
+            .w(px(3.))
+            .my(px(CARD_RADIUS))
+            .flex_shrink_0()
+            .rounded(px(1.5))
+            .bg(rgb(color))
+    }
+
     /// Arcade section header: short accent dash, uppercase monospaced label, and hairline rule.
     #[allow(dead_code)]
     pub(crate) fn section_rule(p: Palette, title: impl Into<SharedString>, cx: &App) -> Div {
@@ -837,7 +946,7 @@ mod gpui_impl {
         cx: &App,
     ) -> Div {
         let color = tone.color(p);
-        let fill_color = mix(p.panel, color, 16);
+        let fill_color = mix(p.panel, color, pill_tint(p));
         div()
             .flex()
             .items_center()
@@ -888,7 +997,7 @@ mod gpui_impl {
             .bg(rgb(p.panel))
             .border_1()
             .border_color(rgb(p.line))
-            .child(div().w(px(3.)).flex_shrink_0().bg(rgb(stripe)))
+            .child(self::stripe(stripe))
             .child(
                 div()
                     .flex()
@@ -1015,10 +1124,6 @@ mod gpui_impl {
                                     );
                                     return;
                                 }
-                                #[cfg(target_os = "android")]
-                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                    copy.clone(),
-                                ));
                                 haptics::trigger(haptics::Haptic::Light);
                                 let duration = Duration::from_millis(1_500);
                                 cx.set_global(ErrorCopy {
@@ -1118,6 +1223,15 @@ mod gpui_impl {
             .border_color(rgb(p.accent_dim))
     }
 
+    /// The same key while it cannot be pressed: the bevel keeps its height, so
+    /// nothing moves, and loses its light.
+    pub(crate) fn disabled_keycap(button: Button, p: Palette) -> Button {
+        button
+            .h(px(PRIMARY_HEIGHT))
+            .border_b(px(KEYCAP_BEVEL))
+            .border_color(rgb(p.line))
+    }
+
     /// Recessed monospace well for shell commands, paths, and tool output.
     pub(crate) fn mono_well(p: Palette, cx: &App) -> Div {
         div()
@@ -1147,17 +1261,39 @@ mod gpui_impl {
     }
 }
 
+#[cfg(target_os = "android")]
+pub(crate) use gpui_impl::install_bold_faces;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 #[allow(unused_imports)]
 pub(crate) use gpui_impl::{
-    apply_font_size, apply_theme, banner, banner_dismiss, card, cartridge, error_banner_dismiss,
-    eyebrow, flame, key_glyph, keyboard_glyph, marquee, mono_well, ox, primary_keycap,
-    refresh_motion, section_rule, selectable_card, status_pill, tab_icon, tappable_card,
+    apply_font_size, apply_theme, banner, banner_dismiss, card, cartridge, choice_mark,
+    disabled_keycap, disclosure, error_banner_dismiss, eyebrow, flame, key_glyph, keyboard_glyph,
+    marquee, mono_well, ox, primary_keycap, refresh_motion, section_rule, selectable_card,
+    status_pill, stripe, tab_icon, tappable_card,
 };
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disclosure_points_right_when_closed_and_down_when_open() {
+        let closed = disclosure_pixels(false);
+        let open = disclosure_pixels(true);
+        assert!(closed.iter().chain(&open).all(|row| *row < 1 << 5));
+        // Closed is widest on its middle row, open on its first inked row.
+        assert!(
+            closed
+                .iter()
+                .all(|row| row.count_ones() <= closed[2].count_ones())
+        );
+        assert_eq!(open[1], 0b11111);
+        assert!(
+            open[1..]
+                .windows(2)
+                .all(|pair| pair[1].count_ones() <= pair[0].count_ones())
+        );
+    }
 
     #[test]
     fn keyboard_glyph_fits_its_grid_and_hide_adds_the_chevron() {
@@ -1211,6 +1347,10 @@ mod tests {
                 ("error", p.error),
             ] {
                 assert!(
+                    contrast(token, mix(p.panel, token, pill_tint(p))) >= 4.5,
+                    "{mode} {name} on its own pill"
+                );
+                assert!(
                     contrast(token, p.bg) >= 4.5,
                     "{mode} {name}/bg contrast: {}",
                     contrast(token, p.bg)
@@ -1221,6 +1361,18 @@ mod tests {
                     contrast(Palette::on_color(token), token)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_switch_shows_its_thumb_and_its_state() {
+        for light in [false, true] {
+            let p = Palette::house(light);
+            let (off, thumb) = p.switch();
+            assert!(contrast(thumb, off) >= 3.0, "thumb on the off track");
+            assert!(contrast(thumb, p.accent) >= 3.0, "thumb on the on track");
+            assert!(contrast(off, p.accent) >= 1.9, "on and off tracks");
+            assert!(contrast(off, p.panel) >= 2.5, "off track on a card");
         }
     }
 

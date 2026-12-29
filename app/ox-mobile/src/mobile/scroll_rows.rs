@@ -1,8 +1,31 @@
 //! Variable-height lists with a scrolling header and footer.
+use std::cell::Cell;
+
 use gpui::{
     AnyElement, App, FocusHandle, IntoElement as _, List, ListAlignment, ListState,
     ParentElement as _, Styled as _, Window, div, list, px,
 };
+
+thread_local! {
+    static GUTTER: Cell<f32> = const { Cell::new(0.) };
+}
+
+/// Record the gutter of the frame being built, for the scrolling containers
+/// that reach across it.
+pub(super) fn set_gutter(gutter: f32) {
+    GUTTER.set(gutter);
+}
+
+/// A scrolling container spans the gutters and pads its content back into the
+/// column, so a drag beside the column still scrolls it.
+pub(super) fn across_gutters<E: gpui::Styled>(element: E) -> E {
+    let gutter = GUTTER.get();
+    if gutter > 0. {
+        element.mx(px(-gutter)).px(px(gutter))
+    } else {
+        element
+    }
+}
 
 /// GPUI measures each virtual row as a separate layout root. Give it the
 /// list's content width so cards stretch and text wraps or truncates inside.
@@ -10,7 +33,7 @@ pub(crate) fn mobile_list(
     state: ListState,
     mut render_row: impl FnMut(usize, &mut Window, &mut App) -> AnyElement + 'static,
 ) -> List {
-    list(state, move |index, window, cx| {
+    across_gutters(list(state, move |index, window, cx| {
         let row = div()
             .w_full()
             .min_w_0()
@@ -23,8 +46,7 @@ pub(crate) fn mobile_list(
             super::alignment_test::observe(index, row),
         );
         row.into_any_element()
-    })
-    .w_full()
+    }))
     .min_w_0()
     .min_h_0()
     .flex_1()

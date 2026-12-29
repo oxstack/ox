@@ -13,6 +13,18 @@ pub(super) fn rank(query: &str, title: &str, detail: &str) -> Option<i64> {
     }
     Some(total)
 }
+/// A row found by words it does not show. Each word has to be there in full: fuzzy
+/// matching over a long list of words would find everything.
+pub(super) fn keyword_rank(query: &str, title: &str, keywords: &str) -> Option<i64> {
+    if query.is_empty() || keywords.is_empty() {
+        return None;
+    }
+    let title = title.to_lowercase();
+    query
+        .split_whitespace()
+        .all(|word| title.contains(word) || keywords.contains(word))
+        .then_some(400)
+}
 pub(super) fn preview_rank(query: &str, preview: &str) -> Option<i64> {
     if query.is_empty() || !preview.to_lowercase().contains(query) {
         return None;

@@ -139,10 +139,44 @@ impl Render for Runner {
 
 /// Paint one frame of a stage: a handful of quads on a 20 by 11 grid of two-pixel cells.
 fn cabinet(p: Palette, stage: Stage) -> impl IntoElement {
+    grid(p, move |pen| {
+        stage.draw(&mut |x, y, w, h, ink| pen(x, y, w, h, ink))
+    })
+}
+
+/// The 1UP badge for a new best score, on the activity grid.
+pub fn one_up(p: Palette, frame: u8) -> impl IntoElement {
+    grid(p, move |pen| {
+        ox_desk_core::activity::draw_one_up(frame, &mut |x, y, w, h, ink| pen(x, y, w, h, ink))
+    })
+}
+
+/// The heart over an ox that was petted enough.
+pub fn heart(p: Palette) -> impl IntoElement {
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
-            stage.draw(&mut |x: i32, y: i32, w: i32, h: i32, ink: Ink| {
+            for (x, y, w, h) in ox_desk_core::activity::HEART {
+                let at = bounds.origin + point(px(x as f32 * 2.), px(y as f32 * 2.));
+                window.paint_quad(fill(
+                    Bounds::new(at, size(px(w as f32 * 2.), px(h as f32 * 2.))),
+                    rgb(p.error),
+                ));
+            }
+        },
+    )
+    .w(px(10.))
+    .h(px(10.))
+}
+
+fn grid(
+    p: Palette,
+    draw: impl FnOnce(&mut dyn FnMut(i32, i32, i32, i32, Ink)) + 'static,
+) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            draw(&mut |x: i32, y: i32, w: i32, h: i32, ink: Ink| {
                 let color = match ink {
                     Ink::Fg => p.fg,
                     Ink::Accent => p.accent,

@@ -130,8 +130,9 @@ collect_crash_reports() {
 check_launch launch 'OX Mobile scene active'
 check_launch input-test 'OX Mobile native input test laid out' --input-test
 check_launch terminal-grid 'OX Mobile painted the terminal grid' --terminal-grid-test
+check_launch clipboard 'OX Mobile clipboard round trip matched' --clipboard-test
 check_launch sigpipe 'OX Mobile survived a write to a closed socket' --sigpipe-test
-for layout in home saved-home empty-home activity all-hosts home-scene host-workers; do
+for layout in home saved-home empty-home activity all-hosts all-hosts-search home-scene host-workers; do
   check_launch "alignment-$layout" 'OX Mobile list rows align with the viewport' "--alignment=$layout"
 done
 check_launch alignment-hosts-reorder 'OX Mobile host order editor laid out' --alignment=hosts-reorder
@@ -142,6 +143,7 @@ check_launch settings 'OX Mobile Settings opened and drew after a tap' --setting
 check_launch approval-notice 'OX Mobile approval notice presented' --approval-notice-test
 check_launch gallery-projects-dark 'OX Mobile arcade gallery laid out: projects' --arcade-gallery=projects
 check_launch gallery-conversation-dark 'OX Mobile arcade gallery laid out: conversation' --arcade-gallery=conversation
+check_launch gallery-approval-dark 'OX Mobile arcade gallery laid out: approval' --arcade-gallery=approval
 check_launch gallery-permissions-light 'OX Mobile arcade gallery laid out: permissions' --arcade-gallery=permissions --arcade-light
 check_launch gallery-large-text 'OX Mobile arcade gallery laid out: conversation' --arcade-gallery=conversation --arcade-text=largest
 check_launch stack-stress 'OX Mobile stack stress drew' --stack-stress

@@ -51,6 +51,17 @@ public final class NativePairing {
         return new String[] {name, version};
     }
 
+    @SuppressWarnings("deprecation") // The long version code needs API 28.
+    public static String appBuild(Activity activity) {
+        try {
+            return Integer.toString(
+                activity.getPackageManager().getPackageInfo(activity.getPackageName(), 0).versionCode
+            );
+        } catch (PackageManager.NameNotFoundException ignored) {
+            return "";
+        }
+    }
+
     // All state below is read and updated only on Android's UI thread.
     private static Entry entry;
     private static AlertDialog form;

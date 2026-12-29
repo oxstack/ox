@@ -255,7 +255,10 @@ fn parse_color(value: &str) -> Option<u32> {
 
 impl Palette {
     pub fn get(cx: &App) -> Self {
-        *cx.global::<Self>()
+        let mut palette = *cx.global::<Self>();
+        // The system's Reduce Motion counts too; `apply` says when it does not.
+        palette.motion &= !cx.reduce_motion();
+        palette
     }
 
     /// Resolves a named arcade accent colour against this palette, ensuring at least 4.5:1
@@ -286,6 +289,11 @@ impl Palette {
     /// The third text tier (bright `fg`, `muted`, quiet): section labels, ages and hints.
     pub fn quiet(self) -> u32 {
         mix(self.muted, self.nav, 38)
+    }
+
+    /// Column titles in a reply's table, readable on the raised header row in any theme.
+    fn table_head_ink(self) -> u32 {
+        nudge_to_contrast(self.muted, self.raised, self.fg).unwrap_or(self.fg)
     }
 
     /// A calm raised surface for quiet controls on the sidebar or a panel.
@@ -379,12 +387,8 @@ impl Palette {
             custom.motion = palette.motion;
             palette = custom;
         }
-        if let Ok(setting) = env::var("OXA_REDUCED_MOTION") {
-            match setting.to_ascii_lowercase().as_str() {
-                "on" | "yes" | "true" | "1" => palette.motion = false,
-                "off" | "no" | "false" | "0" => palette.motion = true,
-                _ => {}
-            }
+        if let Some(reduce) = reduced_motion_override() {
+            palette.motion = !reduce;
         }
         palette.motion &= !prefs.reduce_motion;
         palette.text_base = u32::from(prefs.font_size);
@@ -392,6 +396,12 @@ impl Palette {
     }
 
     fn apply(self, cx: &mut App) {
+        gpui_base::set_reduce_motion_preference(
+            motion_preference(self.motion, reduced_motion_override()),
+            cx,
+        );
+        let motion = self.motion && !cx.reduce_motion();
+        cx.set_global(AppliedMotion(motion));
         Theme::change(
             if self.light {
                 ThemeMode::Light
@@ -409,7 +419,7 @@ impl Palette {
         Theme::update(cx, |theme| {
             // Stop blinking after 10 s of inactivity (or immediately under reduced motion)
             // so idle and unfocused windows do not submit 2 Hz full-window GPU frames.
-            theme.cursor_blink = if self.motion {
+            theme.cursor_blink = if motion {
                 CursorBlink::blinking(Duration::from_millis(500))
                     .with_idle_timeout(Duration::from_secs(10))
             } else {
@@ -449,6 +459,15 @@ impl Palette {
             c.popover_foreground = c.foreground;
             c.secondary = c.muted;
             c.secondary_foreground = c.foreground;
+            c.secondary_hover = rgb(self.hover).into();
+            // Also the fill of an open or selected ghost button.
+            c.secondary_active = rgb(self.raised).into();
+            c.table_head = rgb(self.raised).into();
+            c.table_head_foreground = rgb(self.table_head_ink()).into();
+            c.table_foot = c.table_head;
+            c.table_foot_foreground = c.table_head_foreground;
+            c.table_hover = rgb(self.hover).into();
+            c.table_row_border = c.border;
             c.scrollbar_thumb = c.border;
             c.danger = rgb(self.error).into();
             c.danger_foreground = rgb(on_error).into();
@@ -458,12 +477,54 @@ impl Palette {
             c.button_primary_foreground = c.primary_foreground;
             c.button_primary_hover = rgb(mix(self.accent, self.on_accent, 12)).into();
             c.button_primary_active = rgb(mix(self.accent, self.on_accent, 20)).into();
-            c.button_secondary = c.secondary;
+            c.button_secondary = rgb(self.raised).into();
             c.button_secondary_foreground = c.secondary_foreground;
-            c.button_secondary_hover = c.accent;
+            // A secondary button rests on the raised fill, which `hover` often equals.
+            c.button_secondary_hover = rgb(mix(self.raised, self.fg, 8)).into();
             c.button_secondary_active = c.selection;
         });
         cx.set_global(self);
+    }
+}
+
+/// The motion the component theme was last built for.
+struct AppliedMotion(bool);
+impl Global for AppliedMotion {}
+
+/// `OXA_REDUCED_MOTION`: `Some(true)` keeps everything still, `Some(false)` lets
+/// sprites move whatever the system asks for.
+fn reduced_motion_override() -> Option<bool> {
+    match env::var("OXA_REDUCED_MOTION")
+        .ok()?
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "on" | "yes" | "true" | "1" => Some(true),
+        "off" | "no" | "false" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+/// What the components follow: OX's own choice when it reduces motion, the
+/// environment when it asks for motion, else the system.
+fn motion_preference(motion: bool, forced: Option<bool>) -> gpui_base::ReduceMotionPreference {
+    use gpui_base::ReduceMotionPreference as Preference;
+    if !motion {
+        Preference::Reduce
+    } else if forced == Some(false) {
+        Preference::Allow
+    } else {
+        Preference::System
+    }
+}
+
+/// Read the system's Reduce Motion again. macOS reports a change only when asked,
+/// so this runs when a window comes to the front.
+pub fn follow_system_motion(cx: &mut App) {
+    gpui_base::apply_system_reduce_motion(cx);
+    let palette = *cx.global::<Palette>();
+    if cx.global::<AppliedMotion>().0 != Palette::get(cx).motion {
+        palette.apply(cx);
     }
 }
 
@@ -534,7 +595,7 @@ pub fn observe_window(window: &mut gpui::Window) {
     window
         .observe_window_appearance(|_, cx| {
             let palette = current_palette(cx);
-            if Palette::get(cx) != palette {
+            if *cx.global::<Palette>() != palette {
                 palette.apply(cx);
             }
         })
@@ -600,7 +661,7 @@ pub fn init(cx: &mut App) {
                         cx.global::<Active>().0,
                         cx.global::<CustomTheme>().0,
                     ) == settings
-                        && Palette::get(cx) != palette
+                        && *cx.global::<Palette>() != palette
                     {
                         palette.apply(cx);
                         cx.refresh_windows();
@@ -701,6 +762,17 @@ fn watch_appearance(cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_system_decides_motion_unless_ox_or_the_environment_does() {
+        use gpui_base::ReduceMotionPreference as Preference;
+        assert_eq!(motion_preference(true, None), Preference::System);
+        assert_eq!(motion_preference(true, Some(false)), Preference::Allow);
+        // The setting on this computer reduces motion whatever else says.
+        assert_eq!(motion_preference(false, Some(false)), Preference::Reduce);
+        assert_eq!(motion_preference(false, None), Preference::Reduce);
+    }
+
     #[test]
     fn custom_theme_accepts_atomic_replacements_and_rejects_bad_palettes() {
         let dir = tempfile::tempdir().unwrap();
@@ -783,6 +855,18 @@ mod tests {
         assert!(legacy.light);
         assert_eq!((legacy.accent, legacy.on_accent), (0x202060, 0xffffff));
         assert!(Palette::parse("background='incorrect'\nforeground='#000'").is_none());
+    }
+
+    #[test]
+    fn table_headers_and_the_send_arrow_are_readable_in_every_theme() {
+        let custom = Palette::parse(
+            "background='#101010'\nforeground='#f0f0f0'\nmuted='#707070'\naccent='#4060d0'",
+        )
+        .unwrap();
+        for p in [Palette::house(false), Palette::house(true), custom] {
+            assert!(contrast(p.table_head_ink(), p.raised) >= 4.5, "{p:?}");
+            assert!(contrast(p.on_accent, p.accent) >= 4.5, "{p:?}");
+        }
     }
 
     #[test]

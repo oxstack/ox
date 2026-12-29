@@ -11,7 +11,7 @@ use super::{
 };
 use crate::{
     arcade::{self, Palette, Tone},
-    catalog,
+    catalog, code_copy,
     defined_projects::{self as defined, Recent, RecentRow, RulesDraft},
     keyboard_on_tap,
     launch_cache::{LaunchCache, SavedDirectory, SavedSupport},
@@ -36,7 +36,12 @@ use ox_desk_core::{
     projects,
     runtime::Route,
 };
-use std::{collections::HashMap, io, path::PathBuf, rc::Rc};
+use std::{
+    collections::{HashMap, HashSet},
+    io,
+    path::PathBuf,
+    rc::Rc,
+};
 
 impl Recent {
     pub(super) fn cartridge(&self) -> ox_desk_core::cartridge::Cartridge {
@@ -97,7 +102,7 @@ impl Field {
 
     pub(super) fn view(&self, cx: &App) -> impl IntoElement + use<> {
         keyboard_on_tap(
-            Input::new(&self.input),
+            Input::new(&self.input).min_h(px(arcade::TOUCH_TARGET)),
             self.input.read(cx).focus_handle(cx),
         )
     }
@@ -153,14 +158,25 @@ enum History {
 
 /// Where the phone goes once the host has saved an edit.
 enum After {
-    /// Stay, with the open project's forms showing what the host saved.
-    Stay,
+    /// Stay, with the saved part of the open project's forms showing what the
+    /// host has now. The other parts keep what was typed.
+    Stay(Saved),
     /// Back to Home with a short notice.
     Home(String),
     /// Open the project the host created.
     Created,
     /// Show what the repair did, then read the list again.
     Repaired,
+}
+
+/// The form of the open project an edit saved.
+#[derive(Clone, Copy)]
+enum Saved {
+    Name,
+    Repository,
+    WorkerRules,
+    /// A choice that saves as it is tapped and has no form.
+    Choice,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -222,6 +238,8 @@ pub(super) struct ProjectsUi {
     /// Why the last removal failed; kept until the next removal, so the reload
     /// that follows a failure does not wipe the explanation.
     worktree_action_error: Option<String>,
+    /// The worktree just made here, offered as the place for a new thread.
+    worktree_created: Option<PathBuf>,
     confirming_worktree: Option<PathBuf>,
     /// When the host last answered with the Home on screen, while that saved
     /// copy is shown in place of the host's own replies.
@@ -269,6 +287,9 @@ struct HomeRows {
     rows: Vec<HomeRow>,
     /// Starts of lead families so paging never cuts off an expanded worker.
     family_starts: Vec<usize>,
+    /// Rows that offer to put their folder in a project: the first thread of
+    /// each folder no project owns.
+    project_offers: HashSet<usize>,
     query: gpui::SharedString,
 }
 
@@ -367,6 +388,10 @@ impl ProjectsUi {
     /// When the saved copy on screen was saved, while Home shows one.
     pub(super) fn saved_at(&self) -> Option<i64> {
         self.saved_at
+    }
+
+    pub(super) fn home_scroll(&self) -> &gpui::ListState {
+        &self.home_list.list
     }
 
     #[cfg(all(target_os = "ios", target_abi = "sim"))]
@@ -476,7 +501,7 @@ impl Mobile {
     }
 
     /// Read the host's session history across every folder for Home Activity.
-    pub(super) fn load_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn load_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else {
             return;
         };
@@ -624,6 +649,7 @@ impl Mobile {
         self.projects_ui.worktrees_for = None;
         self.projects_ui.worktree_error = None;
         self.projects_ui.worktree_action_error = None;
+        self.projects_ui.worktree_created = None;
         self.projects_ui.confirming_worktree = None;
         self.projects_ui.open = Some(id);
         self.projects_ui.rules_picker = None;
@@ -700,6 +726,7 @@ impl Mobile {
         let name = defined::normalize_worktree_name(&raw);
         self.projects_ui.confirming_worktree = None;
         self.projects_ui.worktree_action_error = None;
+        self.projects_ui.worktree_created = None;
         self.busy = true;
         window.blur(cx);
         let task = cx.background_spawn(async move { remote::new_worktree(client, source, name) });
@@ -708,7 +735,8 @@ impl Mobile {
             let _ = this.update_in(cx, |app, window, cx| {
                 app.busy = false;
                 match result {
-                    Ok(_) => {
+                    Ok(path) => {
+                        app.projects_ui.worktree_created = Some(path);
                         if let Some(field) = app.projects_ui.worktree_name.as_ref() {
                             field.set(String::new(), window, cx);
                         }
@@ -743,6 +771,7 @@ impl Mobile {
         };
         self.projects_ui.confirming_worktree = None;
         self.projects_ui.worktree_action_error = None;
+        self.projects_ui.worktree_created = None;
         self.busy = true;
         let task = cx
             .background_spawn(async move { remote::remove_worktree(client, source, path, force) });
@@ -794,6 +823,25 @@ impl Mobile {
         if let Some(error) = &self.projects_ui.worktree_error {
             card = card.child(note(error.clone(), palette));
         }
+        if let Some(path) = self.projects_ui.worktree_created.clone() {
+            card = card
+                .child(arcade::banner(
+                    palette,
+                    Tone::Success,
+                    "CREATED",
+                    format!("{} is ready.", projects::folder_name(&path)),
+                    cx,
+                ))
+                .child(
+                    button("worktree-created-thread", "New thread in it")
+                        .w_full()
+                        .disabled(busy)
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                            app.start_thread_in_folder(path.clone(), window, cx);
+                        })),
+                );
+        }
         let confirm_setting = crate::preferences::load_confirm_worktree_removal().confirms();
         for worktree in linked {
             let name = worktree
@@ -824,6 +872,7 @@ impl Mobile {
             let path = worktree.path.clone();
             let for_remove = path.clone();
             let for_force = path.clone();
+            let for_thread = path.clone();
             let row = row()
                 .flex_wrap()
                 .items_center()
@@ -835,8 +884,43 @@ impl Mobile {
                         .truncate()
                         .child(format!("{name} · {branch} · {state}")),
                 )
+                .when_some(worktree.branch.clone(), |row, branch| {
+                    let key = code_copy::scoped_key(
+                        "",
+                        "",
+                        "",
+                        &worktree.path.to_string_lossy(),
+                        None,
+                        &branch,
+                    );
+                    row.child(
+                        code_copy::quiet_copy(
+                            gpui::SharedString::from(format!("worktree-copy-{name}")),
+                            palette,
+                            &key,
+                            "Copy branch",
+                            "branch name",
+                        )
+                        .on_click(move |_, _, cx| {
+                            code_copy::copy_text(key.clone(), &branch, cx);
+                        }),
+                    )
+                })
                 .when(!confirming && !busy, |row| {
                     row.child(
+                        button(
+                            gpui::SharedString::from(format!("worktree-thread-{name}")),
+                            "New thread",
+                        )
+                        .accessibility_label(format!("New thread in {name}"))
+                        .on_click(cx.listener(
+                            move |app, _, window, cx| {
+                                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                app.start_thread_in_folder(for_thread.clone(), window, cx);
+                            },
+                        )),
+                    )
+                    .child(
                         button(
                             gpui::SharedString::from(format!("worktree-remove-{name}")),
                             "Remove",
@@ -913,6 +997,17 @@ impl Mobile {
                 cx,
             ),
         };
+        self.projects_ui.detail = Some(detail);
+        self.projects_ui.rules = Some(Self::rules_form(project, window, cx));
+        self.projects_ui.worktree_name = Some(Field::new(
+            "Optional name (creates ox/<name>)",
+            "",
+            window,
+            cx,
+        ));
+    }
+
+    fn rules_form(project: &Project, window: &mut Window, cx: &mut Context<Self>) -> RulesForm {
         let draft = RulesDraft::from_workers(project.workers.as_ref());
         let named = draft
             .named
@@ -924,7 +1019,7 @@ impl Mobile {
                 )
             })
             .collect();
-        let rules = RulesForm {
+        RulesForm {
             project: project.id.clone(),
             placement_default: Field::new(
                 "Not set · host name or label:NAME",
@@ -950,15 +1045,38 @@ impl Mobile {
             named,
             opened: draft.clone(),
             draft,
-        };
-        self.projects_ui.detail = Some(detail);
-        self.projects_ui.rules = Some(rules);
-        self.projects_ui.worktree_name = Some(Field::new(
-            "Optional name (creates ox/<name>)",
-            "",
-            window,
-            cx,
-        ));
+        }
+    }
+
+    /// Show what the host saved in the one form that sent it.
+    fn show_saved(
+        &mut self,
+        saved: Saved,
+        project: &Project,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let detail = self
+            .projects_ui
+            .detail
+            .as_mut()
+            .filter(|detail| detail.project == project.id);
+        match (saved, detail) {
+            (Saved::Name, Some(detail)) => {
+                detail.opened_name.clone_from(&project.name);
+                detail.name.set(project.name.clone(), window, cx);
+            }
+            (Saved::Repository, Some(detail)) => {
+                detail.opened_repository.clone_from(&project.repository);
+                detail
+                    .repository
+                    .set(project.repository.clone().unwrap_or_default(), window, cx);
+            }
+            (Saved::WorkerRules, _) => {
+                self.projects_ui.rules = Some(Self::rules_form(project, window, cx));
+            }
+            (Saved::Choice, _) | (_, None) => {}
+        }
     }
 
     fn open_new_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1062,7 +1180,7 @@ impl Mobile {
         cx: &mut Context<Self>,
     ) {
         match after {
-            After::Stay => {
+            After::Stay(saved) => {
                 let open = self
                     .projects_ui
                     .open
@@ -1070,7 +1188,7 @@ impl Mobile {
                     .and_then(|id| self.find_project(&id).cloned());
                 match open {
                     Some(project) if self.screen == Screen::Project => {
-                        self.init_project_forms(&project, window, cx)
+                        self.show_saved(saved, &project, window, cx)
                     }
                     Some(_) => {}
                     None => self.navigate(Screen::Projects, window, cx),
@@ -1361,26 +1479,32 @@ impl Mobile {
                     })),
             ),
             Some(Pick::Project(id)) => {
-                let name = self
-                    .find_project(&id)
-                    .map_or_else(String::new, |p| p.name.clone());
+                let (name, present) = self.find_project(&id).map_or_else(Default::default, |p| {
+                    (p.name.clone(), p.folders.contains(&here))
+                });
+                let caption = if present {
+                    format!("Already in {name}")
+                } else {
+                    format!("Add this folder to {name}")
+                };
                 row().child(
-                    arcade::primary_keycap(
-                        button("add-picked-folder", format!("Add this folder to {name}")),
-                        palette,
-                    )
-                    .disabled(busy)
-                    .on_click(cx.listener(move |app, _, window, cx| {
-                        let edit = app
-                            .find_project(&id)
-                            .ok_or_else(|| "That project is no longer on the host.".to_owned())
-                            .and_then(|p| defined::add_folder(p, &here));
-                        app.send_edit(edit, After::Stay, window, cx);
-                        if app.screen == Screen::Folders {
-                            let id = id.clone();
-                            app.open_project_screen(id, window, cx);
-                        }
-                    })),
+                    arcade::primary_keycap(button("add-picked-folder", caption), palette)
+                        .disabled(busy || present)
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            let edit = app
+                                .find_project(&id)
+                                .ok_or_else(|| "That project is no longer on the host.".to_owned())
+                                .and_then(|p| defined::add_folder(p, &here));
+                            let refused = edit.is_err();
+                            app.send_edit(edit, After::Stay(Saved::Choice), window, cx);
+                            // Back to the settings that asked for the folder, with
+                            // everything typed there. A refusal stays here, where
+                            // another folder can be picked.
+                            if !refused && app.screen == Screen::Folders {
+                                app.projects_ui.show_settings = true;
+                                app.navigate(Screen::Project, window, cx);
+                            }
+                        })),
                 )
             }
             None => {
@@ -1680,7 +1804,15 @@ impl Mobile {
             let mut rows = rows;
             rows.push(HomeRow::Activity);
             let mut family_starts = Vec::new();
-            for row in self.recent_rows(None, needle) {
+            let recent = self.recent_rows(None, needle);
+            let project_offers = if self.directory.support.projects {
+                defined::unowned_folder_rows(&recent, &self.projects_ui.activity, self.defined())
+                    .map(|index| rows.len() + index)
+                    .collect()
+            } else {
+                HashSet::new()
+            };
+            for row in recent {
                 if row.starts_family() {
                     family_starts.push(rows.len());
                 }
@@ -1690,6 +1822,7 @@ impl Mobile {
                 revision,
                 rows,
                 family_starts,
+                project_offers,
                 query: query.clone(),
             });
             self.sync_home_list();
@@ -1782,9 +1915,9 @@ impl Mobile {
                                     cx,
                                 )))
                                 .child(
-                                    button("home-activity", "Browse")
+                                    button("home-activity", "See all")
                                         .ghost()
-                                        .accessibility_label("Browse the full activity list")
+                                        .accessibility_label("See all sessions on this host")
                                         .disabled(self.busy || self.client.is_none())
                                         .on_click(
                                             window.listener_for(entity, |app, _, window, cx| {
@@ -1800,7 +1933,12 @@ impl Mobile {
                         })
                         .into_any_element(),
                     HomeRow::Recent(row) => {
-                        self.recent_list_row(row, index, None, entity, window, cx)
+                        let offers_project = self
+                            .projects_ui
+                            .home_rows
+                            .as_ref()
+                            .is_some_and(|home| home.project_offers.contains(&(index - 1)));
+                        self.recent_list_row(row, index, None, offers_project, entity, window, cx)
                     }
                 })
                 .into_any_element();
@@ -1864,27 +2002,43 @@ impl Mobile {
             );
         let actions = row()
             .when(support.scratch, |line| {
-                let start = arcade::primary_keycap(button("new-thread", "New thread"), palette)
+                // A host that refused this phone has one way forward: its card.
+                let refused = self.catalog.refused();
+                let start = button("new-thread", "New thread");
+                let start = if self.busy {
+                    arcade::disabled_keycap(start, palette)
+                } else if refused {
+                    start.h(px(arcade::PRIMARY_HEIGHT))
+                } else {
+                    arcade::primary_keycap(start, palette)
+                };
+                let start = start
                     .flex_1()
                     .min_w_0()
                     .rounded_r_none()
                     .px_1()
-                    .disabled(self.busy)
+                    .disabled(self.busy || refused)
                     .accessibility_label(format!("Start a new thread on {host}"))
                     .on_click(window.listener_for(entity, |app, _, window, cx| {
                         app.start_new_thread(false, window, cx)
                     }));
                 // Draw the caret from pixels. The Android font set is limited.
-                let caret = div().flex().flex_col().items_center().children(
-                    [12., 8., 4.].map(|width| div().w(px(width)).h(px(2.)).bg(rgb(palette.fg))),
-                );
+                let ink = if self.busy || refused {
+                    palette.muted
+                } else {
+                    palette.fg
+                };
+                let caret =
+                    div().flex().flex_col().items_center().children(
+                        [12., 8., 4.].map(|width| div().w(px(width)).h(px(2.)).bg(rgb(ink))),
+                    );
                 let choose = button("new-thread-with", "")
                     .w(px(arcade::PRIMARY_HEIGHT))
                     .h(px(arcade::PRIMARY_HEIGHT))
                     .rounded_l_none()
                     .px_0()
                     .child(caret)
-                    .disabled(self.busy)
+                    .disabled(self.busy || refused)
                     .accessibility_label(format!(
                         "New thread with a different harness or provider on {host}"
                     ))
@@ -1908,6 +2062,8 @@ impl Mobile {
                         .min_w(px(114. * scale))
                         .h(px(arcade::PRIMARY_HEIGHT))
                         .px_1()
+                        // Sit on the same line as the keycap beside it.
+                        .pb(px(arcade::KEYCAP_BEVEL))
                         .disabled(self.busy)
                         .accessibility_label(format!("New project on {host}"))
                         .on_click(window.listener_for(entity, |app, _, window, cx| {
@@ -1924,8 +2080,8 @@ impl Mobile {
         let palette = Palette::get(cx);
         let mut view = column()
             .pb_2()
-            .children(self.saved_home_note(cx))
-            .children(self.catalog_reconnect_action(entity, window))
+            .children(self.saved_home_note(entity, window, cx))
+            .children(self.catalog_reconnect_action(entity, window, cx))
             .child(self.file_health(entity, window, cx));
         if self.directory.defined.is_none() {
             return view.child(arcade::card(palette).child(note("Loading projects…", palette)));
@@ -1935,7 +2091,7 @@ impl Mobile {
                 arcade::card(palette)
                     .items_center()
                     .py(px(18.))
-                    .child(arcade::ox(palette, 0, 2.))
+                    .child(self.pet_ox.clone())
                     .child(arcade::eyebrow(palette, Tone::Accent, "NO PROJECTS YET", cx))
                     .child(note(
                         "A project names your work on this host: one or more folders, an optional GitHub repository and rules for its workers. Tap New project below to make one.",
@@ -2016,11 +2172,13 @@ impl Mobile {
         view
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn recent_list_row(
         &self,
         row: &RecentRow,
         index: usize,
         project: Option<&Project>,
+        offers_project: bool,
         entity: &Entity<Self>,
         window: &Window,
         cx: &App,
@@ -2057,7 +2215,7 @@ impl Mobile {
                         cx,
                     )
                 } else {
-                    self.recent_row(index, recent, entity, window, cx)
+                    self.recent_row(index, recent, offers_project, entity, window, cx)
                         .into_any_element()
                 };
                 let TreeRow {
@@ -2099,6 +2257,7 @@ impl Mobile {
         &self,
         index: usize,
         recent: &Recent,
+        offers_project: bool,
         entity: &gpui::Entity<Self>,
         window: &Window,
         cx: &App,
@@ -2107,8 +2266,6 @@ impl Mobile {
         let pending = self.catalog.pending().is_some();
         let has_projects = !self.defined().is_empty();
         let folder = recent.scope.project.clone();
-        let unassigned =
-            self.directory.support.projects && projects::owner(self.defined(), &folder).is_none();
         let join = folder.clone();
         let is_subordinate = recent.role.is_subordinate();
         let title = recent.title.clone();
@@ -2129,130 +2286,141 @@ impl Mobile {
         } else {
             palette.panel
         };
+        let open = div()
+            .id(("recent-open", index))
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .min_h(px(arcade::TOUCH_TARGET))
+            .justify_center()
+            .gap(px(4.))
+            .rounded(px(arcade::CONTROL_RADIUS))
+            .active(move |style| style.bg(rgb(active_bg)))
+            .on_click(window.listener_for(entity, move |app, _, window, cx| {
+                if !disabled {
+                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                    app.open_catalog_row(opened.scope.clone(), opened.id.clone(), window, cx);
+                }
+            }))
+            .when_some(recent.role_caption(self), |card, text| {
+                let tone = match recent.status {
+                    catalog::ProjectStatus::NeedsApproval => Tone::Warning,
+                    catalog::ProjectStatus::Live => Tone::Success,
+                    catalog::ProjectStatus::Idle => Tone::Muted,
+                };
+                card.child(arcade::eyebrow(palette, tone, text, cx))
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .min_w_0()
+                    .child(arcade::cartridge(palette, recent.cartridge(), true))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_weight(if is_subordinate {
+                                gpui::FontWeight::MEDIUM
+                            } else {
+                                gpui::FontWeight::SEMIBOLD
+                            })
+                            .text_color(rgb(palette.fg))
+                            .child(title),
+                    )
+                    .children(catalog::status_or_age(
+                        palette,
+                        recent.status,
+                        recent.updated_at,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_sm()
+                            .text_color(rgb(palette.muted))
+                            .child("›"),
+                    ),
+            )
+            .child(
+                div()
+                    .pl(px(22.))
+                    .min_w_0()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_xs()
+                    .truncate()
+                    .text_color(rgb(palette.muted))
+                    .child(subtitle),
+            );
+        // Quiet and once per folder: the thread is what the row is for.
+        let offer = offers_project.then(|| {
+            let name = projects::folder_name(&recent.scope.project);
+            button(
+                ("recent-project-actions", index),
+                if actions_open { "Close" } else { "+ Project" },
+            )
+            .ghost()
+            .px_2()
+            .text_xs()
+            .min_w(px(arcade::TOUCH_TARGET))
+            .accessibility_label(if actions_open {
+                "Close project choices".to_owned()
+            } else {
+                format!("Add {name} to a project")
+            })
+            .disabled(disabled)
+            .on_click(window.listener_for(entity, move |app, _, _, cx| {
+                app.projects_ui.activity_actions = (!actions_open).then(|| action_key.clone());
+                cx.notify();
+            }))
+        });
         arcade::card(palette)
             .gap(px(8.))
             .bg(rgb(card_bg))
             .border_color(rgb(catalog::status_border(palette, recent.status)))
             .child(
                 div()
-                    .id(("recent-open", index))
                     .flex()
-                    .flex_col()
-                    .min_h(px(arcade::TOUCH_TARGET))
-                    .justify_center()
+                    .items_center()
                     .gap(px(4.))
-                    .rounded(px(arcade::CONTROL_RADIUS))
-                    .active(move |style| style.bg(rgb(active_bg)))
-                    .on_click(window.listener_for(entity, move |app, _, window, cx| {
-                        if !disabled {
-                            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                            app.open_catalog_row(
-                                opened.scope.clone(),
-                                opened.id.clone(),
-                                window,
-                                cx,
-                            );
-                        }
-                    }))
-                    .when_some(recent.role_caption(self), |card, text| {
-                        let tone = match recent.status {
-                            catalog::ProjectStatus::NeedsApproval => Tone::Warning,
-                            catalog::ProjectStatus::Live => Tone::Success,
-                            catalog::ProjectStatus::Idle => Tone::Muted,
-                        };
-                        card.child(arcade::eyebrow(palette, tone, text, cx))
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .min_w_0()
-                            .child(arcade::cartridge(palette, recent.cartridge(), true))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .font_weight(if is_subordinate {
-                                        gpui::FontWeight::MEDIUM
-                                    } else {
-                                        gpui::FontWeight::SEMIBOLD
-                                    })
-                                    .text_color(rgb(palette.fg))
-                                    .child(title),
-                            )
-                            .when_some(catalog::status_badge(recent.status), |row, (tone, text)| {
-                                row.child(arcade::status_pill(palette, tone, text, cx))
-                            })
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .font_family(cx.theme().mono_font_family.clone())
-                                    .text_sm()
-                                    .text_color(rgb(palette.muted))
-                                    .child("›"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .pl(px(22.))
-                            .min_w_0()
-                            .font_family(cx.theme().mono_font_family.clone())
-                            .text_xs()
-                            .truncate()
-                            .text_color(rgb(palette.muted))
-                            .child(subtitle),
-                    ),
+                    .min_w_0()
+                    .child(open)
+                    .children(offer),
             )
-            .when(unassigned && !is_subordinate, |card| {
-                card.child(
-                    button(
-                        ("recent-project-actions", index),
-                        if actions_open {
-                            "Close project actions"
-                        } else {
-                            "Project actions"
-                        },
-                    )
-                    .disabled(disabled)
-                    .on_click(window.listener_for(
-                        entity,
-                        move |app, _, _, cx| {
-                            app.projects_ui.activity_actions =
-                                (!actions_open).then(|| action_key.clone());
-                            cx.notify();
-                        },
-                    )),
-                )
-            })
-            .when(unassigned && !is_subordinate && actions_open, |card| {
+            .when(offers_project && actions_open, |card| {
                 card.child(
                     row()
                         .child(
-                            button(("recent-make-project", index), "Make project")
-                                .flex_1()
-                                .disabled(self.busy)
-                                .accessibility_label("Make project from this folder")
-                                .on_click(window.listener_for(
-                                    entity,
-                                    move |app, _, window, cx| {
-                                        let name = projects::folder_name(&folder);
-                                        app.send_edit(
-                                            Ok(defined::create_from_folder(&folder)),
-                                            After::Home(format!("Made project {name}.")),
-                                            window,
-                                            cx,
-                                        );
-                                    },
-                                )),
+                            button(
+                                ("recent-make-project", index),
+                                "New project from this folder",
+                            )
+                            .flex_1()
+                            .disabled(self.busy)
+                            .accessibility_label("New project from this folder")
+                            .on_click(window.listener_for(
+                                entity,
+                                move |app, _, window, cx| {
+                                    let name = projects::folder_name(&folder);
+                                    app.send_edit(
+                                        Ok(defined::create_from_folder(&folder)),
+                                        After::Home(format!("Made project {name}.")),
+                                        window,
+                                        cx,
+                                    );
+                                },
+                            )),
                         )
                         .when(has_projects, |row| {
                             row.child(
-                                button(("recent-join", index), "Add to project…")
+                                button(("recent-join", index), "Existing project…")
                                     .flex_1()
                                     .disabled(self.busy)
-                                    .accessibility_label("Add folder to project")
+                                    .accessibility_label("Add this folder to an existing project")
                                     .on_click(window.listener_for(
                                         entity,
                                         move |app, _, window, cx| {
@@ -2266,6 +2434,65 @@ impl Mobile {
             })
     }
 
+    /// Threads this host has that the list below may lack: its history is
+    /// still being read, or could not be. The saved-copy line at the top says
+    /// the same while it shows.
+    pub(crate) fn history_notice(
+        &self,
+        entity: &gpui::Entity<Self>,
+        window: &Window,
+        cx: &App,
+    ) -> Option<gpui::Div> {
+        if self.screen == Screen::Projects && self.projects_ui.saved_at.is_some() {
+            return None;
+        }
+        // Its own card says what to do; asking for the history again cannot help.
+        if self.catalog.refused() {
+            return None;
+        }
+        let palette = Palette::get(cx);
+        match &self.projects_ui.history_state {
+            History::Loading => Some(column().child(note("Loading earlier threads…", palette))),
+            History::Failed(message) => Some(
+                column()
+                    .child(arcade::banner(
+                        palette,
+                        Tone::Warning,
+                        "EARLIER THREADS",
+                        format!(
+                            "Earlier threads did not load, so this list is incomplete. {message}"
+                        ),
+                        cx,
+                    ))
+                    .child(
+                        row()
+                            .child(button("retry-activity-history", "Retry").on_click(
+                                window.listener_for(entity, |app, _, window, cx| {
+                                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                    app.load_history(window, cx);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(
+                                button("dismiss-activity-history-error", "Dismiss")
+                                    .ghost()
+                                    .on_click(window.listener_for(entity, |app, _, _, cx| {
+                                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                        app.projects_ui.history_state = History::Idle;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            ),
+            History::Idle | History::Ready => None,
+        }
+    }
+
+    /// Whether the list can say that something is not on this host.
+    pub(crate) fn history_complete(&self) -> bool {
+        self.projects_ui.history_fresh
+    }
+
     fn home_footer(
         &self,
         entity: &gpui::Entity<Self>,
@@ -2273,57 +2500,44 @@ impl Mobile {
         cx: &App,
     ) -> gpui::AnyElement {
         let (rows, remaining) = self.shown_home_rows();
-        if remaining > 0 {
-            return button("recent-more", format!("Show more · {remaining}"))
-                .on_click(window.listener_for(entity, |app, _, _, cx| {
-                    app.projects_ui.shown = app
-                        .projects_ui
-                        .shown
-                        .max(defined::RECENT_PAGE)
-                        .saturating_add(defined::RECENT_PAGE);
-                    app.sync_home_list();
-                    cx.notify();
-                }))
-                .into_any_element();
-        }
-        if matches!(rows.last(), Some(HomeRow::Recent(_))) {
-            return div().into_any_element();
-        }
         let palette = Palette::get(cx);
-        match &self.projects_ui.history_state {
-            History::Loading => note("Loading activity…", palette).into_any_element(),
-            History::Failed(message) => arcade::banner_dismiss(
-                palette,
-                Tone::Warning,
-                "ACTIVITY",
-                format!("Thread history did not load. {message}"),
-                "dismiss-activity-history-error",
-                window.listener_for(entity, |app, _, _, cx| {
-                    app.projects_ui.history_state = History::Idle;
-                    cx.notify();
-                }),
-                cx,
-            )
-            .into_any_element(),
-            History::Idle | History::Ready
-                if self
-                    .projects_ui
-                    .home_rows
-                    .as_ref()
-                    .is_some_and(|rows| !rows.query.trim().is_empty()) =>
-            {
-                let found_project = rows
-                    .iter()
-                    .any(|row| matches!(row, HomeRow::Project(..) | HomeRow::Folder(..)));
-                let message = if found_project {
-                    "No matching sessions on this host."
-                } else {
-                    "No matching sessions or projects on this host."
-                };
-                note(message, palette).into_any_element()
-            }
-            History::Idle | History::Ready => div().into_any_element(),
-        }
+        let listed = matches!(rows.last(), Some(HomeRow::Recent(_)));
+        let searching = self
+            .projects_ui
+            .home_rows
+            .as_ref()
+            .is_some_and(|rows| !rows.query.trim().is_empty());
+        let notice = self.history_notice(entity, window, cx);
+        let unmatched = (searching && !listed && notice.is_none()).then(|| {
+            let found_project = rows
+                .iter()
+                .any(|row| matches!(row, HomeRow::Project(..) | HomeRow::Folder(..)));
+            let message = match (self.history_complete(), found_project) {
+                (false, _) => "No matches so far. This host's earlier threads are not loaded.",
+                (true, true) => "No matching sessions on this host.",
+                (true, false) => "No matching sessions or projects on this host.",
+            };
+            note(message, palette)
+        });
+        column()
+            .when(remaining > 0, |footer| {
+                footer.child(
+                    button("recent-more", format!("Show more · {remaining}")).on_click(
+                        window.listener_for(entity, |app, _, _, cx| {
+                            app.projects_ui.shown = app
+                                .projects_ui
+                                .shown
+                                .max(defined::RECENT_PAGE)
+                                .saturating_add(defined::RECENT_PAGE);
+                            app.sync_home_list();
+                            cx.notify();
+                        }),
+                    ),
+                )
+            })
+            .children(notice)
+            .children(unmatched)
+            .into_any_element()
     }
 
     pub(super) fn new_project_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2529,6 +2743,18 @@ impl Mobile {
         let Some(folder) = project.folders.first().cloned() else {
             return;
         };
+        self.start_thread_in_folder(folder, window, cx);
+    }
+
+    /// Start a fresh draft in exactly this folder on the standard or default
+    /// route, or ask for the route first.
+    fn start_thread_in_folder(
+        &mut self,
+        folder: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.interrupt_tap();
         self.project = Some(folder);
         self.route_pick = RoutePick::NewThread;
         match self.new_thread_route() {
@@ -2666,9 +2892,12 @@ impl Mobile {
                             .text_color(rgb(palette.fg))
                             .child(title),
                     )
-                    .when_some(catalog::status_badge(recent.status), |row, (tone, text)| {
-                        row.child(arcade::status_pill(palette, tone, text, cx))
-                    })
+                    .children(catalog::status_or_age(
+                        palette,
+                        recent.status,
+                        recent.updated_at,
+                        cx,
+                    ))
                     .child(
                         div()
                             .flex_shrink_0()
@@ -2765,7 +2994,7 @@ impl Mobile {
                 if matches!(row, RecentRow::Thread(_)) {
                     super::scroll_test::record_row(index);
                 }
-                self.recent_list_row(row, index, Some(project), &cx.entity(), window, cx)
+                self.recent_list_row(row, index, Some(project), false, &cx.entity(), window, cx)
             }
             None if cached.rows.is_empty() => arcade::card(palette)
                 .child(note(
@@ -2864,7 +3093,12 @@ impl Mobile {
                                             .and_then(|p| defined::remove_folder(p, &remove));
                                         // Already gone: another device removed it.
                                         if let Some(edit) = edit.transpose() {
-                                            app.send_edit(edit, After::Stay, window, cx);
+                                            app.send_edit(
+                                                edit,
+                                                After::Stay(Saved::Choice),
+                                                window,
+                                                cx,
+                                            );
                                         }
                                     })),
                             ),
@@ -2898,7 +3132,7 @@ impl Mobile {
                                     };
                                     app.send_edit(
                                         Ok(defined::pin(&project, !pinned)),
-                                        After::Stay,
+                                        After::Stay(Saved::Choice),
                                         window,
                                         cx,
                                     );
@@ -3010,6 +3244,14 @@ impl Mobile {
                     })),
             );
         }
+        if let Some(folder) = project.folders.first().cloned() {
+            view = view.child(button("project-memory", "Memory").disabled(busy).on_click(
+                cx.listener(move |app, _, window, cx| {
+                    app.interrupt_tap();
+                    app.open_folder_memory(folder.clone(), window, cx);
+                }),
+            ));
+        }
         if several {
             let mut chips = row().flex_wrap().gap_2();
             for (index, folder) in project.folders.iter().enumerate() {
@@ -3067,7 +3309,7 @@ impl Mobile {
                                         )
                                     });
                                     if let Some(edit) = edit {
-                                        app.send_edit(edit, After::Stay, window, cx);
+                                        app.send_edit(edit, After::Stay(Saved::Name), window, cx);
                                     }
                                 })),
                         ),
@@ -3094,7 +3336,12 @@ impl Mobile {
                                         )
                                     });
                                     if let Some(edit) = edit {
-                                        app.send_edit(Ok(edit), After::Stay, window, cx);
+                                        app.send_edit(
+                                            Ok(edit),
+                                            After::Stay(Saved::Repository),
+                                            window,
+                                            cx,
+                                        );
                                     }
                                 })),
                         ),
@@ -3122,7 +3369,7 @@ impl Mobile {
                                                         &checkout_id,
                                                         SessionStart::Checkout,
                                                     )),
-                                                    After::Stay,
+                                                    After::Stay(Saved::Choice),
                                                     window,
                                                     cx,
                                                 );
@@ -3138,7 +3385,7 @@ impl Mobile {
                                                         &worktree_id,
                                                         SessionStart::Worktree,
                                                     )),
-                                                    After::Stay,
+                                                    After::Stay(Saved::Choice),
                                                     window,
                                                     cx,
                                                 );
@@ -3624,7 +3871,7 @@ impl Mobile {
                         .disabled(busy)
                         .on_click(cx.listener(move |app, _, window, cx| {
                             let edit = app.read_rules(&save_id, cx);
-                            app.send_edit(edit, After::Stay, window, cx);
+                            app.send_edit(edit, After::Stay(Saved::WorkerRules), window, cx);
                         })),
                 ),
             )
@@ -3713,7 +3960,7 @@ fn restored_directory(saved: SavedDirectory) -> remote::Directory {
     }
 }
 
-fn now_millis() -> i64 {
+pub(super) fn now_millis() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| since.as_millis() as i64)
@@ -3841,9 +4088,33 @@ impl Mobile {
 
     /// The host's catalog is in for the first time since this host was
     /// adopted: save Home with its rows.
-    pub(crate) fn catalog_arrived(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn catalog_arrived(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !std::mem::replace(&mut self.projects_ui.catalog_saved, true) {
             self.save_home_soon(cx);
+        } else if self.directory.support.projects {
+            // Back after an interruption: a session that ended meanwhile is
+            // no longer live and is not in the history read before it.
+            self.projects_ui.history_fresh = false;
+        }
+        self.read_missing_home(window, cx);
+        #[cfg(any(target_os = "ios", all(target_os = "android", feature = "android-fcm")))]
+        self.retry_tap_when_back(window, cx);
+    }
+
+    /// The host's whole list says that no request waits any more.
+    pub(crate) fn requests_settled(&mut self, _cx: &mut Context<Self>) {
+        #[cfg(target_os = "ios")]
+        self.clear_settled_alerts(_cx);
+    }
+
+    /// The host answers. Read the parts of Home that failed while it did not.
+    pub(super) fn read_missing_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ui = &self.projects_ui;
+        if !ui.directory_fresh {
+            // Its arrival reads the history too.
+            self.refresh_projects(window, cx);
+        } else if !ui.history_fresh && !matches!(ui.history_state, History::Loading) {
+            self.load_history(window, cx);
         }
     }
 
@@ -3869,7 +4140,12 @@ impl Mobile {
     }
 
     /// The line that says Home is a saved copy, while it is one.
-    pub(super) fn saved_home_note(&self, cx: &App) -> Option<gpui::Div> {
+    pub(super) fn saved_home_note(
+        &self,
+        entity: &Entity<Self>,
+        window: &Window,
+        cx: &App,
+    ) -> Option<gpui::Div> {
         let saved_at = self.projects_ui.saved_at?;
         let palette = Palette::get(cx);
         let age = ox_desk_core::usage::overview::ago((now_millis() - saved_at) / 1000);
@@ -3887,11 +4163,28 @@ impl Mobile {
             History::Loading => Reply::Waiting,
             _ => Reply::Failed,
         };
+        // While a reply is still due the line says so, and there is nothing to retry.
+        let failed = directory != Reply::Waiting
+            && history != Reply::Waiting
+            && (directory == Reply::Failed || history == Reply::Failed);
         let text = crate::launch_cache::note(&age, directory, history);
         Some(
             row()
                 .child(arcade::status_pill(palette, Tone::Muted, "SAVED", cx))
-                .child(div().flex_1().min_w(px(160.)).child(note(text, palette))),
+                .child(div().flex_1().min_w(px(160.)).child(note(text, palette)))
+                .when(failed, |row| {
+                    row.child(
+                        button("retry-saved-home", "Retry").on_click(window.listener_for(
+                            entity,
+                            |app, _, window, cx| {
+                                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                app.read_missing_home(window, cx);
+                                app.ask_live_list_again();
+                                cx.notify();
+                            },
+                        )),
+                    )
+                }),
         )
     }
 }

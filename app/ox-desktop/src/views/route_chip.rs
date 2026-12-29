@@ -26,6 +26,12 @@ pub(super) struct Picker {
     /// Only the model picker is a searchable shared `ModelPicker`.
     models: Option<(Entity<ModelPicker>, Subscription)>,
 }
+impl Picker {
+    /// Effort or Speed, whose short lists have no text field of their own.
+    pub(super) fn is_tuning(&self) -> bool {
+        self.kind != Kind::Model
+    }
+}
 /// The one route value the composer's model pill and the sidebar AGENT picker both show:
 /// "<runtime> · <model>", with the runtime's default model named.
 pub(super) fn route_value(store: &Store, owner: Option<&str>) -> String {
@@ -94,6 +100,25 @@ fn native_route(id: &str) -> Option<Route> {
         .find(|r| r.executable() == executable)
         .map(|runtime| runtime.route(None))
 }
+/// Whether a tuning control offers anything to choose. A tier that is already set stays
+/// visible, so it can be put back to Default.
+fn tunable(caps: &Capabilities, settings: &Options, kind: Kind) -> bool {
+    match kind {
+        Kind::Model => true,
+        Kind::Effort => caps
+            .model_info(&settings.model)
+            .is_some_and(|model| !model.efforts.is_empty()),
+        Kind::Speed => {
+            caps.speed
+                && (settings.tier.is_some()
+                    || caps
+                        .catalog
+                        .get(&settings.model)
+                        .is_some_and(|tiers| !tiers.is_empty()))
+        }
+    }
+}
+
 fn choices(caps: &Capabilities, settings: &Options, kind: Kind) -> Vec<(String, Choice)> {
     match kind {
         Kind::Model => vec![],
@@ -392,21 +417,14 @@ impl Workbench {
                 (_, true) => name.to_owned(),
                 (_, false) => format!("{name} · {value}"),
             };
-            if store.has_command_schema()
+            if (store.has_command_schema()
                 || matches!(
                     self.route.runtime,
                     Runtime::Antigravity | Runtime::OpenCode | Runtime::Oxa
-                )
+                ))
+                && !tunable(&store.command_caps(owner), &settings, kind)
             {
-                let caps = store.command_caps(owner);
-                if (kind == Kind::Speed && !caps.speed)
-                    || (kind == Kind::Effort
-                        && caps
-                            .model_info(&settings.model)
-                            .is_none_or(|m| m.efforts.is_empty()))
-                {
-                    continue;
-                }
+                continue;
             }
             let opened = self
                 .model_picker
@@ -420,22 +438,22 @@ impl Workbench {
             } else {
                 // The selected route and permissions lead. Tuning controls keep their direct
                 // entry points and only take extra space for an explicit choice.
-                let caption = if value == "Default" {
-                    name.to_owned()
+                let value = if value == "Default" {
+                    String::new()
                 } else {
-                    format!("{name} · {value}")
+                    value
                 };
-                crate::kit::toolbar_button(p, id, caption, enabled, open)
-                    .h(px(crate::kit::CHIP_HEIGHT))
-                    .px(px(crate::kit::SPACE_XS))
-                    .text_size(p.text(crate::appearance::Step::Meta))
+                crate::kit::chip(p, id, name, value, opened.is_some(), enabled, open)
             };
             let mut chip = div().min_w_0().child(control.tooltip(label));
             if let Some(picker) = opened {
                 let caps = store.command_caps(owner);
                 let mut panel = col()
                     .id("model-picker-list")
-                    .w((width - px(16.)).clamp(px(160.), px(420.)))
+                    // The model list needs room for ids and billing notes. Effort and Speed
+                    // are a few words each.
+                    .w((width - px(16.))
+                        .clamp(px(160.), px(if kind == Kind::Model { 420. } else { 200. })))
                     .max_h(px(380.))
                     .overflow_y_scroll()
                     .p_2()
@@ -449,13 +467,6 @@ impl Workbench {
                         s.model_picker = None;
                         s.picker_dismissed = Some(std::time::Instant::now());
                         cx.notify();
-                    }))
-                    .on_key_down(cx.listener(|s, e: &KeyDownEvent, _, cx| {
-                        if e.keystroke.key == "escape" {
-                            s.model_picker = None;
-                            cx.stop_propagation();
-                            cx.notify();
-                        }
                     }));
                 if let Some((models, _)) = &picker.models {
                     panel = panel.child(models.clone());

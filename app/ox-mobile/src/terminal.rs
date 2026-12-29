@@ -244,6 +244,8 @@ pub(crate) struct Terminal {
     find_enter: Option<Subscription>,
     find_missed: bool,
     copy_feedback: Option<Task<()>>,
+    /// Shows for a moment that a program copied something.
+    program_copied: Option<Task<()>>,
     /// The agent that runs here, when this is an agent's session.
     runtime: Option<Runtime>,
     /// The user wants fixes for misspelled words.
@@ -288,6 +290,8 @@ pub(crate) struct Terminal {
 struct Editor {
     state: Entity<TextareaState>,
     focus: FocusHandle,
+    /// The fewest and most lines it takes, which follow the room there is.
+    lines: (usize, usize),
     _events: Subscription,
 }
 
@@ -471,7 +475,8 @@ impl Terminal {
             terminal.forget_typing();
             #[cfg(target_os = "android")]
             if terminal.suggests {
-                terminal_spelling::release();
+                // GPUI reports a lost focus while it draws.
+                cx.defer(|_| terminal_spelling::release());
             }
             crate::mobile::hide_keyboard_on_blur(window, cx);
             cx.notify();
@@ -527,6 +532,7 @@ impl Terminal {
             find_enter: None,
             find_missed: false,
             copy_feedback: None,
+            program_copied: None,
             runtime: None,
             suggests: crate::preferences::terminal_spelling(),
             replaces_text: false,
@@ -798,6 +804,7 @@ impl Terminal {
         self.allow_clipboard_reads = false;
         self.notice = None;
         self.focused = false;
+        self.program_copied = None;
         self.closed_by_user = false;
         self.set_composing(None);
         self.key_repeat = None;
@@ -1079,7 +1086,10 @@ impl Terminal {
                 self.notice(notice, window, cx);
                 !bell_only
             }
-            Event::Sessions { .. } | Event::Closed { .. } | Event::Unknown(_) => false,
+            Event::Sessions { .. }
+            | Event::Closed { .. }
+            | Event::Login { .. }
+            | Event::Unknown(_) => false,
         }
     }
 
@@ -1094,15 +1104,12 @@ impl Terminal {
                 self.program_title = (!title.is_empty()).then_some(title)
             }
             TerminalNotice::CommandOutput { text } | TerminalNotice::ClipboardWrite { text } => {
-                cx.write_to_clipboard(ClipboardItem::new_string(text))
+                self.program_copy(text, cx)
             }
             TerminalNotice::ClipboardRead { id } => {
                 self.clipboard_request = Some(id);
                 self.expire_clipboard_request(id, cx);
-                if self.allow_clipboard_reads
-                    && self.is_terminal_focused(window)
-                    && window.is_window_active()
-                {
+                if self.allow_clipboard_reads && self.in_use(window) {
                     self.clipboard_reply(true, cx);
                 }
             }
@@ -1125,6 +1132,41 @@ impl Terminal {
                 });
             }
         }
+    }
+
+    /// Whether the person has this terminal in front of them. Hiding the
+    /// software keyboard to read the output does not change that.
+    fn in_use(&self, window: &Window) -> bool {
+        self.visible && window.is_window_active()
+    }
+
+    fn program_copy(&mut self, text: String, cx: &mut Context<Self>) {
+        let cleared = text.is_empty();
+        let copied = crate::turn_review::write_clipboard(&text);
+        if !copied {
+            // Clears the clipboard, or keeps text the phone refused for OX.
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+        if cleared {
+            return;
+        }
+        if !copied {
+            self.notice = Some(
+                "The copied text is too large for other apps. You can still paste it in OX.".into(),
+            );
+            return;
+        }
+        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+        let timer = cx
+            .background_executor()
+            .timer(std::time::Duration::from_secs(2));
+        self.program_copied = Some(cx.spawn(async move |this, cx| {
+            timer.await;
+            let _ = this.update(cx, |terminal, cx| {
+                terminal.program_copied = None;
+                cx.notify();
+            });
+        }));
     }
 
     fn operate(&mut self, input: Input) -> bool {
@@ -1291,6 +1333,11 @@ impl Terminal {
             cx.stop_propagation();
             return;
         }
+        // Back leaves the terminal; the shell must not read it as Escape.
+        #[cfg(target_os = "android")]
+        if event.keystroke.key == "escape" && crate::android_back::escape_is_back() {
+            return;
+        }
         match input::key(event, false, self.sticky_control, self.sticky_alt) {
             input::Input::Paste => self.paste_clipboard(cx),
             input::Input::Key(key) => {
@@ -1314,6 +1361,9 @@ impl Terminal {
     fn paste_clipboard(&mut self, cx: &mut Context<Self>) {
         if let Some(text) = input::clipboard(cx) {
             self.paste(text, PasteFrom::Elsewhere, cx);
+        } else {
+            self.notice = Some("No text to paste.".into());
+            cx.notify();
         }
     }
 
@@ -1753,8 +1803,8 @@ impl Terminal {
         }
     }
 
-    /// The way back to the prompt after scrolling up, or word of what just
-    /// happened, in the same corner.
+    /// The way back to the prompt after scrolling up, or word of a copy or a
+    /// refused fix, in the same corner.
     fn live_button(
         &self,
         palette: Palette,
@@ -1767,16 +1817,11 @@ impl Terminal {
             .right(px(8.))
             .flex()
             .occlude();
-        let said = if self.spelling_refused.is_some() {
-            Some("Prompt changed, nothing sent.")
-        } else {
-            (self.copy_feedback.is_some() && !self.can_copy()).then_some("Copied")
-        };
-        if let Some(said) = said {
+        if self.spelling_refused.is_some() {
             return Some(
                 corner.child(
                     div()
-                        .id("terminal-feedback")
+                        .id("terminal-fix-refused")
                         .role(gpui::Role::Status)
                         .px(px(12.))
                         .py(px(8.))
@@ -1785,7 +1830,17 @@ impl Terminal {
                         .border_1()
                         .border_color(rgb(palette.line_strong))
                         .text_sm()
-                        .child(said),
+                        .child("Prompt changed, nothing sent."),
+                ),
+            );
+        }
+        if self.program_copied.is_some() || self.copy_feedback.is_some() && !self.can_copy() {
+            return Some(
+                corner.child(
+                    div()
+                        .id("terminal-copied")
+                        .role(gpui::Role::Status)
+                        .child(arcade::status_pill(palette, Tone::Success, "Copied", cx)),
                 ),
             );
         }
@@ -2010,14 +2065,36 @@ impl Terminal {
         )
     }
 
+    /// Something of the terminal's own that Back closes before it leaves.
+    pub(crate) fn has_layer(&self) -> bool {
+        self.menu_open
+            || self.spelling_actions.is_some()
+            || self.key_panel
+            || self.display.search_open()
+            || self.display.font_field().is_some()
+    }
+
+    /// Close what [`Self::has_layer`] found, the one in front first.
+    pub(crate) fn close_layer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.menu_open {
+            self.menu_open = false;
+        } else if self.spelling_actions.take().is_some() {
+            // The word keeps its chip.
+        } else if self.display.search_open() {
+            self.close_find(window, cx);
+        } else if self.display.font_field().is_some() {
+            self.display.toggle_font_field(window, cx);
+            crate::mobile::Mobile::dismiss_keyboard(window, cx);
+        } else {
+            self.key_panel = false;
+        }
+        cx.notify();
+    }
+
     fn can_copy(&self) -> bool {
         self.grid
             .as_ref()
             .is_some_and(|grid| self.display.selected_text(grid).is_some())
-    }
-
-    fn send_keys(&mut self, keys: &str) -> bool {
-        self.type_input(Input::Keys { text: keys.into() })
     }
 
     /// Send what the user typed or pasted. The host follows it to the live end,
@@ -3134,11 +3211,12 @@ impl Terminal {
         if self.editor.is_none() {
             use gpui::Focusable as _;
             let enter = crate::preferences::load_enter_key();
+            let lines = Self::compose_lines(window);
             let state = cx.new(|cx| {
                 TextareaState::new(window, cx)
                     .submit_on_enter(enter == crate::preferences::EnterKey::Send)
                     .input_action(TextInputAction::Enter)
-                    .auto_grow(1, 5)
+                    .auto_grow(lines.0, lines.1)
                     .placeholder("Write to the terminal")
             });
             let focus = state.focus_handle(cx);
@@ -3146,10 +3224,16 @@ impl Terminal {
             self.editor = Some(Editor {
                 state,
                 focus,
+                lines,
                 _events: events,
             });
         }
         self.editor.as_ref().expect("the editor was just created")
+    }
+
+    /// As many lines as the message composer gets in the same room.
+    fn compose_lines(window: &Window) -> (usize, usize) {
+        crate::mobile::android_room(window, crate::android_ime::bottom_px()).composer_lines()
     }
 
     fn editor_event(
@@ -3218,6 +3302,11 @@ impl Terminal {
         }
         let editor = self.editor(window, cx);
         let (state, focus) = (editor.state.clone(), editor.focus.clone());
+        let lines = Self::compose_lines(window);
+        if let Some(editor) = self.editor.as_mut().filter(|editor| editor.lines != lines) {
+            editor.lines = lines;
+            state.update(cx, |state, cx| state.set_auto_grow(lines.0, lines.1, cx));
+        }
         let empty = state.read(cx).value().trim().is_empty();
         Some(
             div()
@@ -3490,7 +3579,8 @@ impl Render for Terminal {
         let palette = Palette::get(cx);
         let selecting = self.display.selecting();
         if selecting && !self.selecting {
-            arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+            // Android's Java refuses calls from inside a render.
+            cx.defer(|_| arcade::haptics::trigger(arcade::haptics::Haptic::Light));
         }
         self.selecting = selecting;
         self.suggests = crate::preferences::terminal_spelling();
@@ -3503,7 +3593,7 @@ impl Render for Terminal {
             if self.theme != Some(theme) && self.operate(Input::Theme { theme }) {
                 self.theme = Some(theme);
             }
-            let focused = self.is_terminal_focused(window) && window.is_window_active();
+            let focused = self.in_use(window);
             if self.focused != focused && self.operate(Input::Focus { focused }) {
                 self.focused = focused;
                 if focused {

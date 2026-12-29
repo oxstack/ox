@@ -134,7 +134,7 @@ grep -Fq 'OX_ANDROID_NATIVE_ONLY' "$normal_build" || die "the pilot cannot build
 if grep -Fq 'fcm-pilot' "$normal_build"; then
     die "the normal no-config build must not include the Firebase pilot project"
 fi
-for source in OxKeyboardInset.java OXQrScanner.java OXQrScannerActivity.java \
+for source in OxBack.java OxKeyboardInset.java OXQrScanner.java OXQrScannerActivity.java \
     OXDevicePrompt.java OXDevicePromptActivity.java; do
     grep -Fq "android/java/dev/ox/mobile/$source" "$normal_build" || die "the normal build lost $source"
 done

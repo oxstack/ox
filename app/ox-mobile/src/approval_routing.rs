@@ -12,6 +12,11 @@ impl PairingHint {
     pub(crate) fn parse(value: &str) -> Option<Self> {
         approval_ref::is_ref(value).then(|| Self(value.into()))
     }
+
+    #[cfg(target_os = "ios")]
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
 impl fmt::Debug for PairingHint {

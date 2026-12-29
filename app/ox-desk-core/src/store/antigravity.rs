@@ -2315,7 +2315,11 @@ impl Stream {
             Update::AgentText { message_id, text } => {
                 self.flush_user(t);
                 let (turn, item) = self.chunk(Chunk::Agent, message_id);
-                t.observe_delta(turn, item, DeltaTarget::Agent, text);
+                if replay {
+                    t.observe_delta(turn, item, DeltaTarget::Agent, text);
+                } else {
+                    t.observe_live_delta(turn, item, DeltaTarget::Agent, text);
+                }
             }
             Update::Thought { message_id, text } => {
                 self.flush_user(t);

@@ -405,6 +405,8 @@ pub(crate) struct SignInStatus {
     pub terminal: bool,
     /// This device's ID, as the host names it in `ox host devices`.
     pub device: Option<String>,
+    /// What the Settings rows count, from the same two replies.
+    pub facts: crate::settings_ui::HostFacts,
 }
 
 /// The saved agent accounts from one settings `ReadRows` snapshot.
@@ -436,7 +438,9 @@ pub(crate) fn sign_in_status(client: PairedClient) -> io::Result<SignInStatus> {
         });
         // The grant decides whether the sign-in can start, so an unreadable
         // account snapshot is reported without discarding it.
-        let (saved, account_error) = match client.settings(json!({"action":"read_rows"})).await {
+        let rows = client.settings(json!({"action":"read_rows"})).await;
+        let facts = crate::settings_ui::HostFacts::read(&devices, rows.as_ref().ok());
+        let (saved, account_error) = match rows {
             Ok(rows) => (accounts(&rows), None),
             Err(error) => (
                 Accounts {
@@ -454,6 +458,7 @@ pub(crate) fn sign_in_status(client: PairedClient) -> io::Result<SignInStatus> {
             account_error,
             terminal,
             device,
+            facts,
         })
     })
 }
@@ -475,9 +480,23 @@ pub(crate) fn favorite_models(client: PairedClient) -> io::Result<Vec<String>> {
     Ok(snapshot.favorites)
 }
 
+/// Start a provider sign-in, or attach to one again after the phone was away.
 pub(crate) fn login(client: PairedClient, request: OpenTerminal) -> io::Result<Operator> {
     let runtime = client::runtime()?;
-    runtime.block_on(client.operator(request))
+    runtime.block_on(client.keep_login(request))
+}
+
+/// End a sign-in on the connection it was opened with, before the host named it.
+pub(crate) fn abandon_login(operator: &Operator) {
+    if let Ok(runtime) = client::runtime() {
+        runtime.block_on(operator.end());
+    }
+}
+
+/// End a sign-in the host is keeping for this phone.
+pub(crate) fn end_login(client: PairedClient, login: String) -> io::Result<()> {
+    let runtime = client::runtime()?;
+    runtime.block_on(client.close_terminal(login))
 }
 
 /// One page of the host's new-project picker, as `browse_folders` answers it.
@@ -1661,6 +1680,9 @@ pub(crate) enum CatalogEvent {
     /// catalog ignores it; the All hosts overview shows a resumed host's
     /// new list only at this boundary.
     SnapshotComplete,
+    /// Every event of a later change to the waiting requests was sent. One
+    /// change takes several, and between them none may seem to wait.
+    RequestsChanged,
     Disconnected(String),
 }
 
@@ -1677,6 +1699,28 @@ fn send_snapshot(
                 .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "closed"))
         },
     )
+}
+
+fn send_delta(
+    sender: &flume::Sender<CatalogEvent>,
+    scope: Scope,
+    cursor: Cursor,
+    changes: Vec<Change>,
+) -> io::Result<()> {
+    let mut requests = false;
+    decode_delta(scope, cursor, changes, |event| {
+        requests |= matches!(
+            event,
+            LiveCatalogEvent::Waiting(..) | LiveCatalogEvent::DraftWaiting(..)
+        );
+        send_catalog(sender, event)
+    })?;
+    if requests {
+        sender
+            .send(CatalogEvent::RequestsChanged)
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "closed"))?;
+    }
+    Ok(())
 }
 
 /// A closed UI channel is how the screen asks the reader thread to stop.
@@ -1737,9 +1781,7 @@ pub(crate) fn watch_catalog(client: PairedClient) -> io::Result<CatalogWatch> {
                         scope,
                         changes,
                         cursor,
-                    }) => {
-                        decode_delta(scope, cursor, changes, |event| send_catalog(&sender, event))
-                    }
+                    }) => send_delta(&sender, scope, cursor, changes),
                     Ok(Server::Error { message, .. }) => {
                         let _ = sender.send(CatalogEvent::Disconnected(message));
                         break;

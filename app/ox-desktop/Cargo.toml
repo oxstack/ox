@@ -12,11 +12,16 @@ ox-host-web = { path = "../ox-host-web", features = ["client"] }
 base64 = "0.22"
 getrandom = "0.3"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+# The zone a new routine starts with. chrono already links it.
+iana-time-zone = "0.1"
 gpui.workspace = true
 gpui_platform.workspace = true
 ox-desk-core = { path = "../ox-desk-core" }
 ox-memory = { path = "../ox-memory" }
 gpui-component.workspace = true
+# Selectable plain text and the system's Reduce Motion setting, which gpui-component does not
+# re-export. Already in the tree through it.
+gpui-base = "=0.10.0"
 # The default icon bundle gpui-component draws (lucide subset); no new crate in the tree.
 gpui-kit-assets = "=0.10.0"
 flume = { version = "0.12", default-features = false, features = ["async"] }

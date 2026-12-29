@@ -122,11 +122,11 @@ test('sends fixed copy, the opaque reference and the APNs headers', async () => 
   assert.match(call.headers.authorization, /^bearer [\w-]+\.[\w-]+\.[\w-]+$/);
 
   assert.deepEqual(JSON.parse(call.payload), {
-    aps: { alert: { title: NOTIFICATION_TITLE, body: NOTIFICATION_BODY } },
+    aps: { alert: { title: NOTIFICATION_TITLE, body: NOTIFICATION_BODY }, sound: 'default' },
     ox: { approval_ref: APPROVAL_REF },
   });
   assert.deepEqual(buildApnsPayload('AbCdEfGhIjKlMnOpQrSt'), {
-    aps: { alert: { title: 'OX needs your approval', body: 'Open OX to review this request.' } },
+    aps: { alert: { title: 'OX needs your approval', body: 'Open OX to review this request.' }, sound: 'default' },
     ox: { approval_ref: 'AbCdEfGhIjKlMnOpQrSt' },
   });
 });
@@ -144,7 +144,7 @@ test('adds the pairing hint inside APNs approval data', async () => {
 
   assert.equal(outcome.status, Status.DELIVERED);
   assert.deepEqual(JSON.parse(transport.calls[0].payload), {
-    aps: { alert: { title: NOTIFICATION_TITLE, body: NOTIFICATION_BODY } },
+    aps: { alert: { title: NOTIFICATION_TITLE, body: NOTIFICATION_BODY }, sound: 'default' },
     ox: { approval_ref: APPROVAL_REF, pairing_hint: PAIRING_HINT },
   });
 });
