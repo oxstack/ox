@@ -6,14 +6,14 @@ use crate::{
     kit::{button, choice_button, col, danger_button, micro_label, row, small},
     platform::HostLink,
 };
-use editor::{DAYS, Draft, default_access};
+use editor::{Draft, default_access};
 use gpui::{prelude::*, *};
 use gpui_component::{Root, WindowExt};
 use ox_desk_core::{
     host_protocol::{Project, Scope},
     routines::{
         RoutineDefinition, RoutineRequest, RoutineResponse, RoutineRoute, RoutineRun,
-        RoutineSchedule, RoutineStatus, RoutineTime,
+        RoutineSchedule, RoutineStatus,
     },
     store::{Route, ThreadRow},
 };
@@ -463,41 +463,6 @@ fn label(p: Palette, title: &str, body: impl IntoElement) -> Div {
         .child(body)
 }
 
-fn trigger(definition: &RoutineDefinition) -> String {
-    let mut triggers = Vec::new();
-    if let Some(schedule) = &definition.schedule {
-        let calendar = match &schedule.time {
-            RoutineTime::Interval { hours } => format!("Every {hours} h"),
-            RoutineTime::Once { date, hour, minute } => format!("{date} · {hour:02}:{minute:02}"),
-            RoutineTime::Daily { hour, minute } => format!("Daily · {hour:02}:{minute:02}"),
-            RoutineTime::Weekly {
-                weekdays,
-                hour,
-                minute,
-            } => {
-                let days = weekdays
-                    .iter()
-                    .filter_map(|day| {
-                        day.checked_sub(1)
-                            .and_then(|index| DAYS.get(index as usize))
-                    })
-                    .copied()
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                format!("{days} · {hour:02}:{minute:02}")
-            }
-        };
-        triggers.push(format!("{calendar} {}", schedule.timezone));
-    }
-    if let Some(event) = &definition.event {
-        triggers.push(format!("{} / {}", event.source, event.name));
-    }
-    if triggers.is_empty() {
-        return "Run manually".into();
-    }
-    triggers.join(" · ")
-}
-
 fn status_label(status: RoutineStatus) -> &'static str {
     match status {
         RoutineStatus::Queued => "Queued",
@@ -656,7 +621,7 @@ impl Library {
                                 .child(small(p, state).flex_shrink_0().text_color(rgb(status))),
                         )
                         .child(small(p, self.scope(definition)).truncate())
-                        .child(small(p, trigger(definition)).truncate())
+                        .child(small(p, definition.trigger()).truncate())
                         .when_some(schedule, |row, next| row.child(small(p, next).truncate())),
                 ),
             );
@@ -719,7 +684,7 @@ impl Library {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(definition.title.clone()),
                     )
-                    .child(small(p, trigger(definition)))
+                    .child(small(p, definition.trigger()))
                     .when_some(self.next.get(&definition.id), |header, time| {
                         header.child(small(p, format!("Next run · {}", datetime(*time))))
                     })

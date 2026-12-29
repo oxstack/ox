@@ -20,10 +20,13 @@
 //! The Android event pump sends only enrollment controls here. A notification
 //! reference is handled by the paired approval navigation in the mobile view.
 
-use super::{Mobile, button};
+use super::{Mobile, alert_choices, button};
 use crate::approval_routing::{self, PairingHint};
 use crate::{
-    alert_settings::android::{SessionAlerts, session_alerts},
+    alert_settings::{
+        self, Event as AlertEvent, Preferences,
+        android::{SessionAlerts, session_alerts},
+    },
     android_alerts::{self, Attempt, HostStatus, Intent, Revocation},
     android_fcm::{self, Event, NotificationPermission, RegistrationId},
     arcade::{self, Palette, Tone},
@@ -214,6 +217,10 @@ pub(super) struct Alerts {
     /// A manual check asked for a fresh capability read. It is kept until the
     /// read can start, so a write already in flight is never replaced.
     session_alerts_refresh: bool,
+    /// The host's record of which kinds this phone wants, once read.
+    preferences: Option<Preferences>,
+    preferences_busy: bool,
+    preferences_task: Option<Task<()>>,
     error: Option<&'static str>,
     checks_remaining: u8,
     task: Option<Task<()>>,
@@ -249,14 +256,16 @@ impl Alerts {
             return error;
         }
         if self.busy || self.registering || !self.host_checked {
-            return "Checking approval alerts…";
+            return "Checking notifications…";
         }
         if self.on && self.permission == Some(NotificationPermission::Denied) {
             return "Allow notifications for OX Mobile in Android Settings.";
         }
         match self.host {
-            Some(HostStatus::NotConfigured) => "This host has not configured push alerts.",
-            None => "This host does not offer approval alerts.",
+            Some(HostStatus::NotConfigured) => {
+                "Push alerts are off on this host. Turn them on under Host push service."
+            }
+            None => "This host does not offer notifications. Update OX on the host.",
             Some(HostStatus::Enabled) if !self.on => {
                 "Off on this phone. Check again to update the host."
             }
@@ -271,7 +280,7 @@ impl Alerts {
             Some(HostStatus::Enabled) => "Enabled on the host. Check this phone's settings.",
             Some(HostStatus::Pending) => "Waiting for confirmation from the host relay.",
             Some(HostStatus::Disabled) if self.on && self.registered => {
-                "Delivery is off on the host. Turn off, then turn on to enroll again."
+                "This host stopped sending notifications. Turn them off and on again to fix it."
             }
             Some(HostStatus::Disabled) if self.on => "Turning on…",
             _ => "Off",
@@ -343,15 +352,16 @@ impl Mobile {
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .child(arcade::eyebrow(p, Tone::Accent, "APPROVAL ALERTS", cx))
+                    .child(arcade::eyebrow(p, Tone::Accent, "NOTIFICATIONS", cx))
                     .child(arcade::status_pill(p, pill_tone, pill_label, cx)),
             )
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(rgb(p.muted))
-                    .child("Get a notification when this host needs your approval."),
-            )
+            .child(div().text_sm().text_color(rgb(p.muted)).child(
+                if alerts.session_alerts.shows_control() {
+                    "Get a notification when this host needs you or a session ends."
+                } else {
+                    "Get a notification when this host needs you."
+                },
+            ))
             .when(needs_banner, |card| {
                 if alerts.error.is_some() {
                     card.child(arcade::banner_dismiss(
@@ -386,37 +396,42 @@ impl Mobile {
                         && (*enabled || supports_approval_buttons())
                 }),
                 |card, enabled| {
-                    let label = if enabled {
-                        "Turn off approval buttons"
-                    } else {
-                        "Enable approval buttons"
-                    };
                     card.child(
                         div()
                             .flex()
                             .flex_col()
-                            .gap_2()
-                            .child(div().text_sm().text_color(rgb(p.muted)).child(
-                                "Allow or deny from a notification after unlocking your phone.",
-                            ))
                             .child(
-                                button("toggle-android-approval-buttons", label)
-                                    .disabled(alerts.busy)
-                                    .on_click(cx.listener(move |app, _, window, cx| {
-                                        if !app.alerts.busy
-                                            && app.alerts.on
-                                            && app.alerts.host == Some(HostStatus::Enabled)
-                                            && app.alerts.actions == Some(enabled)
-                                        {
-                                            app.alerts.checks_remaining = 4;
-                                            app.enroll_android(
-                                                EnrollmentCommand::SetActions(!enabled),
-                                                window,
-                                                cx,
-                                            );
-                                        }
-                                    })),
-                            ),
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .min_h(px(arcade::TOUCH_TARGET))
+                                    .child(
+                                        Switch::new("toggle-android-approval-buttons")
+                                            .label("Allow and Deny buttons")
+                                            .checked(enabled)
+                                            .disabled(alerts.busy)
+                                            .on_change(cx.listener(
+                                                move |app, _: &bool, window, cx| {
+                                                    if !app.alerts.busy
+                                                        && app.alerts.on
+                                                        && app.alerts.host
+                                                            == Some(HostStatus::Enabled)
+                                                        && app.alerts.actions == Some(enabled)
+                                                    {
+                                                        app.alerts.checks_remaining = 4;
+                                                        app.enroll_android(
+                                                            EnrollmentCommand::SetActions(!enabled),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    }
+                                                },
+                                            )),
+                                    ),
+                            )
+                            .child(div().text_xs().text_color(rgb(p.muted)).child(
+                                "Allow or deny from a notification after unlocking your phone.",
+                            )),
                     )
                 },
             )
@@ -451,48 +466,64 @@ impl Mobile {
                             })),
                     ),
             )
+            .when_some(
+                alerts
+                    .preferences
+                    .filter(|_| alerts.on && alerts.host == Some(HostStatus::Enabled)),
+                |card, preferences| {
+                    card.child(arcade::section_rule(p, "NOTIFY ME ABOUT", cx))
+                        .child(alert_choices::row(
+                            preferences,
+                            AlertEvent::offered(alerts.session_alerts.is_on()),
+                            alerts.preferences_busy,
+                            |app, change, window, cx| {
+                                app.android_alert_preferences(Some(change), window, cx);
+                            },
+                            cx,
+                        ))
+                },
+            )
             .when(show_session_alerts, |card| {
                 let on = alerts.session_alerts.is_on();
                 let busy = alerts.session_alerts_busy || alerts.busy;
-                card.child(arcade::section_rule(p, "SESSION ALERTS", cx))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .min_h(px(arcade::TOUCH_TARGET))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .text_color(rgb(p.fg))
-                                            .child("Session alerts"),
-                                    )
-                                    .child(div().text_xs().text_color(rgb(p.muted)).child(
-                                        if alerts.session_alerts == SessionAlerts::Paused {
-                                            "Paused until this host can deliver alerts."
-                                        } else {
-                                            "Finished, failed and goal alerts."
-                                        },
-                                    )),
-                            )
-                            .child(
-                                Switch::new("android-session-alerts")
-                                    .accessibility_label("Session alerts")
-                                    .checked(on)
-                                    .disabled(busy)
-                                    .on_change(cx.listener(|app, on: &bool, window, cx| {
-                                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                                        app.set_session_alerts(*on, window, cx);
-                                    })),
-                            ),
-                    )
+                card.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .min_h(px(arcade::TOUCH_TARGET))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(rgb(p.fg))
+                                        .child("Session alerts"),
+                                )
+                                .child(div().text_xs().text_color(rgb(p.muted)).child(
+                                    if alerts.session_alerts == SessionAlerts::Paused {
+                                        "Paused until this host can deliver alerts."
+                                    } else {
+                                        "Also when a session finishes, fails or reaches its goal."
+                                    },
+                                )),
+                        )
+                        .child(
+                            Switch::new("android-session-alerts")
+                                .accessibility_label("Session alerts")
+                                .checked(on)
+                                .disabled(busy)
+                                .on_change(cx.listener(|app, on: &bool, window, cx| {
+                                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                                    app.set_session_alerts(*on, window, cx);
+                                })),
+                        ),
+                )
             })
             .when_some(alerts.session_alerts_error, |card, error| {
                 card.child(arcade::banner_dismiss(
@@ -508,6 +539,51 @@ impl Mobile {
                     cx,
                 ))
             })
+    }
+
+    /// Read which kinds this phone gets, or change one. Every alert follows
+    /// this record on the host, whichever provider delivers it.
+    fn android_alert_preferences(
+        &mut self,
+        change: Option<(AlertEvent, bool)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let binding = client.local_pairing_id().to_owned();
+        if self.alerts.binding.as_deref() != Some(binding.as_str()) || self.alerts.preferences_busy
+        {
+            return;
+        }
+        self.alerts.preferences_busy = true;
+        let task = cx.background_spawn(async move { alert_settings::preferences(&client, change) });
+        self.alerts.preferences_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |app, _, cx| {
+                if app.alerts.binding.as_deref() != Some(binding.as_str())
+                    || app
+                        .client
+                        .as_ref()
+                        .is_none_or(|client| client.local_pairing_id() != binding)
+                {
+                    return;
+                }
+                app.alerts.preferences_busy = false;
+                match result {
+                    Ok(preferences) => app.alerts.preferences = Some(preferences),
+                    // A failed read leaves the kinds hidden; a failed change
+                    // leaves them as they were and says so.
+                    Err(_) if change.is_some() => {
+                        app.alerts.error = Some("Could not change this host's alert preferences.");
+                    }
+                    Err(_) => {}
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
     }
 
     /// Bind the saved preference to the current pairing and ask the host for
@@ -1098,6 +1174,9 @@ impl Mobile {
                                 .is_some_and(NotificationPermission::allows_alerts)
                         {
                             app.refresh_session_alerts(window, cx);
+                            if app.alerts.preferences.is_none() {
+                                app.android_alert_preferences(None, window, cx);
+                            }
                         }
                     }
                     Err(error) => {

@@ -350,6 +350,7 @@ impl Panel {
                                 }
                                 Event::Sessions { .. }
                                 | Event::Closed { .. }
+                                | Event::Login { .. }
                                 | Event::Unknown(_) => {}
                                 Event::Review {
                                     review,

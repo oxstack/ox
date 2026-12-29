@@ -1,7 +1,7 @@
 //! Setup for alerts from the currently paired host: the phone's opt-in, the
 //! kinds of alert it wants, and the offer shown until it has chosen.
 
-use super::{Mobile, Screen, button};
+use super::{Mobile, Screen, alert_choices, button};
 use crate::{
     alert_settings::{self, ApprovalActions, Event, Preferences},
     arcade::{self, Palette, Tone},
@@ -15,7 +15,7 @@ use gpui::{
     AnyElement, AppContext as _, Context, IntoElement, ParentElement as _, Styled as _, Task,
     Window, div, prelude::FluentBuilder, px, rgb,
 };
-use gpui_component::{Disableable as _, Selectable as _, switch::Switch};
+use gpui_component::{Disableable as _, switch::Switch};
 use std::{
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
@@ -296,35 +296,22 @@ impl Mobile {
                 alerts.preferences.filter(|_| alerts.can_disable()),
                 |card, preferences| {
                     card.child(arcade::section_rule(p, "NOTIFY ME ABOUT", cx))
-                        .child(
-                            // Wraps at large text sizes; each control is a full
-                            // touch target and says what it is set to.
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .gap_2()
-                                .children(Event::ALL.map(|event| {
-                                    let active = preferences.get(event);
-                                    let next = !active;
-                                    button(event.control_id(), preferences.control_label(event))
-                                        .selected(active)
-                                        .toggled(active)
-                                        .disabled(alerts.preferences_busy)
-                                        .on_click(cx.listener(move |app, _, window, cx| {
-                                            arcade::haptics::trigger(
-                                                arcade::haptics::Haptic::Light,
-                                            );
-                                            app.alert_preferences(Some((event, next)), window, cx)
-                                        }))
-                                })),
-                        )
+                        .child(alert_choices::row(
+                            preferences,
+                            &Event::ALL,
+                            alerts.preferences_busy,
+                            |app, change, window, cx| {
+                                app.alert_preferences(Some(change), window, cx)
+                            },
+                            cx,
+                        ))
                 },
             )
             .when(alerts.approval_actions_visible(), |card| {
                 let on = alerts.approval_actions.is_on();
                 let busy = alerts.busy || alerts.approval_actions_request != 0;
                 let error = alerts.approval_actions_error;
-                card.child(arcade::section_rule(p, "APPROVAL ACTIONS", cx))
+                card.child(arcade::section_rule(p, "ALLOW AND DENY BUTTONS", cx))
                     .child(
                         div()
                             .flex()
@@ -342,7 +329,7 @@ impl Mobile {
                                         div()
                                             .text_sm()
                                             .text_color(rgb(p.fg))
-                                            .child("Actions on alerts"),
+                                            .child("Allow and Deny buttons"),
                                     )
                                     .child(div().text_xs().text_color(rgb(p.muted)).child(
                                         "Show Allow once and Deny on eligible approval alerts.",
@@ -350,7 +337,7 @@ impl Mobile {
                             )
                             .child(
                                 Switch::new("ios-approval-actions")
-                                    .accessibility_label("Approval actions")
+                                    .accessibility_label("Allow and Deny buttons on alerts")
                                     .checked(on)
                                     .disabled(busy)
                                     .on_change(cx.listener(|app, on: &bool, window, cx| {

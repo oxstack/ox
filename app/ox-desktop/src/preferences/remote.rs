@@ -854,7 +854,7 @@ fn pairing_expiry_summary(days: Option<u32>) -> String {
                 .any(|(preset, _)| *preset == Some(days)) =>
         {
             format!(
-                "Currently {days} days. Unused phone and desktop pairings expire after inactivity; worker host links are unaffected."
+                "Currently {days} days. Unused phone and desktop pairings expire after inactivity; worker links are unaffected."
             )
         }
         Some(days) => format!(

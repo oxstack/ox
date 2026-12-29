@@ -845,7 +845,7 @@ is free. OX skips queued questions the worker has stopped asking.
 For a request the parent may answer, your alert waits 90 seconds and is
 dropped if the parent answers first. To answer every worker request yourself, choose **I answer**
 under Worker requests: in OX Desktop at Settings › Accounts › Agents, on the
-phone at Settings › Host details › Per-agent defaults. The setting belongs to
+phone at Settings › Agents & sessions › Per agent. The setting belongs to
 the host and a project's `approvals` rule overrides it. A read-only Claude worker
 that finishes its plan reports back without waiting for anyone.
 The status includes the stock client's session ID when available.
@@ -994,7 +994,7 @@ A new worker link starts with launches, memory sync and session moves on. The re
 
 ### Set host use and agent guidance
 
-On the receiving machine, open **Settings → Host & Fleet → Worker links** and find the sending host under incoming links. Under **Host use**, choose **Automatic** to let eligible jobs find this machine through Auto or a label, or **By name** to reserve it for direct choices. A project placement rule naming this machine is a direct choice. Both hosts need Host use support for this preference to affect Auto placement.
+On the receiving machine, open **Settings → Host & Fleet → Worker links** and find the sending host under the links that can use this host. Under **When its agents use this host**, choose **Whenever it fits** to let eligible jobs find this machine through Auto or a label, or **Only when named** to reserve it for direct choices. A project placement rule naming this machine is a direct choice. Both hosts need a release with this setting for the preference to affect Auto placement.
 
 Use **Edit note for agents** to give that linked host guidance such as “Use for iOS simulator tests when I ask.” The next `list_ox_hosts` call from a session on that host shows the note and placement preference alongside the link’s grants. A remote worker discovers links from the machine running that worker. The note can enter the agent’s model context. Actual launch and command access come from the link’s separate grants.
 

@@ -8,7 +8,7 @@ use crate::{
 };
 use gpui::{
     AppContext as _, Context, Entity, EntityId, Focusable as _, IntoElement, ParentElement as _,
-    Styled as _, Subscription, Task, Window, div, px, rgb,
+    Styled as _, Subscription, Task, Window, div, prelude::FluentBuilder as _, px, rgb,
 };
 use gpui_component::{
     Disableable as _, Selectable as _,
@@ -53,6 +53,9 @@ pub(super) struct ProjectMemoryState {
     draft: Option<Draft>,
     filter: Option<(Entity<InputState>, Subscription)>,
     pairing: Option<String>,
+    /// The project whose notes are shown and can be added to.
+    project: Option<PathBuf>,
+    /// The conversation the screen was opened from, which it must still match.
     scope: Option<Scope>,
     all_scopes: bool,
     back: Option<Screen>,
@@ -69,7 +72,20 @@ impl ProjectMemoryState {
         if self.all_scopes {
             None
         } else {
-            self.scope.as_ref().map(|scope| scope.project.clone())
+            self.project.clone()
+        }
+    }
+
+    /// Whether a note is being written. One already on its way to the host is
+    /// no longer a form that Back could close.
+    pub(super) fn has_form(&self) -> bool {
+        self.pending.is_none() && self.draft.is_some()
+    }
+
+    pub(super) fn close_form(&mut self) {
+        if self.has_form() {
+            self.draft = None;
+            self.error = None;
         }
     }
 
@@ -95,6 +111,7 @@ impl ProjectMemoryState {
         self.draft = None;
         self.filter = None;
         self.pairing = None;
+        self.project = None;
         self.scope = None;
         self.all_scopes = false;
         self.back = None;
@@ -131,9 +148,30 @@ impl Mobile {
         let pairing = client.local_pairing_id().to_owned();
         self.navigate(Screen::ProjectMemory, window, cx);
         self.project_memory.reset();
+        self.project_memory.project = Some(scope.project.clone());
         self.project_memory.scope = Some(scope);
         self.project_memory.all_scopes = false;
         self.project_memory.back = Some(Screen::Conversation);
+        self.project_memory.pairing = Some(pairing);
+        self.init_memory_filter(window, cx);
+        self.refresh_project_memory(window, cx);
+    }
+
+    /// Open memory for a project from its own screen, without a conversation.
+    pub(super) fn open_folder_memory(
+        &mut self,
+        folder: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self.client.as_ref() else {
+            return;
+        };
+        let pairing = client.local_pairing_id().to_owned();
+        self.navigate(Screen::ProjectMemory, window, cx);
+        self.project_memory.reset();
+        self.project_memory.project = Some(folder);
+        self.project_memory.back = Some(Screen::Project);
         self.project_memory.pairing = Some(pairing);
         self.init_memory_filter(window, cx);
         self.refresh_project_memory(window, cx);
@@ -166,7 +204,7 @@ impl Mobile {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.project_memory.scope.is_none()
+        if self.project_memory.project.is_none()
             || self.project_memory.all_scopes == all_scopes
             || self.project_memory.pending.is_some()
             || self.project_memory.draft.is_some()
@@ -234,7 +272,7 @@ impl Mobile {
                 cx.notify();
             }
         });
-        let default_scope = if state.scope.is_some() && !state.all_scopes {
+        let default_scope = if state.project.is_some() && !state.all_scopes {
             ScopeChoice::Project
         } else {
             ScopeChoice::Global
@@ -295,7 +333,7 @@ impl Mobile {
             None => {
                 let tags = project_memory::parse_tags(&draft.tags.read(cx).value());
                 let project = match draft.scope {
-                    ScopeChoice::Project => state.scope.as_ref().map(|s| s.project.clone()),
+                    ScopeChoice::Project => state.project.clone(),
                     ScopeChoice::Global | ScopeChoice::Host => state.active_project(),
                 };
                 project_memory::Request::Add {
@@ -341,7 +379,7 @@ impl Mobile {
             project_memory::Request::Forget { project, .. } => (Pending::Forget, project.as_ref()),
         };
         if let Some(project) = request_project
-            && scope.as_ref().is_none_or(|s| &s.project != project)
+            && self.project_memory.project.as_ref() != Some(project)
         {
             return;
         }
@@ -425,9 +463,9 @@ impl Mobile {
 
     pub(super) fn project_memory_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::get(cx);
-        let project = self.project_memory.scope.as_ref().map(|scope| {
-            scope.project.file_name().map_or_else(
-                || scope.project.display().to_string(),
+        let project = self.project_memory.project.as_ref().map(|project| {
+            project.file_name().map_or_else(
+                || project.display().to_string(),
                 |name| name.to_string_lossy().into_owned(),
             )
         });
@@ -435,7 +473,7 @@ impl Mobile {
         let generation = state.generation;
         let busy = state.pending.is_some();
         let saving = matches!(state.pending, Some(Pending::Add | Pending::Edit));
-        let has_project = state.scope.is_some();
+        let has_project = state.project.is_some();
         let subtitle = if state.all_scopes || !has_project {
             "All global, host, and project memories on this host.".to_owned()
         } else {
@@ -609,6 +647,14 @@ impl Mobile {
                                 }),
                         ),
                     )
+                    .when(!has_project, |card| {
+                        card.child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(palette.muted))
+                                .child("For a project note, open that project and tap Memory."),
+                        )
+                    })
                     .child(arcade::eyebrow(palette, Tone::Muted, "KIND", cx))
                     .child(
                         div().flex().flex_wrap().gap_2().children(

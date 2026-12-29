@@ -142,7 +142,7 @@ impl Hosts {
                 }
                 if reply.host_use.is_none() {
                     return Err(io::Error::other(
-                        "The host did not confirm the Host use change.",
+                        "The host did not save this change. Check the note, refresh, then try again.",
                     ));
                 }
                 directory(selected.as_ref())
@@ -150,7 +150,7 @@ impl Hosts {
             |s, links, _| {
                 s.host_use_editor = None;
                 s.links = Some(links);
-                s.notice = "Host use saved.".into();
+                s.notice = "Saved.".into();
             },
         );
     }
@@ -363,26 +363,31 @@ impl Hosts {
         setting: &HostUse,
         cx: &mut Context<Self>,
     ) -> Div {
-        let mut controls = col().child("Host use").child(row().flex_wrap().children(
-            [("Automatic", false), ("By name", true)].map(|(label, by_name)| {
-                let id = id.to_owned();
-                let before = setting.clone();
-                kit::choice_button(
-                    p,
-                    (label, index),
-                    label,
-                    setting.by_name == by_name,
-                    !self.busy && setting.by_name != by_name,
-                    cx.listener(move |s, _, _, cx| {
-                        let after = HostUse {
-                            by_name,
-                            ..before.clone()
-                        };
-                        s.save_host_use(id.clone(), before.clone(), after, cx);
-                    }),
-                )
-            }),
-        ));
+        let mut controls =
+            col()
+                .child("When its agents use this host")
+                .child(row().flex_wrap().children(
+                    [("Whenever it fits", false), ("Only when named", true)].map(
+                        |(label, by_name)| {
+                            let id = id.to_owned();
+                            let before = setting.clone();
+                            kit::choice_button(
+                                p,
+                                (label, index),
+                                label,
+                                setting.by_name == by_name,
+                                !self.busy && setting.by_name != by_name,
+                                cx.listener(move |s, _, _, cx| {
+                                    let after = HostUse {
+                                        by_name,
+                                        ..before.clone()
+                                    };
+                                    s.save_host_use(id.clone(), before.clone(), after, cx);
+                                }),
+                            )
+                        },
+                    ),
+                ));
         if let Some((_, input)) = self
             .host_use_editor
             .as_ref()
@@ -780,7 +785,7 @@ impl Hosts {
                 section = section.child(kit::choice_button(
                     p,
                     ("worker-accept-moves", i),
-                    if grant.may_accept_moves { "Accept session moves · On" } else { "Accept session moves · Off" },
+                    if grant.may_accept_moves { "Allow session moves · On" } else { "Allow session moves · Off" },
                     grant.may_accept_moves,
                     !self.busy,
                     cx.listener(move |s, _, _, cx| {

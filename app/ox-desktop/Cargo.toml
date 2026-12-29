@@ -12,6 +12,8 @@ ox-host-web = { path = "../ox-host-web", features = ["client"] }
 base64 = "0.22"
 getrandom = "0.3"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+# The zone a new routine starts with. chrono already links it.
+iana-time-zone = "0.1"
 gpui.workspace = true
 gpui_platform.workspace = true
 ox-desk-core = { path = "../ox-desk-core" }

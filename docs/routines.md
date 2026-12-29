@@ -76,6 +76,11 @@ Choose **Every X hours** in the routine editor, or set the schedule in the CLI:
 }
 ```
 
+The editors in OX Desktop and on the phone start a new calendar routine in the
+timezone of the device it is written on, and show upcoming and past runs in that
+device's local time. Change the timezone if the routine should follow another
+place, such as a host that runs somewhere else.
+
 Intervals use elapsed hours on a fixed grid starting at the Unix epoch, so
 daylight saving changes leave the spacing intact. An hourly routine runs on
 the hour. Saving or resuming a routine starts with the next slot. After a

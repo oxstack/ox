@@ -102,6 +102,28 @@ pub(crate) fn show_error(message: &str) {
     });
 }
 
+/// The package's version code.
+pub(crate) fn app_build() -> Option<String> {
+    bridge::with_env(|env| {
+        let activity = bridge::activity(env)?;
+        let class = bridge::find_app_class(env, CLASS)?;
+        let build = env
+            .call_static_method(
+                &class,
+                jni::jni_str!("appBuild"),
+                jni::jni_sig!("(Landroid/app/Activity;)Ljava/lang/String;"),
+                &[JValue::Object(&activity)],
+            )
+            .and_then(|value| value.l())
+            .map_err(|error| {
+                let _ = env.exception_clear();
+                error.to_string()
+            })?;
+        Ok(bridge::get_string(env, &build))
+    })
+    .ok()
+}
+
 pub(crate) fn device_identity() -> Option<(String, String)> {
     bridge::with_env(|env| {
         let activity = bridge::activity(env)?;
