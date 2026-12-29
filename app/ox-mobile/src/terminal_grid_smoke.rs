@@ -13,6 +13,12 @@ pub(crate) fn requested() -> bool {
 
 #[cfg(target_os = "android")]
 pub(crate) fn requested() -> bool {
+    launch_flag("ox-terminal-grid-test")
+}
+
+/// Whether the launch intent carries this boolean extra.
+#[cfg(target_os = "android")]
+pub(crate) fn launch_flag(name: &str) -> bool {
     use gpui_mobile::android::jni::{activity, with_env};
     use jni::{jni_sig, jni_str, objects::JValue};
 
@@ -27,9 +33,7 @@ pub(crate) fn requested() -> bool {
             )
             .and_then(|value| value.l())
             .map_err(|error| error.to_string())?;
-        let key = env
-            .new_string("ox-terminal-grid-test")
-            .map_err(|error| error.to_string())?;
+        let key = env.new_string(name).map_err(|error| error.to_string())?;
         env.call_method(
             &intent,
             jni_str!("getBooleanExtra"),

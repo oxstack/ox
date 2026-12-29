@@ -482,6 +482,22 @@ impl Host {
                 {
                     return;
                 }
+                let plain = key.modifiers == Modifiers::default();
+                let escape = plain && key.key == "escape";
+                // What covers the conversation takes its own keys.
+                let conversation =
+                    host.palette.is_none() && host.preferences.is_none() && !host.covered();
+                let pane = host.panes[host.active].clone();
+                // Every Escape counts, whoever takes it, so that the next one does not stop
+                // a turn by accident.
+                let escape_on_its_own = escape && pane.update(cx, |pane, _| pane.escape_pressed());
+                if conversation
+                    && (crate::keymap::program_keeps(key, cfg!(target_os = "macos"))
+                        && pane.read(cx).inline_screen_focused(window, cx)
+                        || escape && pane.read(cx).escape_is_taken(window))
+                {
+                    return;
+                }
                 if toggle {
                     host.toggle_palette(window, cx);
                 } else if let Some(state) = &mut host.palette {
@@ -511,41 +527,36 @@ impl Host {
                     && (key.key == "escape" || binding == Some(Command::Shortcuts))
                 {
                     host.toggle_shortcut_list(window, cx);
-                } else if host.covered()
-                    && host.preferences.is_some()
-                    && key.key == "escape"
-                    && key.modifiers == Modifiers::default()
-                {
+                } else if host.covered() && host.preferences.is_some() && escape {
                     // Settings underneath listens for Esc as well, so close the
                     // top layer here.
                     host.close_top_overlay(window, cx);
                 } else if host.covered() && binding.is_none() {
                     // A picker or a game takes its own keys.
                     return;
-                } else if key.key == "escape"
-                    && key.modifiers == Modifiers::default()
-                    && host.panes[host.active].update(cx, |pane, cx| pane.close_find(window, cx))
-                {
+                } else if escape && conversation && host.usage_open {
+                    // Before anything under the popover.
+                    host.usage_open = false;
+                    cx.notify();
+                } else if escape && pane.update(cx, |pane, cx| pane.close_find(window, cx)) {
                     // Esc closed the transcript Find bar and returned focus.
-                } else if host.sidebar_edit.is_some()
-                    && key.key == "escape"
-                    && key.modifiers == Modifiers::default()
-                {
+                } else if host.sidebar_edit.is_some() && escape {
                     host.cancel_sidebar_edit(window, cx);
-                } else if host.drawer_open
-                    && key.key == "escape"
-                    && key.modifiers == Modifiers::default()
-                {
+                } else if host.drawer_open && escape {
                     host.close_drawer(window, cx);
-                } else if !host.drawer_open
-                    && binding.is_none()
-                    && key.modifiers == Modifiers::default()
-                    && matches!(key.key.as_str(), "up" | "down" | "tab")
-                    && host.preferences.is_none()
-                    && host.panes[host.active]
-                        .update(cx, |pane, cx| pane.mention_key(&key.key, window, cx))
+                } else if escape
+                    && conversation
+                    && pane.update(cx, |pane, cx| pane.escape(escape_on_its_own, window, cx))
                 {
-                    // The composer consumed the key while its file list was open.
+                    // The conversation closed something, or stopped the running turn.
+                } else if !escape
+                    && plain
+                    && binding.is_none()
+                    && conversation
+                    && !host.drawer_open
+                    && pane.update(cx, |pane, cx| pane.composer_key(&key.key, window, cx))
+                {
+                    // The composer's list or its prompt history used the key.
                 } else if let Some(action) = binding {
                     if !host.shortcut(action, window, cx) {
                         return;
@@ -557,6 +568,11 @@ impl Host {
                 cx.stop_propagation();
             });
         })
+    }
+    /// Note an Escape that closed something over this view, so that the next one does not
+    /// stop a turn by accident.
+    pub(crate) fn escape_pressed(&self, cx: &mut Context<Self>) {
+        self.panes[self.active].update(cx, |pane, _| pane.escape_pressed());
     }
     pub(super) fn palette_button(&self, cx: &mut Context<Self>) -> gpui_component::button::Button {
         let shortcut = crate::keymap::label(Command::Palette);

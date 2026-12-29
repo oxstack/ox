@@ -2,7 +2,7 @@ use super::{Mobile, Screen, button, remote};
 use crate::{
     arcade::{self, Palette, Tone},
     host_card::{CardAction, card_actions},
-    host_status::{self, ActivityCounts, resource_summary},
+    host_status::{self, ActivityCounts, counted, resource_summary},
 };
 use gpui::{
     App, Context, Div, ParentElement as _, Styled as _, Task, Window, div, prelude::FluentBuilder,
@@ -32,12 +32,14 @@ pub(super) enum Destination {
     Routines(Option<(String, String)>),
     /// One conversation, from Home's All hosts overview.
     Session(ox_desk_core::host_protocol::Scope, String),
-    /// Activity's Needs approval list, from Home's All hosts overview; Back
+    /// Activity's Needs you list, from Home's All hosts overview; Back
     /// returns Home.
     NeedsYou,
     /// That host's own Home, from Hosts or the overview. The host
     /// scope is chosen once the host is current.
     HostHome,
+    /// That host's own Home with this search, from an All hosts search.
+    HostSearch(gpui::SharedString),
 }
 
 const POLL: Duration = Duration::from_secs(30);
@@ -256,18 +258,22 @@ impl Mobile {
                 self.catalog.show_needs_approval(window, cx);
                 self.open_catalog(window, cx);
             }
-            Destination::HostHome => {
+            Destination::HostHome | Destination::HostSearch(_) => {
                 self.set_home_scope(crate::all_hosts::ScopeChoice::Host, window, cx);
                 // Connecting a different host already navigated Home.
                 if self.screen != Screen::Projects {
                     self.navigate(Screen::Projects, window, cx);
+                }
+                // Connecting cleared the search with the previous host's list.
+                if let Destination::HostSearch(query) = destination {
+                    self.catalog.set_search(query, window, cx);
                 }
             }
         }
     }
 
     /// The buttons on a saved host's card. Activity stays on that host's
-    /// Home, under ACTIVITY › Browse.
+    /// Home, under ACTIVITY › See all.
     pub(super) fn fleet_host_actions(
         &self,
         pairing: &str,
@@ -409,6 +415,14 @@ impl Mobile {
             .unwrap_or_default()
     }
 
+    /// What needs the user on a host, from the Hosts tab's last poll.
+    pub(super) fn fleet_approvals(&self, pairing: &str) -> Option<usize> {
+        let reading = self.fleet.hosts.get(pairing)?;
+        (reading.reachable == Some(true))
+            .then_some(reading.details.activity.as_ref()?)
+            .map(|activity| activity.approvals)
+    }
+
     pub(super) fn fleet_overview(&self, cx: &mut Context<Self>) -> Option<Div> {
         let total = self.hosts.iter().filter(|host| !host.legacy).count();
         if total == 0 {
@@ -477,7 +491,7 @@ impl Mobile {
                 attention = attention.child(
                     button(
                         ("fleet-approvals", index),
-                        format!("{name} · {approvals} awaiting approval"),
+                        format!("{name} · {}", counted(approvals, "needs you", "need you")),
                     )
                     .disabled(self.busy)
                     .on_click(cx.listener(move |app, _, window, cx| {
@@ -561,7 +575,11 @@ impl Mobile {
             }
             if reachable == Some(true) {
                 rows.push(note(
-                    format!("{} workers running", resources.running_workers),
+                    counted(
+                        resources.running_workers,
+                        "worker running",
+                        "workers running",
+                    ),
                     palette,
                 ));
             }
@@ -571,7 +589,7 @@ impl Mobile {
         if let Some(reading) = reading.filter(|reading| reading.reachable == Some(true)) {
             if let Some(activity) = &reading.details.activity {
                 rows.push(note(
-                    format!("{} active sessions", activity.running),
+                    counted(activity.running, "session running", "sessions running"),
                     palette,
                 ));
             }
@@ -588,7 +606,10 @@ impl Mobile {
                     .filter(|run| !run.status.terminal())
                     .count();
                 if running > 0 {
-                    rows.push(note(format!("{running} routine runs in progress"), palette));
+                    rows.push(note(
+                        counted(running, "routine running", "routines running"),
+                        palette,
+                    ));
                 }
                 if let Some(next) = routines.next_by_routine.values().min() {
                     rows.push(note(

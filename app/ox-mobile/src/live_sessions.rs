@@ -167,6 +167,24 @@ impl LiveSessions {
         out
     }
 
+    /// How many listed conversations, and drafts without a row, need the user.
+    #[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
+    pub(crate) fn waiting_count(&self) -> usize {
+        let listed = |scope: &Scope, id: &String| {
+            !self.archived_id(scope, id)
+                && self
+                    .sessions
+                    .get(scope)
+                    .is_some_and(|sessions| sessions.contains_key(id))
+        };
+        self.draft_waiting.len()
+            + self
+                .waiting
+                .iter()
+                .map(|(scope, ids)| ids.iter().filter(|id| listed(scope, id)).count())
+                .sum::<usize>()
+    }
+
     /// The listed rows that are not archived, as a saved copy keeps them.
     pub(crate) fn rows(&self) -> Vec<(Scope, SessionView)> {
         self.sessions

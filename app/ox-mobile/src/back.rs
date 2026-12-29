@@ -1,0 +1,102 @@
+//! What Back closes, in one place for the header button, the iOS edge swipe
+//! and Android's system Back. The nearest layer goes first, so one Back never
+//! skips a sheet, a paused game or the page behind it.
+
+/// The layers that can cover the screen itself.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Layers {
+    pub(crate) cabinet: bool,
+    pub(crate) session_actions: bool,
+    pub(crate) access_picker: bool,
+    pub(crate) file_preview: bool,
+    pub(crate) conversation_tools: bool,
+    /// Home's expanded More row.
+    pub(crate) home_actions: bool,
+    pub(crate) project_settings: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Step {
+    /// A request owns this screen, or an edit is open: Back stays in the app
+    /// and changes nothing.
+    Held,
+    Cabinet,
+    SessionActions,
+    AccessPicker,
+    FilePreview,
+    ConversationTools,
+    HomeActions,
+    ProjectSettings,
+    /// Leave for the screen before this one.
+    Screen,
+}
+
+/// The next thing Back does, or `None` at the root, where the phone decides.
+/// `held` only matters where Back would otherwise do something.
+pub(crate) fn next(layers: Layers, leaves_screen: bool, held: bool) -> Option<Step> {
+    let step = [
+        (layers.cabinet, Step::Cabinet),
+        (layers.session_actions, Step::SessionActions),
+        (layers.access_picker, Step::AccessPicker),
+        (layers.file_preview, Step::FilePreview),
+        (layers.conversation_tools, Step::ConversationTools),
+        (layers.home_actions, Step::HomeActions),
+        (layers.project_settings, Step::ProjectSettings),
+        (leaves_screen, Step::Screen),
+    ]
+    .into_iter()
+    .find_map(|(open, step)| open.then_some(step))?;
+    Some(if held { Step::Held } else { step })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_root_leaves_back_to_the_phone() {
+        assert_eq!(next(Layers::default(), false, false), None);
+        assert_eq!(
+            next(Layers::default(), false, true),
+            None,
+            "a pairing request at the root must not trap the user in the app"
+        );
+    }
+
+    #[test]
+    fn the_nearest_layer_closes_before_the_screen() {
+        let mut layers = Layers {
+            cabinet: true,
+            conversation_tools: true,
+            ..Layers::default()
+        };
+        assert_eq!(next(layers, true, false), Some(Step::Cabinet));
+        layers.cabinet = false;
+        assert_eq!(next(layers, true, false), Some(Step::ConversationTools));
+        layers.conversation_tools = false;
+        assert_eq!(next(layers, true, false), Some(Step::Screen));
+    }
+
+    #[test]
+    fn project_settings_returns_to_the_project() {
+        let layers = Layers {
+            project_settings: true,
+            ..Layers::default()
+        };
+        assert_eq!(next(layers, true, false), Some(Step::ProjectSettings));
+    }
+
+    #[test]
+    fn a_layer_on_a_root_screen_still_closes() {
+        let layers = Layers {
+            cabinet: true,
+            ..Layers::default()
+        };
+        assert_eq!(next(layers, false, false), Some(Step::Cabinet));
+    }
+
+    #[test]
+    fn a_pending_reply_holds_back_inside_the_app() {
+        assert_eq!(next(Layers::default(), true, true), Some(Step::Held));
+    }
+}

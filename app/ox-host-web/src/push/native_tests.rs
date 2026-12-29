@@ -1042,9 +1042,16 @@ async fn an_answered_ask_cancels_an_in_flight_enqueue() {
 }
 
 #[test]
+fn an_alert_leaves_the_worker_a_margin_for_a_fast_host_clock() {
+    // `MAX_LIFETIME_MS` in mobile-push-worker/src/worker.js.
+    let worker_limit = Duration::from_secs(10 * 60);
+    assert!(NATIVE_TTL + Duration::from_secs(60) <= worker_limit);
+}
+
+#[test]
 fn native_expiry_is_short_and_inside_the_client_lifetime() {
     for (lifetime, expected) in [
-        (Duration::from_secs(600), NATIVE_TTL),
+        (Duration::from_secs(24 * 60 * 60), NATIVE_TTL),
         (Duration::from_secs(5), Duration::from_secs(5)),
     ] {
         let before = epoch_ms();
@@ -1179,11 +1186,21 @@ async fn a_sent_session_alert_resolves_for_its_recipient_on_the_exact_live_route
     .await
     .unwrap();
     drop(tx);
-    native_notifications(app.clone(), service, queue.clone(), rx, |_, _| {
+    native_notifications(app.clone(), service.clone(), queue.clone(), rx, |_, _| {
         std::future::ready(true)
     })
     .await;
     assert_eq!(queue.calls().len(), 1);
+    let delivery_deadline = queue.calls()[0].expires_at();
+    assert!(
+        service
+            .session_alerts
+            .lock()
+            .unwrap()
+            .get(&phone, &suffix, delivery_deadline + 60 * 60 * 1000)
+            .is_some(),
+        "the notification is still on the phone after its delivery deadline"
+    );
     assert!(
         lookup_session_alert(&app, &other, &suffix)
             .await
@@ -1511,7 +1528,7 @@ async fn durable_fcm_session_alerts_need_the_opt_in_and_send_exact_typed_routes(
         assert_eq!(session.registration_version(), 1);
         assert!(session.expires_at() > epoch_ms());
         assert!(
-            session.expires_at() <= epoch_ms() + NATIVE_SESSION_TTL.as_millis() as i64,
+            session.expires_at() <= epoch_ms() + NATIVE_TTL.as_millis() as i64,
             "a session alert stays inside its local lifetime"
         );
     }

@@ -14,7 +14,11 @@ fn group(command: Command) -> &'static str {
         | Command::Sidebar
         | Command::Settings
         | Command::Shortcuts => "MOVE AROUND",
-        Command::Composer | Command::Find | Command::Stop | Command::Changes => "CONVERSATION",
+        Command::Composer
+        | Command::TerminalOrComposer
+        | Command::Find
+        | Command::Stop
+        | Command::Changes => "CONVERSATION",
         Command::Answer(_) | Command::SubmitAnswers => "ANSWER A REQUEST",
     }
 }
@@ -24,7 +28,9 @@ fn shortcut_groups() -> Vec<(&'static str, Vec<(String, &'static str)>)> {
     let mut groups: Vec<(&'static str, Vec<(String, &'static str)>)> = Vec::new();
     for binding in BINDINGS {
         let title = group(binding.command);
-        let row = (crate::keymap::label(binding.command), binding.description);
+        // The binding's own chord: one command can have two.
+        let keys = keys::keys(binding.chord, cfg!(target_os = "macos"));
+        let row = (keys, binding.description);
         match groups.iter_mut().find(|(name, _)| *name == title) {
             Some((_, rows)) => rows.push(row),
             None => groups.push((title, vec![row])),
@@ -59,7 +65,8 @@ impl Host {
         self.agent_picker = false;
         self.shortcut_list = None;
         if let Some((cabinet, _)) = self.cabinet.take() {
-            self.stashed_cabinet = Some(cabinet.update(cx, |cabinet, _| cabinet.set_aside()));
+            let left = cabinet.read(cx).left();
+            self.keep_run(&left);
         }
     }
 
@@ -77,17 +84,9 @@ impl Host {
         self.end_overlay(window, cx);
     }
 
-    pub(super) fn close_cabinet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.cabinet = None;
-        self.end_overlay(window, cx);
-    }
-
     /// Close the picker or the game that is on top.
     pub(super) fn close_top_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some((cabinet, _)) = &self.cabinet {
-            cabinet.update(cx, |cabinet, _| cabinet.flush_best());
-            self.close_cabinet(window, cx);
-        } else {
+        if !self.leave_cabinet(window, cx) {
             self.close_picker(window, cx);
         }
     }

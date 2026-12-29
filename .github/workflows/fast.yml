@@ -136,6 +136,8 @@ jobs:
       - run: python3 app/ci/contract.py --final
       - run: cargo clippy --manifest-path app/Cargo.toml --locked --workspace --all-targets -- -D warnings
       - run: cargo nextest run --manifest-path app/Cargo.toml --locked --workspace
+      # After the builds above, so the gpui-mobile checkout is already here.
+      - run: python3 -m unittest discover -s app/ci -p test_gpui_mobile_pin.py
       - run: cargo run --locked --manifest-path app/Cargo.toml -p ox-host-protocol -- --check
       - run: cargo build --locked --bin ox && cargo build --locked --manifest-path app/Cargo.toml -p ox-desktop -p ox-host
       - run: dbus-run-session -- app/ci/wayland-smoke.sh app/target/debug/ox-desktop

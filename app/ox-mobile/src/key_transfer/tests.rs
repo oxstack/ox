@@ -24,7 +24,7 @@ fn destination_pairing_requires_a_host_invitation() {
     );
     assert_eq!(
         PairDestination::from_clipboard(scoped).err(),
-        Some("Copy a host pairing link from the destination, without a conversation.")
+        Some("Copy a host invitation link from the destination, without a conversation.")
     );
     assert!(PairDestination::from_clipboard(host.into()).is_err());
     assert!(

@@ -420,7 +420,7 @@ impl Remote {
             .child(if self.session.is_some() {
                 "Scan in OX on your phone to pair and open this session."
             } else {
-                "Scan in OX on your phone, or paste the invitation link in Pair a host on your desktop."
+                "Scan in OX on your phone, or paste the invitation link in Settings → Hosts → Pair a host on another desktop."
             })
             .when_some(pair.short_code.as_ref().filter(|_| self.session.is_none()), |col, code| {
                 col.child(format!("Desktop pairing code · {code}"))

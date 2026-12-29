@@ -4,7 +4,7 @@ use super::Page;
 use crate::appearance::{Palette, Step};
 use crate::kit::{CHOICE_HEIGHT, CONTROL_RADIUS, SPACE_S};
 use gpui::{prelude::*, *};
-use gpui_component::button::Button;
+use gpui_component::{Selectable as _, button::Button};
 
 /// One option of a settings choice: the same control everywhere in the app.
 pub(super) use crate::kit::choice_button as segmented_button;
@@ -27,6 +27,7 @@ pub(super) fn nav_rail_item(
     crate::kit::nav_row(id, spoken, CHOICE_HEIGHT, true, click)
         .px(px(SPACE_S + 2.))
         .flex_shrink_0()
+        .selected(selected)
         .border_l_2()
         .border_color(if selected {
             Hsla::from(rgb(p.accent))

@@ -244,6 +244,14 @@ impl Workspace {
                 return;
             }
             let key = &event.keystroke;
+            if key.key == "escape"
+                && let Some(host) = owner
+                    .read_with(cx, |s, _| s.covered_host().cloned())
+                    .ok()
+                    .flatten()
+            {
+                host.update(cx, |host, cx| host.escape_pressed(cx));
+            }
             if owner
                 .read_with(cx, |s, _| s.chooser.is_some())
                 .unwrap_or(false)
@@ -438,6 +446,12 @@ impl Workspace {
             Some(id) => self.hosts.get(id),
             None => self.local.as_ref(),
         }
+    }
+
+    /// The workbench host while a page, a chooser or a terminal covers it.
+    fn covered_host(&self) -> Option<&Entity<Host>> {
+        self.workbench_host()
+            .filter(|_| self.visible_host().is_none())
     }
 
     /// The Hosts page's link to the host order closes that page and opens

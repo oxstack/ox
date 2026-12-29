@@ -376,8 +376,8 @@ public final class NativeTranscript {
                 state = "This conversation isn’t ready to send.";
             }
             if (attachments > 0) {
-                String photos = attachments == 1 ? "1 photo attached" : attachments + " photos attached";
-                state = state.isEmpty() ? photos : photos + "\n" + state;
+                String attached = attachments == 1 ? "1 attachment" : attachments + " attachments";
+                state = state.isEmpty() ? attached : attached + "\n" + state;
             }
             if (!state.contentEquals(status.getText())) status.setText(state);
             status.setVisibility(state.isEmpty() ? View.GONE : View.VISIBLE);

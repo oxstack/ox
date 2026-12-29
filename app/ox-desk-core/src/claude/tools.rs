@@ -7,6 +7,18 @@ pub(super) struct Tool {
     pub input: Value,
 }
 impl Tool {
+    /// The result only says that the command was started: it was sent to the background, by
+    /// the agent, by the user or by a timeout.
+    pub fn left_running(&self, result: &Value, output: Option<&str>) -> bool {
+        matches!(self.name.as_str(), "Bash" | "PowerShell")
+            && (self.input["run_in_background"] == true
+                || result["backgroundTaskId"].is_string()
+                // Several results in one message come without their details.
+                || (result.is_null()
+                    && output.is_some_and(|text| {
+                        text.starts_with("Command running in background with ID:")
+                    })))
+    }
     pub fn item(
         &self,
         session: &str,

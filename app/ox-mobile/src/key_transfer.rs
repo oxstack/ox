@@ -35,10 +35,13 @@ impl PairDestination {
     pub(crate) fn from_clipboard(text: String) -> Result<Self, &'static str> {
         let text = Secret::from(text);
         let address = text.expose().trim();
-        let invitation = Invitation::parse(address, "")
-            .map_err(|_| "Copy the full pairing link from the destination host and try again.")?;
+        let invitation = Invitation::parse(address, "").map_err(
+            |_| "Copy the full invitation link from the destination host and try again.",
+        )?;
         if invitation.target().is_some() {
-            return Err("Copy a host pairing link from the destination, without a conversation.");
+            return Err(
+                "Copy a host invitation link from the destination, without a conversation.",
+            );
         }
         Ok(Self {
             action: "pair_key_destination",
