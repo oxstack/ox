@@ -300,6 +300,10 @@ you call it done.
   `simultaneous_desktops_start_one_daemon_that_survives_their_exit` failed on
   Intel when eight of them started cold against an 8 s wait. The package job
   starts that Python once before the tests.
+- **So is the first `/usr/bin/git`.** It is a wrapper that starts xcodebuild to
+  find git, for over 15 s on a runner. In the iPhone check it outlived the
+  stopped host and read as a leak (#744). The fixture finds the real git
+  before it starts the host.
 - **An outside download in a merge candidate fails every candidate behind it.**
   On 2026-12-03 Ubuntu Snapshot and the npm registry failed 11 of 17 red
   queue runs, none caused by its pull request. Stock clients install through
