@@ -124,6 +124,13 @@ def local_tool_terminal(window, provider, root, project):
         and (inline_terminal(s).get("running") or inline_terminal(s).get("exited")),
         "Run to decline the original approval before the local terminal starts",
     )
+    # When the command ends, the composer comes back and moves the terminal's buttons, so a
+    # click aimed before that lands beside Close. Let it end. Where sudo wants a password it
+    # keeps running and nothing moves.
+    try:
+        window.wait(lambda s: inline_terminal(s).get("exited"), "sudo to finish", 10)
+    except AssertionError:
+        window.wait(lambda s: inline_terminal(s).get("running"), "sudo to keep waiting for a password", 3)
     window.press("inline-terminal-close")
     window.wait(lambda s: not s["visible_turn"] and not inline_terminal(s),
                 "the original turn to finish and the command terminal to close")
