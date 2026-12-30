@@ -2,13 +2,37 @@ use super::*;
 use crate::routines::{Calendar, Checkpoint, Execution, Lead};
 use ox_desk_core::routines::*;
 use ox_desk_core::runtime::Billing;
+use std::os::unix::process::CommandExt as _;
+use std::process::{Command, Stdio};
 
 pub(super) const ROUTINE_CLIENT: u64 = u64::MAX;
 const INTERVAL: Duration = Duration::from_secs(2);
+const DEFAULT_GATE_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_GATE_SNIPPET_CHARS: usize = 2048;
+
+pub(crate) enum PreflightOutcome {
+    Proceed {
+        folder: PathBuf,
+        created_worktree: Option<PathBuf>,
+        gate_output: Option<String>,
+    },
+    SkippedByGate {
+        folder: PathBuf,
+        created_worktree: Option<PathBuf>,
+        exit_code: Option<i32>,
+        reason: String,
+        snippet: Option<String>,
+    },
+    Failed {
+        created_worktree: Option<PathBuf>,
+        error: String,
+    },
+}
 
 pub(super) struct RoutineClock {
     pub(super) next: Instant,
     previous: Option<i64>,
+    preflights: HashSet<String>,
 }
 
 impl Default for RoutineClock {
@@ -16,6 +40,7 @@ impl Default for RoutineClock {
         Self {
             next: Instant::now(),
             previous: None,
+            preflights: HashSet::new(),
         }
     }
 }
@@ -417,20 +442,25 @@ impl Engine {
                 .clone();
             match entry.run.status {
                 RoutineStatus::Queued if self.draining.is_none() && !self.update_reserved() => {
-                    if !self.ledger.data.routines.runs.iter().any(|other| {
-                        other.run.routine == entry.run.routine
-                            && other.run.id != id
-                            && matches!(
-                                other.run.status,
-                                RoutineStatus::Starting
-                                    | RoutineStatus::Running
-                                    | RoutineStatus::Waiting
-                            )
-                    }) {
+                    if !self.routine_clock.preflights.contains(&id)
+                        && !self.ledger.data.routines.runs.iter().any(|other| {
+                            other.run.routine == entry.run.routine
+                                && other.run.id != id
+                                && (self.routine_clock.preflights.contains(&other.run.id)
+                                    || matches!(
+                                        other.run.status,
+                                        RoutineStatus::Starting
+                                            | RoutineStatus::Running
+                                            | RoutineStatus::Waiting
+                                    ))
+                        })
+                    {
                         self.start_routine(&entry, at)?;
                     }
                 }
-                RoutineStatus::Starting | RoutineStatus::Running | RoutineStatus::Waiting => {
+                RoutineStatus::Starting | RoutineStatus::Running | RoutineStatus::Waiting
+                    if !self.routine_clock.preflights.contains(&id) =>
+                {
                     self.check_routine(&entry, at)?;
                 }
                 _ => {}
@@ -479,7 +509,20 @@ impl Engine {
                     "Choose a working folder that belongs to the registered project.".into(),
                 );
             }
+            if definition.checkout == RoutineCheckout::Worktree {
+                let repo_root = ox_worktree::repo_root(&path)?;
+                if repo_root != path {
+                    return Err(format!(
+                        "Per-run worktrees need the repository's top folder ({}), not {}.",
+                        repo_root.display(),
+                        path.display()
+                    ));
+                }
+            }
             return Ok(Some(path));
+        }
+        if definition.checkout == RoutineCheckout::Worktree {
+            return Err("Choose a Git repository folder for per-run worktree isolation.".into());
         }
         if !scratch {
             return Ok(None);
@@ -494,7 +537,6 @@ impl Engine {
     }
 
     fn start_routine(&mut self, entry: &Execution, now: i64) -> io::Result<()> {
-        let id = entry.run.id.as_str();
         let recovering = entry.run.recovered_from.is_some();
         let route = if entry.run.attempts.is_empty() && !recovering {
             &entry.definition.primary
@@ -534,7 +576,7 @@ impl Engine {
                 }
             }
         } else if entry.run.attempts.is_empty() {
-            match lead
+            let base_folder = match lead
                 .as_ref()
                 .map(|lead| lead.scope.project.clone())
                 .map(Ok)
@@ -544,7 +586,24 @@ impl Engine {
                 }) {
                 Ok(folder) => folder,
                 Err(error) => return self.fail_routine(entry, error, false),
+            };
+            let needs_worktree = entry.definition.checkout == RoutineCheckout::Worktree;
+            let gate_cmd = entry
+                .definition
+                .gate_command
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            if needs_worktree || gate_cmd.is_some() {
+                if let Err(error) =
+                    self.preflight_validate_route(&entry.definition, route, &base_folder)
+                {
+                    return self.fail_routine(entry, error, false);
+                }
+                return self.spawn_routine_preflight(entry, base_folder, needs_worktree, gate_cmd);
             }
+            base_folder
         } else {
             match entry.run.folder.clone() {
                 Some(folder) => folder,
@@ -557,35 +616,193 @@ impl Engine {
                 }
             }
         };
+        self.begin_routine_attempt(entry, folder, route.clone(), lead, now)
+    }
+
+    fn preflight_validate_route(
+        &self,
+        definition: &RoutineDefinition,
+        route: &RoutineRoute,
+        base_folder: &Path,
+    ) -> Result<(), String> {
+        self.routine_mode(route)?;
+        if is_agent_revision(&definition.updated_by)
+            && let Some(rules) = crate::project_workers::governing(&self.host_dir, base_folder)?
+        {
+            rules.check_route(&route.route)?;
+            if let Some(level) = Level::of(route.route.runtime, route.access) {
+                rules.check_permission(ox_desk_core::modes::ModeRequest::Level(level))?;
+                if level == Level::Yolo && !rules.grants_yolo() {
+                    return Err("The current project rules do not grant bypass access to agent-authored routines.".into());
+                }
+            }
+        }
+        if let Billing::Api(alias) = &route.route.billing
+            && route.model.as_ref().is_some_and(|model| model != alias)
+        {
+            return Err("Choose the API route for the model to run.".into());
+        }
+        if !self.config.installed(route.route.runtime) {
+            return Err(format!(
+                "{} is unavailable on the owner.",
+                route.route.runtime.name()
+            ));
+        }
+        Ok(())
+    }
+
+    fn spawn_routine_preflight(
+        &mut self,
+        entry: &Execution,
+        base_folder: PathBuf,
+        needs_worktree: bool,
+        gate_cmd: Option<String>,
+    ) -> io::Result<()> {
+        let run_id = entry.run.id.clone();
+        let slug_hint = format!(
+            "routine-{}-{}",
+            entry.definition.title,
+            &run_id[..8.min(run_id.len())]
+        );
+        self.ledger.change(|data| {
+            if let Some(e) = data.routines.get_mut(&run_id) {
+                e.run.status = RoutineStatus::Starting;
+                e.run.folder = Some(base_folder.clone());
+            }
+        })?;
+        self.routine_clock.preflights.insert(run_id.clone());
+        let tx = self.tx.clone();
+        let err_run_id = run_id.clone();
+        let spawn = thread::Builder::new()
+            .name("ox-routine-preflight".into())
+            .spawn(move || {
+                let outcome = execute_routine_preflight(
+                    base_folder,
+                    needs_worktree,
+                    &slug_hint,
+                    gate_cmd.as_deref(),
+                    DEFAULT_GATE_TIMEOUT,
+                );
+                let _ = tx.send(Message::RoutinePreflight(run_id, Box::new(outcome)));
+            });
+        if let Err(error) = spawn {
+            self.routine_clock.preflights.remove(&err_run_id);
+            return self.fail_routine(
+                entry,
+                format!("Could not start routine preflight: {error}"),
+                false,
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish_routine_preflight(
+        &mut self,
+        run_id: &str,
+        outcome: PreflightOutcome,
+    ) -> io::Result<()> {
+        self.routine_clock.preflights.remove(run_id);
+        let created_wt = match &outcome {
+            PreflightOutcome::Proceed {
+                created_worktree, ..
+            }
+            | PreflightOutcome::SkippedByGate {
+                created_worktree, ..
+            }
+            | PreflightOutcome::Failed {
+                created_worktree, ..
+            } => created_worktree.clone(),
+        };
+        if let Some(wt) = created_wt {
+            self.made_worktrees.insert(wt);
+            crate::worktrees::save(&self.state_dir, &self.made_worktrees);
+        }
+
+        let Some(entry) = self.ledger.data.routines.get(run_id).cloned() else {
+            return Ok(());
+        };
+        if entry.run.status == RoutineStatus::Cancelled || entry.cancelling {
+            self.ledger.change(|data| {
+                if let Some(e) = data.routines.get_mut(run_id) {
+                    e.run.status = RoutineStatus::Cancelled;
+                }
+            })?;
+            return Ok(());
+        }
+
+        let now = crate::durable::unix_now();
+        match outcome {
+            PreflightOutcome::SkippedByGate {
+                folder,
+                exit_code,
+                reason,
+                snippet,
+                ..
+            } => {
+                // Clean up an untouched worktree if a pre-turn gate skipped the run cleanly.
+                if entry.definition.checkout == RoutineCheckout::Worktree
+                    && let Some(base) = &entry.definition.folder
+                    && folder != *base
+                    && crate::worktrees::remove(base, &folder, false).is_ok()
+                {
+                    self.made_worktrees.remove(&folder);
+                    crate::worktrees::save(&self.state_dir, &self.made_worktrees);
+                }
+                self.ledger.change(|data| {
+                    if let Some(e) = data.routines.get_mut(run_id) {
+                        e.run.status = RoutineStatus::SkippedByGate;
+                        if folder.is_dir() {
+                            e.run.folder = Some(folder);
+                        }
+                        e.run.gate_exit_code = exit_code;
+                        e.run.error = Some(reason);
+                        e.run.output = snippet;
+                    }
+                })?;
+                self.routine_clock.next = Instant::now();
+                Ok(())
+            }
+            PreflightOutcome::Failed { error, .. } => self.fail_routine(&entry, error, false),
+            PreflightOutcome::Proceed {
+                folder,
+                gate_output,
+                ..
+            } => {
+                if let Some(snippet) = gate_output {
+                    self.ledger.change(|data| {
+                        if let Some(e) = data.routines.get_mut(run_id) {
+                            e.run.output = Some(snippet);
+                        }
+                    })?;
+                }
+                let latest = self
+                    .ledger
+                    .data
+                    .routines
+                    .get(run_id)
+                    .expect("known run")
+                    .clone();
+                let route = latest.definition.primary.clone();
+                self.begin_routine_attempt(&latest, folder, route, None, now)
+            }
+        }
+    }
+
+    fn begin_routine_attempt(
+        &mut self,
+        entry: &Execution,
+        folder: PathBuf,
+        route: RoutineRoute,
+        lead: Option<Lead>,
+        now: i64,
+    ) -> io::Result<()> {
+        let id = entry.run.id.as_str();
         let scope = Scope {
             project: folder.clone(),
             route: route.route.clone(),
         };
         let begin = (|| -> Result<(), String> {
-            self.routine_mode(route)?;
-            if is_agent_revision(&entry.definition.updated_by)
-                && let Some(rules) =
-                    crate::project_workers::governing(&self.host_dir, &scope.project)?
-            {
-                rules.check_route(&route.route)?;
-                if let Some(level) = Level::of(route.route.runtime, route.access) {
-                    rules.check_permission(ox_desk_core::modes::ModeRequest::Level(level))?;
-                    if level == Level::Yolo && !rules.grants_yolo() {
-                        return Err("The current project rules do not grant bypass access to agent-authored routines.".into());
-                    }
-                }
-            }
-            if let Billing::Api(alias) = &route.route.billing
-                && route.model.as_ref().is_some_and(|model| model != alias)
-            {
-                return Err("Choose the API route for the model to run.".into());
-            }
-            if !self.config.installed(route.route.runtime) {
-                return Err(format!(
-                    "{} is unavailable on the owner.",
-                    route.route.runtime.name()
-                ));
-            }
+            self.preflight_validate_route(&entry.definition, &route, &scope.project)?;
             self.ensure(&scope, None).map_err(|e| e.to_string())?;
             Ok(())
         })();
@@ -1285,6 +1502,176 @@ fn outcome(outcome: wire::SessionOutcome) -> RoutineStatus {
     }
 }
 
+fn execute_routine_preflight(
+    base_folder: PathBuf,
+    needs_worktree: bool,
+    slug_hint: &str,
+    gate_command: Option<&str>,
+    timeout: Duration,
+) -> PreflightOutcome {
+    let (target_folder, created_worktree) = if needs_worktree {
+        match crate::worktrees::create(&base_folder, Some(slug_hint)) {
+            Ok((wt_path, _branch, _base)) => (wt_path.clone(), Some(wt_path)),
+            Err(error) => {
+                return PreflightOutcome::Failed {
+                    created_worktree: None,
+                    error,
+                };
+            }
+        }
+    } else {
+        (base_folder, None)
+    };
+
+    let Some(cmd_str) = gate_command.map(str::trim).filter(|s| !s.is_empty()) else {
+        return PreflightOutcome::Proceed {
+            folder: target_folder,
+            created_worktree,
+            gate_output: None,
+        };
+    };
+
+    match run_gate_command(&target_folder, cmd_str, timeout) {
+        Ok((Some(0), snippet)) => PreflightOutcome::Proceed {
+            folder: target_folder,
+            created_worktree,
+            gate_output: snippet,
+        },
+        Ok((code, snippet)) => {
+            let reason = match code {
+                Some(code) => format!("Skipped by gate command (exit {code})."),
+                None => "Skipped by gate command (terminated by signal).".into(),
+            };
+            PreflightOutcome::SkippedByGate {
+                folder: target_folder,
+                created_worktree,
+                exit_code: code,
+                reason,
+                snippet,
+            }
+        }
+        Err(GateError::TimedOut(snippet)) => PreflightOutcome::SkippedByGate {
+            folder: target_folder,
+            created_worktree,
+            exit_code: None,
+            reason: format!(
+                "Skipped by gate command (timed out after {}s).",
+                timeout.as_secs()
+            ),
+            snippet,
+        },
+        Err(GateError::Spawn(error)) => PreflightOutcome::Failed {
+            created_worktree,
+            error: format!("Could not run gate command: {error}"),
+        },
+    }
+}
+
+enum GateError {
+    TimedOut(Option<String>),
+    Spawn(String),
+}
+
+fn run_gate_command(
+    cwd: &Path,
+    command: &str,
+    timeout: Duration,
+) -> Result<(Option<i32>, Option<String>), GateError> {
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", command])
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .map_err(|e| GateError::Spawn(e.to_string()))?;
+
+    let pid = child.id() as libc::pid_t;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let out_reader = thread::spawn(move || read_capped_stream(stdout, 16 * 1024));
+    let err_reader = thread::spawn(move || read_capped_stream(stderr, 16 * 1024));
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    if pid > 0 {
+                        unsafe {
+                            let _ = libc::killpg(pid, libc::SIGKILL);
+                        }
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Err(());
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(GateError::Spawn(e.to_string()));
+            }
+        }
+    };
+
+    let out_bytes = out_reader.join().unwrap_or_default();
+    let err_bytes = err_reader.join().unwrap_or_default();
+    let snippet = format_gate_snippet(&out_bytes, &err_bytes);
+
+    match status {
+        Ok(exit_status) => Ok((exit_status.code(), snippet)),
+        Err(()) => Err(GateError::TimedOut(snippet)),
+    }
+}
+
+fn read_capped_stream(stream: Option<impl std::io::Read>, cap: usize) -> Vec<u8> {
+    let Some(mut stream) = stream else {
+        return Vec::new();
+    };
+    let mut kept = Vec::new();
+    let mut scratch = [0u8; 4096];
+    loop {
+        match stream.read(&mut scratch) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if kept.len() < cap {
+                    let take = n.min(cap - kept.len());
+                    kept.extend_from_slice(&scratch[..take]);
+                }
+            }
+        }
+    }
+    kept
+}
+
+fn format_gate_snippet(stdout: &[u8], stderr: &[u8]) -> Option<String> {
+    let mut combined = String::new();
+    let out = String::from_utf8_lossy(stdout);
+    let err = String::from_utf8_lossy(stderr);
+    if !out.trim().is_empty() {
+        combined.push_str(out.trim());
+    }
+    if !err.trim().is_empty() {
+        if !combined.is_empty() {
+            combined.push('\n');
+        }
+        combined.push_str(err.trim());
+    }
+    if combined.is_empty() {
+        return None;
+    }
+    if combined.chars().count() > MAX_GATE_SNIPPET_CHARS {
+        let truncated: String = combined.chars().take(MAX_GATE_SNIPPET_CHARS).collect();
+        Some(format!("{truncated}…"))
+    } else {
+        Some(combined)
+    }
+}
+
 fn forward_worker_event(
     owner: &Path,
     event: RoutineEvent,
@@ -1554,5 +1941,115 @@ mod tests {
         assert!(is_agent_revision(
             "agent:linked:host-a:dev-1:local-operator"
         ));
+    }
+
+    #[test]
+    fn gate_command_skips_nonzero_runs_cheaply_and_worktree_isolates_each_run() {
+        let repo = tempfile::tempdir().unwrap();
+        let p = repo.path();
+        for args in [
+            &["init", "-b", "main"][..],
+            &["config", "user.email", "ox@example.com"][..],
+            &["config", "user.name", "OX"][..],
+        ] {
+            assert!(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(p)
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        std::fs::write(p.join("README.md"), "# Routine Repo\n").unwrap();
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(p)
+                .args(["add", "README.md"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(p)
+                .args(["commit", "-m", "init"])
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        // 1. Non-zero gate_command records SkippedByGate with exit code & output snippet
+        let skipped = execute_routine_preflight(
+            p.canonicalize().unwrap(),
+            true,
+            "routine-hourly-check",
+            Some("echo 'nothing new to triage' && exit 7"),
+            Duration::from_secs(5),
+        );
+        match skipped {
+            PreflightOutcome::SkippedByGate {
+                folder,
+                created_worktree,
+                exit_code,
+                reason,
+                snippet,
+            } => {
+                assert_eq!(exit_code, Some(7));
+                assert!(reason.contains("exit 7"));
+                assert_eq!(snippet.as_deref(), Some("nothing new to triage"));
+                assert!(created_worktree.is_some());
+                assert!(folder.starts_with(p.canonicalize().unwrap().join(".worktrees")));
+                // Clean removal succeeds because the skipped gate left the fresh worktree clean
+                crate::worktrees::remove(&p.canonicalize().unwrap(), &folder, false).unwrap();
+            }
+            _ => panic!("expected SkippedByGate"),
+        }
+
+        // 2. Exit 0 gate_command in Worktree mode provisions a fresh isolated ox-worktree
+        let proceed = execute_routine_preflight(
+            p.canonicalize().unwrap(),
+            true,
+            "routine-nightly-audit",
+            Some("test -f README.md && echo 'gate ok'"),
+            Duration::from_secs(5),
+        );
+        match proceed {
+            PreflightOutcome::Proceed {
+                folder,
+                created_worktree,
+                gate_output,
+            } => {
+                assert_eq!(created_worktree.as_ref(), Some(&folder));
+                assert!(folder.join("README.md").is_file());
+                assert_eq!(gate_output.as_deref(), Some("gate ok"));
+            }
+            _ => panic!("expected Proceed"),
+        }
+
+        // 3. Timed-out gate_command kills process group cleanly and skips without spending tokens
+        let timed_out = execute_routine_preflight(
+            p.canonicalize().unwrap(),
+            false,
+            "routine-timeout",
+            Some("echo 'waiting...' && sleep 10"),
+            Duration::from_millis(120),
+        );
+        match timed_out {
+            PreflightOutcome::SkippedByGate {
+                exit_code,
+                reason,
+                snippet,
+                ..
+            } => {
+                assert_eq!(exit_code, None);
+                assert!(reason.contains("timed out"));
+                assert_eq!(snippet.as_deref(), Some("waiting..."));
+            }
+            _ => panic!("expected SkippedByGate on timeout"),
+        }
     }
 }

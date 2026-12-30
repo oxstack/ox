@@ -66,5 +66,6 @@ pub mod state_file;
 
 pub mod helper_identity;
 pub mod stock_options;
+pub mod syntax;
 
 pub mod routines;

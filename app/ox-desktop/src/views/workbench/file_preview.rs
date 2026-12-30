@@ -922,15 +922,24 @@ impl Workbench {
                         "Empty file."
                     }));
                 } else {
+                    let raw_lines: Vec<&str> = preview.line_ranges[start..end]
+                        .iter()
+                        .map(|&(ls, le)| &text[ls..le])
+                        .collect();
+                    let path_hint = file.path.to_string_lossy();
+                    let syntax_spans = if show_numbers {
+                        crate::kit::syntax::highlight_code_lines(&path_hint, &raw_lines, p, cx)
+                    } else {
+                        vec![Vec::new(); raw_lines.len()]
+                    };
                     let mut lines = selectable::Lines::new(
                         "file-preview-lines",
                         Surface::FilePreview.order(0, 0),
                     );
                     let mut rows = col().w_full().min_w_0();
-                    for (offset, &(line_start, line_end)) in
-                        preview.line_ranges[start..end].iter().enumerate()
+                    for ((offset, &line), line_highlights) in
+                        raw_lines.iter().enumerate().zip(syntax_spans)
                     {
-                        let line = &text[line_start..line_end];
                         let line_no = start + offset + 1;
                         let highlighted = show_numbers
                             && target_line.is_some_and(|range| range.contains(line_no));
@@ -949,13 +958,12 @@ impl Workbench {
                                     .child(format!("{line_no:>4}")),
                             );
                         }
-                        line_row = line_row.child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_color(rgb(p.fg))
-                                .child(lines.line(line.to_owned())),
-                        );
+                        let mut styled = lines.line(line.to_owned());
+                        if !line_highlights.is_empty() {
+                            styled = styled.with_highlights(line_highlights);
+                        }
+                        line_row = line_row
+                            .child(div().flex_1().min_w_0().text_color(rgb(p.fg)).child(styled));
                         rows = rows.child(line_row);
                     }
                     well = well.child(lines.around(rows));
@@ -1028,8 +1036,25 @@ impl Workbench {
         );
         let content_copy_key = SharedString::from(format!("file-content:{}", preview.generation));
         let content_copied = crate::kit::copied_recently(&content_copy_key);
+        let ide = crate::app::ide::current(cx);
+        let editor = ide.editor;
+        let open_line = preview
+            .link
+            .line
+            .as_ref()
+            .map(|r| r.start)
+            .or_else(|| (preview.window_start > 0).then_some(preview.window_start + 1));
+        let open_col = preview.link.line.as_ref().and_then(|r| r.column);
+        let remote_ssh_host = (!preview.is_local)
+            .then(|| self.link.remote())
+            .flatten()
+            .and_then(|host| ide.ssh_alias(&host.id).map(str::to_owned))
+            .filter(|_| editor.supports_remote_ssh());
         let open_path =
             (preview.is_local && preview.local_exists).then(|| preview.resolved_path.clone());
+        let remote_open_path = remote_ssh_host
+            .is_some()
+            .then(|| preview.resolved_path.clone());
         let reveal_path = open_path.clone();
 
         let is_markdown = preview.is_markdown_file();
@@ -1068,15 +1093,45 @@ impl Workbench {
                 ))
             })
             .when_some(open_path, |r, path| {
+                let label = editor.open_button_label(false);
                 r.child(button(
                     p,
                     "file-preview-open",
-                    "Open on host",
+                    label,
                     true,
                     true,
-                    move |_, _, cx| cx.open_with_system(&path),
+                    cx.listener(move |s, _, _, cx| {
+                        if let Err(error) =
+                            crate::platform::ide::open_local(editor, &path, open_line, open_col, cx)
+                        {
+                            if let Some(store) = &mut s.store {
+                                let _ = store;
+                            }
+                            eprintln!("ox-desktop: {error}");
+                        }
+                    }),
                 ))
             })
+            .when_some(
+                remote_ssh_host.zip(remote_open_path),
+                |r, (ssh_host, path)| {
+                    let label = editor.open_button_label(true);
+                    r.child(button(
+                        p,
+                        "file-preview-open",
+                        label,
+                        true,
+                        true,
+                        move |_, _, cx| {
+                            if let Err(error) = crate::platform::ide::open_remote_ssh(
+                                editor, &ssh_host, &path, open_line, open_col, cx,
+                            ) {
+                                eprintln!("ox-desktop: {error}");
+                            }
+                        },
+                    ))
+                },
+            )
             .when_some(reveal_path, |r, path| {
                 r.child(button(
                     p,

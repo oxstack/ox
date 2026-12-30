@@ -557,3 +557,402 @@ pub fn import(
     })?;
     Ok(reference)
 }
+
+/// Bounded UTF-8 output captured from a sanitized `git diff` command.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BoundedPatch {
+    pub patch: String,
+    pub truncated: bool,
+}
+
+/// Resolved three-dot merge-base target (`base...HEAD`) and available candidate bases.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedBranchBase {
+    pub base_label: String,
+    pub base_commit: String,
+    pub merge_base: String,
+    pub head_label: String,
+    pub head_commit: String,
+    pub candidates: Vec<String>,
+}
+
+/// Reject revision names that could be interpreted as Git flags, ranges, or control sequences.
+pub fn valid_rev_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= 256
+        && !trimmed.starts_with('-')
+        && !trimmed.contains("..")
+        && !trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+/// Resolve a revision name (branch, remote-tracking ref, tag, or commit) to its verified commit OID.
+pub fn resolve_commit(repo: &Path, rev: &str) -> io::Result<String> {
+    let trimmed = rev.trim();
+    if !valid_rev_name(trimmed) {
+        return Err(io::Error::other(
+            "Enter a valid Git branch or commit name without leading dashes or '..'.",
+        ));
+    }
+    let spec = format!("{trimmed}^{{commit}}");
+    let out = git(repo)
+        .args([
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &spec,
+        ])
+        .output()?;
+    if !out.status.success() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("Git revision '{trimmed}' was not found in this repository."),
+        ));
+    }
+    Ok(oid(line(out.stdout)?.as_bytes())?.to_owned())
+}
+
+/// Short branch name of `HEAD`, or `None` when detached or unborn.
+pub fn head_short_branch(repo: &Path) -> Option<String> {
+    let out = git(repo)
+        .args(["symbolic-ref", "--quiet", "--short", "HEAD"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let name = std::str::from_utf8(&out.stdout).ok()?.trim();
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
+/// Verified `HEAD` commit OID, or `Ok(None)` in an unborn repository with no commits yet.
+pub fn head_commit(repo: &Path) -> io::Result<Option<String>> {
+    super::head(repo)
+}
+
+/// Compute `git merge-base` between two verified commit OIDs.
+pub fn merge_base(repo: &Path, first: &str, second: &str) -> io::Result<String> {
+    oid(first.as_bytes())?;
+    oid(second.as_bytes())?;
+    let out = git(repo).args(["merge-base", first, second]).output()?;
+    if !out.status.success() {
+        return Err(io::Error::other(
+            "The selected base branch shares no common commit history with HEAD.",
+        ));
+    }
+    Ok(oid(line(out.stdout)?.as_bytes())?.to_owned())
+}
+
+/// Auto-detect or resolve `base` for a three-dot `base...HEAD` branch diff.
+pub fn resolve_branch_base(repo: &Path, requested: Option<&str>) -> io::Result<ResolvedBranchBase> {
+    let Some(head_commit) = super::head(repo)? else {
+        return Err(io::Error::other(
+            "This repository has no commits yet — use Uncommitted to inspect working tree files.",
+        ));
+    };
+    let branch = head_short_branch(repo);
+    let head_label = branch
+        .clone()
+        .unwrap_or_else(|| head_commit[..7.min(head_commit.len())].to_owned());
+
+    let mut raw_candidates: Vec<String> = Vec::new();
+    if let Ok(out) = git(repo)
+        .args([
+            "symbolic-ref",
+            "--quiet",
+            "--short",
+            "refs/remotes/origin/HEAD",
+        ])
+        .output()
+        && out.status.success()
+        && let Ok(text) = std::str::from_utf8(&out.stdout)
+    {
+        let target = text.trim();
+        if !target.is_empty() && target != "origin" {
+            raw_candidates.push(target.to_owned());
+        }
+    }
+    for standard in [
+        "origin/main",
+        "origin/master",
+        "origin/trunk",
+        "origin/develop",
+        "main",
+        "master",
+        "trunk",
+        "develop",
+    ] {
+        raw_candidates.push(standard.to_owned());
+    }
+    if let Ok(out) = git(repo)
+        .args([
+            "rev-parse",
+            "--abbrev-ref",
+            "--symbolic-full-name",
+            "@{upstream}",
+        ])
+        .output()
+        && out.status.success()
+        && let Ok(text) = std::str::from_utf8(&out.stdout)
+    {
+        let upstream = text.trim();
+        if !upstream.is_empty() && valid_rev_name(upstream) {
+            raw_candidates.push(upstream.to_owned());
+        }
+    }
+    raw_candidates.push("HEAD~1".to_owned());
+
+    let mut candidates: Vec<(String, String)> = Vec::new();
+    for candidate in raw_candidates {
+        if candidates.iter().any(|(name, _)| name == &candidate) {
+            continue;
+        }
+        if let Ok(commit) = resolve_commit(repo, &candidate) {
+            candidates.push((candidate, commit));
+        }
+    }
+
+    let (base_label, base_commit) =
+        if let Some(req) = requested.map(str::trim).filter(|s| !s.is_empty()) {
+            match resolve_commit(repo, req) {
+                Ok(commit) => (req.to_owned(), commit),
+                Err(primary_err) => {
+                    let remote_try = format!("origin/{req}");
+                    if !req.starts_with("origin/")
+                        && let Ok(commit) = resolve_commit(repo, &remote_try)
+                    {
+                        (remote_try, commit)
+                    } else {
+                        return Err(primary_err);
+                    }
+                }
+            }
+        } else {
+            let current_remote = branch.as_deref().map(|b| format!("origin/{b}"));
+            candidates
+                .iter()
+                .find(|(name, commit)| {
+                    branch.as_deref() != Some(name.as_str())
+                        && current_remote.as_deref() != Some(name.as_str())
+                        && name != "HEAD~1"
+                        && commit != &head_commit
+                })
+                .or_else(|| {
+                    candidates.iter().find(|(name, _)| {
+                        branch.as_deref() != Some(name.as_str())
+                            && current_remote.as_deref() != Some(name.as_str())
+                            && name != "HEAD~1"
+                    })
+                })
+                .or_else(|| {
+                    candidates
+                        .iter()
+                        .find(|(name, _)| branch.as_deref() != Some(name.as_str()))
+                })
+                .or_else(|| candidates.first())
+                .cloned()
+                .unwrap_or_else(|| (head_label.clone(), head_commit.clone()))
+        };
+
+    let candidate_names: Vec<String> = candidates.into_iter().map(|(name, _)| name).collect();
+    let merge_base = merge_base(repo, &base_commit, &head_commit)?;
+    Ok(ResolvedBranchBase {
+        base_label,
+        base_commit,
+        merge_base,
+        head_label,
+        head_commit,
+        candidates: candidate_names,
+    })
+}
+
+fn read_bounded_git_stdout(cmd: &mut Command, max_bytes: usize) -> io::Result<BoundedPatch> {
+    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("Missing Git stdout pipe"))?;
+    let mut buf = Vec::new();
+    stdout
+        .by_ref()
+        .take((max_bytes + 1) as u64)
+        .read_to_end(&mut buf)?;
+    let truncated = buf.len() > max_bytes;
+    if truncated {
+        buf.truncate(max_bytes);
+        let _ = child.kill();
+    }
+    drop(stdout);
+    let status = child.wait()?;
+    if !truncated && !status.success() {
+        return Err(io::Error::other(format!("Git diff failed ({status})")));
+    }
+    let mut patch = String::from_utf8_lossy(&buf).into_owned();
+    if truncated && let Some(nl) = patch.rfind('\n') {
+        patch.truncate(nl + 1);
+    }
+    Ok(BoundedPatch { patch, truncated })
+}
+
+const DIFF_FLAGS: &[&str] = &[
+    "-c",
+    "core.quotePath=false",
+    "diff",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-color",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+    "--find-renames",
+];
+
+/// Bounded unified diff between two verified commit OIDs (`from_commit..to_commit`).
+pub fn bounded_commit_diff(
+    repo: &Path,
+    from_commit: &str,
+    to_commit: &str,
+    max_bytes: usize,
+) -> io::Result<BoundedPatch> {
+    oid(from_commit.as_bytes())?;
+    oid(to_commit.as_bytes())?;
+    if from_commit == to_commit {
+        return Ok(BoundedPatch::default());
+    }
+    let mut cmd = git(repo);
+    cmd.env("LC_ALL", "C")
+        .args(DIFF_FLAGS)
+        .args([from_commit, to_commit, "--"]);
+    read_bounded_git_stdout(&mut cmd, max_bytes)
+}
+
+/// Bounded unified diff of working tree + index against `base_commit` (or staged + unstaged when `HEAD` is unborn).
+pub fn bounded_worktree_diff(
+    repo: &Path,
+    base_commit: Option<&str>,
+    max_bytes: usize,
+) -> io::Result<BoundedPatch> {
+    if let Some(base) = base_commit {
+        oid(base.as_bytes())?;
+        let mut cmd = git(repo);
+        cmd.env("LC_ALL", "C").args(DIFF_FLAGS).args([base, "--"]);
+        return read_bounded_git_stdout(&mut cmd, max_bytes);
+    }
+    let mut staged_cmd = git(repo);
+    staged_cmd
+        .env("LC_ALL", "C")
+        .args(DIFF_FLAGS)
+        .args(["--cached", "--"]);
+    let mut staged = read_bounded_git_stdout(&mut staged_cmd, max_bytes)?;
+    if staged.truncated || staged.patch.len() >= max_bytes {
+        staged.truncated = true;
+        return Ok(staged);
+    }
+    let remaining = max_bytes - staged.patch.len();
+    let mut unstaged_cmd = git(repo);
+    unstaged_cmd.env("LC_ALL", "C").args(DIFF_FLAGS).arg("--");
+    let unstaged = read_bounded_git_stdout(&mut unstaged_cmd, remaining)?;
+    if !unstaged.patch.is_empty() {
+        if !staged.patch.is_empty() && !staged.patch.ends_with('\n') {
+            staged.patch.push('\n');
+        }
+        staged.patch.push_str(&unstaged.patch);
+    }
+    staged.truncated |= unstaged.truncated;
+    Ok(staged)
+}
+
+/// Bounded list of untracked relative file paths (`git ls-files --others --exclude-standard -z`).
+pub fn list_untracked_files(repo: &Path, max_files: usize) -> io::Result<(Vec<PathBuf>, usize)> {
+    let mut cmd = git(repo);
+    cmd.args(["ls-files", "--others", "--exclude-standard", "-z"]);
+    let raw = read_bounded_git_stdout(&mut cmd, 256 * 1024)?;
+    let mut files = Vec::new();
+    let mut omitted = 0usize;
+    for entry in raw.patch.split('\0').filter(|s| !s.is_empty()) {
+        if files.len() < max_files {
+            files.push(PathBuf::from(entry));
+        } else {
+            omitted += 1;
+        }
+    }
+    Ok((files, omitted))
+}
+
+#[cfg(test)]
+mod git_diff_tests {
+    use super::*;
+
+    fn init_repo() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        run(git(p).args(["init", "-b", "main"])).unwrap();
+        run(git(p).args(["config", "user.email", "ox@example.com"])).unwrap();
+        run(git(p).args(["config", "user.name", "OX Test"])).unwrap();
+        fs::write(
+            p.join("lib.rs"),
+            "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n",
+        )
+        .unwrap();
+        run(git(p).args(["add", "lib.rs"])).unwrap();
+        run(git(p).args(["commit", "-m", "initial"])).unwrap();
+        dir
+    }
+
+    #[test]
+    fn resolves_default_base_and_three_dot_merge_base() {
+        let dir = init_repo();
+        let p = dir.path();
+        let base_oid = head_commit(p).unwrap().unwrap();
+        run(git(p).args(["checkout", "-b", "feat/review"])).unwrap();
+        fs::write(
+            p.join("lib.rs"),
+            "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\npub fn sub(a: i32, b: i32) -> i32 {\n    a - b\n}\n",
+        )
+        .unwrap();
+        run(git(p).args(["commit", "-am", "add sub"])).unwrap();
+
+        // Advance `main` separately so three-dot merge-base differs from `main` tip!
+        run(git(p).args(["checkout", "main"])).unwrap();
+        fs::write(p.join("README.md"), "# Main\n").unwrap();
+        run(git(p).args(["add", "README.md"])).unwrap();
+        run(git(p).args(["commit", "-m", "main diverges"])).unwrap();
+        run(git(p).args(["checkout", "feat/review"])).unwrap();
+
+        let resolved = resolve_branch_base(p, None).unwrap();
+        assert_eq!(resolved.base_label, "main");
+        assert_eq!(resolved.head_label, "feat/review");
+        assert_eq!(resolved.merge_base, base_oid);
+
+        let diff =
+            bounded_commit_diff(p, &resolved.merge_base, &resolved.head_commit, 64 * 1024).unwrap();
+        assert!(diff.patch.contains("+pub fn sub"));
+        assert!(
+            !diff.patch.contains("README.md"),
+            "three-dot diff excludes commits only on main"
+        );
+    }
+
+    #[test]
+    fn rejects_unsafe_revision_names() {
+        assert!(!valid_rev_name("--output=/tmp/pwn"));
+        assert!(!valid_rev_name("-n"));
+        assert!(!valid_rev_name("main..HEAD"));
+        assert!(!valid_rev_name("main\nother"));
+        assert!(valid_rev_name("origin/main"));
+        assert!(valid_rev_name("HEAD~1"));
+    }
+
+    #[test]
+    fn forces_standard_ab_prefixes_when_mnemonic_or_noprefix_is_configured() {
+        let dir = init_repo();
+        let p = dir.path();
+        run(git(p).args(["config", "diff.mnemonicPrefix", "true"])).unwrap();
+        run(git(p).args(["config", "diff.noprefix", "true"])).unwrap();
+        let head = head_commit(p).unwrap();
+        fs::write(p.join("lib.rs"), "pub fn changed() {}\n").unwrap();
+        let diff = bounded_worktree_diff(p, head.as_deref(), 64 * 1024).unwrap();
+        assert!(diff.patch.contains("--- a/lib.rs"));
+        assert!(diff.patch.contains("+++ b/lib.rs"));
+    }
+}

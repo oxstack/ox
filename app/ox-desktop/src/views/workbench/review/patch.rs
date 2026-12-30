@@ -103,6 +103,22 @@ impl Location {
         }
     }
 
+    pub fn before_number(&self) -> Option<usize> {
+        self.numbers.before
+    }
+
+    pub fn after_number(&self) -> Option<usize> {
+        self.numbers.after
+    }
+
+    pub fn target_line(&self) -> usize {
+        self.numbers
+            .after
+            .or(self.numbers.before)
+            .unwrap_or(1)
+            .max(1)
+    }
+
     pub fn description(&self) -> String {
         let Numbers { before, after } = self.numbers;
         match (before, after) {
@@ -216,12 +232,148 @@ pub(super) fn first_changed_line(patches: &[&FileChange]) -> Option<usize> {
 
 /// The anchors belong to one displayed patch revision. The original text stays shareable
 /// with the transcript until the user adds or discards the selection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum SplitKind {
+    Context,
+    Removed,
+    Added,
+}
+
+#[derive(Clone)]
+pub(super) struct SplitCell {
+    pub line_index: usize,
+    pub text: String,
+    pub location: Location,
+    pub kind: SplitKind,
+}
+
+pub(super) enum SplitRow {
+    Header {
+        line_index: usize,
+        text: String,
+    },
+    Pair {
+        left: Option<SplitCell>,
+        right: Option<SplitCell>,
+    },
+}
+
+/// Align a bounded page of unified diff lines into side-by-side removed/added pairs (`O(lines.len())`).
+pub(super) fn split_rows(lines: &[Line]) -> Vec<SplitRow> {
+    let mut out = Vec::with_capacity(lines.len());
+    let mut pending_removed: Vec<SplitCell> = Vec::new();
+    let mut pending_added: Vec<SplitCell> = Vec::new();
+
+    let flush =
+        |removed: &mut Vec<SplitCell>, added: &mut Vec<SplitCell>, out: &mut Vec<SplitRow>| {
+            let count = removed.len().max(added.len());
+            let mut r_iter = removed.drain(..);
+            let mut a_iter = added.drain(..);
+            for _ in 0..count {
+                out.push(SplitRow::Pair {
+                    left: r_iter.next(),
+                    right: a_iter.next(),
+                });
+            }
+        };
+
+    for (line_index, line) in lines.iter().enumerate() {
+        let Some(location) = line.location.clone() else {
+            flush(&mut pending_removed, &mut pending_added, &mut out);
+            out.push(SplitRow::Header {
+                line_index,
+                text: line.text.clone(),
+            });
+            continue;
+        };
+        match (location.before_number(), location.after_number()) {
+            (Some(_), None) => {
+                if !pending_added.is_empty() {
+                    flush(&mut pending_removed, &mut pending_added, &mut out);
+                }
+                pending_removed.push(SplitCell {
+                    line_index,
+                    text: line.text.clone(),
+                    location,
+                    kind: SplitKind::Removed,
+                });
+            }
+            (None, Some(_)) => {
+                pending_added.push(SplitCell {
+                    line_index,
+                    text: line.text.clone(),
+                    location,
+                    kind: SplitKind::Added,
+                });
+            }
+            (Some(_), Some(_)) => {
+                flush(&mut pending_removed, &mut pending_added, &mut out);
+                let cell = SplitCell {
+                    line_index,
+                    text: line.text.clone(),
+                    location,
+                    kind: SplitKind::Context,
+                };
+                out.push(SplitRow::Pair {
+                    left: Some(cell.clone()),
+                    right: Some(cell),
+                });
+            }
+            (None, None) => {
+                flush(&mut pending_removed, &mut pending_added, &mut out);
+                out.push(SplitRow::Header {
+                    line_index,
+                    text: line.text.clone(),
+                });
+            }
+        }
+    }
+    flush(&mut pending_removed, &mut pending_added, &mut out);
+    out
+}
+
+/// Select every visible line in the hunk introduced by `lines[header_index]` (`@@ ... @@`).
+pub(super) fn select_hunk(
+    patches: &[&FileChange],
+    lines: &[Line],
+    header_index: usize,
+) -> Option<Selection> {
+    let mut first: Option<Location> = None;
+    let mut last: Option<Location> = None;
+    for line in lines.get(header_index + 1..)? {
+        let Some(loc) = &line.location else {
+            break;
+        };
+        if let Some(ref f) = first {
+            if f.file != loc.file || f.hunk != loc.hunk {
+                break;
+            }
+        } else {
+            first = Some(loc.clone());
+        }
+        last = Some(loc.clone());
+    }
+    let anchor = first?;
+    let end = last?;
+    let source = anchor.source(patches).clone();
+    let initial = Selection::select(None, source.clone(), anchor);
+    Some(Selection::select(Some(initial), source, end))
+}
+
+#[derive(Clone)]
 pub(super) struct Selection {
     source: Arc<str>,
     anchor: Location,
     end: Location,
 }
 
+impl Selection {
+    pub fn target_line(&self) -> usize {
+        self.anchor.target_line().min(self.end.target_line()).max(1)
+    }
+}
+
+#[derive(Clone)]
 pub(super) struct Excerpt {
     pub label: String,
     file: usize,
@@ -230,6 +382,23 @@ pub(super) struct Excerpt {
 }
 
 impl Excerpt {
+    pub fn same_range(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.source, &other.source)
+            && self.file == other.file
+            && self.bytes == other.bytes
+    }
+
+    pub fn snippet(&self) -> &str {
+        &self.source[self.bytes.clone()]
+    }
+
+    pub fn matches_patch(&self, patches: &[&FileChange]) -> bool {
+        patches
+            .get(self.file)
+            .is_some_and(|patch| Arc::ptr_eq(&patch.diff, &self.source))
+            && self.bytes.end <= self.source.len()
+    }
+    #[cfg(test)]
     pub fn matches(&self, patches: &[&FileChange], range: Option<&Selection>) -> bool {
         patches
             .get(self.file)
@@ -268,6 +437,81 @@ impl Excerpt {
         let _ = writeln!(draft, "{fence}\n");
         draft
     }
+}
+
+/// Format one or more hunk/line-range excerpts plus an optional operator review note
+/// into a clean, attributed Markdown block ready for the conversation composer.
+pub(super) fn format_review_note(
+    mut draft: String,
+    path: &str,
+    scope_tag: Option<&str>,
+    excerpts: &[Excerpt],
+    note: &str,
+) -> String {
+    let trimmed_note = note.trim();
+    if excerpts.len() == 1 && trimmed_note.is_empty() && scope_tag.is_none() {
+        return excerpts[0].append_to(draft, path);
+    }
+    if !draft.is_empty() && !draft.ends_with("\n\n") {
+        if !draft.ends_with('\n') {
+            draft.push('\n');
+        }
+        draft.push('\n');
+    }
+    let scope_suffix = scope_tag
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| format!(" [{s}]"))
+        .unwrap_or_default();
+    if excerpts.len() == 1 {
+        let excerpt = &excerpts[0];
+        let body = excerpt.snippet();
+        let fence = fence_for(body);
+        let _ = writeln!(
+            draft,
+            "Review note for {path:?}{scope_suffix} ({})",
+            excerpt.label
+        );
+        let _ = writeln!(draft, "{fence}diff");
+        draft.push_str(body);
+        if !draft.ends_with('\n') {
+            draft.push('\n');
+        }
+        let _ = writeln!(draft, "{fence}");
+    } else {
+        let _ = writeln!(
+            draft,
+            "Review note for {path:?}{scope_suffix} ({} ranges)",
+            excerpts.len()
+        );
+        for (idx, excerpt) in excerpts.iter().enumerate() {
+            let body = excerpt.snippet();
+            let fence = fence_for(body);
+            let _ = writeln!(draft, "Range {} ({}):", idx + 1, excerpt.label);
+            let _ = writeln!(draft, "{fence}diff");
+            draft.push_str(body);
+            if !draft.ends_with('\n') {
+                draft.push('\n');
+            }
+            let _ = writeln!(draft, "{fence}");
+        }
+    }
+    if !trimmed_note.is_empty() {
+        let _ = writeln!(draft, "{trimmed_note}");
+    }
+    draft.push('\n');
+    draft
+}
+
+fn fence_for(excerpt: &str) -> String {
+    "`".repeat(
+        excerpt
+            .split(|c| c != '`')
+            .map(str::len)
+            .max()
+            .unwrap_or_default()
+            .saturating_add(1)
+            .max(3),
+    )
 }
 
 impl Selection {
@@ -485,5 +729,52 @@ mod tests {
         }
         assert!(pages > 1);
         assert_eq!(displayed, format!("{text}last line"));
+    }
+
+    #[test]
+    fn split_rows_align_removed_and_added_blocks_and_multi_hunk_notes_format_cleanly() {
+        let raw = "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,3 +1,3 @@\n fn a() {\n-    old_one();\n+    new_one();\n }\n@@ -10,2 +10,3 @@\n-fn b() {}\n+fn b_v2() {\n+    run();\n+}\n";
+        let f = FileChange::new("src/lib.rs", raw);
+        let patches = [&f];
+        let p = page(&patches, Cursor::default());
+        let split = split_rows(&p.lines);
+        // Header lines (---, +++, @@) + paired rows
+        let pairs: Vec<_> = split
+            .iter()
+            .filter_map(|r| match r {
+                SplitRow::Pair { left, right } => Some((left.as_ref(), right.as_ref())),
+                _ => None,
+            })
+            .collect();
+        // First hunk: context, (-old_one / +new_one), context
+        assert_eq!(pairs[1].0.unwrap().kind, SplitKind::Removed);
+        assert_eq!(pairs[1].1.unwrap().kind, SplitKind::Added);
+        // Second hunk: (-fn b / +fn b_v2), (None / +run), (None / +})
+        assert!(pairs[3].0.is_some() && pairs[3].1.is_some());
+        assert!(pairs[4].0.is_none() && pairs[4].1.is_some());
+
+        // Select hunk 1 and hunk 2 via `select_hunk`
+        let h1 = select_hunk(&patches, &p.lines, 2)
+            .unwrap()
+            .excerpt(&patches, &p.lines)
+            .unwrap();
+        let h2 = select_hunk(&patches, &p.lines, 7)
+            .unwrap()
+            .excerpt(&patches, &p.lines)
+            .unwrap();
+        let formatted = format_review_note(
+            String::new(),
+            "src/lib.rs",
+            Some("Branch main...feat/review"),
+            &[h1, h2],
+            "Guard the error return on both helpers.",
+        );
+        assert!(
+            formatted
+                .contains("Review note for \"src/lib.rs\" [Branch main...feat/review] (2 ranges)")
+        );
+        assert!(formatted.contains("Range 1 ("));
+        assert!(formatted.contains("Range 2 ("));
+        assert!(formatted.contains("Guard the error return on both helpers."));
     }
 }

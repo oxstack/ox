@@ -1346,7 +1346,7 @@ impl Workbench {
     pub(super) fn restore_review(&mut self, open: bool, width: u32) {
         self.review.open = open;
         if width > 0 {
-            self.review_width = width.clamp(230, 600);
+            self.review_width = width.clamp(230, 860);
         }
     }
     pub(super) fn review_visible(&self) -> bool {
@@ -2740,7 +2740,7 @@ impl Workbench {
                 }
                 if event.pressed_button == Some(MouseButton::Left) {
                     let available = window.viewport_size().width - event.position.x;
-                    let limit = f32::from(s.pane_width - px(505.)).clamp(230., 600.);
+                    let limit = f32::from(s.pane_width - px(465.)).clamp(230., 860.);
                     let next = f32::from(available).clamp(230., limit) as u32;
                     if next != s.review_width {
                         s.review_width = next;

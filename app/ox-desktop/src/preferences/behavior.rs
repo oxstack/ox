@@ -603,6 +603,11 @@ impl Preferences {
             ))
             .child(self.target(
                 p,
+                SearchField::ExternalEditor,
+                self.external_editor_section(p, cx),
+            ))
+            .child(self.target(
+                p,
                 SearchField::Theme,
                 self.preference_choices(
                     "Theme",
@@ -950,6 +955,69 @@ impl Preferences {
                         Page::Behavior,
                         format!("Could not save the All hosts overview: {e}"),
                         "Desktop → Settings → Appearance & input → All hosts overview",
+                        cx,
+                    ),
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn external_editor_section(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+        use crate::platform::ide::ExternalEditor;
+        let current = crate::app::ide::current(cx).editor;
+        let choices = ExternalEditor::choices().iter().copied().map(|editor| {
+            crate::kit::choice_button(
+                p,
+                SharedString::from(format!("external-editor-{}", editor.label())),
+                editor.label(),
+                current == editor,
+                true,
+                cx.listener(move |s, _, _, cx| {
+                    s.save_ide(move |settings| settings.editor = editor, cx);
+                }),
+            )
+        });
+        super::layout::field(
+            p,
+            "External editor",
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(div().flex().flex_wrap().gap_2().children(choices))
+                .child(
+                    div()
+                        .text_size(p.text(Step::Meta))
+                        .text_color(rgb(p.muted))
+                        .child("Opens local files at exact line and column, and paired remote files over SSH when a Remote SSH alias is set under Settings → Hosts."),
+                ),
+        )
+    }
+
+    fn save_ide(
+        &mut self,
+        edit: impl FnOnce(&mut crate::app::ide::Settings) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.ide_save_seq = self.ide_save_seq.wrapping_add(1);
+        let seq = self.ide_save_seq;
+        self.begin_side_save(Page::Behavior, cx);
+        let write = crate::app::ide::change(cx, edit);
+        cx.spawn(async move |this, cx| {
+            let result = write.await;
+            let _ = this.update(cx, |s, cx| {
+                s.side_saves -= 1;
+                cx.notify();
+                if s.ide_save_seq != seq {
+                    return;
+                }
+                match result {
+                    Ok(()) => s.saved = true,
+                    Err(e) => s.report_local_error(
+                        Page::Behavior,
+                        format!("Could not save external editor setting: {e}"),
+                        "Desktop → Settings → Appearance & input → External editor",
                         cx,
                     ),
                 }

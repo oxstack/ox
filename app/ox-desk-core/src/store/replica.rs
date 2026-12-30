@@ -78,6 +78,21 @@ pub struct Remote {
     /// loaded length at the last page request made to get back to them.
     pub(super) restore: Option<(usize, Option<usize>)>,
     resume: resume::Resume,
+    pub(super) git_diff_scopes: bool,
+    pub(super) git_diff: Option<GitDiffState>,
+}
+
+/// Cached host-generated Git diff state for the open review workspace on Desktop and Mobile.
+#[derive(Clone, Debug)]
+pub struct GitDiffState {
+    pub request_id: Option<String>,
+    pub loading: bool,
+    pub thread: Option<String>,
+    pub request: crate::host_protocol::GitDiffScope,
+    pub view: Option<crate::host_protocol::GitDiffView>,
+    /// Stable `FileChange` items corresponding 1:1 with `view.files` so UI patchers
+    /// retain `Arc<str>` pointer identity across render frames.
+    pub changes: Vec<crate::transcript::item::FileChange>,
 }
 struct StopRequest {
     turn: String,
@@ -230,8 +245,71 @@ impl Store {
             marks: HashMap::new(),
             results: HashMap::new(),
             resume: Default::default(),
+            git_diff_scopes: false,
+            git_diff: None,
         };
         Self::with_link(profile, Link::Host(Box::new(remote)))
+    }
+    /// Whether the connected OX session host advertised `git_diff_scopes`.
+    pub fn supports_git_diff_scopes(&self) -> bool {
+        self.remote().is_some_and(|r| r.git_diff_scopes)
+    }
+    pub fn set_git_diff_scopes(&mut self, supported: bool) {
+        if let Link::Host(remote) = &mut self.link {
+            remote.git_diff_scopes = supported;
+        }
+    }
+    /// Latest host-generated Git diff state on this replica, if requested.
+    pub fn git_diff_state(&self) -> Option<&GitDiffState> {
+        self.remote()?.git_diff.as_ref()
+    }
+    /// Clear any cached host-generated Git diff (e.g. when closing the review workspace).
+    pub fn clear_git_diff(&mut self) {
+        if let Link::Host(remote) = &mut self.link
+            && remote.git_diff.take().is_some()
+        {
+            self.changed.mark(Changed::GIT_DIFF);
+        }
+    }
+    /// Request a host-generated Git diff for `thread` and `request`, retaining prior
+    /// files when refreshing the exact same `(thread, request)` to prevent blanking.
+    pub fn request_git_diff(
+        &mut self,
+        thread: Option<String>,
+        request: crate::host_protocol::GitDiffScope,
+    ) -> io::Result<String> {
+        if !self.supports_git_diff_scopes() {
+            return Err(io::Error::other(
+                "This host does not advertise Git diff scopes yet.",
+            ));
+        }
+        if !request.is_valid() {
+            return Err(io::Error::other(
+                "Enter a valid Git branch or worker ID without leading dashes or '..'.",
+            ));
+        }
+        let id = self.forward_id(Action::ReadGitDiff(thread.clone(), request.clone()))?;
+        let remote = self.remote_mut();
+        let same_target = remote
+            .git_diff
+            .as_ref()
+            .is_some_and(|s| s.thread == thread && s.request == request);
+        let (view, changes) = if same_target {
+            let prev = remote.git_diff.take().unwrap();
+            (prev.view, prev.changes)
+        } else {
+            (None, Vec::new())
+        };
+        remote.git_diff = Some(GitDiffState {
+            request_id: Some(id.clone()),
+            loading: true,
+            thread,
+            request,
+            view,
+            changes,
+        });
+        self.changed.mark(Changed::GIT_DIFF);
+        Ok(id)
     }
     /// The host's immutable lineage stamp for a worker session or its fork.
     pub fn origin(&self, id: &str) -> Option<&crate::origin::Origin> {
@@ -849,6 +927,14 @@ impl Store {
         {
             self.read_items(&id);
         }
+        let retry_diff = self
+            .remote()
+            .and_then(|r| r.git_diff.as_ref())
+            .filter(|s| s.loading)
+            .map(|s| (s.thread.clone(), s.request.clone()));
+        if let Some((thread, request)) = retry_diff {
+            let _ = self.request_git_diff(thread, request);
+        }
     }
     /// The host answered a page request: with the page, which came before this, or
     /// without one (it no longer holds the thread's items, or refused). Either way
@@ -1166,7 +1252,57 @@ impl Store {
                     self.changed.mark(Changed::NOTICE);
                 }
             }
+            Server::GitDiff {
+                id,
+                scope,
+                thread,
+                request,
+                view,
+            } if scope.project == self.profile.project && scope.route == self.profile.route => {
+                let matches_pending = self
+                    .remote()
+                    .and_then(|r| r.git_diff.as_ref())
+                    .and_then(|s| s.request_id.as_deref())
+                    == Some(id.as_str());
+                if matches_pending {
+                    let changes = view
+                        .files
+                        .iter()
+                        .map(|file| {
+                            crate::transcript::item::FileChange::new(&file.path, file.diff.clone())
+                        })
+                        .collect();
+                    self.remote_mut().git_diff = Some(GitDiffState {
+                        request_id: None,
+                        loading: false,
+                        thread,
+                        request,
+                        view: Some(view),
+                        changes,
+                    });
+                    self.changed.mark(Changed::GIT_DIFF);
+                }
+            }
             Server::Error { id, message } => {
+                if let Some(ref err_id) = id
+                    && self
+                        .remote()
+                        .and_then(|r| r.git_diff.as_ref())
+                        .and_then(|s| s.request_id.as_deref())
+                        == Some(err_id.as_str())
+                {
+                    if let Some(state) = self.remote_mut().git_diff.as_mut() {
+                        state.request_id = None;
+                        state.loading = false;
+                        state.changes.clear();
+                        state.view = Some(crate::host_protocol::GitDiffView {
+                            error: Some(message),
+                            ..Default::default()
+                        });
+                    }
+                    self.changed.mark(Changed::GIT_DIFF);
+                    return Ok(());
+                }
                 if let Some(id) = &id {
                     self.page_answered(id);
                 }

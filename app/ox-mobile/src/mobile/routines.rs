@@ -811,7 +811,14 @@ impl Mobile {
                             "Fresh thread for each run"
                         },
                         palette,
-                    )),
+                    ))
+                    .when(
+                        definition.checkout == ox_desk_core::routines::RoutineCheckout::Worktree,
+                        |card| card.child(note("Checkout · Isolated worktree per run", palette)),
+                    )
+                    .when_some(definition.gate_command.as_ref(), |card, gate| {
+                        card.child(note(format!("Gate · {gate}"), palette))
+                    }),
             )
             .child(arcade::section_rule(palette, "INSTRUCTIONS", cx))
             .child(
@@ -1024,7 +1031,13 @@ impl Mobile {
                     )
                     .child(note(time, palette))
                     .child(note(cause, palette))
-                    .child(note(format!("Routine revision {}", run.revision), palette)),
+                    .child(note(format!("Routine revision {}", run.revision), palette))
+                    .when_some(run.folder.as_ref(), |card, folder| {
+                        card.child(note(format!("Checkout · {}", folder.display()), palette))
+                    })
+                    .when_some(run.gate_exit_code, |card, code| {
+                        card.child(note(format!("Gate exit code · {code}"), palette))
+                    }),
             )
             .child(
                 actions()
@@ -1262,6 +1275,7 @@ fn run_status(run: &RoutineRun) -> (Tone, &'static str) {
         RoutineStatus::Running => (Tone::Success, "Running"),
         RoutineStatus::Starting => (Tone::Accent, "Starting"),
         RoutineStatus::Queued => (Tone::Muted, "Queued"),
+        RoutineStatus::SkippedByGate => (Tone::Muted, "Skipped by gate"),
         RoutineStatus::Cancelled => (Tone::Muted, "Cancelled"),
         RoutineStatus::Completed => (Tone::Success, "Completed"),
     }

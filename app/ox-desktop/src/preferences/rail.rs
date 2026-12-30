@@ -186,6 +186,7 @@ pub(crate) enum SearchField {
     Font,
     Motion,
     AllHosts,
+    ExternalEditor,
     Weather,
     PairPhone,
     PairedDevices,
@@ -193,6 +194,7 @@ pub(crate) enum SearchField {
     PairingExpiry,
     WorkerLinks,
     FilePreviews,
+    RemoteSshAlias,
     HostName,
     Startup,
     PushAlerts,
@@ -207,7 +209,7 @@ pub(crate) enum SearchField {
 }
 
 impl SearchField {
-    pub(crate) const ALL: [Self; 26] = [
+    pub(crate) const ALL: [Self; 28] = [
         Self::SendMessages,
         Self::OptionKey,
         Self::MultilinePaste,
@@ -216,6 +218,7 @@ impl SearchField {
         Self::Font,
         Self::Motion,
         Self::AllHosts,
+        Self::ExternalEditor,
         Self::Weather,
         Self::PairPhone,
         Self::PairedDevices,
@@ -223,6 +226,7 @@ impl SearchField {
         Self::PairingExpiry,
         Self::WorkerLinks,
         Self::FilePreviews,
+        Self::RemoteSshAlias,
         Self::HostName,
         Self::Startup,
         Self::PushAlerts,
@@ -271,6 +275,11 @@ impl SearchField {
                 Page::Behavior,
                 "sidebar scope recent window rows order reorder sort",
             ),
+            Self::ExternalEditor => (
+                "External editor",
+                Page::Behavior,
+                "ide open line column zed vscode cursor neovim rustrover xcode",
+            ),
             Self::Weather => (
                 "Live weather",
                 Page::Behavior,
@@ -285,6 +294,11 @@ impl SearchField {
                 "Previews outside workspaces",
                 Page::Hosts,
                 "file image html",
+            ),
+            Self::RemoteSshAlias => (
+                "Remote SSH alias",
+                Page::Hosts,
+                "ssh remote uri jump target",
             ),
             Self::HostName => ("Host name and labels", Page::Hosts, "rename computer"),
             Self::Startup => (
@@ -580,6 +594,8 @@ mod tests {
             ("relay", SearchField::Relay, Page::Remote),
             ("revoke", SearchField::PairedDevices, Page::Remote),
             ("reduce motion", SearchField::Motion, Page::Behavior),
+            ("zed", SearchField::ExternalEditor, Page::Behavior),
+            ("ssh", SearchField::RemoteSshAlias, Page::Hosts),
         ] {
             assert_eq!(
                 SearchField::ALL

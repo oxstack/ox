@@ -1003,6 +1003,9 @@ impl HostLink {
             )));
         }
         let placement = caps.iter().any(|c| c == "worker_placement");
+        let git_diff_scopes = caps
+            .iter()
+            .any(|c| c == ox_desk_core::host_protocol::GIT_DIFF_SCOPES_CAPABILITY);
         let after = resume
             .filter(|(at, _)| {
                 *at == scope && version >= ox_desk_core::host_protocol::SUBSCRIBE_RESUME_VERSION
@@ -1023,6 +1026,7 @@ impl HostLink {
             local: matches!(self, Self::Local),
             native_commands: self.remote().is_some(),
             worker_placement: placement,
+            git_diff_scopes,
             after,
             terminal,
         }

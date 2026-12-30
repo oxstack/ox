@@ -59,6 +59,8 @@ impl AgentScope {
             && current.is_some_and(|current| {
                 current.folder == definition.folder
                     && current.project == definition.project
+                    && current.checkout == definition.checkout
+                    && current.gate_command == definition.gate_command
                     && current.instructions == definition.instructions
                     && current.primary == definition.primary
                     && current.backup == definition.backup
@@ -67,6 +69,21 @@ impl AgentScope {
             // A routine can be paused while its working directory is unavailable.
             self.may_write()?;
             return Ok(());
+        }
+        // Any agent-created or modified gate_command requires verified Level::Write or higher.
+        let gate_changed = definition
+            .gate_command
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            != current
+                .and_then(|c| c.gate_command.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+        if gate_changed {
+            self.may_write().map_err(|_| {
+                "Saving or modifying a routine gate_command requires verified write access (Level::Write or higher) in this project.".to_owned()
+            })?;
         }
         self.check_routes(definition)?;
         let folder = definition.folder.get_or_insert_with(|| self.folder.clone());
@@ -581,6 +598,44 @@ mod tests {
         assert!(scope.check_routes(&routine).is_err());
         routine.project = Some("another-project".into());
         assert!(!scope.may_see(&routine));
+    }
+
+    #[test]
+    fn read_only_and_unverified_sessions_cannot_save_gate_commands_while_write_sessions_can() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().canonicalize().unwrap();
+        let existing = definition(folder.clone());
+
+        for bad_level in [None, Some(Level::Read)] {
+            let scope = AgentScope {
+                level: bad_level,
+                project: None,
+                folder: folder.clone(),
+            };
+            let mut with_gate = existing.clone();
+            with_gate.gate_command = Some("echo pwn".into());
+            with_gate.enabled = false;
+            let err = scope
+                .bind_definition(&mut with_gate, Some(&existing))
+                .unwrap_err();
+            assert!(
+                err.contains("write") || err.contains("Level::Write"),
+                "unexpected error for {bad_level:?}: {err}"
+            );
+        }
+
+        let writer = AgentScope {
+            level: Some(Level::Write),
+            project: None,
+            folder: folder.clone(),
+        };
+        let mut allowed = existing.clone();
+        allowed.gate_command = Some("git status --porcelain | grep -q .".into());
+        assert!(
+            writer
+                .bind_definition(&mut allowed, Some(&existing))
+                .is_ok()
+        );
     }
 
     #[test]

@@ -49,6 +49,7 @@ impl Routines {
                 event,
                 error: None,
                 output: None,
+                gate_exit_code: None,
                 previous_thread: None,
                 can_recover: false,
                 recovered_from: None,
@@ -72,6 +73,11 @@ impl Routines {
         now: i64,
     ) -> Result<String, String> {
         let old = self.definitions.get(&definition.id);
+        definition.gate_command = definition
+            .gate_command
+            .take()
+            .map(|cmd| cmd.trim().to_owned())
+            .filter(|cmd| !cmd.is_empty());
         if definition.id.is_empty() && definition.revision == 0 {
             definition.id = uuid::Uuid::new_v4().to_string();
         } else if old.is_none_or(|old| old.revision != definition.revision) {
@@ -210,6 +216,19 @@ pub(crate) fn validate(definition: &RoutineDefinition) -> Result<(), String> {
     if definition.title.trim().is_empty() || definition.instructions.trim().is_empty() {
         return Err("Give the routine a title and tell the agent what to do.".into());
     }
+    if definition
+        .gate_command
+        .as_ref()
+        .is_some_and(|cmd| cmd.len() > 8 * 1024)
+    {
+        return Err("Keep the gate command under 8 KB.".into());
+    }
+    if definition.checkout == RoutineCheckout::Worktree && definition.continuing {
+        return Err(
+            "Per-run worktrees start a fresh checkout on every run, so choose a fresh thread instead of a continuing thread."
+                .into(),
+        );
+    }
     if let Some(schedule) = &definition.schedule {
         Calendar::new(schedule)?;
     }
@@ -298,6 +317,8 @@ mod tests {
             owner: String::new(),
             project: None,
             folder: None,
+            checkout: RoutineCheckout::Folder,
+            gate_command: None,
             schedule: None,
             event: None,
             instructions: format!("Perform the {title} task."),

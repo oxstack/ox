@@ -237,6 +237,31 @@
         {
           "additionalProperties": false,
           "properties": {
+            "read_git_diff": {
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/GitDiffScope"
+                }
+              ],
+              "type": "array"
+            }
+          },
+          "required": [
+            "read_git_diff"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
             "search_threads": {
               "type": "string"
             }
@@ -2334,6 +2359,194 @@
       ],
       "type": "object"
     },
+    "GitDiffFile": {
+      "description": "One changed or untracked file entry in a host-generated [`GitDiffView`].",
+      "properties": {
+        "additions": {
+          "default": 0,
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "deletions": {
+          "default": 0,
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "diff": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "status": {
+          "description": "`\"modified\"`, `\"added\"`, `\"deleted\"`, `\"renamed\"`, `\"untracked\"`, or `\"binary\"`.",
+          "type": "string"
+        },
+        "summary": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "GitDiffScope": {
+      "description": "Which Git diff a client requests from the host for the subscribed checkout or lead.",
+      "oneOf": [
+        {
+          "description": "Working tree + staged changes vs `HEAD`, plus bounded untracked file summaries.",
+          "properties": {
+            "kind": {
+              "const": "uncommitted",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Three-dot `base...HEAD` merge-base diff (`None` auto-detects the repository's default base branch).",
+          "properties": {
+            "base": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "const": "branch",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Diffs worker result refs, branches, or isolated checkouts linked to the active lead session.",
+          "properties": {
+            "job_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "const": "worker_result",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "GitDiffView": {
+      "description": "Host-generated Git diff payload with explicit provenance, base/worker metadata, and bounded patches.",
+      "properties": {
+        "base_candidates": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "files": {
+          "items": {
+            "$ref": "#/$defs/GitDiffFile"
+          },
+          "type": "array"
+        },
+        "head_label": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "note": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "omitted_files": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "resolved_base": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "selected_worker": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source_label": {
+          "default": "",
+          "description": "Human-readable provenance label (e.g. `\"Host Git · working tree vs HEAD\"`).",
+          "type": "string"
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "workers": {
+          "items": {
+            "$ref": "#/$defs/GitDiffWorkerOption"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "GitDiffWorkerOption": {
+      "description": "One worker choice available under the `Workers` diff scope for the active lead.",
+      "properties": {
+        "job_id": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "reference": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "job_id",
+        "label"
+      ],
+      "type": "object"
+    },
     "GithubDelivery": {
       "properties": {
         "body": {
@@ -4173,6 +4386,13 @@
       ],
       "type": "object"
     },
+    "RoutineCheckout": {
+      "enum": [
+        "folder",
+        "worktree"
+      ],
+      "type": "string"
+    },
     "RoutineDefinition": {
       "properties": {
         "archived": {
@@ -4188,6 +4408,9 @@
               "type": "null"
             }
           ]
+        },
+        "checkout": {
+          "$ref": "#/$defs/RoutineCheckout"
         },
         "continuing": {
           "default": false,
@@ -4208,6 +4431,12 @@
           ]
         },
         "folder": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "gate_command": {
           "type": [
             "string",
             "null"
@@ -4554,6 +4783,13 @@
             "null"
           ]
         },
+        "gate_exit_code": {
+          "format": "int32",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "id": {
           "type": "string"
         },
@@ -4640,6 +4876,7 @@
         "running",
         "waiting",
         "completed",
+        "skipped_by_gate",
         "failed",
         "cancelled",
         "interrupted"
@@ -5588,6 +5825,41 @@
             "type",
             "id",
             "file"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A bounded Git diff computed on the host for the checkout or linked worker\nresults of a subscribed scope. Answers `Action::ReadGitDiff`.",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "request": {
+              "$ref": "#/$defs/GitDiffScope"
+            },
+            "scope": {
+              "$ref": "#/$defs/Scope"
+            },
+            "thread": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "git_diff",
+              "type": "string"
+            },
+            "view": {
+              "$ref": "#/$defs/GitDiffView"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "scope",
+            "request",
+            "view"
           ],
           "type": "object"
         },

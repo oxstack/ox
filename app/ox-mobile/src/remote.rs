@@ -1672,6 +1672,10 @@ fn subscribe_link_after_classified(
         local: false,
         native_commands: true,
         worker_placement: link.caps.iter().any(|cap| cap == "worker_placement"),
+        git_diff_scopes: link
+            .caps
+            .iter()
+            .any(|cap| cap == ox_desk_core::host_protocol::GIT_DIFF_SCOPES_CAPABILITY),
         after,
         terminal: false,
     }

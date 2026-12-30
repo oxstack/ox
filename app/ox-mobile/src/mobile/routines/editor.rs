@@ -29,6 +29,8 @@ pub(super) struct Draft {
     _keyboard: Subscription,
     project: Option<String>,
     folder: Field,
+    checkout: RoutineCheckout,
+    gate_command: Field,
     frequency: Frequency,
     date: Field,
     clock: Field,
@@ -194,12 +196,21 @@ impl Draft {
             window,
             cx,
         );
+        let gate_command = Field::new(
+            "test -n \"$(git status --porcelain)\"",
+            base.gate_command.as_deref().unwrap_or_default(),
+            window,
+            cx,
+        );
+        let checkout = base.checkout;
         let mut draft = Self {
             title,
             instructions,
             _keyboard: keyboard,
             project: base.project.clone(),
             folder,
+            checkout,
+            gate_command,
             frequency,
             date,
             clock,
@@ -230,6 +241,7 @@ impl Draft {
         let mut contents: Vec<_> = [
             &self.title,
             &self.folder,
+            &self.gate_command,
             &self.date,
             &self.clock,
             &self.timezone,
@@ -244,8 +256,9 @@ impl Draft {
         .into();
         contents.push(self.instructions.read(cx).value().to_string());
         contents.push(format!(
-            "{:?} {} {:?} {} {} {:?} {:?} {}",
+            "{:?} {:?} {} {:?} {} {} {:?} {:?} {}",
             self.project,
+            self.checkout,
             self.frequency as u8,
             self.weekdays,
             self.skip_missed,
@@ -346,11 +359,13 @@ impl Draft {
             instructions,
             project: self.project.clone(),
             folder: optional(self.folder.text(cx)).map(PathBuf::from),
+            checkout: self.checkout,
+            gate_command: optional(self.gate_command.text(cx)),
             schedule: self.schedule(cx)?,
             event,
             primary,
             backup,
-            continuing: self.continuing,
+            continuing: self.continuing && self.checkout != RoutineCheckout::Worktree,
             ..self.base.clone()
         })
     }
@@ -422,6 +437,8 @@ impl Mobile {
                     .unwrap_or_default(),
                 project,
                 folder,
+                checkout: RoutineCheckout::Folder,
+                gate_command: None,
                 schedule: None,
                 event: None,
                 primary: default_route(route),
@@ -686,11 +703,13 @@ impl Mobile {
                         .into_iter()
                         .enumerate()
                         .map(|(index, (continuing, title))| {
+                            let worktree_mode = draft.checkout == RoutineCheckout::Worktree;
                             choice(
                                 ("routine-thread", index),
                                 title,
-                                draft.continuing == continuing,
+                                (draft.continuing && !worktree_mode) == continuing,
                             )
+                            .disabled(continuing && worktree_mode)
                             .on_click(cx.listener(
                                 move |app, _, _, cx| {
                                     if let Some(draft) = app.routines.draft.as_mut() {
@@ -900,14 +919,60 @@ impl Mobile {
                 },
             )));
         }
-        card.child(draft.folder.view(cx)).child(note(
-            if draft.project.is_some() {
-                "Choose a folder in this project."
-            } else {
-                "Leave blank to use the host’s scratch folder."
-            },
-            palette,
-        ))
+        card.child(draft.folder.view(cx))
+            .child(note(
+                if draft.project.is_some() {
+                    "Choose a folder in this project."
+                } else {
+                    "Leave blank to use the host’s scratch folder."
+                },
+                palette,
+            ))
+            .child(label("Checkout isolation"))
+            .child(
+                actions()
+                    .child(
+                        choice(
+                            "routine-mobile-checkout-folder",
+                            "Working folder",
+                            draft.checkout == RoutineCheckout::Folder,
+                        )
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            if let Some(draft) = app.routines.draft.as_mut() {
+                                draft.checkout = RoutineCheckout::Folder;
+                                cx.notify();
+                            }
+                        })),
+                    )
+                    .child(
+                        choice(
+                            "routine-mobile-checkout-worktree",
+                            "Worktree per run",
+                            draft.checkout == RoutineCheckout::Worktree,
+                        )
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            if let Some(draft) = app.routines.draft.as_mut() {
+                                draft.checkout = RoutineCheckout::Worktree;
+                                draft.continuing = false;
+                                cx.notify();
+                            }
+                        })),
+                    ),
+            )
+            .child(note(
+                if draft.checkout == RoutineCheckout::Worktree {
+                    "Provisions a fresh Git worktree under .worktrees/ for each run."
+                } else {
+                    "Runs directly in the selected working folder."
+                },
+                palette,
+            ))
+            .child(label("Gate command · optional"))
+            .child(draft.gate_command.view(cx))
+            .child(note(
+                "Runs with a 60s timeout before starting the turn. Exit 0 proceeds; non-zero records Skipped by gate with zero model tokens.",
+                palette,
+            ))
     }
 
     fn routine_agent(

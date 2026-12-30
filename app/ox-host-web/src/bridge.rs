@@ -373,6 +373,14 @@ impl Access {
                 "That access mode is not available for this route. Choose another and try again."
                     .into()
             }
+            Action::ReadGitDiff(thread, request)
+                if thread
+                    .as_ref()
+                    .is_some_and(|t| t.is_empty() || t.len() > 256)
+                    || !request.is_valid() =>
+            {
+                "Enter a valid Git branch or worker ID without leading dashes or '..'.".into()
+            }
             _ if self.class == crate::admin::DeviceClass::Desktop => {
                 "This action is unavailable over a remote desktop connection.".into()
             }
@@ -583,6 +591,13 @@ impl Access {
                     }
                     Action::DismissError(id) => {
                         approval.is_none() && !id.is_empty() && id.len() <= 512
+                    }
+                    Action::ReadGitDiff(thread, request) => {
+                        approval.is_none()
+                            && thread
+                                .as_ref()
+                                .is_none_or(|t| !t.is_empty() && t.len() <= 256)
+                            && request.is_valid()
                     }
                     Action::YoloGrant(id, _) | Action::LinkedShellGrant(id, _) => {
                         approval.is_none() && !id.is_empty() && id.len() <= 512

@@ -458,10 +458,19 @@ impl Mobile {
                         "Empty file."
                     }));
                 } else {
-                    for (offset, &(line_start, line_end)) in
-                        preview.line_ranges[start..end].iter().enumerate()
+                    let raw_lines: Vec<&str> = preview.line_ranges[start..end]
+                        .iter()
+                        .map(|&(ls, le)| &text[ls..le])
+                        .collect();
+                    let path_hint = file.path.to_string_lossy();
+                    let syntax_spans = if show_numbers {
+                        super::syntax::highlight_code_lines(&path_hint, &raw_lines, p, cx)
+                    } else {
+                        vec![Vec::new(); raw_lines.len()]
+                    };
+                    for ((offset, &line), line_highlights) in
+                        raw_lines.iter().enumerate().zip(syntax_spans)
                     {
-                        let line = &text[line_start..line_end];
                         let line_no = start + offset + 1;
                         let highlighted = show_numbers
                             && target_line.is_some_and(|range| range.contains(line_no));
@@ -483,14 +492,21 @@ impl Mobile {
                                     .child(format!("{line_no:>4}")),
                             );
                         }
-                        line_row =
-                            line_row.child(div().flex_1().min_w_0().text_color(rgb(p.fg)).child(
-                                super::selectable_line::selectable_line(
-                                    format!("file-line-{}-{line_no}", preview.generation),
-                                    bounded_line(line),
-                                    line_no as u64,
-                                ),
-                            ));
+                        let mut selectable = super::selectable_line::selectable_line(
+                            format!("file-line-{}-{line_no}", preview.generation),
+                            bounded_line(line),
+                            line_no as u64,
+                        );
+                        if !line_highlights.is_empty() {
+                            selectable = selectable.with_highlights(line_highlights);
+                        }
+                        line_row = line_row.child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_color(rgb(p.fg))
+                                .child(selectable),
+                        );
                         well = well.child(line_row);
                     }
                 }

@@ -119,6 +119,8 @@ fn definition_schema() -> Value {
             "archived":{"type":"boolean"},
             "project":{"type":["string","null"],"description":"Registered project ID. The host can derive it from the calling project."},
             "folder":{"type":["string","null"],"description":"Absolute working folder on the owner. Defaults to the caller's current work directory."},
+            "checkout":{"enum":["folder","worktree"],"description":"Where each run executes: folder (default) uses the configured working folder, or worktree provisions a fresh isolated ox-worktree per run."},
+            "gate_command":{"type":["string","null"],"description":"Optional shell command executed with a 60s timeout in the target checkout before starting the LLM turn. Exit 0 proceeds; non-zero records a cheap skipped_by_gate run without spending model tokens. Requires verified write access."},
             "schedule":{"anyOf":[schedule_schema(),{"type":"null"}]},
             "event":{"type":["object","null"],"required":["source","name"],"properties":{
                 "source":{"type":"string"},

@@ -10,8 +10,8 @@ use gpui::{prelude::*, *};
 use gpui_component::input::{InputState, Textarea, TextareaState};
 use ox_desk_core::{
     routines::{
-        RoutineDefinition, RoutineRoute, RoutineSchedule, RoutineSubscription, RoutineTime,
-        WEEKDAYS, editor_timezone,
+        RoutineCheckout, RoutineDefinition, RoutineRoute, RoutineSchedule, RoutineSubscription,
+        RoutineTime, WEEKDAYS, editor_timezone,
     },
     runtime::Access,
     store::Route,
@@ -87,6 +87,8 @@ pub(super) struct Draft {
     event_matches: Entity<InputState>,
     project: Option<String>,
     folder: Entity<InputState>,
+    checkout: RoutineCheckout,
+    gate_command: Entity<InputState>,
     primary: Agent,
     backup: Option<Agent>,
     continuing: bool,
@@ -177,6 +179,14 @@ impl Draft {
                     .as_ref()
                     .map_or_else(String::new, |p| p.display().to_string()),
                 "Host scratch folder",
+                false,
+                w,
+                cx,
+            ),
+            checkout: base.checkout,
+            gate_command: field(
+                base.gate_command.as_deref().unwrap_or(""),
+                "test -n \"$(git status --porcelain)\"",
                 false,
                 w,
                 cx,
@@ -274,9 +284,11 @@ impl Draft {
         };
         definition.project.clone_from(&self.project);
         definition.folder = optional_value(&self.folder, cx).map(PathBuf::from);
+        definition.checkout = self.checkout;
+        definition.gate_command = optional_value(&self.gate_command, cx);
         definition.primary = self.primary.read(cx);
         definition.backup = self.backup.as_ref().map(|agent| agent.read(cx));
-        definition.continuing = self.continuing;
+        definition.continuing = self.continuing && self.checkout != RoutineCheckout::Worktree;
         Ok(definition)
     }
 }
@@ -302,6 +314,8 @@ impl Draft {
             instructions,
             project,
             folder,
+            checkout,
+            gate_command,
             schedule,
             event,
             primary,
@@ -518,6 +532,60 @@ impl Library {
             }
             workspace = workspace.child(folders);
         }
+        let checkout_choices = row()
+            .gap_2()
+            .flex_wrap()
+            .child(choice_button(
+                p,
+                "routine-checkout-folder",
+                "Working folder",
+                draft.checkout == RoutineCheckout::Folder,
+                !self.busy,
+                cx.listener(|s, _, _, cx| {
+                    if let Some(draft) = &mut s.draft {
+                        draft.checkout = RoutineCheckout::Folder;
+                        cx.notify();
+                    }
+                }),
+            ))
+            .child(choice_button(
+                p,
+                "routine-checkout-worktree",
+                "Isolated worktree per run",
+                draft.checkout == RoutineCheckout::Worktree,
+                !self.busy,
+                cx.listener(|s, _, _, cx| {
+                    if let Some(draft) = &mut s.draft {
+                        draft.checkout = RoutineCheckout::Worktree;
+                        draft.continuing = false;
+                        cx.notify();
+                    }
+                }),
+            ));
+        workspace = workspace
+            .child(label(p, "Checkout isolation", checkout_choices))
+            .child(small(
+                p,
+                if draft.checkout == RoutineCheckout::Worktree {
+                    "Each run starts in a fresh Git worktree under .worktrees/ on its own ox/* branch."
+                } else {
+                    "Runs directly in the configured working folder."
+                },
+            ))
+            .child(label(
+                p,
+                "Gate command (optional)",
+                crate::platform::layout_probe::mark_element(
+                    input(&draft.gate_command).relative(),
+                    &"routine-gate-command".into(),
+                    &"Routine gate command".into(),
+                    !self.busy,
+                ),
+            ))
+            .child(small(
+                p,
+                "Runs in the target checkout with a 60s timeout before starting the turn. Exit 0 proceeds; non-zero records Skipped by gate without spending model tokens.",
+            ));
         body = body.child(workspace).child(self.agent(draft, false, p, cx));
         if draft.backup.is_some() {
             body = body.child(self.agent(draft, true, p, cx));
@@ -543,13 +611,14 @@ impl Library {
             }),
         )));
         let mut threads = row().gap_2().flex_wrap();
+        let worktree_mode = draft.checkout == RoutineCheckout::Worktree;
         for (value, title) in [(false, "Fresh thread"), (true, "Continuing thread")] {
             threads = threads.child(choice_button(
                 p,
                 ("routine-thread-kind", usize::from(value)),
                 title,
-                value == draft.continuing,
-                !self.busy,
+                value == (draft.continuing && !worktree_mode),
+                !self.busy && !(value && worktree_mode),
                 cx.listener(move |s, _, _, cx| {
                     if let Some(draft) = &mut s.draft {
                         draft.continuing = value;

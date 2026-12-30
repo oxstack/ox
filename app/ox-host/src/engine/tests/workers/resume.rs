@@ -69,6 +69,7 @@ impl Phone {
             local: false,
             native_commands: true,
             worker_placement: true,
+            git_diff_scopes: true,
             after,
             terminal: false,
         }

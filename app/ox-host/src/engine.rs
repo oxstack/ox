@@ -33,6 +33,7 @@ use std::{
 pub(crate) enum Message {
     SessionPeer(Box<crate::lease::peers::Action>, Replier),
     RoutineAgentReply(Replier, Result<Value, String>),
+    RoutinePreflight(String, Box<routines::PreflightOutcome>),
     HostMaintenanceReply(Replier, Result<Value, String>),
     WorkerEventForwarded(u64, Result<bool, String>),
     HostShellReply(
@@ -463,7 +464,8 @@ fn action_thread(action: &Action) -> Option<&str> {
         | Action::SendText(id, _)
         | Action::Submit(id)
         | Action::ModelOptions(id, _)
-        | Action::Terminal(id) => id.as_deref(),
+        | Action::Terminal(id)
+        | Action::ReadGitDiff(id, _) => id.as_deref(),
         _ => None,
     }
 }
@@ -940,6 +942,9 @@ impl Engine {
                     Message::RoutineAgentReply(reply, result)
                     | Message::HostMaintenanceReply(reply, result),
                 ) => self.answer(reply, result)?,
+                Some(Message::RoutinePreflight(run_id, outcome)) => {
+                    self.finish_routine_preflight(&run_id, *outcome)?
+                }
                 Some(Message::WorkerEventForwarded(notice_id, result)) => {
                     self.worker_event_forwarded(notice_id, result)?
                 }
@@ -1240,6 +1245,7 @@ impl Engine {
                     wire::WORKSPACE_FILES,
                     wire::WORKSPACE_FILE_LITERALS,
                     wire::WORKSPACE_FILE_PNG,
+                    wire::GIT_DIFF_SCOPES_CAPABILITY,
                     wire::NEW_THREAD_ROUTE,
                     wire::LIVE_ACTIVITY_STATUS,
                     "host_status",
@@ -1613,6 +1619,55 @@ impl Engine {
                             )?;
                         }
                         return self.reply(id, Server::Ack { id: key });
+                    }
+                    Action::ReadGitDiff(thread, request) if approval.is_none() => {
+                        if !request.is_valid() {
+                            return self.reply(
+                                id,
+                                fail(
+                                    "Enter a valid Git branch or worker ID without leading dashes or '..'."
+                                        .into(),
+                                ),
+                            );
+                        }
+                        let targets = if matches!(
+                            request,
+                            ox_desk_core::host_protocol::GitDiffScope::WorkerResult { .. }
+                        ) {
+                            self.worker_diff_targets(&scope, thread.as_deref())
+                        } else {
+                            Vec::new()
+                        };
+                        let tx = self.tx.clone();
+                        let err_key = key.clone();
+                        let spawn =
+                            thread::Builder::new()
+                                .name("ox-git-diff".into())
+                                .spawn(move || {
+                                    let view = crate::worktrees::read_git_diff(
+                                        &scope.project,
+                                        &request,
+                                        targets,
+                                    );
+                                    let frame = Server::GitDiff {
+                                        id: key,
+                                        scope,
+                                        thread,
+                                        request,
+                                        view,
+                                    };
+                                    let _ = tx.send(Message::Discovered(id, Box::new(frame)));
+                                });
+                        if let Err(error) = spawn {
+                            return self.reply(
+                                id,
+                                Server::Error {
+                                    id: Some(err_key),
+                                    message: format!("Could not start Git diff reader: {error}"),
+                                },
+                            );
+                        }
+                        return Ok(());
                     }
                     Action::MoveSession(start) if approval.is_none() => {
                         if self.draining.is_some() || self.update_reserved() {
@@ -2408,6 +2463,106 @@ impl Engine {
                 timeline: wire::slim::tail(timeline),
             },
         }])
+    }
+
+    fn worker_diff_targets(
+        &self,
+        scope: &Scope,
+        thread: Option<&str>,
+    ) -> Vec<crate::worktrees::WorkerDiffTarget> {
+        let Some(lead_thread) = thread else {
+            return Vec::new();
+        };
+        let mut targets: Vec<crate::worktrees::WorkerDiffTarget> = Vec::new();
+        let mut seen_jobs = std::collections::HashSet::new();
+
+        for job in self.ledger.data.forwarded.values() {
+            if job.origin.parent.scope.as_ref() == Some(scope)
+                && job.origin.parent.session.as_deref() == Some(lead_thread)
+            {
+                seen_jobs.insert(job.origin.job_id);
+                targets.push(job.diff_target(scope));
+            }
+        }
+
+        for (worker_scope, worker_session, entry) in self.workers.jobs() {
+            if entry.origin.parent.scope.as_ref() != Some(scope)
+                || entry.origin.parent.session.as_deref() != Some(lead_thread)
+                || !seen_jobs.insert(entry.origin.job_id)
+            {
+                continue;
+            }
+            let job_id = entry.origin.job_id;
+            let session_view = self
+                .running
+                .get(worker_scope)
+                .map(|live| &live.state)
+                .or_else(|| self.cold.get(worker_scope))
+                .and_then(|state| state.sessions.iter().find(|s| s.id == worker_session));
+            let title = session_view
+                .map(|s| s.title.trim())
+                .filter(|t| !t.is_empty());
+            let status = session_view
+                .map(|s| s.status.clone())
+                .unwrap_or_else(|| "idle".into());
+            let label = match title {
+                Some(title) => format!("#{job_id} · {title}"),
+                None => format!("#{job_id} · {}", worker_scope.route.label()),
+            };
+            if let Some(linked::ResultState::Ready { report, .. }) =
+                self.worker_results.get(&job_id)
+            {
+                let reference = report
+                    .remote_ref
+                    .clone()
+                    .unwrap_or_else(|| format!("refs/ox/jobs/{job_id}/result"));
+                targets.push(crate::worktrees::WorkerDiffTarget {
+                    job_id,
+                    label,
+                    status,
+                    reference: Some(reference.clone()),
+                    source: crate::worktrees::WorkerDiffSource::Commits {
+                        repo: worker_scope.project.clone(),
+                        base: report.summary.snapshot.clone(),
+                        commit: report.summary.commit.clone(),
+                        reference,
+                    },
+                });
+            } else if worker_scope.project != scope.project {
+                let reference = worker_scope
+                    .project
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|slug| format!("ox/{slug}"));
+                targets.push(crate::worktrees::WorkerDiffTarget {
+                    job_id,
+                    label,
+                    status,
+                    reference,
+                    source: crate::worktrees::WorkerDiffSource::Checkout {
+                        lead_checkout: scope.project.clone(),
+                        worker_checkout: worker_scope.project.clone(),
+                    },
+                });
+            } else {
+                targets.push(crate::worktrees::WorkerDiffTarget {
+                    job_id,
+                    label,
+                    status,
+                    reference: None,
+                    source: crate::worktrees::WorkerDiffSource::RefOrPending {
+                        lead_checkout: scope.project.clone(),
+                        job_id,
+                        note: format!(
+                            "Worker #{job_id} ran in this session's shared checkout without an isolated branch or result ref — use Uncommitted or Branch to inspect workspace edits."
+                        ),
+                    },
+                });
+            }
+        }
+
+        targets.sort_by_key(|a| std::cmp::Reverse(a.job_id));
+        targets
     }
     /// Resolve `scope` normally when its directory exists on disk, or match an
     /// already-known running/cold scope when its directory (for example a

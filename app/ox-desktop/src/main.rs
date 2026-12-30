@@ -132,6 +132,7 @@ fn run(args: impl Iterator<Item = std::ffi::OsString>, background: bool) {
         cx.set_app_identity("dev.ox.desktop", "OX Desktop");
         app::notifications::init(cx);
         app::overview::init(cx);
+        app::ide::init(cx);
         gpui_component::init(cx);
         chrome::install_app_menus(cx);
         appearance::init(cx);

@@ -28,6 +28,9 @@ pub(crate) struct Line {
     /// at [`BYTES_PER_LINE`] is `false`, so a copy can rejoin the fragments
     /// without inventing a line break inside the original line.
     pub starts_line: bool,
+    pub hunk: Option<usize>,
+    pub before_line: Option<usize>,
+    pub after_line: Option<usize>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -42,6 +45,15 @@ pub(crate) struct Page {
 pub(crate) struct VisibleLine {
     pub rows: std::ops::Range<usize>,
     pub text: String,
+    pub partial: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct VisibleRange {
+    pub rows: std::ops::Range<usize>,
+    pub hunk: usize,
+    pub text: String,
+    pub label: String,
     pub partial: bool,
 }
 
@@ -69,6 +81,89 @@ impl Page {
             partial: !self.lines[start].starts_line
                 || (end == self.lines.len() && self.ends_mid_line),
         })
+    }
+
+    /// Rejoin a contiguous line range inside one visible hunk, computing its before/after line label.
+    pub(crate) fn visible_range(&self, anchor_row: usize, end_row: usize) -> Option<VisibleRange> {
+        let a = self.visible_line(anchor_row)?;
+        let b = self.visible_line(end_row)?;
+        let hunk = self.lines.get(a.rows.start)?.hunk?;
+        if self.lines.get(b.rows.start)?.hunk != Some(hunk) {
+            return None;
+        }
+        let rows = a.rows.start.min(b.rows.start)..a.rows.end.max(b.rows.end);
+        let mut text = String::new();
+        let mut before = (None, None);
+        let mut after = (None, None);
+        for (idx, line) in self.lines[rows.clone()].iter().enumerate() {
+            if idx > 0 && line.starts_line {
+                text.push('\n');
+            }
+            text.push_str(&line.text);
+            if let Some(n) = line.before_line {
+                before.0.get_or_insert(n);
+                before.1 = Some(n);
+            }
+            if let Some(n) = line.after_line {
+                after.0.get_or_insert(n);
+                after.1 = Some(n);
+            }
+        }
+        if text.is_empty() {
+            return None;
+        }
+        let partial = !self.lines[rows.start].starts_line
+            || (rows.end == self.lines.len() && self.ends_mid_line);
+        let mut labels = Vec::with_capacity(2);
+        for (name, (start, end)) in [("before", before), ("after", after)] {
+            if let Some((start, end)) = start.zip(end) {
+                labels.push(if start == end {
+                    format!("{name} line {start}")
+                } else {
+                    format!("{name} lines {start}-{end}")
+                });
+            }
+        }
+        let mut label = if labels.is_empty() {
+            format!("rows {}-{}", rows.start + 1, rows.end)
+        } else {
+            labels.join(", ")
+        };
+        if partial {
+            label.push_str(" (partial line)");
+        }
+        Some(VisibleRange {
+            rows,
+            hunk,
+            text,
+            label,
+            partial,
+        })
+    }
+
+    /// Select all visible rows belonging to the hunk whose `@@` header is at `header_row`.
+    pub(crate) fn hunk_range(&self, header_row: usize) -> Option<VisibleRange> {
+        let header = self.lines.get(header_row)?;
+        if header.kind != Kind::Hunk {
+            return None;
+        }
+        let mut first = None;
+        let mut last = None;
+        for (idx, line) in self.lines.iter().enumerate().skip(header_row + 1) {
+            let Some(h) = line.hunk else {
+                break;
+            };
+            if let Some((_, expected)) = first {
+                if h != expected {
+                    break;
+                }
+            } else {
+                first = Some((idx, h));
+            }
+            last = Some(idx);
+        }
+        let (start, _) = first?;
+        self.visible_range(start, last?)
     }
 
     /// The exact visible bytes of this page, with a line break only where a
@@ -103,9 +198,29 @@ pub(crate) fn page<'a>(
     limit: usize,
 ) -> Page {
     let mut lines = Vec::new();
+    let mut hunk_counter = 0usize;
     for diff in patches {
+        let mut active_hunk: Option<(usize, HunkNumbers)> = None;
         for raw in diff.lines() {
             let kind = kind(raw);
+            if raw.starts_with("diff --git ") {
+                active_hunk = None;
+            } else if kind == Kind::Hunk
+                && let Some(parsed) = HunkNumbers::parse(raw)
+            {
+                hunk_counter += 1;
+                active_hunk = Some((hunk_counter, parsed));
+            }
+            let (hunk, before_line, after_line) = if kind == Kind::Hunk {
+                (None, None, None)
+            } else if let Some((h_id, ref mut nums)) = active_hunk {
+                match nums.step(raw.as_bytes().first().copied().unwrap_or(0)) {
+                    Some((b, a)) => (Some(h_id), b, a),
+                    None => (None, None, None),
+                }
+            } else {
+                (None, None, None)
+            };
             let mut rest = raw;
             let mut starts_line = true;
             loop {
@@ -124,6 +239,9 @@ pub(crate) fn page<'a>(
                         text: rest[..end].to_owned(),
                         kind,
                         starts_line,
+                        hunk,
+                        before_line,
+                        after_line,
                     });
                 }
                 starts_line = false;
@@ -137,6 +255,65 @@ pub(crate) fn page<'a>(
     Page {
         lines,
         ..Page::default()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct HunkNumbers {
+    before_next: usize,
+    before_left: usize,
+    after_next: usize,
+    after_left: usize,
+}
+
+impl HunkNumbers {
+    fn parse(line: &str) -> Option<Self> {
+        let mut fields = line.strip_prefix("@@ ")?.split_ascii_whitespace();
+        let (before_next, before_left) = Self::parse_span(fields.next()?.strip_prefix('-')?)?;
+        let (after_next, after_left) = Self::parse_span(fields.next()?.strip_prefix('+')?)?;
+        (fields.next() == Some("@@")).then_some(Self {
+            before_next,
+            before_left,
+            after_next,
+            after_left,
+        })
+    }
+
+    fn parse_span(s: &str) -> Option<(usize, usize)> {
+        let (start, count) = s.split_once(',').unwrap_or((s, "1"));
+        let next: usize = start.parse().ok()?;
+        let left: usize = count.parse().ok()?;
+        if left > 0 {
+            next.checked_add(left)?;
+        }
+        Some((next, left))
+    }
+
+    fn step(&mut self, prefix: u8) -> Option<(Option<usize>, Option<usize>)> {
+        match prefix {
+            b' ' if self.before_left > 0 && self.after_left > 0 => {
+                let b = self.before_next;
+                let a = self.after_next;
+                self.before_next += 1;
+                self.before_left -= 1;
+                self.after_next += 1;
+                self.after_left -= 1;
+                Some((Some(b), Some(a)))
+            }
+            b'-' if self.before_left > 0 => {
+                let b = self.before_next;
+                self.before_next += 1;
+                self.before_left -= 1;
+                Some((Some(b), None))
+            }
+            b'+' if self.after_left > 0 => {
+                let a = self.after_next;
+                self.after_next += 1;
+                self.after_left -= 1;
+                Some((None, Some(a)))
+            }
+            _ => None,
+        }
     }
 }
 

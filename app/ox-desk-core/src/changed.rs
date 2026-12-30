@@ -20,6 +20,7 @@ impl Changed {
     pub const CONNECTION: u32 = 1 << 2;
     pub const NOTICE: u32 = 1 << 3;
     pub const DRAFT: u32 = 1 << 4;
+    pub const GIT_DIFF: u32 = 1 << 5;
     pub fn mark(&mut self, bits: u32) {
         self.bits |= bits;
     }

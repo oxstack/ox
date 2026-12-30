@@ -148,6 +148,66 @@ impl Job {
         }
         v
     }
+    pub(super) fn diff_target(&self, lead_scope: &Scope) -> crate::worktrees::WorkerDiffTarget {
+        let job_id = self.origin.job_id;
+        let label = match self.title.as_deref().filter(|t| !t.trim().is_empty()) {
+            Some(title) => format!("#{job_id} · {title}"),
+            None => format!("#{job_id} · {}", self.name),
+        };
+        if let Some(changes) = &self.changes {
+            let repo = if changes.checkout.is_dir() {
+                changes.checkout.clone()
+            } else {
+                self.project
+                    .clone()
+                    .unwrap_or_else(|| lead_scope.project.clone())
+            };
+            return crate::worktrees::WorkerDiffTarget {
+                job_id,
+                label,
+                status: self.status.clone(),
+                reference: Some(changes.reference.clone()),
+                source: crate::worktrees::WorkerDiffSource::Commits {
+                    repo,
+                    base: changes.report.summary.snapshot.clone(),
+                    commit: changes.report.summary.commit.clone(),
+                    reference: changes.reference.clone(),
+                },
+            };
+        }
+        let note = if self.changes_pending {
+            format!(
+                "Worker #{job_id} finished on {} and is transferring its result checkout…",
+                self.name
+            )
+        } else if let Some(error) = &self.changes_error {
+            format!("Worker #{job_id} result transfer failed: {error}")
+        } else if self.active() {
+            format!(
+                "Worker #{job_id} is currently {} on {} — its Git result diff will appear when it completes.",
+                self.status, self.name
+            )
+        } else {
+            format!(
+                "Worker #{job_id} ({}) recorded no Git changes beyond the launch snapshot.",
+                self.status
+            )
+        };
+        crate::worktrees::WorkerDiffTarget {
+            job_id,
+            label,
+            status: self.status.clone(),
+            reference: None,
+            source: crate::worktrees::WorkerDiffSource::RefOrPending {
+                lead_checkout: self
+                    .project
+                    .clone()
+                    .unwrap_or_else(|| lead_scope.project.clone()),
+                job_id,
+                note,
+            },
+        }
+    }
     fn collect_result(
         &self,
         host: &SavedHost,

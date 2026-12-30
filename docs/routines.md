@@ -35,6 +35,8 @@ ox routine create --json <<'JSON'
   "title": "Weekly open decisions",
   "instructions": "Read the notes in this folder and collect unresolved decisions in open-questions.md.",
   "folder": "/work/team-notes",
+  "checkout": "folder",
+  "gate_command": "test -n \"$(git status --porcelain)\"",
   "primary": {
     "route": {"runtime": "codex", "billing": "subscription"},
     "access": "workspace"
@@ -52,6 +54,24 @@ definition itself to `ox routine edit` on stdin and keep its current revision.
 `ox routine pause ROUTINE_ID REVISION`, `resume`, and `archive` also check that
 revision. A stale edit fails and the JSON response includes the current
 definition.
+
+## Gate commands and per-run worktree isolation
+
+Set `gate_command` in Desktop, Mobile, the CLI JSON definition, or
+`save_ox_routine` to run a fast preflight shell check before waking the model:
+
+- OX runs `gate_command` in the target checkout with a 60-second timeout.
+- Exit `0` starts the agent turn as normal.
+- Any non-zero exit (or timeout) records a terminal `skipped_by_gate` run with
+  `gate_exit_code` and a trimmed output snippet in `output`, spending zero model
+  tokens.
+
+Set `"checkout": "worktree"` (or choose **Isolated worktree per run** /
+**Worktree per run** in the routine editor) when `folder` points to the top
+folder of a Git repository. Each run provisions a fresh isolated OX worktree
+under `<repo>/.worktrees/` on its own `ox/*` branch and starts a fresh thread
+there so scheduled or event-driven runs never collide with uncommitted edits in
+your main checkout.
 
 An interrupted run with a checkpoint can continue on its configured backup.
 Inspect the run and resolve any outstanding tool action before running
@@ -173,7 +193,10 @@ An agent can use `list_ox_routines` to discover routines in its workspace,
 `get_ox_routine` for their definitions and run history, and
 `preview_ox_routine_schedule` to verify a proposed calendar schedule.
 `save_ox_routine`, `run_ox_routine`, `cancel_ox_routine_run`, and
-`recover_ox_routine_run` require write access in the project. The routine's agent mode must fit within the caller's
+`recover_ox_routine_run` require write access in the project. Creating or
+modifying a routine `gate_command` via `save_ox_routine` also requires verified
+write access (`Level::Write` or higher) on the calling session; read-only
+sessions cannot attach shell gate commands. The routine's agent mode must fit within the caller's
 verified permissions.
 
 On the owner, enable **Routine access** for the sending host in Worker
