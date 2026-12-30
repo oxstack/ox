@@ -509,7 +509,24 @@ fn decode_owned(reader: impl io::Read) -> io::Result<Owned> {
     Ok(serde_json::from_value(json)?)
 }
 
+// Keep payloads outside ownership-v1 so a rolled-back host rewriting that
+// file cannot erase them. Only queue mutations rewrite the attachment bytes.
+const QUEUES: &str = "prompt-queues-v1.json";
+type Prompts = Vec<ox_desk_core::mentions::QueuedPrompt>;
+
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+pub(crate) struct SavedQueue {
+    scope: Scope,
+    thread: String,
+    prompts: Prompts,
+    // Written before dispatch. After an interrupted send, require an explicit
+    // decision instead of replaying a possibly accepted input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) sending: Option<String>,
+}
+
 pub(crate) struct Ledger {
+    queues: Vec<SavedQueue>,
     failed: bool,
     path: PathBuf,
     pub(crate) data: Owned,
@@ -522,12 +539,85 @@ impl Ledger {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Owned::default(),
             Err(e) => return Err(e),
         };
+        let queues = match File::open(dir.join(QUEUES)) {
+            Ok(file) => serde_json::from_reader(BufReader::new(file))?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e),
+        };
         Ok(Self {
+            queues,
             path,
             data,
             failed: false,
         })
     }
+    pub(crate) fn queue(&self, scope: &Scope, thread: &str) -> Option<&SavedQueue> {
+        self.queues
+            .iter()
+            .find(|q| &q.scope == scope && q.thread == thread)
+    }
+
+    pub(crate) fn restore_queues(&self, scope: &Scope) -> (BTreeMap<String, Prompts>, bool) {
+        let mut uncertain = false;
+        let queues = self
+            .queues
+            .iter()
+            .filter(|q| &q.scope == scope)
+            .map(|q| {
+                uncertain |= q.sending.is_some();
+                (q.thread.clone(), q.prompts.clone())
+            })
+            .collect();
+        (queues, uncertain)
+    }
+
+    pub(crate) fn save_queue(
+        &mut self,
+        scope: &Scope,
+        thread: &str,
+        prompts: &[ox_desk_core::mentions::QueuedPrompt],
+        sending: Option<String>,
+    ) -> io::Result<()> {
+        let mut queues = self.queues.clone();
+        queues.retain(|q| &q.scope != scope || q.thread != thread);
+        if !prompts.is_empty() {
+            queues.push(SavedQueue {
+                scope: scope.clone(),
+                thread: thread.into(),
+                prompts: prompts.to_vec(),
+                sending,
+            });
+        }
+        self.write_queues(queues)
+    }
+
+    pub(crate) fn merged_queues(&self, other: &Self) -> io::Result<Vec<SavedQueue>> {
+        let mut merged = self.queues.clone();
+        for queue in &other.queues {
+            match self.queue(&queue.scope, &queue.thread) {
+                None => merged.push(queue.clone()),
+                Some(ours) if ours == queue => (),
+                Some(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "Both releases hold different follow-ups for the same session.",
+                    ));
+                }
+            }
+        }
+        Ok(merged)
+    }
+
+    pub(crate) fn write_queues(&mut self, queues: Vec<SavedQueue>) -> io::Result<()> {
+        if self.queues != queues {
+            let path = self.path.with_file_name(QUEUES);
+            write_private(&path, &serde_json::to_vec(&queues)?)
+                .inspect_err(|_| self.failed = true)?;
+            self.queues = queues;
+        }
+        Ok(())
+    }
+
     pub(crate) fn failed(&self) -> bool {
         self.failed
     }
@@ -634,26 +724,29 @@ impl Ledger {
         Ok(())
     }
     fn save(&self) -> io::Result<()> {
-        let tmp = self.path.with_extension("tmp");
-        let mut file = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&tmp)?;
-        let bytes = encode_owned(&self.data)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        fs::rename(tmp, &self.path)?;
-        // fsync is defined for directory descriptors on supported local filesystems.
-        // Rust may use Darwin F_FULLFSYNC for File::sync_all, intended for regular files.
-        let dir = File::open(self.path.parent().expect("state directory"))?;
-        if unsafe { libc::fsync(std::os::fd::AsRawFd::as_raw_fd(&dir)) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
+        write_private(&self.path, &encode_owned(&self.data)?)
     }
+}
+
+fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    let mut file = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&tmp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    fs::rename(tmp, path)?;
+    // fsync is defined for directory descriptors on supported local filesystems.
+    // Rust may use Darwin F_FULLFSYNC for File::sync_all, intended for regular files.
+    let dir = File::open(path.parent().expect("state directory"))?;
+    if unsafe { libc::fsync(std::os::fd::AsRawFd::as_raw_fd(&dir)) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 #[cfg(test)]

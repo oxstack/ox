@@ -474,8 +474,10 @@ impl Store {
     }
     // Only the editable text and identity travel back to subscribers. A pasted
     // document or a long diff must not be re-encoded on every state change.
-    fn queue_detail(&self) -> std::collections::BTreeMap<&str, Vec<Value>> {
-        self.prompt_queues
+    pub fn queue_detail(
+        queues: &std::collections::BTreeMap<String, Vec<crate::mentions::QueuedPrompt>>,
+    ) -> std::collections::BTreeMap<&str, Vec<Value>> {
+        queues
             .iter()
             .map(|(thread, queue)| {
                 (
@@ -496,7 +498,7 @@ impl Store {
             _ => None,
         };
         json!({"provider":self.profile.provider,"selected":self.selected(),"error":closed,"notice":self.notice(),
-           "prompt_queue":self.queue_detail(),"starting_default":self.host_start,
+           "prompt_queue":Self::queue_detail(&self.prompt_queues),"starting_default":self.host_start,
            "next_access":self.next_access(),"applied_draft_access":self.applied_access(None),"default_options":self.options(None),"schema":self.has_command_schema(),"loading_commands":self.commands_loading(),
            "commands":null,"usage":self.usage,"archived":self.archived_threads(),"mention":self.mention,
            "palette_query":self.palette_query(),"palette_more":self.palette_has_more(),"palette_error":self.palette_search_error(),"palette_rows":self.palette_rows(),
