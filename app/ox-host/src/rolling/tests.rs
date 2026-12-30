@@ -819,7 +819,7 @@ fn queue_capabilities_and_updates_follow_the_owner_across_admission() {
                     )]
                     .into(),
                     detail: if enabled {
-                        json!({"prompt_queue":{(id):[{"id":"a","text":"first"}]}})
+                        json!({"notice":if id=="p" {Some("delivery unknown")} else {None},"prompt_queue":{(id):[{"id":"a","text":"first"}]}})
                     } else {
                         json!({})
                     },
@@ -866,6 +866,31 @@ fn queue_capabilities_and_updates_follow_the_owner_across_admission() {
             );
             continue;
         }
+        assert_eq!(replica.notice(), Some("delivery unknown"));
+        for notice in [json!("secondary notice"), Value::Null] {
+            send(
+                &mut writer,
+                &serde_json::to_value(Server::Delta {
+                    scope: scope.clone(),
+                    cursor: cursor.clone(),
+                    changes: vec![wire::Change::State {
+                        connection: "ready".into(),
+                        capabilities: vec![wire::PROMPT_QUEUE_CAPABILITY.to_owned()],
+                        detail: json!({"notice":notice}),
+                    }],
+                })
+                .unwrap(),
+            );
+            replica.apply(LinkEvent::Host(Box::new(
+                serde_json::from_value(line(&mut c.reader)).unwrap(),
+            )));
+            let expected = if notice.is_null() {
+                "delivery unknown"
+            } else {
+                "delivery unknown\nsecondary notice"
+            };
+            assert_eq!(replica.notice(), Some(expected));
+        }
         assert_eq!(replica.prompt_queues["p"][0].text, "first");
         for value in [json!([{"id":"a","text":"edited"}]), Value::Null] {
             send(
@@ -876,7 +901,7 @@ fn queue_capabilities_and_updates_follow_the_owner_across_admission() {
                     changes: vec![wire::Change::State {
                         connection: "ready".into(),
                         capabilities: vec![],
-                        detail: json!({"prompt_queue":{"p":value}}),
+                        detail: json!({"notice":if value.is_null(){None}else{Some("Follow-up paused")},"prompt_queue":{"p":value}}),
                     }],
                 })
                 .unwrap(),
@@ -884,6 +909,10 @@ fn queue_capabilities_and_updates_follow_the_owner_across_admission() {
             replica.apply(LinkEvent::Host(Box::new(
                 serde_json::from_value(line(&mut c.reader)).unwrap(),
             )));
+            assert_eq!(
+                replica.notice(),
+                (!value.is_null()).then_some("Follow-up paused")
+            );
             if value.is_null() {
                 assert!(!replica.prompt_queues.contains_key("p"));
             } else {

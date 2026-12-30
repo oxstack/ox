@@ -149,6 +149,7 @@ pub struct Store {
     ended_threads: HashSet<String>,
     /// Ended threads a message is waiting on: reopened, and the draft is sent once ready.
     resume_sends: HashSet<String>,
+    promotions: HashMap<String, Promotion>,
     /// The host's stamp on the action being dispatched now. Each submit copies it, so a
     /// queued or deferred message keeps the sender that was current when it was accepted.
     sender: Option<crate::surface::Sender>,
@@ -310,6 +311,7 @@ impl Store {
             terminal_threads: Default::default(),
             ended_threads: Default::default(),
             resume_sends: Default::default(),
+            promotions: Default::default(),
             sender: None,
             memory: None,
             memory_attachments: HashMap::new(),
@@ -747,6 +749,7 @@ impl Store {
         for id in expired {
             if let Some((_, pending)) = self.pending.remove(&id) {
                 self.link.forget(id);
+                self.forget_delivery(&pending);
                 self.failed(pending, "Codex request timed out".into());
             }
         }
@@ -927,6 +930,7 @@ impl Store {
                 let sign_in = self.state == Connection::SignInRequired;
                 self.changed.mark(Changed::CONNECTION | Changed::ASK);
                 for (_, (_, pending)) in std::mem::take(&mut self.pending) {
+                    self.forget_delivery(&pending);
                     self.failed(pending, reason.clone());
                 }
                 for id in std::mem::take(&mut self.pending_codex_moves).into_keys() {
@@ -990,6 +994,9 @@ impl Store {
                 let value = match result {
                     Ok(v) => v,
                     Err(err) => {
+                        if err.invalid_reply {
+                            self.forget_delivery(&pending);
+                        }
                         self.rpc_failed(pending, err);
                         return Ok(());
                     }
@@ -1287,6 +1294,8 @@ mod history;
 
 mod async_questions;
 mod compose;
+use compose::Promotion;
+pub use compose::PromotionResult;
 pub use compose::WorkerNoticeReceipt;
 
 mod notifications;

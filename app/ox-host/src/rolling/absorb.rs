@@ -25,7 +25,8 @@ const NATIVE: [&str; 1] = ["oxa"];
 /// Whether the stopped or running engine in `other` can be taken over now.
 /// `WouldBlock` with the reason when it cannot.
 pub(crate) fn check(state: &Path, other: &Path) -> io::Result<()> {
-    if !other.join(crate::durable::LEDGER).exists() {
+    if !other.join(crate::durable::LEDGER).exists() && !other.join(crate::durable::QUEUES).exists()
+    {
         return Ok(());
     }
     let mut ours = Ledger::open(state)?;
@@ -85,7 +86,8 @@ fn conflict(from: &Path, to: &Path) -> io::Result<Option<PathBuf>> {
 /// Merge the stopped engine's state in `other` into the primary's `state`.
 /// `WouldBlock` when that engine holds work another host waits on.
 pub(crate) fn merge(state: &Path, other: &Path) -> io::Result<()> {
-    if !other.join(crate::durable::LEDGER).exists() {
+    if !other.join(crate::durable::LEDGER).exists() && !other.join(crate::durable::QUEUES).exists()
+    {
         return Ok(());
     }
     check(state, other)?;
@@ -269,6 +271,45 @@ mod tests {
             .collect();
         found.sort();
         found
+    }
+
+    #[test]
+    fn queue_only_takeover_checks_conflicts_before_writing() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path();
+        let other = state.join(SECONDARY);
+        fs::create_dir_all(&other).unwrap();
+        let route = serde_json::from_value(scope("/a")).unwrap();
+        let save = |dir: &Path, text: &str| {
+            Ledger::open(dir)
+                .unwrap()
+                .save_queue(
+                    &route,
+                    "t",
+                    &[ox_desk_core::mentions::QueuedPrompt {
+                        id: "q".into(),
+                        text: text.into(),
+                        ..Default::default()
+                    }],
+                    None,
+                )
+                .unwrap();
+        };
+        save(&other, "secondary");
+        assert!(!other.join(crate::durable::LEDGER).exists());
+        check(state, &other).unwrap();
+        merge(state, &other).unwrap();
+        let read = || {
+            Ledger::open(state).unwrap().restore_queues(&route).0["t"][0]
+                .text
+                .clone()
+        };
+        assert_eq!(read(), "secondary");
+        save(state, "primary");
+        for result in [check(state, &other), merge(state, &other)] {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        }
+        assert_eq!(read(), "primary");
     }
 
     #[test]

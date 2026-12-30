@@ -12,6 +12,21 @@ use std::io;
 
 const UNCONFIRMED_INPUT: &str = "The session changed before Codex confirmed delivery.";
 
+/// The durable queue owns the input until its native receipt arrives.
+pub(super) enum Promotion {
+    Resuming,
+    Codex,
+    Claude(String),
+    Antigravity(i64),
+    Finished(PromotionResult),
+}
+
+pub enum PromotionResult {
+    Accepted,
+    Rejected(String),
+    Unknown,
+}
+
 #[derive(Default)]
 pub(super) struct Draft {
     pub contexts: Vec<crate::mentions::ComposerContext>,
@@ -150,6 +165,63 @@ impl Operation {
     }
 }
 impl Store {
+    /// Called immediately after dispatch, before another native event can arrive.
+    pub fn track_promotion(&mut self, thread: &str) {
+        let state = if self.resume_sends.contains(thread) {
+            Promotion::Resuming
+        } else if self.is_session_scoped() {
+            self.claude_pending_message(thread)
+                .map(Promotion::Claude)
+                .unwrap_or(Promotion::Finished(PromotionResult::Unknown))
+        } else if self.is_antigravity() {
+            self.antigravity_pending_prompt(thread)
+                .map(Promotion::Antigravity)
+                .unwrap_or(Promotion::Finished(PromotionResult::Unknown))
+        } else if self.track_codex_input(thread) {
+            Promotion::Codex
+        } else {
+            Promotion::Finished(PromotionResult::Unknown)
+        };
+        self.promotions.insert(thread.into(), state);
+    }
+
+    pub fn take_promotion_result(&mut self, thread: &str) -> Option<PromotionResult> {
+        match self.promotions.get(thread)? {
+            Promotion::Resuming if !self.resume_sends.contains(thread) => {
+                // A declined review or a failed resume never reached the turn writer.
+                self.drafts.remove(&Some(thread.to_owned()));
+                self.restored_drafts.remove(thread);
+                self.promotions.remove(thread);
+                Some(PromotionResult::Rejected(
+                    "The session did not resume.".into(),
+                ))
+            }
+            Promotion::Codex => {
+                let result = self.take_codex_input_delivery(thread)?;
+                self.promotions.remove(thread);
+                Some(match result {
+                    Ok(()) => PromotionResult::Accepted,
+                    Err(error) => PromotionResult::Rejected(error),
+                })
+            }
+            Promotion::Finished(_) => match self.promotions.remove(thread) {
+                Some(Promotion::Finished(result)) => Some(result),
+                _ => unreachable!(),
+            },
+            _ => None,
+        }
+    }
+
+    pub(super) fn forget_delivery(&mut self, pending: &Pending) {
+        // Account checks and resume requests cannot have delivered a turn.
+        if let Pending::Compose(Operation::Send(send)) = pending
+            && let Some(thread) = &send.owner
+            && let Some(state @ Promotion::Codex) = self.promotions.get_mut(thread)
+        {
+            *state = Promotion::Finished(PromotionResult::Unknown);
+        }
+    }
+
     /// Let the host reply to the submitting connection after Codex confirms this input.
     /// An existing thread that first needs to resume still uses the existing open flow.
     pub fn track_codex_input(&mut self, thread: &str) -> bool {
@@ -564,6 +636,11 @@ impl Store {
                     None => self.submit(Some(&id)),
                 };
                 self.sender = previous;
+                if submitted.is_ok()
+                    && matches!(self.promotions.get(&id), Some(Promotion::Resuming))
+                {
+                    self.track_promotion(&id);
+                }
                 if let Err(error) = submitted {
                     self.notice = Some(error.to_string());
                     self.changed.mark(Changed::NOTICE);
@@ -987,6 +1064,7 @@ impl Store {
             // A late acceptance must not reactivate an ended session when other
             // threads keep this app-server alive.
             self.link.forget(seq);
+            self.forget_delivery(&pending);
             self.failed(
                 pending,
                 "The session ended before Codex confirmed delivery.".into(),
@@ -3126,8 +3204,7 @@ mod tests {
         assert_eq!(store.draft(None), "retry me");
     }
 
-    #[test]
-    fn a_resumed_codex_yolo_turn_waits_with_its_original_draft_until_approved() {
+    fn held_codex_resume(promoted: bool) -> (Store, String) {
         use crate::{
             codex::history::{ResumedThread, TurnPage},
             host_policy::HostPolicy,
@@ -3149,6 +3226,9 @@ mod tests {
         store
             .dispatch_as(crate::actions::Action::Submit(Some(id.clone())), phone())
             .unwrap();
+        if promoted {
+            store.track_promotion(&id);
+        }
         let reply = ResumedThread {
             permissions: crate::codex::access::Permissions {
                 access: crate::runtime::Access::Yolo,
@@ -3170,6 +3250,45 @@ mod tests {
         assert_eq!(store.new_resume_reviews(), vec![id.clone()]);
         assert!(store.new_resume_reviews().is_empty());
         assert!(submitted_context(&store, Some(&id)).is_none());
+        (store, id)
+    }
+
+    #[test]
+    fn promoted_codex_resume_waits_for_review_and_turn_receipt() {
+        for approve in [false, true] {
+            let (mut store, id) = held_codex_resume(true);
+            assert!(store.take_promotion_result(&id).is_none());
+            if approve {
+                store.accept_resume_review(&id);
+                store.drain(vec![], std::time::Instant::now());
+                assert!(store.take_promotion_result(&id).is_none());
+                store.apply(subscription_account_reply(store.seq));
+                assert!(store.take_promotion_result(&id).is_none());
+                store.apply(LinkEvent::Frame(Frame::Reply {
+                    id: RequestId::Number(store.seq),
+                    result: Ok(Reply::Turn(crate::codex::reply::TurnStatus {
+                        id: "next".into(),
+                        status: "inProgress".into(),
+                    })),
+                }));
+                assert!(matches!(
+                    store.take_promotion_result(&id),
+                    Some(PromotionResult::Accepted)
+                ));
+            } else {
+                store.decline_resume_review(&id).unwrap();
+                assert!(matches!(
+                    store.take_promotion_result(&id),
+                    Some(PromotionResult::Rejected(_))
+                ));
+            }
+            assert!(store.draft(Some(&id)).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_resumed_codex_yolo_turn_waits_with_its_original_draft_until_approved() {
+        let (mut store, id) = held_codex_resume(false);
         store.accept_resume_review(&id);
         store.drain(vec![], std::time::Instant::now());
         assert!(

@@ -511,7 +511,7 @@ fn decode_owned(reader: impl io::Read) -> io::Result<Owned> {
 
 // Keep payloads outside ownership-v1 so a rolled-back host rewriting that
 // file cannot erase them. Only queue mutations rewrite the attachment bytes.
-const QUEUES: &str = "prompt-queues-v1.json";
+pub(crate) const QUEUES: &str = "prompt-queues-v1.json";
 type Prompts = Vec<ox_desk_core::mentions::QueuedPrompt>;
 
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
