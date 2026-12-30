@@ -596,6 +596,10 @@ pub struct ExternalCaller {
     pub runtime: Runtime,
     pub session: Option<String>,
     pub launch: String,
+    /// Verified effective launch permission level when explicitly established by
+    /// the stock client's launch flags (`None` when unverified).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_level: Option<crate::modes::Level>,
 }
 
 #[cfg(test)]

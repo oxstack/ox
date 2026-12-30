@@ -284,6 +284,12 @@ impl Draft {
         };
         definition.project.clone_from(&self.project);
         definition.folder = optional_value(&self.folder, cx).map(PathBuf::from);
+        if definition.folder.is_none() && self.checkout == RoutineCheckout::Worktree {
+            return Err(
+                "Choose a Git repository working folder for isolated worktrees, or switch Checkout isolation to Working folder."
+                    .into(),
+            );
+        }
         definition.checkout = self.checkout;
         definition.gate_command = optional_value(&self.gate_command, cx);
         definition.primary = self.primary.read(cx);
@@ -490,6 +496,9 @@ impl Library {
             projects,
             |value, draft, w, cx| {
                 draft.project = value;
+                if draft.project.is_none() {
+                    draft.checkout = RoutineCheckout::Folder;
+                }
                 draft
                     .folder
                     .update(cx, |field, cx| field.set_value("", w, cx));
@@ -532,6 +541,7 @@ impl Library {
             }
             workspace = workspace.child(folders);
         }
+        let has_working_folder = optional_value(&draft.folder, cx).is_some();
         let checkout_choices = row()
             .gap_2()
             .flex_wrap()
@@ -553,7 +563,7 @@ impl Library {
                 "routine-checkout-worktree",
                 "Isolated worktree per run",
                 draft.checkout == RoutineCheckout::Worktree,
-                !self.busy,
+                !self.busy && has_working_folder,
                 cx.listener(|s, _, _, cx| {
                     if let Some(draft) = &mut s.draft {
                         draft.checkout = RoutineCheckout::Worktree;
@@ -562,16 +572,19 @@ impl Library {
                     }
                 }),
             ));
+        let checkout_caption = if !has_working_folder && draft.checkout == RoutineCheckout::Worktree
+        {
+            "Isolated worktrees require a Git repository working folder — the host scratch folder is not a Git repository."
+        } else if !has_working_folder {
+            "Uses the non-Git host scratch folder. Enter a Git repository working folder above to enable isolated per-run worktrees."
+        } else if draft.checkout == RoutineCheckout::Worktree {
+            "Each run starts in a fresh Git worktree under .worktrees/ on its own ox/* branch."
+        } else {
+            "Runs directly in the configured working folder."
+        };
         workspace = workspace
             .child(label(p, "Checkout isolation", checkout_choices))
-            .child(small(
-                p,
-                if draft.checkout == RoutineCheckout::Worktree {
-                    "Each run starts in a fresh Git worktree under .worktrees/ on its own ox/* branch."
-                } else {
-                    "Runs directly in the configured working folder."
-                },
-            ))
+            .child(small(p, checkout_caption))
             .child(label(
                 p,
                 "Gate command (optional)",

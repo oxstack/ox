@@ -67,8 +67,9 @@ Set `gate_command` in Desktop, Mobile, the CLI JSON definition, or
   tokens.
 
 Set `"checkout": "worktree"` (or choose **Isolated worktree per run** /
-**Worktree per run** in the routine editor) when `folder` points to the top
-folder of a Git repository. Each run provisions a fresh isolated OX worktree
+**Worktree per run** in the routine editor) when `folder` points to a folder
+inside a Git repository (leaving `folder` blank uses the host scratch folder,
+where per-run Git worktrees are disabled). Each run provisions a fresh isolated OX worktree
 under `<repo>/.worktrees/` on its own `ox/*` branch and starts a fresh thread
 there so scheduled or event-driven runs never collide with uncommitted edits in
 your main checkout.
@@ -194,9 +195,11 @@ An agent can use `list_ox_routines` to discover routines in its workspace,
 `preview_ox_routine_schedule` to verify a proposed calendar schedule.
 `save_ox_routine`, `run_ox_routine`, `cancel_ox_routine_run`, and
 `recover_ox_routine_run` require write access in the project. Creating or
-modifying a routine `gate_command` via `save_ox_routine` also requires verified
-write access (`Level::Write` or higher) on the calling session; read-only
-sessions cannot attach shell gate commands. The routine's agent mode must fit within the caller's
+modifying a routine `gate_command` is treated as command authority: agent calls
+require a verified `Level::Write` (or higher) launch permission, paired-device
+edits require terminal access on that host, and linked-host edits require both
+routine access and the command grant (`may_run_commands`). OX revalidates the
+authorizing grant before executing `gate_command`. The routine's agent mode must fit within the caller's
 verified permissions.
 
 On the owner, enable **Routine access** for the sending host in Worker

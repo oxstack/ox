@@ -200,6 +200,35 @@ impl Workbench {
         }
     }
 
+    /// Dismiss an active inline review note / line selection before closing the
+    /// review workspace itself on `Escape`.
+    pub(super) fn dismiss_active_review_note(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let active = self.review.selection.is_some()
+            || self
+                .review
+                .note_input
+                .as_ref()
+                .is_some_and(|ed| !ed.read(cx).value().is_empty());
+        if !active {
+            return false;
+        }
+        let note_had_focus = self
+            .review
+            .note_input
+            .as_ref()
+            .is_some_and(|ed| ed.read(cx).focus_handle(cx).is_focused(window));
+        self.clear_review_note(window, cx);
+        if note_had_focus && let Some(close) = &self.review.close_button {
+            close.focus(window, cx);
+        }
+        cx.notify();
+        true
+    }
+
     fn current_git_diff_request(&self) -> Option<GitDiffScope> {
         match self.review.scope {
             ReviewScope::Turn => None,
@@ -340,15 +369,59 @@ impl Workbench {
         }
     }
 
+    fn active_review_checkout_root(&self) -> PathBuf {
+        if let Some(store) = self.store.as_ref() {
+            if self.review.scope == ReviewScope::Workers
+                && let Some(owner) = store.selected()
+            {
+                let expected_req = GitDiffScope::WorkerResult {
+                    job_id: self.review.worker_job.clone(),
+                };
+                if let Some(state) = store
+                    .git_diff_state()
+                    .filter(|st| st.thread.as_deref() == Some(owner) && st.request == expected_req)
+                    && let Some(view) = state.view.as_ref()
+                {
+                    if let Some(root) = view.checkout_root.as_ref() {
+                        return root.clone();
+                    }
+                    if let Some(worker_id) = self
+                        .review
+                        .worker_job
+                        .as_deref()
+                        .or(view.selected_worker.as_deref())
+                        && let Some(worker_row) = store.threads().iter().find(|row| {
+                            row.parent_thread_id.as_deref() == Some(owner)
+                                && store
+                                    .origin(&row.id)
+                                    .is_some_and(|o| o.job_id.to_string() == worker_id)
+                        })
+                    {
+                        return worker_row.cwd.clone();
+                    }
+                }
+            }
+            if let Some(selected) = store.selected()
+                && let Some(row) = store.catalog_row(selected)
+            {
+                return row.cwd.clone();
+            }
+        }
+        self.project.clone()
+    }
+
     fn open_review_file_in_ide(&self, rel_or_abs: &str, line: Option<usize>, cx: &mut App) {
         let ide = crate::app::ide::current(cx);
         let editor = ide.editor;
-        let cwd = self
-            .store
-            .as_ref()
-            .and_then(|store| store.catalog_row(store.selected()?))
-            .map_or(self.project.as_path(), |row| row.cwd.as_path());
-        let resolved = cwd.join(rel_or_abs);
+        let base_root = self.active_review_checkout_root();
+        let resolved =
+            match crate::platform::ide::resolve_workspace_target_path(&base_root, rel_or_abs) {
+                Ok(path) => path,
+                Err(err) => {
+                    eprintln!("ox-desktop: {err}");
+                    return;
+                }
+            };
         if let Some(remote) = self.link.remote() {
             if let Some(ssh_host) = ide.ssh_alias(&remote.id)
                 && editor.supports_remote_ssh()
@@ -1047,7 +1120,15 @@ impl Workbench {
                 .map(|fc| fc.diff.as_ref())
                 .collect::<Vec<_>>()
                 .join("\n");
-            let open_path = PathBuf::from(path);
+            let review_checkout_root = (self.review.scope == ReviewScope::Workers)
+                .then(|| self.active_review_checkout_root());
+            let open_path = review_checkout_root
+                .as_deref()
+                .filter(|_| std::path::Path::new(path).is_relative())
+                .and_then(|root| {
+                    crate::platform::ide::resolve_workspace_target_path(root, path).ok()
+                })
+                .unwrap_or_else(|| PathBuf::from(path));
             let open_line = patch::first_changed_line(&patches);
             let selected_ide_line = self
                 .review

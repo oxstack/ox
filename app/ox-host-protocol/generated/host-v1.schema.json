@@ -1396,6 +1396,9 @@
             "request": {
               "$ref": "#/$defs/RoutineRequest"
             },
+            "routine_gates": {
+              "type": "boolean"
+            },
             "type": {
               "const": "routine_device",
               "type": "string"
@@ -2316,6 +2319,17 @@
             "string",
             "null"
           ]
+        },
+        "verified_level": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Level"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Verified effective launch permission level when explicitly established by\nthe stock client's launch flags (`None` when unverified)."
         }
       },
       "required": [
@@ -2463,6 +2477,13 @@
             "type": "string"
           },
           "type": "array"
+        },
+        "checkout_root": {
+          "description": "Canonical checkout directory on the host that `files` are relative to when\ninspecting an isolated worker worktree or result checkout.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "error": {
           "type": [
@@ -4431,6 +4452,12 @@
           ]
         },
         "folder": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "gate_authorized_by": {
           "type": [
             "string",
             "null"

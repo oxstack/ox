@@ -268,7 +268,7 @@ fn read_directory(dir: &Path, matched_literal: bool) -> Result<WorkspaceFile, St
     })
 }
 
-fn within_workspace(canonical_project: &Path, canonical_target: &Path) -> bool {
+pub(crate) fn within_workspace(canonical_project: &Path, canonical_target: &Path) -> bool {
     if canonical_target.starts_with(canonical_project) {
         return true;
     }
@@ -354,7 +354,7 @@ fn find_git_common_dir(canonical_project: &Path) -> Option<PathBuf> {
     None
 }
 
-fn is_protected_ox_secret(
+pub(crate) fn is_protected_ox_secret(
     canonical_target: &Path,
     state_dir: &Path,
     codex_home: Option<&Path>,

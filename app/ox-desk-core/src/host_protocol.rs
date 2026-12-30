@@ -75,10 +75,17 @@ pub fn declare_capabilities(
     caps: &[String],
 ) -> std::io::Result<()> {
     if accepts_client_capabilities(version, caps) {
+        let mut declared = BTreeSet::from(["merge_patch".into()]);
+        if caps
+            .iter()
+            .any(|c| c == crate::routines::ROUTINE_GATES_CAPABILITY)
+        {
+            declared.insert(crate::routines::ROUTINE_GATES_CAPABILITY.into());
+        }
         write_frame(
             out,
             &Client::Capabilities {
-                capabilities: BTreeSet::from(["merge_patch".into()]),
+                capabilities: declared,
             },
         )?;
     }
@@ -161,6 +168,8 @@ pub enum Client {
         id: String,
         request: crate::routines::RoutineRequest,
         device: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        routine_gates: bool,
     },
     /// Read a phase from an already-running scope. No subscription or launch.
     ReadLiveActivity {
@@ -361,6 +370,8 @@ pub enum Client {
         id: String,
         request: crate::routines::RoutineRequest,
         level: Option<crate::modes::Level>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        unverified_terminal: bool,
         project: Option<Box<Project>>,
         folder: PathBuf,
         identity: String,
@@ -1143,6 +1154,10 @@ pub struct GitDiffView {
     /// Human-readable provenance label (e.g. `"Host Git · working tree vs HEAD"`).
     #[serde(default)]
     pub source_label: String,
+    /// Canonical checkout directory on the host that `files` are relative to when
+    /// inspecting an isolated worker worktree or result checkout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkout_root: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_base: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

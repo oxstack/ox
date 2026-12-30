@@ -80,6 +80,7 @@ pub(crate) struct SavedDirectory {
     pub host_name: Option<String>,
     pub support: SavedSupport,
     pub routines: bool,
+    pub routine_gates: bool,
     pub defined: Option<Vec<Project>>,
     pub projects_error: Option<String>,
     pub projects_revision: Option<u64>,

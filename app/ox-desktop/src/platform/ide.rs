@@ -122,7 +122,9 @@ pub(crate) fn validate_ssh_host(raw: &str) -> Result<&str, &'static str> {
     Ok(host)
 }
 
-fn validate_local_path(path: &Path) -> Result<&str, &'static str> {
+fn validate_local_path(path: &Path) -> Result<String, &'static str> {
+    use std::path::Component;
+
     if !path.is_absolute() {
         return Err("File path must be absolute.");
     }
@@ -132,17 +134,210 @@ fn validate_local_path(path: &Path) -> Result<&str, &'static str> {
     if text.is_empty() || text.starts_with('-') || text.chars().any(char::is_control) {
         return Err("File path contains invalid control characters.");
     }
-    Ok(text)
+    let mut prefix: Option<&OsStr> = None;
+    let mut stack: Vec<&OsStr> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => {
+                prefix = Some(p.as_os_str());
+                stack.clear();
+            }
+            Component::RootDir => stack.clear(),
+            Component::CurDir => {}
+            Component::Normal(seg) => stack.push(seg),
+            Component::ParentDir => {
+                if stack.pop().is_none() {
+                    return Err("File path cannot traverse above root.");
+                }
+            }
+        }
+    }
+    let mut clean = PathBuf::new();
+    if let Some(p) = prefix {
+        clean.push(p);
+    }
+    clean.push(Path::new("/"));
+    for seg in stack {
+        clean.push(seg);
+    }
+    clean
+        .to_str()
+        .map(str::to_owned)
+        .ok_or("File path is not valid UTF-8.")
 }
 
-fn validate_remote_path(path: &Path) -> Result<&str, &'static str> {
+/// Normalize and validate an absolute Unix path for remote SSH editor invocation,
+/// rejecting relative paths, control characters, and any `..` traversal above `/`.
+pub(crate) fn normalize_remote_unix_path(path: &Path) -> Result<String, &'static str> {
     let Some(text) = path.to_str() else {
         return Err("Remote file path is not valid UTF-8.");
     };
     if !text.starts_with('/') || text.chars().any(char::is_control) {
         return Err("Remote file path must be an absolute Unix path starting with '/'.");
     }
-    Ok(text)
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in text.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if stack.pop().is_none() {
+                    return Err("Remote file path cannot traverse above '/'.");
+                }
+            }
+            normal => stack.push(normal),
+        }
+    }
+    let mut normalized = String::with_capacity(text.len().max(1));
+    if stack.is_empty() {
+        normalized.push('/');
+    } else {
+        for seg in stack {
+            normalized.push('/');
+            normalized.push_str(seg);
+        }
+    }
+    Ok(normalized)
+}
+
+/// Resolve a review file path (`rel_or_abs`) against `workspace_root`, normalizing `.`
+/// and `..` lexically while rejecting any `..` traversal that escapes `workspace_root`
+/// (for relative paths or `..`-bearing absolute paths) or escapes `/`.
+pub(crate) fn resolve_workspace_target_path(
+    workspace_root: &Path,
+    rel_or_abs: &str,
+) -> Result<PathBuf, &'static str> {
+    use std::path::Component;
+
+    if !workspace_root.is_absolute() {
+        return Err("Workspace root must be an absolute path.");
+    }
+    if rel_or_abs.is_empty() || rel_or_abs.chars().any(char::is_control) {
+        return Err("Review file path is empty or contains invalid control characters.");
+    }
+
+    let mut base_prefix: Option<std::ffi::OsString> = None;
+    let mut base_stack: Vec<std::ffi::OsString> = Vec::new();
+    for comp in workspace_root.components() {
+        match comp {
+            Component::Prefix(p) => {
+                base_prefix = Some(p.as_os_str().to_owned());
+                base_stack.clear();
+            }
+            Component::RootDir => base_stack.clear(),
+            Component::CurDir => {}
+            Component::Normal(seg) => base_stack.push(seg.to_owned()),
+            Component::ParentDir => {
+                if base_stack.pop().is_none() {
+                    return Err("Workspace root cannot traverse above '/'.");
+                }
+            }
+        }
+    }
+    let build_abs = |prefix: Option<&std::ffi::OsString>, segs: &[std::ffi::OsString]| -> PathBuf {
+        let mut out = PathBuf::new();
+        if let Some(p) = prefix {
+            out.push(p);
+        }
+        out.push(Path::new("/"));
+        for seg in segs {
+            out.push(seg);
+        }
+        out
+    };
+    let normalized_base = build_abs(base_prefix.as_ref(), &base_stack);
+
+    let candidate = Path::new(rel_or_abs);
+    if candidate.is_absolute() {
+        let mut prefix: Option<std::ffi::OsString> = None;
+        let mut stack: Vec<std::ffi::OsString> = Vec::new();
+        let mut saw_parent_dir = false;
+        for comp in candidate.components() {
+            match comp {
+                Component::Prefix(p) => {
+                    prefix = Some(p.as_os_str().to_owned());
+                    stack.clear();
+                }
+                Component::RootDir => stack.clear(),
+                Component::CurDir => {}
+                Component::Normal(seg) => stack.push(seg.to_owned()),
+                Component::ParentDir => {
+                    saw_parent_dir = true;
+                    if stack.pop().is_none() {
+                        return Err("File path cannot traverse above '/'.");
+                    }
+                }
+            }
+        }
+        let resolved = build_abs(prefix.as_ref(), &stack);
+        if saw_parent_dir && !resolved.starts_with(&normalized_base) {
+            return Err("File path cannot traverse outside the workspace root.");
+        }
+        Ok(resolved)
+    } else {
+        let mut rel_stack: Vec<std::ffi::OsString> = Vec::new();
+        for comp in candidate.components() {
+            match comp {
+                Component::CurDir => {}
+                Component::Normal(seg) => rel_stack.push(seg.to_owned()),
+                Component::ParentDir => {
+                    if rel_stack.pop().is_none() {
+                        return Err("File path cannot traverse outside the workspace root.");
+                    }
+                }
+                Component::RootDir | Component::Prefix(_) => {
+                    return Err("File path contains an invalid root component.");
+                }
+            }
+        }
+        let mut combined = base_stack;
+        combined.extend(rel_stack);
+        Ok(build_abs(base_prefix.as_ref(), &combined))
+    }
+}
+
+fn verify_remote_ssh_uri_target(
+    editor: ExternalEditor,
+    expected_host: &str,
+    uri: &str,
+) -> Result<(), &'static str> {
+    let (expected_prefix, expected_target) = match editor {
+        ExternalEditor::Zed => ("zed://ssh/", expected_host.to_owned()),
+        ExternalEditor::VsCode => (
+            "vscode://vscode-remote/",
+            format!("ssh-remote+{expected_host}"),
+        ),
+        ExternalEditor::Cursor => (
+            "cursor://vscode-remote/",
+            format!("ssh-remote+{expected_host}"),
+        ),
+        _ => return Err("This editor does not support remote SSH URIs."),
+    };
+    let Some(after_authority) = uri.strip_prefix(expected_prefix) else {
+        return Err("Composed SSH URI authority did not match expected scheme.");
+    };
+    let Some((target_seg, rest_path)) = after_authority.split_once('/') else {
+        return Err("Composed SSH URI is missing a root path separator.");
+    };
+    if target_seg != expected_target {
+        return Err("Composed SSH URI target did not match configured SSH host.");
+    }
+    let path_without_loc = rest_path
+        .rsplit_once(':')
+        .and_then(|(p, _)| p.rsplit_once(':'))
+        .map_or(rest_path, |(p, _)| p);
+    for seg in path_without_loc.split('/') {
+        let lower = seg.to_ascii_lowercase();
+        if seg == "."
+            || seg == ".."
+            || lower == "%2e"
+            || lower == "%2e%2e"
+            || lower == ".%2e"
+            || lower == "%2e."
+        {
+            return Err("Composed SSH URI cannot contain dot-segment traversal.");
+        }
+    }
+    Ok(())
 }
 
 /// Percent-encode each segment of an absolute Unix path while keeping `/` separators.
@@ -177,20 +372,22 @@ pub(crate) fn remote_ssh_uri(
     col: Option<usize>,
 ) -> Result<String, &'static str> {
     let host = validate_ssh_host(ssh_host)?;
-    let raw_path = validate_remote_path(remote_path)?;
-    let encoded_path = encode_uri_path(raw_path);
+    let normalized_path = normalize_remote_unix_path(remote_path)?;
+    let encoded_path = encode_uri_path(&normalized_path);
     let line = line.unwrap_or(1).max(1);
     let col = col.unwrap_or(1).max(1);
-    match editor {
-        ExternalEditor::Zed => Ok(format!("zed://ssh/{host}{encoded_path}:{line}:{col}")),
-        ExternalEditor::VsCode => Ok(format!(
-            "vscode://vscode-remote/ssh-remote+{host}{encoded_path}:{line}:{col}"
-        )),
-        ExternalEditor::Cursor => Ok(format!(
-            "cursor://vscode-remote/ssh-remote+{host}{encoded_path}:{line}:{col}"
-        )),
-        _ => Err("This editor does not support remote SSH URIs."),
-    }
+    let uri = match editor {
+        ExternalEditor::Zed => format!("zed://ssh/{host}{encoded_path}:{line}:{col}"),
+        ExternalEditor::VsCode => {
+            format!("vscode://vscode-remote/ssh-remote+{host}{encoded_path}:{line}:{col}")
+        }
+        ExternalEditor::Cursor => {
+            format!("cursor://vscode-remote/ssh-remote+{host}{encoded_path}:{line}:{col}")
+        }
+        _ => return Err("This editor does not support remote SSH URIs."),
+    };
+    verify_remote_ssh_uri_target(editor, host, &uri)?;
+    Ok(uri)
 }
 
 /// Escape an arbitrary string as a single literal POSIX single-quoted token.
@@ -214,12 +411,12 @@ fn remote_neovim_command(
     line: Option<usize>,
     col: Option<usize>,
 ) -> Result<String, &'static str> {
-    let raw_path = validate_remote_path(remote_path)?;
+    let normalized_path = normalize_remote_unix_path(remote_path)?;
     let line = line.unwrap_or(1).max(1);
     let col = col.unwrap_or(1).max(1);
     Ok(format!(
         "nvim '+call cursor({line},{col})' -- {}",
-        posix_single_quote(raw_path)
+        posix_single_quote(&normalized_path)
     ))
 }
 
@@ -321,7 +518,7 @@ pub(crate) fn open_local(
 
     match editor {
         ExternalEditor::OsDefault => {
-            cx.open_with_system(path);
+            cx.open_with_system(Path::new(&validated));
             Ok(())
         }
         ExternalEditor::Zed => {
@@ -333,7 +530,7 @@ pub(crate) fn open_local(
             ) {
                 spawn_detached(&exe, &[target], &search_path).map_err(|e| e.to_string())
             } else {
-                let encoded = encode_uri_path(validated);
+                let encoded = encode_uri_path(&validated);
                 cx.open_url(&format!("zed://file{encoded}:{line_no}:{col_no}"));
                 Ok(())
             }
@@ -348,7 +545,7 @@ pub(crate) fn open_local(
                 spawn_detached(&exe, &["--goto".into(), target], &search_path)
                     .map_err(|e| e.to_string())
             } else {
-                let encoded = encode_uri_path(validated);
+                let encoded = encode_uri_path(&validated);
                 cx.open_url(&format!("vscode://file{encoded}:{line_no}:{col_no}"));
                 Ok(())
             }
@@ -363,7 +560,7 @@ pub(crate) fn open_local(
                 spawn_detached(&exe, &["--goto".into(), target], &search_path)
                     .map_err(|e| e.to_string())
             } else {
-                let encoded = encode_uri_path(validated);
+                let encoded = encode_uri_path(&validated);
                 cx.open_url(&format!("cursor://file{encoded}:{line_no}:{col_no}"));
                 Ok(())
             }
@@ -376,7 +573,7 @@ pub(crate) fn open_local(
                 nvim.to_string_lossy().into_owned(),
                 format!("+call cursor({line_no},{col_no})"),
                 "--".into(),
-                validated.to_owned(),
+                validated,
             ];
             spawn_in_terminal(&argv, &search_path)
         }
@@ -393,7 +590,7 @@ pub(crate) fn open_local(
                         line_no.to_string(),
                         "--column".into(),
                         col_no.to_string(),
-                        validated.to_owned(),
+                        validated,
                     ],
                     &search_path,
                 )
@@ -406,7 +603,7 @@ pub(crate) fn open_local(
             if let Some(exe) = find_editor_binary(&["xed"], &["/usr/bin/xed"], &search_path) {
                 spawn_detached(
                     &exe,
-                    &["--line".into(), line_no.to_string(), validated.to_owned()],
+                    &["--line".into(), line_no.to_string(), validated],
                     &search_path,
                 )
                 .map_err(|e| e.to_string())
@@ -502,8 +699,77 @@ mod tests {
 
         assert!(validate_local_path(Path::new("relative/file.rs")).is_err());
         assert!(validate_local_path(Path::new("/tmp/bad\nline.rs")).is_err());
-        assert!(validate_remote_path(Path::new("relative.rs")).is_err());
-        assert!(validate_remote_path(Path::new("/srv/bad\0null.rs")).is_err());
+        assert!(normalize_remote_unix_path(Path::new("relative.rs")).is_err());
+        assert!(normalize_remote_unix_path(Path::new("/srv/bad\0null.rs")).is_err());
+    }
+
+    #[test]
+    fn blocks_dot_segment_traversal_and_preserves_configured_ssh_target() {
+        // Adversarial absolute paths that try to pop above `/` into the SSH host segment.
+        for escaping_abs in [
+            "/../attacker-host/pwn.rs",
+            "/workspace/../../attacker-host/pwn.rs",
+            "/home/oscar/../../../ssh-remote+evil/pwn.rs",
+            "/a/b/c/../../../../etc/passwd",
+        ] {
+            for editor in [
+                ExternalEditor::Zed,
+                ExternalEditor::VsCode,
+                ExternalEditor::Cursor,
+            ] {
+                assert!(
+                    remote_ssh_uri(editor, "devbox", Path::new(escaping_abs), Some(1), Some(1))
+                        .is_err(),
+                    "must reject escaping path {escaping_abs} for {editor:?}"
+                );
+            }
+            assert!(remote_neovim_command(Path::new(escaping_abs), Some(1), Some(1)).is_err());
+            assert!(validate_local_path(Path::new(escaping_abs)).is_err());
+        }
+
+        // Adversarial relative and `..`-bearing absolute paths resolved against workspace root.
+        let root = Path::new("/home/oscar/work/sub");
+        for escaping_review_path in [
+            "../sibling.rs",
+            "src/../../sibling.rs",
+            "../../../../attacker-host/pwn.rs",
+            "/home/oscar/work/sub/../sibling.rs",
+            "/home/oscar/work/sub/../../../../../attacker-host/pwn.rs",
+        ] {
+            assert!(
+                resolve_workspace_target_path(root, escaping_review_path).is_err(),
+                "must reject workspace escape {escaping_review_path}"
+            );
+        }
+
+        // Non-escaping internal `..` segments normalize cleanly without emitting any `..` into the URI.
+        let in_root =
+            resolve_workspace_target_path(root, "pkg/../src/./lib.rs").expect("in-workspace path");
+        assert_eq!(in_root, PathBuf::from("/home/oscar/work/sub/src/lib.rs"));
+
+        let zed_uri = remote_ssh_uri(
+            ExternalEditor::Zed,
+            "devbox",
+            Path::new("/home/oscar/work/pkg/../src/./lib.rs"),
+            Some(10),
+            Some(2),
+        )
+        .unwrap();
+        assert_eq!(zed_uri, "zed://ssh/devbox/home/oscar/work/src/lib.rs:10:2");
+        assert!(!zed_uri.contains(".."));
+
+        let vscode_uri = remote_ssh_uri(
+            ExternalEditor::VsCode,
+            "ubuntu@10.0.0.5",
+            Path::new("/srv/app/dir/../main.rs"),
+            Some(3),
+            Some(1),
+        )
+        .unwrap();
+        assert_eq!(
+            vscode_uri,
+            "vscode://vscode-remote/ssh-remote+ubuntu@10.0.0.5/srv/app/main.rs:3:1"
+        );
     }
 
     #[test]

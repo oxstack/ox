@@ -767,32 +767,196 @@ pub fn resolve_branch_base(repo: &Path, requested: Option<&str>) -> io::Result<R
     })
 }
 
-fn read_bounded_git_stdout(cmd: &mut Command, max_bytes: usize) -> io::Result<BoundedPatch> {
-    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
-    let mut stdout = child
+const GIT_SUBPROCESS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+struct ChildReaper {
+    child: std::process::Child,
+    reaped: bool,
+}
+
+impl ChildReaper {
+    fn new(child: std::process::Child) -> Self {
+        Self {
+            child,
+            reaped: false,
+        }
+    }
+
+    fn kill_and_wait(&mut self) -> io::Result<std::process::ExitStatus> {
+        let _ = self.child.kill();
+        let status = self.child.wait()?;
+        self.reaped = true;
+        Ok(status)
+    }
+
+    fn try_wait(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
+        let res = self.child.try_wait()?;
+        if res.is_some() {
+            self.reaped = true;
+        }
+        Ok(res)
+    }
+}
+
+impl Drop for ChildReaper {
+    fn drop(&mut self) {
+        if !self.reaped {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            self.reaped = true;
+        }
+    }
+}
+
+struct BoundedGitOutput {
+    stdout: Vec<u8>,
+    truncated: bool,
+}
+
+fn read_bounded_git_bytes(
+    cmd: &mut Command,
+    max_bytes: usize,
+    timeout: std::time::Duration,
+) -> io::Result<BoundedGitOutput> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    let mut reaper = ChildReaper::new(
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?,
+    );
+    let mut stdout = reaper
+        .child
         .stdout
         .take()
         .ok_or_else(|| io::Error::other("Missing Git stdout pipe"))?;
-    let mut buf = Vec::new();
-    stdout
-        .by_ref()
-        .take((max_bytes + 1) as u64)
-        .read_to_end(&mut buf)?;
-    let truncated = buf.len() > max_bytes;
-    if truncated {
-        buf.truncate(max_bytes);
-        let _ = child.kill();
-    }
-    drop(stdout);
-    let status = child.wait()?;
-    if !truncated && !status.success() {
-        return Err(io::Error::other(format!("Git diff failed ({status})")));
-    }
-    let mut patch = String::from_utf8_lossy(&buf).into_owned();
-    if truncated && let Some(nl) = patch.rfind('\n') {
+    let mut stderr = reaper
+        .child
+        .stderr
+        .take()
+        .ok_or_else(|| io::Error::other("Missing Git stderr pipe"))?;
+
+    let deadline = Instant::now() + timeout;
+    let hit_cap = AtomicBool::new(false);
+    let stdout_eof = AtomicBool::new(false);
+    let stderr_eof = AtomicBool::new(false);
+
+    std::thread::scope(|s| -> io::Result<BoundedGitOutput> {
+        let out_handle = s.spawn(|| -> io::Result<Vec<u8>> {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 8192];
+            loop {
+                let n = stdout.read(&mut chunk)?;
+                if n == 0 {
+                    break;
+                }
+                let remaining = (max_bytes + 1).saturating_sub(buf.len());
+                let take = n.min(remaining);
+                buf.extend_from_slice(&chunk[..take]);
+                if buf.len() > max_bytes {
+                    hit_cap.store(true, Ordering::Release);
+                    break;
+                }
+            }
+            drop(stdout);
+            stdout_eof.store(true, Ordering::Release);
+            Ok(buf)
+        });
+
+        let err_handle = s.spawn(|| -> Vec<u8> {
+            let mut kept = Vec::new();
+            let mut chunk = [0u8; 8192];
+            while let Ok(n) = stderr.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                if kept.len() < 4096 {
+                    let take = n.min(4096 - kept.len());
+                    kept.extend_from_slice(&chunk[..take]);
+                }
+            }
+            drop(stderr);
+            stderr_eof.store(true, Ordering::Release);
+            kept
+        });
+
+        let mut exit_status = None;
+        let mut timed_out = false;
+        loop {
+            if hit_cap.load(Ordering::Acquire) {
+                let _ = reaper.kill_and_wait();
+                break;
+            }
+            if exit_status.is_none() {
+                exit_status = reaper.try_wait()?;
+            }
+            if exit_status.is_some()
+                && stdout_eof.load(Ordering::Acquire)
+                && stderr_eof.load(Ordering::Acquire)
+            {
+                break;
+            }
+            if Instant::now() >= deadline {
+                timed_out = true;
+                let _ = reaper.kill_and_wait();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let mut buf = out_handle
+            .join()
+            .map_err(|_| io::Error::other("Git stdout reader panicked"))??;
+        let err_bytes = err_handle.join().unwrap_or_default();
+
+        if timed_out {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Git diff subprocess timed out.",
+            ));
+        }
+
+        let truncated = buf.len() > max_bytes;
+        if truncated {
+            buf.truncate(max_bytes);
+        } else if let Some(status) = exit_status
+            && !status.success()
+        {
+            let err_line = String::from_utf8_lossy(&err_bytes)
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            let detail = if err_line.is_empty() {
+                format!("Git diff failed ({status})")
+            } else {
+                format!("Git diff failed ({status}): {err_line}")
+            };
+            return Err(io::Error::other(detail));
+        }
+
+        Ok(BoundedGitOutput {
+            stdout: buf,
+            truncated,
+        })
+    })
+}
+
+fn read_bounded_git_stdout(cmd: &mut Command, max_bytes: usize) -> io::Result<BoundedPatch> {
+    let raw = read_bounded_git_bytes(cmd, max_bytes, GIT_SUBPROCESS_TIMEOUT)?;
+    let mut patch = String::from_utf8_lossy(&raw.stdout).into_owned();
+    if raw.truncated
+        && let Some(nl) = patch.rfind('\n')
+    {
         patch.truncate(nl + 1);
     }
-    Ok(BoundedPatch { patch, truncated })
+    Ok(BoundedPatch {
+        patch,
+        truncated: raw.truncated,
+    })
 }
 
 const DIFF_FLAGS: &[&str] = &[
@@ -804,14 +968,34 @@ const DIFF_FLAGS: &[&str] = &[
     "--no-color",
     "--src-prefix=a/",
     "--dst-prefix=b/",
-    "--find-renames",
 ];
+
+fn append_diff_scope_flags(cmd: &mut Command, subpath: Option<&Path>) {
+    if let Some(sub) = subpath.filter(|p| !p.as_os_str().is_empty()) {
+        // Disable cross-directory rename detection when scoped to a subfolder so
+        // renaming a file from outside `sub/` never reads or diffs sibling content.
+        cmd.arg("--no-renames").arg("--").arg(sub);
+    } else {
+        cmd.arg("--find-renames").arg("--");
+    }
+}
 
 /// Bounded unified diff between two verified commit OIDs (`from_commit..to_commit`).
 pub fn bounded_commit_diff(
     repo: &Path,
     from_commit: &str,
     to_commit: &str,
+    max_bytes: usize,
+) -> io::Result<BoundedPatch> {
+    bounded_commit_diff_in(repo, from_commit, to_commit, None, max_bytes)
+}
+
+/// Bounded unified diff between two verified commit OIDs scoped to an optional repo-relative `subpath`.
+pub fn bounded_commit_diff_in(
+    repo: &Path,
+    from_commit: &str,
+    to_commit: &str,
+    subpath: Option<&Path>,
     max_bytes: usize,
 ) -> io::Result<BoundedPatch> {
     oid(from_commit.as_bytes())?;
@@ -822,7 +1006,8 @@ pub fn bounded_commit_diff(
     let mut cmd = git(repo);
     cmd.env("LC_ALL", "C")
         .args(DIFF_FLAGS)
-        .args([from_commit, to_commit, "--"]);
+        .args([from_commit, to_commit]);
+    append_diff_scope_flags(&mut cmd, subpath);
     read_bounded_git_stdout(&mut cmd, max_bytes)
 }
 
@@ -832,17 +1017,29 @@ pub fn bounded_worktree_diff(
     base_commit: Option<&str>,
     max_bytes: usize,
 ) -> io::Result<BoundedPatch> {
+    bounded_worktree_diff_in(repo, base_commit, None, max_bytes)
+}
+
+/// Bounded unified diff of working tree + index against `base_commit`, scoped to an optional repo-relative `subpath`.
+pub fn bounded_worktree_diff_in(
+    repo: &Path,
+    base_commit: Option<&str>,
+    subpath: Option<&Path>,
+    max_bytes: usize,
+) -> io::Result<BoundedPatch> {
     if let Some(base) = base_commit {
         oid(base.as_bytes())?;
         let mut cmd = git(repo);
-        cmd.env("LC_ALL", "C").args(DIFF_FLAGS).args([base, "--"]);
+        cmd.env("LC_ALL", "C").args(DIFF_FLAGS).arg(base);
+        append_diff_scope_flags(&mut cmd, subpath);
         return read_bounded_git_stdout(&mut cmd, max_bytes);
     }
     let mut staged_cmd = git(repo);
     staged_cmd
         .env("LC_ALL", "C")
         .args(DIFF_FLAGS)
-        .args(["--cached", "--"]);
+        .arg("--cached");
+    append_diff_scope_flags(&mut staged_cmd, subpath);
     let mut staged = read_bounded_git_stdout(&mut staged_cmd, max_bytes)?;
     if staged.truncated || staged.patch.len() >= max_bytes {
         staged.truncated = true;
@@ -850,7 +1047,8 @@ pub fn bounded_worktree_diff(
     }
     let remaining = max_bytes - staged.patch.len();
     let mut unstaged_cmd = git(repo);
-    unstaged_cmd.env("LC_ALL", "C").args(DIFF_FLAGS).arg("--");
+    unstaged_cmd.env("LC_ALL", "C").args(DIFF_FLAGS);
+    append_diff_scope_flags(&mut unstaged_cmd, subpath);
     let unstaged = read_bounded_git_stdout(&mut unstaged_cmd, remaining)?;
     if !unstaged.patch.is_empty() {
         if !staged.patch.is_empty() && !staged.patch.ends_with('\n') {
@@ -864,19 +1062,67 @@ pub fn bounded_worktree_diff(
 
 /// Bounded list of untracked relative file paths (`git ls-files --others --exclude-standard -z`).
 pub fn list_untracked_files(repo: &Path, max_files: usize) -> io::Result<(Vec<PathBuf>, usize)> {
+    let (files, omitted, _) = list_untracked_files_in(repo, None, max_files)?;
+    Ok((files, omitted))
+}
+
+/// Bounded list of untracked repo-relative file paths (`git ls-files --others --exclude-standard -z`),
+/// optionally restricted to `subpath`, preserving NUL boundaries and raw-byte truncation.
+pub fn list_untracked_files_in(
+    repo: &Path,
+    subpath: Option<&Path>,
+    max_files: usize,
+) -> io::Result<(Vec<PathBuf>, usize, bool)> {
     let mut cmd = git(repo);
     cmd.args(["ls-files", "--others", "--exclude-standard", "-z"]);
-    let raw = read_bounded_git_stdout(&mut cmd, 256 * 1024)?;
-    let mut files = Vec::new();
-    let mut omitted = 0usize;
-    for entry in raw.patch.split('\0').filter(|s| !s.is_empty()) {
-        if files.len() < max_files {
-            files.push(PathBuf::from(entry));
+    if let Some(sub) = subpath.filter(|p| !p.as_os_str().is_empty()) {
+        cmd.arg("--").arg(sub);
+    }
+    parse_nul_untracked_output(read_bounded_git_bytes(
+        &mut cmd,
+        256 * 1024,
+        GIT_SUBPROCESS_TIMEOUT,
+    )?)
+    .map(|(files, omitted, truncated)| {
+        if max_files >= files.len() {
+            (files, omitted, truncated)
         } else {
-            omitted += 1;
+            let extra = files.len() - max_files;
+            let mut kept = files;
+            kept.truncate(max_files);
+            (kept, omitted + extra, true)
+        }
+    })
+}
+
+fn parse_nul_untracked_output(raw: BoundedGitOutput) -> io::Result<(Vec<PathBuf>, usize, bool)> {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let mut bytes = raw.stdout.as_slice();
+    let mut raw_truncated = raw.truncated;
+    if !bytes.is_empty() {
+        match bytes.iter().rposition(|&b| b == 0) {
+            Some(last_nul) => {
+                if last_nul + 1 < bytes.len() {
+                    // Drop trailing partial entry cut off mid-filename before its NUL terminator.
+                    raw_truncated = true;
+                }
+                bytes = &bytes[..last_nul];
+            }
+            None => {
+                // Entire buffer is a single unterminated partial path.
+                return Ok((Vec::new(), usize::from(raw_truncated), true));
+            }
         }
     }
-    Ok((files, omitted))
+
+    let mut files = Vec::new();
+    for entry in bytes.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+        files.push(PathBuf::from(OsStr::from_bytes(entry)));
+    }
+    let omitted = usize::from(raw_truncated);
+    Ok((files, omitted, raw_truncated))
 }
 
 #[cfg(test)]
@@ -954,5 +1200,67 @@ mod git_diff_tests {
         let diff = bounded_worktree_diff(p, head.as_deref(), 64 * 1024).unwrap();
         assert!(diff.patch.contains("--- a/lib.rs"));
         assert!(diff.patch.contains("+++ b/lib.rs"));
+    }
+
+    #[test]
+    fn warning_heavy_stderr_does_not_deadlock_and_timeout_reaps_child() {
+        // Emit >256 KiB on stderr interspersed with stdout diff output so a naive
+        // sequential stdout-then-stderr reader would deadlock on the OS pipe buffer.
+        let mut noisy = Command::new("sh");
+        noisy.args([
+            "-c",
+            "i=0; while [ $i -lt 512 ]; do \
+                printf 'warning: synthetic git diagnostic line %04d padding-0123456789abcdef0123456789abcdef\\n' $i >&2; \
+                i=$((i + 1)); \
+             done; \
+             printf 'diff --git a/a.txt b/a.txt\\n--- a/a.txt\\n+++ b/a.txt\\n@@ -1 +1 @@\\n-old\\n+new\\n'",
+        ]);
+        let patch = read_bounded_git_stdout(&mut noisy, 64 * 1024).unwrap();
+        assert!(!patch.truncated);
+        assert!(patch.patch.contains("+new"));
+
+        let mut slow = Command::new("sh");
+        slow.args(["-c", "sleep 5"]);
+        let started = std::time::Instant::now();
+        let err =
+            read_bounded_git_bytes(&mut slow, 64 * 1024, std::time::Duration::from_millis(80))
+                .err()
+                .expect("slow subprocess must time out");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "timeout must kill and reap subprocess promptly"
+        );
+    }
+
+    #[test]
+    fn nul_untracked_parser_preserves_embedded_newlines_and_flags_partial_truncation() {
+        let raw = BoundedGitOutput {
+            stdout: b"dir/normal.rs\0dir/line1\nline2.txt\0another.md\0".to_vec(),
+            truncated: false,
+        };
+        let (files, omitted, truncated) = parse_nul_untracked_output(raw).unwrap();
+        assert!(!truncated);
+        assert_eq!(omitted, 0);
+        assert_eq!(
+            files,
+            vec![
+                PathBuf::from("dir/normal.rs"),
+                PathBuf::from("dir/line1\nline2.txt"),
+                PathBuf::from("another.md"),
+            ]
+        );
+
+        let cut = BoundedGitOutput {
+            stdout: b"kept/one.rs\0kept/two.rs\0cut/mid-entry".to_vec(),
+            truncated: true,
+        };
+        let (files, omitted, truncated) = parse_nul_untracked_output(cut).unwrap();
+        assert!(truncated);
+        assert_eq!(omitted, 1);
+        assert_eq!(
+            files,
+            vec![PathBuf::from("kept/one.rs"), PathBuf::from("kept/two.rs")]
+        );
     }
 }

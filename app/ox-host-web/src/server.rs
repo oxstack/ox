@@ -1585,6 +1585,8 @@ mod tests {
                 repository: Some("repository-a".into()),
                 agent: "agent:fixture".into(),
                 level: Level::Read,
+                routine_gates: false,
+                unverified_level: false,
             },
         };
         let call = |body| {

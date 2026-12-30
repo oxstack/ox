@@ -12,6 +12,8 @@ use ox_host_web::{
 
 struct AgentScope {
     level: Option<Level>,
+    verified_level: Option<Level>,
+    may_author_gate: bool,
     project: Option<Project>,
     folder: PathBuf,
 }
@@ -40,6 +42,21 @@ impl AgentScope {
             })
     }
 
+    fn may_write_gate(&self) -> Result<Level, String> {
+        if !self.may_author_gate {
+            return Err(
+                "Saving or modifying a routine gate_command over a host link requires command access (may_run_commands) on this host."
+                    .into(),
+            );
+        }
+        self.verified_level
+            .filter(|level| *level >= Level::Write)
+            .ok_or_else(|| {
+                "Saving or modifying a routine gate_command requires verified write access (Level::Write or higher) in this project."
+                    .into()
+            })
+    }
+
     fn check_routes(&self, definition: &RoutineDefinition) -> Result<(), String> {
         let ceiling = self.may_write()?;
         for target in std::iter::once(&definition.primary).chain(&definition.backup) {
@@ -60,7 +77,8 @@ impl AgentScope {
                 current.folder == definition.folder
                     && current.project == definition.project
                     && current.checkout == definition.checkout
-                    && current.gate_command == definition.gate_command
+                    && crate::routines::normalize_gate(current.gate_command.as_deref())
+                        == crate::routines::normalize_gate(definition.gate_command.as_deref())
                     && current.instructions == definition.instructions
                     && current.primary == definition.primary
                     && current.backup == definition.backup
@@ -70,20 +88,10 @@ impl AgentScope {
             self.may_write()?;
             return Ok(());
         }
-        // Any agent-created or modified gate_command requires verified Level::Write or higher.
-        let gate_changed = definition
-            .gate_command
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            != current
-                .and_then(|c| c.gate_command.as_deref())
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-        if gate_changed {
-            self.may_write().map_err(|_| {
-                "Saving or modifying a routine gate_command requires verified write access (Level::Write or higher) in this project.".to_owned()
-            })?;
+        // Any agent-created, modified, removed, or re-targeted gate_command requires
+        // verified Level::Write or higher (and command authority on linked hosts).
+        if crate::routines::requires_gate_command_authority(definition, current) {
+            self.may_write_gate()?;
         }
         self.check_routes(definition)?;
         let folder = definition.folder.get_or_insert_with(|| self.folder.clone());
@@ -117,17 +125,20 @@ impl Engine {
         key: String,
         request: RoutineRequest,
         level: Option<Level>,
+        unverified_terminal: bool,
         project: Option<Box<Project>>,
         folder: PathBuf,
         identity: String,
     ) -> io::Result<()> {
         let scope = AgentScope {
             level,
+            verified_level: (!unverified_terminal).then_some(level).flatten(),
+            may_author_gate: true,
             project: project.map(|p| *p),
             folder,
         };
         let result = self
-            .scoped_routine(request, &scope, &identity)
+            .scoped_routine(request, &scope, &identity, true)
             .and_then(serialize);
         self.answer(Replier::Client(client, key), result)
     }
@@ -137,13 +148,33 @@ impl Engine {
         client: u64,
         key: String,
         host: Option<String>,
-        request: RoutineRequest,
+        mut request: RoutineRequest,
     ) -> io::Result<()> {
+        let client_supports_gates = self
+            .clients
+            .get(&client)
+            .and_then(|c| c.peer.capabilities.as_ref())
+            .is_some_and(|caps| caps.contains(ox_desk_core::routines::ROUTINE_GATES_CAPABILITY));
         if self.owns_routines(host.as_deref()) {
+            if let RoutineRequest::Save { definition } = &mut request {
+                let current = (!definition.id.is_empty())
+                    .then(|| self.ledger.data.routines.definitions.get(&definition.id))
+                    .flatten();
+                crate::routines::preserve_legacy_omissions(
+                    definition,
+                    current,
+                    client_supports_gates,
+                );
+            }
             let response = self.routine_request(request, &format!("local-client-{client}"));
             return self.reply(client, Server::Routines { id: key, response });
         }
-        let result = self.remote_routine(host.as_deref().unwrap(), request, None);
+        let result = self.remote_routine(
+            host.as_deref().unwrap(),
+            request,
+            None,
+            client_supports_gates,
+        );
         let tx = self.tx.clone();
         thread::spawn(move || {
             let response = match result.and_then(send) {
@@ -169,6 +200,19 @@ impl Engine {
         request: RoutineRequest,
         reply: Replier,
     ) -> io::Result<()> {
+        let client_supports_gates = match (&reply, caller) {
+            (Replier::Client(client_id, _), Caller::External(ext)) => {
+                ext.verified_level.is_some()
+                    || self
+                        .clients
+                        .get(client_id)
+                        .and_then(|c| c.peer.capabilities.as_ref())
+                        .is_some_and(|caps| {
+                            caps.contains(ox_desk_core::routines::ROUTINE_GATES_CAPABILITY)
+                        })
+            }
+            _ => true,
+        };
         let read_only = matches!(
             request,
             RoutineRequest::List { .. }
@@ -193,12 +237,16 @@ impl Engine {
         }
         if self.owns_routines(host.as_deref()) {
             let result = self
-                .scoped_routine(request, &scope, &identity)
+                .scoped_routine(request, &scope, &identity, client_supports_gates)
                 .and_then(serialize);
             return self.answer(reply, result);
         }
-        let result =
-            self.remote_routine(host.as_deref().unwrap(), request, Some((scope, identity)));
+        let result = self.remote_routine(
+            host.as_deref().unwrap(),
+            request,
+            Some((scope, identity)),
+            client_supports_gates,
+        );
         let tx = self.tx.clone();
         thread::spawn(move || {
             let result = result.and_then(send).and_then(serialize);
@@ -221,12 +269,13 @@ impl Engine {
                 return self.routine_scope(
                     scope.project.clone(),
                     Some(Level::Read),
+                    Some(Level::Read),
                     "hosted-agent".into(),
                 );
             }
             caller => self.resolve(caller)?,
         };
-        let (folder, level, identity) = match resolved {
+        let (folder, level, verified_level, identity) = match resolved {
             Resolved::Hosted { scope, session } => {
                 let store = &self.running[&scope].store;
                 let origin = self
@@ -235,17 +284,22 @@ impl Engine {
                     .map(|entry| &entry.origin);
                 let ceiling =
                     crate::workers::source_level(store.applied_ceiling(Some(&session)), origin);
-                (scope.project, ceiling, format!("agent:{session}"))
+                (scope.project, ceiling, ceiling, format!("agent:{session}"))
             }
             Resolved::Terminal {
                 project,
                 launch,
                 session,
+                verified_level,
             } => {
                 let identity = session.unwrap_or(launch);
+                let terminal_ceiling = self.terminal_ceiling();
+                let capped_verified = verified_level.map(|v| v.min(terminal_ceiling));
+                let effective = Some(capped_verified.unwrap_or(terminal_ceiling));
                 (
                     project,
-                    Some(self.terminal_ceiling()),
+                    effective,
+                    capped_verified,
                     format!("terminal-agent:{identity}"),
                 )
             }
@@ -253,19 +307,22 @@ impl Engine {
                 return Err("Linked routine access must use the paired owner connection.".into());
             }
         };
-        self.routine_scope(folder, level, identity)
+        self.routine_scope(folder, level, verified_level, identity)
     }
 
     fn routine_scope(
         &self,
         folder: PathBuf,
         level: Option<Level>,
+        verified_level: Option<Level>,
         identity: String,
     ) -> Result<(AgentScope, String), String> {
         let projects = crate::projects::read(&self.host_dir).map_err(|error| error.to_string())?;
         Ok((
             AgentScope {
                 level,
+                verified_level,
+                may_author_gate: true,
                 project: ox_desk_core::projects::owner(&projects, &folder).cloned(),
                 folder,
             },
@@ -278,6 +335,7 @@ impl Engine {
         mut request: RoutineRequest,
         scope: &AgentScope,
         identity: &str,
+        client_supports_gates: bool,
     ) -> Result<RoutineResponse, String> {
         let routines = &self.ledger.data.routines;
         let existing = |id: &str| {
@@ -303,9 +361,20 @@ impl Engine {
                 let current = (!definition.id.is_empty())
                     .then(|| existing(&definition.id))
                     .transpose()?;
+                crate::routines::preserve_legacy_omissions(
+                    definition,
+                    current,
+                    client_supports_gates,
+                );
                 scope.bind_definition(definition, current)?;
             }
-            RoutineRequest::Run { routine } => scope.check_routes(existing(routine)?)?,
+            RoutineRequest::Run { routine } => {
+                let def = existing(routine)?;
+                if crate::routines::normalize_gate(def.gate_command.as_deref()).is_some() {
+                    scope.may_write_gate()?;
+                }
+                scope.check_routes(def)?;
+            }
             RoutineRequest::Cancel { run } => {
                 scope.may_write()?;
                 if !routines
@@ -320,7 +389,11 @@ impl Engine {
                     .get(run)
                     .filter(|execution| scope.may_see(&execution.definition))
                     .ok_or("Unknown run in this project.")?;
-                scope.check_routes(existing(&execution.run.routine)?)?;
+                let def = existing(&execution.run.routine)?;
+                if crate::routines::normalize_gate(def.gate_command.as_deref()).is_some() {
+                    scope.may_write_gate()?;
+                }
+                scope.check_routes(def)?;
             }
             RoutineRequest::Preview { .. } => {}
             RoutineRequest::Emit { .. } | RoutineRequest::GithubWebhook { .. } => {
@@ -361,6 +434,7 @@ impl Engine {
         target: &str,
         request: RoutineRequest,
         agent: Option<(AgentScope, String)>,
+        caller_supports_gates: bool,
     ) -> Result<(SavedHost, JobRequest), String> {
         let hosts = paired_hosts::worker_links(&self.host_dir.join("worker-links.json"))
             .map_err(|e| e.to_string())?;
@@ -378,16 +452,27 @@ impl Engine {
             }
             host.clone()
         };
-        let (repository, level, agent) = if let Some((scope, identity)) = agent {
-            let repository = scope.project.and_then(|project| project.repository_id)
-                .ok_or("Register the calling repository as an OX project before editing routines on a linked host.")?;
+        let (repository, level, unverified_level, agent) = if let Some((scope, identity)) = agent {
+            if request.uses_gates_or_worktree()
+                && let RoutineRequest::Save { definition } = &request
+                && crate::routines::normalize_gate(definition.gate_command.as_deref()).is_some()
+            {
+                scope.may_write_gate()?;
+            }
+            let repository = scope
+                .project
+                .and_then(|project| project.repository_id)
+                .ok_or(
+                    "Register the calling repository as an OX project before editing routines on a linked host.",
+                )?;
             (
                 Some(repository),
                 scope.level.unwrap_or(Level::Read),
+                scope.verified_level.is_none(),
                 identity,
             )
         } else {
-            (None, Level::Yolo, "local-operator".into())
+            (None, Level::Yolo, false, "local-operator".into())
         };
         let request = JobRequest {
             source: self.host_id.to_string(),
@@ -400,6 +485,8 @@ impl Engine {
                 level,
                 agent,
                 request,
+                routine_gates: caller_supports_gates,
+                unverified_level,
             },
         };
         Ok((host, request))
@@ -411,6 +498,8 @@ impl Engine {
             level,
             agent,
             request,
+            routine_gates,
+            unverified_level,
         } = &job.request.operation
         else {
             return Err("Invalid linked routine operation.".into());
@@ -420,12 +509,23 @@ impl Engine {
             return Err("This owner has not granted routine access to the worker link.".into());
         }
         let level = grant.ceiling.min(*level);
+        let mut request = request.clone();
         let Some(repository) = repository else {
+            if let RoutineRequest::Save { definition } = &mut request {
+                let current = (!definition.id.is_empty())
+                    .then(|| self.ledger.data.routines.definitions.get(&definition.id))
+                    .flatten();
+                crate::routines::preserve_legacy_omissions(definition, current, *routine_gates);
+            }
             // An authorized operator using a linked host still obeys the link's
-            // permission ceiling, even when the operation isn't project-scoped.
-            self.check_linked_routine_authority(request, level)?;
+            // permission ceiling and command grant, even when unscoped.
+            self.check_linked_routine_authority(&request, level, grant.may_run_commands)?;
             let identity = linked_routine_identity(&job.request.source, &job.device, agent, false);
-            return serialize(self.routine_request(request.clone(), &identity));
+            let mut response = self.routine_request(request, &identity);
+            if !*routine_gates {
+                response.project_for_legacy_gates();
+            }
+            return serialize(response);
         };
         let identity = linked_routine_identity(&job.request.source, &job.device, agent, true);
         let projects = crate::projects::read(&self.host_dir).map_err(|e| e.to_string())?;
@@ -447,17 +547,23 @@ impl Engine {
             .ok_or("The owner's project has no working folder.")?;
         let scope = AgentScope {
             level: Some(level),
+            verified_level: (!*unverified_level).then_some(level),
+            may_author_gate: grant.may_run_commands,
             project: Some(project),
             folder,
         };
-        self.scoped_routine(request.clone(), &scope, &identity)
-            .and_then(serialize)
+        let mut response = self.scoped_routine(request, &scope, &identity, *routine_gates)?;
+        if !*routine_gates {
+            response.project_for_legacy_gates();
+        }
+        serialize(response)
     }
 
     fn check_linked_routine_authority(
         &self,
         request: &RoutineRequest,
         level: Level,
+        may_run_commands: bool,
     ) -> Result<(), String> {
         let definition = match request {
             RoutineRequest::List { .. }
@@ -469,13 +575,48 @@ impl Engine {
             RoutineRequest::Cancel { .. } => None,
             RoutineRequest::Recover { run } => {
                 let routines = &self.ledger.data.routines;
-                routines
+                let def = routines
                     .get(run)
-                    .and_then(|execution| routines.definitions.get(&execution.run.routine))
+                    .and_then(|execution| routines.definitions.get(&execution.run.routine));
+                if def.is_some_and(|d| {
+                    crate::routines::normalize_gate(d.gate_command.as_deref()).is_some()
+                }) && !may_run_commands
+                {
+                    return Err(
+                        "Running or recovering a routine with a gate_command over a host link requires command access (may_run_commands) on this host."
+                            .into(),
+                    );
+                }
+                def
             }
 
-            RoutineRequest::Save { definition } => Some(definition.as_ref()),
-            RoutineRequest::Run { routine } => self.ledger.data.routines.definitions.get(routine),
+            RoutineRequest::Save { definition } => {
+                let current = (!definition.id.is_empty())
+                    .then(|| self.ledger.data.routines.definitions.get(&definition.id))
+                    .flatten();
+                if crate::routines::requires_gate_command_authority(definition, current)
+                    && !may_run_commands
+                {
+                    return Err(
+                        "Saving or modifying a routine gate_command over a host link requires command access (may_run_commands) on this host."
+                            .into(),
+                    );
+                }
+                Some(definition.as_ref())
+            }
+            RoutineRequest::Run { routine } => {
+                let def = self.ledger.data.routines.definitions.get(routine);
+                if def.is_some_and(|d| {
+                    crate::routines::normalize_gate(d.gate_command.as_deref()).is_some()
+                }) && !may_run_commands
+                {
+                    return Err(
+                        "Running or recovering a routine with a gate_command over a host link requires command access (may_run_commands) on this host."
+                            .into(),
+                    );
+                }
+                def
+            }
         };
         if level < Level::Write {
             return Err(
@@ -517,24 +658,43 @@ fn forward_routine(
         crate::transport::same_user(&stream)?;
         stream.set_read_timeout(Some(Duration::from_secs(60)))?;
         let id = uuid::Uuid::new_v4().to_string();
-        for frame in [
-            Client::Hello {
-                version: wire::VERSION,
-            },
-            Client::EngineRoutine {
-                id: id.clone(),
-                request,
-                level: scope.level,
-                project: scope.project.map(Box::new),
-                folder: scope.folder,
-                identity,
-            },
-        ] {
-            let mut bytes = serde_json::to_vec(&frame)?;
-            bytes.push(b'\n');
-            stream.write_all(&bytes)?;
+        let mut hello_bytes = serde_json::to_vec(&Client::Hello {
+            version: wire::VERSION,
+        })?;
+        hello_bytes.push(b'\n');
+        stream.write_all(&hello_bytes)?;
+        let mut lines = io::BufReader::new(stream.try_clone()?).split(b'\n');
+        let mut owner_supports_gates = false;
+        if let Some(first) = lines.next().transpose()? {
+            match serde_json::from_slice::<Server>(&first) {
+                Ok(Server::Hello { capabilities, .. }) => {
+                    owner_supports_gates = capabilities
+                        .iter()
+                        .any(|c| c == ox_desk_core::routines::ROUTINE_GATES_CAPABILITY);
+                }
+                Ok(Server::Error { message, .. }) => return Ok(Err(message)),
+                _ => (),
+            }
         }
-        let mut lines = io::BufReader::new(stream).split(b'\n');
+        if !owner_supports_gates && request.uses_gates_or_worktree() {
+            return Ok(Err(
+                "Finish the OX host update before saving routine gate commands or per-run worktrees."
+                    .into(),
+            ));
+        }
+        let unverified_terminal =
+            owner_supports_gates && scope.level.is_some() && scope.verified_level.is_none();
+        let mut req_bytes = serde_json::to_vec(&Client::EngineRoutine {
+            id: id.clone(),
+            request,
+            level: scope.level,
+            unverified_terminal,
+            project: scope.project.map(Box::new),
+            folder: scope.folder,
+            identity,
+        })?;
+        req_bytes.push(b'\n');
+        stream.write_all(&req_bytes)?;
         while let Some(line) = lines.next().transpose()? {
             match serde_json::from_slice::<Server>(&line) {
                 Ok(Server::WorkerReply {
@@ -560,7 +720,28 @@ fn serialize(response: RoutineResponse) -> Result<Value, String> {
     serde_json::to_value(response).map_err(|error| error.to_string())
 }
 
-fn send((host, request): (SavedHost, JobRequest)) -> Result<RoutineResponse, String> {
+fn send((host, mut request): (SavedHost, JobRequest)) -> Result<RoutineResponse, String> {
+    if let Operation::Routine {
+        request: inner,
+        routine_gates,
+        unverified_level,
+        ..
+    } = &mut request.operation
+    {
+        let peer_supports_gates =
+            ox_host_web::inventory::peer_supports_routine_gates(&host, &request.source)
+                .unwrap_or(false);
+        if !peer_supports_gates && inner.uses_gates_or_worktree() {
+            return Err(
+                "Update the linked routine owner to use routine gate commands or per-run worktrees."
+                    .into(),
+            );
+        }
+        *routine_gates &= peer_supports_gates;
+        if !peer_supports_gates {
+            *unverified_level = false;
+        }
+    }
     let payload = linked_jobs::send(&host, &request).map_err(|error| error.to_string())??;
     serde_json::from_value(payload).map_err(|error| error.to_string())
 }
@@ -589,6 +770,8 @@ mod tests {
         let folder = dir.path().canonicalize().unwrap();
         let scope = AgentScope {
             level: Some(Level::Read),
+            verified_level: Some(Level::Read),
+            may_author_gate: true,
             project: None,
             folder: folder.clone(),
         };
@@ -606,9 +789,17 @@ mod tests {
         let folder = dir.path().canonicalize().unwrap();
         let existing = definition(folder.clone());
 
-        for bad_level in [None, Some(Level::Read)] {
+        for (level, verified_level) in [
+            (None, None),
+            (Some(Level::Read), Some(Level::Read)),
+            // Unverified terminal launch where effective `level` defaults to Write ceiling,
+            // while `verified_level` is None!
+            (Some(Level::Write), None),
+        ] {
             let scope = AgentScope {
-                level: bad_level,
+                level,
+                verified_level,
+                may_author_gate: true,
                 project: None,
                 folder: folder.clone(),
             };
@@ -619,13 +810,31 @@ mod tests {
                 .bind_definition(&mut with_gate, Some(&existing))
                 .unwrap_err();
             assert!(
-                err.contains("write") || err.contains("Level::Write"),
-                "unexpected error for {bad_level:?}: {err}"
+                err.contains("verified write access") || err.contains("Level::Write"),
+                "unexpected error for ({level:?}, {verified_level:?}): {err}"
             );
         }
 
+        let no_cmd_link = AgentScope {
+            level: Some(Level::Write),
+            verified_level: Some(Level::Write),
+            may_author_gate: false,
+            project: None,
+            folder: folder.clone(),
+        };
+        let mut with_gate = existing.clone();
+        with_gate.gate_command = Some("echo pwn".into());
+        assert!(
+            no_cmd_link
+                .bind_definition(&mut with_gate, Some(&existing))
+                .unwrap_err()
+                .contains("may_run_commands")
+        );
+
         let writer = AgentScope {
             level: Some(Level::Write),
+            verified_level: Some(Level::Write),
+            may_author_gate: true,
             project: None,
             folder: folder.clone(),
         };
@@ -645,6 +854,8 @@ mod tests {
         let folder = dir.path().canonicalize().unwrap();
         let scope = AgentScope {
             level: Some(Level::Write),
+            verified_level: Some(Level::Write),
+            may_author_gate: true,
             project: None,
             folder: folder.clone(),
         };
@@ -668,6 +879,8 @@ mod tests {
         let folder = dir.path().canonicalize().unwrap();
         let scope = AgentScope {
             level: Some(Level::Write),
+            verified_level: Some(Level::Write),
+            may_author_gate: true,
             project: None,
             folder: folder.clone(),
         };

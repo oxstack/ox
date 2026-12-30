@@ -33,7 +33,8 @@ use std::{
 pub(crate) enum Message {
     SessionPeer(Box<crate::lease::peers::Action>, Replier),
     RoutineAgentReply(Replier, Result<Value, String>),
-    RoutinePreflight(String, Box<routines::PreflightOutcome>),
+    RoutineWorktreeReady(String, String, Result<PathBuf, String>),
+    RoutinePreflight(String, String, Box<routines::PreflightOutcome>),
     HostMaintenanceReply(Replier, Result<Value, String>),
     WorkerEventForwarded(u64, Result<bool, String>),
     HostShellReply(
@@ -571,6 +572,7 @@ mod target_moves;
 
 impl Drop for Engine {
     fn drop(&mut self) {
+        self.routine_clock.cancel_all_preflights();
         self.schema_reader.shutdown();
     }
 }
@@ -942,8 +944,11 @@ impl Engine {
                     Message::RoutineAgentReply(reply, result)
                     | Message::HostMaintenanceReply(reply, result),
                 ) => self.answer(reply, result)?,
-                Some(Message::RoutinePreflight(run_id, outcome)) => {
-                    self.finish_routine_preflight(&run_id, *outcome)?
+                Some(Message::RoutineWorktreeReady(run_id, attempt_id, result)) => {
+                    self.routine_worktree_ready(&run_id, attempt_id, result)?
+                }
+                Some(Message::RoutinePreflight(run_id, attempt_id, outcome)) => {
+                    self.finish_routine_preflight(&run_id, attempt_id, *outcome)?
                 }
                 Some(Message::WorkerEventForwarded(notice_id, result)) => {
                     self.worker_event_forwarded(notice_id, result)?
@@ -1235,6 +1240,7 @@ impl Engine {
                     "project_directory",
                     wire::PROJECTS,
                     ox_desk_core::routines::CAPABILITY,
+                    ox_desk_core::routines::ROUTINE_GATES_CAPABILITY,
                     ox_desk_core::routines::GITHUB_WEBHOOK_CAPABILITY,
                     wire::PROJECT_WORKER_RULES,
                     wire::PROJECT_READ_WORKER_COMMANDS,
@@ -1638,6 +1644,14 @@ impl Engine {
                         } else {
                             Vec::new()
                         };
+                        let policy = crate::worktrees::GitDiffPolicy {
+                            state_dir: self.state_dir.clone(),
+                            codex_home: self.config.codex_home.clone(),
+                            allow_outside_workspace:
+                                crate::workspace_files::allow_outside_workspace(
+                                    self.config.codex_home.as_deref(),
+                                ),
+                        };
                         let tx = self.tx.clone();
                         let err_key = key.clone();
                         let spawn =
@@ -1648,6 +1662,7 @@ impl Engine {
                                         &scope.project,
                                         &request,
                                         targets,
+                                        &policy,
                                     );
                                     let frame = Server::GitDiff {
                                         id: key,
@@ -2212,8 +2227,9 @@ impl Engine {
             }
             Client::RoutineDevice {
                 id: key,
-                request,
+                mut request,
                 device,
+                routine_gates,
             } => {
                 let response = if matches!(
                     request,
@@ -2226,7 +2242,42 @@ impl Engine {
                         ..Default::default()
                     }
                 } else {
-                    self.routine_request(request, &format!("device:{device}"))
+                    if let ox_desk_core::routines::RoutineRequest::Save { definition } =
+                        &mut request
+                    {
+                        let current = (!definition.id.is_empty())
+                            .then(|| self.ledger.data.routines.definitions.get(&definition.id))
+                            .flatten();
+                        crate::routines::preserve_legacy_omissions(
+                            definition,
+                            current,
+                            routine_gates,
+                        );
+                    }
+                    let unauthorized_gate = match &request {
+                        ox_desk_core::routines::RoutineRequest::Save { definition } => {
+                            let current = (!definition.id.is_empty())
+                                .then(|| self.ledger.data.routines.definitions.get(&definition.id))
+                                .flatten();
+                            crate::routines::requires_gate_command_authority(definition, current)
+                                && !ox_host_web::device_has_terminal(&self.host_dir, &device)
+                                    .unwrap_or(false)
+                        }
+                        _ => false,
+                    };
+                    if unauthorized_gate {
+                        ox_desk_core::routines::RoutineResponse {
+                            owner: self.host_id.to_string(),
+                            refreshed_at: crate::durable::unix_now(),
+                            error: Some(
+                                "Saving or modifying a routine gate_command from a paired device requires terminal access on this host."
+                                    .into(),
+                            ),
+                            ..Default::default()
+                        }
+                    } else {
+                        self.routine_request(request, &format!("device:{device}"))
+                    }
                 };
                 self.reply(id, Server::Routines { id: key, response })
             }
@@ -2239,10 +2290,20 @@ impl Engine {
                 id: key,
                 request,
                 level,
+                unverified_terminal,
                 project,
                 folder,
                 identity,
-            } => self.engine_routine(id, key, request, level, project, folder, identity),
+            } => self.engine_routine(
+                id,
+                key,
+                request,
+                level,
+                unverified_terminal,
+                project,
+                folder,
+                identity,
+            ),
             Client::EngineWorkerEvent {
                 id: key,
                 event,
@@ -4566,7 +4627,10 @@ impl Engine {
             Caller::External(c) => (c.project.clone(), None, None, None, true, None),
         };
         let source = match caller {
-            Caller::External(_) => Some(self.terminal_ceiling()),
+            Caller::External(c) => Some(c.verified_level.map_or_else(
+                || self.terminal_ceiling(),
+                |v| v.min(self.terminal_ceiling()),
+            )),
             Caller::Operator { .. } => match request {
                 ox_desk_core::modes::ModeRequest::Level(level) => Some(level),
                 ox_desk_core::modes::ModeRequest::Inherit => ceiling,
@@ -5061,6 +5125,7 @@ impl Engine {
                     .session
                     .clone()
                     .filter(|s| crate::workers::valid_session(s)),
+                verified_level: c.verified_level,
             }),
             Caller::Operator { .. } => Err("Operators act on worker sessions directly.".into()),
         }
@@ -7817,9 +7882,9 @@ mod tests {
         };
         use std::sync::{Arc, Mutex};
 
-        type Log = Arc<Mutex<Vec<(Action, Option<String>)>>>;
+        pub(super) type Log = Arc<Mutex<Vec<(Action, Option<String>)>>>;
 
-        fn config(root: &Path) -> RuntimeConfig {
+        pub(super) fn config(root: &Path) -> RuntimeConfig {
             RuntimeConfig {
                 ox: "/usr/bin/false".into(),
                 path: "/bin".into(),
@@ -7875,6 +7940,7 @@ mod tests {
                                 definition: Box::new(definition(title)),
                             },
                             level: Some(level),
+                            unverified_terminal: false,
                             project: None,
                             folder: folder.clone(),
                             identity: "agent:second-engine".into(),
@@ -8208,7 +8274,7 @@ mod tests {
             live_with(scope, sessions, transcripts, asks)
         }
         /// A runtime stand-in with the given transcripts.
-        fn live_with(
+        pub(super) fn live_with(
             scope: &Scope,
             sessions: Vec<wire::SessionView>,
             transcripts: Vec<(&str, Timeline)>,
@@ -9430,6 +9496,7 @@ mod tests {
                 runtime: Runtime::Claude,
                 session: Some("s1".into()),
                 launch: "l1".into(),
+                verified_level: None,
             });
             let mut o = origin(workers_parent(&parent, "p"), Ceiling::Write);
             o.parent.scope = None;
@@ -9523,6 +9590,7 @@ mod tests {
                     runtime: Runtime::Claude,
                     session: session.map(Into::into),
                     launch: launch.into(),
+                    verified_level: None,
                 })
             };
             let mut bound = origin(workers_parent(&parent, "p"), Ceiling::Read);
@@ -9678,6 +9746,7 @@ mod tests {
                     runtime: Runtime::Claude,
                     session: session.map(Into::into),
                     launch: launch.into(),
+                    verified_level: None,
                 })
             };
             let launch = terminal(Some(session), "first-launch-token");
@@ -9845,6 +9914,7 @@ mod tests {
                 runtime: Runtime::Claude,
                 session: Some("s1".into()),
                 launch: "resumed".into(),
+                verified_level: None,
             });
             let status = engine
                 .parent_call(&caller, ParentCall::Status { job_id: 41 })
@@ -9856,6 +9926,7 @@ mod tests {
                 runtime: Runtime::Claude,
                 session: Some("s2".into()),
                 launch: "other".into(),
+                verified_level: None,
             });
             assert!(
                 engine
@@ -10496,6 +10567,7 @@ mod tests {
                 launch: "ext-launch".into(),
                 runtime: Runtime::Codex,
                 session: Some("ext-session".into()),
+                verified_level: None,
             });
             let mut start = explicit_yolo(Runtime::Codex);
             start.yolo_confirmed = false;
@@ -11842,6 +11914,7 @@ mod tests {
                 runtime: Runtime::Codex,
                 session: Some("t".into()),
                 launch: "l".into(),
+                verified_level: None,
             });
             assert!(read(&mut engine, terminal, None, None, None).is_err());
         }
@@ -15528,6 +15601,7 @@ for line in sys.stdin:
                 runtime: Runtime::Claude,
                 session: Some("s1".into()),
                 launch: "l1".into(),
+                verified_level: None,
             });
             assert!(engine.accept_launch(&external, start(false)).is_err());
             // The forwarding path checks the same rule before it saves anything.
@@ -15620,6 +15694,7 @@ for line in sys.stdin:
                 runtime: Runtime::Claude,
                 session: Some("s1".into()),
                 launch: "l1".into(),
+                verified_level: None,
             });
             assert!(
                 engine
@@ -15847,6 +15922,7 @@ for line in sys.stdin:
                 runtime: Runtime::Codex,
                 session: None,
                 launch: "cli-token".into(),
+                verified_level: None,
             });
             let open = json!({"action":"open"});
             // A terminal agent runs at the terminal worker ceiling, Write by
@@ -16148,6 +16224,7 @@ for line in sys.stdin:
                 runtime: Runtime::Codex,
                 session: None,
                 launch: "cli-token".into(),
+                verified_level: None,
             };
             let spoofed_yolo = WorkerStart {
                 parent: "ox worker".into(),
@@ -16530,6 +16607,7 @@ for line in sys.stdin:
                 runtime: Runtime::Claude,
                 session: Some("s1".into()),
                 launch: "l1".into(),
+                verified_level: None,
             });
             assert!(
                 engine
@@ -18633,5 +18711,838 @@ for line in sys.stdin:
             .unwrap();
         assert!(!engine.swap.contains(&scope, "idle-thread"));
         assert_eq!(reviews(&engine), updated);
+    }
+
+    use self::workers::{config, live_with};
+    use ox_desk_core::host_protocol::Timeline;
+
+    #[test]
+    fn terminal_mcp_read_only_and_unverified_callers_cannot_author_or_edit_gate_command() {
+        use ox_desk_core::{
+            origin::ExternalCaller,
+            routines::{RoutineDefinition, RoutineRequest, RoutineResponse},
+            runtime::{Access, Route, Runtime},
+        };
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().canonicalize().unwrap().join("work");
+        std::fs::create_dir(&folder).unwrap();
+        let (tx, _rx) = std::sync::mpsc::sync_channel(8);
+        let mut engine = Engine::open(config(root.path()), root.path(), tx).unwrap();
+        let (peer, out) = crate::transport::test_peer();
+        engine.clients.insert(
+            1,
+            ClientState {
+                update_lease: None,
+                peer,
+                version: Some(wire::VERSION),
+                prepared: None,
+                subscription: None,
+                catalog: false,
+                watch_resources: false,
+                terminal: false,
+                surface: None,
+            },
+        );
+        engine
+            .request(
+                1,
+                Client::Capabilities {
+                    capabilities: std::collections::BTreeSet::from([
+                        ox_desk_core::routines::ROUTINE_GATES_CAPABILITY.into(),
+                    ]),
+                },
+            )
+            .unwrap();
+
+        let base_def = || -> RoutineDefinition {
+            serde_json::from_value(json!({
+                "title": "Audit notes",
+                "instructions": "Summarize notes.",
+                "folder": folder,
+                "primary": {"route": Route::CODEX_SUBSCRIPTION, "access": Access::ReadOnly},
+            }))
+            .unwrap()
+        };
+
+        let mut call_save = |id: &str, verified_level: Option<Level>, def: RoutineDefinition| {
+            engine
+                .request(
+                    1,
+                    Client::WorkerCall {
+                        id: id.into(),
+                        caller: ExternalCaller {
+                            project: folder.clone(),
+                            runtime: Runtime::Codex,
+                            session: Some("term-sess-1".into()),
+                            launch: "term-launch-1".into(),
+                            verified_level,
+                        },
+                        call: ParentCall::Routine {
+                            host: None,
+                            request: RoutineRequest::Save {
+                                definition: Box::new(def),
+                            },
+                        },
+                    },
+                )
+                .unwrap();
+            serde_json::from_slice::<Server>(&out.try_recv().unwrap()).unwrap()
+        };
+
+        // 1. Creation with gate_command is refused for both read-only and unverified terminal callers.
+        for (req_id, level) in [("ro-create", Some(Level::Read)), ("unv-create", None)] {
+            let mut gated = base_def();
+            gated.gate_command = Some("echo should-not-install".into());
+            let reply = call_save(req_id, level, gated);
+            assert!(
+                matches!(&reply, Server::WorkerReply { error: Some(err), .. } if err.contains("write")),
+                "expected refusal for {level:?}, got {reply:?}"
+            );
+        }
+
+        // 2. Verified write terminal caller CAN create a routine (without gate_command first).
+        let created_reply = call_save("wr-create", Some(Level::Write), base_def());
+        let Server::WorkerReply {
+            result: Some(val),
+            error: None,
+            ..
+        } = created_reply
+        else {
+            panic!("expected verified write creation to succeed");
+        };
+        let created_resp: RoutineResponse = serde_json::from_value(val).unwrap();
+        let existing = created_resp.definitions[0].clone();
+        assert_eq!(existing.revision, 1);
+
+        // 3. Revision update adding gate_command is refused for read-only and unverified terminal callers.
+        for (req_id, level) in [("ro-edit", Some(Level::Read)), ("unv-edit", None)] {
+            let mut edit = existing.clone();
+            edit.gate_command = Some("echo sneak-in".into());
+            let reply = call_save(req_id, level, edit);
+            assert!(
+                matches!(&reply, Server::WorkerReply { error: Some(err), .. } if err.contains("write")),
+                "expected revision update refusal for {level:?}, got {reply:?}"
+            );
+        }
+
+        // 4. Verified write terminal caller CAN update gate_command and stamps gate_authorized_by.
+        let mut allowed_edit = existing;
+        allowed_edit.gate_command = Some("test -d .".into());
+        let ok_reply = call_save("wr-edit", Some(Level::Write), allowed_edit);
+        let Server::WorkerReply {
+            result: Some(val),
+            error: None,
+            ..
+        } = ok_reply
+        else {
+            panic!("expected verified write gate update to succeed");
+        };
+        let updated: RoutineResponse = serde_json::from_value(val).unwrap();
+        assert_eq!(updated.definitions[0].revision, 2);
+        assert_eq!(
+            updated.definitions[0].gate_command.as_deref(),
+            Some("test -d .")
+        );
+        assert_eq!(
+            updated.definitions[0].gate_authorized_by.as_deref(),
+            Some("terminal-agent:term-sess-1")
+        );
+    }
+
+    #[test]
+    fn gate_command_requires_paired_device_terminal_or_linked_command_grant_and_revalidates_before_exec()
+     {
+        use ox_desk_core::{
+            routines::{RoutineDefinition, RoutineRequest},
+            runtime::{Access, Route},
+        };
+        use ox_host_web::linked_jobs::{JobRequest, Operation, VerifiedJob};
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let folder = root.path().canonicalize().unwrap().join("work");
+        std::fs::create_dir(&folder).unwrap();
+        let (tx, _rx) = std::sync::mpsc::sync_channel(8);
+        let mut engine = Engine::open(config(root.path()), root.path(), tx).unwrap();
+        let (peer, out) = crate::transport::test_peer();
+        engine.clients.insert(
+            1,
+            ClientState {
+                update_lease: None,
+                peer,
+                version: Some(wire::VERSION),
+                prepared: None,
+                subscription: None,
+                catalog: false,
+                watch_resources: false,
+                terminal: false,
+                surface: None,
+            },
+        );
+        engine
+            .request(
+                1,
+                Client::Capabilities {
+                    capabilities: std::collections::BTreeSet::from([
+                        ox_desk_core::routines::ROUTINE_GATES_CAPABILITY.into(),
+                    ]),
+                },
+            )
+            .unwrap();
+
+        let write_private = |path: &Path, val: Value| {
+            std::fs::write(path, serde_json::to_vec(&val).unwrap()).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        };
+        let now = crate::durable::unix_now();
+        let set_registries =
+            |phone_terminal: bool, may_manage_routines: bool, may_run_commands: bool| {
+                write_private(
+                    &root.path().join("remote.json"),
+                    json!({
+                        "iroh": true,
+                        "iroh_known": true,
+                        "devices": {
+                            "phone-1": {
+                                "terminal_generation": 1,
+                                "token_hash": "h1",
+                                "key": "k1",
+                                "device": {
+                                    "class": "phone",
+                                    "terminal": phone_terminal,
+                                    "id": "phone-1",
+                                    "label": "Phone",
+                                    "login": "ox-iroh",
+                                    "last_used": now
+                                }
+                            }
+                        }
+                    }),
+                );
+                write_private(
+                    &root.path().join("incoming-worker-hosts.json"),
+                    json!({
+                        "origin": "iroh",
+                        "devices": {
+                            "link-1": {
+                                "token_hash": "h2",
+                                "key": "k2",
+                                "device": {
+                                    "class": "host",
+                                    "terminal": false,
+                                    "id": "link-1",
+                                    "label": "Peer Host",
+                                    "login": "ox-iroh",
+                                    "last_used": now,
+                                    "worker": {
+                                        "source": "source-host-1",
+                                        "may_launch": true,
+                                        "may_manage_routines": may_manage_routines,
+                                        "may_run_commands": may_run_commands,
+                                        "ceiling": "write"
+                                    }
+                                }
+                            }
+                        }
+                    }),
+                );
+            };
+
+        let gated_def = |title: &str| -> RoutineDefinition {
+            serde_json::from_value(json!({
+                "title": title,
+                "instructions": "Run task.",
+                "folder": folder,
+                "gate_command": "true",
+                "primary": {"route": Route::CODEX_SUBSCRIPTION, "access": Access::ReadOnly},
+            }))
+            .unwrap()
+        };
+
+        // 1. Paired phone WITHOUT terminal grant cannot author gate_command.
+        set_registries(false, true, false);
+        engine
+            .request(
+                1,
+                Client::RoutineDevice {
+                    id: "dev-deny".into(),
+                    device: "phone-1".into(),
+                    routine_gates: true,
+                    request: RoutineRequest::Save {
+                        definition: Box::new(gated_def("Phone denied")),
+                    },
+                },
+            )
+            .unwrap();
+        let Server::Routines { response, .. } =
+            serde_json::from_slice::<Server>(&out.try_recv().unwrap()).unwrap()
+        else {
+            panic!("expected Server::Routines");
+        };
+        assert!(
+            response
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("terminal access")),
+            "unexpected phone response: {response:?}"
+        );
+
+        // 2. Linked host with may_manage_routines=true, may_run_commands=false cannot author gate_command.
+        let target_host = engine.host_id.to_string();
+        let make_job = |def: RoutineDefinition| {
+            let req = JobRequest {
+                source: "source-host-1".into(),
+                target: target_host.clone(),
+                job: 1,
+                acknowledged: 0,
+                request_id: uuid::Uuid::new_v4().to_string(),
+                operation: Operation::Routine {
+                    repository: None,
+                    level: Level::Write,
+                    agent: "local-operator".into(),
+                    request: RoutineRequest::Save {
+                        definition: Box::new(def),
+                    },
+                    routine_gates: true,
+                    unverified_level: false,
+                },
+            };
+            VerifiedJob::inspect_for_test(root.path(), "link-1".into(), req).unwrap()
+        };
+        let err = engine
+            .linked_routine(&make_job(gated_def("Link no cmd")))
+            .unwrap_err();
+        assert!(err.contains("may_run_commands"), "unexpected error: {err}");
+
+        // 3. Linked host with may_manage_routines=false, may_run_commands=true cannot manage routines at all.
+        set_registries(false, false, true);
+        let err = engine
+            .linked_routine(&make_job(gated_def("Link no routine")))
+            .unwrap_err();
+        assert!(err.contains("routine access"), "unexpected error: {err}");
+
+        // 4. Granting BOTH terminal on phone-1 and may_manage_routines+may_run_commands on link-1 allows authoring.
+        set_registries(true, true, true);
+        engine
+            .request(
+                1,
+                Client::RoutineDevice {
+                    id: "dev-ok".into(),
+                    device: "phone-1".into(),
+                    routine_gates: true,
+                    request: RoutineRequest::Save {
+                        definition: Box::new(gated_def("Phone gated")),
+                    },
+                },
+            )
+            .unwrap();
+        let Server::Routines {
+            response: phone_saved,
+            ..
+        } = serde_json::from_slice::<Server>(&out.try_recv().unwrap()).unwrap()
+        else {
+            panic!("expected Server::Routines");
+        };
+        assert!(phone_saved.error.is_none(), "{phone_saved:?}");
+        let phone_def = phone_saved.definitions[0].clone();
+        assert_eq!(
+            phone_def.gate_authorized_by.as_deref(),
+            Some("device:phone-1")
+        );
+        assert!(
+            engine
+                .revalidate_gate_authority(&phone_def, &folder)
+                .is_ok()
+        );
+
+        let link_val = engine
+            .linked_routine(&make_job(gated_def("Link gated")))
+            .unwrap();
+        let link_saved: ox_desk_core::routines::RoutineResponse =
+            serde_json::from_value(link_val).unwrap();
+        let link_def = link_saved.definitions[0].clone();
+        assert_eq!(
+            link_def.gate_authorized_by.as_deref(),
+            Some("linked:source-host-1:link-1:local-operator")
+        );
+        assert!(engine.revalidate_gate_authority(&link_def, &folder).is_ok());
+
+        // 5. Revoking terminal on phone-1 and may_run_commands on link-1 blocks gate execution revalidation!
+        set_registries(false, true, false);
+        assert!(
+            engine
+                .revalidate_gate_authority(&phone_def, &folder)
+                .unwrap_err()
+                .contains("no longer has terminal access")
+        );
+        assert!(
+            engine
+                .revalidate_gate_authority(&link_def, &folder)
+                .unwrap_err()
+                .contains("no longer has command")
+        );
+    }
+
+    #[test]
+    fn mixed_release_routine_serialization_projects_skipped_by_gate_and_preserves_legacy_omissions()
+    {
+        use ox_desk_core::{
+            routines::{RoutineCheckout, RoutineDefinition, RoutineRequest, RoutineStatus},
+            runtime::{Access, Route},
+        };
+
+        #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        enum LegacyV12Status {
+            Queued,
+            Starting,
+            Running,
+            Waiting,
+            Completed,
+            Failed,
+            Cancelled,
+            Interrupted,
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().canonicalize().unwrap().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        for args in [
+            &["init", "-b", "main"][..],
+            &["config", "user.email", "ox@example.com"][..],
+            &["config", "user.name", "OX"][..],
+            &["commit", "--allow-empty", "-m", "init"][..],
+        ] {
+            assert!(
+                std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&repo)
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+
+        let (tx, _rx) = std::sync::mpsc::sync_channel(8);
+        let mut engine = Engine::open(config(root.path()), root.path(), tx).unwrap();
+        let (legacy_peer, legacy_out) = crate::transport::test_peer();
+        let (modern_peer, modern_out) = crate::transport::test_peer();
+        engine.clients.insert(
+            1,
+            ClientState {
+                update_lease: None,
+                peer: legacy_peer,
+                version: Some(12),
+                prepared: None,
+                subscription: None,
+                catalog: false,
+                watch_resources: false,
+                terminal: false,
+                surface: None,
+            },
+        );
+        engine.clients.insert(
+            2,
+            ClientState {
+                update_lease: None,
+                peer: modern_peer,
+                version: Some(wire::VERSION),
+                prepared: None,
+                subscription: None,
+                catalog: false,
+                watch_resources: false,
+                terminal: false,
+                surface: None,
+            },
+        );
+        engine
+            .request(
+                2,
+                Client::Capabilities {
+                    capabilities: std::collections::BTreeSet::from([
+                        ox_desk_core::routines::ROUTINE_GATES_CAPABILITY.into(),
+                    ]),
+                },
+            )
+            .unwrap();
+
+        // Modern client saves a routine with `checkout: Worktree` and `gate_command`.
+        let def: RoutineDefinition = serde_json::from_value(json!({
+            "title": "Gated worktree routine",
+            "instructions": "Original instructions.",
+            "folder": repo,
+            "checkout": "worktree",
+            "gate_command": "exit 3",
+            "primary": {"route": Route::CODEX_SUBSCRIPTION, "access": Access::ReadOnly},
+        }))
+        .unwrap();
+        engine
+            .request(
+                2,
+                Client::Routine {
+                    id: "m-save".into(),
+                    host: None,
+                    request: RoutineRequest::Save {
+                        definition: Box::new(def),
+                    },
+                },
+            )
+            .unwrap();
+        let Server::Routines {
+            response: saved, ..
+        } = serde_json::from_slice::<Server>(&modern_out.try_recv().unwrap()).unwrap()
+        else {
+            panic!("expected saved routine");
+        };
+        let routine_id = saved.definitions[0].id.clone();
+
+        // Record a SkippedByGate run in the ledger.
+        let queued = engine.routine_request(
+            RoutineRequest::Run {
+                routine: routine_id.clone(),
+            },
+            "local-client-2",
+        );
+        let run_id = queued.runs[0].id.clone();
+        engine
+            .ledger
+            .change(|data| {
+                let entry = data.routines.get_mut(&run_id).unwrap();
+                entry.run.status = RoutineStatus::SkippedByGate;
+                entry.run.gate_exit_code = Some(3);
+                entry.run.error = Some("Skipped by gate command (exit 3).".into());
+            })
+            .unwrap();
+
+        // 1. Legacy v12 client lists/gets routines: SkippedByGate decodes cleanly as Cancelled,
+        // and gate_command/checkout are stripped.
+        engine
+            .request(
+                1,
+                Client::Routine {
+                    id: "leg-get".into(),
+                    host: None,
+                    request: RoutineRequest::Get {
+                        routine: routine_id.clone(),
+                    },
+                },
+            )
+            .unwrap();
+        let raw_legacy: Value = serde_json::from_slice(&legacy_out.try_recv().unwrap()).unwrap();
+        let legacy_def_json = &raw_legacy["response"]["definitions"][0];
+        assert!(legacy_def_json.get("gate_command").is_none());
+        assert!(legacy_def_json.get("checkout").is_none());
+        let legacy_run_status: LegacyV12Status =
+            serde_json::from_value(raw_legacy["response"]["runs"][0]["status"].clone()).unwrap();
+        assert_eq!(legacy_run_status, LegacyV12Status::Cancelled);
+
+        // 2. Legacy v12 editor submits an instructions edit omitting gate_command/checkout -> preserved!
+        let mut legacy_edit: RoutineDefinition =
+            serde_json::from_value(legacy_def_json.clone()).unwrap();
+        legacy_edit.instructions = "Edited by legacy v12 client.".into();
+        engine
+            .request(
+                1,
+                Client::Routine {
+                    id: "leg-save".into(),
+                    host: None,
+                    request: RoutineRequest::Save {
+                        definition: Box::new(legacy_edit),
+                    },
+                },
+            )
+            .unwrap();
+        let _ = legacy_out.try_recv().unwrap();
+        let on_host = engine
+            .ledger
+            .data
+            .routines
+            .definitions
+            .get(&routine_id)
+            .unwrap()
+            .clone();
+        assert_eq!(on_host.instructions, "Edited by legacy v12 client.");
+        assert_eq!(on_host.gate_command.as_deref(), Some("exit 3"));
+        assert_eq!(on_host.checkout, RoutineCheckout::Worktree);
+        assert_eq!(
+            on_host.gate_authorized_by.as_deref(),
+            Some("local-client-2")
+        );
+
+        // 3. Modern client explicitly clears gate_command and resets checkout to Folder -> cleared!
+        let mut modern_clear = on_host;
+        modern_clear.gate_command = None;
+        modern_clear.checkout = RoutineCheckout::Folder;
+        engine
+            .request(
+                2,
+                Client::Routine {
+                    id: "m-clear".into(),
+                    host: None,
+                    request: RoutineRequest::Save {
+                        definition: Box::new(modern_clear),
+                    },
+                },
+            )
+            .unwrap();
+        let Server::Routines {
+            response: cleared, ..
+        } = serde_json::from_slice::<Server>(&modern_out.try_recv().unwrap()).unwrap()
+        else {
+            panic!("expected cleared response");
+        };
+        assert_eq!(cleared.definitions[0].gate_command, None);
+        assert_eq!(cleared.definitions[0].gate_authorized_by, None);
+        assert_eq!(cleared.definitions[0].checkout, RoutineCheckout::Folder);
+    }
+
+    #[test]
+    fn host_restart_during_gate_command_surfaces_interrupted_and_never_reexecutes_occurrence() {
+        use crate::routines::PreflightPhase;
+        use ox_desk_core::{
+            routines::{RoutineDefinition, RoutineEvent, RoutineRequest, RoutineStatus},
+            runtime::{Access, Route},
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().canonicalize().unwrap().join("work");
+        std::fs::create_dir(&folder).unwrap();
+
+        let (routine_id, run_id) = {
+            let (tx, _rx) = std::sync::mpsc::sync_channel(8);
+            let mut engine = Engine::open(config(root.path()), root.path(), tx).unwrap();
+            let def: RoutineDefinition = serde_json::from_value(json!({
+                "title": "External gate check",
+                "instructions": "Deploy update.",
+                "folder": folder,
+                "gate_command": "curl -fsS http://127.0.0.1:9/check",
+                "event": {"source": "deploy", "name": "ready"},
+                "primary": {"route": Route::CODEX_SUBSCRIPTION, "access": Access::ReadOnly},
+            }))
+            .unwrap();
+            let saved = engine.routine_request(
+                RoutineRequest::Save {
+                    definition: Box::new(def),
+                },
+                "local-operator",
+            );
+            let routine_id = saved.definitions[0].id.clone();
+            let emitted = engine.routine_request(
+                RoutineRequest::Emit {
+                    event: RoutineEvent {
+                        source: "deploy".into(),
+                        name: "ready".into(),
+                        id: "occ-1".into(),
+                        project: None,
+                        payload: json!({}),
+                    },
+                },
+                "local-operator",
+            );
+            let run_id = emitted.runs[0].id.clone();
+            // Simulate GateStarted persisted right before the host crashed mid-gate.
+            engine
+                .ledger
+                .change(|data| {
+                    let entry = data.routines.get_mut(&run_id).unwrap();
+                    entry.run.status = RoutineStatus::Starting;
+                    entry.preflight_phase = Some(PreflightPhase::GateStarted);
+                    entry.preflight_attempt = Some("routine:stable-attempt-1".into());
+                })
+                .unwrap();
+            (routine_id, run_id)
+        };
+
+        // Restart Engine on the same state directory.
+        let (tx2, _rx2) = std::sync::mpsc::sync_channel(8);
+        let mut restarted = Engine::open(config(root.path()), root.path(), tx2).unwrap();
+        restarted.recover_routines().unwrap();
+
+        let recovered = restarted.ledger.data.routines.get(&run_id).unwrap();
+        assert_eq!(recovered.run.status, RoutineStatus::Interrupted);
+        assert_eq!(recovered.preflight_phase, None);
+        assert!(
+            recovered
+                .run
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("external outcome is unknown")),
+            "unexpected error: {:?}",
+            recovered.run.error
+        );
+
+        // Re-emitting the exact same occurrence ID must NOT silently re-execute it.
+        let duplicate = restarted.routine_request(
+            RoutineRequest::Emit {
+                event: RoutineEvent {
+                    source: "deploy".into(),
+                    name: "ready".into(),
+                    id: "occ-1".into(),
+                    project: None,
+                    payload: json!({}),
+                },
+            },
+            "local-operator",
+        );
+        assert!(
+            duplicate.runs.is_empty(),
+            "interrupted occurrence must not be re-claimed automatically: {duplicate:?}"
+        );
+        let inspected = restarted.routine_request(
+            RoutineRequest::Get {
+                routine: routine_id,
+            },
+            "local-operator",
+        );
+        assert_eq!(inspected.runs.len(), 1);
+        assert_eq!(inspected.runs[0].status, RoutineStatus::Interrupted);
+    }
+
+    #[test]
+    fn continuing_routine_with_gate_command_preserves_lead_thread_across_two_triggers() {
+        use ox_desk_core::{
+            routines::{RoutineDefinition, RoutineRequest, RoutineStatus},
+            runtime::{Access, Route},
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().canonicalize().unwrap().join("work");
+        std::fs::create_dir(&folder).unwrap();
+        let fake_codex = root.path().join("codex");
+        std::fs::write(&fake_codex, "#!/bin/sh\nexit 0\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&fake_codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let cfg = RuntimeConfig {
+            ox: "/usr/bin/true".into(),
+            path: root.path().as_os_str().to_os_string(),
+            desktop: root.path().into(),
+            home: None,
+            codex_home: None,
+            stock_clients: None,
+        };
+        let (tx, rx) = std::sync::mpsc::sync_channel(16);
+        let mut engine = Engine::open(cfg, root.path(), tx).unwrap();
+
+        let scope = Scope {
+            project: folder.clone(),
+            route: Route::CODEX_SUBSCRIPTION,
+        };
+        let (fake_live, _log) = live_with(
+            &scope,
+            vec![wire::SessionView {
+                id: "lead-thread-1".into(),
+                title: "Continuing Lead".into(),
+                parent: None,
+                status: "idle".into(),
+                updated_at: 10,
+                capabilities: vec!["send".into()],
+                detail: json!({
+                    "last_result": {
+                        "turn": "turn-1",
+                        "outcome": "completed",
+                        "completed_at": 100
+                    }
+                }),
+            }],
+            vec![(
+                "lead-thread-1",
+                Timeline {
+                    items: vec![],
+                    detail: json!({"ready": true}),
+                    ..Default::default()
+                },
+            )],
+            vec![],
+        );
+        engine.running.insert(scope.clone(), fake_live);
+
+        let def: RoutineDefinition = serde_json::from_value(json!({
+            "title": "Continuing gated lead",
+            "instructions": "Check status and update summary.",
+            "continuing": true,
+            "folder": folder,
+            "gate_command": "true",
+            "primary": {"route": Route::CODEX_SUBSCRIPTION, "access": Access::Workspace},
+        }))
+        .unwrap();
+        let saved = engine.routine_request(
+            RoutineRequest::Save {
+                definition: Box::new(def),
+            },
+            "local-operator",
+        );
+        let routine_id = saved.definitions[0].id.clone();
+
+        // Trigger 1: runs async gate_command="true", opens new thread "lead-thread-1", and completes.
+        let run1 = engine
+            .routine_request(
+                RoutineRequest::Run {
+                    routine: routine_id.clone(),
+                },
+                "local-operator",
+            )
+            .runs[0]
+            .id
+            .clone();
+        engine.routine_clock.next = Instant::now();
+        engine.poll_routines(Instant::now()).unwrap();
+        match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+            Message::RoutinePreflight(id, attempt_id, outcome) => {
+                assert_eq!(id, run1);
+                engine
+                    .finish_routine_preflight(&id, attempt_id, *outcome)
+                    .unwrap();
+            }
+            _other => panic!("expected RoutinePreflight for run 1"),
+        }
+        let dispatch1 = engine.ledger.data.routines.get(&run1).unwrap().run.attempts[0]
+            .dispatch
+            .clone();
+        engine
+            .record_routine_thread(&dispatch1, &scope, "lead-thread-1")
+            .unwrap();
+        engine
+            .ledger
+            .change(|data| {
+                data.routines.get_mut(&run1).unwrap().run.status = RoutineStatus::Completed;
+            })
+            .unwrap();
+
+        // Trigger 2: runs async gate_command="true" again and MUST preserve "lead-thread-1"!
+        let run2 = engine
+            .routine_request(
+                RoutineRequest::Run {
+                    routine: routine_id.clone(),
+                },
+                "local-operator",
+            )
+            .runs[0]
+            .id
+            .clone();
+        engine.routine_clock.next = Instant::now();
+        engine.poll_routines(Instant::now()).unwrap();
+        match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+            Message::RoutinePreflight(id, attempt_id, outcome) => {
+                assert_eq!(id, run2);
+                engine
+                    .finish_routine_preflight(&id, attempt_id, *outcome)
+                    .unwrap();
+            }
+            _ => panic!("expected RoutinePreflight for run 2"),
+        }
+        let run2_entry = engine.ledger.data.routines.get(&run2).unwrap();
+        assert_eq!(
+            run2_entry.run.thread.as_deref(),
+            Some("lead-thread-1"),
+            "second trigger after async gate preflight must continue on lead-thread-1"
+        );
+        assert_eq!(
+            run2_entry.run.attempts[0].thread.as_deref(),
+            Some("lead-thread-1")
+        );
     }
 }

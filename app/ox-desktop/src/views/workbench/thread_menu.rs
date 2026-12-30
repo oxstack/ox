@@ -109,6 +109,9 @@ impl Workbench {
             .as_ref()
             .is_some_and(|store| store.asks().is_empty());
         if self.review.open && shown {
+            if self.dismiss_active_review_note(window, cx) {
+                return true;
+            }
             self.toggle_review(window, cx);
             return true;
         }

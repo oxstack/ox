@@ -7,8 +7,136 @@ use ox_desk_core::{
     host_protocol::{GitDiffScope, Scope},
     transcript::{item::FileChange, review::Reviews},
 };
-use std::{fmt::Write as _, sync::Arc};
+use sha2::{Digest as _, Sha256};
+use std::{collections::VecDeque, fmt::Write as _, sync::Arc};
 use uuid::Uuid;
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum ScopeIdentity {
+    Turn(String),
+    Uncommitted,
+    Branch(Option<String>),
+    Workers(Option<String>),
+}
+
+/// Exact `(host, project, route, thread, scope, file, patch_stamp)` identity for a Mobile
+/// inline review note and its staged hunk/line ranges.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct ReviewNoteKey {
+    pub host: String,
+    pub project: std::path::PathBuf,
+    pub route: ox_desk_core::runtime::Route,
+    pub thread: String,
+    pub scope: ScopeIdentity,
+    pub file: String,
+    pub patch_stamp: [u8; 32],
+}
+
+impl ReviewNoteKey {
+    pub(crate) fn same_slot_ignoring_stamp(&self, other: &Self) -> bool {
+        self.host == other.host
+            && self.project == other.project
+            && self.route == other.route
+            && self.thread == other.thread
+            && self.scope == other.scope
+            && self.file == other.file
+    }
+}
+
+pub(crate) fn compute_patch_stamp(patches: &[&FileChange]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update((patches.len() as u64).to_le_bytes());
+    for patch in patches {
+        hasher.update((patch.path.len() as u64).to_le_bytes());
+        hasher.update(patch.path.as_bytes());
+        hasher.update((patch.diff.len() as u64).to_le_bytes());
+        hasher.update(patch.diff.as_bytes());
+    }
+    hasher.finalize().into()
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct StagedRange {
+    pub page_offset: usize,
+    pub range: VisibleRange,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct SavedReviewNote {
+    pub text: String,
+    pub staged: Vec<StagedRange>,
+}
+
+const MAX_SAVED_REVIEW_NOTES: usize = 32;
+
+/// Bounded per-identity stash so switching files, turns, scopes, or returning from
+/// conversation preserves unsubmitted review notes without ever leaking across files
+/// or surviving a changed file patch stamp.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct NoteDrafts {
+    entries: VecDeque<(ReviewNoteKey, SavedReviewNote)>,
+}
+
+impl NoteDrafts {
+    pub(crate) fn save(&mut self, key: ReviewNoteKey, note: SavedReviewNote) {
+        self.entries
+            .retain(|(k, _)| !k.same_slot_ignoring_stamp(&key));
+        if note.text.trim().is_empty() && note.staged.is_empty() {
+            return;
+        }
+        if self.entries.len() >= MAX_SAVED_REVIEW_NOTES {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((key, note));
+    }
+
+    pub(crate) fn get(&self, key: &ReviewNoteKey) -> Option<&SavedReviewNote> {
+        self.entries
+            .iter()
+            .find_map(|(k, v)| (k == key).then_some(v))
+    }
+
+    #[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
+    pub(crate) fn remove(&mut self, key: &ReviewNoteKey) {
+        self.entries.retain(|(k, _)| k != key);
+    }
+
+    /// Drop any cached note for the same `(host, thread, scope, file)` whose `patch_stamp`
+    /// no longer matches `current_key.patch_stamp`.
+    pub(crate) fn prune_superseded(&mut self, current_key: &ReviewNoteKey) {
+        self.entries.retain(|(k, _)| {
+            !k.same_slot_ignoring_stamp(current_key) || k.patch_stamp == current_key.patch_stamp
+        });
+    }
+}
+
+fn page_rows_match_text(page: &Page, range: &VisibleRange) -> bool {
+    let Some(slice) = page.lines.get(range.rows.clone()) else {
+        return false;
+    };
+    let shown: String = slice
+        .iter()
+        .enumerate()
+        .map(|(idx, line)| {
+            if idx > 0 && line.starts_line {
+                format!("\n{}", line.text)
+            } else {
+                line.text.clone()
+            }
+        })
+        .collect();
+    shown == range.text
+}
+
+/// Revalidate a staged range against the live `patches` at its original `page_offset`.
+pub(crate) fn range_matches_patches(staged: &StagedRange, patches: &[&FileChange]) -> bool {
+    let page = file_change::page(
+        patches.iter().map(|fc| fc.diff.as_ref()),
+        staged.page_offset,
+        PAGE_LINES,
+    );
+    page_rows_match_text(&page, &staged.range)
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum ReviewScope {
@@ -106,7 +234,8 @@ pub(crate) struct State {
     line_selection: LineSelection,
     range_anchor: Option<usize>,
     active_range: Option<VisibleRange>,
-    staged_ranges: Vec<VisibleRange>,
+    staged_ranges: Vec<StagedRange>,
+    note_key: Option<ReviewNoteKey>,
 }
 
 impl State {
@@ -124,6 +253,7 @@ impl State {
             range_anchor: None,
             active_range: None,
             staged_ranges: Vec::new(),
+            note_key: None,
         }
     }
 
@@ -217,15 +347,80 @@ impl State {
         self.line_selection != LineSelection::Off
     }
 
-    pub(crate) fn toggle_line_selection(&mut self) {
-        if self.open.is_some() {
-            self.line_selection = if self.picking_line() {
-                LineSelection::Off
-            } else {
-                LineSelection::Picking
-            };
+    pub(crate) fn scope_identity(
+        &self,
+        resolved_base: Option<&str>,
+        selected_worker: Option<&str>,
+    ) -> Option<ScopeIdentity> {
+        match self.scope {
+            ReviewScope::Turn => self.binding.turn.clone().map(ScopeIdentity::Turn),
+            ReviewScope::Uncommitted => Some(ScopeIdentity::Uncommitted),
+            ReviewScope::Branch => Some(ScopeIdentity::Branch(
+                self.branch_base
+                    .clone()
+                    .or_else(|| resolved_base.map(str::to_owned)),
+            )),
+            ReviewScope::Workers => Some(ScopeIdentity::Workers(
+                self.worker_job
+                    .clone()
+                    .or_else(|| selected_worker.map(str::to_owned)),
+            )),
+        }
+    }
+
+    pub(crate) fn note_key_for(
+        &self,
+        host_key: &str,
+        file: &str,
+        patches: &[&FileChange],
+        resolved_base: Option<&str>,
+        selected_worker: Option<&str>,
+    ) -> Option<ReviewNoteKey> {
+        Some(ReviewNoteKey {
+            host: host_key.to_owned(),
+            project: self.binding.scope.project.clone(),
+            route: self.binding.scope.route.clone(),
+            thread: self.binding.thread.clone(),
+            scope: self.scope_identity(resolved_base, selected_worker)?,
+            file: file.to_owned(),
+            patch_stamp: compute_patch_stamp(patches),
+        })
+    }
+
+    pub(crate) fn active_note_key(&self) -> Option<&ReviewNoteKey> {
+        self.note_key.as_ref()
+    }
+
+    pub(crate) fn staged_ranges(&self) -> &[StagedRange] {
+        &self.staged_ranges
+    }
+
+    pub(crate) fn bind_note_key(&mut self, key: ReviewNoteKey) {
+        if self.note_key.as_ref() != Some(&key) {
             self.clear_ranges();
-            self.copy_feedback = None;
+            self.note_key = Some(key);
+        }
+    }
+
+    pub(crate) fn restore_saved_note(&mut self, key: ReviewNoteKey, saved: &SavedReviewNote) {
+        self.note_key = Some(key);
+        self.range_anchor = None;
+        self.active_range = None;
+        self.staged_ranges = saved.staged.clone();
+        self.line_selection = LineSelection::Picking;
+        self.copy_feedback = None;
+    }
+
+    pub(crate) fn toggle_line_selection(&mut self, key: ReviewNoteKey) {
+        if self.open.is_some() {
+            if self.picking_line() && self.note_key.as_ref() == Some(&key) {
+                self.cancel_line_selection();
+            } else {
+                self.line_selection = LineSelection::Picking;
+                self.clear_ranges();
+                self.note_key = Some(key);
+                self.copy_feedback = None;
+            }
         }
     }
 
@@ -233,6 +428,7 @@ impl State {
     pub(crate) fn cancel_line_selection(&mut self) {
         self.line_selection = LineSelection::Off;
         self.clear_ranges();
+        self.note_key = None;
         self.copy_feedback = None;
     }
 
@@ -297,11 +493,15 @@ impl State {
 
     /// Stage the currently selected range so the user can add another hunk/range to the same note.
     pub(crate) fn stage_active_range(&mut self) -> bool {
+        let Some(page_offset) = self.open.as_ref().map(|o| o.offset) else {
+            return false;
+        };
         let Some(range) = self.active_range.take() else {
             return false;
         };
-        if !self.staged_ranges.contains(&range) {
-            self.staged_ranges.push(range);
+        let staged = StagedRange { page_offset, range };
+        if !self.staged_ranges.contains(&staged) {
+            self.staged_ranges.push(staged);
         }
         self.range_anchor = None;
         self.line_selection = LineSelection::Picking;
@@ -309,34 +509,44 @@ impl State {
     }
 
     #[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
-    pub(crate) fn has_active_range(&self, page: &Page) -> bool {
-        self.active_range_on(page).is_some()
+    pub(crate) fn has_active_range(&self, expected_key: &ReviewNoteKey, page: &Page) -> bool {
+        self.note_key.as_ref() == Some(expected_key) && self.active_range_on(page).is_some()
     }
 
     pub(crate) fn active_range_on(&self, page: &Page) -> Option<VisibleRange> {
         let range = self.active_range.as_ref()?;
-        let shown: String = page
-            .lines
-            .get(range.rows.clone())?
-            .iter()
-            .enumerate()
-            .map(|(idx, line)| {
-                if idx > 0 && line.starts_line {
-                    format!("\n{}", line.text)
-                } else {
-                    line.text.clone()
-                }
-            })
-            .collect();
-        (shown == range.text).then(|| range.clone())
+        page_rows_match_text(page, range).then(|| range.clone())
     }
 
-    pub(crate) fn combined_ranges(&self, page: &Page) -> Vec<VisibleRange> {
-        let mut out = self.staged_ranges.clone();
-        if let Some(active) = self.active_range_on(page)
-            && !out.contains(&active)
+    /// Revalidate every staged range AND the active range against `expected_key` and
+    /// live `patches`. Returns `None` if the bound key/patch_stamp changed or any
+    /// staged range no longer matches `patches`.
+    pub(crate) fn validated_ranges(
+        &self,
+        expected_key: &ReviewNoteKey,
+        patches: &[&FileChange],
+        page: &Page,
+    ) -> Option<Vec<VisibleRange>> {
+        if self.note_key.as_ref() != Some(expected_key)
+            || compute_patch_stamp(patches) != expected_key.patch_stamp
         {
-            out.push(active);
+            return None;
+        }
+        let mut out = Vec::with_capacity(self.staged_ranges.len() + 1);
+        for staged in &self.staged_ranges {
+            if !range_matches_patches(staged, patches) {
+                return None;
+            }
+            out.push(staged.range.clone());
+        }
+        if let Some(active) = self.active_range_on(page) {
+            if !out.contains(&active) {
+                out.push(active);
+            }
+        } else if self.active_range.is_some() {
+            // An active range existed on this state, so failing `active_range_on(page)`
+            // means the visible page changed underneath the selection.
+            return None;
         } else if out.is_empty()
             && let Some(line) = self.selected_line(page)
         {
@@ -348,7 +558,7 @@ impl State {
                 partial: line.partial,
             });
         }
-        out
+        Some(out)
     }
 
     pub(crate) fn selected_line(&self, page: &Page) -> Option<&VisibleLine> {
@@ -379,8 +589,7 @@ impl State {
     /// Opening another file closes the previous one.
     pub(crate) fn toggle(&mut self, path: &str) {
         self.copy_feedback = None;
-        self.line_selection = LineSelection::Off;
-        self.clear_ranges();
+        self.cancel_line_selection();
         if self.open.as_ref().is_some_and(|open| open.path == path) {
             self.open = None;
         } else {
@@ -704,8 +913,12 @@ mod tests {
     #[test]
     fn changing_turns_clears_open_files_and_invalidates_previous_copy_targets() {
         let mut state = State::new(binding());
+        let fc = FileChange::new("src/a.rs", "+line\n");
+        let key = state
+            .note_key_for("host-1", "src/a.rs", &[&fc], None, None)
+            .unwrap();
         state.toggle("src/a.rs");
-        state.toggle_line_selection();
+        state.toggle_line_selection(key);
         state.record_copy(CopyKind::Page, true);
         let previous = state.copy_target("src/a.rs", 0, "pair", "key");
         state.select_turn("plan");
@@ -798,6 +1011,10 @@ mod tests {
     #[test]
     fn selection_requires_its_mode_current_page_bytes_and_open_file() {
         let mut state = State::new(binding());
+        let fc = FileChange::new("src/a.rs", "+before\n-next\n");
+        let key = state
+            .note_key_for("host-1", "src/a.rs", &[&fc], None, None)
+            .unwrap();
         let original = file_change::page(["+before\n-next\n"], 0, PAGE_LINES);
         let changed = file_change::page(["+after\n-next\n"], 0, PAGE_LINES);
         let line = original.visible_line(0).unwrap();
@@ -805,7 +1022,7 @@ mod tests {
         state.select_line(line.clone());
         assert!(state.selected_line(&original).is_none());
 
-        state.toggle_line_selection();
+        state.toggle_line_selection(key);
         state.select_line(line.clone());
         assert_eq!(state.selected_line(&original), Some(&line));
         assert!(state.selected_line(&changed).is_none());
@@ -1003,13 +1220,19 @@ mod tests {
         );
 
         let diff = "--- a/src/a.rs\n+++ b/src/a.rs\n@@ -10,2 +10,2 @@\n-old_a\n+new_a\n@@ -30,1 +30,2 @@\n+added_b1\n+added_b2\n";
+        let fc = FileChange::new("src/a.rs", diff);
+        let patches = [&fc];
+        let key = state
+            .note_key_for("host-1", "src/a.rs", &patches, Some("origin/main"), None)
+            .unwrap();
         let page = file_change::page([diff], 0, PAGE_LINES);
         state.toggle("src/a.rs");
+        state.bind_note_key(key.clone());
         assert!(state.select_hunk_on_page(&page, 2));
         assert!(state.stage_active_range());
         state.select_row_on_page(&page, 6);
         state.select_row_on_page(&page, 7);
-        let combined = state.combined_ranges(&page);
+        let combined = state.validated_ranges(&key, &patches, &page).unwrap();
         assert_eq!(combined.len(), 2);
         let formatted = format_review_note(
             "Existing draft".into(),
@@ -1025,5 +1248,138 @@ mod tests {
         assert!(formatted.contains("before line 10, after line 10"));
         assert!(formatted.contains("after lines 30-31"));
         assert!(formatted.contains("Verify error path on mobile."));
+    }
+
+    #[test]
+    fn review_notes_bind_to_exact_identity_revalidate_across_pages_and_reject_refreshed_patches() {
+        let mut state = State::new(binding());
+        state.set_scope(ReviewScope::Uncommitted);
+
+        // Build a two-page diff so hunk 1 is on page 0 and hunk 2 is on page 1 (`offset = PAGE_LINES`).
+        let mut long_diff =
+            String::from("--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,2 +1,2 @@\n-old_top\n+new_top\n");
+        for i in 0..PAGE_LINES {
+            let _ = writeln!(long_diff, " context_{i}");
+        }
+        long_diff.push_str("@@ -100,1 +100,2 @@\n+tail_one\n+tail_two\n");
+
+        let fc_v1 = FileChange::new("src/a.rs", long_diff.as_str());
+        let patches_v1 = [&fc_v1];
+        let key_a_v1 = state
+            .note_key_for(
+                "pair-1|https://host.example",
+                "src/a.rs",
+                &patches_v1,
+                None,
+                None,
+            )
+            .unwrap();
+        let page0 = file_change::page([long_diff.as_str()], 0, PAGE_LINES);
+        let page1 = file_change::page([long_diff.as_str()], PAGE_LINES, PAGE_LINES);
+
+        state.toggle("src/a.rs");
+        state.bind_note_key(key_a_v1.clone());
+        assert!(state.select_hunk_on_page(&page0, 2));
+        assert!(state.stage_active_range());
+
+        // Move to page 2 of the SAME file and select a second range.
+        state.set_offset("src/a.rs", PAGE_LINES);
+        let hunk2_row = page1
+            .lines
+            .iter()
+            .position(|l| l.kind == file_change::Kind::Hunk)
+            .unwrap();
+        assert!(state.select_hunk_on_page(&page1, hunk2_row));
+        let valid_across_pages = state
+            .validated_ranges(&key_a_v1, &patches_v1, &page1)
+            .expect("both page 0 staged hunk and page 1 active hunk must validate");
+        assert_eq!(valid_across_pages.len(), 2);
+
+        // Stash file A's note, switch to file B, verify clean isolation, then restore file A.
+        let mut drafts = NoteDrafts::default();
+        drafts.save(
+            key_a_v1.clone(),
+            SavedReviewNote {
+                text: "Check top and tail hunks".into(),
+                staged: state.staged_ranges().to_vec(),
+            },
+        );
+        state.toggle("src/b.rs");
+        assert!(!state.picking_line());
+        assert!(state.active_note_key().is_none());
+
+        let fc_b = FileChange::new("src/b.rs", "@@ -1 +1 @@\n-b1\n+b2\n");
+        let key_b = state
+            .note_key_for(
+                "pair-1|https://host.example",
+                "src/b.rs",
+                &[&fc_b],
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(drafts.get(&key_b).is_none());
+
+        // Different host or thread must also never match file A's saved note.
+        let mut key_other_host = key_a_v1.clone();
+        key_other_host.host = "pair-2|https://other.example".into();
+        assert!(drafts.get(&key_other_host).is_none());
+
+        // Reopen file A with unchanged patch_stamp: saved note restores cleanly.
+        state.toggle("src/a.rs");
+        let saved = drafts.get(&key_a_v1).unwrap().clone();
+        state.restore_saved_note(key_a_v1.clone(), &saved);
+        assert!(state.picking_line());
+        assert_eq!(
+            state
+                .validated_ranges(&key_a_v1, &patches_v1, &page0)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Now simulate a host Git diff refresh that changes hunk 1 in `src/a.rs`.
+        let updated_diff = long_diff.replacen("+new_top", "+mutated_after_refresh", 1);
+        let fc_v2 = FileChange::new("src/a.rs", updated_diff.as_str());
+        let patches_v2 = [&fc_v2];
+        let key_a_v2 = state
+            .note_key_for(
+                "pair-1|https://host.example",
+                "src/a.rs",
+                &patches_v2,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_ne!(key_a_v1.patch_stamp, key_a_v2.patch_stamp);
+        let page0_v2 = file_change::page([updated_diff.as_str()], 0, PAGE_LINES);
+
+        // Old staged ranges MUST reject both against `patches_v2` (with old key) and `key_a_v2`.
+        assert!(
+            state
+                .validated_ranges(&key_a_v1, &patches_v2, &page0_v2)
+                .is_none()
+        );
+        assert!(
+            state
+                .validated_ranges(&key_a_v2, &patches_v2, &page0_v2)
+                .is_none()
+        );
+
+        drafts.prune_superseded(&key_a_v2);
+        assert!(
+            drafts.get(&key_a_v1).is_none(),
+            "refresh with new patch_stamp must evict stale saved draft for the old stamp"
+        );
+        drafts.save(
+            key_a_v2.clone(),
+            SavedReviewNote {
+                text: "Fresh v2 note".into(),
+                staged: Vec::new(),
+            },
+        );
+        assert!(drafts.get(&key_a_v2).is_some());
+        drafts.remove(&key_a_v2);
+        assert!(drafts.get(&key_a_v2).is_none());
     }
 }

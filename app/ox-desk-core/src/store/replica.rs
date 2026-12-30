@@ -79,6 +79,7 @@ pub struct Remote {
     pub(super) restore: Option<(usize, Option<usize>)>,
     resume: resume::Resume,
     pub(super) git_diff_scopes: bool,
+    pub(super) session_git_diff_scopes: HashMap<String, bool>,
     pub(super) git_diff: Option<GitDiffState>,
 }
 
@@ -246,13 +247,34 @@ impl Store {
             results: HashMap::new(),
             resume: Default::default(),
             git_diff_scopes: false,
+            session_git_diff_scopes: HashMap::new(),
             git_diff: None,
         };
         Self::with_link(profile, Link::Host(Box::new(remote)))
     }
-    /// Whether the connected OX session host advertised `git_diff_scopes`.
+    /// Whether the owning OX session host generation for the selected session
+    /// (or draft when no session is selected) supports `git_diff_scopes`.
     pub fn supports_git_diff_scopes(&self) -> bool {
-        self.remote().is_some_and(|r| r.git_diff_scopes)
+        self.supports_git_diff_scopes_for(self.selected())
+    }
+    /// Whether the owning OX session host generation for `thread` (`None` for the
+    /// draft composer) advertised `git_diff_scopes`.
+    pub fn supports_git_diff_scopes_for(&self, thread: Option<&str>) -> bool {
+        let Some(remote) = self.remote() else {
+            return false;
+        };
+        match thread {
+            Some(id) => remote
+                .session_git_diff_scopes
+                .get(id)
+                .copied()
+                .unwrap_or(remote.git_diff_scopes),
+            None => remote
+                .detail
+                .get("git_diff_scopes")
+                .and_then(Value::as_bool)
+                .unwrap_or(remote.git_diff_scopes),
+        }
     }
     pub fn set_git_diff_scopes(&mut self, supported: bool) {
         if let Link::Host(remote) = &mut self.link {
@@ -278,7 +300,7 @@ impl Store {
         thread: Option<String>,
         request: crate::host_protocol::GitDiffScope,
     ) -> io::Result<String> {
-        if !self.supports_git_diff_scopes() {
+        if !self.supports_git_diff_scopes_for(thread.as_deref()) {
             return Err(io::Error::other(
                 "This host does not advertise Git diff scopes yet.",
             ));
@@ -1663,6 +1685,7 @@ impl Store {
                 r.access.clear();
                 r.resume_access.clear();
                 r.access_choices.clear();
+                r.session_git_diff_scopes.clear();
                 for session in sessions {
                     self.apply_session(session);
                 }
@@ -2018,6 +2041,14 @@ impl Store {
             }
             None => {
                 r.origins.remove(&id);
+            }
+        }
+        match data.get("git_diff_scopes").and_then(Value::as_bool) {
+            Some(supported) => {
+                r.session_git_diff_scopes.insert(id, supported);
+            }
+            None => {
+                r.session_git_diff_scopes.remove(&id);
             }
         }
     }

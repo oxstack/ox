@@ -184,6 +184,7 @@ impl Relay {
             home,
             project_directory(args, client)?,
             session_hint(args, client),
+            verified_launch_level(args, client),
             Some(client),
             tools,
         )?);
@@ -316,6 +317,139 @@ fn project_directory(args: &[OsString], client: ClientKind) -> Result<PathBuf, R
     }
 }
 
+/// Extract the explicitly verified effective launch permission level (`"read"`,
+/// `"write"`, `"classifier"`, or `"yolo"`) from terminal CLI flags, or `None`
+/// when launch flags leave the effective permission mode unverified.
+pub(crate) fn verified_launch_level(args: &[OsString], client: ClientKind) -> Option<&'static str> {
+    let raw: Vec<&str> = args
+        .iter()
+        .take_while(|arg| *arg != "--")
+        .filter_map(|a| a.to_str())
+        .collect();
+    match client {
+        ClientKind::Claude => {
+            let mut mode: Option<&str> = None;
+            let mut skip_permissions = false;
+            let mut idx = 0;
+            while idx < raw.len() {
+                match raw[idx] {
+                    "--dangerously-skip-permissions" => {
+                        skip_permissions = true;
+                        idx += 1;
+                    }
+                    "--permission-mode" => {
+                        mode = raw.get(idx + 1).copied();
+                        idx += 2;
+                    }
+                    arg if arg.starts_with("--permission-mode=") => {
+                        mode = arg.strip_prefix("--permission-mode=");
+                        idx += 1;
+                    }
+                    _ => idx += 1,
+                }
+            }
+            if skip_permissions {
+                return Some("yolo");
+            }
+            match mode {
+                Some("plan" | "default" | "dontAsk") => Some("read"),
+                Some("acceptEdits") => Some("write"),
+                Some("auto") => Some("classifier"),
+                Some("bypassPermissions") => Some("yolo"),
+                _ => None,
+            }
+        }
+        ClientKind::Codex => {
+            let mut bypass = false;
+            let mut idx = 0;
+            let parse_config_kv =
+                |kv: &str, sandbox: &mut Option<String>, approval: &mut Option<String>| {
+                    let Some((k, v)) = kv.split_once('=') else {
+                        return;
+                    };
+                    let key = k.trim();
+                    let val = v.trim().trim_matches('"').trim_matches('\'');
+                    match key {
+                        "sandbox_mode" => *sandbox = Some(val.to_owned()),
+                        "approval_policy" => *approval = Some(val.to_owned()),
+                        _ => {}
+                    }
+                };
+            let mut sandbox_owned: Option<String> = None;
+            let mut approval_owned: Option<String> = None;
+            while idx < raw.len() {
+                match raw[idx] {
+                    "--dangerously-bypass-approvals-and-sandbox" | "--yolo" => {
+                        bypass = true;
+                        idx += 1;
+                    }
+                    "--full-auto" => {
+                        sandbox_owned = Some("workspace-write".into());
+                        idx += 1;
+                    }
+                    "-s" | "--sandbox" => {
+                        sandbox_owned = raw.get(idx + 1).map(|s| (*s).to_owned());
+                        idx += 2;
+                    }
+                    arg if arg.starts_with("--sandbox=") => {
+                        sandbox_owned = arg.strip_prefix("--sandbox=").map(str::to_owned);
+                        idx += 1;
+                    }
+                    "-a" | "--ask-for-approval" => {
+                        approval_owned = raw.get(idx + 1).map(|s| (*s).to_owned());
+                        idx += 2;
+                    }
+                    arg if arg.starts_with("--ask-for-approval=") => {
+                        approval_owned = arg.strip_prefix("--ask-for-approval=").map(str::to_owned);
+                        idx += 1;
+                    }
+                    "-c" | "--config" => {
+                        if let Some(kv) = raw.get(idx + 1).copied() {
+                            parse_config_kv(kv, &mut sandbox_owned, &mut approval_owned);
+                        }
+                        idx += 2;
+                    }
+                    arg if arg.starts_with("--config=") => {
+                        if let Some(kv) = arg.strip_prefix("--config=") {
+                            parse_config_kv(kv, &mut sandbox_owned, &mut approval_owned);
+                        }
+                        idx += 1;
+                    }
+                    "-p" | "--profile" => {
+                        // A user-defined profile can override settings until a later flag explicitly sets them.
+                        sandbox_owned = None;
+                        approval_owned = None;
+                        bypass = false;
+                        idx += 2;
+                    }
+                    arg if arg.starts_with("--profile=") => {
+                        sandbox_owned = None;
+                        approval_owned = None;
+                        bypass = false;
+                        idx += 1;
+                    }
+                    _ => idx += 1,
+                }
+            }
+            if bypass {
+                return Some("yolo");
+            }
+            match sandbox_owned.as_deref() {
+                Some("read-only") => Some("read"),
+                Some("workspace-write") => Some("write"),
+                Some("danger-full-access") => {
+                    if approval_owned.as_deref() == Some("never") {
+                        Some("yolo")
+                    } else {
+                        Some("write")
+                    }
+                }
+                _ => None,
+            }
+        }
+    }
+}
+
 struct Service {
     app: OnceCell<App>,
     secrets: OnceCell<Arc<Vec<String>>>,
@@ -325,6 +459,7 @@ struct Service {
     home: PathBuf,
     cwd: PathBuf,
     session: Option<String>,
+    verified_level: Option<&'static str>,
     /// The native session first seen in a stock client's MCP request.
     observed: Mutex<Option<String>>,
     /// A host-owned worker was launched before this launch knew its session.
@@ -423,6 +558,7 @@ pub(crate) async fn antigravity_stdio(home: &Path) -> Result<u8, RelayError> {
         std::env::current_dir()?.canonicalize()?,
         None,
         None,
+        None,
         Tools::All,
     )?);
     serve_stdio(service, tokio::io::stdin(), tokio::io::stdout()).await
@@ -489,6 +625,7 @@ impl Service {
         home: &Path,
         cwd: PathBuf,
         session: Option<String>,
+        verified_level: Option<&'static str>,
         client: Option<ClientKind>,
         tools: Tools,
     ) -> Result<Self, RelayError> {
@@ -501,6 +638,7 @@ impl Service {
             home: home.to_owned(),
             cwd,
             session,
+            verified_level,
             observed: Mutex::new(None),
             unbound: std::sync::atomic::AtomicBool::new(false),
             host_policy: CodeoxConfig::load(&CodeoxConfig::path(home))
@@ -1335,7 +1473,7 @@ impl Service {
             None => None,
         }
         .or_else(|| self.observed.lock().unwrap().clone());
-        json!({
+        let mut out = json!({
             "project": self.cwd,
             "runtime": match self.client {
                 Some(ClientKind::Codex) => "codex",
@@ -1344,7 +1482,11 @@ impl Service {
             },
             "session": session,
             "launch": self.launch,
-        })
+        });
+        if let Some(level) = self.verified_level {
+            out["verified_level"] = json!(level);
+        }
+        out
     }
 
     /// Record this launch's native session the first time a request shows it,
@@ -2194,6 +2336,7 @@ mod tests {
             host_policy: Default::default(),
             launch: "launch".to_owned(),
             client: Some(ClientKind::Codex),
+            verified_level: None,
             slots: Semaphore::new(1),
             jobs: Mutex::new(jobs::Jobs::default()),
             tools: Tools::All,
@@ -2470,6 +2613,7 @@ mod tests {
             host_policy: Default::default(),
             launch: "launch".to_owned(),
             client: Some(ClientKind::Codex),
+            verified_level: None,
             slots: Semaphore::new(1),
             jobs: Mutex::new(jobs::Jobs::default()),
             tools: Tools::All,
@@ -2604,6 +2748,7 @@ mod tests {
             host_policy: Default::default(),
             launch: "launch".to_owned(),
             client: Some(ClientKind::Codex),
+            verified_level: None,
             slots: Semaphore::new(delegate_concurrency_from(None)),
             jobs: Mutex::new(jobs::Jobs::default()),
             tools: Tools::Hosted,
@@ -2765,6 +2910,7 @@ mod tests {
             host_policy: crate::provider::WorkersHost::Never,
             launch: "launch".to_owned(),
             client: Some(ClientKind::Codex),
+            verified_level: None,
             slots: Semaphore::new(1),
             jobs: Mutex::new(jobs::Jobs::default()),
             tools: Tools::All,
@@ -2853,6 +2999,7 @@ mod tests {
             home.path(),
             home.path().to_path_buf(),
             None,
+            None,
             Some(ClientKind::Codex),
             Tools::All,
         )
@@ -2905,6 +3052,7 @@ mod tests {
                 "http://127.0.0.1:1".into(),
                 home.path(),
                 home.path().to_path_buf(),
+                None,
                 None,
                 None,
                 Tools::All,
@@ -2977,5 +3125,66 @@ mod tests {
                 None => unsafe { std::env::remove_var(self.key) },
             }
         }
+    }
+
+    #[test]
+    fn verified_launch_level_extracts_codex_and_claude_effective_permissions() {
+        let os = |items: &[&str]| items.iter().map(OsString::from).collect::<Vec<_>>();
+
+        // Unverified when no explicit permission or sandbox flags are passed.
+        assert_eq!(
+            verified_launch_level(&os(&["--chatgpt", "--no-alt-screen"]), ClientKind::Codex),
+            None
+        );
+        assert_eq!(
+            verified_launch_level(&os(&["--resume", "abc"]), ClientKind::Claude),
+            None
+        );
+
+        // Read-only terminal launches resolve to Some("read").
+        assert_eq!(
+            verified_launch_level(&os(&["--sandbox", "read-only"]), ClientKind::Codex),
+            Some("read")
+        );
+        assert_eq!(
+            verified_launch_level(
+                &os(&["-c", "sandbox_mode=\"read-only\""]),
+                ClientKind::Codex
+            ),
+            Some("read")
+        );
+        assert_eq!(
+            verified_launch_level(&os(&["--permission-mode", "plan"]), ClientKind::Claude),
+            Some("read")
+        );
+        assert_eq!(
+            verified_launch_level(&os(&["--permission-mode=default"]), ClientKind::Claude),
+            Some("read")
+        );
+
+        // Verified write / auto / yolo flags resolve accurately and profiles clear unverified prior flags.
+        assert_eq!(
+            verified_launch_level(&os(&["--full-auto"]), ClientKind::Codex),
+            Some("write")
+        );
+        assert_eq!(
+            verified_launch_level(
+                &os(&["--sandbox", "workspace-write", "--profile", "custom"]),
+                ClientKind::Codex
+            ),
+            None
+        );
+        assert_eq!(
+            verified_launch_level(&os(&["--permission-mode=acceptEdits"]), ClientKind::Claude),
+            Some("write")
+        );
+        assert_eq!(
+            verified_launch_level(&os(&["--permission-mode", "auto"]), ClientKind::Claude),
+            Some("classifier")
+        );
+        assert_eq!(
+            verified_launch_level(&os(&["--dangerously-skip-permissions"]), ClientKind::Claude),
+            Some("yolo")
+        );
     }
 }

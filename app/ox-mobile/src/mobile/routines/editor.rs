@@ -354,11 +354,18 @@ impl Draft {
             route.model = optional(self.backup_model.text(cx));
             route
         });
+        let folder = optional(self.folder.text(cx)).map(PathBuf::from);
+        if folder.is_none() && self.checkout == RoutineCheckout::Worktree {
+            return Err(
+                "Choose a Git repository working folder for isolated worktrees, or switch Checkout isolation to Working folder."
+                    .into(),
+            );
+        }
         Ok(RoutineDefinition {
             title,
             instructions,
             project: self.project.clone(),
-            folder: optional(self.folder.text(cx)).map(PathBuf::from),
+            folder,
             checkout: self.checkout,
             gate_command: optional(self.gate_command.text(cx)),
             schedule: self.schedule(cx)?,
@@ -439,6 +446,7 @@ impl Mobile {
                 folder,
                 checkout: RoutineCheckout::Folder,
                 gate_command: None,
+                gate_authorized_by: None,
                 schedule: None,
                 event: None,
                 primary: default_route(route),
@@ -869,6 +877,7 @@ impl Mobile {
                 cx.listener(|app, _, window, cx| {
                     if let Some(draft) = app.routines.draft.as_mut() {
                         draft.project = None;
+                        draft.checkout = RoutineCheckout::Folder;
                         draft.folder.set(String::new(), window, cx);
                         cx.notify();
                     }
@@ -919,6 +928,16 @@ impl Mobile {
                 },
             )));
         }
+        let has_working_folder = optional(draft.folder.text(cx)).is_some();
+        let checkout_note = if !has_working_folder && draft.checkout == RoutineCheckout::Worktree {
+            "Isolated worktrees require a Git repository working folder — the host scratch folder is not a Git repository."
+        } else if !has_working_folder {
+            "Uses the non-Git host scratch folder. Enter a Git repository working folder above to enable per-run worktrees."
+        } else if draft.checkout == RoutineCheckout::Worktree {
+            "Provisions a fresh Git worktree under .worktrees/ for each run."
+        } else {
+            "Runs directly in the selected working folder."
+        };
         card.child(draft.folder.view(cx))
             .child(note(
                 if draft.project.is_some() {
@@ -950,6 +969,7 @@ impl Mobile {
                             "Worktree per run",
                             draft.checkout == RoutineCheckout::Worktree,
                         )
+                        .disabled(!has_working_folder)
                         .on_click(cx.listener(|app, _, _, cx| {
                             if let Some(draft) = app.routines.draft.as_mut() {
                                 draft.checkout = RoutineCheckout::Worktree;
@@ -959,14 +979,7 @@ impl Mobile {
                         })),
                     ),
             )
-            .child(note(
-                if draft.checkout == RoutineCheckout::Worktree {
-                    "Provisions a fresh Git worktree under .worktrees/ for each run."
-                } else {
-                    "Runs directly in the selected working folder."
-                },
-                palette,
-            ))
+            .child(note(checkout_note, palette))
             .child(label("Gate command · optional"))
             .child(draft.gate_command.view(cx))
             .child(note(

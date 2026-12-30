@@ -294,11 +294,24 @@ impl Mobile {
         if !matches!(outcome, Outcome::Detail) {
             self.routines.notice = None;
         }
+        let supports_gates = self.directory.routine_gates;
         let task = cx.background_spawn(async move {
+            if !supports_gates && request.uses_gates_or_worktree() {
+                return Err(io::Error::other(
+                    "Update OX on this host to use routine gate commands or per-run worktrees.",
+                ));
+            }
+            let payload = if supports_gates {
+                json!({
+                    "action": "routine",
+                    "request": request,
+                    "capabilities": [ox_desk_core::routines::ROUTINE_GATES_CAPABILITY],
+                })
+            } else {
+                json!({"action": "routine", "request": request})
+            };
             client::runtime()?.block_on(async {
-                let reply = client
-                    .settings(json!({"action": "routine", "request": request}))
-                    .await?;
+                let reply = client.settings(payload).await?;
                 serde_json::from_value::<RoutineResponse>(reply).map_err(io::Error::other)
             })
         });

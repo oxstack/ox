@@ -61,6 +61,8 @@ impl Routines {
             checkpoint: None,
             recovery_checkpoint: None,
             last_action: None,
+            preflight_phase: None,
+            preflight_attempt: None,
         });
         Some(id)
     }
@@ -73,11 +75,16 @@ impl Routines {
         now: i64,
     ) -> Result<String, String> {
         let old = self.definitions.get(&definition.id);
-        definition.gate_command = definition
-            .gate_command
-            .take()
-            .map(|cmd| cmd.trim().to_owned())
-            .filter(|cmd| !cmd.is_empty());
+        definition.gate_command = normalize_gate(definition.gate_command.as_deref());
+        definition.gate_authorized_by = if definition.gate_command.is_none() {
+            None
+        } else if requires_gate_command_authority(&definition, old)
+            || old.and_then(|o| o.gate_authorized_by.as_ref()).is_none()
+        {
+            Some(caller.to_owned())
+        } else {
+            old.and_then(|o| o.gate_authorized_by.clone())
+        };
         if definition.id.is_empty() && definition.revision == 0 {
             definition.id = uuid::Uuid::new_v4().to_string();
         } else if old.is_none_or(|old| old.revision != definition.revision) {
@@ -212,6 +219,60 @@ impl Routines {
     }
 }
 
+pub(crate) fn normalize_gate(cmd: Option<&str>) -> Option<String> {
+    cmd.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+/// Preserve omitted `gate_command` (with its recorded `gate_authorized_by`) and
+/// `checkout` when an older editor submits a revision update without advertising
+/// [`ROUTINE_GATES_CAPABILITY`].
+pub(crate) fn preserve_legacy_omissions(
+    definition: &mut RoutineDefinition,
+    old: Option<&RoutineDefinition>,
+    client_supports_gates: bool,
+) {
+    if client_supports_gates {
+        return;
+    }
+    let Some(old) = old else {
+        return;
+    };
+    if normalize_gate(definition.gate_command.as_deref()).is_none() {
+        definition.gate_command.clone_from(&old.gate_command);
+        definition
+            .gate_authorized_by
+            .clone_from(&old.gate_authorized_by);
+    }
+    if definition.checkout == RoutineCheckout::Folder {
+        definition.checkout = old.checkout;
+    }
+}
+
+/// Whether saving `definition` authors, modifies, removes, or alters the execution
+/// context (working directory, checkout mode, triggers, or enabling) of an
+/// executable `gate_command` and therefore requires command/terminal authority.
+pub(crate) fn requires_gate_command_authority(
+    definition: &RoutineDefinition,
+    old: Option<&RoutineDefinition>,
+) -> bool {
+    let new_gate = normalize_gate(definition.gate_command.as_deref());
+    let old_gate = old.and_then(|o| normalize_gate(o.gate_command.as_deref()));
+    if new_gate != old_gate {
+        return true;
+    }
+    let Some(old) = old.filter(|_| new_gate.is_some()) else {
+        return false;
+    };
+    definition.folder != old.folder
+        || definition.checkout != old.checkout
+        || (!old.enabled && definition.enabled)
+        || (old.archived && !definition.archived)
+        || definition.schedule != old.schedule
+        || definition.event != old.event
+}
+
 pub(crate) fn validate(definition: &RoutineDefinition) -> Result<(), String> {
     if definition.title.trim().is_empty() || definition.instructions.trim().is_empty() {
         return Err("Give the routine a title and tell the agent what to do.".into());
@@ -252,6 +313,13 @@ pub(crate) fn validate(definition: &RoutineDefinition) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PreflightPhase {
+    WorktreeProvisioning,
+    GateStarted,
+}
+
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Execution {
     pub run: RoutineRun,
@@ -265,6 +333,10 @@ pub(crate) struct Execution {
     pub recovery_checkpoint: Option<Checkpoint>,
     #[serde(default)]
     pub last_action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preflight_phase: Option<PreflightPhase>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preflight_attempt: Option<String>,
 }
 
 impl Execution {
@@ -319,6 +391,7 @@ mod tests {
             folder: None,
             checkout: RoutineCheckout::Folder,
             gate_command: None,
+            gate_authorized_by: None,
             schedule: None,
             event: None,
             instructions: format!("Perform the {title} task."),

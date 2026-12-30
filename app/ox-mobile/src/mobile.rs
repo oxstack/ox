@@ -708,6 +708,8 @@ pub(crate) struct Mobile {
     /// scope, thread and turn it was opened for.
     turn_review: Option<turn_review::State>,
     review_note_field: Option<projects_view::Field>,
+    review_note_field_key: Option<turn_review::ReviewNoteKey>,
+    review_note_drafts: turn_review::NoteDrafts,
     host_terminal: Option<Entity<Terminal>>,
     inline_terminals: HashMap<interactive_terminal::InlineTerminalKey, Entity<Terminal>>,
     visible_inline_terminal: Option<interactive_terminal::InlineTerminalKey>,
@@ -1298,6 +1300,8 @@ impl Mobile {
             tool_page: None,
             turn_review: None,
             review_note_field: None,
+            review_note_field_key: None,
+            review_note_drafts: turn_review::NoteDrafts::default(),
             host_terminal: None,
             inline_terminals: HashMap::new(),
             visible_inline_terminal: None,
@@ -3557,6 +3561,8 @@ impl Mobile {
         self.session = None;
         self.scope = None;
         self.host_terminal = None;
+        self.stash_active_review_note(cx);
+        self.clear_review_note_field(window, cx);
         self.turn_review = None;
         self.usage_open = None;
         self.session_details_open = None;
@@ -4521,6 +4527,8 @@ impl Mobile {
                     app.question_fields = None;
                     app.question_asked = None;
                     app.question_subscriptions.clear();
+                    app.stash_active_review_note(cx);
+                    app.review_note_field_key = None;
                     app.turn_review = None;
                     // The memory screen read the previous scope's project.
                     app.project_memory.reset();
@@ -5589,6 +5597,8 @@ impl Mobile {
         self.interrupt_tap();
         if self.action(action, window, cx) {
             self.creating = false;
+            self.stash_active_review_note(cx);
+            self.clear_review_note_field(window, cx);
             self.turn_review = None;
             self.navigate(Screen::Conversation, window, cx);
             self.refresh_conversation(window, cx);
@@ -8876,6 +8886,11 @@ impl Mobile {
             conversation_tools: conversation && self.conversation_tools_open,
             home_actions: self.screen == Screen::Projects && self.overview.more_open,
             project_settings: self.screen == Screen::Project && self.projects_ui.show_settings,
+            review_note: self.screen == Screen::TurnReview
+                && self
+                    .turn_review
+                    .as_ref()
+                    .is_some_and(|st| st.picking_line()),
             form: match self.screen {
                 Screen::Providers => self
                     .providers
@@ -8918,6 +8933,10 @@ impl Mobile {
             // Back steps out of Project Settings first, the way its Done
             // button does, so one Back never skips the project.
             Step::ProjectSettings => self.projects_ui.show_settings = false,
+            Step::ReviewNote => {
+                self.discard_active_review_note(window, cx);
+                window.blur(cx);
+            }
             Step::Form => {
                 if self.screen == Screen::ProjectMemory {
                     self.project_memory.close_form();
@@ -8936,6 +8955,10 @@ impl Mobile {
                     return false;
                 };
                 self.interrupt_tap();
+                if self.screen == Screen::TurnReview {
+                    self.stash_active_review_note(cx);
+                    self.clear_review_note_field(window, cx);
+                }
                 match self.screen {
                     Screen::Routines => self.routines_back(window, cx),
                     Screen::Pair => self.leave_pair(window, cx),
@@ -15599,6 +15622,8 @@ impl Mobile {
         {
             arcade::haptics::trigger(arcade::haptics::Haptic::Light);
             self.conversation_tools_open = false;
+            self.stash_active_review_note(cx);
+            self.clear_review_note_field(window, cx);
             self.turn_review = Some(turn_review::State::new(binding.clone()));
             self.navigate(Screen::TurnReview, window, cx);
         }
@@ -16457,6 +16482,7 @@ impl Mobile {
         id: SharedString,
         page: file_change::Page,
         state: &turn_review::State,
+        note_key: Option<&turn_review::ReviewNoteKey>,
         target: Option<&turn_review::CopyTarget>,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
@@ -16467,15 +16493,19 @@ impl Mobile {
         } else {
             syntax::highlight_diff_lines(path, &raw_lines, palette, cx)
         };
-        let Some(target) = target else {
+        let (Some(target), Some(expected_key)) = (target, note_key) else {
             return Self::patch_block_for_path(path, id, page, cx);
         };
-        let picking = state.picking_line();
+        let picking = state.picking_line() && state.active_note_key() == Some(expected_key);
         let page = std::sync::Arc::new(page);
-        let selected_range = state
-            .active_range_on(&page)
-            .map(|r| r.rows)
-            .or_else(|| state.selected_line(&page).map(|line| line.rows.clone()));
+        let selected_range = picking
+            .then(|| {
+                state
+                    .active_range_on(&page)
+                    .map(|r| r.rows)
+                    .or_else(|| state.selected_line(&page).map(|line| line.rows.clone()))
+            })
+            .flatten();
         let rows: Vec<_> =
             page.lines
                 .iter()
@@ -16485,6 +16515,7 @@ impl Mobile {
                 .map(|(index, (line, spans))| {
                     if line.kind == file_change::Kind::Hunk && page.hunk_range(index).is_some() {
                         let hunk_target = target.clone();
+                        let hunk_key = expected_key.clone();
                         let shown = page.clone();
                         return div()
                             .flex()
@@ -16498,13 +16529,16 @@ impl Mobile {
                             .child(button(("mobile-hunk-note", index), "+ Note").on_click(
                                 cx.listener(move |app, _, window, cx| {
                                     arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                                    app.ensure_review_note_field(window, cx);
-                                    if app.current_review_page(&hunk_target).as_ref()
-                                        == Some(shown.as_ref())
-                                        && let Some(st) = app.turn_review.as_mut()
+                                    if app.current_review_note_key(&hunk_target).as_ref()
+                                        == Some(&hunk_key)
+                                        && app.current_review_page(&hunk_target).as_ref()
+                                            == Some(shown.as_ref())
                                     {
-                                        let _ = st.select_hunk_on_page(&shown, index);
-                                        cx.notify();
+                                        app.bind_review_note_key(&hunk_key, window, cx);
+                                        if let Some(st) = app.turn_review.as_mut() {
+                                            let _ = st.select_hunk_on_page(&shown, index);
+                                            cx.notify();
+                                        }
                                     }
                                 }),
                             ))
@@ -16522,6 +16556,7 @@ impl Mobile {
                         gpui::transparent_black()
                     };
                     let target = target.clone();
+                    let row_key = expected_key.clone();
                     let shown = page.clone();
                     Self::patch_text_row_styled(line, spans, cx)
                         .id(("select-patch-line", index))
@@ -16532,19 +16567,28 @@ impl Mobile {
                         .border_l_2()
                         .border_color(marker)
                         .on_click(cx.listener(move |app, _, window, cx| {
-                            app.ensure_review_note_field(window, cx);
-                            let current = app.current_review_page(&target);
-                            if current.as_ref() == Some(shown.as_ref())
-                                && let Some(state) = app.turn_review.as_mut()
+                            if app.current_review_note_key(&target).as_ref() == Some(&row_key)
+                                && app.current_review_page(&target).as_ref() == Some(shown.as_ref())
                             {
-                                state.select_row_on_page(&shown, index);
-                                cx.notify();
+                                app.bind_review_note_key(&row_key, window, cx);
+                                if let Some(state) = app.turn_review.as_mut() {
+                                    state.select_row_on_page(&shown, index);
+                                    cx.notify();
+                                }
                             }
                         }))
                         .into_any_element()
                 })
                 .collect();
         Self::patch_rows_block(id, rows, cx)
+    }
+
+    fn review_host_identity(&self) -> String {
+        format!(
+            "{}|{}",
+            self.pairing.as_deref().unwrap_or_default(),
+            self.origin
+        )
     }
 
     fn ensure_review_note_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -16559,44 +16603,223 @@ impl Mobile {
     }
 
     fn clear_review_note_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.review_note_field_key = None;
         if let Some(field) = &self.review_note_field {
             field.set(String::new(), window, cx);
         }
     }
 
-    fn add_mobile_review_note(
+    fn stash_active_review_note(&mut self, cx: &App) {
+        let Some(active_key) = self
+            .turn_review
+            .as_ref()
+            .and_then(|st| st.active_note_key())
+            .cloned()
+        else {
+            return;
+        };
+        let text = if self.review_note_field_key.as_ref() == Some(&active_key) {
+            self.review_note_field
+                .as_ref()
+                .map(|f| f.text(cx))
+                .unwrap_or_default()
+        } else {
+            self.review_note_drafts
+                .get(&active_key)
+                .map(|s| s.text.clone())
+                .unwrap_or_default()
+        };
+        let staged = self
+            .turn_review
+            .as_ref()
+            .map(|st| st.staged_ranges().to_vec())
+            .unwrap_or_default();
+        self.review_note_drafts
+            .save(active_key, turn_review::SavedReviewNote { text, staged });
+    }
+
+    fn bind_review_note_key(
         &mut self,
-        path: &str,
-        scope_tag: Option<&str>,
-        ranges: &[file_change::VisibleRange],
+        key: &turn_review::ReviewNoteKey,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.review_note_drafts.prune_superseded(key);
+        if self
+            .turn_review
+            .as_ref()
+            .and_then(|st| st.active_note_key())
+            != Some(key)
+        {
+            self.stash_active_review_note(cx);
+        }
+        self.ensure_review_note_field(window, cx);
+        let saved = self.review_note_drafts.get(key).cloned();
+        if self.review_note_field_key.as_ref() != Some(key) {
+            let initial_text = saved.as_ref().map(|s| s.text.clone()).unwrap_or_default();
+            if let Some(field) = &self.review_note_field {
+                field.set(initial_text, window, cx);
+            }
+            self.review_note_field_key = Some(key.clone());
+        }
+        if let Some(st) = self.turn_review.as_mut()
+            && st.active_note_key() != Some(key)
+        {
+            if let Some(saved) = &saved {
+                st.restore_saved_note(key.clone(), saved);
+            } else {
+                st.bind_note_key(key.clone());
+            }
+        }
+    }
+
+    fn restore_open_file_review_note(
+        &mut self,
+        path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target) = self
+            .turn_review
+            .as_ref()
+            .filter(|st| st.shown(path) == Some(0))
+            .zip(self.pairing.as_deref())
+            .zip(self.client.as_ref())
+            .map(|((st, pairing), client)| {
+                st.copy_target(path, 0, pairing, client.local_pairing_id())
+            })
+        else {
+            return;
+        };
+        let Some(key) = self.current_review_note_key(&target) else {
+            return;
+        };
+        self.review_note_drafts.prune_superseded(&key);
+        let Some(saved) = self.review_note_drafts.get(&key).cloned() else {
+            return;
+        };
+        self.ensure_review_note_field(window, cx);
+        if let Some(field) = &self.review_note_field {
+            field.set(saved.text.clone(), window, cx);
+        }
+        self.review_note_field_key = Some(key.clone());
+        if let Some(st) = self.turn_review.as_mut() {
+            st.restore_saved_note(key, &saved);
+        }
+    }
+
+    fn discard_active_review_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(key) = self
+            .turn_review
+            .as_ref()
+            .and_then(|st| st.active_note_key())
+            .cloned()
+        {
+            self.review_note_drafts.remove(&key);
+        }
+        if let Some(key) = self.review_note_field_key.take() {
+            self.review_note_drafts.remove(&key);
+        }
+        if let Some(st) = self.turn_review.as_mut() {
+            st.cancel_line_selection();
+        }
+        self.clear_review_note_field(window, cx);
+    }
+
+    fn current_review_note_key(
+        &self,
+        target: &turn_review::CopyTarget,
+    ) -> Option<turn_review::ReviewNoteKey> {
+        let state = self.turn_review.as_ref()?;
+        let patches = self.current_review_patches(target)?;
+        let (resolved_base, selected_worker) = if state.scope == turn_review::ReviewScope::Turn {
+            (None, None)
+        } else {
+            let expected = state.git_diff_request()?;
+            let view = self
+                .store()?
+                .git_diff_state()
+                .filter(|st| st.thread.as_deref() == self.owner() && st.request == expected)
+                .and_then(|st| st.view.as_ref())?;
+            (
+                view.resolved_base.as_deref(),
+                view.selected_worker.as_deref(),
+            )
+        };
+        let host_id = self.review_host_identity();
+        state.note_key_for(
+            &host_id,
+            target.path_str(),
+            &patches,
+            resolved_base,
+            selected_worker,
+        )
+    }
+
+    fn add_mobile_review_note(
+        &mut self,
+        target: &turn_review::CopyTarget,
+        expected_key: &turn_review::ReviewNoteKey,
+        path: &str,
+        scope_tag: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !target
+            .binding
+            .is_current(self.scope.as_ref(), self.owner(), &self.origin)
+            || self.owner() != Some(expected_key.thread.as_str())
+        {
+            return;
+        }
+        let Some(current_key) = self.current_review_note_key(target) else {
+            return;
+        };
+        if &current_key != expected_key {
+            self.review_note_drafts.prune_superseded(&current_key);
+            cx.notify();
+            return;
+        }
+        let Some(ranges) = ({
+            let Some(patches) = self.current_review_patches(target) else {
+                return;
+            };
+            let mut text_patches = patches.clone();
+            text_patches.retain(|patch| file_change::has_text(patch.diff.as_ref()));
+            let page = patch_page(&text_patches, target.offset);
+            self.turn_review
+                .as_ref()
+                .and_then(|st| st.validated_ranges(expected_key, &patches, &page))
+        }) else {
+            cx.notify();
+            return;
+        };
         if ranges.is_empty() {
             return;
         }
-        let Some(owner) = self.owner().map(str::to_owned) else {
-            return;
+        let note_text = if self.review_note_field_key.as_ref() == Some(expected_key) {
+            self.review_note_field
+                .as_ref()
+                .map(|f| f.text(cx))
+                .unwrap_or_default()
+        } else {
+            self.review_note_drafts
+                .get(expected_key)
+                .map(|s| s.text.clone())
+                .unwrap_or_default()
         };
-        let note_text = self
-            .review_note_field
-            .as_ref()
-            .map(|f| f.text(cx))
-            .unwrap_or_default();
+        let owner = expected_key.thread.clone();
         let current_draft = self
             .store()
             .map_or(String::new(), |s| s.draft(Some(&owner)).to_owned());
         let next_draft =
-            turn_review::format_review_note(current_draft, path, scope_tag, ranges, &note_text);
+            turn_review::format_review_note(current_draft, path, scope_tag, &ranges, &note_text);
         if let Some(store) = self.store_mut() {
             store.edit(Some(&owner), next_draft);
         }
         #[cfg(target_os = "android")]
         self.sync_android_draft(window, cx);
-        if let Some(state) = self.turn_review.as_mut() {
-            state.cancel_line_selection();
-        }
-        self.clear_review_note_field(window, cx);
+        self.discard_active_review_note(window, cx);
         self.schedule_draft_save(window, cx);
         arcade::haptics::trigger(arcade::haptics::Haptic::Light);
         self.navigate(Screen::Conversation, window, cx);
@@ -16608,15 +16831,27 @@ impl Mobile {
         path: &str,
         scope_tag: Option<&str>,
         state: &turn_review::State,
+        note_key: &turn_review::ReviewNoteKey,
+        patches: &[&FileChange],
         target: &turn_review::CopyTarget,
         page: &file_change::Page,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let palette = Palette::get(cx);
         let toggle = target.clone();
-        let selected = state.selected_line(page).cloned();
-        let combined = state.combined_ranges(page);
-        let has_active_range = state.has_active_range(page);
+        let toggle_key = note_key.clone();
+        let picking_here = state.picking_line() && state.active_note_key() == Some(note_key);
+        let selected = picking_here
+            .then(|| state.selected_line(page).cloned())
+            .flatten();
+        let combined = if picking_here {
+            state
+                .validated_ranges(note_key, patches, page)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let has_active_range = picking_here && state.has_active_range(note_key, page);
         let mut out = column().w_full().min_w_0().gap_2();
         out = out.child(
             div()
@@ -16627,24 +16862,38 @@ impl Mobile {
                 .child(
                     button(
                         "patch-line-selection",
-                        if state.picking_line() {
+                        if picking_here {
                             "Done selecting"
                         } else {
                             "Select lines"
                         },
                     )
-                    .selected(state.picking_line())
+                    .selected(picking_here)
                     .on_click(cx.listener(move |app, _, window, cx| {
-                        app.ensure_review_note_field(window, cx);
-                        if app.current_review_patches(&toggle).is_some()
-                            && let Some(state) = app.turn_review.as_mut()
-                        {
-                            state.toggle_line_selection();
-                            cx.notify();
+                        if app.current_review_note_key(&toggle).as_ref() != Some(&toggle_key) {
+                            return;
                         }
+                        let already_picking = app.turn_review.as_ref().is_some_and(|st| {
+                            st.picking_line() && st.active_note_key() == Some(&toggle_key)
+                        });
+                        if already_picking {
+                            app.stash_active_review_note(cx);
+                            if let Some(state) = app.turn_review.as_mut() {
+                                state.cancel_line_selection();
+                            }
+                            app.clear_review_note_field(window, cx);
+                        } else {
+                            app.bind_review_note_key(&toggle_key, window, cx);
+                            if let Some(state) = app.turn_review.as_mut()
+                                && !state.picking_line()
+                            {
+                                state.toggle_line_selection(toggle_key.clone());
+                            }
+                        }
+                        cx.notify();
                     })),
                 )
-                .when(state.picking_line() && combined.is_empty(), |view| {
+                .when(picking_here && combined.is_empty(), |view| {
                     view.child(
                         div()
                             .text_sm()
@@ -16654,6 +16903,7 @@ impl Mobile {
                 })
                 .when_some(selected, |view, selected| {
                     let target = target.clone();
+                    let copy_key = note_key.clone();
                     view.child(
                         button(
                             "copy-selected-patch-line",
@@ -16666,8 +16916,9 @@ impl Mobile {
                             },
                         )
                         .on_click(cx.listener(move |app, _, _, cx| {
-                            let still_selected =
-                                app.current_review_page(&target).is_some_and(|page| {
+                            let still_selected = app.current_review_note_key(&target).as_ref()
+                                == Some(&copy_key)
+                                && app.current_review_page(&target).is_some_and(|page| {
                                     app.turn_review
                                         .as_ref()
                                         .and_then(|state| state.selected_line(&page))
@@ -16685,7 +16936,7 @@ impl Mobile {
                 }),
         );
 
-        if state.picking_line() {
+        if picking_here {
             let summary = if combined.is_empty() {
                 "Choose a start and end line in a hunk.".to_owned()
             } else if combined.len() == 1 {
@@ -16694,9 +16945,11 @@ impl Mobile {
                 format!("{path} · {} ranges selected", combined.len())
             };
             let add_target = target.clone();
+            let add_key = note_key.clone();
             let add_path = path.to_owned();
             let add_scope = scope_tag.map(str::to_owned);
             let stage_target = target.clone();
+            let stage_key = note_key.clone();
             let mut note_card = arcade::card(palette)
                 .flex_col()
                 .gap_2()
@@ -16712,7 +16965,9 @@ impl Mobile {
                         .text_color(rgb(palette.muted))
                         .child(summary),
                 );
-            if let Some(field) = &self.review_note_field {
+            if self.review_note_field_key.as_ref() == Some(note_key)
+                && let Some(field) = &self.review_note_field
+            {
                 note_card = note_card.child(field.view(cx));
             }
             note_card = note_card.child(
@@ -16729,21 +16984,11 @@ impl Mobile {
                         .disabled(combined.is_empty())
                         .on_click(cx.listener(
                             move |app, _, window, cx| {
-                                let Some(current_page) = app.current_review_page(&add_target)
-                                else {
-                                    return;
-                                };
-                                let Some(ranges) = app
-                                    .turn_review
-                                    .as_ref()
-                                    .map(|st| st.combined_ranges(&current_page))
-                                else {
-                                    return;
-                                };
                                 app.add_mobile_review_note(
+                                    &add_target,
+                                    &add_key,
                                     &add_path,
                                     add_scope.as_deref(),
-                                    &ranges,
                                     window,
                                     cx,
                                 );
@@ -16754,7 +16999,9 @@ impl Mobile {
                         r.child(
                             button("mobile-stage-review-hunk", "+ Add another hunk").on_click(
                                 cx.listener(move |app, _, _, cx| {
-                                    if app.current_review_page(&stage_target).is_some()
+                                    if app.current_review_note_key(&stage_target).as_ref()
+                                        == Some(&stage_key)
+                                        && app.current_review_page(&stage_target).is_some()
                                         && let Some(st) = app.turn_review.as_mut()
                                         && st.stage_active_range()
                                     {
@@ -16768,10 +17015,7 @@ impl Mobile {
                     .child(
                         button("mobile-cancel-review-note", "Cancel").on_click(cx.listener(
                             |app, _, window, cx| {
-                                if let Some(st) = app.turn_review.as_mut() {
-                                    st.cancel_line_selection();
-                                }
-                                app.clear_review_note_field(window, cx);
+                                app.discard_active_review_note(window, cx);
                                 cx.notify();
                             },
                         )),
@@ -16811,7 +17055,9 @@ impl Mobile {
         {
             self.turn_review.as_mut().unwrap().select_turn(&latest);
         }
-        let supports_git_scopes = self.store().is_some_and(|s| s.supports_git_diff_scopes());
+        let supports_git_scopes = self
+            .store()
+            .is_some_and(|s| s.supports_git_diff_scopes_for(Some(&thread)));
         let active_scope = if supports_git_scopes {
             self.turn_review.as_ref().unwrap().scope
         } else {
@@ -16831,6 +17077,7 @@ impl Mobile {
                                 if !b.is_current(app.scope.as_ref(), app.owner(), &app.origin) {
                                     return;
                                 }
+                                app.stash_active_review_note(cx);
                                 let req = if let Some(st) =
                                     app.turn_review.as_mut().filter(|s| s.binding == b)
                                 {
@@ -16928,12 +17175,15 @@ impl Mobile {
             if let Some(dest) = dest {
                 let dest = dest.to_owned();
                 let binding = state.binding.clone();
-                let entry = button(id, label).on_click(cx.listener(move |app, _, _, cx| {
-                    if binding.is_current(app.scope.as_ref(), app.owner(), &app.origin)
-                        && let Some(state) =
+                let entry = button(id, label).on_click(cx.listener(move |app, _, window, cx| {
+                    if binding.is_current(app.scope.as_ref(), app.owner(), &app.origin) {
+                        app.stash_active_review_note(cx);
+                        if let Some(state) =
                             app.turn_review.as_mut().filter(|s| s.binding == binding)
-                    {
-                        state.select_turn(&dest);
+                        {
+                            state.select_turn(&dest);
+                        }
+                        app.clear_review_note_field(window, cx);
                         cx.notify();
                     }
                 }));
@@ -17138,13 +17388,17 @@ impl Mobile {
                             )
                         }),
                 )
-                .on_click(cx.listener(move |app, _, _, cx| {
+                .on_click(cx.listener(move |app, _, window, cx| {
                     arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                    if binding.is_current(app.scope.as_ref(), app.owner(), &app.origin)
-                        && let Some(state) =
+                    if binding.is_current(app.scope.as_ref(), app.owner(), &app.origin) {
+                        app.stash_active_review_note(cx);
+                        if let Some(state) =
                             app.turn_review.as_mut().filter(|s| s.binding == binding)
-                    {
-                        state.toggle(&toggle_path);
+                        {
+                            state.toggle(&toggle_path);
+                        }
+                        app.clear_review_note_field(window, cx);
+                        app.restore_open_file_review_note(&toggle_path, window, cx);
                     }
                     cx.notify();
                 }));
@@ -17155,11 +17409,16 @@ impl Mobile {
             let Some(offset) = shown else {
                 continue;
             };
-            let whole_patch = turn_review::whole_file_patch(&patches, turn_review::FILE_COPY_LIMIT);
-            let patches: Vec<&FileChange> = patches
-                .into_iter()
+            let all_patches = patches;
+            let whole_patch =
+                turn_review::whole_file_patch(&all_patches, turn_review::FILE_COPY_LIMIT);
+            let patches: Vec<&FileChange> = all_patches
+                .iter()
+                .copied()
                 .filter(|patch| file_change::has_text(patch.diff.as_ref()))
                 .collect();
+            let host_id = self.review_host_identity();
+            let note_key = state.note_key_for(&host_id, path, &all_patches, None, None);
             let page = patch_page(&patches, offset);
             let more = page.more;
             let copy_target =
@@ -17261,36 +17520,49 @@ impl Mobile {
                 );
             let scroll_id = SharedString::from(format!("review-patch-scroll-{index}-{offset}"));
             let turn_tag = neighbors.as_ref().map(|n| format!("Turn {}", n.ordinal));
-            let block = column()
-                .flex_shrink_0()
-                .child(controls)
-                .children(copy_target.as_ref().map(|target| {
-                    self.review_line_controls(path, turn_tag.as_deref(), state, target, &page, cx)
-                }))
-                .when(state.copy_failed(), |block| {
-                    block.child(arcade::banner_dismiss(
-                        palette,
-                        Tone::Warning,
-                        "COPY FAILED",
-                        "Could not copy the patch. Try again.",
-                        "dismiss-review-copy-failed",
-                        cx.listener(|app, _, _, cx| {
-                            if let Some(review) = app.turn_review.as_mut() {
-                                review.clear_copy_feedback();
-                            }
-                            cx.notify();
-                        }),
-                        cx,
+            let block =
+                column()
+                    .flex_shrink_0()
+                    .child(controls)
+                    .children(copy_target.as_ref().zip(note_key.as_ref()).map(
+                        |(target, note_key)| {
+                            self.review_line_controls(
+                                path,
+                                turn_tag.as_deref(),
+                                state,
+                                note_key,
+                                &all_patches,
+                                target,
+                                &page,
+                                cx,
+                            )
+                        },
                     ))
-                })
-                .child(Self::review_patch_block(
-                    path,
-                    scroll_id,
-                    page,
-                    state,
-                    copy_target.as_ref(),
-                    cx,
-                ));
+                    .when(state.copy_failed(), |block| {
+                        block.child(arcade::banner_dismiss(
+                            palette,
+                            Tone::Warning,
+                            "COPY FAILED",
+                            "Could not copy the patch. Try again.",
+                            "dismiss-review-copy-failed",
+                            cx.listener(|app, _, _, cx| {
+                                if let Some(review) = app.turn_review.as_mut() {
+                                    review.clear_copy_feedback();
+                                }
+                                cx.notify();
+                            }),
+                            cx,
+                        ))
+                    })
+                    .child(Self::review_patch_block(
+                        path,
+                        scroll_id,
+                        page,
+                        state,
+                        note_key.as_ref(),
+                        copy_target.as_ref(),
+                        cx,
+                    ));
             view = view.child(block);
         }
         view
@@ -17304,10 +17576,11 @@ impl Mobile {
         active_scope: turn_review::ReviewScope,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        let Some(state_snapshot) = self.turn_review.clone() else {
-            return view;
-        };
-        let Some(expected_req) = state_snapshot.git_diff_request() else {
+        let Some(expected_req) = self
+            .turn_review
+            .as_ref()
+            .and_then(|st| st.git_diff_request())
+        else {
             return view;
         };
         let needs_load = self
@@ -17319,6 +17592,12 @@ impl Mobile {
             let _ = store.request_git_diff(Some(thread.to_owned()), expected_req.clone());
         }
 
+        let host_id = self.review_host_identity();
+        let pairing_and_cred = self
+            .pairing
+            .as_deref()
+            .zip(self.client.as_ref())
+            .map(|(pairing, client)| (pairing.to_owned(), client.local_pairing_id().to_owned()));
         let state = self.turn_review.as_ref().unwrap();
         let git_state = self
             .store()
@@ -17367,6 +17646,7 @@ impl Mobile {
                     )
                     .disabled(loading)
                     .on_click(cx.listener(move |app, _, _, cx| {
+                        app.stash_active_review_note(cx);
                         if let Some(store) = app.store_mut() {
                             let _ = store.request_git_diff(
                                 Some(refresh_thread.clone()),
@@ -17387,7 +17667,7 @@ impl Mobile {
                 cx,
             ));
         };
-        let Some(diff_view) = git_state.view.clone() else {
+        let Some(diff_view) = git_state.view.as_ref() else {
             return view.child(arcade::banner(
                 palette,
                 Tone::Muted,
@@ -17396,22 +17676,21 @@ impl Mobile {
                 cx,
             ));
         };
-        let changes_snapshot = git_state.changes.clone();
+        let changes_ref = &git_state.changes;
 
         if active_scope == turn_review::ReviewScope::Branch && !diff_view.base_candidates.is_empty()
         {
             let active_base = state
                 .branch_base
                 .as_deref()
-                .or(diff_view.resolved_base.as_deref())
-                .map(str::to_owned);
+                .or(diff_view.resolved_base.as_deref());
             let t_id = thread.to_owned();
             let chips = diff_view
                 .base_candidates
                 .iter()
                 .enumerate()
                 .map(|(idx, candidate)| {
-                    let selected = active_base.as_deref() == Some(candidate.as_str());
+                    let selected = active_base == Some(candidate.as_str());
                     let next_base = candidate.clone();
                     let thread_copy = t_id.clone();
                     button(("mobile-branch-base", idx), candidate.clone())
@@ -17419,6 +17698,7 @@ impl Mobile {
                         .disabled(loading)
                         .on_click(cx.listener(move |app, _, window, cx| {
                             arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                            app.stash_active_review_note(cx);
                             if let Some(st) = app.turn_review.as_mut() {
                                 st.branch_base = Some(next_base.clone());
                                 st.cancel_line_selection();
@@ -17444,11 +17724,10 @@ impl Mobile {
             let active_worker = state
                 .worker_job
                 .as_deref()
-                .or(diff_view.selected_worker.as_deref())
-                .map(str::to_owned);
+                .or(diff_view.selected_worker.as_deref());
             let t_id = thread.to_owned();
             let cards = diff_view.workers.iter().enumerate().map(|(idx, w)| {
-                let selected = active_worker.as_deref() == Some(w.job_id.as_str());
+                let selected = active_worker == Some(w.job_id.as_str());
                 let job_id = w.job_id.clone();
                 let thread_copy = t_id.clone();
                 arcade::tappable_card(("mobile-worker-diff", idx), palette, selected)
@@ -17479,6 +17758,7 @@ impl Mobile {
                     )
                     .on_click(cx.listener(move |app, _, window, cx| {
                         arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                        app.stash_active_review_note(cx);
                         if let Some(st) = app.turn_review.as_mut() {
                             st.worker_job = Some(job_id.clone());
                             st.cancel_line_selection();
@@ -17516,6 +17796,29 @@ impl Mobile {
                 Tone::Muted,
                 "HOST GIT",
                 note.clone(),
+                cx,
+            ));
+        }
+
+        if diff_view.truncated || diff_view.omitted_files > 0 {
+            let truncation_msg = if diff_view.omitted_files > 0 {
+                format!(
+                    "Showing bounded diff preview ({} additional {} omitted to keep scrolling fast).",
+                    diff_view.omitted_files,
+                    if diff_view.omitted_files == 1 {
+                        "file"
+                    } else {
+                        "files"
+                    }
+                )
+            } else {
+                "Large diff output was bounded cleanly — open individual files in conversation preview for full contents.".to_owned()
+            };
+            view = view.child(arcade::banner(
+                palette,
+                Tone::Muted,
+                "BOUNDED DIFF",
+                truncation_msg,
                 cx,
             ));
         }
@@ -17561,13 +17864,7 @@ impl Mobile {
             cx,
         ));
 
-        let state = self.turn_review.as_ref().unwrap().clone();
-        for (index, (meta, change)) in diff_view
-            .files
-            .iter()
-            .zip(changes_snapshot.iter())
-            .enumerate()
-        {
+        for (index, (meta, change)) in diff_view.files.iter().zip(changes_ref.iter()).enumerate() {
             let path = meta.path.as_str();
             let label = if path.is_empty() {
                 "Unnamed file"
@@ -17669,12 +17966,16 @@ impl Mobile {
                             )
                         }),
                 )
-                .on_click(cx.listener(move |app, _, _, cx| {
+                .on_click(cx.listener(move |app, _, window, cx| {
                     arcade::haptics::trigger(arcade::haptics::Haptic::Light);
-                    if binding.is_current(app.scope.as_ref(), app.owner(), &app.origin)
-                        && let Some(st) = app.turn_review.as_mut().filter(|s| s.binding == binding)
-                    {
-                        st.toggle(&toggle_path);
+                    if binding.is_current(app.scope.as_ref(), app.owner(), &app.origin) {
+                        app.stash_active_review_note(cx);
+                        if let Some(st) = app.turn_review.as_mut().filter(|s| s.binding == binding)
+                        {
+                            st.toggle(&toggle_path);
+                        }
+                        app.clear_review_note_field(window, cx);
+                        app.restore_open_file_review_note(&toggle_path, window, cx);
                     }
                     cx.notify();
                 }));
@@ -17684,15 +17985,18 @@ impl Mobile {
                 continue;
             };
             let patches = [change];
+            let note_key = state.note_key_for(
+                &host_id,
+                path,
+                &patches,
+                diff_view.resolved_base.as_deref(),
+                diff_view.selected_worker.as_deref(),
+            );
             let page = patch_page(&patches, offset);
             let more = page.more;
-            let copy_target =
-                self.pairing
-                    .as_deref()
-                    .zip(self.client.as_ref())
-                    .map(|(pairing, client)| {
-                        state.copy_target(path, offset, pairing, client.local_pairing_id())
-                    });
+            let copy_target = pairing_and_cred
+                .as_ref()
+                .map(|(pairing, cred)| state.copy_target(path, offset, pairing, cred));
             let copy = page.plain().zip(copy_target.clone()).map(|(text, target)| {
                 button(
                     SharedString::from(format!("git-review-copy-{index}-{offset}")),
@@ -17749,28 +18053,41 @@ impl Mobile {
                     }),
                 );
             let scroll_id = SharedString::from(format!("git-review-patch-scroll-{index}-{offset}"));
-            let block = column()
-                .flex_shrink_0()
-                .when_some(meta.summary.as_ref(), |b, sum| {
-                    b.child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(palette.muted))
-                            .child(sum.clone()),
-                    )
-                })
-                .child(controls)
-                .children(copy_target.as_ref().map(|target| {
-                    self.review_line_controls(path, Some(&scope_tag), &state, target, &page, cx)
-                }))
-                .child(Self::review_patch_block(
-                    path,
-                    scroll_id,
-                    page,
-                    &state,
-                    copy_target.as_ref(),
-                    cx,
-                ));
+            let block =
+                column()
+                    .flex_shrink_0()
+                    .when_some(meta.summary.as_ref(), |b, sum| {
+                        b.child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(palette.muted))
+                                .child(sum.clone()),
+                        )
+                    })
+                    .child(controls)
+                    .children(copy_target.as_ref().zip(note_key.as_ref()).map(
+                        |(target, note_key)| {
+                            self.review_line_controls(
+                                path,
+                                Some(&scope_tag),
+                                state,
+                                note_key,
+                                &patches,
+                                target,
+                                &page,
+                                cx,
+                            )
+                        },
+                    ))
+                    .child(Self::review_patch_block(
+                        path,
+                        scroll_id,
+                        page,
+                        state,
+                        note_key.as_ref(),
+                        copy_target.as_ref(),
+                        cx,
+                    ));
             view = view.child(block);
         }
         view

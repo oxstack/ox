@@ -145,6 +145,7 @@ fn caller(root: &Path) -> ExternalCaller {
         runtime: Runtime::Claude,
         session: Some("terminal".into()),
         launch: "launch-1".into(),
+        verified_level: None,
     }
 }
 
@@ -1428,4 +1429,155 @@ fn disconnecting_secondary_releases_in_flight_processes_and_fleet_replies() {
     let got_fleet = line(&mut c.reader);
     assert_eq!(got_fleet["type"], "fleet_summary", "{got_fleet}");
     assert_eq!(got_fleet["id"], "fleet-req");
+}
+
+#[test]
+fn mixed_generation_git_diff_scopes_tracks_per_owner_capability_and_refuses_unsupported_engine() {
+    use ox_desk_core::actions::Action;
+    use ox_desk_core::host_protocol::{GIT_DIFF_SCOPES_CAPABILITY, GitDiffScope};
+
+    let root = tempfile::tempdir().unwrap();
+    let socket = root.path().join("new.sock");
+    let mut secondary_hello = hello();
+    secondary_hello["capabilities"] = json!([GIT_DIFF_SCOPES_CAPABILITY]);
+    let remote = engine(UnixListener::bind(&socket).unwrap(), secondary_hello);
+    let pool = pool(root.path(), Some(backend(&socket, Slot::Secondary)));
+    let scope = scope(root.path());
+    pool.owners
+        .bind(&scope, "native", "primary-old-thread", Slot::Primary)
+        .unwrap();
+    pool.owners
+        .bind(&scope, "native", "secondary-new-thread", Slot::Secondary)
+        .unwrap();
+
+    let mut c = connect(pool);
+    send(
+        &mut c.public,
+        &json!({"type": "hello", "version": wire::VERSION}),
+    );
+    assert_eq!(line(&mut c.local)["type"], "hello");
+    // Primary does NOT advertise `git_diff_scopes`.
+    send(&mut c.local_writer, &hello());
+    let public_hello = line(&mut c.reader);
+    assert_eq!(public_hello["type"], "hello");
+    assert!(
+        public_hello["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(GIT_DIFF_SCOPES_CAPABILITY)),
+        "merged Hello advertises git_diff_scopes when either engine supports it: {public_hello}"
+    );
+
+    // Subscribe so merged Snapshot stamps per-owner `detail.git_diff_scopes`.
+    send(
+        &mut c.public,
+        &serde_json::to_value(Client::Subscribe {
+            scope: Some(scope.clone()),
+            terminal: false,
+            after: None,
+        })
+        .unwrap(),
+    );
+    assert_eq!(line(&mut c.local)["type"], "subscribe");
+    let (remote_sub, mut remote_writer) = remote.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(remote_sub["type"], "subscribe");
+
+    let snap = |epoch: &str, thread: &str| {
+        serde_json::to_value(Server::Snapshot {
+            cursor: wire::Cursor {
+                seq: 1,
+                epoch: epoch.into(),
+            },
+            scopes: vec![ScopeState {
+                scope: scope.clone(),
+                connection: "ready".into(),
+                capabilities: vec![],
+                sessions: vec![wire::SessionView {
+                    id: thread.into(),
+                    title: thread.into(),
+                    status: "idle".into(),
+                    updated_at: 1,
+                    parent: None,
+                    capabilities: vec![],
+                    detail: json!({"owned": true}),
+                }],
+                asks: vec![],
+                transcripts: Default::default(),
+                detail: json!({}),
+                synced: Default::default(),
+            }],
+        })
+        .unwrap()
+    };
+    send(&mut c.local_writer, &snap("p", "primary-old-thread"));
+    send(&mut remote_writer, &snap("s", "secondary-new-thread"));
+    let merged_snap = line(&mut c.reader);
+    assert_eq!(merged_snap["type"], "snapshot");
+    let sessions = merged_snap["scopes"][0]["sessions"].as_array().unwrap();
+    let old_row = sessions
+        .iter()
+        .find(|r| r["id"] == "primary-old-thread")
+        .unwrap();
+    let new_row = sessions
+        .iter()
+        .find(|r| r["id"] == "secondary-new-thread")
+        .unwrap();
+    assert_eq!(old_row["detail"]["git_diff_scopes"], json!(false));
+    assert_eq!(new_row["detail"]["git_diff_scopes"], json!(true));
+    assert_eq!(
+        merged_snap["scopes"][0]["detail"]["git_diff_scopes"],
+        json!(true),
+        "draft admissions target Secondary, which supports git_diff_scopes"
+    );
+
+    // 1. ReadGitDiff on Primary-owned thread is refused at routing time with correlated Error
+    // and never forwarded to the legacy Primary engine.
+    send(
+        &mut c.public,
+        &act(
+            "diff-old",
+            &scope,
+            Action::ReadGitDiff(Some("primary-old-thread".into()), GitDiffScope::Uncommitted),
+        ),
+    );
+    let err = line(&mut c.reader);
+    assert_eq!(err["type"], "error");
+    assert_eq!(err["id"], "diff-old");
+    assert!(
+        err["message"]
+            .as_str()
+            .unwrap()
+            .contains("does not support Git diff scopes"),
+        "{err}"
+    );
+    c.local
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    let mut probe = [0u8; 1];
+    assert_eq!(
+        std::io::Read::read(c.local.get_mut(), &mut probe)
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    c.local
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+
+    // 2. ReadGitDiff on Secondary-owned thread routes cleanly to Secondary.
+    send(
+        &mut c.public,
+        &act(
+            "diff-new",
+            &scope,
+            Action::ReadGitDiff(
+                Some("secondary-new-thread".into()),
+                GitDiffScope::Uncommitted,
+            ),
+        ),
+    );
+    let (forwarded, _) = remote.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(forwarded["id"], "diff-new");
 }

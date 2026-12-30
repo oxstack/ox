@@ -13,6 +13,8 @@ pub(crate) struct Layers {
     /// Home's expanded More row.
     pub(crate) home_actions: bool,
     pub(crate) project_settings: bool,
+    /// Active inline review note / line selection inside Changes & plan.
+    pub(crate) review_note: bool,
     /// A form or catalog that covers the list of its own screen.
     pub(crate) form: bool,
     /// The menu, a bar or the key panel of the terminal on screen.
@@ -31,6 +33,7 @@ pub(crate) enum Step {
     ConversationTools,
     HomeActions,
     ProjectSettings,
+    ReviewNote,
     Form,
     Terminal,
     /// Leave for the screen before this one.
@@ -48,6 +51,7 @@ pub(crate) fn next(layers: Layers, leaves_screen: bool, held: bool) -> Option<St
         (layers.conversation_tools, Step::ConversationTools),
         (layers.home_actions, Step::HomeActions),
         (layers.project_settings, Step::ProjectSettings),
+        (layers.review_note, Step::ReviewNote),
         (layers.form, Step::Form),
         (layers.terminal, Step::Terminal),
         (leaves_screen, Step::Screen),
@@ -130,5 +134,16 @@ mod tests {
     #[test]
     fn a_pending_reply_holds_back_inside_the_app() {
         assert_eq!(next(Layers::default(), true, true), Some(Step::Held));
+    }
+
+    #[test]
+    fn an_active_review_note_dismisses_before_leaving_turn_review() {
+        let mut layers = Layers {
+            review_note: true,
+            ..Layers::default()
+        };
+        assert_eq!(next(layers, true, false), Some(Step::ReviewNote));
+        layers.review_note = false;
+        assert_eq!(next(layers, true, false), Some(Step::Screen));
     }
 }

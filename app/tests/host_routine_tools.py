@@ -55,18 +55,18 @@ def exercise(ox, host, root):
         assert result.returncode == expected, (args, result.stdout, result.stderr)
         return json.loads(result.stdout)
 
-    def mcp(method, params=None):
+    def mcp(method, params=None, extra_args=()):
         rpc = json.dumps({"jsonrpc": "2.0", "id": 4, "method": method, "params": params or {}})
         result = subprocess.run(
-            [ox, "codex", "--chatgpt", "--no-alt-screen"],
+            [ox, "codex", "--chatgpt", "--no-alt-screen", *extra_args],
             text=True, capture_output=True, env={**env, "OX_FIXTURE_ROUTINE_RPC": rpc},
             cwd=paths["work"], timeout=15,
         )
         assert result.returncode == 0, result.stderr
         return json.loads(result.stdout)["result"]
 
-    def tool(name, **arguments):
-        return mcp("tools/call", {"name": name, "arguments": arguments})
+    def tool(name, extra_args=(), **arguments):
+        return mcp("tools/call", {"name": name, "arguments": arguments}, extra_args=extra_args)
 
     definition = {
         "title": "Notes digest", "instructions": "Summarize the working notes.",
@@ -90,11 +90,54 @@ def exercise(ox, host, root):
         assert not made.get("isError"), made
         first = made["structuredContent"]["definitions"][0]
         assert first["revision"] == 1
+
+        # Read-only and unverified terminal launches cannot create or edit gate_command,
+        # whereas a verified workspace-write launch can.
+        ro_args = ("--sandbox", "read-only")
+        wr_args = ("--sandbox", "workspace-write")
+        assert tool(
+            "save_ox_routine",
+            extra_args=ro_args,
+            definition={**definition, "title": "RO gate", "gate_command": "echo nope"},
+        )["isError"]
+        assert tool(
+            "save_ox_routine",
+            definition={**definition, "title": "Unverified gate", "gate_command": "echo nope"},
+        )["isError"]
+        assert tool(
+            "save_ox_routine",
+            extra_args=ro_args,
+            definition={**first, "gate_command": "echo nope"},
+        )["isError"]
+        assert tool(
+            "save_ox_routine",
+            definition={**first, "gate_command": "echo nope"},
+        )["isError"]
+        verified_gated = tool(
+            "save_ox_routine",
+            extra_args=wr_args,
+            definition={**definition, "title": "Verified gate", "gate_command": "true", "event": None},
+        )
+        assert not verified_gated.get("isError"), verified_gated
+        gated_row = verified_gated["structuredContent"]["definitions"][0]
+        assert gated_row.get("gate_command") == "true"
+        # Read-only cannot modify or clear an existing gate_command either.
+        assert tool(
+            "save_ox_routine",
+            extra_args=ro_args,
+            definition={**gated_row, "gate_command": None},
+        )["isError"]
+        archived_gated = tool(
+            "save_ox_routine",
+            extra_args=wr_args,
+            definition={**gated_row, "archived": True},
+        )
+        assert not archived_gated.get("isError"), archived_gated
         hidden = cli("create", content={
             **definition, "title": "Different workspace", "folder": str(paths["other"].resolve()),
         })["definitions"][0]
         scoped = tool("list_ox_routines")["structuredContent"]["definitions"]
-        assert [row["id"] for row in scoped] == [first["id"]], scoped
+        assert {row["id"] for row in scoped} == {first["id"], gated_row["id"]}, scoped
         assert tool("get_ox_routine", routine=hidden["id"])["isError"]
         assert tool("recover_ox_routine_run", run="unknown-run")["isError"]
         assert tool("save_ox_routine", definition={**definition, "folder": hidden["folder"]})["isError"]

@@ -1283,6 +1283,7 @@ mod tests {
             runtime: Runtime::Codex,
             session: None,
             launch: "terminal-1".into(),
+            verified_level: None,
         });
         let answer = ParentCall::Answer {
             job_id: 21,

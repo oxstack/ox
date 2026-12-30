@@ -514,11 +514,13 @@ pub(crate) enum Resolved {
     },
     /// Exactly one hosted session, verified as active on the helper's route.
     Hosted { scope: Scope, session: String },
-    /// A terminal launch: its private launch digest and any session it observed.
+    /// A terminal launch: its private launch digest, any session it observed,
+    /// and its verified effective launch permission level (`None` if unverified).
     Terminal {
         project: std::path::PathBuf,
         launch: String,
         session: Option<String>,
+        verified_level: Option<Level>,
     },
 }
 
@@ -540,6 +542,7 @@ pub(crate) fn owns(caller: &Resolved, entry: &Entry) -> bool {
             project,
             launch,
             session,
+            ..
         } => {
             p.scope.is_none()
                 && &p.project == project
@@ -1081,6 +1084,7 @@ mod tests {
             project: "/p".into(),
             launch: launch_digest("terminal", token),
             session: session.map(Into::into),
+            verified_level: None,
         };
         assert!(
             !owns(&terminal(None, "a"), &hosted),

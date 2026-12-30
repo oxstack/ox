@@ -5,6 +5,7 @@ use serde_json::Value;
 use std::{collections::BTreeMap, path::PathBuf};
 
 pub const CAPABILITY: &str = "routines";
+pub const ROUTINE_GATES_CAPABILITY: &str = "routine_gates";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -51,6 +52,8 @@ pub struct RoutineDefinition {
     pub checkout: RoutineCheckout,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_authorized_by: Option<String>,
     pub schedule: Option<RoutineSchedule>,
     pub event: Option<RoutineSubscription>,
     pub primary: RoutineRoute,
@@ -259,6 +262,19 @@ impl RoutineRequest {
             _ => false,
         }
     }
+
+    pub fn uses_gates_or_worktree(&self) -> bool {
+        match self {
+            Self::Save { definition } => {
+                definition.checkout == RoutineCheckout::Worktree
+                    || definition
+                        .gate_command
+                        .as_deref()
+                        .is_some_and(|cmd| !cmd.trim().is_empty())
+            }
+            _ => false,
+        }
+    }
 }
 
 impl RoutineSchedule {
@@ -311,6 +327,26 @@ impl RoutineResponse {
             self.next_by_routine.remove(&definition.id);
             false
         });
+    }
+
+    /// Project definitions and runs for clients that have not negotiated
+    /// [`ROUTINE_GATES_CAPABILITY`], stripping `gate_command`/`checkout` and
+    /// mapping `SkippedByGate` to `Cancelled` so legacy v12 deserializers never fail.
+    pub fn project_for_legacy_gates(&mut self) {
+        for definition in &mut self.definitions {
+            definition.checkout = RoutineCheckout::Folder;
+            definition.gate_command = None;
+            definition.gate_authorized_by = None;
+        }
+        for run in &mut self.runs {
+            run.gate_exit_code = None;
+            if run.status == RoutineStatus::SkippedByGate {
+                run.status = RoutineStatus::Cancelled;
+                if run.error.is_none() {
+                    run.error = Some("Skipped by gate command.".into());
+                }
+            }
+        }
     }
 }
 

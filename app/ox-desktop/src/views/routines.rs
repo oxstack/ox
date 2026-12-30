@@ -519,6 +519,7 @@ impl Library {
                     .cloned(),
                 checkout: ox_desk_core::routines::RoutineCheckout::Folder,
                 gate_command: None,
+                gate_authorized_by: None,
                 schedule: None,
                 event: None,
                 primary: RoutineRoute {
