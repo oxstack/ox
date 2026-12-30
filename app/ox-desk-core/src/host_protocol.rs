@@ -372,6 +372,8 @@ pub enum Client {
         level: Option<crate::modes::Level>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         unverified_terminal: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        routine_gates: bool,
         project: Option<Box<Project>>,
         folder: PathBuf,
         identity: String,

@@ -160,6 +160,7 @@ struct RemoteGreeting {
     stream: UnixStream,
     hello: Vec<u8>,
     capabilities: Vec<String>,
+    accepts_capabilities: bool,
 }
 
 /// Say hello to the selected release. `None` when it refuses this protocol version.
@@ -182,11 +183,19 @@ fn greet(pool: &Pool, backend: &Backend, version: u32) -> io::Result<Option<Remo
     let hello = read_first_line(&mut remote)?;
     remote.set_read_timeout(None)?;
     match serde_json::from_slice::<Server>(&hello) {
-        Ok(Server::Hello { capabilities, .. }) => Ok(Some(RemoteGreeting {
-            stream: remote,
-            hello,
+        Ok(Server::Hello {
+            version: selected,
             capabilities,
-        })),
+            ..
+        }) => {
+            let accepts_capabilities = wire::accepts_client_capabilities(selected, &capabilities);
+            Ok(Some(RemoteGreeting {
+                stream: remote,
+                hello,
+                capabilities,
+                accepts_capabilities,
+            }))
+        }
         Ok(Server::Error { .. }) => Ok(None),
         _ => Err(io::Error::other("The selected host release did not answer")),
     }
@@ -218,6 +227,8 @@ struct Connection {
     streams: Streams,
     mode: Mode,
     version: Option<u32>,
+    client_capabilities: Option<Client>,
+    remote_accepts_capabilities: bool,
     surface: Option<Surface>,
     /// The relay registration for handoff history reads, sent to both engines.
     handoff_reads: Option<Client>,
@@ -250,6 +261,8 @@ pub(super) fn serve(pool: Arc<Pool>, streams: Streams) -> io::Result<()> {
         streams,
         mode: Mode::Waiting,
         version: None,
+        client_capabilities: None,
+        remote_accepts_capabilities: false,
         surface: None,
         handoff_reads: None,
         subscription: None,
@@ -289,6 +302,7 @@ impl Connection {
                     Mode::Merged(backend) => {
                         let backend = backend.clone();
                         self.streams.remote = None;
+                        self.remote_accepts_capabilities = false;
                         let (frames, resubscribe_local) =
                             self.views.drop_remote(&self.pool, &backend)?;
                         for frame in frames {
@@ -335,8 +349,10 @@ impl Connection {
             Ok(Some(RemoteGreeting {
                 stream: remote,
                 capabilities,
+                accepts_capabilities,
                 ..
             })) => {
+                self.remote_accepts_capabilities = accepts_capabilities;
                 self.views.set_engine_capabilities(true, &capabilities);
                 self.epoch += 1;
                 let epoch = self.epoch;
@@ -362,6 +378,11 @@ impl Connection {
 
     /// Start merging `backend`: both engines send this client's view again.
     fn merge(&mut self, backend: Arc<Backend>, mut remote: UnixStream) -> io::Result<()> {
+        if self.remote_accepts_capabilities
+            && let Some(caps) = &self.client_capabilities
+        {
+            write_frame(&mut remote, caps)?;
+        }
         if let Some(surface) = self.surface {
             write_frame(&mut remote, &Client::Surface { surface })?;
         }
@@ -443,7 +464,9 @@ impl Connection {
                     stream: remote,
                     hello,
                     capabilities,
+                    accepts_capabilities,
                 })) => {
+                    self.remote_accepts_capabilities = accepts_capabilities;
                     self.views.set_engine_capabilities(true, &capabilities);
                     Some((remote, hello))
                 }
@@ -503,9 +526,17 @@ impl Connection {
             Client::Hello { version: v } if self.version.is_none() => {
                 return self.hello(*v, &bytes);
             }
-            // The public Hello came from the primary. A secondary may still
-            // speak v12 and never offered to accept this declaration.
-            Client::Capabilities { .. } => return write_raw(&mut self.streams.local, &bytes),
+            // The public Hello came from the primary. Forward the declaration to
+            // a secondary only when its own Hello offered `client_capabilities`.
+            Client::Capabilities { capabilities } => {
+                self.client_capabilities = Some(Client::Capabilities {
+                    capabilities: capabilities.clone(),
+                });
+                if matches!(self.mode, Mode::Merged(_)) && self.remote_accepts_capabilities {
+                    self.send_remote(&request);
+                }
+                return write_raw(&mut self.streams.local, &bytes);
+            }
             Client::Surface { surface: s } => self.surface = Some(*s),
             Client::WatchHandoffReads { proof } => {
                 self.handoff_reads = Some(Client::WatchHandoffReads {

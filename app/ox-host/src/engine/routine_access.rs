@@ -126,6 +126,7 @@ impl Engine {
         request: RoutineRequest,
         level: Option<Level>,
         unverified_terminal: bool,
+        routine_gates: bool,
         project: Option<Box<Project>>,
         folder: PathBuf,
         identity: String,
@@ -138,7 +139,7 @@ impl Engine {
             folder,
         };
         let result = self
-            .scoped_routine(request, &scope, &identity, true)
+            .scoped_routine(request, &scope, &identity, routine_gates)
             .and_then(serialize);
         self.answer(Replier::Client(client, key), result)
     }
@@ -230,7 +231,8 @@ impl Engine {
             // One engine keeps the schedule, so a routine never runs twice.
             let tx = self.tx.clone();
             thread::spawn(move || {
-                let result = forward_routine(&owner, request, scope, identity);
+                let result =
+                    forward_routine(&owner, request, scope, identity, client_supports_gates);
                 let _ = tx.send(Message::RoutineAgentReply(reply, result));
             });
             return Ok(());
@@ -418,6 +420,9 @@ impl Engine {
                 .get(routine)
                 .is_some_and(|definition| scope.may_see(definition))
         });
+        if !client_supports_gates {
+            response.project_for_legacy_gates();
+        }
         Ok(response)
     }
 
@@ -651,6 +656,7 @@ fn forward_routine(
     request: RoutineRequest,
     scope: AgentScope,
     identity: String,
+    caller_supports_gates: bool,
 ) -> Result<Value, String> {
     use std::io::{BufRead, Write};
     let exchange = || -> io::Result<Result<Value, String>> {
@@ -684,11 +690,13 @@ fn forward_routine(
         }
         let unverified_terminal =
             owner_supports_gates && scope.level.is_some() && scope.verified_level.is_none();
+        let routine_gates = owner_supports_gates && caller_supports_gates;
         let mut req_bytes = serde_json::to_vec(&Client::EngineRoutine {
             id: id.clone(),
             request,
             level: scope.level,
             unverified_terminal,
+            routine_gates,
             project: scope.project.map(Box::new),
             folder: scope.folder,
             identity,
@@ -906,5 +914,95 @@ mod tests {
             linked_routine_identity("host-a", "dev-1", "local-operator", true),
             "linked:host-a:dev-1:agent:linked"
         );
+    }
+
+    #[test]
+    fn forward_routine_omits_new_fields_for_legacy_owner_with_deny_unknown_fields() {
+        use serde::Deserialize;
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        // Exact `Client::EngineRoutine` variant from `ff7978a4` with `deny_unknown_fields`.
+        #[allow(dead_code)]
+        #[derive(Debug, Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+        enum LegacyFf7978a4Client {
+            Hello {
+                version: u32,
+            },
+            EngineRoutine {
+                id: String,
+                request: Box<RoutineRequest>,
+                level: Option<Level>,
+                project: Option<Box<Project>>,
+                folder: PathBuf,
+                identity: String,
+            },
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("legacy-owner.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let folder = dir.path().canonicalize().unwrap();
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let hello: LegacyFf7978a4Client = serde_json::from_str(line.trim()).unwrap();
+            assert!(matches!(hello, LegacyFf7978a4Client::Hello { .. }));
+
+            // Reply WITHOUT `routine_gates` capability, mimicking `ff7978a4`.
+            let server_hello = serde_json::to_vec(&Server::Hello {
+                version: 12,
+                capabilities: vec![ox_desk_core::routines::CAPABILITY.into()],
+                routes: vec![],
+                projects: vec![],
+                host: None,
+            })
+            .unwrap();
+            stream.write_all(&server_hello).unwrap();
+            stream.write_all(b"\n").unwrap();
+
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            let parsed: LegacyFf7978a4Client = serde_json::from_str(line.trim())
+                .expect("legacy owner with deny_unknown_fields must decode forwarded frame");
+            let req_id = match parsed {
+                LegacyFf7978a4Client::EngineRoutine { id, .. } => id,
+                other => panic!("unexpected frame: {other:?}"),
+            };
+            let reply = serde_json::to_vec(&Server::WorkerReply {
+                id: req_id,
+                result: Some(json!({"owner": "legacy-host"})),
+                error: None,
+            })
+            .unwrap();
+            stream.write_all(&reply).unwrap();
+            stream.write_all(b"\n").unwrap();
+        });
+
+        // Even when caller_supports_gates is true and terminal is unverified,
+        // forwarding to a legacy owner must omit both `routine_gates` and `unverified_terminal`.
+        let scope = AgentScope {
+            level: Some(Level::Write),
+            verified_level: None,
+            may_author_gate: true,
+            project: None,
+            folder: folder.clone(),
+        };
+        let result = forward_routine(
+            &sock,
+            RoutineRequest::Save {
+                definition: Box::new(definition(folder)),
+            },
+            scope,
+            "terminal-agent:test".into(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(result["owner"], "legacy-host");
+        server.join().unwrap();
     }
 }

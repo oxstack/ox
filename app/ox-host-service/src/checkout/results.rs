@@ -782,30 +782,73 @@ impl ChildReaper {
         }
     }
 
-    fn kill_and_wait(&mut self) -> io::Result<std::process::ExitStatus> {
-        let _ = self.child.kill();
+    fn kill_group_and_wait(&mut self) -> io::Result<std::process::ExitStatus> {
+        if !self.reaped {
+            let pid = self.child.id() as libc::pid_t;
+            if pid > 0 {
+                unsafe {
+                    let _ = libc::killpg(pid, libc::SIGKILL);
+                }
+            }
+            let _ = self.child.kill();
+        }
         let status = self.child.wait()?;
         self.reaped = true;
         Ok(status)
     }
 
-    fn try_wait(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
-        let res = self.child.try_wait()?;
-        if res.is_some() {
-            self.reaped = true;
-        }
-        Ok(res)
+    fn wait(&mut self) -> io::Result<std::process::ExitStatus> {
+        let status = self.child.wait()?;
+        self.reaped = true;
+        Ok(status)
     }
 }
 
 impl Drop for ChildReaper {
     fn drop(&mut self) {
         if !self.reaped {
+            let pid = self.child.id() as libc::pid_t;
+            if pid > 0 {
+                unsafe {
+                    let _ = libc::killpg(pid, libc::SIGKILL);
+                }
+            }
             let _ = self.child.kill();
             let _ = self.child.wait();
             self.reaped = true;
         }
     }
+}
+
+fn child_exited_unreaped(pid: u32) -> bool {
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+        )
+    };
+    if rc != 0 {
+        return false;
+    }
+    #[cfg(target_vendor = "apple")]
+    let exited_pid = info.si_pid;
+    #[cfg(not(target_vendor = "apple"))]
+    let exited_pid = unsafe { info.si_pid() };
+    exited_pid == pid as libc::pid_t
+}
+
+fn set_pipe_nonblocking(fd: std::os::fd::RawFd) -> io::Result<()> {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 struct BoundedGitOutput {
@@ -818,112 +861,181 @@ fn read_bounded_git_bytes(
     max_bytes: usize,
     timeout: std::time::Duration,
 ) -> io::Result<BoundedGitOutput> {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::{Duration, Instant};
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::process::CommandExt as _;
+    use std::time::Instant;
 
     let mut reaper = ChildReaper::new(
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
+            .process_group(0)
             .spawn()?,
     );
-    let mut stdout = reaper
+    let raw_pid = reaper.child.id();
+    let stdout = reaper
         .child
         .stdout
         .take()
         .ok_or_else(|| io::Error::other("Missing Git stdout pipe"))?;
-    let mut stderr = reaper
+    let stderr = reaper
         .child
         .stderr
         .take()
         .ok_or_else(|| io::Error::other("Missing Git stderr pipe"))?;
+    set_pipe_nonblocking(stdout.as_raw_fd())?;
+    set_pipe_nonblocking(stderr.as_raw_fd())?;
+
+    let mut stdout_opt = Some(stdout);
+    let mut stderr_opt = Some(stderr);
+    let mut buf = Vec::new();
+    let mut err_bytes = Vec::new();
+    let mut scratch = [0u8; 8192];
+
+    let drain_stdout = |pipe: &mut Option<std::process::ChildStdout>,
+                        dest: &mut Vec<u8>,
+                        chunk: &mut [u8; 8192]|
+     -> io::Result<bool> {
+        let Some(reader) = pipe.as_mut() else {
+            return Ok(false);
+        };
+        loop {
+            match reader.read(chunk) {
+                Ok(0) => {
+                    *pipe = None;
+                    return Ok(false);
+                }
+                Ok(n) => {
+                    let remaining = (max_bytes + 1).saturating_sub(dest.len());
+                    let take = n.min(remaining);
+                    dest.extend_from_slice(&chunk[..take]);
+                    if dest.len() > max_bytes {
+                        *pipe = None;
+                        return Ok(true);
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+                Err(e) => {
+                    *pipe = None;
+                    return Err(e);
+                }
+            }
+        }
+    };
+
+    let drain_stderr = |pipe: &mut Option<std::process::ChildStderr>,
+                        kept: &mut Vec<u8>,
+                        chunk: &mut [u8; 8192]| {
+        let Some(reader) = pipe.as_mut() else {
+            return;
+        };
+        loop {
+            match reader.read(chunk) {
+                Ok(0) => {
+                    *pipe = None;
+                    break;
+                }
+                Ok(n) => {
+                    if kept.len() < 4096 {
+                        let take = n.min(4096 - kept.len());
+                        kept.extend_from_slice(&chunk[..take]);
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(_) => {
+                    *pipe = None;
+                    break;
+                }
+            }
+        }
+    };
 
     let deadline = Instant::now() + timeout;
-    let hit_cap = AtomicBool::new(false);
-    let stdout_eof = AtomicBool::new(false);
-    let stderr_eof = AtomicBool::new(false);
+    let mut leader_exited = false;
+    let mut hit_cap = false;
+    let mut timed_out = false;
 
-    std::thread::scope(|s| -> io::Result<BoundedGitOutput> {
-        let out_handle = s.spawn(|| -> io::Result<Vec<u8>> {
-            let mut buf = Vec::new();
-            let mut chunk = [0u8; 8192];
-            loop {
-                let n = stdout.read(&mut chunk)?;
-                if n == 0 {
-                    break;
-                }
-                let remaining = (max_bytes + 1).saturating_sub(buf.len());
-                let take = n.min(remaining);
-                buf.extend_from_slice(&chunk[..take]);
-                if buf.len() > max_bytes {
-                    hit_cap.store(true, Ordering::Release);
-                    break;
-                }
-            }
-            drop(stdout);
-            stdout_eof.store(true, Ordering::Release);
-            Ok(buf)
-        });
+    loop {
+        if drain_stdout(&mut stdout_opt, &mut buf, &mut scratch)? {
+            hit_cap = true;
+            let _ = reaper.kill_group_and_wait();
+            break;
+        }
+        drain_stderr(&mut stderr_opt, &mut err_bytes, &mut scratch);
 
-        let err_handle = s.spawn(|| -> Vec<u8> {
-            let mut kept = Vec::new();
-            let mut chunk = [0u8; 8192];
-            while let Ok(n) = stderr.read(&mut chunk) {
-                if n == 0 {
-                    break;
-                }
-                if kept.len() < 4096 {
-                    let take = n.min(4096 - kept.len());
-                    kept.extend_from_slice(&chunk[..take]);
-                }
-            }
-            drop(stderr);
-            stderr_eof.store(true, Ordering::Release);
-            kept
-        });
-
-        let mut exit_status = None;
-        let mut timed_out = false;
-        loop {
-            if hit_cap.load(Ordering::Acquire) {
-                let _ = reaper.kill_and_wait();
+        if !leader_exited && child_exited_unreaped(raw_pid) {
+            leader_exited = true;
+            if drain_stdout(&mut stdout_opt, &mut buf, &mut scratch)? {
+                hit_cap = true;
+                let _ = reaper.kill_group_and_wait();
                 break;
             }
-            if exit_status.is_none() {
-                exit_status = reaper.try_wait()?;
-            }
-            if exit_status.is_some()
-                && stdout_eof.load(Ordering::Acquire)
-                && stderr_eof.load(Ordering::Acquire)
-            {
-                break;
-            }
-            if Instant::now() >= deadline {
-                timed_out = true;
-                let _ = reaper.kill_and_wait();
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
+            drain_stderr(&mut stderr_opt, &mut err_bytes, &mut scratch);
         }
 
-        let mut buf = out_handle
-            .join()
-            .map_err(|_| io::Error::other("Git stdout reader panicked"))??;
-        let err_bytes = err_handle.join().unwrap_or_default();
-
-        if timed_out {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "Git diff subprocess timed out.",
-            ));
+        if leader_exited && stdout_opt.is_none() && stderr_opt.is_none() {
+            break;
         }
 
-        let truncated = buf.len() > max_bytes;
-        if truncated {
-            buf.truncate(max_bytes);
-        } else if let Some(status) = exit_status
-            && !status.success()
-        {
+        let now = Instant::now();
+        if now >= deadline {
+            timed_out = true;
+            let _ = reaper.kill_group_and_wait();
+            break;
+        }
+
+        let wait_for = deadline - now;
+        let timeout_ms = (wait_for.as_millis() as libc::c_int).clamp(1, 10);
+        let mut fds = [
+            libc::pollfd {
+                fd: -1,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: -1,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let mut nfds = 0usize;
+        if let Some(out) = stdout_opt.as_ref() {
+            fds[nfds].fd = out.as_raw_fd();
+            nfds += 1;
+        }
+        if let Some(err) = stderr_opt.as_ref() {
+            fds[nfds].fd = err.as_raw_fd();
+            nfds += 1;
+        }
+        if nfds > 0 {
+            let _ = unsafe { libc::poll(fds.as_mut_ptr(), nfds as libc::nfds_t, timeout_ms) };
+        } else {
+            std::thread::sleep(wait_for.min(std::time::Duration::from_millis(5)));
+        }
+    }
+
+    // Close read ends immediately so no detached descendant holding pipes open can delay return.
+    drop(stdout_opt);
+    drop(stderr_opt);
+
+    if timed_out {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "Git diff subprocess timed out.",
+        ));
+    }
+
+    let truncated = hit_cap || buf.len() > max_bytes;
+    if truncated {
+        buf.truncate(max_bytes);
+        if !reaper.reaped {
+            let _ = reaper.kill_group_and_wait();
+        }
+    } else {
+        let status = reaper.wait()?;
+        if !status.success() {
             let err_line = String::from_utf8_lossy(&err_bytes)
                 .lines()
                 .find(|l| !l.trim().is_empty())
@@ -937,11 +1049,11 @@ fn read_bounded_git_bytes(
             };
             return Err(io::Error::other(detail));
         }
+    }
 
-        Ok(BoundedGitOutput {
-            stdout: buf,
-            truncated,
-        })
+    Ok(BoundedGitOutput {
+        stdout: buf,
+        truncated,
     })
 }
 
@@ -1203,33 +1315,154 @@ mod git_diff_tests {
     }
 
     #[test]
-    fn warning_heavy_stderr_does_not_deadlock_and_timeout_reaps_child() {
-        // Emit >256 KiB on stderr interspersed with stdout diff output so a naive
-        // sequential stdout-then-stderr reader would deadlock on the OS pipe buffer.
+    fn warning_heavy_stderr_does_not_deadlock_and_timeout_reaps_process_group_and_pipe_holders() {
+        // 1. Emit >350 KiB on stderr (exceeding both 64 KiB OS pipe buffers and a 256 KiB cap)
+        // interleaved with stdout diff output so sequential reading or uncapped stderr
+        // buffering would deadlock or fail.
         let mut noisy = Command::new("sh");
         noisy.args([
             "-c",
-            "i=0; while [ $i -lt 512 ]; do \
-                printf 'warning: synthetic git diagnostic line %04d padding-0123456789abcdef0123456789abcdef\\n' $i >&2; \
+            "pad='0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'; \
+             printf 'diff --git a/a.txt b/a.txt\\n--- a/a.txt\\n+++ b/a.txt\\n'; \
+             i=0; while [ $i -lt 3200 ]; do \
+                printf 'warning: synthetic git diagnostic %04d %s\\n' $i \"$pad\" >&2; \
                 i=$((i + 1)); \
              done; \
-             printf 'diff --git a/a.txt b/a.txt\\n--- a/a.txt\\n+++ b/a.txt\\n@@ -1 +1 @@\\n-old\\n+new\\n'",
+             printf '@@ -1 +1 @@\\n-old\\n+new\\n'",
         ]);
+        // 3200 * ~118 bytes = ~377 KiB (> 300 KiB).
         let patch = read_bounded_git_stdout(&mut noisy, 64 * 1024).unwrap();
         assert!(!patch.truncated);
+        assert!(patch.patch.contains("diff --git a/a.txt b/a.txt"));
         assert!(patch.patch.contains("+new"));
 
-        let mut slow = Command::new("sh");
-        slow.args(["-c", "sleep 5"]);
+        // Non-zero exit after >350 KiB stderr still surfaces the first diagnostic line cleanly.
+        let mut noisy_fail = Command::new("sh");
+        noisy_fail.args([
+            "-c",
+            "pad='0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'; \
+             printf 'fatal: first diagnostic line before flood\\n' >&2; \
+             i=0; while [ $i -lt 3200 ]; do \
+                printf 'warning: synthetic flood %04d %s\\n' $i \"$pad\" >&2; \
+                i=$((i + 1)); \
+             done; \
+             exit 128",
+        ]);
+        let fail_err = read_bounded_git_stdout(&mut noisy_fail, 64 * 1024)
+            .expect_err("non-zero exit must fail");
+        assert!(
+            fail_err
+                .to_string()
+                .contains("fatal: first diagnostic line before flood"),
+            "unexpected error: {fail_err}"
+        );
+
+        // 2. Subprocess that forks a background child holding stdout/stderr open for 5s
+        // (defeating any shell `exec` optimization) must time out promptly and kill the group.
+        let tmp = tempfile::tempdir().unwrap();
+        let bg_pid_file = tmp.path().join("bg.pid");
+        let mut forked = Command::new("sh");
+        forked.args([
+            "-c",
+            &format!(
+                "printf 'partial diff\\n'; (sleep 5) & bg=$!; printf '%s\\n' \"$bg\" > '{}'.tmp && mv '{}'.tmp '{}'; wait",
+                bg_pid_file.display(),
+                bg_pid_file.display(),
+                bg_pid_file.display()
+            ),
+        ]);
         let started = std::time::Instant::now();
-        let err =
-            read_bounded_git_bytes(&mut slow, 64 * 1024, std::time::Duration::from_millis(80))
-                .err()
-                .expect("slow subprocess must time out");
+        let err = read_bounded_git_bytes(
+            &mut forked,
+            64 * 1024,
+            std::time::Duration::from_millis(200),
+        )
+        .err()
+        .expect("forked background pipe holder must time out");
+        let elapsed = started.elapsed();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(2),
-            "timeout must kill and reap subprocess promptly"
+            elapsed < std::time::Duration::from_millis(1500),
+            "forked child holding stdout/stderr open delayed timeout: {elapsed:?}"
+        );
+        let bg_pid: libc::pid_t = fs::read_to_string(&bg_pid_file)
+            .expect("background child PID recorded before timeout")
+            .trim()
+            .parse()
+            .unwrap();
+        // Give the kernel a brief moment if needed for process-group SIGKILL delivery.
+        let reap_wait = std::time::Instant::now();
+        while unsafe { libc::kill(bg_pid, 0) } == 0
+            && reap_wait.elapsed() < std::time::Duration::from_millis(200)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_ne!(
+            unsafe { libc::kill(bg_pid, 0) },
+            0,
+            "process-group killpg must terminate forked background child {bg_pid}"
+        );
+
+        // 3. Even if a descendant detaches with `setsid()` and holds stdout/stderr open for 5s,
+        // `read_bounded_git_bytes` closes its read pipes and returns TimedOut within the deadline.
+        let _ = Command::new("python3")
+            .args(["-c", "import os, time"])
+            .status();
+        let detached_pid_file = tmp.path().join("detached.pid");
+        struct DetachedPidGuard(PathBuf);
+        impl Drop for DetachedPidGuard {
+            fn drop(&mut self) {
+                if let Ok(raw) = fs::read_to_string(&self.0)
+                    && let Ok(pid) = raw.trim().parse::<libc::pid_t>()
+                    && pid > 0
+                {
+                    unsafe {
+                        let _ = libc::kill(pid, libc::SIGKILL);
+                    }
+                }
+            }
+        }
+        let _cleanup = DetachedPidGuard(detached_pid_file.clone());
+        let mut detached = Command::new("python3");
+        detached.args([
+            "-c",
+            concat!(
+                "import os, sys, time\n",
+                "p = sys.argv[1]\n",
+                "sys.stdout.write('before setsid\\n')\n",
+                "sys.stdout.flush()\n",
+                "pid = os.fork()\n",
+                "if pid == 0:\n",
+                "    os.setsid()\n",
+                "    tmp = p + '.tmp'\n",
+                "    with open(tmp, 'w') as f:\n",
+                "        f.write(str(os.getpid()))\n",
+                "    os.replace(tmp, p)\n",
+                "    time.sleep(5)\n",
+                "    os._exit(0)\n",
+                "while not os.path.exists(p):\n",
+                "    time.sleep(0.005)\n",
+                "os._exit(0)\n",
+            ),
+            detached_pid_file.to_str().unwrap(),
+        ]);
+        let started_detached = std::time::Instant::now();
+        let err_detached = read_bounded_git_bytes(
+            &mut detached,
+            64 * 1024,
+            std::time::Duration::from_millis(200),
+        )
+        .err()
+        .expect("detached setsid pipe holder must time out");
+        let detached_elapsed = started_detached.elapsed();
+        assert_eq!(err_detached.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            detached_elapsed < std::time::Duration::from_millis(1500),
+            "detached setsid descendant holding pipes open blocked timeout: {detached_elapsed:?}"
+        );
+        assert!(
+            detached_pid_file.exists(),
+            "detached child must have entered setsid before deadline"
         );
     }
 

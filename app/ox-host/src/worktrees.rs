@@ -72,11 +72,11 @@ pub(crate) fn load(state_dir: &Path) -> BTreeSet<PathBuf> {
     listed.into_iter().filter(|path| path.is_dir()).collect()
 }
 
-/// Save that list. A failure only means a restart forgets an unstarted worktree,
-/// which the next listing or session restores, so it never fails a request.
-pub(crate) fn save(state_dir: &Path, paths: &BTreeSet<PathBuf>) {
+/// Save that list. Routine preflights propagate errors so a created worktree is
+/// durably registered before any gate command runs in it.
+pub(crate) fn save(state_dir: &Path, paths: &BTreeSet<PathBuf>) -> std::io::Result<()> {
     let listed: Vec<&PathBuf> = paths.iter().collect();
-    let _ = ox_desk_core::state_file::write_json(&state_dir.join(FILE), &listed);
+    ox_desk_core::state_file::write_json(&state_dir.join(FILE), &listed)
 }
 
 const MAX_RAW_DIFF_BYTES: usize = 1024 * 1024;

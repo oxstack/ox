@@ -63,6 +63,7 @@ impl Routines {
             last_action: None,
             preflight_phase: None,
             preflight_attempt: None,
+            preflight_completed_folder: None,
         });
         Some(id)
     }
@@ -108,6 +109,9 @@ impl Routines {
             {
                 if execution.run.status == RoutineStatus::Queued {
                     execution.run.status = RoutineStatus::Cancelled;
+                    execution.preflight_phase = None;
+                    execution.preflight_attempt = None;
+                    execution.preflight_completed_folder = None;
                 }
             }
         }
@@ -167,6 +171,9 @@ impl Routines {
                 {
                     execution.run.status = RoutineStatus::Cancelled;
                     execution.run.error = Some("Superseded by a newer scheduled wake.".into());
+                    execution.preflight_phase = None;
+                    execution.preflight_attempt = None;
+                    execution.preflight_completed_folder = None;
                 }
             }
             self.claim(definition, format!("time:{due}"), due, None);
@@ -313,11 +320,14 @@ pub(crate) fn validate(definition: &RoutineDefinition) -> Result<(), String> {
     Ok(())
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+pub(crate) const GATE_RESTART_ERROR: &str = "The host restarted while running the routine gate command, so its external outcome is unknown. Review any side effects before running the routine again.";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "phase", rename_all = "snake_case")]
 pub(crate) enum PreflightPhase {
     WorktreeProvisioning,
     GateStarted,
+    Ready { folder: std::path::PathBuf },
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -333,10 +343,12 @@ pub(crate) struct Execution {
     pub recovery_checkpoint: Option<Checkpoint>,
     #[serde(default)]
     pub last_action: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip)]
     pub preflight_phase: Option<PreflightPhase>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip)]
     pub preflight_attempt: Option<String>,
+    #[serde(skip)]
+    pub preflight_completed_folder: Option<std::path::PathBuf>,
 }
 
 impl Execution {

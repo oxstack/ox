@@ -104,6 +104,7 @@ pub(super) struct Views {
     /// Whether each engine (`[primary, secondary]`) advertised `git_diff_scopes` in its Hello.
     engine_git_diff_scopes: [bool; 2],
     engine_hello_seen: [bool; 2],
+    remote_connected: bool,
 }
 
 impl Views {
@@ -127,11 +128,15 @@ impl Views {
             resubscribe: None,
             engine_git_diff_scopes: [false; 2],
             engine_hello_seen: [false; 2],
+            remote_connected: false,
         }
     }
 
     pub fn set_engine_capabilities(&mut self, remote: bool, capabilities: &[String]) {
         let side = usize::from(remote);
+        if remote {
+            self.remote_connected = true;
+        }
         self.engine_hello_seen[side] = true;
         self.engine_git_diff_scopes[side] = capabilities
             .iter()
@@ -179,7 +184,11 @@ impl Views {
     }
 
     fn draft_git_diff_side(&self, backend: &Backend, scope: &Scope) -> usize {
-        usize::from(!super::bridge::primary_only(scope) && backend.admission == Slot::Secondary)
+        usize::from(
+            self.remote_connected
+                && !super::bridge::primary_only(scope)
+                && backend.admission == Slot::Secondary,
+        )
     }
     fn cursor(&mut self) -> Cursor {
         self.seq += 1;
@@ -260,8 +269,11 @@ impl Views {
         pool: &Pool,
         backend: &Backend,
     ) -> io::Result<(Vec<Server>, bool)> {
+        let was_connected = self.remote_connected;
+        self.remote_connected = false;
         let mut out = Vec::new();
         let mut resubscribe_local = false;
+        let mut flushed_snapshot = false;
         if self.resuming.is_some() {
             self.resuming = None;
             self.resubscribe = None;
@@ -271,6 +283,43 @@ impl Views {
             if self.snapshots[0].is_some() {
                 let snapshot = self.join_snapshots(pool, backend)?;
                 out.extend(self.flush_pending(pool, backend, snapshot)?);
+                flushed_snapshot = true;
+            }
+        }
+        if was_connected
+            && !resubscribe_local
+            && !flushed_snapshot
+            && self.pending.is_none()
+            && self.mixed_git_diff_scopes()
+            && backend.admission == Slot::Secondary
+        {
+            let scopes: Vec<(Scope, String, Vec<String>)> = self
+                .heads
+                .iter()
+                .filter(|(scope, head)| {
+                    !super::bridge::primary_only(scope) && !head.connection.is_empty()
+                })
+                .map(|(scope, head)| {
+                    (
+                        scope.clone(),
+                        head.connection.clone(),
+                        head.capabilities.clone(),
+                    )
+                })
+                .collect();
+            for (scope, connection, capabilities) in scopes {
+                let cursor = self.cursor();
+                out.push(Server::Delta {
+                    cursor,
+                    scope,
+                    changes: vec![Change::State {
+                        connection,
+                        capabilities,
+                        detail: serde_json::json!({
+                            "git_diff_scopes": self.engine_git_diff_scopes[0]
+                        }),
+                    }],
+                });
             }
         }
         let process_keys: Vec<String> = self.processes.keys().cloned().collect();
@@ -335,6 +384,7 @@ impl Views {
     /// A full subscription. Without the second engine, its last rows stay listed
     /// and the primary's snapshot is sent alone.
     pub fn subscribe(&mut self, remote: bool) {
+        self.remote_connected = remote;
         self.snapshots = [None, if remote { None } else { Some(Vec::new()) }];
         self.pending = Some(Vec::new());
         self.pending_bytes = 0;
@@ -653,7 +703,10 @@ impl Views {
                             if ours.is_some() {
                                 detail["archived"] = head.archived();
                             }
-                            if self.mixed_git_diff_scopes() && detail.is_object() {
+                            if self.mixed_git_diff_scopes() {
+                                if !detail.is_object() {
+                                    *detail = serde_json::json!({});
+                                }
                                 let draft_side = self.draft_git_diff_side(backend, scope);
                                 detail["git_diff_scopes"] = serde_json::Value::Bool(
                                     self.engine_git_diff_scopes[draft_side],

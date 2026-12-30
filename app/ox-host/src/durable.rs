@@ -376,6 +376,230 @@ impl SavedScope {
 
 /// The session ledger file in the host state directory.
 pub(crate) const LEDGER: &str = "ownership-v1.json";
+/// Rollback-safe sidecar for routine gate outcomes and preflight state so
+/// `ownership-v1.json` stays valid on older releases (`ff7978a4`) and gate state
+/// survives an older release rewriting `ownership-v1.json`.
+pub(crate) const ROUTINE_GATES_SIDECAR: &str = "routine-gates-v1.json";
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct RoutineGatesSidecar {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    definitions: BTreeMap<String, BTreeMap<u64, RevisionGateRecord>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    runs: BTreeMap<String, RunGateRecord>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct RevisionGateRecord {
+    #[serde(
+        default,
+        skip_serializing_if = "ox_desk_core::routines::RoutineCheckout::is_folder"
+    )]
+    checkout: ox_desk_core::routines::RoutineCheckout,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gate_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gate_authorized_by: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct RunGateRecord {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    skipped_by_gate: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gate_exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    preflight_phase: Option<crate::routines::PreflightPhase>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    preflight_attempt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    completed_folder: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    saved_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gate_output: Option<String>,
+}
+
+impl RoutineGatesSidecar {
+    fn is_empty(&self) -> bool {
+        self.definitions.is_empty() && self.runs.is_empty()
+    }
+
+    fn record_definition(&mut self, def: &ox_desk_core::routines::RoutineDefinition) {
+        if !def.id.is_empty()
+            && (!def.checkout.is_folder()
+                || def.gate_command.is_some()
+                || def.gate_authorized_by.is_some())
+        {
+            self.definitions.entry(def.id.clone()).or_default().insert(
+                def.revision,
+                RevisionGateRecord {
+                    checkout: def.checkout,
+                    gate_command: def.gate_command.clone(),
+                    gate_authorized_by: def.gate_authorized_by.clone(),
+                },
+            );
+        }
+    }
+
+    fn from_owned(data: &Owned) -> Self {
+        use ox_desk_core::routines::RoutineStatus;
+        let mut sidecar = Self::default();
+        for def in data.routines.definitions.values() {
+            sidecar.record_definition(def);
+        }
+        for revs in data.routines.revisions.values() {
+            for rev in revs {
+                sidecar.record_definition(rev);
+            }
+        }
+        for entry in &data.routines.runs {
+            let skipped_by_gate = entry.run.status == RoutineStatus::SkippedByGate;
+            let has_preflight = entry.preflight_phase.is_some()
+                || entry.preflight_attempt.is_some()
+                || entry.preflight_completed_folder.is_some();
+            if skipped_by_gate || has_preflight {
+                sidecar.runs.insert(
+                    entry.run.id.clone(),
+                    RunGateRecord {
+                        skipped_by_gate,
+                        gate_exit_code: skipped_by_gate
+                            .then_some(entry.run.gate_exit_code)
+                            .flatten(),
+                        preflight_phase: entry.preflight_phase.clone(),
+                        preflight_attempt: entry.preflight_attempt.clone(),
+                        completed_folder: entry.preflight_completed_folder.clone(),
+                        saved_error: if skipped_by_gate
+                            || entry.preflight_phase
+                                == Some(crate::routines::PreflightPhase::GateStarted)
+                        {
+                            entry.run.error.clone()
+                        } else {
+                            None
+                        },
+                        gate_output: if skipped_by_gate || entry.preflight_phase.is_some() {
+                            entry.run.output.clone()
+                        } else {
+                            None
+                        },
+                    },
+                );
+            }
+        }
+        sidecar
+    }
+
+    fn restore(self, data: &mut Owned) {
+        use crate::routines::PreflightPhase;
+        use ox_desk_core::routines::RoutineStatus;
+
+        for (routine_id, by_rev) in self.definitions {
+            if let Some(def) = data.routines.definitions.get_mut(&routine_id)
+                && let Some(rec) = by_rev.get(&def.revision)
+            {
+                def.checkout = rec.checkout;
+                def.gate_command.clone_from(&rec.gate_command);
+                def.gate_authorized_by.clone_from(&rec.gate_authorized_by);
+            }
+            if let Some(revs) = data.routines.revisions.get_mut(&routine_id) {
+                for rev in revs {
+                    if let Some(rec) = by_rev.get(&rev.revision) {
+                        rev.checkout = rec.checkout;
+                        rev.gate_command.clone_from(&rec.gate_command);
+                        rev.gate_authorized_by.clone_from(&rec.gate_authorized_by);
+                    }
+                }
+            }
+        }
+
+        for (run_id, rec) in self.runs {
+            let Some(entry) = data.routines.get_mut(&run_id) else {
+                continue;
+            };
+            if rec.skipped_by_gate {
+                if !entry.sent
+                    && matches!(
+                        entry.run.status,
+                        RoutineStatus::Cancelled
+                            | RoutineStatus::SkippedByGate
+                            | RoutineStatus::Interrupted
+                    )
+                {
+                    entry.run.status = RoutineStatus::SkippedByGate;
+                    entry.run.gate_exit_code = rec.gate_exit_code;
+                    if entry.run.error.is_none() {
+                        entry.run.error = rec.saved_error;
+                    }
+                    if entry.run.output.is_none() {
+                        entry.run.output = rec.gate_output;
+                    }
+                }
+                continue;
+            }
+            match rec.preflight_phase {
+                Some(PreflightPhase::GateStarted) => {
+                    if entry.run.status == RoutineStatus::Queued {
+                        continue;
+                    }
+                    if !entry.sent
+                        && matches!(
+                            entry.run.status,
+                            RoutineStatus::Interrupted | RoutineStatus::Starting
+                        )
+                    {
+                        entry.run.status = RoutineStatus::Starting;
+                        entry.run.error = rec.saved_error;
+                        entry.preflight_phase = Some(PreflightPhase::GateStarted);
+                        entry.preflight_attempt = rec.preflight_attempt;
+                    }
+                }
+                Some(PreflightPhase::WorktreeProvisioning) => {
+                    if !entry.sent && !entry.run.status.terminal() {
+                        entry.preflight_phase = Some(PreflightPhase::WorktreeProvisioning);
+                        entry.preflight_attempt = rec.preflight_attempt;
+                    }
+                }
+                Some(PreflightPhase::Ready { folder }) => {
+                    if !entry.sent
+                        && !matches!(
+                            entry.run.status,
+                            RoutineStatus::Completed
+                                | RoutineStatus::Failed
+                                | RoutineStatus::Cancelled
+                                | RoutineStatus::SkippedByGate
+                        )
+                    {
+                        if entry.run.status == RoutineStatus::Interrupted {
+                            entry.run.status = RoutineStatus::Starting;
+                            entry.run.error = None;
+                            entry.run.folder = Some(folder.clone());
+                        }
+                        if entry.run.output.is_none() {
+                            entry.run.output = rec.gate_output;
+                        }
+                        entry.preflight_completed_folder =
+                            rec.completed_folder.or_else(|| Some(folder.clone()));
+                        entry.preflight_phase = Some(PreflightPhase::Ready { folder });
+                        entry.preflight_attempt = rec.preflight_attempt;
+                    } else if entry.sent && !entry.run.status.terminal() {
+                        entry.preflight_completed_folder = rec.completed_folder.or(Some(folder));
+                    }
+                }
+                None => {
+                    if let Some(folder) = rec.completed_folder {
+                        if !entry.sent && !entry.run.status.terminal() {
+                            entry.preflight_completed_folder = Some(folder.clone());
+                            entry.preflight_phase = Some(PreflightPhase::Ready { folder });
+                            entry.preflight_attempt = rec.preflight_attempt;
+                        } else if entry.sent && !entry.run.status.terminal() {
+                            entry.preflight_completed_folder = Some(folder);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
 
 /// Keep the original ledger readable by a rolled-back host. It ignores the optional
 /// extension, and its next write can discard that metadata. Antigravity's session
@@ -492,6 +716,27 @@ fn encode_owned(data: &Owned) -> io::Result<Vec<u8>> {
             }
         });
     }
+    if let Some(runs) = json
+        .pointer_mut("/routines/runs")
+        .and_then(Value::as_array_mut)
+    {
+        for (entry, raw) in data.routines.runs.iter().zip(runs.iter_mut()) {
+            if let Some(run_obj) = raw.get_mut("run").and_then(Value::as_object_mut) {
+                run_obj.remove("gate_exit_code");
+                if entry.run.status == ox_desk_core::routines::RoutineStatus::SkippedByGate {
+                    run_obj.insert("status".into(), Value::String("cancelled".into()));
+                } else if entry.preflight_phase
+                    == Some(crate::routines::PreflightPhase::GateStarted)
+                {
+                    run_obj.insert("status".into(), Value::String("interrupted".into()));
+                    run_obj.insert(
+                        "error".into(),
+                        Value::String(crate::routines::GATE_RESTART_ERROR.into()),
+                    );
+                }
+            }
+        }
+    }
     if !extra.arrays.is_empty() || !extra.forwarded.is_empty() {
         json[ANTIGRAVITY] = serde_json::to_value(extra)?;
     }
@@ -517,11 +762,19 @@ pub(crate) struct Ledger {
 impl Ledger {
     pub(crate) fn open(dir: &Path) -> io::Result<Self> {
         let path = dir.join(LEDGER);
-        let data = match File::open(&path) {
+        let mut data = match File::open(&path) {
             Ok(f) => decode_owned(BufReader::new(f))?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => Owned::default(),
             Err(e) => return Err(e),
         };
+        match File::open(dir.join(ROUTINE_GATES_SIDECAR)) {
+            Ok(f) => {
+                let sidecar: RoutineGatesSidecar = serde_json::from_reader(BufReader::new(f))?;
+                sidecar.restore(&mut data);
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
         Ok(Self {
             path,
             data,
@@ -634,26 +887,45 @@ impl Ledger {
         Ok(())
     }
     fn save(&self) -> io::Result<()> {
-        let tmp = self.path.with_extension("tmp");
-        let mut file = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&tmp)?;
+        let state_dir = self.path.parent().expect("state directory");
+        let sidecar_path = state_dir.join(ROUTINE_GATES_SIDECAR);
+        let sidecar = RoutineGatesSidecar::from_owned(&self.data);
+        if !sidecar.is_empty() {
+            let sidecar_bytes = serde_json::to_vec(&sidecar)?;
+            write_atomic(&sidecar_path, &sidecar_bytes)?;
+        }
         let bytes = encode_owned(&self.data)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        fs::rename(tmp, &self.path)?;
+        write_atomic(&self.path, &bytes)?;
+        if sidecar.is_empty() {
+            match fs::remove_file(&sidecar_path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
         // fsync is defined for directory descriptors on supported local filesystems.
         // Rust may use Darwin F_FULLFSYNC for File::sync_all, intended for regular files.
-        let dir = File::open(self.path.parent().expect("state directory"))?;
+        let dir = File::open(state_dir)?;
         if unsafe { libc::fsync(std::os::fd::AsRawFd::as_raw_fd(&dir)) } < 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(())
     }
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    let mut file = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&tmp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    fs::rename(tmp, path)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1030,5 +1302,276 @@ mod tests {
         assert!(restored.asks.is_empty());
         assert!(restored.transcripts.is_empty());
         assert_eq!(restored.detail["retired_approvals"], 1);
+    }
+
+    #[test]
+    fn routine_gates_ledger_rolls_back_to_ff7978a4_schema_and_survives_legacy_rewrite() {
+        use crate::routines::{GATE_RESTART_ERROR, PreflightPhase};
+        use ox_desk_core::routines::{
+            RoutineCheckout, RoutineDefinition, RoutineEvent, RoutineRoute, RoutineStatus,
+        };
+        use std::path::PathBuf;
+
+        // Exact RoutineStatus enum from `ff7978a4:app/ox-desk-core/src/routines.rs`
+        // (no `SkippedByGate` variant!).
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        enum LegacyFf7978a4Status {
+            Queued,
+            Starting,
+            Running,
+            Waiting,
+            Completed,
+            Failed,
+            Cancelled,
+            Interrupted,
+        }
+
+        // Exact RoutineDefinition from `ff7978a4` (no `checkout`, `gate_command`, `gate_authorized_by`).
+        #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+        struct LegacyFf7978a4Definition {
+            #[serde(default)]
+            id: String,
+            #[serde(default)]
+            revision: u64,
+            title: String,
+            instructions: String,
+            #[serde(default)]
+            enabled: bool,
+            #[serde(default)]
+            archived: bool,
+            #[serde(default)]
+            owner: String,
+            project: Option<String>,
+            folder: Option<PathBuf>,
+            schedule: Option<ox_desk_core::routines::RoutineSchedule>,
+            event: Option<ox_desk_core::routines::RoutineSubscription>,
+            primary: RoutineRoute,
+            backup: Option<RoutineRoute>,
+            #[serde(default)]
+            continuing: bool,
+            #[serde(default)]
+            updated_at: i64,
+            #[serde(default)]
+            updated_by: String,
+        }
+
+        // Exact RoutineRun from `ff7978a4` (no `gate_exit_code`).
+        #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+        struct LegacyFf7978a4Run {
+            id: String,
+            routine: String,
+            revision: u64,
+            occurrence: String,
+            scheduled_at: i64,
+            event: Option<RoutineEvent>,
+            status: LegacyFf7978a4Status,
+            thread: Option<String>,
+            folder: Option<PathBuf>,
+            attempts: Vec<ox_desk_core::routines::RoutineAttempt>,
+            error: Option<String>,
+            #[serde(default)]
+            output: Option<String>,
+            #[serde(default)]
+            previous_thread: Option<String>,
+            #[serde(default)]
+            can_recover: bool,
+            #[serde(default)]
+            recovered_from: Option<String>,
+        }
+
+        #[derive(Clone, PartialEq, Serialize, Deserialize)]
+        struct LegacyFf7978a4Execution {
+            run: LegacyFf7978a4Run,
+            definition: LegacyFf7978a4Definition,
+            baseline_turn: Option<String>,
+            sent: bool,
+            cancelling: bool,
+            #[serde(default)]
+            checkpoint: Option<String>,
+            #[serde(default)]
+            recovery_checkpoint: Option<crate::routines::Checkpoint>,
+            #[serde(default)]
+            last_action: Option<String>,
+        }
+
+        #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+        struct LegacyFf7978a4Routines {
+            definitions: BTreeMap<String, LegacyFf7978a4Definition>,
+            runs: Vec<LegacyFf7978a4Execution>,
+            #[serde(default)]
+            revisions: BTreeMap<String, Vec<LegacyFf7978a4Definition>>,
+            calendar_cursor: BTreeMap<String, i64>,
+            leads: BTreeMap<String, crate::routines::Lead>,
+        }
+
+        #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+        struct LegacyFf7978a4Owned {
+            #[serde(default)]
+            routines: LegacyFf7978a4Routines,
+            #[serde(default)]
+            scopes: Vec<SavedScope>,
+            reserved: u64,
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ready_wt = tmp.path().join("wt-ready");
+        fs::create_dir(&ready_wt).unwrap();
+        let mut db = Ledger::open(tmp.path()).unwrap();
+        let mut routine_id = String::new();
+        let mut skipped_run_id = String::new();
+        let mut gate_started_run_id = String::new();
+        let mut ready_run_id = String::new();
+
+        db.change(|data| {
+            let def = RoutineDefinition {
+                id: String::new(),
+                revision: 0,
+                title: "Hourly triage".into(),
+                instructions: "Triage new logs.".into(),
+                enabled: true,
+                archived: false,
+                owner: String::new(),
+                project: None,
+                folder: Some(tmp.path().to_path_buf()),
+                checkout: RoutineCheckout::Worktree,
+                gate_command: Some("test -s inbox.log".into()),
+                gate_authorized_by: Some("local-operator".into()),
+                schedule: None,
+                event: None,
+                primary: RoutineRoute {
+                    route: Route::CODEX_SUBSCRIPTION,
+                    access: ox_desk_core::runtime::Access::ReadOnly,
+                    model: None,
+                },
+                backup: None,
+                continuing: false,
+                updated_at: 0,
+                updated_by: String::new(),
+            };
+            routine_id = data
+                .routines
+                .save(def, "host-1", "local-operator", 100)
+                .unwrap();
+            let saved_def = data.routines.definitions[&routine_id].clone();
+
+            // 1. A run that finished with `RoutineStatus::SkippedByGate`.
+            skipped_run_id = data
+                .routines
+                .claim(saved_def.clone(), "manual:skip-1".into(), 101, None)
+                .unwrap();
+            let skipped = data.routines.get_mut(&skipped_run_id).unwrap();
+            skipped.run.status = RoutineStatus::SkippedByGate;
+            skipped.run.gate_exit_code = Some(7);
+            skipped.run.error = Some("Skipped by gate command (exit 7).".into());
+            skipped.run.output = Some("no inbox items".into());
+
+            // 2. A run currently in `PreflightPhase::GateStarted`.
+            gate_started_run_id = data
+                .routines
+                .claim(saved_def.clone(), "manual:gate-started-2".into(), 102, None)
+                .unwrap();
+            let started = data.routines.get_mut(&gate_started_run_id).unwrap();
+            started.run.status = RoutineStatus::Starting;
+            started.preflight_phase = Some(PreflightPhase::GateStarted);
+            started.preflight_attempt = Some("routine:gate-attempt-2".into());
+
+            // 3. A run with completed preflight (`PreflightPhase::Ready`), not yet sent.
+            ready_run_id = data
+                .routines
+                .claim(saved_def, "manual:ready-3".into(), 103, None)
+                .unwrap();
+            let ready = data.routines.get_mut(&ready_run_id).unwrap();
+            ready.run.status = RoutineStatus::Starting;
+            ready.run.folder = Some(ready_wt.clone());
+            ready.run.output = Some("gate ok".into());
+            ready.preflight_phase = Some(PreflightPhase::Ready {
+                folder: ready_wt.clone(),
+            });
+            ready.preflight_completed_folder = Some(ready_wt.clone());
+            ready.preflight_attempt = Some("routine:ready-attempt-3".into());
+        })
+        .unwrap();
+        db.reserve(100).unwrap();
+        let initial = db.data.clone();
+        drop(db);
+
+        // Verify raw `ownership-v1.json` contains no `"skipped_by_gate"` string and
+        // deserializes cleanly with the exact legacy `ff7978a4` types.
+        let ledger_path = tmp.path().join(LEDGER);
+        let raw_text = fs::read_to_string(&ledger_path).unwrap();
+        assert!(
+            !raw_text.contains("skipped_by_gate"),
+            "ownership-v1.json must never contain SkippedByGate: {raw_text}"
+        );
+        let mut legacy: LegacyFf7978a4Owned = serde_json::from_str(&raw_text).unwrap();
+        assert_eq!(legacy.routines.runs.len(), 3);
+        assert_eq!(
+            legacy.routines.runs[0].run.status,
+            LegacyFf7978a4Status::Cancelled
+        );
+        assert_eq!(
+            legacy.routines.runs[1].run.status,
+            LegacyFf7978a4Status::Interrupted,
+            "active GateStarted run must appear terminal Interrupted to a rolled-back host"
+        );
+        assert_eq!(
+            legacy.routines.runs[1].run.error.as_deref(),
+            Some(GATE_RESTART_ERROR)
+        );
+        assert_eq!(
+            legacy.routines.runs[2].run.status,
+            LegacyFf7978a4Status::Starting
+        );
+
+        // Reopening on the new host restores the exact in-memory state (`initial`).
+        assert!(Ledger::open(tmp.path()).unwrap().data == initial);
+
+        // Now simulate the rolled-back `ff7978a4` host rewriting `ownership-v1.json`
+        // (dropping unknown fields from `RoutineDefinition` / `RoutineRun` and advancing `reserved`),
+        // leaving `routine-gates-v1.json` untouched on disk.
+        legacy.reserved += 4096;
+        fs::write(&ledger_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+
+        let upgraded = Ledger::open(tmp.path()).unwrap();
+        assert_eq!(upgraded.data.reserved, legacy.reserved);
+        let restored_def = &upgraded.data.routines.definitions[&routine_id];
+        assert_eq!(restored_def.checkout, RoutineCheckout::Worktree);
+        assert_eq!(
+            restored_def.gate_command.as_deref(),
+            Some("test -s inbox.log")
+        );
+        assert_eq!(
+            restored_def.gate_authorized_by.as_deref(),
+            Some("local-operator")
+        );
+
+        let restored_skipped = upgraded.data.routines.get(&skipped_run_id).unwrap();
+        assert_eq!(restored_skipped.run.status, RoutineStatus::SkippedByGate);
+        assert_eq!(restored_skipped.run.gate_exit_code, Some(7));
+        assert_eq!(
+            restored_skipped.run.error.as_deref(),
+            Some("Skipped by gate command (exit 7).")
+        );
+
+        let restored_gate_started = upgraded.data.routines.get(&gate_started_run_id).unwrap();
+        assert_eq!(
+            restored_gate_started.preflight_phase,
+            Some(PreflightPhase::GateStarted)
+        );
+        assert_eq!(
+            restored_gate_started.preflight_attempt.as_deref(),
+            Some("routine:gate-attempt-2")
+        );
+
+        let restored_ready = upgraded.data.routines.get(&ready_run_id).unwrap();
+        assert_eq!(
+            restored_ready.preflight_phase,
+            Some(PreflightPhase::Ready { folder: ready_wt })
+        );
+        assert_eq!(
+            restored_ready.preflight_attempt.as_deref(),
+            Some("routine:ready-attempt-3")
+        );
     }
 }
