@@ -486,7 +486,8 @@ fn find_git_dirs(start: &Path) -> Option<(PathBuf, PathBuf)> {
     let mut dir = start.to_path_buf();
     loop {
         let dot_git = dir.join(".git");
-        if dot_git.is_dir() {
+        if dot_git.is_dir() && (dot_git.join("HEAD").is_file() || dot_git.join("config").is_file())
+        {
             return Some((dir, dot_git));
         }
         if dot_git.is_file()
@@ -613,5 +614,16 @@ mod tests {
             normalize_text("  line one \n  line two ").unwrap(),
             "line one line two"
         );
+    }
+
+    #[test]
+    fn canonical_project_id_ignores_empty_parent_dot_git_directory() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join(".git")).unwrap();
+        let a = root.path().join("alpha");
+        let b = root.path().join("beta");
+        std::fs::create_dir(&a).unwrap();
+        std::fs::create_dir(&b).unwrap();
+        assert_ne!(canonical_project_id(&a), canonical_project_id(&b));
     }
 }

@@ -300,12 +300,14 @@ const USAGE: &str = "Usage: ox-host COMMAND [--socket PATH] [--state-dir PATH] [
   status                    show whether the host and its login service run
   stop                      stop the host now; running turns are interrupted
   restart [--timeout SECS]  finish running turns (default bound 600s), then start the installed host
-  pair [--terminal] [--worker-host] [--commands]
+  pair [--terminal] [--worker-host] [--commands] [--json]
                             print a QR code, address and code for an invitation by this host's key;
                             --terminal adds terminal access, --worker-host lets another OX host
                             launch workers here with the same invitation, --commands lets its
                             agents run commands here unattended
   pair --window             wait five minutes for a device with this host's address to ask to pair
+  redeem --stdin [--link-host] [--json]
+                            redeem a host invitation URL from standard input on this machine
   iroh [on|off]             show, start or stop remote access by this host's own key
   relay [use ox|public | set URL [--gate ORIGIN] [--token-stdin] | off]
                             show or choose the iroh relay: OX (Helsinki), public, or your own
@@ -452,6 +454,7 @@ fn entry() -> io::Result<()> {
         (Some("policy"), rest) => pairing::mode_policy(&paths, rest),
         (Some("update"), rest) => updates::cli(&paths, rest),
         (Some("pair"), rest) => pairing::pair_cli(&paths, rest).map_err(io::Error::other),
+        (Some("redeem"), rest) => pairing::redeem_cli(&paths, rest).map_err(io::Error::other),
         (Some("iroh"), rest) => pairing::iroh(&paths, rest).map_err(io::Error::other),
         (Some("devices"), []) => pairing::devices(&paths).map_err(io::Error::other),
         (Some("terminal"), [flag]) if matches!(flag.as_str(), "-h" | "--help") => {

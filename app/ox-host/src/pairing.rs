@@ -71,7 +71,13 @@ pub fn parse_pair_args(args: &[String]) -> Result<Option<PairRequest>, String> {
 }
 
 pub fn pair_cli(paths: &Paths, args: &[String]) -> Result<(), String> {
-    let Some(request) = parse_pair_args(args)? else {
+    let json_output = args.iter().any(|a| a == "--json");
+    let filtered: Vec<String> = args
+        .iter()
+        .filter(|a| a.as_str() != "--json")
+        .cloned()
+        .collect();
+    let Some(request) = parse_pair_args(&filtered)? else {
         return Ok(());
     };
     let reply = access::run(
@@ -95,6 +101,16 @@ pub fn pair_cli(paths: &Paths, args: &[String]) -> Result<(), String> {
             reply
                 .window
                 .ok_or("The host did not open a pairing window")?;
+            if json_output {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "window": true,
+                        "origin": origin,
+                    })
+                );
+                return Ok(());
+            }
             println!("Waiting five minutes for a device to pair.");
             println!(
                 "On your phone, or in OX Desktop under Settings → Hosts → Pair a host, enter this address to ask to pair: {origin}"
@@ -108,8 +124,150 @@ pub fn pair_cli(paths: &Paths, args: &[String]) -> Result<(), String> {
             let pairing = reply
                 .pairing
                 .ok_or("The host did not issue an invitation")?;
+            if json_output {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "url": pairing.sharing_url(),
+                        "origin": origin,
+                        "short_code": pairing.short_code,
+                        "grants": grants,
+                    })
+                );
+                return Ok(());
+            }
             print!("{}", invitation_notes(grants));
             println!("{}", invitation_output(&pairing, Some(&origin))?);
+        }
+    }
+    Ok(())
+}
+
+const REDEEM_USAGE: &str = "Usage: ox host redeem --stdin [--link-host] [--json]
+  Redeem an OX host invitation (`ox://.../#pair=...` or `iroh://.../#pair=...`)
+  read from standard input, pairing this desktop and optionally linking this
+  computer's session host (`--link-host`).";
+
+pub fn redeem_cli(paths: &Paths, args: &[String]) -> Result<(), String> {
+    use std::io::BufRead as _;
+
+    let mut from_stdin = false;
+    let mut link_host = false;
+    let mut json_output = false;
+    for arg in args {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                println!("{REDEEM_USAGE}");
+                return Ok(());
+            }
+            "--stdin" => from_stdin = true,
+            "--link-host" => link_host = true,
+            "--json" => json_output = true,
+            _ => return Err(REDEEM_USAGE.into()),
+        }
+    }
+    if !from_stdin {
+        return Err(
+            "Pass the invitation URL on standard input with --stdin (never on the command line)."
+                .into(),
+        );
+    }
+    let mut line = String::new();
+    io::stdin()
+        .lock()
+        .read_line(&mut line)
+        .map_err(|e| e.to_string())?;
+    let invitation = line.trim().to_owned();
+    if invitation.is_empty() {
+        return Err("No invitation URL was given on standard input.".into());
+    }
+    let _ = ox_host_web::client::Invitation::parse(&invitation, "").map_err(|e| e.to_string())?;
+
+    let device_res = ox_host_web::paired_hosts::pair_invitation(
+        &invitation,
+        "",
+        &ox_host_web::paired_hosts::desktop_pairing_label(),
+    );
+
+    let should_link = match &device_res {
+        Ok((_, Some(grants))) => link_host || grants.host_link(),
+        Ok((_, None)) => link_host,
+        Err(_) => link_host,
+    };
+
+    let link_res = if should_link {
+        Some(access::status(paths).and_then(|_| {
+            ox_host_web::admin::request(
+                &paths.state_dir,
+                &Request::WorkerLinks {
+                    command: ox_host_web::admin::WorkerLinkAction::AddWorkerLink {
+                        address: invitation.clone(),
+                        code: String::new(),
+                    },
+                },
+            )
+            .map_err(|e| e.to_string())
+            .and_then(|reply| {
+                reply
+                    .worker_links
+                    .ok_or_else(|| "Update the local OX host to manage worker links.".into())
+            })
+        }))
+    } else {
+        None
+    };
+
+    let (id, name, origin, device_paired, host_linked, notice) = match (device_res, link_res) {
+        (Ok((saved, _)), None) => (saved.id, saved.name, saved.origin, true, false, None),
+        (Ok((saved, _)), Some(Ok(_))) => (saved.id, saved.name, saved.origin, true, true, None),
+        (Ok((_, _)), Some(Err(err))) if link_host => {
+            return Err(format!("Desktop paired, but host link failed: {err}"));
+        }
+        (Ok((saved, _)), Some(Err(err))) => (
+            saved.id,
+            saved.name,
+            saved.origin,
+            true,
+            false,
+            Some(format!("Host link failed: {err}")),
+        ),
+        (Err(dev_err), Some(Ok(linked))) => {
+            let id = linked["id"].as_str().unwrap_or_default().to_owned();
+            let name = linked["name"].as_str().unwrap_or_default().to_owned();
+            let origin = linked["origin"].as_str().unwrap_or_default().to_owned();
+            (
+                id,
+                name,
+                origin,
+                false,
+                true,
+                Some(format!(
+                    "Linked session host (desktop pairing skipped: {dev_err})"
+                )),
+            )
+        }
+        (Err(dev_err), Some(Err(link_err))) => {
+            return Err(format!("{dev_err}; host link also failed: {link_err}"));
+        }
+        (Err(dev_err), None) => return Err(dev_err.to_string()),
+    };
+
+    if json_output {
+        println!(
+            "{}",
+            serde_json::json!({
+                "id": id,
+                "name": name,
+                "origin": origin,
+                "device_paired": device_paired,
+                "host_linked": host_linked,
+                "notice": notice,
+            })
+        );
+    } else {
+        println!("Paired {name} ({origin})");
+        if let Some(notice) = notice {
+            println!("{notice}");
         }
     }
     Ok(())
@@ -1059,5 +1217,19 @@ mod tests {
         assert!(output.contains(&format!("\nInvitation  {ORIGIN}/#pair=secret")));
         assert!(!output.contains("\nAddress"));
         assert!(!output.contains("\nCode"));
+    }
+
+    #[test]
+    fn redeem_cli_requires_stdin_and_rejects_url_in_argv() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            state_dir: dir.path().join("state"),
+            socket: dir.path().join("runtime/host.sock"),
+        };
+        assert!(redeem_cli(&paths, &["--help".into()]).is_ok());
+        // Refuses missing --stdin so invitation secrets are never accepted via argv.
+        let missing_stdin = redeem_cli(&paths, &["--json".into()]).unwrap_err();
+        assert!(missing_stdin.contains("--stdin"), "{missing_stdin}");
+        assert!(redeem_cli(&paths, &[format!("{ORIGIN}/#pair=secret")]).is_err());
     }
 }

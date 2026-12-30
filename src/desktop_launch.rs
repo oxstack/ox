@@ -54,7 +54,7 @@ pub(crate) fn run(args: &[OsString]) -> Result<u8, RelayError> {
     Ok(0)
 }
 
-fn companion(program: &str) -> Result<PathBuf, RelayError> {
+pub(crate) fn companion(program: &str) -> Result<PathBuf, RelayError> {
     let sibling = env::current_exe()?.with_file_name(program);
     let mut candidates = vec![sibling];
     if let Some(path) = env::var_os("PATH") {
@@ -89,6 +89,7 @@ const HOST_COMMANDS: &[&str] = &[
     "status",
     "doctor",
     "pair",
+    "redeem",
     "iroh",
     "relay",
     "pending",
@@ -110,6 +111,7 @@ const HOST_COMMANDS: &[&str] = &[
     "routine-access",
     "memory-sync",
     "moves",
+    "commands",
     "restart",
     "stop",
     "uninstall",
@@ -118,11 +120,14 @@ const HOST_COMMANDS: &[&str] = &[
 const HOST_USAGE: &str = "Usage: ox host COMMAND
   install                   start the session host at login
   status                    show whether the host and its login service run
-  pair [--terminal] [--worker-host]
+  ssh <user@host> [opts]    bootstrap OX over SSH (if needed) and auto-pair over Iroh QUIC
+  pair [--terminal] [--worker-host] [--commands]
                             turn on remote access by this host’s key and print a QR code,
                             address and code; --terminal adds terminal access,
-                            --worker-host lets another OX host launch workers here too
+                            --worker-host lets another OX host launch workers here too,
+                            --commands lets its agents run commands here unattended
   pair --window             wait five minutes for a device with this host’s address to ask to pair
+  redeem --stdin [--json]   redeem a host invitation URL from standard input locally
   iroh [on|off]             show, start or stop remote access by this host’s own key
   relay [set URL [--gate ORIGIN] [--token-stdin] | off]
                             show or set this host’s own iroh relay and its operator token
@@ -147,6 +152,7 @@ const HOST_USAGE: &str = "Usage: ox host COMMAND
   memory-sync [<device> on|off]
                             sync non-local memories with workers, or change a worker link’s memory-sync grant
   moves <device> on|off     change whether a worker link may move sessions to this host
+  commands <device> on|off  let a linked host’s agents run commands here, or stop them
   doctor [--errors N]       check the host, remote access by its key, paired devices and stock clients
   restart [--timeout SECS]  let running turns finish, then start the installed host (after an update)
   stop                      stop the host now; running turns are interrupted
@@ -155,6 +161,7 @@ const HOST_USAGE: &str = "Usage: ox host COMMAND
 
 pub(crate) fn host(args: &[OsString]) -> Result<u8, RelayError> {
     match args.first().and_then(|a| a.to_str()) {
+        Some("ssh") => crate::host_ssh::run(&args[1..]),
         Some(command) if HOST_COMMANDS.contains(&command) => {
             Err(Command::new(companion("ox-host")?).args(args).exec().into())
         }

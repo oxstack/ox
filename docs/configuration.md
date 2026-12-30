@@ -986,9 +986,33 @@ environment.
 
 The CLI identifies its messages as coming from OX CLI.
 
+### Bootstrap and pair a remote host over SSH
+
+Use `ox host ssh <user@host>` to install (when missing), start, and pair a remote machine over OpenSSH in one command:
+
+```sh
+ox host ssh ubuntu@build.example --worker-host --commands --name "Build box"
+```
+
+| Flag | Effect |
+| --- | --- |
+| `-p <N>`, `--port <N>` | Connect on SSH port `<N>` (`1`–`65535`). |
+| `--name <label>` | Set the remote host's display name via `ox host name`. |
+| `--worker-host` | Include worker launch permissions in the invitation and link this computer's session host. |
+| `--commands` | Include unattended linked-host shell command permissions and link this computer's session host. |
+| `--terminal` | Include terminal access for the paired device registration. |
+| `--dev`, `--stable` | Choose the release channel passed to `install.sh --host` if OX must be installed on the remote. |
+| `--install-url <url>` | Override the `install.sh` URL (`https://`, `http://`, or `file:///`). Also forwards local `OX_INSTALL_BASE_URL` and `OX_ALLOW_UNSIGNED=1`. |
+| `--no-install` | Refuse to install if `ox` and `ox-host` are not already present on the remote host. |
+| `--dry-run` | Print the planned SSH probe, install, pairing, and local redemption steps without connecting. |
+
+`ox host ssh` rejects leading-`-` targets (preventing SSH option injection), passes `--` before `<target>`, quotes remote parameters as single-quoted POSIX `sh` literals, streams the one-time `ox host pair` invitation over the SSH stdout pipe without writing secrets to remote `/tmp` files or command arguments, and pipes the invitation over `stdin` to local `ox-host redeem --stdin --json`. Once redeemed, Desktop, Mobile and worker traffic flows directly over OX's end-to-end encrypted Iroh QUIC transport.
+
 ### Choose a worker host
 
-Open **Start worker** on desktop or in the web UI. **Same as parent** is the default. Choose a linked host by name, or choose **Auto** and optionally enter minimum memory in GB, CPU count, GPU and OS. The model picker includes API routes configured on the target. Pair worker hosts under **Settings → Hosts → Worker links** and register the repository on the receiver with `ox host project add DIR`.
+Open **Start worker** on desktop or in the web UI. **Same as parent** is the default. Choose a linked host by name, or choose **Auto** and optionally enter minimum memory in GB, CPU count, GPU and OS. The model picker includes API routes configured on the target. Pair worker hosts with `ox host ssh <user@host> --worker-host` or under **Settings → Hosts → Worker links**, and register the repository on the receiver with `ox host project add DIR`.
+
+To keep initial model context lean, `ox_workers` advertises its core high-frequency tools (`start_ox_worker`, `ox_worker_status`, `list_ox_workers`, `answer_ox_worker`, `recall_ox_memory`, `save_ox_memory`, `list_ox_hosts`, `list_ox_models`, and `search_ox_tools`) eagerly in `tools/list`, prunes linked-host shell and maintenance tools unless a paired host grants them (`may_run_commands`, `may_clean_disk`, or `approved_project_check`), and defers secondary toolkits (routines, worker steering and cancellation, Antigravity one-turn consultations, and standalone peer/handoff tools) behind `search_ox_tools`. Matching tools are unlocked in the session's `tools/list` (with `notifications/tools/list_changed`) and remain directly callable by exact name in `tools/call`. Set `OX_MCP_ALL_TOOLS=1` in the launcher or host environment to advertise every allowed schema eagerly.
 
 A new worker link starts with launches, memory sync and session moves on. The receiving host turns any of them off per link under **Worker links**, or with `ox host memory-sync <device> off` and `ox host moves <device> off`. `ox host memory-sync` exchanges non-`local_only` memories with links that allow it. Links paired before these grants defaulted to on keep their saved setting, and a re-paired link keeps what the receiver turned off.
 
@@ -1351,7 +1375,7 @@ OX launches the unmodified `agy acp` binary over standard input and output on yo
 - **Models and thinking level.** Model selection and the `thought_level` config option appear in the composer when advertised. Routines and workers can pin an account model listed by `agy models`.
 - **Slash commands and native fork.** Slash commands advertised by `available_commands_update` (such as `/goal`, `/compact`, `/plan`, `/swarm`, `/boost`) appear in the composer, and **Fork** uses ACP `session/fork` when advertised. `/terminal` resumes the session with `agy --resume <session-id>`.
 - **Background workers.** Antigravity runs as both parent and worker (session or `/goal` mode) on the host or standalone CLI via `start_ox_worker` and `/worker antigravity[:<model>]`, obeying project worker rules and permission ceilings.
-- **MCP tools and OX Memory.** New, reopened and forked Antigravity sessions on an OX host receive `ox_workers` over ACP (`list_ox_hosts`, `start_ox_worker`, `read_ox_thread`, `recall_ox_memory`, `save_ox_memory`, `list_ox_sessions`, `message_ox_session`, and the linked-host shell tools `open_ox_shell`, `send_ox_shell`, `read_ox_shell`, `close_ox_shell`, `list_ox_shells`). When `agy` advertises `_meta.antigravity.systemPrompt.append`, OX appends session instructions and the budgeted Tier-1 pinned OX memory brief via ACP `_meta` on session creation, load and fork, keeping only per-turn sender context in `ox://turn-context`. Older builds fall back to `ox://turn-context` on the first turn. Antigravity’s Google account route can receive at most `private` memory.
+- **MCP tools and OX Memory.** New, reopened and forked Antigravity sessions on an OX host receive `ox_workers` over ACP (`list_ox_hosts`, `start_ox_worker`, `ox_worker_status`, `list_ox_workers`, `answer_ox_worker`, `list_ox_models`, `recall_ox_memory`, `save_ox_memory`, `search_ox_tools`, hosted session/handoff tools `read_ox_thread`, `list_ox_sessions`, `message_ox_session`, and—when granted by a linked host or unlocked via `search_ox_tools`—routines, host maintenance, and the linked-host shell tools `open_ox_shell`, `send_ox_shell`, `read_ox_shell`, `close_ox_shell`, `list_ox_shells`; set `OX_MCP_ALL_TOOLS=1` to advertise all schemas eagerly). When `agy` advertises `_meta.antigravity.systemPrompt.append`, OX appends session instructions and the budgeted Tier-1 pinned OX memory brief via ACP `_meta` on session creation, load and fork, keeping only per-turn sender context in `ox://turn-context`. Older builds fall back to `ox://turn-context` on the first turn. Antigravity’s Google account route can receive at most `private` memory.
 - **Handoffs.** Carried `<ox-handoff>` history escapes slash commands inside quoted source turns so Antigravity does not execute old slash commands from the source transcript while still honoring any slash command in your new request. [Antigravity CLI and ACP setup](https://antigravity.google/docs/cli/acp/) · [ACP prompt content](https://agentclientprotocol.com/protocol/prompt-turn)
 
 ### Ask Antigravity for a design review
