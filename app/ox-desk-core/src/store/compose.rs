@@ -212,6 +212,21 @@ impl Store {
         }
     }
 
+    /// Retire an input before transferring drafts to a replacement store.
+    /// Use the same delivery evidence as ending the session: a queued first
+    /// message or account check is unsent, but a lost native receipt is not.
+    pub fn retire_input(&mut self, thread: &str) {
+        match self.promotions.get(thread) {
+            Some(Promotion::Resuming) => self.cancel_held_resume(thread),
+            Some(Promotion::Claude(_)) => {
+                // If the process is already gone, delivery remains unknown.
+                let _ = self.claude_end(thread);
+            }
+            Some(Promotion::Codex) | None => self.cancel_tracked_codex_input(thread),
+            _ => (),
+        }
+    }
+
     pub(super) fn forget_delivery(&mut self, pending: &Pending) {
         // Account checks and resume requests cannot have delivered a turn.
         if let Pending::Compose(Operation::Send(send)) = pending
@@ -648,11 +663,17 @@ impl Store {
                 continue;
             }
             let t = self.transcripts.get(&id);
-            let opening = matches!(self.state, Connection::Connecting)
-                || t.is_some_and(|t| t.loading || (t.ready && !t.verified));
+            let opening = !matches!(
+                self.state,
+                Connection::Closed(_) | Connection::SignInRequired
+            ) && (matches!(self.state, Connection::Connecting)
+                || t.is_some_and(|t| t.loading || (t.ready && !t.verified)));
             if opening && t.is_none_or(|t| t.error.is_none()) {
                 self.resume_sends.insert(id);
             } else {
+                if let Some(t) = self.transcripts.get_mut(&id) {
+                    t.loading = false;
+                }
                 self.resume_senders.remove(&id);
                 self.resume_commands.remove(&id);
                 self.ended_threads.insert(id.clone());
@@ -3202,6 +3223,39 @@ mod tests {
         store.failed(pending, "fixture refused to open".into());
         assert_eq!(store.next_access(), Some(Access::ReadOnly));
         assert_eq!(store.draft(None), "retry me");
+    }
+
+    #[test]
+    fn promoted_codex_resume_rejects_failed_startup_without_link_close() {
+        for failure in [Some(Pending::Initialize), Some(Pending::Account), None] {
+            let mut store = ready();
+            store.state = Connection::Connecting;
+            store.restore_ended("saved", "saved", 1, None);
+            store
+                .dispatch(crate::actions::Action::SendText(
+                    Some("saved".into()),
+                    "follow up".into(),
+                ))
+                .unwrap();
+            store.track_promotion("saved");
+            store.drain(vec![], std::time::Instant::now());
+            assert!(store.transcripts["saved"].loading);
+            assert!(store.take_promotion_result("saved").is_none());
+
+            if let Some(failure) = failure {
+                store.failed(failure, "startup failed".into());
+            } else {
+                store.apply(LinkEvent::SignInRequired);
+            }
+            store.drain(vec![], std::time::Instant::now());
+            assert!(!store.transcripts["saved"].loading);
+            assert!(store.resume_sends.is_empty());
+            assert!(matches!(
+                store.take_promotion_result("saved"),
+                Some(PromotionResult::Rejected(_))
+            ));
+            assert_eq!(store.draft(Some("saved")), "");
+        }
     }
 
     fn held_codex_resume(promoted: bool) -> (Store, String) {
