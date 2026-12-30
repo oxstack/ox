@@ -31,7 +31,3 @@ inherits = "dev"
 # GPUI's `stacker` feature is what bounds element depth; optimization keeps
 # frames small and the app fast while retaining debug checks.
 opt-level = 1
-
-[profile.release]
-lto = "thin"
-strip = "symbols"

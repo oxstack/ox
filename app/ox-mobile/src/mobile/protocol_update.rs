@@ -44,6 +44,19 @@ impl UpdateView for Mobile {
 }
 
 impl Mobile {
+    pub(super) fn protocol_card_screen(&self) -> bool {
+        matches!(
+            self.screen,
+            Screen::Projects
+                | Screen::Project
+                | Screen::Catalog
+                | Screen::Sessions
+                | Screen::Conversation
+                | Screen::Folders
+                | Screen::Routes
+        )
+    }
+
     pub(super) fn protocol_card(
         &mut self,
         window: &mut Window,
@@ -72,18 +85,7 @@ impl Mobile {
         }
         let state = &self.protocol_update;
         let issue = state.mismatch?;
-        if state.dismissed
-            || !matches!(
-                self.screen,
-                Screen::Projects
-                    | Screen::Project
-                    | Screen::Catalog
-                    | Screen::Sessions
-                    | Screen::Conversation
-                    | Screen::Folders
-                    | Screen::Routes
-            )
-        {
+        if state.dismissed || !self.protocol_card_screen() {
             return None;
         }
         let p = Palette::get(cx);

@@ -8216,6 +8216,7 @@ impl Render for Mobile {
                     .when_some(
                         self.error.as_ref().filter(|e| {
                             self.client.is_none()
+                                || !self.protocol_card_screen()
                                 || crate::protocol_update::Mismatch::parse(e).is_none()
                         }),
                         |root, error| {
