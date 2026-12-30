@@ -128,6 +128,11 @@ mod platform;
 mod preferences;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod probe;
+#[path = "../../common/protocol_update.rs"]
+mod protocol_update;
+#[cfg(any(target_os = "ios", target_os = "android"))]
+#[path = "../../common/protocol_update_task.rs"]
+mod protocol_update_task;
 #[cfg(all(test, not(any(target_os = "ios", target_os = "android"))))]
 #[path = "providers/catalog.rs"]
 mod provider_catalog;

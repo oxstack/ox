@@ -435,6 +435,13 @@ impl Catalog {
         matches!(self.state, State::Refused)
     }
 
+    pub(crate) fn disconnect_reason(&self) -> Option<&str> {
+        if let State::Disconnected(reason) = &self.state {
+            Some(reason)
+        } else {
+            None
+        }
+    }
     pub(crate) fn disconnected(&self) -> bool {
         matches!(self.state, State::Disconnected(_))
     }
@@ -722,7 +729,12 @@ impl Catalog {
             Ok(watch) => watch,
             Err(error) => {
                 match error.kind() {
-                    io::ErrorKind::Unsupported => self.state = State::UpdateHost,
+                    io::ErrorKind::Unsupported
+                        if crate::protocol_update::Mismatch::parse(&error.to_string())
+                            .is_none() =>
+                    {
+                        self.state = State::UpdateHost
+                    }
                     io::ErrorKind::PermissionDenied => self.state = State::Refused,
                     kind if reconnect::transient(kind) => self.lost(error.to_string()),
                     _ => self.state = State::Disconnected(error.to_string()),
@@ -1106,7 +1118,9 @@ impl Catalog {
                 view = view.child(entity.read(cx).refused_card(entity, true, window, cx));
             }
             State::Disconnected(message) => {
-                if self.dismissed_disconnect.as_deref() != Some(message.as_str()) {
+                if crate::protocol_update::Mismatch::parse(message).is_none()
+                    && self.dismissed_disconnect.as_deref() != Some(message.as_str())
+                {
                     let dismissed = message.clone();
                     let next = if self.is_active() {
                         "OX keeps trying."

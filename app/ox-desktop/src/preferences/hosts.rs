@@ -732,7 +732,7 @@ pub(super) fn starting_mode(
 }
 
 /// Ask a host about its updates, or change how it installs them.
-pub(super) fn update_command(host: Option<&SavedHost>, command: Command) -> io::Result<Status> {
+pub(crate) fn update_command(host: Option<&SavedHost>, command: Command) -> io::Result<Status> {
     if let Some(host) = host {
         return host.updates(command);
     }

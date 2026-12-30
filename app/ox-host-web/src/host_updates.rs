@@ -27,6 +27,16 @@ pub struct Status {
     pub message: String,
 }
 
+/// A status read should follow a scheduled or running installation.
+pub fn status_in_progress(status: &Status) -> bool {
+    status.scheduled
+        || status.message.starts_with("Checking")
+        || status.message.starts_with("Waiting")
+        || status.message.starts_with("Installing")
+        || status.message.starts_with("Restarting")
+        || status.message.starts_with("Update scheduled")
+}
+
 /// The body of the signed `settings` request that carries one [`Command`].
 ///
 /// The paired native clients share this envelope with the host's settings

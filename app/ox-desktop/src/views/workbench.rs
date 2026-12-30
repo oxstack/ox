@@ -2429,7 +2429,11 @@ impl Workbench {
                     ),
             );
         let mut notices: Vec<AnyElement> = Vec::new();
-        if let Some(error) = self.launch_error.as_deref().filter(|_| !self.connecting) {
+        if let Some(error) = self
+            .launch_error
+            .as_deref()
+            .filter(|e| !self.connecting && crate::protocol_update::Mismatch::parse(e).is_none())
+        {
             let error = if unavailable && unsafe_folder.is_none() {
                 reconnect_message(error)
             } else {
@@ -2479,6 +2483,7 @@ impl Workbench {
                 Connection::Closed(message)
                     if !self.connecting
                         && self.launch_error.is_none()
+                        && crate::protocol_update::Mismatch::parse(message).is_none()
                         && self.dismissed_connection_error.as_deref() != Some(message.as_str()) =>
                 {
                     let dismissed = message.clone();

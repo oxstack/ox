@@ -17,22 +17,13 @@ use gpui::{
 use gpui_component::{ActiveTheme as _, Disableable as _, Selectable as _};
 use ox_host_web::{
     client::{self, PairedClient},
-    host_updates::{self, Channel, Command, Mode, Status},
+    host_updates::{self, Channel, Command, Mode, Status, status_in_progress},
 };
 use std::{io, time::Duration};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(3);
 const MAX_POLL_INTERVAL: Duration = Duration::from_secs(30);
 const MAX_POLL_FAILURES: u32 = 8;
-
-fn status_in_progress(status: &Status) -> bool {
-    status.scheduled
-        || status.message.starts_with("Checking")
-        || status.message.starts_with("Waiting")
-        || status.message.starts_with("Installing")
-        || status.message.starts_with("Restarting")
-        || status.message.starts_with("Update scheduled")
-}
 
 #[derive(Default)]
 pub(crate) struct Updates {
@@ -76,7 +67,7 @@ impl Updates {
     }
 }
 
-async fn send(client: PairedClient, command: Command) -> io::Result<Status> {
+pub(crate) async fn send(client: PairedClient, command: Command) -> io::Result<Status> {
     let reply = client.settings(host_updates::request(command)).await?;
     serde_json::from_value(reply).map_err(io::Error::other)
 }

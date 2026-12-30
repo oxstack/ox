@@ -10,6 +10,7 @@ pub(crate) mod layout;
 mod navigator;
 mod overlays;
 mod palette;
+mod protocol_update;
 mod shortcuts;
 mod subscriptions;
 use super::model_picker::{self, ModelPicker, ModelPickerEvent};
@@ -273,6 +274,7 @@ pub struct Host {
     measure_from: Option<gpui::FrameDurationSnapshot>,
     _probe: Option<platform::probe::Socket>,
     message: Option<String>,
+    protocol_update: crate::protocol_update::Recovery,
     error_report_opening: bool,
     /// Set when first-run onboarding opened Providers: models known then; a newly saved one becomes the route.
     provider_onboarding: Option<(EntityId, Vec<String>)>,
@@ -442,6 +444,7 @@ impl Host {
             choose_route: None,
             stats,
             message,
+            protocol_update: Default::default(),
             error_report_opening: false,
             provider_onboarding: None,
             subscriptions: Default::default(),
@@ -4395,6 +4398,7 @@ impl Host {
 
     fn draw(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.remember_layout(window, cx);
+        let protocol_card = self.protocol_card(window, cx);
         let p = Palette::get(cx);
         if self.stats && self._probe.is_none() {
             eprintln!("desk-stats {}", self.snapshot(window, cx));
@@ -5031,7 +5035,7 @@ impl Host {
             .when_some(
                 // The pane header already shows its own connection error: say it once.
                 self.message.clone().filter(|m| {
-                    self.panes[self.active].read(cx).visible_error() != Some(m.as_str())
+                    crate::protocol_update::Mismatch::parse(m).is_none() && self.panes[self.active].read(cx).visible_error() != Some(m.as_str())
                 }),
                 |d, m| {
                     d.child(div().px(gutter).pb(px(SPACE_S)).child(
@@ -5175,6 +5179,7 @@ impl Host {
                             .flex_1()
                             .min_h_0()
                             .min_w_0()
+                            .children(protocol_card)
                             .child(match &self.preferences {
                                 Some(view) => view.clone().into_any_element(),
                                 None => self.panes[self.active].clone().into_any_element(),

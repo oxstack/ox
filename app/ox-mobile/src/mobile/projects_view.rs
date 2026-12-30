@@ -2005,7 +2005,13 @@ impl Mobile {
                 // A host that refused this phone has one way forward: its card.
                 let refused = self.catalog.refused();
                 let start = button("new-thread", "New thread");
-                let start = if self.busy {
+                let start = if !self.protocol_update.dismissed
+                    && matches!(
+                        self.protocol_update.mismatch,
+                        Some(crate::protocol_update::Mismatch::Host(_))
+                    ) {
+                    start.h(px(arcade::PRIMARY_HEIGHT))
+                } else if self.busy {
                     arcade::disabled_keycap(start, palette)
                 } else if refused {
                     start.h(px(arcade::PRIMARY_HEIGHT))
