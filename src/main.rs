@@ -23,6 +23,7 @@ mod desktop_state;
 mod diagnostics;
 mod help;
 mod host_lifetime;
+mod host_ssh;
 mod managed_install;
 mod memory_cli;
 mod model_cache;
