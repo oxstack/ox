@@ -94,9 +94,6 @@ impl Store {
         // replica. A replica that never applied a cursor cannot resume.
         let first = !remote.resume.closed;
         self.remote_mut().resume.closed = true;
-        // The snapshot will show accepted entries. Never replay an uncertain
-        // enqueue or allow an abandoned receipt to lock the private draft.
-        self.remote_mut().queue_receipts.clear();
         if !first || self.remote().is_some_and(|r| r.resume.applied.is_none()) {
             return false;
         }

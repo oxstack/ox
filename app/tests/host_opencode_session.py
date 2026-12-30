@@ -297,7 +297,15 @@ def exercise(root, host, ox, stock, provider, network):
                 "mention",
             ], state["capabilities"]
             row = next(row for row in state["sessions"] if row["id"] == thread)
-            assert set(row["capabilities"]) == {"open", "access", "queue_access", "end", "stop", "move_session"}, row
+            assert set(row["capabilities"]) == {
+                "open",
+                "prompt_queue",
+                "access",
+                "queue_access",
+                "end",
+                "stop",
+                "move_session",
+            }, row
             if idle_switches is not None:
                 active_switches = route_worker_switches(local.pid)
                 time.sleep(.35)

@@ -52,7 +52,7 @@ pub struct Remote {
     /// The newest host draft restore applied per session.
     restored_seen: HashMap<String, String>,
     /// Submitted input awaiting its host acknowledgement or Antigravity image result.
-    queue_receipts: HashMap<String, (String, crate::mentions::QueuedPrompt)>,
+    queue_receipts: HashMap<String, (String, QueueReceipt)>,
     pending: HashMap<String, PendingInput>,
     /// Input a replacement replica got back from its predecessor because the host never
     /// acknowledged it. The host may still have received it, so it waits in the composer
@@ -128,6 +128,17 @@ pub struct UnconfirmedSend {
     pub after: Option<crate::transcript::ItemKey>,
 }
 
+enum QueueReceipt {
+    Enqueue {
+        prompt: crate::mentions::QueuedPrompt,
+        seen: usize,
+        after: Option<crate::transcript::ItemKey>,
+    },
+    Edit {
+        text: String,
+    },
+}
+
 struct Unconfirmed {
     request: String,
     owner: Option<String>,
@@ -135,6 +146,7 @@ struct Unconfirmed {
     images: Vec<crate::mentions::ImageInput>,
     seen: usize,
     after: Option<crate::transcript::ItemKey>,
+    queued_id: Option<String>,
 }
 
 impl Unconfirmed {
@@ -189,6 +201,7 @@ fn lost_stops(stops: HashMap<String, StopRequest>) -> HashMap<String, StopReques
 impl Remote {
     pub(super) fn has_pending(&self) -> bool {
         !self.pending.is_empty()
+            || !self.queue_receipts.is_empty()
             || !self.sending.is_empty()
             || !self.answering_asks.is_empty()
             || !self.unconfirmed.is_empty()
@@ -579,6 +592,7 @@ impl Store {
                     images: vec![],
                     seen: send.seen,
                     after: send.after,
+                    queued_id: None,
                 });
             }
         }
@@ -970,17 +984,10 @@ impl Store {
             Action::EditQueuedPrompt(thread, id, text) => {
                 let key =
                     self.forward_id(Action::EditQueuedPrompt(thread.clone(), id, text.clone()))?;
-                // Edit sends text only. Compare the ack against the local draft
-                // at submission, including any chips added during editing.
-                let draft = crate::mentions::QueuedPrompt {
-                    text,
-                    contexts: self.contexts(Some(&thread)).to_vec(),
-                    attachments: self.draft_images(Some(&thread)).to_vec(),
-                    ..Default::default()
-                };
+                // Edit sends text only; retain any local chips/attachments added during editing.
                 self.remote_mut()
                     .queue_receipts
-                    .insert(key, (thread, draft));
+                    .insert(key, (thread, QueueReceipt::Edit { text }));
             }
             Action::QueuePrompt(thread, ref prompt) => {
                 if !self.can_queue(&thread) || !prompt.valid() {
@@ -990,7 +997,20 @@ impl Store {
                 }
                 let copy = prompt.clone();
                 let key = self.forward_id(Action::QueuePrompt(thread.clone(), copy.clone()))?;
-                self.remote_mut().queue_receipts.insert(key, (thread, copy));
+                let owner = Some(thread.clone());
+                self.remote_mut().unconfirmed.retain(|u| u.owner != owner);
+                let (seen, after) = self.send_mark(Some(&thread), self.drafts.get(&owner));
+                self.remote_mut().queue_receipts.insert(
+                    key,
+                    (
+                        thread,
+                        QueueReceipt::Enqueue {
+                            prompt: copy,
+                            seen,
+                            after,
+                        },
+                    ),
+                );
             }
             Action::Submit(owner) => {
                 if !self.can_send(owner.as_deref()) || self.sending(owner.as_deref()) {
@@ -1195,12 +1215,29 @@ impl Store {
                 self.reconcile_unconfirmed();
             }
             Server::Ack { id } => {
-                if let Some((thread, p)) = self.remote_mut().queue_receipts.remove(&id) {
+                if let Some((thread, receipt)) = self.remote_mut().queue_receipts.remove(&id) {
                     let owner = Some(thread);
-                    if self.drafts.get(&owner).is_some_and(|d| {
-                        d.text == p.text && d.images == p.attachments && d.contexts == p.contexts
-                    }) {
-                        self.drafts.remove(&owner);
+                    match receipt {
+                        QueueReceipt::Enqueue { prompt: p, .. } => {
+                            if self.drafts.get(&owner).is_some_and(|d| {
+                                d.text == p.text
+                                    && d.images == p.attachments
+                                    && d.contexts == p.contexts
+                            }) {
+                                self.drafts.remove(&owner);
+                            }
+                        }
+                        QueueReceipt::Edit { text } => {
+                            let remove = self.drafts.get_mut(&owner).is_some_and(|d| {
+                                if d.text == text {
+                                    d.text.clear();
+                                }
+                                d.text.is_empty() && d.images.is_empty() && d.contexts.is_empty()
+                            });
+                            if remove {
+                                self.drafts.remove(&owner);
+                            }
+                        }
                     }
                     self.changed.mark(Changed::NOTICE | Changed::DRAFT);
                 }
@@ -1330,6 +1367,32 @@ impl Store {
                 images,
                 seen: input.seen,
                 after: input.after,
+                queued_id: None,
+            });
+        }
+        let mut unacked_queues: Vec<_> = std::mem::take(&mut old.queue_receipts)
+            .into_iter()
+            .filter_map(|(request, (thread, receipt))| match receipt {
+                QueueReceipt::Enqueue {
+                    prompt,
+                    seen,
+                    after,
+                } => Some((request, thread, prompt, seen, after)),
+                QueueReceipt::Edit { .. } => None,
+            })
+            .collect();
+        unacked_queues.sort_by_key(|(_, _, _, seen, _)| *seen);
+        for (request, thread, prompt, seen, after) in unacked_queues {
+            restored_pending = Some(UNCONFIRMED_SEND);
+            let text = crate::mentions::attributed(&prompt.text, &prompt.contexts);
+            unconfirmed.push(Unconfirmed {
+                request,
+                owner: Some(thread),
+                text,
+                images: prompt.attachments,
+                seen,
+                after,
+                queued_id: Some(prompt.id),
             });
         }
         if drafts.is_empty()
@@ -1391,7 +1454,16 @@ impl Store {
                                     None => t.user_messages(&text, &attachments) > u.seen,
                                 }
                         });
-            if delivered {
+            let queued =
+                u.queued_id
+                    .as_deref()
+                    .zip(u.owner.as_deref())
+                    .is_some_and(|(qid, owner)| {
+                        self.prompt_queues
+                            .get(owner)
+                            .is_some_and(|q| q.iter().any(|p| p.id == qid))
+                    });
+            if queued || delivered {
                 self.drafts.remove(&u.owner);
                 self.notice = None;
                 self.remote_mut().restored_notice = None;
@@ -2764,7 +2836,7 @@ mod local_command_tests {
         let action = s.use_tool(owner, ComposerTool::Save("q".into())).unwrap();
         s.dispatch(action).unwrap();
         s.apply_host(Server::Ack { id: "edit".into() }).unwrap();
-        assert!(s.draft(owner).is_empty() && s.contexts(owner).is_empty());
+        assert!(s.draft(owner).is_empty() && s.contexts(owner).len() == 1);
     }
     #[test]
     fn a_queue_receipt_cannot_consume_a_newer_private_draft() {
@@ -3256,6 +3328,7 @@ mod local_command_tests {
             images: vec![],
             seen: 0,
             after: None,
+            queued_id: None,
         });
         let mut store = Store::remote_client(profile(), |_, _| Ok("id".into()));
         store.restore_replica_drafts(drafts);
@@ -3326,6 +3399,7 @@ mod local_command_tests {
                 turn: "last".into(),
                 item: "last".into(),
             }),
+            queued_id: None,
         });
         let mut store = Store::remote_client(profile(), |_, _| Ok("id".into()));
         store.restore_replica_drafts(drafts);
@@ -4374,5 +4448,119 @@ mod linked_shell_grant_tests {
             sent.lock().unwrap().as_slice(),
             [Action::ReadItems(id, None)] if id == "old"
         ));
+    }
+
+    #[test]
+    fn edit_queued_prompt_ack_preserves_context_chips_added_while_editing() {
+        let profile = Profile {
+            project: "/p".into(),
+            route: Runtime::Codex.route(None),
+            provider: "openai".into(),
+        };
+        let mut store = Store::remote_client(profile, |_, _| Ok("edit-1".into()));
+        store.edit(Some("lead"), "Updated follow-up".into());
+        store
+            .contexts_mut(Some("lead"))
+            .push(crate::mentions::ComposerContext::MessageQuote {
+                role: "Agent".into(),
+                excerpt: "Keep this quote".into(),
+            });
+        store
+            .dispatch(Action::EditQueuedPrompt(
+                "lead".into(),
+                "q-1".into(),
+                "Updated follow-up".into(),
+            ))
+            .unwrap();
+        store
+            .apply_host(Server::Ack {
+                id: "edit-1".into(),
+            })
+            .unwrap();
+        assert_eq!(store.draft(Some("lead")), "");
+        assert_eq!(store.contexts(Some("lead")).len(), 1);
+    }
+
+    #[test]
+    fn unacknowledged_queue_prompt_carries_across_replica_replacement_and_reconciles() {
+        use crate::host_protocol::{Cursor, Scope, ScopeState, SessionView, Timeline};
+        use serde_json::json;
+
+        let make_profile = || Profile {
+            project: "/p".into(),
+            route: Runtime::Codex.route(None),
+            provider: "openai".into(),
+        };
+        let scope = Scope {
+            project: "/p".into(),
+            route: Runtime::Codex.route(None),
+        };
+        let ready_snapshot = |queue_entries: serde_json::Value| Server::Snapshot {
+            cursor: Cursor {
+                epoch: "e".into(),
+                seq: 1,
+            },
+            scopes: vec![ScopeState {
+                scope: scope.clone(),
+                connection: "ready".into(),
+                capabilities: vec![],
+                sessions: vec![SessionView {
+                    id: "lead".into(),
+                    title: "Lead".into(),
+                    parent: None,
+                    status: "running".into(),
+                    updated_at: 1,
+                    capabilities: vec![
+                        "open".into(),
+                        crate::host_protocol::PROMPT_QUEUE_CAPABILITY.into(),
+                    ],
+                    detail: json!({}),
+                }],
+                asks: vec![],
+                transcripts: [(
+                    "lead".into(),
+                    Timeline {
+                        items: vec![],
+                        detail: json!({"ready": true, "active": "t1"}),
+                        hidden: 0,
+                        synced: Default::default(),
+                    },
+                )]
+                .into(),
+                detail: json!({"prompt_queue": {"lead": queue_entries}}),
+                synced: Default::default(),
+            }],
+        };
+
+        let mut old = Store::remote_client(make_profile(), |_, _| Ok("q-req-1".into()));
+        old.apply_host(ready_snapshot(json!([]))).unwrap();
+        old.edit(Some("lead"), "Run clippy next".into());
+        let prompt = crate::mentions::QueuedPrompt {
+            id: "q-42".into(),
+            text: "Run clippy next".into(),
+            contexts: vec![],
+            attachments: vec![],
+            created_at: 1,
+        };
+        old.dispatch(Action::QueuePrompt("lead".into(), prompt))
+            .unwrap();
+        // Connection drops before Ack arrives.
+        let saved = old.take_replica_drafts().expect("saved drafts");
+        let mut fresh = Store::remote_client(make_profile(), |_, _| Ok("id".into()));
+        fresh.restore_replica_drafts(saved);
+        assert_eq!(fresh.draft(Some("lead")), "Run clippy next");
+        assert!(fresh.notice().is_some());
+
+        // Host snapshot confirms the follow-up was queued: local copy and warning clear.
+        fresh
+            .apply_host(ready_snapshot(json!([{
+                "id": "q-42",
+                "text": "Run clippy next",
+                "preview": "Run clippy next",
+                "created_at": 1
+            }])))
+            .unwrap();
+        assert_eq!(fresh.draft(Some("lead")), "");
+        assert!(fresh.notice().is_none());
     }
 }
