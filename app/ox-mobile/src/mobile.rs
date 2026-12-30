@@ -2539,6 +2539,7 @@ impl Mobile {
                     || self.store().is_some_and(|store| {
                         !store.draft_images(self.owner()).is_empty()
                             || !store.contexts(self.owner()).is_empty()
+                            || store.editing_prompt(self.owner()).is_some()
                     });
                 self.edit_conversation(text);
                 self.clear_mention_search();
@@ -13979,6 +13980,7 @@ impl Mobile {
         #[cfg(target_os = "android")]
         let has_input = store.is_some_and(|store| {
             !store.contexts(owner).is_empty()
+                || store.editing_prompt(owner).is_some()
                 || native_transcript::has_draft_input(
                     store.draft(owner),
                     store.draft_images(owner).len(),

@@ -231,7 +231,8 @@ impl Workbench {
             && (native_command(store, key) || attachments_ready(store, key))
             && (!draft.trim().is_empty()
                 || !store.draft_images(key).is_empty()
-                || !store.contexts(key).is_empty());
+                || !store.contexts(key).is_empty()
+                || store.editing_prompt(key).is_some());
         let enter_sends = cx
             .global::<crate::preferences::behavior::Active>()
             .enter_sends;
