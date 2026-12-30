@@ -221,60 +221,118 @@ pub fn redeem_cli(paths: &Paths, args: &[String]) -> Result<(), String> {
         None
     };
 
-    let (id, name, origin, device_paired, host_linked, notice) = match (device_res, link_res) {
-        (Ok((saved, _)), None) => (saved.id, saved.name, saved.origin, true, false, None),
-        (Ok((saved, _)), Some(Ok(_))) => (saved.id, saved.name, saved.origin, true, true, None),
-        (Ok((_, _)), Some(Err(err))) if link_host => {
-            return Err(format!("Desktop paired, but host link failed: {err}"));
-        }
-        (Ok((saved, _)), Some(Err(err))) => (
-            saved.id,
-            saved.name,
-            saved.origin,
-            true,
-            false,
-            Some(format!("Host link failed: {err}")),
-        ),
-        (Err(dev_err), Some(Ok(linked))) => {
-            let id = linked["id"].as_str().unwrap_or_default().to_owned();
-            let name = linked["name"].as_str().unwrap_or_default().to_owned();
-            let origin = linked["origin"].as_str().unwrap_or_default().to_owned();
-            (
-                id,
-                name,
-                origin,
-                false,
-                true,
-                Some(format!(
-                    "Linked session host (desktop pairing skipped: {dev_err})"
-                )),
-            )
-        }
-        (Err(dev_err), Some(Err(link_err))) => {
-            return Err(format!("{dev_err}; host link also failed: {link_err}"));
-        }
-        (Err(dev_err), None) => return Err(dev_err.to_string()),
-    };
+    let outcome = build_redeem_outcome(
+        device_res
+            .map(|(saved, _)| (saved.id, saved.name, saved.origin))
+            .map_err(|e| e.to_string()),
+        link_res,
+        link_host,
+        json_output,
+    )?;
 
     if json_output {
-        println!(
-            "{}",
-            serde_json::json!({
-                "id": id,
-                "name": name,
-                "origin": origin,
-                "device_paired": device_paired,
-                "host_linked": host_linked,
-                "notice": notice,
-            })
-        );
+        println!("{}", outcome.to_json());
     } else {
-        println!("Paired {name} ({origin})");
-        if let Some(notice) = notice {
+        println!("Paired {} ({})", outcome.name, outcome.origin);
+        if let Some(notice) = outcome.notice {
             println!("{notice}");
         }
     }
     Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct RedeemOutcome {
+    id: String,
+    name: String,
+    origin: String,
+    device_paired: bool,
+    host_linked: bool,
+    notice: Option<String>,
+    error: Option<String>,
+}
+
+impl RedeemOutcome {
+    fn to_json(&self) -> serde_json::Value {
+        let mut receipt = serde_json::json!({
+            "id": self.id,
+            "name": self.name,
+            "origin": self.origin,
+            "device_paired": self.device_paired,
+            "host_linked": self.host_linked,
+            "notice": self.notice,
+        });
+        if let Some(err) = &self.error {
+            receipt["error"] = serde_json::Value::String(err.clone());
+        }
+        receipt
+    }
+}
+
+fn build_redeem_outcome(
+    device_res: Result<(String, String, String), String>,
+    link_res: Option<Result<serde_json::Value, String>>,
+    link_host: bool,
+    json_output: bool,
+) -> Result<RedeemOutcome, String> {
+    match (device_res, link_res) {
+        (Ok((id, name, origin)), None) => Ok(RedeemOutcome {
+            id,
+            name,
+            origin,
+            device_paired: true,
+            host_linked: false,
+            notice: None,
+            error: None,
+        }),
+        (Ok((id, name, origin)), Some(Ok(_))) => Ok(RedeemOutcome {
+            id,
+            name,
+            origin,
+            device_paired: true,
+            host_linked: true,
+            notice: None,
+            error: None,
+        }),
+        (Ok((_, _, _)), Some(Err(err))) if link_host && !json_output => {
+            Err(format!("Desktop paired, but host link failed: {err}"))
+        }
+        (Ok((id, name, origin)), Some(Err(err))) => {
+            let detail = if link_host {
+                format!("Desktop paired, but host link failed: {err}")
+            } else {
+                format!("Host link failed: {err}")
+            };
+            Ok(RedeemOutcome {
+                id,
+                name,
+                origin,
+                device_paired: true,
+                host_linked: false,
+                notice: Some(detail.clone()),
+                error: Some(detail),
+            })
+        }
+        (Err(dev_err), Some(Ok(linked))) => {
+            let id = linked["id"].as_str().unwrap_or_default().to_owned();
+            let name = linked["name"].as_str().unwrap_or_default().to_owned();
+            let origin = linked["origin"].as_str().unwrap_or_default().to_owned();
+            let detail = format!("Linked session host (desktop pairing skipped: {dev_err})");
+            Ok(RedeemOutcome {
+                id,
+                name,
+                origin,
+                device_paired: false,
+                host_linked: true,
+                notice: Some(detail.clone()),
+                error: Some(detail),
+            })
+        }
+        (Err(dev_err), Some(Err(link_err))) => {
+            Err(format!("{dev_err}; host link also failed: {link_err}"))
+        }
+        (Err(dev_err), None) => Err(dev_err),
+    }
 }
 
 /// What the operator should know about an invitation before handing it out.
@@ -1235,5 +1293,76 @@ mod tests {
         let missing_stdin = redeem_cli(&paths, &["--json".into()]).unwrap_err();
         assert!(missing_stdin.contains("--stdin"), "{missing_stdin}");
         assert!(redeem_cli(&paths, &[format!("{ORIGIN}/#pair=secret")]).is_err());
+    }
+
+    #[test]
+    fn redeem_json_emits_structured_receipt_on_both_partial_failure_directions() {
+        // 1. `redeem --stdin --link-host --json`: Desktop pairing succeeds (`device_paired: true`),
+        //    explicit host link fails -> must return structured JSON receipt instead of aborting!
+        let outcome = build_redeem_outcome(
+            Ok(("host-123".into(), "GPU Box".into(), ORIGIN.into())),
+            Some(Err("local host daemon is not running".into())),
+            true,
+            true,
+        )
+        .expect("json mode must emit structured partial receipt");
+        let receipt = outcome.to_json();
+        assert_eq!(receipt["id"], "host-123");
+        assert_eq!(receipt["name"], "GPU Box");
+        assert_eq!(receipt["origin"], ORIGIN);
+        assert_eq!(receipt["device_paired"], true);
+        assert_eq!(receipt["host_linked"], false);
+        assert!(
+            receipt["notice"]
+                .as_str()
+                .unwrap()
+                .contains("Desktop paired, but host link failed: local host daemon is not running"),
+            "{receipt}"
+        );
+        assert!(
+            receipt["error"]
+                .as_str()
+                .unwrap()
+                .contains("local host daemon is not running"),
+            "{receipt}"
+        );
+
+        // Non-JSON CLI mode with explicit `--link-host` still surfaces an error exit.
+        let cli_err = build_redeem_outcome(
+            Ok(("host-123".into(), "GPU Box".into(), ORIGIN.into())),
+            Some(Err("local host daemon is not running".into())),
+            true,
+            false,
+        )
+        .unwrap_err();
+        assert!(cli_err.contains("Desktop paired, but host link failed"));
+
+        // 2. Opposite direction (`device_paired: false, host_linked: true`) also emits structured JSON.
+        let reverse = build_redeem_outcome(
+            Err("desktop store locked".into()),
+            Some(Ok(serde_json::json!({
+                "id": "host-456",
+                "name": "Headless Box",
+                "origin": ORIGIN,
+            }))),
+            true,
+            true,
+        )
+        .expect("reverse partial receipt");
+        let rev_json = reverse.to_json();
+        assert_eq!(rev_json["device_paired"], false);
+        assert_eq!(rev_json["host_linked"], true);
+        assert!(
+            rev_json["notice"]
+                .as_str()
+                .unwrap()
+                .contains("desktop store locked")
+        );
+        assert!(
+            rev_json["error"]
+                .as_str()
+                .unwrap()
+                .contains("desktop store locked")
+        );
     }
 }

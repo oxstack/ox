@@ -83,6 +83,8 @@ pub(crate) struct RedeemedHost {
     pub(crate) host_linked: bool,
     #[serde(default)]
     pub(crate) notice: Option<String>,
+    #[serde(default)]
+    pub(crate) error: Option<String>,
 }
 
 /// Escape an arbitrary string as a single-quoted POSIX `sh` literal (`'...'`).
@@ -613,43 +615,59 @@ fn scrub_json_secret_fields(text: &str) -> String {
     const SECRET_KEYS: [&str; 4] = ["short_code", "invitation", "token", "pair_code"];
     let mut current = text.to_owned();
     for key in SECRET_KEYS {
-        let needle = format!("\"{key}\"");
-        let mut out = String::with_capacity(current.len());
-        let mut rest = current.as_str();
-        while let Some(idx) = rest.to_ascii_lowercase().find(&needle) {
-            let after_key = idx + needle.len();
-            out.push_str(&rest[..after_key]);
-            let tail = &rest[after_key..];
-            let ws1 = tail.len() - tail.trim_start().len();
-            if tail[ws1..].starts_with(':') {
-                let after_colon = &tail[ws1 + 1..];
-                let ws2 = after_colon.len() - after_colon.trim_start().len();
-                let val_start = &after_colon[ws2..];
-                if let Some(inside) = val_start.strip_prefix('"') {
-                    out.push_str(&tail[..ws1 + 1 + ws2]);
-                    out.push_str("\"[REDACTED]\"");
-                    let mut escaped = false;
-                    let mut end_idx = inside.len();
-                    for (pos, ch) in inside.char_indices() {
-                        if escaped {
-                            escaped = false;
+        for needle in [format!("\"{key}\""), format!("\\\"{key}\\\"")] {
+            let mut out = String::with_capacity(current.len());
+            let mut rest = current.as_str();
+            while let Some(idx) = rest.to_ascii_lowercase().find(&needle) {
+                let after_key = idx + needle.len();
+                out.push_str(&rest[..after_key]);
+                let tail = &rest[after_key..];
+                let ws1 = tail.len() - tail.trim_start().len();
+                if tail[ws1..].starts_with(':') {
+                    let after_colon = &tail[ws1 + 1..];
+                    let ws2 = after_colon.len() - after_colon.trim_start().len();
+                    let val_start = &after_colon[ws2..];
+                    if let Some(quote) = val_start.chars().next().filter(|&c| c == '"' || c == '\'')
+                    {
+                        let inside = &val_start[quote.len_utf8()..];
+                        out.push_str(&tail[..ws1 + 1 + ws2]);
+                        out.push_str("\"[REDACTED]\"");
+                        let mut escaped = false;
+                        let mut end_idx = inside.len();
+                        for (pos, ch) in inside.char_indices() {
+                            if escaped {
+                                escaped = false;
+                                continue;
+                            }
+                            if ch == '\\' {
+                                escaped = true;
+                            } else if ch == quote {
+                                end_idx = pos + quote.len_utf8();
+                                break;
+                            }
+                        }
+                        rest = &inside[end_idx..];
+                        continue;
+                    } else if !val_start.is_empty()
+                        && !val_start.starts_with(['{', '[', ',', '}', ']'])
+                    {
+                        let scalar_end = val_start
+                            .find(|c: char| c.is_whitespace() || matches!(c, ',' | '}' | ']'))
+                            .unwrap_or(val_start.len());
+                        let scalar = &val_start[..scalar_end];
+                        if !scalar.is_empty() && !scalar.eq_ignore_ascii_case("null") {
+                            out.push_str(&tail[..ws1 + 1 + ws2]);
+                            out.push_str("\"[REDACTED]\"");
+                            rest = &val_start[scalar_end..];
                             continue;
                         }
-                        if ch == '\\' {
-                            escaped = true;
-                        } else if ch == '"' {
-                            end_idx = pos + 1;
-                            break;
-                        }
                     }
-                    rest = &inside[end_idx..];
-                    continue;
                 }
+                rest = tail;
             }
-            rest = tail;
+            out.push_str(rest);
+            current = out;
         }
-        out.push_str(rest);
-        current = out;
     }
     current
 }
@@ -733,6 +751,67 @@ pub(crate) fn redact_pairing_secrets(text: &str) -> String {
     scrub_short_codes_and_labels(&step3)
 }
 
+fn trim_incomplete_utf8_tail(bytes: &[u8]) -> &[u8] {
+    let check_from = bytes.len().saturating_sub(3);
+    for idx in (check_from..bytes.len()).rev() {
+        let b = bytes[idx];
+        if (b & 0b1000_0000) == 0 {
+            break;
+        }
+        if (b & 0b1100_0000) == 0b1100_0000 {
+            let width = if b < 0b1110_0000 {
+                2
+            } else if b < 0b1111_0000 {
+                3
+            } else if b < 0b1111_1000 {
+                4
+            } else {
+                1
+            };
+            if bytes.len() - idx < width {
+                return &bytes[..idx];
+            }
+            break;
+        }
+    }
+    bytes
+}
+
+/// Cap a raw diagnostic stream (`stderr` or malformed `stdout`) at `max_bytes`
+/// without splitting a trailing line or token where a partial manual pairing
+/// code (e.g. `ABCD-EFGH-JK` cut from `ABCD-EFGH-JKLM`) could evade the
+/// `XXXX-XXXX-XXXX` scrubber, then redact secrets and append `[truncated]`.
+pub(crate) fn redact_and_cap_output(raw: &[u8], max_bytes: usize) -> String {
+    if raw.len() <= max_bytes {
+        return redact_pairing_secrets(String::from_utf8_lossy(raw).trim());
+    }
+    let safe_bytes = trim_incomplete_utf8_tail(&raw[..max_bytes]);
+    let lossy = String::from_utf8_lossy(safe_bytes);
+    let tail_window_start = {
+        let mut idx = lossy.len().saturating_sub(4096);
+        while idx < lossy.len() && !lossy.is_char_boundary(idx) {
+            idx += 1;
+        }
+        idx
+    };
+    let tail_window = &lossy[tail_window_start..];
+    let trimmed_boundary = if let Some(rel_nl) = tail_window.rfind('\n') {
+        &lossy[..tail_window_start + rel_nl]
+    } else if let Some(rel_ws) = tail_window.rfind(char::is_whitespace) {
+        &lossy[..tail_window_start + rel_ws]
+    } else {
+        lossy.trim_end_matches(|c: char| {
+            c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '=' | '#' | '%' | '"' | '\'')
+        })
+    };
+    let redacted = redact_pairing_secrets(trimmed_boundary.trim());
+    if redacted.is_empty() {
+        "[truncated]".to_owned()
+    } else {
+        format!("{redacted}\n[truncated]")
+    }
+}
+
 fn parse_invitation_token(candidate: &str) -> Option<(String, String, String)> {
     let trimmed = candidate
         .trim()
@@ -812,7 +891,7 @@ pub(crate) fn parse_remote_output(stdout: &str) -> Result<RemoteBootstrapOutput,
     }
 
     let Some((invitation_url, canonical_iroh_origin, iroh_prefix)) = found else {
-        let preview = redact_pairing_secrets(stdout.trim());
+        let preview = redact_and_cap_output(stdout.as_bytes(), MAX_SSH_STDERR_BYTES);
         let detail = if preview.is_empty() {
             "remote `ox host pair` produced no invitation output.".to_owned()
         } else {
@@ -859,13 +938,16 @@ fn run_remote_ssh(opts: &SshOptions) -> Result<RemoteBootstrapOutput, RelayError
                 let mut chunk = [0u8; 8192];
                 loop {
                     match stderr_pipe.read(&mut chunk) {
-                        Ok(0) | Err(_) => break,
+                        Ok(0) => break,
                         Ok(n) => {
-                            let remaining = MAX_SSH_STDERR_BYTES.saturating_sub(captured.len());
+                            let remaining =
+                                (MAX_SSH_STDERR_BYTES + 1).saturating_sub(captured.len());
                             if remaining > 0 {
                                 captured.extend_from_slice(&chunk[..n.min(remaining)]);
                             }
                         }
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
                     }
                 }
                 captured
@@ -909,7 +991,7 @@ fn run_remote_ssh(opts: &SshOptions) -> Result<RemoteBootstrapOutput, RelayError
     if overflowed {
         return Err("Remote SSH bootstrap output exceeded 256 KiB.".into());
     }
-    let redacted_stderr = redact_pairing_secrets(String::from_utf8_lossy(&raw_stderr).trim());
+    let redacted_stderr = redact_and_cap_output(&raw_stderr, MAX_SSH_STDERR_BYTES);
     if !status.success() {
         if opts.no_install && status.code() == Some(NO_INSTALL_EXIT_CODE) {
             return Err(format!(
@@ -962,26 +1044,43 @@ fn redeem_locally(
         stdin.flush()?;
     }
     let output = child.wait_with_output()?;
-    if !output.status.success() {
-        let stderr = redact_pairing_secrets(String::from_utf8_lossy(&output.stderr).trim());
-        let msg = if stderr.is_empty() {
-            format!("Local pairing redemption failed ({}).", output.status)
-        } else {
-            format!("Local pairing redemption failed: {stderr}")
-        };
-        return Err(msg.into());
-    }
-    let mut receipt: RedeemedHost = serde_json::from_slice(&output.stdout).map_err(|err| {
-        RelayError::from(format!(
-            "Could not parse local pairing confirmation from {}: {err}",
-            ox_host.display()
-        ))
-    })?;
+    let parsed_receipt = if output.status.success() || !output.stdout.trim_ascii().is_empty() {
+        serde_json::from_slice::<RedeemedHost>(&output.stdout).ok()
+    } else {
+        None
+    };
+    let mut receipt = match parsed_receipt {
+        Some(receipt) => receipt,
+        None if !output.status.success() => {
+            let stderr = redact_and_cap_output(&output.stderr, MAX_SSH_STDERR_BYTES);
+            let msg = if stderr.is_empty() {
+                format!("Local pairing redemption failed ({}).", output.status)
+            } else {
+                format!("Local pairing redemption failed: {stderr}")
+            };
+            return Err(msg.into());
+        }
+        None => {
+            let err = serde_json::from_slice::<RedeemedHost>(&output.stdout)
+                .expect_err("already failed above");
+            return Err(format!(
+                "Could not parse local pairing confirmation from {}: {err}",
+                ox_host.display()
+            )
+            .into());
+        }
+    };
+    receipt.error = receipt
+        .error
+        .as_deref()
+        .map(redact_pairing_secrets)
+        .filter(|s| !s.trim().is_empty());
     receipt.notice = receipt
         .notice
         .as_deref()
         .map(redact_pairing_secrets)
-        .filter(|s| !s.trim().is_empty());
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| receipt.error.clone());
     Ok(receipt)
 }
 
@@ -1062,8 +1161,12 @@ pub(crate) fn format_summary(
         .or(remote.remote_name.as_deref())
         .or_else(|| (!redeemed.name.trim().is_empty()).then_some(redeemed.name.trim()))
         .unwrap_or(&opts.target);
+    let want_link = opts.worker_host || opts.commands;
     let heading = match (redeemed.device_paired, redeemed.host_linked) {
         (true, true) => format!("Paired and linked remote host {host_name}"),
+        (true, false) if want_link => {
+            format!("Partially paired remote host {host_name} (session-host link not established)")
+        }
         (true, false) => format!("Paired remote host {host_name}"),
         (false, true) => {
             format!("Partially linked remote host {host_name} (device pairing not established)")
@@ -1464,6 +1567,7 @@ mod tests {
             device_paired: false,
             host_linked: true,
             notice: Some("Linked session host (desktop pairing skipped: locked)".into()),
+            error: None,
         };
         let Err(RedemptionError::Partial(partial)) =
             evaluate_redemption(&opts, &parsed, &partial_receipt)
@@ -1481,5 +1585,101 @@ mod tests {
             partial.summary
         );
         assert!(partial.message.contains("Partial pairing failure"));
+
+        // Symmetric partial pairing (`device_paired: true, host_linked: false` when
+        // `--worker-host` or `--commands` was requested) also produces a Partial error.
+        let reverse_partial_receipt = RedeemedHost {
+            id: "0123abcd-0123-4abc-8def-0123456789ab".into(),
+            name: "GPU Box".into(),
+            origin: format!("iroh://{key}"),
+            device_paired: true,
+            host_linked: false,
+            notice: Some("Desktop paired, but host link failed: local host offline".into()),
+            error: Some("Desktop paired, but host link failed: local host offline".into()),
+        };
+        let Err(RedemptionError::Partial(rev_partial)) =
+            evaluate_redemption(&opts, &parsed, &reverse_partial_receipt)
+        else {
+            panic!("expected symmetric partial pairing failure");
+        };
+        assert_eq!(rev_partial.established_roles, vec!["device pairing"]);
+        assert_eq!(rev_partial.missing_roles, vec!["session-host link"]);
+        assert!(
+            rev_partial.summary.starts_with(
+                "Partially paired remote host Studio Mac (session-host link not established)"
+            ),
+            "{}",
+            rev_partial.summary
+        );
+        assert!(rev_partial.summary.contains("Confirmed   device pairing"));
+        assert!(
+            rev_partial.summary.contains(
+                "device, terminal (requested in invitation; not established: worker-host)"
+            ),
+            "{}",
+            rev_partial.summary
+        );
+        assert!(rev_partial.message.contains("Partial pairing failure"));
+    }
+
+    #[test]
+    fn redacts_numeric_unquoted_json_secrets_and_64kib_boundary_straddling_codes() {
+        // 1. Numeric and unquoted JSON secret values for all secret keys.
+        let unquoted_json = concat!(
+            r#"{"pair_code":123456789012,"short_code":987654321098,"#,
+            r#""token":unquoted_secret_tok_77,"invitation":bare_inv_888,"keep":42,"pair_code":null}"#,
+        );
+        let scrubbed_json = redact_pairing_secrets(unquoted_json);
+        for secret in [
+            "123456789012",
+            "987654321098",
+            "unquoted_secret_tok_77",
+            "bare_inv_888",
+        ] {
+            assert!(
+                !scrubbed_json.contains(secret),
+                "unquoted JSON secret {secret:?} leaked: {scrubbed_json}"
+            );
+        }
+        assert!(
+            scrubbed_json.contains(r#""keep":42"#),
+            "non-secret numeric field should remain intact: {scrubbed_json}"
+        );
+        assert!(
+            scrubbed_json.contains(r#""pair_code":null"#),
+            "null JSON value should remain intact: {scrubbed_json}"
+        );
+
+        // 2. Manual pairing code straddling the exact 64 KiB (MAX_SSH_STDERR_BYTES) boundary:
+        //    - multi-line stream where the final line is split mid-code (`ABCD-EFGH-JK`)
+        //    - single-line space-delimited stream where the final word is split mid-code
+        //    - single-line delimiter-only stream without any newline or space
+        let boundary_code = "ABCD-EFGH-JKLM";
+        for sep in ["\n", " ", ":"] {
+            let prefix_len = MAX_SSH_STDERR_BYTES - sep.len() - "ABCD-EFGH-JK".len();
+            let mut raw = "x".repeat(prefix_len);
+            raw.push_str(sep);
+            raw.push_str(boundary_code);
+            assert!(raw.len() > MAX_SSH_STDERR_BYTES);
+            // Confirm naive 64 KiB slicing would have left `ABCD-EFGH-JK` right at the cut!
+            assert!(
+                raw[..MAX_SSH_STDERR_BYTES].ends_with("ABCD-EFGH-JK"),
+                "test setup must straddle the 64 KiB boundary"
+            );
+
+            let capped = redact_and_cap_output(raw.as_bytes(), MAX_SSH_STDERR_BYTES);
+            assert!(
+                !capped.contains("ABCD"),
+                "split manual code fragment leaked across 64 KiB boundary (sep={sep:?}): {capped}"
+            );
+            assert!(
+                !capped.contains("EFGH"),
+                "split manual code fragment leaked across 64 KiB boundary (sep={sep:?}): {capped}"
+            );
+            assert!(
+                capped.ends_with("[truncated]"),
+                "truncated output must end with [truncated]: {capped}"
+            );
+        }
     }
 }

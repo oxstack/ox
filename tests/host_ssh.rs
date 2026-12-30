@@ -524,7 +524,8 @@ exit 1
         "QR Unicode blocks escaped on SSH stderr failure:\n{combined_1}"
     );
 
-    // 2. Zero-exit SSH returning malformed pairing output with secrets on stdout.
+    // 2. Zero-exit SSH returning malformed pairing output with secrets on stdout
+    //    (including numeric/unquoted JSON secret values).
     executable::write(
         &bin.join("ssh"),
         r#"#!/bin/sh
@@ -532,7 +533,7 @@ cat <<'EOF'
 ▀▀██▄▄░░▒▒▓▓
 broken url https://bad.example/#pair=stdout-pair-secret-555
 Code        Z9Y8-X7W6-V5U4
-{"short_code":"STDOUT-JSON-666","token":"stdout-tok-777"}
+{"short_code":"STDOUT-JSON-666","token":"stdout-tok-777","pair_code":123456789012}
 EOF
 exit 0
 "#,
@@ -556,6 +557,7 @@ exit 0
         "Z9Y8-X7W6-V5U4",
         "STDOUT-JSON-666",
         "stdout-tok-777",
+        "123456789012",
     ] {
         assert!(
             !combined_2.contains(secret),
@@ -567,6 +569,41 @@ exit 0
             .chars()
             .any(|c| matches!(c, '\u{2580}'..='\u{259F}')),
         "QR Unicode blocks escaped on malformed stdout:\n{combined_2}"
+    );
+
+    // 3. Failing SSH emitting a manual pairing code straddling the exact 64 KiB stderr cap
+    //    (`65536 - 1 - 12 = 65523` padding bytes + `\n` + `ABCD-EFGH-JKLM`).
+    executable::write(
+        &bin.join("ssh"),
+        r#"#!/bin/sh
+dd if=/dev/zero bs=1 count=65523 2>/dev/null | tr '\0' 'P' >&2
+printf '\nABCD-EFGH-JKLM\n' >&2
+exit 1
+"#,
+    );
+    let boundary_stderr = run_ox(
+        &bin,
+        &local_home,
+        &remote_home,
+        &capture,
+        &[],
+        &["host", "ssh", "ubuntu@leak.example"],
+    );
+    assert!(!boundary_stderr.status.success());
+    let combined_3 = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&boundary_stderr.stdout),
+        String::from_utf8_lossy(&boundary_stderr.stderr)
+    );
+    for frag in ["ABCD", "EFGH", "JKLM"] {
+        assert!(
+            !combined_3.contains(frag),
+            "boundary-straddling manual code fragment {frag:?} leaked:\n{combined_3}"
+        );
+    }
+    assert!(
+        combined_3.contains("[truncated]"),
+        "expected [truncated] marker in capped stderr:\n{combined_3}"
     );
 }
 
@@ -585,7 +622,7 @@ fn partial_pairing_exits_non_zero_and_reports_only_confirmed_roles() {
     write_fake_remote_installer(&installer);
     let install_url = format!("file://{}", installer.display());
 
-    // Override local `ox-host` to simulate partial redemption: `device_paired: false, host_linked: true`.
+    // 1. Direction A (`device_paired: false, host_linked: true`).
     executable::write(
         &bin.join("ox-host"),
         r#"#!/bin/sh
@@ -636,5 +673,63 @@ printf '{"id":"0123abcd-0123-4abc-8def-0123456789ab","name":"partial-box","origi
     assert!(
         stderr.contains("Partial pairing failure"),
         "stderr must report partial failure:\n{stderr}"
+    );
+
+    // 2. Symmetric Direction B (`device_paired: true, host_linked: false` when `--worker-host`
+    //    and `--commands` were requested).
+    executable::write(
+        &bin.join("ox-host"),
+        r#"#!/bin/sh
+set -eu
+IFS= read -r _invite
+printf '{"id":"0123abcd-0123-4abc-8def-0123456789ab","name":"partial-box","origin":"iroh://%s","device_paired":true,"host_linked":false,"notice":"Desktop paired, but host link failed: local host offline","error":"Desktop paired, but host link failed: local host offline"}\n' "$FAKE_IROH_KEY"
+"#,
+    );
+
+    let out_rev = run_ox(
+        &bin,
+        &local_home,
+        &remote_home,
+        &capture,
+        &[],
+        &[
+            "host",
+            "ssh",
+            "ubuntu@partial.example",
+            "--terminal",
+            "--worker-host",
+            "--commands",
+            "--no-install",
+        ],
+    );
+    assert_eq!(
+        out_rev.status.code(),
+        Some(3),
+        "expected distinct partial-pairing exit code 3 for device_paired=true/host_linked=false, got {:?}\nstdout: {}\nstderr: {}",
+        out_rev.status.code(),
+        String::from_utf8_lossy(&out_rev.stdout),
+        String::from_utf8_lossy(&out_rev.stderr)
+    );
+    let stdout_rev = String::from_utf8_lossy(&out_rev.stdout);
+    let stderr_rev = String::from_utf8_lossy(&out_rev.stderr);
+    assert!(
+        stdout_rev.starts_with("Partially paired remote host"),
+        "must clearly mark partial pairing when session-host link failed:\n{stdout_rev}"
+    );
+    assert!(
+        stdout_rev.contains("Confirmed   device pairing"),
+        "must report confirmed device pairing:\n{stdout_rev}"
+    );
+    assert!(
+        stdout_rev.contains("not established: worker-host, commands"),
+        "must clearly mark unestablished worker-host/commands grants:\n{stdout_rev}"
+    );
+    assert!(
+        stdout_rev.contains("Note        Desktop paired, but host link failed: local host offline"),
+        "must include notice detail:\n{stdout_rev}"
+    );
+    assert!(
+        stderr_rev.contains("Partial pairing failure"),
+        "stderr must report partial failure:\n{stderr_rev}"
     );
 }

@@ -141,35 +141,57 @@ fn client_defers_secondary_tools(
     !matches!(configured_client, Some(ClientKind::Codex))
 }
 
-fn parse_qvalue(raw: &str) -> Option<f32> {
-    let s = raw.trim();
-    if s.is_empty() || s.starts_with('+') || s.starts_with('-') {
-        return None;
+/// Parse an RFC 9110 §12.4.2 `qvalue`:
+/// `qvalue = ( "0" [ "." 0*3DIGIT ] ) / ( "1" [ "." 0*3("0") ] )`
+/// Returns the quality weight in thousandths (`0..=1000`).
+fn parse_qvalue(raw: &str) -> Option<u16> {
+    match raw.as_bytes() {
+        b"0" => Some(0),
+        [b'0', b'.', frac @ ..] if frac.len() <= 3 && frac.iter().all(u8::is_ascii_digit) => {
+            let mut weight = 0_u16;
+            let mut scale = 100_u16;
+            for &d in frac {
+                weight += u16::from(d - b'0') * scale;
+                scale /= 10;
+            }
+            Some(weight)
+        }
+        b"1" => Some(1000),
+        [b'1', b'.', frac @ ..] if frac.len() <= 3 && frac.iter().all(|&b| b == b'0') => Some(1000),
+        _ => None,
     }
-    let q: f32 = s.parse().ok()?;
-    (q.is_finite() && (0.0..=1.0).contains(&q)).then_some(q)
 }
 
 fn accepts_event_stream_value(header: &str) -> Option<bool> {
     let mut saw_explicit = None;
     for item in header.split(',') {
         let mut parts = item.split(';');
-        let Some(media_type) = parts.next().map(str::trim) else {
+        let Some(media_type) = parts.next().map(|s| s.trim_matches([' ', '\t'])) else {
             continue;
         };
         if !media_type.eq_ignore_ascii_case("text/event-stream") {
             continue;
         }
-        let mut q = Some(1.0_f32);
+        let mut q = Some(1000_u16);
+        let mut seen_q = false;
         for param in parts {
+            let param = param.trim_matches([' ', '\t']);
             if let Some((k, v)) = param.split_once('=')
-                && k.trim().eq_ignore_ascii_case("q")
+                && k.eq_ignore_ascii_case("q")
             {
+                if seen_q {
+                    q = None;
+                    break;
+                }
+                seen_q = true;
                 q = parse_qvalue(v);
+                if q.is_none() {
+                    break;
+                }
             }
         }
         match q {
-            Some(weight) if weight > 0.0 => saw_explicit = Some(true),
+            Some(weight) if weight > 0 => saw_explicit = Some(true),
             _ => {
                 if saw_explicit != Some(true) {
                     saw_explicit = Some(false);
@@ -244,17 +266,30 @@ impl HostCapabilities {
         caps
     }
 
-    fn affects_catalog(
-        self,
-        previous: Self,
-        unlocked: &std::collections::BTreeSet<String>,
-    ) -> bool {
-        (self.linked_shells != previous.linked_shells
-            && !LINKED_SHELL_TOOLS.iter().all(|t| unlocked.contains(*t)))
-            || (self.host_clean_disk != previous.host_clean_disk
-                && !unlocked.contains("maintain_ox_host"))
-            || (self.host_project_check != previous.host_project_check
-                && !unlocked.contains("check_ox_host_project"))
+    fn missing_capability_note(self, tool_name: &str) -> Option<&'static str> {
+        if LINKED_SHELL_TOOLS.contains(&tool_name) && !self.linked_shells {
+            Some(
+                "No paired host grants linked-host shell commands (may_run_commands); shell tools remain pruned from tools/list.",
+            )
+        } else if tool_name == "maintain_ox_host" && !self.host_clean_disk {
+            Some(
+                "No paired host grants remote disk cleanup (may_clean_disk); maintain_ox_host remains pruned from tools/list.",
+            )
+        } else if tool_name == "check_ox_host_project" && !self.host_project_check {
+            Some(
+                "No paired host grants an approved isolated project check (approved_project_check); check_ox_host_project remains pruned from tools/list.",
+            )
+        } else {
+            None
+        }
+    }
+
+    fn allows_tool(self, tool_name: &str) -> bool {
+        self.missing_capability_note(tool_name).is_none()
+    }
+
+    fn affects_catalog(self, previous: Self) -> bool {
+        self != previous
     }
 }
 
@@ -1873,13 +1908,8 @@ impl Service {
             || CodeoxConfig::registry_present(&CodeoxConfig::path(&self.home)).unwrap_or(false)
     }
 
-    fn record_host_inventory(&self, inventory: &Value, mcp_session: Option<&str>) -> bool {
+    fn record_host_inventory(&self, inventory: &Value, _mcp_session: Option<&str>) -> bool {
         let fresh = HostCapabilities::from_inventory(inventory);
-        let (_, unlocked) = self
-            .mcp_sessions
-            .lock()
-            .unwrap()
-            .snapshot(mcp_session, self.default_defer_secondary());
         let previous = {
             let mut state = self.host_caps.lock().unwrap();
             let prev = state.cached.map(|(_, caps)| caps);
@@ -1889,14 +1919,10 @@ impl Service {
         };
         matches!(self.tools, Tools::All | Tools::Hosted)
             && !mcp_all_tools()
-            && fresh.affects_catalog(previous.unwrap_or_default(), &unlocked)
+            && fresh.affects_catalog(previous.unwrap_or_default())
     }
 
-    async fn current_host_capabilities(
-        &self,
-        thread: Option<&str>,
-        unlocked: &std::collections::BTreeSet<String>,
-    ) -> (HostCapabilities, bool) {
+    async fn current_host_capabilities(&self, thread: Option<&str>) -> (HostCapabilities, bool) {
         {
             let state = self.host_caps.lock().unwrap();
             if let Some((when, caps)) = state.cached
@@ -1949,7 +1975,7 @@ impl Service {
         state.cached = Some((std::time::Instant::now(), caps));
         let changed = matches!(self.tools, Tools::All | Tools::Hosted)
             && !mcp_all_tools()
-            && prev_caps.is_some_and(|prev| caps.affects_catalog(prev, unlocked));
+            && prev_caps.is_some_and(|prev| caps.affects_catalog(prev));
         (caps, changed)
     }
 
@@ -1999,13 +2025,14 @@ impl Service {
             .lock()
             .unwrap()
             .snapshot(mcp_session, self.default_defer_secondary());
-        let (caps, caps_changed) = self.current_host_capabilities(thread, &unlocked).await;
+        let (caps, caps_changed) = self.current_host_capabilities(thread).await;
         let has_api = self.has_api_provider();
         let is_hosted = crate::host_lifetime::hosted();
         list.retain(|tool| {
             let name = tool["name"].as_str().unwrap_or_default();
-            unlocked.contains(name)
-                || self.is_eager_tool(name, caps, has_api, is_hosted, defer_secondary)
+            caps.allows_tool(name)
+                && (unlocked.contains(name)
+                    || self.is_eager_tool(name, caps, has_api, is_hosted, defer_secondary))
         });
         (all, caps_changed)
     }
@@ -2071,7 +2098,7 @@ impl Service {
         }
 
         let default_defer = self.default_defer_secondary();
-        let (defer_secondary, prior_unlocked) = self
+        let (defer_secondary, _) = self
             .mcp_sessions
             .lock()
             .unwrap()
@@ -2079,32 +2106,48 @@ impl Service {
         let pruning_or_deferred =
             matches!(self.tools, Tools::All | Tools::Hosted) && !mcp_all_tools();
         let (caps, caps_changed) = if pruning_or_deferred {
-            self.current_host_capabilities(thread, &prior_unlocked)
-                .await
+            self.current_host_capabilities(thread).await
         } else {
-            (HostCapabilities::default(), false)
+            (HostCapabilities::unknown_fallback(), false)
         };
         let has_api = self.has_api_provider();
         let is_hosted = crate::host_lifetime::hosted();
         let mut to_unlock = Vec::new();
+        let mut pruned_notes: Vec<&'static str> = Vec::new();
         let mut entries = Vec::with_capacity(matched.len());
         for tool in matched {
             let name = tool["name"].as_str().unwrap_or_default().to_owned();
             let (toolkit, _) = tool_category_and_keywords(&name);
-            let eager = !pruning_or_deferred
-                || self.is_eager_tool(&name, caps, has_api, is_hosted, defer_secondary);
-            if pruning_or_deferred && !eager && mcp_session.is_some() {
-                to_unlock.push(name.clone());
-            }
-            let is_unlocked = eager || mcp_session.is_some();
-            entries.push(json!({
+            let missing_cap = pruning_or_deferred
+                .then(|| caps.missing_capability_note(&name))
+                .flatten();
+            let eager = missing_cap.is_none()
+                && (!pruning_or_deferred
+                    || self.is_eager_tool(&name, caps, has_api, is_hosted, defer_secondary));
+            let is_unlocked = if let Some(reason) = missing_cap {
+                if !pruned_notes.contains(&reason) {
+                    pruned_notes.push(reason);
+                }
+                false
+            } else {
+                if pruning_or_deferred && !eager && mcp_session.is_some() {
+                    to_unlock.push(name.clone());
+                }
+                eager || mcp_session.is_some()
+            };
+            let mut entry = json!({
                 "name": name,
                 "toolkit": toolkit,
                 "eager": eager,
                 "unlocked": is_unlocked,
                 "description": tool["description"],
                 "inputSchema": tool["inputSchema"],
-            }));
+            });
+            if let Some(reason) = missing_cap {
+                entry["pruned"] = json!(true);
+                entry["note"] = json!(reason);
+            }
+            entries.push(entry);
         }
         let newly_unlocked = match mcp_session {
             Some(sid) if !to_unlock.is_empty() => {
@@ -2116,15 +2159,19 @@ impl Service {
             _ => Vec::new(),
         };
         let list_changed = caps_changed || !newly_unlocked.is_empty();
-        (
-            json!({
-                "query": input.query,
-                "total_matches": entries.len(),
-                "unlocked": newly_unlocked,
-                "tools": entries,
-            }),
-            list_changed,
-        )
+        let mut payload = json!({
+            "query": input.query,
+            "total_matches": entries.len(),
+            "unlocked": newly_unlocked,
+            "tools": entries,
+        });
+        if !pruned_notes.is_empty() {
+            payload["note"] = json!(format!(
+                "{} Set {MCP_ALL_TOOLS_ENV}=1 to advertise capability-pruned tools eagerly.",
+                pruned_notes.join(" ")
+            ));
+        }
+        (payload, list_changed)
     }
 
     /// One call on a shell of a linked host that granted this host commands.
@@ -3891,12 +3938,13 @@ mod tests {
         assert!(after_names.contains("save_ox_routine"));
         assert_eq!(after_names.len(), expected_core.len() + 7);
 
-        // Streamable HTTP SSE notification when Accept includes text/event-stream for a named session.
+        // Streamable HTTP SSE notification when Accept includes text/event-stream for a named session
+        // unlocking a non-pruned deferred tool (`steer_ox_worker`).
         let http_search = serde_json::to_vec(&json!({
             "jsonrpc": "2.0",
             "id": 4,
             "method": "tools/call",
-            "params": {"name": "search_ox_tools", "arguments": {"query": "shell"}},
+            "params": {"name": "search_ox_tools", "arguments": {"query": "steer"}},
         }))
         .unwrap();
         let outcome = service
@@ -3922,7 +3970,7 @@ mod tests {
             sse_body.contains("notifications/tools/list_changed"),
             "{sse_body}"
         );
-        assert!(sse_body.contains("\"open_ox_shell\""), "{sse_body}");
+        assert!(sse_body.contains("\"steer_ox_worker\""), "{sse_body}");
 
         drop(client_in);
         assert_eq!(serve_task.await.unwrap().unwrap(), 0);
@@ -3994,6 +4042,127 @@ mod tests {
                 "Codex must still prune {pruned} when no paired host grants it"
             );
         }
+
+        // Searching `"shell"` with zero command-grant hosts must NOT unlock capability-pruned
+        // tools into `tools/list` (Codex stays at 23 tools, never expanding to 28), and must
+        // return a clear note explaining that no paired host grants `may_run_commands`.
+        let codex_init_req = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "clientInfo": {"name": "codex-mcp-client", "title": "Codex", "version": "0.180.0"}
+            }
+        }))
+        .unwrap();
+        let codex_init = codex_svc
+            .rpc_with_meta(&codex_init_req, None, None, false, true)
+            .await;
+        let codex_sid = codex_init
+            .response
+            .headers()
+            .get("mcp-session-id")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let search_shell_req = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {"name": "search_ox_tools", "arguments": {"query": "shell"}}
+        }))
+        .unwrap();
+        let shell_outcome = codex_svc
+            .rpc_with_meta(&search_shell_req, None, Some(&codex_sid), false, false)
+            .await;
+        assert!(
+            !shell_outcome.tools_list_changed,
+            "searching pruned shell tools must not emit tools/list_changed"
+        );
+        let shell_body: Value = serde_json::from_slice(
+            &shell_outcome
+                .response
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+        let shell_structured = &shell_body["result"]["structuredContent"];
+        assert_eq!(shell_structured["unlocked"], json!([]), "{shell_body}");
+        let note = shell_structured["note"].as_str().expect("capability note");
+        assert!(note.contains("may_run_commands"), "{note}");
+        let shell_entries: Vec<&Value> = shell_structured["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|entry| entry["toolkit"] == "linked_shells")
+            .collect();
+        assert_eq!(shell_entries.len(), 5, "{shell_body}");
+        for entry in shell_entries {
+            assert_eq!(entry["unlocked"], false, "{entry}");
+            assert_eq!(entry["pruned"], true, "{entry}");
+        }
+        let (after_shell_list, _) = codex_svc
+            .visible_tools_with_change(None, Some(&codex_sid))
+            .await;
+        assert_eq!(
+            after_shell_list["tools"].as_array().unwrap().len(),
+            23,
+            "Codex must stay at 23 tools after searching shell with zero command-grant hosts"
+        );
+
+        // Likewise searching `"maintain"` or `"all"` keeps capability-pruned tools out of
+        // `tools/list`, while `OX_MCP_ALL_TOOLS=1` still overrides pruning.
+        let (all_payload, all_changed) = codex_svc
+            .search_tools(
+                SearchTools {
+                    query: "all".into(),
+                },
+                None,
+                Some(&codex_sid),
+            )
+            .await;
+        assert!(!all_changed);
+        assert_eq!(all_payload["unlocked"], json!([]));
+        assert!(
+            all_payload["note"]
+                .as_str()
+                .unwrap()
+                .contains("may_clean_disk")
+        );
+        assert!(
+            all_payload["note"]
+                .as_str()
+                .unwrap()
+                .contains("approved_project_check")
+        );
+        let (after_all_list, _) = codex_svc
+            .visible_tools_with_change(None, Some(&codex_sid))
+            .await;
+        assert_eq!(after_all_list["tools"].as_array().unwrap().len(), 23);
+
+        drop(_all_off);
+        let _all_on = EnvGuard::set(MCP_ALL_TOOLS_ENV, "1").await;
+        let (override_list, _) = codex_svc
+            .visible_tools_with_change(None, Some(&codex_sid))
+            .await;
+        assert_eq!(override_list["tools"].as_array().unwrap().len(), 30);
+        let (override_search, _) = codex_svc
+            .search_tools(
+                SearchTools {
+                    query: "shell".into(),
+                },
+                None,
+                Some(&codex_sid),
+            )
+            .await;
+        assert!(override_search.get("note").is_none(), "{override_search}");
+        drop(_all_on);
+        let _all_off = EnvGuard::set(MCP_ALL_TOOLS_ENV, "0").await;
 
         // 2. Shared/generic server (`client: None`) detects Codex vs Claude vs future opt-in
         // per session from `initialize` `clientInfo` and `capabilities`.
@@ -4335,13 +4504,21 @@ mod tests {
         assert!(check_accept(&[
             "application/json;q=0.9, text/event-stream; q=0.2"
         ]));
+        assert!(check_accept(&["text/event-stream;q=1.000"]));
+        assert!(check_accept(&["text/event-stream;q=0.5"]));
         assert!(!check_accept(&["text/event-stream;q=0"]));
+        assert!(!check_accept(&["text/event-stream;q=0.000"]));
         assert!(!check_accept(&[
             "application/json, text/event-stream; q=0.000"
         ]));
         assert!(!check_accept(&[
             "application/json, text/event-stream;level=1;q=0"
         ]));
+        assert!(!check_accept(&["text/event-stream;q=1e-1"]));
+        assert!(!check_accept(&["text/event-stream;q=0.0001"]));
+        assert!(!check_accept(&["text/event-stream;q=1.0000"]));
+        assert!(!check_accept(&["text/event-stream;q=1.001"]));
+        assert!(!check_accept(&["text/event-stream;q=.5"]));
         assert!(!check_accept(&["text/event-stream;q=1.5"]));
         assert!(!check_accept(&["text/event-stream;q=-0.1"]));
         assert!(!check_accept(&["text/event-stream;q=nan"]));
