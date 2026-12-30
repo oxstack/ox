@@ -1585,6 +1585,16 @@ impl Host {
             },
         )
         .detach();
+        cx.subscribe(
+            pane,
+            |s, _, _: &super::workbench::ReconnectRequested, cx| {
+                if s.protocol_update.mismatch.is_some() {
+                    s.retry_protocol_discovery(cx);
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
         cx.subscribe(pane, |s, owner, _: &CatalogChanged, cx| {
             if s.pending_opencode.contains(&owner.entity_id())
                 && owner

@@ -392,7 +392,10 @@ impl Access {
                 self.discovery = Some(id.clone());
                 true
             }
-            Client::Capabilities { .. } => std::mem::take(&mut self.client_capabilities),
+            Client::Capabilities { capabilities } => {
+                ox_desk_core::host_protocol::valid_client_capabilities(capabilities)
+                    && std::mem::take(&mut self.client_capabilities)
+            }
             Client::WatchHost if self.ready => true,
             // Reads limits the host's own stock clients report; the host bounds how often.
             Client::RefreshSubscriptionUsage { .. } if self.ready => true,
@@ -892,6 +895,15 @@ mod tests {
                 ]),
             )
             .unwrap();
+        for capabilities in [
+            (0..65).map(|n| n.to_string()).collect(),
+            ["é".repeat(33)].into(),
+        ] {
+            assert!(!current.permit(&app, &Client::Capabilities { capabilities }));
+        }
+        let capabilities = Client::Capabilities {
+            capabilities: (0..64).map(|n| format!("{n:064}")).collect(),
+        };
         assert!(current.permit(&app, &capabilities));
         assert!(!current.permit(&app, &capabilities));
         // A host that negotiates surfaces gets the phone's from the bridge.

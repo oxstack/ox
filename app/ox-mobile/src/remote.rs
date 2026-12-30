@@ -1256,9 +1256,18 @@ impl Link {
             }
             Server::Hello { version, .. } => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                ox_desk_core::host_protocol::version_mismatch(version, VERSION),
+                crate::host_status::version_mismatch(version, VERSION),
             )),
-            Server::Error { message, .. } => Err(io::Error::other(message)),
+            Server::Error { message, .. } => {
+                use crate::protocol_update::Mismatch;
+                match Mismatch::parse(&message) {
+                    Some(Mismatch::Host(host) | Mismatch::Client(host)) => Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        crate::host_status::version_mismatch(host, VERSION),
+                    )),
+                    None => Err(io::Error::other(message)),
+                }
+            }
             _ => Err(io::Error::other(
                 "This host uses an incompatible OX protocol.",
             )),

@@ -23,13 +23,18 @@ impl Mismatch {
                 .parse()
                 .ok()
         };
-        if let Some(host) =
-            number("The running OX session host speaks protocol ").filter(|h| *h < MIN_VERSION)
+        if let Some(host) = number("The running OX session host speaks protocol ")
+            .or_else(|| number("The host runs OX protocol "))
+            .filter(|h| *h < MIN_VERSION)
         {
             return Some(Self::Host(host));
         }
-        if number("This client speaks OX protocol ") == Some(VERSION) {
+        if number("This client speaks OX protocol ")
+            .or_else(|| number("This phone runs OX protocol "))
+            == Some(VERSION)
+        {
             return number("older than the session host's ")
+                .or_else(|| number("older than the host's "))
                 .filter(|h| *h > VERSION)
                 .map(Self::Client);
         }
@@ -62,7 +67,7 @@ pub struct Recovery {
 
 impl Recovery {
     pub fn observe(&mut self, mismatch: Option<Mismatch>) -> bool {
-        if self.mismatch == mismatch || self.busy || self.updating {
+        if self.mismatch == mismatch || self.busy || (self.updating && mismatch.is_some()) {
             return false;
         }
         *self = Self {
@@ -72,19 +77,42 @@ impl Recovery {
         matches!(mismatch, Some(Mismatch::Host(_)))
     }
 
+    pub fn retry(&mut self, error: &mut Option<String>) {
+        self.dismissed = false;
+        if error.as_deref().and_then(Mismatch::parse).is_some() {
+            *error = None;
+        }
+    }
+
+    pub fn poll_delay(&self) -> std::time::Duration {
+        std::time::Duration::from_secs((3 << self.failures.min(4)).min(30))
+    }
+
+    pub fn primary_update(&self) -> bool {
+        !self.dismissed
+            && self
+                .actions()
+                .iter()
+                .any(|(_, _, cmd)| matches!(cmd, Command::UpdateNow))
+    }
+
     pub fn actions(&self) -> Vec<(&'static str, &'static str, Command)> {
         if !matches!(self.mismatch, Some(Mismatch::Host(_))) {
             return vec![];
         }
         if self.error.is_some() {
-            return vec![("check-update", "Check status", Command::Status)];
+            return vec![("protocol-check-update", "Check status", Command::Status)];
         }
         if !self.status.as_ref().is_some_and(|s| s.managed) {
             return vec![];
         }
         vec![
-            ("update-now", "Update host now", Command::UpdateNow),
-            ("update-idle", "Update when idle", Command::UpdateWhenIdle),
+            ("protocol-update-now", "Update host now", Command::UpdateNow),
+            (
+                "protocol-update-idle",
+                "Update when idle",
+                Command::UpdateWhenIdle,
+            ),
         ]
     }
 
@@ -145,6 +173,9 @@ impl Recovery {
                 }
             }
         }
+        if self.error.is_some() {
+            self.dismissed = false;
+        }
         self.updating
     }
 }
@@ -154,6 +185,55 @@ mod tests {
     use super::*;
     use ox_desk_core::host_protocol::version_mismatch;
     use ox_host_web::host_updates::{Channel, Mode, request};
+
+    #[test]
+    fn retry_reopens_a_dismissed_mismatch_and_clears_only_protocol_errors() {
+        let mut card = Recovery::default();
+        let mut error = Some(version_mismatch(11, VERSION));
+        let mismatch = error.as_deref().and_then(Mismatch::parse);
+        assert!(card.observe(mismatch));
+        card.dismissed = true;
+        card.retry(&mut error);
+        assert!(error.is_none());
+        card.observe(mismatch);
+        assert!(!card.dismissed);
+        assert_eq!(card.mismatch, Some(Mismatch::Host(11)));
+        let mut other = Some("Offline".into());
+        card.retry(&mut other);
+        assert_eq!(other.as_deref(), Some("Offline"));
+    }
+
+    #[test]
+    fn losing_a_write_reply_reopens_a_closed_card() {
+        let mut card = Recovery::default();
+        card.observe(Some(Mismatch::Host(11)));
+        card.begin(Command::UpdateNow);
+        card.dismissed = true;
+        assert!(!card.finish(Command::UpdateNow, Err(io::Error::other("lost reply"))));
+        assert!(!card.dismissed);
+        assert!(
+            card.error
+                .as_deref()
+                .unwrap()
+                .contains("Update outcome unknown")
+        );
+        assert!(!card.primary_update());
+    }
+
+    #[test]
+    fn restart_backoff_stops_when_an_external_upgrade_clears_the_mismatch() {
+        let mut card = Recovery::default();
+        card.observe(Some(Mismatch::Host(11)));
+        card.updating = true;
+        for seconds in [3, 6, 12, 24, 30, 30] {
+            assert_eq!(card.poll_delay().as_secs(), seconds);
+            card.begin(Command::Status);
+            assert!(card.finish(Command::Status, Err(io::Error::other("restarting"))));
+        }
+        assert!(!card.observe(None));
+        assert!(card.mismatch.is_none());
+        assert!(!card.updating);
+    }
 
     #[test]
     fn recovery_offers_signed_actions_only_for_managed_older_hosts() {
@@ -184,6 +264,10 @@ mod tests {
         assert!(card.actions().is_empty());
         status.managed = true;
         card.finish(Command::Status, Ok(status.clone()));
+        assert!(card.primary_update());
+        card.dismissed = true;
+        assert!(!card.primary_update());
+        card.dismissed = false;
         let actions = card.actions();
         assert_eq!(actions.len(), 2);
         for ((_, label, cmd), (expected, tag)) in actions.into_iter().zip([

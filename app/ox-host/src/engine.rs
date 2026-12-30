@@ -1334,6 +1334,11 @@ impl Engine {
                 if peer.capabilities.is_some() {
                     return Err(io::Error::other("Client capabilities already declared"));
                 }
+                if !wire::valid_client_capabilities(&capabilities) {
+                    return Err(io::Error::other(
+                        "Expected at most 64 client capabilities of at most 64 bytes each",
+                    ));
+                }
                 peer.capabilities = Some(capabilities);
                 Ok(())
             }
@@ -7017,8 +7022,19 @@ mod tests {
                     .iter()
                     .any(|v| v == wire::CLIENT_CAPABILITIES);
                 assert_eq!(offered, version >= wire::CLIENT_CAPABILITIES_VERSION);
+                for capabilities in [
+                    (0..65).map(|n| n.to_string()).collect(),
+                    ["x".repeat(65)].into(),
+                ] {
+                    assert!(
+                        engine
+                            .request(id, Client::Capabilities { capabilities })
+                            .is_err()
+                    );
+                    assert!(engine.clients[&id].peer.capabilities.is_none());
+                }
                 let declare = || Client::Capabilities {
-                    capabilities: ["future".into()].into(),
+                    capabilities: (0..64).map(|n| format!("future{n:058}")).collect(),
                 };
                 assert_eq!(engine.request(id, declare()).is_ok(), offered);
                 assert!(engine.request(id, declare()).is_err());

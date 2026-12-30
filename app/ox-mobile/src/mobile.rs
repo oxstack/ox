@@ -3525,6 +3525,7 @@ impl Mobile {
         self.pause_overview();
         remote::close_read_links(None);
         self.protocol_update = Default::default();
+        self.error = None;
         self.pairing_epoch = self.pairing_epoch.wrapping_add(1);
         self.remote_handoff = None;
         self.temporary_host = false;
@@ -5026,6 +5027,7 @@ impl Mobile {
 
     /// Retry reads the catalog again on a fresh link; nothing is polled.
     pub(crate) fn retry_catalog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.protocol_update.retry(&mut self.error);
         let Some(client) = self
             .client
             .clone()

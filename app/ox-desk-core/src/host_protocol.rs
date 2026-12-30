@@ -56,6 +56,11 @@ pub fn negotiate(client_max: u32) -> Option<u32> {
     let selected = client_max.min(VERSION);
     (selected >= MIN_VERSION).then_some(selected)
 }
+/// Bound the declaration retained for each session, including unknown names.
+pub fn valid_client_capabilities(caps: &BTreeSet<String>) -> bool {
+    caps.len() <= 64 && caps.iter().all(|name| name.len() <= 64)
+}
+
 /// Both a compatible selection and an explicit offer are required, including
 /// through gateways that may have updated independently of the engine.
 pub fn accepts_client_capabilities(version: u32, caps: &[String]) -> bool {

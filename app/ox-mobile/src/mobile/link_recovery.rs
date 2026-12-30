@@ -97,6 +97,7 @@ impl Mobile {
 
     fn reconnect_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+        self.protocol_update.retry(&mut self.error);
         self.dismissed_connection_error = None;
         self.dismissed_sign_in = false;
         self.interrupt_tap();

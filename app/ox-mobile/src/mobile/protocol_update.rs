@@ -31,10 +31,14 @@ impl UpdateView for Mobile {
     fn reconnect_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.refresh_projects(window, cx);
         self.retry_catalog(window, cx);
-        if link_recovery::shows_session(self.screen)
-            && let Some(scope) = self.scope.clone()
+        if link_recovery::shows_session(self.screen) {
+            if let Some(scope) = self.scope.clone() {
+                self.connect_scope(scope, window, cx);
+            }
+        } else if matches!(self.store().map(Store::state), Some(Connection::Closed(message)) if Mismatch::parse(message).is_some())
         {
-            self.connect_scope(scope, window, cx);
+            self.session = None;
+            self.events = None;
         }
     }
 }
@@ -68,7 +72,18 @@ impl Mobile {
         }
         let state = &self.protocol_update;
         let issue = state.mismatch?;
-        if state.dismissed {
+        if state.dismissed
+            || !matches!(
+                self.screen,
+                Screen::Projects
+                    | Screen::Project
+                    | Screen::Catalog
+                    | Screen::Sessions
+                    | Screen::Conversation
+                    | Screen::Folders
+                    | Screen::Routes
+            )
+        {
             return None;
         }
         let p = Palette::get(cx);
@@ -95,6 +110,7 @@ impl Mobile {
         }
         actions = actions.child(button("protocol-close", "Close").on_click(cx.listener(
             |s, _, _, cx| {
+                arcade::haptics::trigger(arcade::haptics::Haptic::Light);
                 s.protocol_update.dismissed = true;
                 cx.notify();
             },
@@ -104,6 +120,11 @@ impl Mobile {
         } else {
             "Update OX Mobile in the App Store or TestFlight, then reopen it."
         };
+        let tone = match state.label() {
+            "SAVED" => Tone::Success,
+            "CHECK HOST" => Tone::Error,
+            _ => Tone::Warning,
+        };
         let heading = div()
             .flex()
             .items_center()
@@ -112,10 +133,12 @@ impl Mobile {
             .child(arcade::ox(p, 0, 2.))
             .child(
                 div()
+                    .min_w_0()
+                    .truncate()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .child(self.home_host_name()),
             )
-            .child(arcade::status_pill(p, Tone::Warning, state.label(), cx));
+            .child(arcade::status_pill(p, tone, state.label(), cx));
         let card = arcade::card(p)
             .child(heading)
             .child(issue.explanation(instructions))

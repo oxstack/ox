@@ -21,12 +21,24 @@ impl UpdateView for Host {
         move || crate::preferences::update_command(host.as_ref(), command)
     }
     fn reconnect_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.start_discovery(cx);
-        self.panes[self.active].update(cx, |pane, cx| pane.reconnect(window, cx));
+        self.retry_protocol_discovery(cx);
+        for (index, pane) in self.panes.iter().enumerate() {
+            if index == self.active || pane.read(cx).store.as_ref().is_some_and(|store| {
+                matches!(store.state(), Connection::Closed(message) if Mismatch::parse(message).is_some())
+            }) {
+                pane.update(cx, |pane, cx| pane.reconnect(window, cx));
+            }
+        }
     }
 }
 
 impl Host {
+    pub(super) fn retry_protocol_discovery(&mut self, cx: &mut Context<Self>) {
+        self.protocol_update.retry(&mut self.message);
+        self.protocol_update.retry(&mut self.discovery.error);
+        self.start_discovery(cx);
+    }
+
     pub(super) fn protocol_card(
         &mut self,
         window: &mut Window,
@@ -55,6 +67,11 @@ impl Host {
             return None;
         }
         let p = Palette::get(cx);
+        let color = match state.label() {
+            "SAVED" => p.success,
+            "CHECK HOST" => p.error,
+            _ => p.warning,
+        };
         let name = self
             .link
             .remote()
@@ -100,9 +117,7 @@ impl Host {
                                 .gap(px(SPACE_S))
                                 .child(activity::ox(p, 0, 2.))
                                 .child(div().font_weight(FontWeight::SEMIBOLD).child(name))
-                                .child(
-                                    kit::micro_label(p, state.label()).text_color(rgb(p.warning)),
-                                ),
+                                .child(kit::micro_label(p, state.label()).text_color(rgb(color))),
                         )
                         .child(issue.explanation(
                             "Rerun the OX installer with --desktop, then reopen OX Desktop.",

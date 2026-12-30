@@ -490,6 +490,9 @@ pub struct Workbench {
 pub(super) struct FocusSearch;
 impl EventEmitter<FocusSearch> for Workbench {}
 impl EventEmitter<ox_desk_core::error_report::ErrorReport> for Workbench {}
+pub(super) struct ReconnectRequested;
+impl EventEmitter<ReconnectRequested> for Workbench {}
+
 pub(super) struct CatalogChanged;
 impl EventEmitter<CatalogChanged> for Workbench {}
 /// Ask the host to open a recorded parent session: the full scope travels with
@@ -2604,7 +2607,10 @@ impl Workbench {
                             "Reconnect",
                             false,
                             true,
-                            cx.listener(|s, _, window, cx| s.reconnect(window, cx)),
+                            cx.listener(|s, _, window, cx| {
+                                cx.emit(ReconnectRequested);
+                                s.reconnect(window, cx);
+                            }),
                         )),
                     })
                 })

@@ -3,7 +3,7 @@
 use crate::protocol_update::Recovery;
 use gpui::{Context, Window};
 use ox_host_web::host_updates::{Command, Status};
-use std::{io, time::Duration};
+use std::io;
 
 pub(crate) trait UpdateView: Sized + 'static {
     fn recovery(&mut self) -> &mut Recovery;
@@ -21,12 +21,12 @@ pub(crate) trait UpdateView: Sized + 'static {
         let binding = self.binding();
         let request = self.request_update(command);
         let state = self.recovery();
-        let polling = state.updating;
+        let poll_delay = state.updating.then(|| state.poll_delay());
         let reconnect_after_check = state.error.is_some();
         state.begin(command);
         cx.spawn_in(window, async move |this, cx| {
-            if polling {
-                cx.background_executor().timer(Duration::from_secs(3)).await;
+            if let Some(delay) = poll_delay {
+                cx.background_executor().timer(delay).await;
                 if !this
                     .update_in(cx, |view, window, _| {
                         if view.binding() != binding {
