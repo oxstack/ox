@@ -134,12 +134,16 @@ fn copy_message_control(
                         "Agent"
                     };
                     let excerpt = tools::entry_text(entry).into_owned();
+                    if excerpt.trim().is_empty() {
+                        return;
+                    }
                     store.contexts_mut(Some(&target)).push(
                         ox_desk_core::mentions::ComposerContext::MessageQuote {
                             role: role.into(),
                             excerpt,
                         },
                     );
+                    s.schedule_draft_save(cx);
                     s.focus_editor_for = Some(Some(target.clone()));
                     cx.notify();
                 }

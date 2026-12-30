@@ -10,6 +10,9 @@ use gpui_component::{
 use ox_desk_core::actions::Action as DeskAction;
 use ox_desk_core::runtime::{Access, Runtime};
 
+fn alternate_submit(secondary: bool, enter_sends: bool) -> bool {
+    secondary && enter_sends
+}
 fn native_command(store: &ox_desk_core::store::Store, owner: Option<&str>) -> bool {
     store.parse_command(owner, store.draft(owner)).is_some()
 }
@@ -145,8 +148,15 @@ impl Workbench {
                 cx.global::<crate::preferences::behavior::Active>()
                     .queue_next
                     ^ alternate,
-            ) && let Some(action) = owner.and_then(|id| store.queue_action(id))
-            {
+            ) {
+                if let Some(warning) = owner.and_then(|id| store.queue_warning(id)) {
+                    self.launch_error = Some(warning.into());
+                    cx.notify();
+                    return;
+                }
+                let Some(action) = owner.and_then(|id| store.queue_action(id)) else {
+                    return;
+                };
                 action
             } else {
                 DeskAction::Submit(id)
@@ -278,7 +288,16 @@ impl Workbench {
                                         .global::<crate::preferences::behavior::Active>()
                                         .enter_sends)) =>
                         {
-                            s.send_input(owner.as_deref(), *secondary, window, cx)
+                            s.send_input(
+                                owner.as_deref(),
+                                alternate_submit(
+                                    *secondary,
+                                    cx.global::<crate::preferences::behavior::Active>()
+                                        .enter_sends,
+                                ),
+                                window,
+                                cx,
+                            )
                         }
                         _ => (),
                     },
@@ -640,10 +659,23 @@ impl Workbench {
                 panel.child(
                     col()
                         .id("prompt-shelf")
+                        .pb_1()
+                        .border_b_1()
+                        .border_color(rgb(p.line))
                         .max_h(px(154.))
                         .overflow_y_scroll()
                         .gap_1()
                         .children(tools.into_iter().enumerate().map(|(i, r)| {
+                            let mut groups: Vec<Vec<_>> = Vec::new();
+                            for (j, (label, tool)) in r.actions.into_iter().enumerate() {
+                                if let ox_desk_core::mentions::ComposerTool::Remove(_) = tool
+                                    && let Some(group) = groups.last_mut()
+                                {
+                                    group.push((j, label, tool));
+                                } else {
+                                    groups.push(vec![(j, label, tool)]);
+                                }
+                            }
                             row()
                                 .items_center()
                                 .flex_wrap()
@@ -659,43 +691,58 @@ impl Workbench {
                                             .child(text),
                                     )
                                 })
-                                .children(r.actions.into_iter().enumerate().map(
-                                    |(j, (label, tool))| {
-                                        let owner = selected.clone();
-                                        let chip = matches!(
-                                            tool,
-                                            ox_desk_core::mentions::ComposerTool::Preview(_)
-                                                | ox_desk_core::mentions::ComposerTool::ShowStash
-                                        );
-                                        let danger = matches!(label.as_str(), "Remove" | "Clear");
-                                        let btn = crate::kit::toolbar_button(
-                                            p,
-                                            SharedString::from(format!("composer-tool-{i}-{j}")),
-                                            label,
-                                            true,
-                                            cx.listener(move |s, _, _, cx| {
-                                                if let Some(store) = &mut s.store
-                                                    && store.selected() == owner.as_deref()
-                                                {
-                                                    if let Some(action) = store
-                                                        .use_tool(owner.as_deref(), tool.clone())
+                                .children(groups.into_iter().map(|group| {
+                                    row()
+                                        .flex_shrink_0()
+                                        .items_center()
+                                        .when(group.len() == 2, |pill| {
+                                            pill.rounded_md()
+                                                .border_1()
+                                                .border_color(rgb(p.line_strong))
+                                                .bg(rgb(p.raised))
+                                        })
+                                        .children(group.into_iter().map(|(j, label, tool)| {
+                                            let owner = selected.clone();
+                                            use ox_desk_core::mentions::ComposerTool;
+                                            let chip = label != "Close"
+                                                && matches!(
+                                                    tool,
+                                                    ComposerTool::Preview(_)
+                                                        | ComposerTool::ShowStash
+                                                );
+                                            let danger =
+                                                matches!(label.as_str(), "Remove" | "Clear");
+                                            let btn = crate::kit::toolbar_button(
+                                                p,
+                                                SharedString::from(format!(
+                                                    "composer-tool-{i}-{j}"
+                                                )),
+                                                label,
+                                                true,
+                                                cx.listener(move |s, _, _, cx| {
+                                                    if let Some(store) = &mut s.store
+                                                        && store.selected() == owner.as_deref()
                                                     {
-                                                        s.action(cx, action);
+                                                        if let Some(action) = store.use_tool(
+                                                            owner.as_deref(),
+                                                            tool.clone(),
+                                                        ) {
+                                                            s.action(cx, action);
+                                                        }
+                                                        s.schedule_draft_save(cx);
+                                                        cx.notify();
                                                     }
-                                                    s.schedule_draft_save(cx);
-                                                    cx.notify();
-                                                }
-                                            }),
-                                        );
-                                        if chip {
-                                            btn.bg(rgb(p.raised)).text_color(rgb(p.accent))
-                                        } else if danger {
-                                            btn.text_color(rgb(p.error))
-                                        } else {
-                                            btn
-                                        }
-                                    },
-                                ))
+                                                }),
+                                            );
+                                            if chip {
+                                                btn.bg(rgb(p.raised)).text_color(rgb(p.accent))
+                                            } else if danger {
+                                                btn.text_color(rgb(p.error))
+                                            } else {
+                                                btn
+                                            }
+                                        }))
+                                }))
                         })),
                 )
             })
@@ -813,7 +860,14 @@ fn permission_value(mode: Access) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{submit_label, submit_slots};
+    #[test]
+    fn modified_enter_only_inverts_when_enter_sends() {
+        assert!(alternate_submit(true, true));
+        assert!(!alternate_submit(true, false));
+        assert!(!alternate_submit(false, true));
+    }
+
+    use super::{alternate_submit, submit_label, submit_slots};
 
     #[test]
     fn antigravity_image_send_uses_host_capability_without_a_codex_model_schema() {

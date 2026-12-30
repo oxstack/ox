@@ -103,6 +103,14 @@ impl Workbench {
             self.close_file_preview(cx);
             return true;
         }
+        if let Some(store) = &mut self.store {
+            let owner = store.selected().map(str::to_owned);
+            if store.dismiss_composer_layer(owner.as_deref()) {
+                self.schedule_draft_save(cx);
+                cx.notify();
+                return true;
+            }
+        }
         // A request hides the pane and leaves it open for later.
         let shown = self
             .store

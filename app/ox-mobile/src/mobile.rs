@@ -1763,6 +1763,12 @@ impl Mobile {
         storage.flush();
     }
 
+    fn begin_new_draft(&mut self) {
+        self.creating = true;
+        if let Some(store) = self.store_mut() {
+            store.reset_composer_layers();
+        }
+    }
     pub(crate) fn owner(&self) -> Option<&str> {
         if self.creating {
             None
@@ -2426,6 +2432,14 @@ impl Mobile {
                 terminal,
                 can_submit,
                 running,
+                editing: !terminal
+                    && self
+                        .store()
+                        .is_some_and(|s| s.editing_prompt(self.owner()).is_some()),
+                can_attach_file: matches!(self.composer_owner, ComposerOwner::Conversation(..))
+                    && self
+                        .store()
+                        .is_some_and(|s| s.replica_can_attach_file(self.owner())),
                 queue_next: self
                     .store()
                     .is_some_and(|s| s.prefers_queue(self.owner(), self.queue_next)),
@@ -2553,6 +2567,7 @@ impl Mobile {
                         );
                     }
                 }
+                self.schedule_draft_save(window, cx);
             }
             NativeAction::PasteImage(image) if self.screen == Screen::Conversation => {
                 self.paste_image(image, cx);
@@ -4604,11 +4619,11 @@ impl Mobile {
                     app.creating = false;
                     app.navigate(Screen::Conversation, window, cx);
                 } else if pending_report.is_some() {
-                    app.creating = true;
+                    app.begin_new_draft();
                     app.navigate(Screen::Conversation, window, cx);
                 } else if start_thread && !from_tap {
                     // "New thread" made this folder for one new conversation.
-                    app.creating = true;
+                    app.begin_new_draft();
                     // The text on screen wins over a draft this route cached.
                     if let Some(text) = app.carry_draft.take().and_then(|moving| {
                         crate::new_thread_route::draft_plan(&moving.text).destination
@@ -5971,15 +5986,15 @@ impl Mobile {
     }
     fn paste_document(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
         let owner = self.owner().map(str::to_owned);
-        if let Some(store) = self.store_mut()
-            && store.replica_can_attach_file(owner.as_deref())
-            && let Some(doc) = ox_desk_core::mentions::pasted_document(text)
-        {
-            store.attach_image(owner.as_deref(), doc);
-            cx.notify();
-            return true;
+        let Some(store) = self.store_mut() else {
+            return false;
+        };
+        match store.attach_pasted_document(owner.as_deref(), text) {
+            Ok(false) => return false,
+            Ok(true) => cx.notify(),
+            Err(error) => self.failure(error, cx),
         }
-        false
+        true
     }
     fn submit(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.submit_as(self.queue_next, w, cx);
@@ -6007,7 +6022,7 @@ impl Mobile {
             Some(Command::New) => {
                 self.interrupt_tap();
                 self.stop_live_activity();
-                self.creating = true;
+                self.begin_new_draft();
                 if let Some(store) = self.store_mut() {
                     store.edit(owner.as_deref(), String::new());
                 }
@@ -6036,6 +6051,10 @@ impl Mobile {
                 .as_deref()
                 .is_some_and(|id| store.can_queue(id) && (queue || !store.can_steer(id))) =>
             {
+                if let Some(warning) = owner.as_deref().and_then(|id| store.queue_warning(id)) {
+                    self.failure(io::Error::other(warning), cx);
+                    return;
+                }
                 let Some(action) = owner.as_deref().and_then(|id| store.queue_action(id)) else {
                     return;
                 };
@@ -7107,7 +7126,7 @@ impl Mobile {
             // A YOLO-style ask for a session that does not exist yet is
             // addressed by its scope alone; it lives on the new-conversation
             // owner, so no thread is selected.
-            self.creating = true;
+            self.begin_new_draft();
         }
         self.navigate(Screen::Conversation, window, cx);
         // The rendered store must still hold the same live token and owner.
@@ -9005,6 +9024,10 @@ impl Mobile {
             access_picker: conversation && self.access_picker.belongs_to(self.owner()),
             file_preview: conversation && self.file_preview.is_open(),
             conversation_tools: conversation && self.conversation_tools_open,
+            composer: conversation
+                && self
+                    .store()
+                    .is_some_and(|s| s.composer_layer_open(self.owner())),
             home_actions: self.screen == Screen::Projects && self.overview.more_open,
             project_settings: self.screen == Screen::Project && self.projects_ui.show_settings,
             form: match self.screen {
@@ -9045,6 +9068,14 @@ impl Mobile {
             Step::AccessPicker => self.access_picker.close(),
             Step::FilePreview => self.close_file_preview(cx),
             Step::ConversationTools => self.conversation_tools_open = false,
+            Step::Composer => {
+                let owner = self.owner().map(str::to_owned);
+                if let Some(store) = self.store_mut() {
+                    store.dismiss_composer_layer(owner.as_deref());
+                }
+                self.flush_drafts();
+                self.refresh_conversation(window, cx);
+            }
             Step::HomeActions => self.overview.more_open = false,
             // Back steps out of Project Settings first, the way its Done
             // button does, so one Back never skips the project.
@@ -10905,7 +10936,7 @@ impl Mobile {
                     .disabled(self.recovery.refused())
                     .on_click(window.listener_for(entity, |app, _, window, cx| {
                         app.interrupt_tap();
-                        app.creating = true;
+                        app.begin_new_draft();
                         app.navigate(Screen::Conversation, window, cx);
                         app.refresh_conversation(window, cx);
                     })),
@@ -14565,10 +14596,25 @@ impl Mobile {
                                     .children(r.actions.into_iter().enumerate().map(
                                         |(j, (label, tool))| {
                                             let target = owner.map(str::to_owned);
+                                            let danger =
+                                                matches!(label.as_str(), "Remove" | "Clear");
+                                            let remove = match &tool {
+                                                ox_desk_core::mentions::ComposerTool::Remove(
+                                                    index,
+                                                ) => store
+                                                    .and_then(|s| s.contexts(owner).get(*index))
+                                                    .map(|c| format!("Remove {}", c.label())),
+                                                _ => None,
+                                            };
                                             button(
                                                 SharedString::from(format!("prompt-tool-{i}-{j}")),
                                                 label,
                                             )
+                                            .when(danger, |b| b.danger())
+                                            .when_some(remove, |b, spoken| {
+                                                b.min_w(px(arcade::TOUCH_TARGET))
+                                                    .accessibility_label(spoken)
+                                            })
                                             .min_h(px(arcade::TOUCH_TARGET))
                                             .on_click(
                                                 cx.listener(move |app, _, w, cx| {

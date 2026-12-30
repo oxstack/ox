@@ -339,7 +339,7 @@ impl Store {
     }
     pub fn can_queue(&self, id: &str) -> bool {
         self.state == Connection::Ready
-            && self.has_owner_capability(None, crate::host_protocol::PROMPT_QUEUE_CAPABILITY)
+            && self.has_capability(id, crate::host_protocol::PROMPT_QUEUE_CAPABILITY)
             && self
                 .transcript(id)
                 .is_some_and(|t| t.active_turn().is_some())
@@ -632,6 +632,7 @@ impl Store {
             return Err(io::Error::other("Wait for the new session to be ready"));
         }
         let id = self.send_input(Action::SendText(None, prompt), None, false)?;
+        self.reset_composer_layers();
         self.selected = None;
         self.remote_mut().await_new = Some(id);
         self.changed.mark(Changed::DRAFT);
@@ -717,6 +718,9 @@ impl Store {
         Ok(Effect::Applied)
     }
     fn select_replica(&mut self, id: &str) {
+        if self.selected() != Some(id) {
+            self.reset_composer_layers();
+        }
         self.selected = Some(id.to_owned());
         {
             let t = self.transcripts.entry(id.to_owned()).or_default();
@@ -939,6 +943,7 @@ impl Store {
                 self.remote_mut().await_new = Some(id);
             }
             Action::NewDraft => {
+                self.reset_composer_layers();
                 self.selected = None;
                 self.remote_mut().await_new = None;
                 self.forward(Action::NewDraft)?;
@@ -965,18 +970,24 @@ impl Store {
             Action::EditQueuedPrompt(thread, id, text) => {
                 let key =
                     self.forward_id(Action::EditQueuedPrompt(thread.clone(), id, text.clone()))?;
-                self.remote_mut().queue_receipts.insert(
-                    key,
-                    (
-                        thread,
-                        crate::mentions::QueuedPrompt {
-                            text,
-                            ..Default::default()
-                        },
-                    ),
-                );
+                // Edit sends text only. Compare the ack against the local draft
+                // at submission, including any chips added during editing.
+                let draft = crate::mentions::QueuedPrompt {
+                    text,
+                    contexts: self.contexts(Some(&thread)).to_vec(),
+                    attachments: self.draft_images(Some(&thread)).to_vec(),
+                    ..Default::default()
+                };
+                self.remote_mut()
+                    .queue_receipts
+                    .insert(key, (thread, draft));
             }
             Action::QueuePrompt(thread, ref prompt) => {
+                if !self.can_queue(&thread) || !prompt.valid() {
+                    return Err(io::Error::other(
+                        "Check the follow-up size and session availability.",
+                    ));
+                }
                 let copy = prompt.clone();
                 let key = self.forward_id(Action::QueuePrompt(thread.clone(), copy.clone()))?;
                 self.remote_mut().queue_receipts.insert(key, (thread, copy));
@@ -1541,6 +1552,7 @@ impl Store {
                         .as_ref()
                         .is_some_and(|id| self.archived_threads.contains(id))
                     {
+                        self.reset_composer_layers();
                         self.selected = None;
                     }
                 }
@@ -2686,6 +2698,75 @@ mod local_command_tests {
     }
 
     #[test]
+    fn composer_panels_follow_selection_and_queue_uses_attachment_capabilities() {
+        use crate::mentions::{ComposerTool, ImageInput};
+        let mut s = Store::remote_client(profile(), |_, _| Ok("receipt".into()));
+        s.apply_host(snapshot(1, page(0, 30))).unwrap();
+        let id = "t00000";
+        s.select_replica(id);
+        s.use_tool(Some(id), ComposerTool::ShowStash);
+        s.use_tool(Some(id), ComposerTool::Preview(0));
+        assert!(s.dismiss_composer_layer(Some(id)));
+        assert!(s.composer_layer_open(Some(id)));
+        s.select_replica("t00001");
+        assert!(!s.composer_layer_open(Some("t00001")));
+        s.use_tool(Some("t00001"), ComposerTool::ShowStash);
+        s.new_session();
+        assert!(!s.composer_layer_open(None));
+        s.remote_mut().caps.insert(
+            id.into(),
+            vec![crate::host_protocol::PROMPT_QUEUE_CAPABILITY.into()],
+        );
+        s.transcripts.entry(id.into()).or_default().active_turn = Some("turn".into());
+        s.attach_image(
+            Some(id),
+            ImageInput::Document {
+                name: "file.txt".into(),
+                data: "YQ==".into(),
+            },
+        );
+        assert!(s.can_queue(id));
+        assert!(s.queue_action(id).is_none());
+        s.remote_mut()
+            .caps
+            .get_mut(id)
+            .unwrap()
+            .push("attach_file".into());
+        assert!(s.queue_action(id).is_some());
+        assert!(s.references(Some(id), "session", []).len() <= 24);
+    }
+    #[test]
+    fn editing_an_attachment_only_prompt_keeps_the_label_out_of_the_draft() {
+        use crate::mentions::{ComposerContext, ComposerTool};
+        let mut s = Store::remote_client(profile(), |_, _| Ok("edit".into()));
+        s.apply_change(Change::State {
+            connection: "ready".into(),
+            capabilities: vec![],
+            detail: serde_json::json!({"prompt_queue":{"t":[{"id":"q","text":"","preview":"notes.txt"}]}}),
+        })
+        .unwrap();
+        let owner = Some("t");
+        assert_eq!(
+            s.tools(owner, false)[0].preview.as_deref(),
+            Some("#1  notes.txt")
+        );
+        s.use_tool(owner, ComposerTool::Edit("q".into()));
+        assert_eq!(s.draft(owner), "");
+        s.edit(owner, "cancelled".into());
+        assert!(s.dismiss_composer_layer(owner));
+        assert!(s.draft(owner).is_empty());
+        s.use_tool(owner, ComposerTool::Edit("q".into()));
+        s.edit(owner, "saved".into());
+        s.contexts_mut(owner).push(ComposerContext::MessageQuote {
+            role: "user".into(),
+            excerpt: "note".into(),
+        });
+        let action = s.use_tool(owner, ComposerTool::Save("q".into())).unwrap();
+        s.dispatch(action).unwrap();
+        s.apply_host(Server::Ack { id: "edit".into() }).unwrap();
+        assert!(s.draft(owner).is_empty() && s.contexts(owner).is_empty());
+    }
+    #[test]
     fn a_queue_receipt_cannot_consume_a_newer_private_draft() {
         let mut store = Store::remote_client(profile(), |_, _| Ok("receipt".into()));
         store
@@ -2705,10 +2786,12 @@ mod local_command_tests {
         assert!(store.can_steer("t"));
         store
             .remote_mut()
-            .scope_caps
+            .caps
+            .get_mut("t")
+            .unwrap()
             .push(crate::host_protocol::PROMPT_QUEUE_CAPABILITY.into());
         assert!(!store.prefers_queue(Some("t"), false));
-        store.remote_mut().caps.clear();
+        store.remote_mut().caps.get_mut("t").unwrap().remove(0);
         assert!(store.prefers_queue(Some("t"), false));
         for newer in [true, false] {
             let action = store.queue_action("t").unwrap();

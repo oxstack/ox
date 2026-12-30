@@ -450,6 +450,9 @@ impl Engine {
             Action::OpenCatalogRow(row) => (row.id.as_str(), Effect::Open),
             Action::ConfirmAliasAndResume(row) => (row.id.as_str(), Effect::Next),
             Action::QueuePrompt(thread, _)
+            | Action::EditQueuedPrompt(thread, ..)
+            | Action::RemoveQueuedPrompt(thread, ..)
+            | Action::ReorderQueuedPrompt(thread, ..)
             | Action::PromoteQueuedPrompt(thread, _)
             | Action::SendText(Some(thread), _)
             | Action::SendImages(Some(thread), _, _)

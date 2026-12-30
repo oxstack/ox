@@ -1144,6 +1144,9 @@ impl Store {
                 detail: json!({}),
             });
         session.capabilities.push("open".into());
+        session
+            .capabilities
+            .push(crate::host_protocol::PROMPT_QUEUE_CAPABILITY.into());
         if self.can_change_access(id) {
             session.capabilities.push("access".into());
             if self.can_queue_access(id) {

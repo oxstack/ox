@@ -449,7 +449,7 @@ impl Store {
         }
     }
     fn scope_caps(&self) -> Vec<String> {
-        let mut caps = vec![crate::host_protocol::PROMPT_QUEUE_CAPABILITY.into()];
+        let mut caps = Vec::new();
         if self.is_opencode() {
             if self.can_send(None) {
                 caps.extend(["start".into(), "access".into(), "attach_file".into()]);
@@ -483,12 +483,7 @@ impl Store {
                     queue
                         .iter()
                         .map(|p| {
-                            let text = if p.text.is_empty() {
-                                p.preview()
-                            } else {
-                                p.text.clone()
-                            };
-                            json!({"id":p.id,"text":text,"created_at":p.created_at})
+                            json!({"id":p.id,"text":p.text,"preview":p.preview(),"created_at":p.created_at})
                         })
                         .collect(),
                 )
@@ -577,7 +572,10 @@ impl Store {
         let id = r.id.as_str();
         let t = self.transcript(id);
         let running = t.is_some_and(|t| t.active_turn().is_some());
-        let mut caps = vec!["open".to_owned()];
+        let mut caps = vec![
+            "open".to_owned(),
+            crate::host_protocol::PROMPT_QUEUE_CAPABILITY.into(),
+        ];
         let status = {
             if self.can_send(Some(id)) {
                 caps.push(if running { "steer" } else { "send" }.into());

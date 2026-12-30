@@ -465,11 +465,25 @@ impl Views {
                         old.transcripts.insert(thread, timeline);
                     }
                 }
+                // Queue entries are keyed by their owning thread. Keep both
+                // maps even when admission switches the rest of the detail.
+                let mut queues = old
+                    .detail
+                    .get("prompt_queue")
+                    .and_then(|v| v.as_object())
+                    .cloned()
+                    .unwrap_or_default();
+                if let Some(other) = new.detail.get("prompt_queue").and_then(|v| v.as_object()) {
+                    queues.extend(other.clone());
+                }
                 if backend.admission == Slot::Secondary {
                     self.details.insert(new.scope.clone(), 1);
                     old.detail = new.detail;
                     old.capabilities = new.capabilities;
                     old.connection = new.connection;
+                }
+                if !queues.is_empty() {
+                    old.detail["prompt_queue"] = queues.into();
                 }
             } else {
                 for thread in new.transcripts.keys() {
@@ -583,13 +597,21 @@ impl Views {
                             if ours.is_some() {
                                 detail["archived"] = head.archived();
                             }
-                        } else if ours.is_some() && !head.connection.is_empty() {
-                            // The other engine's detail stays; only its archive
-                            // acknowledgment joins the client's list.
+                        } else if (ours.is_some() || detail.get("prompt_queue").is_some())
+                            && !head.connection.is_empty()
+                        {
+                            // Forward per-thread merge patches, including null removals.
+                            let mut shared = serde_json::json!({});
+                            if ours.is_some() {
+                                shared["archived"] = head.archived();
+                            }
+                            if let Some(queue) = detail.get_mut("prompt_queue") {
+                                shared["prompt_queue"] = queue.take();
+                            }
                             change = Change::State {
                                 connection: head.connection.clone(),
                                 capabilities: head.capabilities.clone(),
-                                detail: serde_json::json!({"archived": head.archived()}),
+                                detail: shared,
                             };
                         } else {
                             continue;

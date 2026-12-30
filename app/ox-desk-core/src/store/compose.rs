@@ -322,6 +322,7 @@ impl Store {
             return;
         }
         self.selection += 1;
+        self.reset_composer_layers();
         self.selected = None;
     }
     pub fn draft(&self, id: Option<&str>) -> &str {
@@ -346,6 +347,17 @@ impl Store {
         self.drafts
             .get(&id.map(str::to_owned))
             .map_or(&[], |d| d.images.as_slice())
+    }
+    /// False leaves ordinary text to the platform editor at the current caret.
+    pub fn attach_pasted_document(&mut self, owner: Option<&str>, text: &str) -> io::Result<bool> {
+        if !self.replica_can_attach_file(owner) {
+            return Ok(false);
+        }
+        if let Some(document) = crate::mentions::pasted_document(text, self.draft_images(owner))? {
+            self.attach_image(owner, document);
+            return Ok(true);
+        }
+        Ok(false)
     }
     pub fn attach_image(&mut self, id: Option<&str>, image: crate::mentions::ImageInput) {
         self.drafts
@@ -1512,6 +1524,7 @@ impl Store {
             && draft.has_unsent_or_pending()
         {
             stack.push(draft);
+            stack.drain(..stack.len().saturating_sub(crate::mentions::MAX_STASH_DEPTH));
         }
         if let Some(saved) = saved {
             self.drafts.insert(key, saved);
@@ -1520,9 +1533,36 @@ impl Store {
     pub fn clear_stash(&mut self, owner: Option<&str>) {
         self.stashes.remove(&owner.map(str::to_owned));
     }
+    pub fn queue_warning(&self, thread: &str) -> Option<&'static str> {
+        let owner = Some(thread);
+        if self
+            .draft_images(owner)
+            .iter()
+            .any(|item| matches!(item, crate::mentions::ImageInput::Document { .. }))
+            && !self.replica_can_attach_file(owner)
+        {
+            return Some("This conversation cannot receive file uploads.");
+        }
+        if let Some(warning) = self.image_model_warning(owner) {
+            return Some(warning);
+        }
+        if self
+            .draft_images(owner)
+            .iter()
+            .any(|item| !matches!(item, crate::mentions::ImageInput::Document { .. }))
+            && !self.replica_can_attach_image(owner)
+        {
+            return Some("This conversation cannot receive images.");
+        }
+        None
+    }
     pub fn queue_action(&self, thread: &str) -> Option<crate::actions::Action> {
         let d = self.drafts.get(&Some(thread.to_owned()))?;
-        if !self.can_queue(thread) || !d.has_unsent_or_pending() || self.sending(Some(thread)) {
+        if self.queue_warning(thread).is_some()
+            || !self.can_queue(thread)
+            || !d.has_unsent_or_pending()
+            || self.sending(Some(thread))
+        {
             return None;
         }
         let now = std::time::SystemTime::now()
@@ -1553,9 +1593,16 @@ impl Store {
                         "The turn has ended. Send your draft when ready.",
                     ));
                 }
+                if !p.valid() {
+                    return Err(io::Error::other(
+                        "Check the follow-up size, attachments and context.",
+                    ));
+                }
                 let q = self.prompt_queues.entry(thread).or_default();
-                if p.id.is_empty() || p.preview().is_empty() || q.iter().any(|item| item.id == p.id)
-                {
+                if q.len() >= crate::mentions::MAX_QUEUE_DEPTH {
+                    return Err(io::Error::other("Queue full. Remove a follow-up first."));
+                }
+                if q.iter().any(|item| item.id == p.id) {
                     return Err(invalid());
                 }
                 q.push(p);
@@ -1566,7 +1613,7 @@ impl Store {
                 let q = self.prompt_queues.get_mut(thread).ok_or_else(invalid)?;
                 let at = q.iter().position(|p| p.id == *id).ok_or_else(invalid)?;
                 match action {
-                    EditQueuedPrompt(_, _, text) if !text.trim().is_empty() => q[at].text = text,
+                    EditQueuedPrompt(_, _, text) if q[at].valid_text(&text) => q[at].text = text,
                     ReorderQueuedPrompt(_, _, to) if to < q.len() => {
                         let item = q.remove(at);
                         q.insert(to, item);
@@ -1607,7 +1654,7 @@ impl Store {
         let mut rows = vec![];
         let mut add = |kind: &str, badge, value: &str| {
             let token = format!("{kind}:{value}");
-            if token.to_lowercase().contains(&query) {
+            if rows.len() < 24 && token.to_lowercase().contains(&query) {
                 rows.push((token, badge));
             }
         };
@@ -1626,6 +1673,9 @@ impl Store {
             add("model", "MODEL", &model);
         }
         for thread in self.threads() {
+            if rows.len() >= 24 {
+                break;
+            }
             if query.is_empty()
                 || "session".starts_with(&query)
                 || thread.id.to_lowercase().contains(&query)
@@ -1635,7 +1685,12 @@ impl Store {
                     format!(
                         "session:{} ({})",
                         thread.id,
-                        thread.title().chars().take(48).collect::<String>()
+                        thread
+                            .title()
+                            .replace(['\r', '\n'], " ")
+                            .chars()
+                            .take(48)
+                            .collect::<String>()
                     ),
                     "THREAD",
                 ));
@@ -1647,6 +1702,24 @@ impl Store {
 
 use crate::mentions::{ComposerTool, ToolRow};
 impl Store {
+    pub fn composer_layer_open(&self, owner: Option<&str>) -> bool {
+        self.preview_context.is_some() || self.show_stash || self.editing_prompt(owner).is_some()
+    }
+    pub fn dismiss_composer_layer(&mut self, owner: Option<&str>) -> bool {
+        if self.preview_context.take().is_some() || std::mem::take(&mut self.show_stash) {
+            return true;
+        }
+        if self.editing_prompt(owner).is_some() {
+            self.use_tool(owner, ComposerTool::Cancel);
+            return true;
+        }
+        false
+    }
+    pub fn reset_composer_layers(&mut self) {
+        self.preview_context = None;
+        self.show_stash = false;
+        self.editing = None;
+    }
     pub fn editing_prompt(&self, owner: Option<&str>) -> Option<&str> {
         let id = self.editing.as_deref()?;
         self.prompt_queues
@@ -1667,6 +1740,7 @@ impl Store {
                 let id = p.id.clone();
                 if self.editing.as_ref() == Some(&id) {
                     actions.push(("Save".into(), Save(id.clone())));
+                    actions.push(("Cancel".into(), Cancel));
                 } else {
                     actions.push(("Edit".into(), Edit(id.clone())));
                 }
@@ -1705,7 +1779,15 @@ impl Store {
                 ));
                 rows.push(ToolRow {
                     expanded: false,
-                    preview: Some(format!("#{}  {}", i + 1, p.preview())),
+                    preview: Some(format!(
+                        "#{}  {}",
+                        i + 1,
+                        self.remote()
+                            .and_then(|r| r.detail["prompt_queue"][thread].get(i))
+                            .and_then(|item| item["preview"].as_str())
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| p.preview())
+                    )),
                     actions,
                 });
             }
@@ -1728,7 +1810,10 @@ impl Store {
                 rows.push(ToolRow {
                     expanded: true,
                     preview: Some(preview),
-                    actions: controls,
+                    actions: {
+                        controls.push(("Close".into(), Preview(i)));
+                        controls
+                    },
                 });
             }
         }
@@ -1754,6 +1839,7 @@ impl Store {
                     actions.push((l.clone(), Restore(i)));
                 }
                 actions.push(("Clear".into(), Clear));
+                actions.push(("Close".into(), ShowStash));
             }
         }
         if !actions.is_empty() {
@@ -1818,9 +1904,15 @@ impl Store {
                 self.edit(owner, text);
                 self.editing = Some(id);
             }
+            Cancel => {
+                if self.editing_prompt(owner).is_some() {
+                    self.editing = None;
+                    self.edit(owner, String::new());
+                }
+            }
             Save(id) => {
                 let text = self.draft(owner).to_owned();
-                if !text.trim().is_empty() {
+                if self.editing_prompt(owner) == Some(&id) {
                     self.editing = None;
                     return Some(crate::actions::Action::EditQueuedPrompt(
                         owner?.into(),
@@ -1866,6 +1958,72 @@ mod tests {
         .unwrap();
         store.state = Connection::Ready;
         store
+    }
+
+    #[test]
+    fn queue_bounds_apply_before_insertion_and_edit() {
+        use crate::{actions::Action::*, mentions::*};
+        let mut s = ready();
+        let thread = "t".to_owned();
+        s.transcripts.entry(thread.clone()).or_default().active_turn = Some("turn".into());
+        let context = |n| ComposerContext::MessageQuote {
+            role: "user".into(),
+            excerpt: "a".repeat(n),
+        };
+        let p = QueuedPrompt {
+            id: "id".into(),
+            text: "hello".into(),
+            ..Default::default()
+        };
+        for bad in [
+            QueuedPrompt {
+                text: "x".repeat(128 * 1024 + 1),
+                ..p.clone()
+            },
+            QueuedPrompt {
+                id: "x".repeat(129),
+                ..p.clone()
+            },
+            QueuedPrompt {
+                contexts: vec![context(1); 17],
+                ..p.clone()
+            },
+            QueuedPrompt {
+                contexts: vec![context(128 * 1024)],
+                ..p.clone()
+            },
+            QueuedPrompt {
+                attachments: vec![
+                    ImageInput::Document {
+                        name: "a.txt".into(),
+                        data: "AAAA".into()
+                    };
+                    MAX_UPLOAD_FILES + 1
+                ],
+                ..p.clone()
+            },
+        ] {
+            assert!(s.change_queue(QueuePrompt(thread.clone(), bad)).is_err());
+        }
+        for i in 0..MAX_QUEUE_DEPTH {
+            s.change_queue(QueuePrompt(
+                thread.clone(),
+                QueuedPrompt {
+                    id: i.to_string(),
+                    contexts: vec![context(10)],
+                    ..p.clone()
+                },
+            ))
+            .unwrap();
+        }
+        assert!(s.change_queue(QueuePrompt(thread.clone(), p)).is_err());
+        for n in [128 * 1024, 128 * 1024 + 1] {
+            assert!(
+                s.change_queue(EditQueuedPrompt(thread.clone(), "0".into(), "x".repeat(n)))
+                    .is_err()
+            );
+        }
+        assert_eq!(s.prompt_queues[&thread][0].text, "hello");
     }
 
     #[test]

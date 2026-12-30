@@ -58,7 +58,6 @@ type Saved = (Vec<SavedDraft>, Vec<SavedRestore>, Vec<UnconfirmedSend>);
 pub(crate) struct DraftStorage {
     identity: String,
     path: PathBuf,
-    #[cfg(any(target_os = "ios", target_os = "android"))]
     stash: PathBuf,
     sends: PathBuf,
 }
@@ -93,11 +92,12 @@ impl DraftStorage {
         let storage = Self {
             identity: identity.to_owned(),
             path: directory.join(draft_file_name(pairing)?),
-            #[cfg(any(target_os = "ios", target_os = "android"))]
             stash: directory.join(file_name(STASH_PREFIX, pairing)?),
             sends: directory.join(sends_file_name(pairing)?),
         };
         storage.adopt_legacy(&directory.join(LEGACY_FILE));
+        let _ =
+            ox_desk_core::mentions::PromptStash::remove_unless_identity(&storage.stash, identity);
         let _ = unconfirmed_sends::remove_unless_identity(&storage.sends, identity);
         Ok(storage)
     }
@@ -572,9 +572,11 @@ mod tests {
         let scope = scope("/p");
         let old = DraftStorage::open_in(dir.path(), A, "old-identity").unwrap();
         save_draft(&old, &scope, "old credential text");
+        std::fs::write(&old.stash, br#"{"identity":"old-identity","scopes":[]}"#).unwrap();
 
         let new = DraftStorage::open_in(dir.path(), A, "new-identity").unwrap();
         assert!(new.restore(&scope).0.is_empty());
+        assert!(!new.stash.exists());
         save_draft(&new, &scope, "new credential text");
         let reloaded = DraftStorage::open_in(dir.path(), A, "new-identity").unwrap();
         assert_eq!(

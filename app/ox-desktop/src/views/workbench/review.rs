@@ -834,6 +834,7 @@ impl Workbench {
             store
                 .contexts_mut(owner.as_deref())
                 .push(excerpt.context(path_label));
+            self.schedule_draft_save(cx);
         }
         self.review.selection = None;
         // Narrow layouts show the review instead of the composer.

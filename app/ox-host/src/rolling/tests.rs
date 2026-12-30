@@ -760,6 +760,141 @@ fn a_client_resumes_a_merged_connection_from_its_public_cursor() {
 }
 
 #[test]
+fn queue_capabilities_and_updates_follow_the_owner_across_admission() {
+    use ox_desk_core::{
+        actions::Action,
+        links::LinkEvent,
+        mentions::QueuedPrompt,
+        store::{Profile, Store},
+    };
+    for primary_supports in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let socket = root.path().join("new.sock");
+        let remote = engine(UnixListener::bind(&socket).unwrap(), hello());
+        let pool = pool(root.path(), Some(backend(&socket, Slot::Secondary)));
+        let scope = scope(root.path());
+        let mut c = merged(pool);
+        send(
+            &mut c.public,
+            &serde_json::to_value(Client::Subscribe {
+                scope: None,
+                after: None,
+                terminal: false,
+            })
+            .unwrap(),
+        );
+        let (_, mut writer) = remote.recv_timeout(Duration::from_secs(10)).unwrap();
+        line(&mut c.local);
+        let cursor = wire::Cursor {
+            epoch: "e".into(),
+            seq: 1,
+        };
+        let snapshot = |id: &str, enabled: bool| {
+            let caps: Vec<String> = enabled
+                .then(|| wire::PROMPT_QUEUE_CAPABILITY.to_owned())
+                .into_iter()
+                .collect();
+            serde_json::to_value(Server::Snapshot {
+                cursor: cursor.clone(),
+                scopes: vec![ScopeState {
+                    scope: scope.clone(),
+                    connection: "ready".into(),
+                    capabilities: caps.clone(),
+                    sessions: vec![wire::SessionView {
+                        id: id.into(),
+                        title: id.into(),
+                        parent: None,
+                        status: "running".into(),
+                        updated_at: 1,
+                        capabilities: caps,
+                        detail: json!({"owned":true}),
+                    }],
+                    asks: vec![],
+                    transcripts: [(
+                        id.to_string(),
+                        wire::Timeline {
+                            detail: json!({"active":"turn"}),
+                            ..Default::default()
+                        },
+                    )]
+                    .into(),
+                    detail: if enabled {
+                        json!({"prompt_queue":{(id):[{"id":"a","text":"first"}]}})
+                    } else {
+                        json!({})
+                    },
+                    synced: Default::default(),
+                }],
+            })
+            .unwrap()
+        };
+        send(&mut c.local_writer, &snapshot("p", primary_supports));
+        send(&mut writer, &snapshot("s", true));
+        let mut replica = Store::remote_client(
+            Profile {
+                project: scope.project.clone(),
+                route: scope.route.clone(),
+                provider: "openai".into(),
+            },
+            |action, _| {
+                assert!(
+                    !matches!(action, Action::QueuePrompt(..)),
+                    "unsupported request reached the transport"
+                );
+                Ok("id".into())
+            },
+        );
+        replica.apply(LinkEvent::Host(Box::new(
+            serde_json::from_value(line(&mut c.reader)).unwrap(),
+        )));
+        assert!(replica.can_queue("s"));
+        assert_eq!(replica.can_queue("p"), primary_supports);
+        if !primary_supports {
+            replica.edit(Some("p"), "follow up".into());
+            assert!(replica.queue_action("p").is_none());
+            assert!(
+                replica
+                    .dispatch(Action::QueuePrompt(
+                        "p".into(),
+                        QueuedPrompt {
+                            id: "q".into(),
+                            text: "test".into(),
+                            ..Default::default()
+                        }
+                    ))
+                    .is_err()
+            );
+            continue;
+        }
+        assert_eq!(replica.prompt_queues["p"][0].text, "first");
+        for value in [json!([{"id":"a","text":"edited"}]), Value::Null] {
+            send(
+                &mut c.local_writer,
+                &serde_json::to_value(Server::Delta {
+                    scope: scope.clone(),
+                    cursor: cursor.clone(),
+                    changes: vec![wire::Change::State {
+                        connection: "ready".into(),
+                        capabilities: vec![],
+                        detail: json!({"prompt_queue":{"p":value}}),
+                    }],
+                })
+                .unwrap(),
+            );
+            replica.apply(LinkEvent::Host(Box::new(
+                serde_json::from_value(line(&mut c.reader)).unwrap(),
+            )));
+            if value.is_null() {
+                assert!(!replica.prompt_queues.contains_key("p"));
+            } else {
+                assert_eq!(replica.prompt_queues["p"][0].text, "edited");
+            }
+            assert_eq!(replica.prompt_queues["s"][0].text, "first");
+        }
+    }
+}
+
+#[test]
 fn a_scope_detail_follows_the_engine_whose_detail_the_client_holds() {
     let root = tempfile::tempdir().unwrap();
     let socket = root.path().join("new.sock");

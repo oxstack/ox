@@ -3406,7 +3406,9 @@ impl Engine {
             }
         }
         for (thread, turn, pid) in watching {
-            if self.running[scope].store.settled_cleanly(&thread, &turn)
+            if self.draining.is_none()
+                && !self.update_reserved()
+                && self.running[scope].store.settled_cleanly(&thread, &turn)
                 && self.source_moves.ledger.can_start_turn(scope, &thread)
             {
                 let key = format!("follow-up-{pid}");
@@ -3426,6 +3428,7 @@ impl Engine {
             }
         }
         let live = self.running.get_mut(scope).unwrap();
+        live.store.opencode_forget_key();
         // A worker still delegated only to read reports its plan. After the
         // operator raises the worker, native plan exits return to normal approvals.
         let plan_exits: Vec<_> = live
@@ -13294,10 +13297,12 @@ mod tests {
                 codex::activity::{Activity, Change as ActivityChange},
                 mentions::QueuedPrompt,
             };
-            for (stopped, error) in [
-                (false, None),
-                (true, None),
-                (false, Some("turn failed".to_string())),
+            for (stopped, error, draining, reserved) in [
+                (false, None, false, false),
+                (true, None, false, false),
+                (false, Some("turn failed".to_string()), false, false),
+                (false, None, true, false),
+                (false, None, false, true),
             ] {
                 let root = tempfile::tempdir().unwrap();
                 let (tx, _rx) = std::sync::mpsc::sync_channel(32);
@@ -13306,6 +13311,25 @@ mod tests {
                     project: root.path().to_owned(),
                     route: Route::CODEX_SUBSCRIPTION,
                 };
+                let (peer, _frames) = crate::transport::test_peer();
+                engine.clients.insert(
+                    1,
+                    ClientState {
+                        update_lease: None,
+                        peer,
+                        version: Some(wire::VERSION),
+                        prepared: None,
+                        subscription: None,
+                        catalog: false,
+                        watch_resources: false,
+                        terminal: false,
+                        surface: None,
+                    },
+                );
+
+                if reserved {
+                    assert_eq!(engine.reserve_idle_update(1), (true, None));
+                }
                 working_codex(&mut engine, &scope, "thread");
                 for id in ["first", "second"] {
                     engine
@@ -13330,6 +13354,9 @@ mod tests {
                     engine.running[&scope].state.detail["prompt_queue"]["thread"][1]["id"],
                     "second"
                 );
+                if draining {
+                    engine.draining = Some(Instant::now());
+                }
                 let finished = || {
                     LinkEvent::Frame(Frame::Activity(Activity {
                         thread: "thread".into(),
@@ -13343,7 +13370,7 @@ mod tests {
                 engine.process(&scope, vec![finished()], false).unwrap();
                 engine.process(&scope, vec![finished()], false).unwrap();
                 let store = &engine.running[&scope].store;
-                let clean = !stopped && error.is_none();
+                let clean = !stopped && error.is_none() && !draining && !reserved;
                 assert_eq!(
                     store.prompt_queues["thread"].len(),
                     if clean { 1 } else { 2 },
