@@ -26,7 +26,11 @@ pub(crate) fn encode(frame: &Server) -> io::Result<Packet> {
     Ok(bytes.into())
 }
 
-pub(crate) fn encode_for(mut frame: Server, version: u32) -> io::Result<Option<Packet>> {
+pub(crate) fn encode_for(
+    mut frame: Server,
+    version: u32,
+    client_capabilities: Option<&std::collections::BTreeSet<String>>,
+) -> io::Result<Option<Packet>> {
     match &mut frame {
         Server::Routines { response, .. } => {
             if version < ROUTINE_INTERVAL_VERSION {
@@ -36,7 +40,17 @@ pub(crate) fn encode_for(mut frame: Server, version: u32) -> io::Result<Option<P
                 response.omit_unsupported_routes(version);
             }
         }
-        Server::Hello { routes, .. } => routes.retain(|route| supports_route(version, route)),
+        Server::Hello {
+            routes,
+            capabilities,
+            ..
+        } => {
+            use ox_desk_core::host_protocol::{CLIENT_CAPABILITIES, CLIENT_CAPABILITIES_VERSION};
+            if version >= CLIENT_CAPABILITIES_VERSION && client_capabilities.is_none() {
+                capabilities.push(CLIENT_CAPABILITIES.into());
+            }
+            routes.retain(|route| supports_route(version, route));
+        }
         Server::Snapshot { scopes, .. } => {
             scopes.retain(|state| supports_route(version, &state.scope.route));
         }
@@ -81,6 +95,7 @@ pub(crate) fn encode_for(mut frame: Server, version: u32) -> io::Result<Option<P
 }
 
 pub(crate) struct Peer {
+    pub(crate) capabilities: Option<std::collections::BTreeSet<String>>,
     writer: SyncSender<Packet>,
     backlog: Arc<Backlog>,
     stop: UnixStream,
@@ -238,6 +253,7 @@ pub(crate) fn attach(stream: UnixStream, id: u64, events: SyncSender<Message>) -
         .send(Message::Connect(
             id,
             Peer {
+                capabilities: None,
                 writer,
                 backlog: backlog.clone(),
                 stop: stream,
@@ -295,6 +311,7 @@ pub(crate) fn test_peer() -> (Peer, mpsc::Receiver<Packet>) {
     let (stop, _) = UnixStream::pair().expect("socket pair");
     (
         Peer {
+            capabilities: None,
             writer,
             backlog: Arc::new(Backlog::default()),
             stop,
@@ -469,7 +486,7 @@ mod tests {
         };
         let routes = vec![codex.clone(), antigravity.clone()];
         let reply = |frame, version| {
-            let packet = encode_for(frame, version).unwrap().unwrap();
+            let packet = encode_for(frame, version, None).unwrap().unwrap();
             serde_json::from_slice::<Server>(&packet).unwrap()
         };
 
@@ -517,7 +534,7 @@ mod tests {
             scope: scope(antigravity),
             changes: vec![],
         };
-        assert!(encode_for(delta.clone(), 1).unwrap().is_none());
-        assert!(encode_for(delta, 2).unwrap().is_some());
+        assert!(encode_for(delta.clone(), 1, None).unwrap().is_none());
+        assert!(encode_for(delta, 2, None).unwrap().is_some());
     }
 }

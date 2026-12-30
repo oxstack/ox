@@ -148,6 +148,7 @@ pub(crate) const EDIT_PROJECT_SIGNED: &str = "Project edits change host settings
 pub(crate) struct Access {
     class: crate::admin::DeviceClass,
     hello: Option<u32>,
+    client_capabilities: bool,
     ready: bool,
     projects: HashSet<PathBuf>,
     routes: HashSet<Route>,
@@ -182,6 +183,11 @@ impl Access {
                 } if self.hello.is_some_and(|offer| version <= offer)
                     && ox_desk_core::host_protocol::supported(version) =>
                 {
+                    self.client_capabilities =
+                        ox_desk_core::host_protocol::accepts_client_capabilities(
+                            version,
+                            &capabilities,
+                        );
                     self.ready = true;
                     self.projects = projects.into_iter().collect();
                     self.routes = routes.into_iter().collect();
@@ -208,6 +214,10 @@ impl Access {
                         }));
                     }
                 }
+                // Let the client display the incompatible version. Keep the
+                // connection unready, with no project or action permissions.
+                Server::Hello { version, .. }
+                    if !ox_desk_core::host_protocol::supported(version) => {}
                 Server::Error { .. } => {}
                 _ => return Err(io::Error::other("Incompatible session host")),
             }
@@ -382,6 +392,7 @@ impl Access {
                 self.discovery = Some(id.clone());
                 true
             }
+            Client::Capabilities { .. } => std::mem::take(&mut self.client_capabilities),
             Client::WatchHost if self.ready => true,
             // Reads limits the host's own stock clients report; the host bounds how often.
             Client::RefreshSubscriptionUsage { .. } if self.ready => true,
@@ -849,6 +860,40 @@ mod tests {
         let mut old = Access::default();
         assert!(old.permit(&app, &Client::Hello { version: VERSION }));
         assert!(old.host(&app, &hello(vec![])).unwrap().is_none());
+        let capabilities = Client::Capabilities {
+            capabilities: Default::default(),
+        };
+        assert!(!old.permit(&app, &capabilities));
+        // Native clients need the selected version for the recovery card.
+        // Forward that diagnostic without enabling any session requests.
+        let mut mismatch = Access::default();
+        assert!(mismatch.permit(&app, &Client::Hello { version: VERSION }));
+        let mut reply: serde_json::Value = serde_json::from_slice(&hello(vec![
+            ox_desk_core::host_protocol::CLIENT_CAPABILITIES.into(),
+        ]))
+        .unwrap();
+        reply["version"] = serde_json::json!(ox_desk_core::host_protocol::MIN_VERSION - 1);
+        assert!(
+            mismatch
+                .host(&app, &serde_json::to_vec(&reply).unwrap())
+                .unwrap()
+                .is_none()
+        );
+        assert!(!mismatch.permit(&app, &capabilities));
+        assert!(!mismatch.permit(&app, &Client::WatchHost));
+        let mut current = Access::default();
+        assert!(!current.permit(&app, &capabilities));
+        assert!(current.permit(&app, &Client::Hello { version: VERSION }));
+        current
+            .host(
+                &app,
+                &hello(vec![
+                    ox_desk_core::host_protocol::CLIENT_CAPABILITIES.into(),
+                ]),
+            )
+            .unwrap();
+        assert!(current.permit(&app, &capabilities));
+        assert!(!current.permit(&app, &capabilities));
         // A host that negotiates surfaces gets the phone's from the bridge.
         let mut a = Access::default();
         let declare = Client::Surface {

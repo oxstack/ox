@@ -891,6 +891,7 @@ fn handshake_stream_full(
         }
     };
     socket.set_read_timeout(None)?;
+    ox_desk_core::host_protocol::declare_capabilities(&mut socket, version, &caps)?;
     if remote_id.is_none() {
         declare_surface(&mut socket, &caps)?;
     }
@@ -2033,9 +2034,14 @@ mod process_monitor_tests {
                 vec!["snapshot"],
             ),
             (
+                Some("no-offer"),
+                serde_json::json!({"version":"skipped","epoch":"middle","id":"no-offer"}),
+                vec!["snapshot", "unknown"],
+            ),
+            (
                 Some("stable-id"),
                 serde_json::json!({"version":"next", "epoch":"new", "id":"stable-id", "load":0.5}),
-                vec!["snapshot", "future_feature"],
+                vec!["snapshot", "future_feature", "client_capabilities"],
             ),
         ];
         for (id, info, caps) in hosts {
@@ -2047,9 +2053,14 @@ mod process_monitor_tests {
                     input.read_line(&mut line).unwrap();
                     serde_json::from_str::<Client>(&line).unwrap()
                 };
-                let Client::Hello { version } = read(&mut input) else {
-                    panic!("expected hello")
-                };
+                // Freeze the v12 wire shape independently of today's Client.
+                let mut first = String::new();
+                input.read_line(&mut first).unwrap();
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&first).unwrap(),
+                    serde_json::json!({"type":"hello","version":VERSION})
+                );
+                let version = VERSION;
                 let maximum = if id.is_some() {
                     VERSION + 1
                 } else {
@@ -2062,6 +2073,11 @@ mod process_monitor_tests {
                     "routes":{"aliases":[],"runtimes":[]}, "projects":[], "capabilities":caps,"host":info})
                 )
                 .unwrap();
+                if caps.contains(&"client_capabilities") {
+                    assert!(
+                        matches!(read(&mut input),Client::Capabilities {capabilities} if capabilities.contains("merge_patch"))
+                    );
+                }
                 assert!(matches!(
                     read(&mut input),
                     Client::Subscribe {

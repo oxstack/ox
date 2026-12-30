@@ -485,6 +485,9 @@ impl Connection {
             Client::Hello { version: v } if self.version.is_none() => {
                 return self.hello(*v, &bytes);
             }
+            // The public Hello came from the primary. A secondary may still
+            // speak v12 and never offered to accept this declaration.
+            Client::Capabilities { .. } => return write_raw(&mut self.streams.local, &bytes),
             Client::Surface { surface: s } => self.surface = Some(*s),
             Client::WatchHandoffReads { proof } => {
                 self.handoff_reads = Some(Client::WatchHandoffReads {

@@ -10,6 +10,8 @@ import sys
 import tempfile
 import time
 
+from host_wire_compat import check_versions
+
 MANAGER = """#!/usr/bin/env python3
 import json, os, signal, subprocess, sys
 from pathlib import Path
@@ -156,6 +158,7 @@ def run(ox, host, root):
         wait(sock.is_socket)
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
             probe.connect(str(sock))
+        check_versions(str(sock))
         assert sock.stat().st_mode & 0o777 == 0o600
         status = command("status").stdout
         assert "running" in status and "Login service: installed" in status
