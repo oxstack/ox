@@ -15,7 +15,7 @@ from claude_stock_session import setup, native_endpoint
 from host_fixture import session_host
 
 
-# The session host protocol this harness speaks (`host_protocol::VERSION`).
+# The durable merge-patch baseline (`host_protocol::MIN_VERSION`).
 PROTOCOL = 12
 
 

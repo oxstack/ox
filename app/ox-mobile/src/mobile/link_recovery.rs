@@ -97,6 +97,7 @@ impl Mobile {
 
     fn reconnect_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+        self.protocol_update.retry(&mut self.error);
         self.dismissed_connection_error = None;
         self.dismissed_sign_in = false;
         self.interrupt_tap();
@@ -163,23 +164,24 @@ impl Mobile {
                     cx,
                 )
             }),
-            Some(Connection::Closed(reason)) => {
-                (self.dismissed_connection_error.as_deref() != Some(reason.as_str())).then(|| {
-                    let dismissed = reason.clone();
-                    arcade::banner_dismiss(
-                        palette,
-                        Tone::Error,
-                        "DISCONNECTED",
-                        reason.clone(),
-                        "dismiss-connection-closed",
-                        window.listener_for(entity, move |app, _, _, cx| {
-                            app.dismissed_connection_error = Some(dismissed.clone());
-                            cx.notify();
-                        }),
-                        cx,
-                    )
-                })
-            }
+            Some(Connection::Closed(reason)) => (crate::protocol_update::Mismatch::parse(reason)
+                .is_none()
+                && self.dismissed_connection_error.as_deref() != Some(reason.as_str()))
+            .then(|| {
+                let dismissed = reason.clone();
+                arcade::banner_dismiss(
+                    palette,
+                    Tone::Error,
+                    "DISCONNECTED",
+                    reason.clone(),
+                    "dismiss-connection-closed",
+                    window.listener_for(entity, move |app, _, _, cx| {
+                        app.dismissed_connection_error = Some(dismissed.clone());
+                        cx.notify();
+                    }),
+                    cx,
+                )
+            }),
             None => return div().into_any_element(),
         };
         column()

@@ -335,6 +335,7 @@ mod tests {
                     },
                 },
                 version,
+                None,
             )
             .unwrap()
             .unwrap();

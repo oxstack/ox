@@ -491,7 +491,7 @@ impl Host {
                     p,
                     "new-session",
                     new_label,
-                    true,
+                    self.preferences.is_some() || !self.protocol_update.primary_update(),
                     scoped || pane_ready || scratch_ready,
                     cx.listener(|s, _, w, cx| s.start_navigator_thread(w, cx)),
                 )

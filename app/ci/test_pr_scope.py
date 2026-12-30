@@ -63,6 +63,14 @@ class PullRequestLanes(unittest.TestCase):
                 self.assertTrue(lanes([path], False)["mobile"])
         self.assertFalse(lanes(["app/ox-desktop/src/main.rs"], False)["mobile"])
 
+    def test_protocol_recovery_selects_shared_checks(self):
+        for path in ("app/common/protocol_update.rs", "app/common/protocol_update_task.rs"):
+            with self.subTest(path=path):
+                flags = lanes([path], False)
+                self.assertTrue(flags["mobile"])
+                self.assertIn("macos-26", flags["focused"])
+                self.assertIn("ubuntu-24.04", flags["focused"])
+
     def test_shared_packaging_selects_both_platforms(self):
         for path in ("app/package.sh", "app/packaging/Info.plist", "install.sh",
                      "src/update.rs", "src/update/desktop.rs", "src/managed_install.rs",

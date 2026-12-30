@@ -6,7 +6,10 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+};
 
 pub mod patch;
 pub mod route_sets;
@@ -26,8 +29,7 @@ pub const ROUTINE_INTERVAL_VERSION: u32 = 5;
 /// first frame: deltas when the host replayed, a `Server::Snapshot` when it could not.
 pub const SUBSCRIBE_RESUME_VERSION: u32 = 7;
 /// From this version the hello and a project directory send their routes as
-/// [`route_sets::GroupedRoutes`]. Every phone, desktop and host updates together;
-/// the oldest version a peer accepts is now [`MIN_VERSION`].
+/// [`route_sets::GroupedRoutes`]. The oldest version a peer accepts is now [`MIN_VERSION`].
 pub const COMPACT_ROUTES_VERSION: u32 = 8;
 /// From this version a host answers `Client::FleetSummary`. A client needs a host of at
 /// least this version for its fleet card; against an older one it says which side to
@@ -38,10 +40,12 @@ pub const OXA_VERSION: u32 = 10;
 /// Version 11 sends each timeline item's content once ([`slim`]), no transcripts in a
 /// snapshot, and the last [`TAIL_ITEMS`] items of a thread a client asks for with
 /// `Action::ReadItems`. Version 12 sends scope and timeline details as merge patches
-/// ([`patch`]). Clients and hosts update together: an older peer is refused with
-/// [`version_mismatch`].
-pub const VERSION: u32 = MERGE_PATCH_VERSION;
+/// ([`patch`]). Keep that baseline even as optional features are added.
 pub const MIN_VERSION: u32 = MERGE_PATCH_VERSION;
+/// Version 13 adds an optional client declaration after the host hello.
+pub const CLIENT_CAPABILITIES_VERSION: u32 = 13;
+pub const CLIENT_CAPABILITIES: &str = "client_capabilities";
+pub const VERSION: u32 = CLIENT_CAPABILITIES_VERSION;
 /// The first protocol version. The version gates below count from it.
 pub const FIRST_VERSION: u32 = 1;
 const ANTIGRAVITY_VERSION: u32 = 2;
@@ -52,6 +56,35 @@ pub fn negotiate(client_max: u32) -> Option<u32> {
     let selected = client_max.min(VERSION);
     (selected >= MIN_VERSION).then_some(selected)
 }
+/// Bound the declaration retained for each session, including unknown names.
+pub fn valid_client_capabilities(caps: &BTreeSet<String>) -> bool {
+    caps.len() <= 64 && caps.iter().all(|name| name.len() <= 64)
+}
+
+/// Both a compatible selection and an explicit offer are required, including
+/// through gateways that may have updated independently of the engine.
+pub fn accepts_client_capabilities(version: u32, caps: &[String]) -> bool {
+    supported(version)
+        && version >= CLIENT_CAPABILITIES_VERSION
+        && caps.iter().any(|c| c == CLIENT_CAPABILITIES)
+}
+
+pub fn declare_capabilities(
+    out: &mut impl std::io::Write,
+    version: u32,
+    caps: &[String],
+) -> std::io::Result<()> {
+    if accepts_client_capabilities(version, caps) {
+        write_frame(
+            out,
+            &Client::Capabilities {
+                capabilities: BTreeSet::from(["merge_patch".into()]),
+            },
+        )?;
+    }
+    Ok(())
+}
+
 pub fn supported(selected: u32) -> bool {
     (MIN_VERSION..=VERSION).contains(&selected)
 }
@@ -136,6 +169,11 @@ pub enum Client {
     },
     Hello {
         version: u32,
+    },
+    /// Optional declaration after Hello. v12 rejects unknown fields on Hello itself.
+    Capabilities {
+        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+        capabilities: BTreeSet<String>,
     },
     /// The interface this connection's person uses. Send it once, after a host hello that
     /// lists `surface::CAPABILITY`; an older host rejects the frame. The phone bridge
@@ -356,6 +394,7 @@ impl Client {
                 Some(scope)
             }
             Self::Subscribe { scope, .. } => scope.as_ref(),
+            Self::Capabilities { .. } => return version >= CLIENT_CAPABILITIES_VERSION,
             Self::FleetSummary { .. } => return version >= FLEET_SUMMARY_VERSION,
             Self::LocalOpenCodeAvailable { .. } => {
                 return supports_runtime(version, crate::runtime::Runtime::OpenCode);
@@ -2053,4 +2092,44 @@ mod project_discovery_tests {
             })
         );
     }
+}
+
+#[test]
+fn strict_legacy_hello_and_optional_client_capabilities() {
+    assert_eq!((MIN_VERSION, VERSION), (12, 13));
+    assert_eq!(negotiate(11), None);
+    assert_eq!(negotiate(12), Some(12));
+    assert_eq!(negotiate(17), Some(13));
+    let mut bytes = vec![];
+    write_frame(&mut bytes, &Client::Hello { version: VERSION }).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes).unwrap(),
+        serde_json::json!({"type":"hello","version":13})
+    );
+    assert!(
+        serde_json::from_value::<Client>(
+            serde_json::json!({"type":"hello","version":13,"capabilities":[]})
+        )
+        .is_err()
+    );
+    for (version, offers) in [
+        (12, vec![CLIENT_CAPABILITIES.into()]),
+        (13, vec!["future".into()]),
+        (13, vec![]),
+        (17, vec![CLIENT_CAPABILITIES.into()]),
+    ] {
+        bytes.clear();
+        declare_capabilities(&mut bytes, version, &offers).unwrap();
+        assert!(bytes.is_empty());
+    }
+    let frame = serde_json::from_value::<Client>(
+        serde_json::json!({"type":"capabilities","capabilities":["z","a","z"]}),
+    )
+    .unwrap();
+    assert!(!frame.supported_by(12));
+    assert!(frame.supported_by(13));
+    assert_eq!(
+        serde_json::to_value(frame).unwrap()["capabilities"],
+        serde_json::json!(["a", "z"])
+    );
 }

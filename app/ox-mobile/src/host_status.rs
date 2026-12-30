@@ -316,6 +316,20 @@ mod tests {
     }
 
     #[test]
+    fn phone_protocol_errors_route_to_the_correct_update() {
+        use crate::protocol_update::Mismatch;
+        use ox_desk_core::host_protocol::{MIN_VERSION, VERSION};
+        for (host, expected) in [
+            (MIN_VERSION - 1, Mismatch::Host(MIN_VERSION - 1)),
+            (VERSION + 1, Mismatch::Client(VERSION + 1)),
+        ] {
+            let message = version_mismatch(host, VERSION);
+            assert!(!message.contains("--desktop"));
+            assert_eq!(Mismatch::parse(&message), Some(expected));
+        }
+    }
+
+    #[test]
     fn unreachable_kinds_get_actionable_text() {
         for kind in [
             io::ErrorKind::NotConnected,

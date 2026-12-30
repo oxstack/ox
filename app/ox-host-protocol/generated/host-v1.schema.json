@@ -1427,6 +1427,27 @@
         },
         {
           "additionalProperties": false,
+          "description": "Optional declaration after Hello. v12 rejects unknown fields on Hello itself.",
+          "properties": {
+            "capabilities": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array",
+              "uniqueItems": true
+            },
+            "type": {
+              "const": "capabilities",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
           "description": "The interface this connection's person uses. Send it once, after a host hello that\nlists `surface::CAPABILITY`; an older host rejects the frame. The phone bridge\ndeclares the phone itself and never forwards a phone's own declaration. A\nconnection that declares nothing is stamped as an unknown OX client.",
           "properties": {
             "surface": {

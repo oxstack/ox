@@ -5,6 +5,7 @@ mod advanced;
 pub mod behavior;
 mod forms;
 mod hosts;
+pub(crate) use hosts::update_command;
 mod key_field;
 pub(crate) mod layout;
 mod memory;

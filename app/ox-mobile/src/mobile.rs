@@ -126,6 +126,7 @@ mod literal_view;
 mod memory_view;
 mod older_history;
 mod projects_view;
+mod protocol_update;
 mod route_selector;
 mod routines;
 pub(crate) mod scroll_rows;
@@ -641,6 +642,7 @@ pub(crate) struct Mobile {
     pub(crate) origin: String,
     pub(crate) host_connection: host_connection::Connection,
     pub(crate) updates: updates::Updates,
+    protocol_update: crate::protocol_update::Recovery,
     pub(crate) running: running::Running,
     project_memory: ProjectMemoryState,
     routines: routines::Routines,
@@ -1254,6 +1256,7 @@ impl Mobile {
             origin: String::new(),
             host_connection: host_connection::Connection::default(),
             updates: updates::Updates::default(),
+            protocol_update: Default::default(),
             running: running::Running::default(),
             project_memory: ProjectMemoryState::default(),
             routines: routines::Routines::default(),
@@ -3521,6 +3524,8 @@ impl Mobile {
         self.fleet.pause_home();
         self.pause_overview();
         remote::close_read_links(None);
+        self.protocol_update = Default::default();
+        self.error = None;
         self.pairing_epoch = self.pairing_epoch.wrapping_add(1);
         self.remote_handoff = None;
         self.temporary_host = false;
@@ -5022,6 +5027,7 @@ impl Mobile {
 
     /// Retry reads the catalog again on a fresh link; nothing is polled.
     pub(crate) fn retry_catalog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.protocol_update.retry(&mut self.error);
         let Some(client) = self
             .client
             .clone()
@@ -7370,6 +7376,7 @@ impl Render for Mobile {
         self.sync_inline_terminal(window, cx);
         self.drive_recovery(window, cx);
         self.drive_catalog(window, cx);
+        let protocol_card = self.protocol_card(window, cx);
         #[cfg(target_os = "ios")]
         self.follow_delivered_alerts();
         let restoring_session = matches!(self.screen, Screen::Sessions | Screen::Conversation)
@@ -8205,24 +8212,32 @@ impl Render for Mobile {
                         },
                     )
                     .children(self.child_connection(&cx.entity(), window, cx))
-                    .when_some(self.error.as_ref(), |root, error| {
-                        root.child(arcade::error_banner_dismiss(
-                            palette,
-                            ("global-error", "Error"),
-                            error,
-                            (&error_location, None),
-                            self.client.is_some() && !self.busy,
-                            (
-                                "dismiss-global-error",
-                                Box::new(
-                                    |app: &mut Self, _: &mut Window, _: &mut Context<Self>| {
-                                        app.error = None;
-                                    },
+                    .children(protocol_card)
+                    .when_some(
+                        self.error.as_ref().filter(|e| {
+                            self.client.is_none()
+                                || !self.protocol_card_screen()
+                                || crate::protocol_update::Mismatch::parse(e).is_none()
+                        }),
+                        |root, error| {
+                            root.child(arcade::error_banner_dismiss(
+                                palette,
+                                ("global-error", "Error"),
+                                error,
+                                (&error_location, None),
+                                self.client.is_some() && !self.busy,
+                                (
+                                    "dismiss-global-error",
+                                    Box::new(
+                                        |app: &mut Self, _: &mut Window, _: &mut Context<Self>| {
+                                            app.error = None;
+                                        },
+                                    ),
                                 ),
-                            ),
-                            cx,
-                        ))
-                    })
+                                cx,
+                            ))
+                        },
+                    )
                     .when_some(self.notice.as_ref(), |root, notice| {
                         root.child(
                             arcade::banner(palette, Tone::Success, "STATUS", notice.clone(), cx)

@@ -512,7 +512,7 @@ fn a_gap_whose_replay_outweighs_the_snapshot_gets_the_snapshot_but_push_still_ge
             .unwrap();
     }
     let snapshot = engine
-        .snapshot_packet(Some(&scope), wire::VERSION)
+        .snapshot_packet(Some(&scope), wire::VERSION, None)
         .unwrap()
         .unwrap();
     assert!(snapshot.len() < 21 * 16 * 1024);
@@ -603,7 +603,7 @@ fn a_client_with_an_open_thread_compares_replay_to_the_snapshot_and_transferred_
             .unwrap();
     }
     let snapshot = engine
-        .snapshot_packet(Some(&scope), wire::VERSION)
+        .snapshot_packet(Some(&scope), wire::VERSION, None)
         .unwrap()
         .unwrap();
     // The byte-budgeted tail is cheap to read again, so a snapshot wins.

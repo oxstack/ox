@@ -10,6 +10,10 @@ mod keymap;
 mod kit;
 mod platform;
 mod preferences;
+#[path = "../../common/protocol_update.rs"]
+mod protocol_update;
+#[path = "../../common/protocol_update_task.rs"]
+mod protocol_update_task;
 mod session_forest;
 mod settings;
 mod sidebar_state;

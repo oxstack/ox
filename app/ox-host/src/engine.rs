@@ -1159,7 +1159,11 @@ impl Engine {
     }
     fn reply(&mut self, id: u64, frame: Server) -> io::Result<()> {
         if let Some(client) = self.clients.get(&id)
-            && let Some(packet) = encode_for(frame, client.version.unwrap_or(wire::MIN_VERSION))?
+            && let Some(packet) = encode_for(
+                frame,
+                client.version.unwrap_or(wire::MIN_VERSION),
+                client.peer.capabilities.as_ref(),
+            )?
             && !client.peer.send(packet)
         {
             self.clients.remove(&id);
@@ -1324,6 +1328,19 @@ impl Engine {
                         },
                     ),
                 }
+            }
+            Client::Capabilities { capabilities } => {
+                let peer = &mut self.clients.get_mut(&id).unwrap().peer;
+                if peer.capabilities.is_some() {
+                    return Err(io::Error::other("Client capabilities already declared"));
+                }
+                if !wire::valid_client_capabilities(&capabilities) {
+                    return Err(io::Error::other(
+                        "Expected at most 64 client capabilities of at most 64 bytes each",
+                    ));
+                }
+                peer.capabilities = Some(capabilities);
+                Ok(())
             }
             Client::Surface { surface } => {
                 let client = self.clients.get_mut(&id).expect("connected");
@@ -2477,12 +2494,13 @@ impl Engine {
         // client: the snapshot, and then the tail of the thread it shows, read again
         // because a snapshot carries no items. A scope-less subscriber (web push) needs
         // every delta to raise its alerts, so it always takes the replay.
+        let capabilities = self.clients[&id].peer.capabilities.as_ref();
         let mut snapshot = None;
         if let Some(replay_bytes) = replay.as_ref().map(|r| r.len())
             && let Some(wanted) = scope.as_ref()
             && replay_bytes > REPLAY_WITHOUT_SNAPSHOT_CHECK
         {
-            let packet = self.snapshot_packet(scope.as_ref(), version)?;
+            let packet = self.snapshot_packet(scope.as_ref(), version, capabilities)?;
             let read_again = self.largest_tail(wanted);
             if packet
                 .as_ref()
@@ -2504,7 +2522,7 @@ impl Engine {
         }
         let snapshot = match snapshot {
             Some(packet) => Some(packet),
-            None => self.snapshot_packet(scope.as_ref(), version)?,
+            None => self.snapshot_packet(scope.as_ref(), version, capabilities)?,
         };
         if let Some(packet) = snapshot
             && let Some(client) = self.clients.get(&id)
@@ -2543,6 +2561,7 @@ impl Engine {
         &self,
         scope: Option<&Scope>,
         version: u32,
+        capabilities: Option<&std::collections::BTreeSet<String>>,
     ) -> io::Result<Option<crate::transport::Packet>> {
         let scopes = self
             .running
@@ -2558,6 +2577,7 @@ impl Engine {
                 scopes,
             },
             version,
+            capabilities,
         )
     }
     /// Give a terminal handoff whose requester disconnected to the next subscriber of its scope.
@@ -6964,7 +6984,11 @@ mod tests {
         };
         let (tx, _rx) = std::sync::mpsc::sync_channel(8);
         let mut engine = Engine::open(config, root.path(), tx).unwrap();
-        for (id, version) in [(1, wire::COMPACT_ROUTES_VERSION - 1), (2, wire::VERSION)] {
+        for (id, version) in [
+            (1, wire::COMPACT_ROUTES_VERSION - 1),
+            (2, wire::VERSION),
+            (3, wire::MIN_VERSION),
+        ] {
             let (peer, frames) = crate::transport::test_peer();
             engine.clients.insert(
                 id,
@@ -6992,6 +7016,29 @@ mod tests {
             } else {
                 answer.unwrap();
                 assert!(raw["routes"]["runtimes"].is_array(), "{raw}");
+                let offered = raw["capabilities"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|v| v == wire::CLIENT_CAPABILITIES);
+                assert_eq!(offered, version >= wire::CLIENT_CAPABILITIES_VERSION);
+                for capabilities in [
+                    (0..65).map(|n| n.to_string()).collect(),
+                    ["x".repeat(65)].into(),
+                ] {
+                    assert!(
+                        engine
+                            .request(id, Client::Capabilities { capabilities })
+                            .is_err()
+                    );
+                    assert!(engine.clients[&id].peer.capabilities.is_none());
+                }
+                let declare = || Client::Capabilities {
+                    capabilities: (0..64).map(|n| format!("future{n:058}")).collect(),
+                };
+                assert_eq!(engine.request(id, declare()).is_ok(), offered);
+                assert!(engine.request(id, declare()).is_err());
+                assert_eq!(engine.clients[&id].peer.capabilities.is_some(), offered);
                 assert!(matches!(
                     serde_json::from_value::<Server>(raw).unwrap(),
                     Server::Hello { version: got, .. } if got == version

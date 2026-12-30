@@ -1209,6 +1209,11 @@ impl Link {
                 routes,
                 host,
             } if ox_desk_core::host_protocol::supported(version) => {
+                ox_desk_core::host_protocol::declare_capabilities(
+                    &mut socket,
+                    version,
+                    &capabilities,
+                )?;
                 let host_start = host
                     .as_ref()
                     .and_then(|host| host.mode_policy)
@@ -1249,7 +1254,20 @@ impl Link {
                     host_info: host,
                 })
             }
-            Server::Error { message, .. } => Err(io::Error::other(message)),
+            Server::Hello { version, .. } => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                crate::host_status::version_mismatch(version, VERSION),
+            )),
+            Server::Error { message, .. } => {
+                use crate::protocol_update::Mismatch;
+                match Mismatch::parse(&message) {
+                    Some(Mismatch::Host(host) | Mismatch::Client(host)) => Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        crate::host_status::version_mismatch(host, VERSION),
+                    )),
+                    None => Err(io::Error::other(message)),
+                }
+            }
             _ => Err(io::Error::other(
                 "This host uses an incompatible OX protocol.",
             )),

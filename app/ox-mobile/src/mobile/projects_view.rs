@@ -2005,7 +2005,12 @@ impl Mobile {
                 // A host that refused this phone has one way forward: its card.
                 let refused = self.catalog.refused();
                 let start = button("new-thread", "New thread");
-                let start = if self.busy {
+                let start = if self.screen == Screen::Projects
+                    && self.client.is_some()
+                    && self.protocol_update.primary_update()
+                {
+                    start.h(px(arcade::PRIMARY_HEIGHT))
+                } else if self.busy {
                     arcade::disabled_keycap(start, palette)
                 } else if refused {
                     start.h(px(arcade::PRIMARY_HEIGHT))

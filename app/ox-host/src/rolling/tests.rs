@@ -306,7 +306,9 @@ fn work_of_the_other_release_is_refused_rather_than_sent_to_the_primary() {
 fn a_merged_connection_routes_gateways_and_threads_and_joins_fleet_cards() {
     let root = tempfile::tempdir().unwrap();
     let socket = root.path().join("new.sock");
-    let remote = engine(UnixListener::bind(&socket).unwrap(), hello());
+    let mut old = hello();
+    old["version"] = json!(12);
+    let remote = engine(UnixListener::bind(&socket).unwrap(), old);
     let pool = pool(root.path(), Some(backend(&socket, Slot::Secondary)));
     pool.owners
         .bind(&scope(root.path()), "native", "old-thread", Slot::Primary)
@@ -317,9 +319,16 @@ fn a_merged_connection_routes_gateways_and_threads_and_joins_fleet_cards() {
         &json!({"type": "hello", "version": wire::VERSION}),
     );
     assert_eq!(line(&mut c.local)["type"], "hello");
-    send(&mut c.local_writer, &hello());
+    let mut current = hello();
+    current["capabilities"] = json!([wire::CLIENT_CAPABILITIES]);
+    send(&mut c.local_writer, &current);
     assert_eq!(line(&mut c.reader)["type"], "hello");
     let next_remote = || remote.recv_timeout(Duration::from_secs(10)).unwrap();
+    send(
+        &mut c.public,
+        &json!({"type":"capabilities","capabilities":["merge_patch"]}),
+    );
+    assert_eq!(line(&mut c.local)["type"], "capabilities");
     // A gateway's first worker starts where new conversations start; later calls follow.
     let start = ox_desk_core::origin::WorkerStart::parse_command(
         "parent",
