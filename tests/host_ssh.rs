@@ -2,7 +2,7 @@
 //! scripts created via `tests/common/executable.rs`.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 #[path = "common/executable.rs"]
@@ -96,10 +96,11 @@ if [ "${{1:-}}" = "host" ]; then
       fi
       ;;
     install)
-      touch "$state/running"
-      echo "Installed remote login service"
+      echo "unexpected ox host install call during ssh pair" >&2
+      exit 99
       ;;
     name)
+      touch "$state/running"
       if [ "$#" -gt 0 ]; then
         printf '%s' "$1" > "$state/name"
       fi
@@ -111,6 +112,7 @@ if [ "${{1:-}}" = "host" ]; then
       fi
       ;;
     pair)
+      touch "$state/running"
       printf '%s\n' "$@" > "$CAPTURE/remote-pair-argv"
       printf '██▀▀██\n\nInvitation  ox://{IROH_KEY}/#pair={PAIR_SECRET}\nAddress     ox://{IROH_KEY}\nCode        ABCD-1234-EFGH\n'
       ;;
@@ -163,10 +165,16 @@ fn rejects_ssh_option_injection_and_respects_dry_run_without_spawning_ssh() {
     }
     write_fake_ssh_and_local_host(&bin, &remote_home, &capture);
 
+    let proxy_inject = format!(
+        "-oProxyCommand=touch {}",
+        tmp.path().join("pwn-proxy").display()
+    );
     for bad in [
-        &["host", "ssh", "-oProxyCommand=touch /tmp/pwn"][..],
+        &["host", "ssh", proxy_inject.as_str()][..],
         &["host", "ssh", "-Jevil@attacker.invalid"][..],
         &["host", "ssh", "--", "-oProxyCommand=evil"][..],
+        &["host", "ssh", "user@-host"][..],
+        &["host", "ssh", "user@-oProxyCommand=evil"][..],
         &["host", "ssh", "ubuntu@host", "--port", "99999"][..],
         &["host", "ssh", "ubuntu@host", "--dev", "--stable"][..],
     ] {
@@ -253,9 +261,11 @@ fn bootstraps_missing_remote_ox_safely_escapes_name_and_redeems_via_stdin() {
     assert!(!capture.join("local-ox-host-argv").exists());
 
     // Now run full zero-preinstall bootstrap with hostile shell metacharacters in --name.
-    let tricky_name = "Oscar's \"GPU\" $(touch /tmp/ox-injected) `echo PWNED`";
-    let pwn_probe = PathBuf::from("/tmp/ox-injected");
-    let _ = fs::remove_file(&pwn_probe);
+    let pwn_probe = tmp.path().join("ox-injected");
+    let tricky_name = format!(
+        "Oscar's \"GPU\" $(touch {}) `echo PWNED`",
+        pwn_probe.display()
+    );
 
     let out = run_ox(
         &bin,
@@ -273,7 +283,7 @@ fn bootstraps_missing_remote_ox_safely_escapes_name_and_redeems_via_stdin() {
             "-p",
             "2202",
             "--name",
-            tricky_name,
+            &tricky_name,
             "--worker-host",
             "--commands",
             "--terminal",
@@ -342,8 +352,12 @@ fn bootstraps_missing_remote_ox_safely_escapes_name_and_redeems_via_stdin() {
 
     // Check printed summary.
     let summary = String::from_utf8_lossy(&out.stdout);
-    assert!(summary.contains(tricky_name), "{summary}");
+    assert!(summary.contains(&tricky_name), "{summary}");
     assert!(summary.contains("iroh://5f0b2a6c7d8e9f00…"), "{summary}");
+    assert!(
+        summary.contains("Confirmed   device pairing, session-host link"),
+        "{summary}"
+    );
     assert!(
         summary.contains("device, terminal, worker-host, commands"),
         "{summary}"
@@ -354,7 +368,8 @@ fn bootstraps_missing_remote_ox_safely_escapes_name_and_redeems_via_stdin() {
         "summary must not print pairing secret"
     );
 
-    // Second run with `--no-install` now succeeds because `ox` and `ox-host` are installed in `$REMOTE_HOME/.local/bin`.
+    // Second run with `--no-install` and bracketed IPv6 normalizes `[::1]` -> `::1` for OpenSSH
+    // and succeeds without calling `install.sh` or `ox host install`.
     fs::remove_file(capture.join("remote-installer-argv")).unwrap();
     let second = run_ox(
         &bin,
@@ -362,15 +377,264 @@ fn bootstraps_missing_remote_ox_safely_escapes_name_and_redeems_via_stdin() {
         &remote_home,
         &capture,
         &[],
-        &["host", "ssh", "ubuntu@gpu.example", "--no-install"],
+        &["host", "ssh", "ubuntu@[::1]", "--no-install"],
     );
     assert!(
         second.status.success(),
         "second run with --no-install failed: {}",
         String::from_utf8_lossy(&second.stderr)
     );
+    assert_eq!(
+        fs::read_to_string(capture.join("ssh-target")).unwrap(),
+        "ubuntu@::1"
+    );
     assert!(
         !capture.join("remote-installer-argv").exists(),
         "installer must not run when ox and ox-host are already installed"
+    );
+}
+
+#[test]
+fn preflights_local_ox_host_before_touching_ssh_and_handles_1mib_stdout_without_deadlock() {
+    use std::time::{Duration, Instant};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let bin = tmp.path().join("bin");
+    let local_home = tmp.path().join("local");
+    let remote_home = tmp.path().join("remote");
+    let capture = tmp.path().join("capture");
+    for d in [&bin, &local_home, &remote_home, &capture] {
+        fs::create_dir_all(d).unwrap();
+    }
+    write_fake_ssh_and_local_host(&bin, &remote_home, &capture);
+
+    // Remove local `ox-host` (and ensure no sibling `ox-host` exists next to `ox` if not built,
+    // wait: `companion("ox-host")` checks sibling of `CARGO_BIN_EXE_ox` first, so test via a
+    // copied `ox` binary in an isolated directory without a sibling `ox-host`!).
+    let isolated_ox_dir = tmp.path().join("isolated-ox");
+    fs::create_dir_all(&isolated_ox_dir).unwrap();
+    let isolated_ox = isolated_ox_dir.join("ox");
+    fs::copy(ox_bin(), &isolated_ox).unwrap();
+    fs::remove_file(bin.join("ox-host")).unwrap();
+
+    let missing_companion = Command::new(&isolated_ox)
+        .env_clear()
+        .env("HOME", &local_home)
+        .env("CODEX_HOME", local_home.join(".codex"))
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("REMOTE_HOME", &remote_home)
+        .env("CAPTURE", &capture)
+        .args(["host", "ssh", "ubuntu@gpu.example"])
+        .output()
+        .expect("run isolated ox");
+    assert!(!missing_companion.status.success());
+    assert!(
+        !capture.join("ssh-argv").exists(),
+        "SSH must not be invoked when local ox-host companion is missing"
+    );
+
+    // Restore local `ox-host` and replace `ssh` with a chatty script emitting 1 MiB of stdout
+    // plus 128 KiB of stderr to verify zero pipe deadlock (P1-05).
+    write_fake_ssh_and_local_host(&bin, &remote_home, &capture);
+    executable::write(
+        &bin.join("ssh"),
+        r#"#!/bin/sh
+dd if=/dev/zero bs=1024 count=128 2>/dev/null | tr '\0' 'E' >&2
+dd if=/dev/zero bs=1024 count=1024 2>/dev/null | tr '\0' 'A'
+"#,
+    );
+
+    let started = Instant::now();
+    let overflow = run_ox(
+        &bin,
+        &local_home,
+        &remote_home,
+        &capture,
+        &[],
+        &["host", "ssh", "ubuntu@chatty.example"],
+    );
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "1 MiB SSH stdout took too long ({elapsed:?}), suspected pipe deadlock"
+    );
+    assert!(!overflow.status.success());
+    let stderr = String::from_utf8_lossy(&overflow.stderr);
+    assert!(
+        stderr.contains("exceeded 256 KiB"),
+        "unexpected overflow error: {stderr}"
+    );
+}
+
+#[test]
+fn scrubs_manual_codes_json_secrets_and_qr_blocks_from_ssh_stdout_and_stderr_errors() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bin = tmp.path().join("bin");
+    let local_home = tmp.path().join("local");
+    let remote_home = tmp.path().join("remote");
+    let capture = tmp.path().join("capture");
+    for d in [&bin, &local_home, &remote_home, &capture] {
+        fs::create_dir_all(d).unwrap();
+    }
+    write_fake_ssh_and_local_host(&bin, &remote_home, &capture);
+
+    // 1. Failing SSH step leaking secrets on stderr.
+    executable::write(
+        &bin.join("ssh"),
+        r#"#!/bin/sh
+cat >&2 <<'EOF'
+██▀▀▄▄░░▒▒▓▓
+Invitation  ox://invalidkey/#pair=stderr-pair-secret-111
+Code        1A2B-3C4D-5E6F
+{"short_code":"JSON-CODE-222","invitation":"json-inv-333","token":"json-tok-444"}
+EOF
+exit 1
+"#,
+    );
+    let failed_ssh = run_ox(
+        &bin,
+        &local_home,
+        &remote_home,
+        &capture,
+        &[],
+        &["host", "ssh", "ubuntu@leak.example"],
+    );
+    assert!(!failed_ssh.status.success());
+    let combined_1 = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&failed_ssh.stdout),
+        String::from_utf8_lossy(&failed_ssh.stderr)
+    );
+    for secret in [
+        "stderr-pair-secret-111",
+        "1A2B-3C4D-5E6F",
+        "JSON-CODE-222",
+        "json-inv-333",
+        "json-tok-444",
+    ] {
+        assert!(
+            !combined_1.contains(secret),
+            "secret {secret:?} escaped on SSH stderr failure:\n{combined_1}"
+        );
+    }
+    assert!(
+        !combined_1
+            .chars()
+            .any(|c| matches!(c, '\u{2580}'..='\u{259F}')),
+        "QR Unicode blocks escaped on SSH stderr failure:\n{combined_1}"
+    );
+
+    // 2. Zero-exit SSH returning malformed pairing output with secrets on stdout.
+    executable::write(
+        &bin.join("ssh"),
+        r#"#!/bin/sh
+cat <<'EOF'
+▀▀██▄▄░░▒▒▓▓
+broken url https://bad.example/#pair=stdout-pair-secret-555
+Code        Z9Y8-X7W6-V5U4
+{"short_code":"STDOUT-JSON-666","token":"stdout-tok-777"}
+EOF
+exit 0
+"#,
+    );
+    let malformed_stdout = run_ox(
+        &bin,
+        &local_home,
+        &remote_home,
+        &capture,
+        &[],
+        &["host", "ssh", "ubuntu@leak.example"],
+    );
+    assert!(!malformed_stdout.status.success());
+    let combined_2 = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&malformed_stdout.stdout),
+        String::from_utf8_lossy(&malformed_stdout.stderr)
+    );
+    for secret in [
+        "stdout-pair-secret-555",
+        "Z9Y8-X7W6-V5U4",
+        "STDOUT-JSON-666",
+        "stdout-tok-777",
+    ] {
+        assert!(
+            !combined_2.contains(secret),
+            "secret {secret:?} escaped on malformed stdout:\n{combined_2}"
+        );
+    }
+    assert!(
+        !combined_2
+            .chars()
+            .any(|c| matches!(c, '\u{2580}'..='\u{259F}')),
+        "QR Unicode blocks escaped on malformed stdout:\n{combined_2}"
+    );
+}
+
+#[test]
+fn partial_pairing_exits_non_zero_and_reports_only_confirmed_roles() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bin = tmp.path().join("bin");
+    let local_home = tmp.path().join("local");
+    let remote_home = tmp.path().join("remote");
+    let capture = tmp.path().join("capture");
+    for d in [&bin, &local_home, &remote_home, &capture] {
+        fs::create_dir_all(d).unwrap();
+    }
+    write_fake_ssh_and_local_host(&bin, &remote_home, &capture);
+    let installer = tmp.path().join("fake-install.sh");
+    write_fake_remote_installer(&installer);
+    let install_url = format!("file://{}", installer.display());
+
+    // Override local `ox-host` to simulate partial redemption: `device_paired: false, host_linked: true`.
+    executable::write(
+        &bin.join("ox-host"),
+        r#"#!/bin/sh
+set -eu
+IFS= read -r _invite
+printf '{"id":"0123abcd-0123-4abc-8def-0123456789ab","name":"partial-box","origin":"iroh://%s","device_paired":false,"host_linked":true,"notice":"Linked session host (desktop pairing skipped: store locked)"}\n' "$FAKE_IROH_KEY"
+"#,
+    );
+
+    let out = run_ox(
+        &bin,
+        &local_home,
+        &remote_home,
+        &capture,
+        &[],
+        &[
+            "host",
+            "ssh",
+            "ubuntu@partial.example",
+            "--terminal",
+            "--worker-host",
+            "--install-url",
+            &install_url,
+        ],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "expected distinct partial-pairing exit code 3, got {:?}\nstdout: {}\nstderr: {}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stdout.starts_with("Paired remote host"),
+        "must not claim device was paired:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("Confirmed   session-host link"),
+        "must report confirmed session-host link:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("not established: device, terminal"),
+        "must clearly mark unestablished grants:\n{stdout}"
+    );
+    assert!(
+        stderr.contains("Partial pairing failure"),
+        "stderr must report partial failure:\n{stderr}"
     );
 }

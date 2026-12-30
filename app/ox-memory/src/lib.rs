@@ -626,4 +626,36 @@ mod tests {
         std::fs::create_dir(&b).unwrap();
         assert_ne!(canonical_project_id(&a), canonical_project_id(&b));
     }
+
+    #[test]
+    fn canonical_project_id_resolves_linked_worktree_with_relative_commondir() {
+        let root = tempfile::tempdir().unwrap();
+        let main_repo = root.path().join("main-repo");
+        let git_dir = main_repo.join(".git");
+        let wt_git_dir = git_dir.join("worktrees/feature-wt");
+        std::fs::create_dir_all(&wt_git_dir).unwrap();
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(
+            git_dir.join("config"),
+            "[core]\n\trepositoryformatversion = 0\n[remote \"origin\"]\n\turl = git@github.com:OxStack/OX.git\n",
+        )
+        .unwrap();
+        // Relative `commondir` inside `.git/worktrees/<name>`, matching `git worktree add`.
+        std::fs::write(wt_git_dir.join("commondir"), "../..\n").unwrap();
+        std::fs::write(wt_git_dir.join("HEAD"), "ref: refs/heads/feat\n").unwrap();
+
+        let linked_wt = root.path().join("worktrees/feature-wt");
+        let nested_dir = linked_wt.join("src/nested");
+        std::fs::create_dir_all(&nested_dir).unwrap();
+        // Relative `gitdir:` pointer from linked worktree back to main `.git/worktrees/feature-wt`.
+        std::fs::write(
+            linked_wt.join(".git"),
+            "gitdir: ../../main-repo/.git/worktrees/feature-wt\n",
+        )
+        .unwrap();
+
+        assert_eq!(canonical_project_id(&main_repo), "github.com/oxstack/ox");
+        assert_eq!(canonical_project_id(&linked_wt), "github.com/oxstack/ox");
+        assert_eq!(canonical_project_id(&nested_dir), "github.com/oxstack/ox");
+    }
 }

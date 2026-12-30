@@ -7,7 +7,8 @@ use ox_host_web::{
 };
 use std::io;
 
-const PAIR_USAGE: &str = "Usage: ox host pair [--terminal] [--worker-host] [--commands] [--window]
+const PAIR_USAGE: &str =
+    "Usage: ox host pair [--terminal] [--worker-host] [--commands] [--window] [--json]
   Pairs by this host's own key. The connection is encrypted end to end to that key and goes
   directly between the devices when the networks allow, otherwise through a relay that cannot
   read it. Pairing turns remote access on.
@@ -16,7 +17,8 @@ const PAIR_USAGE: &str = "Usage: ox host pair [--terminal] [--worker-host] [--co
   --commands      also let another OX host's agents open shells and run commands here as
                   you, with no further prompt; combine with --worker-host for both
   --window        wait five minutes for a device that has this host's address to ask to pair,
-                  with no code to carry; you approve each request";
+                  with no code to carry; you approve each request
+  --json          print machine-readable JSON output instead of the terminal QR block";
 
 /// What `ox host pair` was asked for.
 #[derive(Debug, PartialEq, Eq)]
@@ -145,8 +147,10 @@ pub fn pair_cli(paths: &Paths, args: &[String]) -> Result<(), String> {
 
 const REDEEM_USAGE: &str = "Usage: ox host redeem --stdin [--link-host] [--json]
   Redeem an OX host invitation (`ox://.../#pair=...` or `iroh://.../#pair=...`)
-  read from standard input, pairing this desktop and optionally linking this
-  computer's session host (`--link-host`).";
+  read from standard input on this machine.
+  --stdin         read the one-time invitation URL from standard input (required)
+  --link-host     also link this computer's local OX session host for workers or commands
+  --json          print a machine-readable JSON receipt (`device_paired`, `host_linked`, `notice`)";
 
 pub fn redeem_cli(paths: &Paths, args: &[String]) -> Result<(), String> {
     use std::io::BufRead as _;

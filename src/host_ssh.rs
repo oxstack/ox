@@ -1,14 +1,15 @@
 //! Remote host bootstrap and auto-pairing over standard `ssh` (`ox host ssh <target>`).
 //!
-//! Connects once over OpenSSH to verify or install `ox` and `ox-host` via the
-//! official SHA-256-verified `install.sh --host` script, ensures the remote
-//! session host is running, issues a one-time `ox host pair` invitation over
-//! the encrypted SSH stdout pipe, and redeems that invitation locally over an
-//! anonymous stdin pipe to `ox-host` so subsequent traffic uses OX's E2EE Iroh
-//! QUIC transport.
+//! Connects once over OpenSSH to verify or install `ox` and `ox-host` via
+//! `install.sh --host` (which verifies the downloaded release archive against
+//! its published `.sha256` digest and macOS code signature when applicable),
+//! issues a one-time `ox host pair` invitation over the encrypted SSH stdout
+//! pipe, and redeems that invitation locally over an anonymous stdin pipe to
+//! `ox-host` so subsequent traffic uses OX's E2EE Iroh QUIC transport.
 
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 use serde::Deserialize;
@@ -18,7 +19,9 @@ use crate::provider::RelayError;
 pub(crate) const DEFAULT_INSTALL_URL: &str =
     "https://raw.githubusercontent.com/oxstack/ox/main/install.sh";
 const MAX_SSH_OUTPUT_BYTES: usize = 256 * 1024;
+const MAX_SSH_STDERR_BYTES: usize = 64 * 1024;
 const NO_INSTALL_EXIT_CODE: i32 = 42;
+pub(crate) const PARTIAL_PAIRING_EXIT_CODE: u8 = 3;
 
 pub(crate) const USAGE: &str = "\
 Usage: ox host ssh <user@host> [options]
@@ -111,7 +114,67 @@ pub(crate) fn validate_target(raw: &str) -> Result<String, RelayError> {
     if raw == "@" || raw.starts_with('@') || raw.ends_with('@') {
         return Err(format!("Invalid SSH target {raw:?}: expected [user@]host.").into());
     }
-    Ok(raw.to_owned())
+    if raw
+        .split('@')
+        .any(|part| part.is_empty() || part.starts_with('-'))
+    {
+        return Err(format!(
+            "Invalid SSH target {raw:?}: expected [user@]host and neither user nor host may start with '-'."
+        )
+        .into());
+    }
+    let (user_prefix, host_part) = match raw.rsplit_once('@') {
+        Some((user, host)) => (Some(user), host),
+        None => (None, raw),
+    };
+    let normalized_host = if host_part.starts_with('[') || host_part.ends_with(']') {
+        if !(host_part.starts_with('[') && host_part.ends_with(']') && host_part.len() > 2) {
+            return Err(
+                format!("Invalid SSH target {raw:?}: unmatched '[' or ']' in host.").into(),
+            );
+        }
+        let inner = &host_part[1..host_part.len() - 1];
+        if inner.starts_with('-') {
+            return Err(format!("Invalid SSH target {raw:?}: host cannot start with '-'.").into());
+        }
+        let (addr_part, zone_part) = match inner.split_once('%') {
+            Some((a, z)) => (a, Some(z)),
+            None => (inner, None),
+        };
+        if addr_part.parse::<std::net::Ipv6Addr>().is_err()
+            || zone_part.is_some_and(|z| {
+                z.is_empty()
+                    || !z
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+            })
+        {
+            return Err(format!(
+                "Invalid SSH target {raw:?}: bracketed host must be a valid numeric IPv6 address."
+            )
+            .into());
+        }
+        inner
+    } else if host_part.contains(['[', ']']) {
+        return Err(format!("Invalid SSH target {raw:?}: unexpected '[' or ']' in host.").into());
+    } else {
+        host_part
+    };
+    Ok(match user_prefix {
+        Some(user) => format!("{user}@{normalized_host}"),
+        None => normalized_host.to_owned(),
+    })
+}
+
+fn truncate_utf8_bytes(value: &str, max_bytes: usize) -> &str {
+    if value.len() <= max_bytes {
+        return value;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    &value[..end]
 }
 
 pub(crate) fn validate_name(raw: &str) -> Result<String, RelayError> {
@@ -122,8 +185,8 @@ pub(crate) fn validate_name(raw: &str) -> Result<String, RelayError> {
     if trimmed.is_empty() {
         return Err("Provide a non-empty host name after --name.".into());
     }
-    if trimmed.chars().count() > 128 {
-        return Err("Host name must be at most 128 characters.".into());
+    if trimmed.len() > 128 {
+        return Err("Use a single-line host name of up to 128 bytes.".into());
     }
     Ok(trimmed.to_owned())
 }
@@ -358,12 +421,7 @@ pub(crate) fn build_remote_script(opts: &SshOptions) -> Result<String, RelayErro
              esac\n"
         ));
     }
-    script.push_str(
-        "fi\n\
-         if ! ox host status 2>/dev/null | grep -q '^OX host: running'; then\n\
-           ox host install >&2 || true\n\
-         fi\n",
-    );
+    script.push_str("fi\n");
     if let Some(name) = &opts.name {
         let quoted_name = posix_quote(name)?;
         script.push_str(&format!("ox host name {quoted_name} >/dev/null\n"));
@@ -473,20 +531,206 @@ pub(crate) fn format_dry_run(opts: &SshOptions) -> Result<String, RelayError> {
     ))
 }
 
-fn redact_pairing_secrets(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(idx) = rest.find("#pair=") {
-        out.push_str(&rest[..idx]);
-        out.push_str("#pair=[REDACTED]");
-        let after = &rest[idx + "#pair=".len()..];
-        let end = after
-            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '>'))
-            .unwrap_or(after.len());
-        rest = &after[end..];
+fn is_qr_block_char(c: char) -> bool {
+    matches!(c, '\u{2580}'..='\u{259F}')
+}
+
+fn scrub_qr_blocks(text: &str) -> String {
+    let mut lines_out: Vec<String> = Vec::new();
+    let mut prev_was_qr_placeholder = false;
+
+    for line in text.split('\n') {
+        let trimmed = line.trim_end_matches('\r');
+        let has_qr = trimmed.chars().any(is_qr_block_char);
+        if !has_qr {
+            prev_was_qr_placeholder = false;
+            lines_out.push(trimmed.to_owned());
+            continue;
+        }
+        if trimmed
+            .chars()
+            .all(|c| is_qr_block_char(c) || c.is_whitespace())
+        {
+            if !prev_was_qr_placeholder {
+                lines_out.push("[REDACTED QR]".to_owned());
+                prev_was_qr_placeholder = true;
+            }
+            continue;
+        }
+        prev_was_qr_placeholder = false;
+        let mut scrubbed = String::with_capacity(trimmed.len());
+        let chars: Vec<char> = trimmed.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            if is_qr_block_char(chars[i]) {
+                scrubbed.push_str("[REDACTED QR]");
+                i += 1;
+                while i < chars.len() {
+                    if is_qr_block_char(chars[i])
+                        || (chars[i] == ' '
+                            && i + 1 < chars.len()
+                            && is_qr_block_char(chars[i + 1]))
+                    {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            } else {
+                scrubbed.push(chars[i]);
+                i += 1;
+            }
+        }
+        lines_out.push(scrubbed);
     }
-    out.push_str(rest);
-    out
+    lines_out.join("\n")
+}
+
+fn scrub_pair_fragments(text: &str) -> String {
+    let mut current = text.to_owned();
+    for marker in ["#pair=", "%23pair=", "%23pair%3d"] {
+        let mut out = String::with_capacity(current.len());
+        let mut rest = current.as_str();
+        while let Some(idx) = rest.to_ascii_lowercase().find(marker) {
+            out.push_str(&rest[..idx]);
+            out.push_str("#pair=[REDACTED]");
+            let after = &rest[idx + marker.len()..];
+            let end = after
+                .find(|c: char| {
+                    c.is_whitespace()
+                        || matches!(c, '"' | '\'' | ')' | ']' | '>' | ',' | '}' | '\\')
+                })
+                .unwrap_or(after.len());
+            rest = &after[end..];
+        }
+        out.push_str(rest);
+        current = out;
+    }
+    current
+}
+
+fn scrub_json_secret_fields(text: &str) -> String {
+    const SECRET_KEYS: [&str; 4] = ["short_code", "invitation", "token", "pair_code"];
+    let mut current = text.to_owned();
+    for key in SECRET_KEYS {
+        let needle = format!("\"{key}\"");
+        let mut out = String::with_capacity(current.len());
+        let mut rest = current.as_str();
+        while let Some(idx) = rest.to_ascii_lowercase().find(&needle) {
+            let after_key = idx + needle.len();
+            out.push_str(&rest[..after_key]);
+            let tail = &rest[after_key..];
+            let ws1 = tail.len() - tail.trim_start().len();
+            if tail[ws1..].starts_with(':') {
+                let after_colon = &tail[ws1 + 1..];
+                let ws2 = after_colon.len() - after_colon.trim_start().len();
+                let val_start = &after_colon[ws2..];
+                if let Some(inside) = val_start.strip_prefix('"') {
+                    out.push_str(&tail[..ws1 + 1 + ws2]);
+                    out.push_str("\"[REDACTED]\"");
+                    let mut escaped = false;
+                    let mut end_idx = inside.len();
+                    for (pos, ch) in inside.char_indices() {
+                        if escaped {
+                            escaped = false;
+                            continue;
+                        }
+                        if ch == '\\' {
+                            escaped = true;
+                        } else if ch == '"' {
+                            end_idx = pos + 1;
+                            break;
+                        }
+                    }
+                    rest = &inside[end_idx..];
+                    continue;
+                }
+            }
+            rest = tail;
+        }
+        out.push_str(rest);
+        current = out;
+    }
+    current
+}
+
+fn is_short_code_4_4_4(slice: &[u8]) -> bool {
+    if slice.len() != 14 || slice[4] != b'-' || slice[9] != b'-' {
+        return false;
+    }
+    for (idx, &b) in slice.iter().enumerate() {
+        if idx == 4 || idx == 9 {
+            continue;
+        }
+        if !b.is_ascii_alphanumeric() {
+            return false;
+        }
+    }
+    true
+}
+
+fn scrub_short_codes_and_labels(text: &str) -> String {
+    let mut lines_out = Vec::new();
+    for line in text.split('\n') {
+        let trimmed_start = line.trim_start();
+        let lower = trimmed_start.to_ascii_lowercase();
+        if let Some(after_code) = lower.strip_prefix("code") {
+            let orig_after = &trimmed_start["code".len()..];
+            let is_code_label = after_code.starts_with(':')
+                || after_code.starts_with('\t')
+                || after_code.starts_with("  ")
+                || after_code.strip_prefix(' ').is_some_and(|s| {
+                    let tok = s.trim();
+                    (tok.len() == 12 && tok.bytes().all(|b| b.is_ascii_alphanumeric()))
+                        || (tok.len() == 14 && is_short_code_4_4_4(tok.as_bytes()))
+                });
+            if is_code_label && !orig_after.trim().is_empty() {
+                let indent = &line[..line.len() - trimmed_start.len()];
+                lines_out.push(format!("{indent}Code [REDACTED]"));
+                continue;
+            }
+        }
+
+        // Scrub standalone `XXXX-XXXX-XXXX` manual short codes without touching
+        // UUIDs (`8-4-4-4-12`), dates (`4-2-2`), or target triples.
+        let bytes = line.as_bytes();
+        let mut scrubbed = String::with_capacity(line.len());
+        let mut cursor = 0;
+        let mut idx = 0;
+        while idx + 14 <= bytes.len() {
+            let prev_ok = idx == 0 || {
+                let prev = bytes[idx - 1];
+                !prev.is_ascii_alphanumeric() && prev != b'-'
+            };
+            let next_ok = idx + 14 == bytes.len() || {
+                let next = bytes[idx + 14];
+                !next.is_ascii_alphanumeric() && next != b'-'
+            };
+            if prev_ok
+                && next_ok
+                && line.is_char_boundary(idx)
+                && line.is_char_boundary(idx + 14)
+                && is_short_code_4_4_4(&bytes[idx..idx + 14])
+            {
+                scrubbed.push_str(&line[cursor..idx]);
+                scrubbed.push_str("[REDACTED]");
+                idx += 14;
+                cursor = idx;
+            } else {
+                idx += 1;
+            }
+        }
+        scrubbed.push_str(&line[cursor..]);
+        lines_out.push(scrubbed);
+    }
+    lines_out.join("\n")
+}
+
+pub(crate) fn redact_pairing_secrets(text: &str) -> String {
+    let step1 = scrub_qr_blocks(text);
+    let step2 = scrub_pair_fragments(&step1);
+    let step3 = scrub_json_secret_fields(&step2);
+    scrub_short_codes_and_labels(&step3)
 }
 
 fn parse_invitation_token(candidate: &str) -> Option<(String, String, String)> {
@@ -526,10 +770,10 @@ pub(crate) fn parse_remote_output(stdout: &str) -> Result<RemoteBootstrapOutput,
                 .trim()
                 .chars()
                 .filter(|c| !c.is_control())
-                .take(128)
                 .collect();
+            let cleaned = truncate_utf8_bytes(&cleaned, 128);
             if !cleaned.is_empty() {
-                remote_name = Some(cleaned);
+                remote_name = Some(cleaned.to_owned());
             }
             continue;
         }
@@ -542,7 +786,11 @@ pub(crate) fn parse_remote_output(stdout: &str) -> Result<RemoteBootstrapOutput,
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
             {
-                remote_name = Some(n.chars().filter(|c| !c.is_control()).take(128).collect());
+                let cleaned: String = n.chars().filter(|c| !c.is_control()).collect();
+                let cleaned = truncate_utf8_bytes(&cleaned, 128);
+                if !cleaned.is_empty() {
+                    remote_name = Some(cleaned.to_owned());
+                }
             }
             for field in ["url", "invitation"] {
                 if let Some(url) = val[field].as_str()
@@ -589,7 +837,7 @@ fn run_remote_ssh(opts: &SshOptions) -> Result<RemoteBootstrapOutput, RelayError
         .args(&ssh_args)
         .stdin(Stdio::inherit())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(|err| {
             if err.kind() == io::ErrorKind::NotFound {
@@ -602,14 +850,66 @@ fn run_remote_ssh(opts: &SshOptions) -> Result<RemoteBootstrapOutput, RelayError
         })?;
 
     let mut stdout_pipe = child.stdout.take().expect("piped ssh stdout");
-    let mut raw_output = Vec::new();
-    (&mut stdout_pipe)
-        .take(MAX_SSH_OUTPUT_BYTES as u64 + 1)
-        .read_to_end(&mut raw_output)?;
-    let status = child.wait()?;
-    if raw_output.len() > MAX_SSH_OUTPUT_BYTES {
+    let mut stderr_pipe = child.stderr.take().expect("piped ssh stderr");
+
+    let (raw_stdout, overflowed, raw_stderr, status) =
+        std::thread::scope(|scope| -> io::Result<_> {
+            let stderr_reader = scope.spawn(move || {
+                let mut captured = Vec::new();
+                let mut chunk = [0u8; 8192];
+                loop {
+                    match stderr_pipe.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let remaining = MAX_SSH_STDERR_BYTES.saturating_sub(captured.len());
+                            if remaining > 0 {
+                                captured.extend_from_slice(&chunk[..n.min(remaining)]);
+                            }
+                        }
+                    }
+                }
+                captured
+            });
+
+            let mut captured_out = Vec::new();
+            let mut overflow = false;
+            let mut chunk = [0u8; 8192];
+            loop {
+                match stdout_pipe.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let keep = (MAX_SSH_OUTPUT_BYTES + 1).saturating_sub(captured_out.len());
+                        captured_out.extend_from_slice(&chunk[..n.min(keep)]);
+                        if captured_out.len() > MAX_SSH_OUTPUT_BYTES {
+                            overflow = true;
+                            break;
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(err) => {
+                        drop(stdout_pipe);
+                        let _ = child.kill();
+                        let _ = stderr_reader.join();
+                        let _ = child.wait();
+                        return Err(err);
+                    }
+                }
+            }
+            // Always close our stdout read end before waiting so a chatty child
+            // never blocks in the kernel on a full pipe buffer.
+            drop(stdout_pipe);
+            if overflow {
+                let _ = child.kill();
+            }
+            let captured_err = stderr_reader.join().unwrap_or_default();
+            let status = child.wait()?;
+            Ok((captured_out, overflow, captured_err, status))
+        })?;
+
+    if overflowed {
         return Err("Remote SSH bootstrap output exceeded 256 KiB.".into());
     }
+    let redacted_stderr = redact_pairing_secrets(String::from_utf8_lossy(&raw_stderr).trim());
     if !status.success() {
         if opts.no_install && status.code() == Some(NO_INSTALL_EXIT_CODE) {
             return Err(format!(
@@ -618,15 +918,33 @@ fn run_remote_ssh(opts: &SshOptions) -> Result<RemoteBootstrapOutput, RelayError
             )
             .into());
         }
-        return Err(format!("Remote SSH bootstrap on {} failed ({status}).", opts.target).into());
+        if redacted_stderr.is_empty() {
+            return Err(
+                format!("Remote SSH bootstrap on {} failed ({status}).", opts.target).into(),
+            );
+        }
+        return Err(format!(
+            "Remote SSH bootstrap on {} failed ({status}): {redacted_stderr}",
+            opts.target
+        )
+        .into());
     }
-    let text = String::from_utf8_lossy(&raw_output);
-    parse_remote_output(&text)
+    let text = String::from_utf8_lossy(&raw_stdout);
+    parse_remote_output(&text).map_err(|err| {
+        if text.trim().is_empty() && !redacted_stderr.is_empty() {
+            format!("{err} (remote stderr: {redacted_stderr})").into()
+        } else {
+            err
+        }
+    })
 }
 
-fn redeem_locally(invitation_url: &str, opts: &SshOptions) -> Result<RedeemedHost, RelayError> {
-    let ox_host = crate::desktop_launch::companion("ox-host")?;
-    let mut cmd = Command::new(&ox_host);
+fn redeem_locally(
+    ox_host: &Path,
+    invitation_url: &str,
+    opts: &SshOptions,
+) -> Result<RedeemedHost, RelayError> {
+    let mut cmd = Command::new(ox_host);
     cmd.args(["redeem", "--stdin", "--json"]);
     if opts.worker_host || opts.commands {
         cmd.arg("--link-host");
@@ -653,13 +971,84 @@ fn redeem_locally(invitation_url: &str, opts: &SshOptions) -> Result<RedeemedHos
         };
         return Err(msg.into());
     }
-    let receipt: RedeemedHost = serde_json::from_slice(&output.stdout).map_err(|err| {
+    let mut receipt: RedeemedHost = serde_json::from_slice(&output.stdout).map_err(|err| {
         RelayError::from(format!(
             "Could not parse local pairing confirmation from {}: {err}",
             ox_host.display()
         ))
     })?;
+    receipt.notice = receipt
+        .notice
+        .as_deref()
+        .map(redact_pairing_secrets)
+        .filter(|s| !s.trim().is_empty());
     Ok(receipt)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PartialPairingError {
+    pub(crate) summary: String,
+    pub(crate) message: String,
+    pub(crate) established_roles: Vec<&'static str>,
+    pub(crate) missing_roles: Vec<&'static str>,
+}
+
+#[derive(Debug)]
+pub(crate) enum RedemptionError {
+    Partial(PartialPairingError),
+    Total(RelayError),
+}
+
+fn confirmed_roles(redeemed: &RedeemedHost) -> Vec<&'static str> {
+    let mut roles = Vec::new();
+    if redeemed.device_paired {
+        roles.push("device pairing");
+    }
+    if redeemed.host_linked {
+        roles.push("session-host link");
+    }
+    roles
+}
+
+fn effective_invitation_grants(opts: &SshOptions, redeemed: &RedeemedHost) -> Vec<&'static str> {
+    let mut grants = Vec::new();
+    if redeemed.device_paired {
+        grants.push("device");
+        if opts.terminal {
+            grants.push("terminal");
+        }
+    }
+    if redeemed.host_linked {
+        if opts.worker_host {
+            grants.push("worker-host");
+        }
+        if opts.commands {
+            grants.push("commands");
+        }
+        if !opts.worker_host && !opts.commands {
+            grants.push("host-link");
+        }
+    }
+    grants
+}
+
+fn unestablished_grants(opts: &SshOptions, redeemed: &RedeemedHost) -> Vec<&'static str> {
+    let mut missing = Vec::new();
+    if !redeemed.device_paired {
+        missing.push("device");
+        if opts.terminal {
+            missing.push("terminal");
+        }
+    }
+    if (opts.worker_host || opts.commands) && !redeemed.host_linked {
+        if opts.worker_host {
+            missing.push("worker-host");
+        }
+        if opts.commands {
+            missing.push("commands");
+        }
+    }
+    missing
 }
 
 pub(crate) fn format_summary(
@@ -673,18 +1062,50 @@ pub(crate) fn format_summary(
         .or(remote.remote_name.as_deref())
         .or_else(|| (!redeemed.name.trim().is_empty()).then_some(redeemed.name.trim()))
         .unwrap_or(&opts.target);
-    let grants = enabled_grants(opts).join(", ");
-    let next_step = if opts.worker_host {
-        "ox worker hosts"
-    } else if opts.commands {
-        "ox host devices"
+    let heading = match (redeemed.device_paired, redeemed.host_linked) {
+        (true, true) => format!("Paired and linked remote host {host_name}"),
+        (true, false) => format!("Paired remote host {host_name}"),
+        (false, true) => {
+            format!("Partially linked remote host {host_name} (device pairing not established)")
+        }
+        (false, false) => {
+            format!("Remote host {host_name} (no local pairing or link roles established)")
+        }
+    };
+    let confirmed = confirmed_roles(redeemed);
+    let confirmed_line = if confirmed.is_empty() {
+        "none".to_owned()
     } else {
+        confirmed.join(", ")
+    };
+    let effective = effective_invitation_grants(opts, redeemed);
+    let requested = enabled_grants(opts);
+    let missing_grants = unestablished_grants(opts, redeemed);
+    let grants_line = if effective.is_empty() {
+        format!("none (requested in invitation: {})", requested.join(", "))
+    } else if missing_grants.is_empty() {
+        format!("{} (requested in invitation)", effective.join(", "))
+    } else {
+        format!(
+            "{} (requested in invitation; not established: {})",
+            effective.join(", "),
+            missing_grants.join(", ")
+        )
+    };
+    let next_step = if redeemed.host_linked && opts.worker_host {
+        "ox worker hosts"
+    } else if redeemed.host_linked {
+        "ox host devices"
+    } else if redeemed.device_paired {
         "ox desktop ."
+    } else {
+        "ox host status"
     };
     let mut summary = format!(
-        "Paired remote host {host_name}\n\
+        "{heading}\n\
          Address     {} ({})\n\
-         Grants      {grants}\n\
+         Confirmed   {confirmed_line}\n\
+         Grants      {grants_line}\n\
          Transport   E2EE Iroh QUIC\n\
          Next step   {next_step}",
         remote.iroh_prefix, redeemed.id
@@ -695,9 +1116,65 @@ pub(crate) fn format_summary(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        summary.push_str(&format!("\nNote        {notice}"));
+        let clean_notice = redact_pairing_secrets(notice);
+        summary.push_str(&format!("\nNote        {clean_notice}"));
     }
     summary
+}
+
+pub(crate) fn evaluate_redemption(
+    opts: &SshOptions,
+    remote: &RemoteBootstrapOutput,
+    redeemed: &RedeemedHost,
+) -> Result<String, RedemptionError> {
+    let want_device = true;
+    let want_link = opts.worker_host || opts.commands;
+    let mut missing_roles = Vec::new();
+    if want_device && !redeemed.device_paired {
+        missing_roles.push("device pairing");
+    }
+    if want_link && !redeemed.host_linked {
+        missing_roles.push("session-host link");
+    }
+    let established_roles = confirmed_roles(redeemed);
+    let summary = format_summary(opts, remote, redeemed);
+
+    if missing_roles.is_empty() {
+        return Ok(summary);
+    }
+
+    let notice_suffix = redeemed
+        .notice
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|n| format!(" ({})", redact_pairing_secrets(n)))
+        .unwrap_or_default();
+
+    if established_roles.is_empty() {
+        return Err(RedemptionError::Total(
+            format!(
+                "Local pairing redemption on {} established neither device pairing nor a session-host link{notice_suffix}.",
+                opts.target
+            )
+            .into(),
+        ));
+    }
+
+    let missing_grants = unestablished_grants(opts, redeemed);
+    let message = format!(
+        "Partial pairing failure on {}: established {}, but failed to establish {} (unestablished grants: {}){notice_suffix}.",
+        opts.target,
+        established_roles.join(", "),
+        missing_roles.join(", "),
+        missing_grants.join(", ")
+    );
+    Err(RedemptionError::Partial(PartialPairingError {
+        summary,
+        message,
+        established_roles,
+        missing_roles,
+    }))
 }
 
 pub(crate) fn run(args: &[OsString]) -> Result<u8, RelayError> {
@@ -709,10 +1186,24 @@ pub(crate) fn run(args: &[OsString]) -> Result<u8, RelayError> {
         println!("{}", format_dry_run(&opts)?);
         return Ok(0);
     }
+    let ox_host = crate::desktop_launch::companion("ox-host")?;
     let remote = run_remote_ssh(&opts)?;
-    let redeemed = redeem_locally(&remote.invitation_url, &opts)?;
-    println!("{}", format_summary(&opts, &remote, &redeemed));
-    Ok(0)
+    let redeemed = redeem_locally(&ox_host, &remote.invitation_url, &opts)?;
+    match evaluate_redemption(&opts, &remote, &redeemed) {
+        Ok(summary) => {
+            println!("{summary}");
+            Ok(0)
+        }
+        Err(RedemptionError::Partial(partial)) => {
+            println!("{}", partial.summary);
+            eprintln!(
+                "{}",
+                crate::ui::render_error("ox", &partial.message, crate::ui::stderr_color())
+            );
+            Ok(PARTIAL_PAIRING_EXIT_CODE)
+        }
+        Err(RedemptionError::Total(err)) => Err(err),
+    }
 }
 
 #[cfg(test)]
@@ -740,6 +1231,13 @@ mod tests {
             "@host",
             "user@",
             "@",
+            "user@-host",
+            "user@-oProxyCommand=evil",
+            "user@@host",
+            "root@[::1",
+            "root@::1]",
+            "root@[-evil]",
+            "root@[not-an-ipv6]",
         ] {
             assert!(
                 validate_target(malicious).is_err(),
@@ -751,25 +1249,33 @@ mod tests {
             );
         }
 
-        for valid in [
-            "ubuntu@example.com",
-            "dev-box",
-            "deploy@192.0.2.10",
-            "root@[2001:db8::1]",
-            "my.user_1@sub-2.host.internal",
+        for (valid, expected) in [
+            ("ubuntu@example.com", "ubuntu@example.com"),
+            ("dev-box", "dev-box"),
+            ("deploy@192.0.2.10", "deploy@192.0.2.10"),
+            ("[::1]", "::1"),
+            ("root@[2001:db8::1]", "root@2001:db8::1"),
+            ("deploy@[fe80::1%eth0]", "deploy@fe80::1%eth0"),
+            (
+                "my.user_1@sub-2.host.internal",
+                "my.user_1@sub-2.host.internal",
+            ),
         ] {
-            assert_eq!(validate_target(valid).unwrap(), valid);
+            assert_eq!(validate_target(valid).unwrap(), expected);
         }
     }
 
     #[test]
     fn posix_quote_prevents_shell_expansion_in_real_posix_sh() {
         assert!(posix_quote("bad\0nul").is_err());
+        let tmp = tempfile::tempdir().unwrap();
+        let probe = tmp.path().join("should-never-exist");
+        let injection = format!("'; touch {}; echo '", probe.display());
 
         let payloads = [
             "simple",
             "Oscar's Build Host",
-            "'; touch /tmp/ox-should-never-exist; echo '",
+            injection.as_str(),
             "$(echo INJECTED)",
             "`echo INJECTED`",
             "$HOME ${PATH} \"double\" \\backslash !history * ? [a-z]",
@@ -789,6 +1295,7 @@ mod tests {
                 "POSIX round-trip mismatch for {payload:?}"
             );
         }
+        assert!(!probe.exists());
     }
 
     #[test]
@@ -899,12 +1406,80 @@ mod tests {
         assert_eq!(parsed_json.remote_name.as_deref(), Some("Headless Box"));
         assert_eq!(parsed_json.iroh_prefix, "iroh://5f0b2a6c7d8e9f00…");
 
-        let malformed = "broken output https://evil.invalid/#pair=leaked-secret";
+        let malformed = concat!(
+            "broken output https://evil.invalid/#pair=leaked-secret\n",
+            "██▀▀▄▄░░▒▒▓▓\n",
+            "▀▀██▄▄░░▒▒▓▓\n",
+            "Code        9A8B-7C6D-5E4F\n",
+            "inline manual code ZZZZ-YYYY-1234 and uuid 0123abcd-0123-4abc-8def-0123456789ab\n",
+            r#"{"short_code":"JSON-SECRET-99","invitation":"raw-inv-secret","token":"tok-secret-42"}"#,
+        );
         let err = parse_remote_output(malformed).unwrap_err().to_string();
+        for secret in [
+            "leaked-secret",
+            "9A8B-7C6D-5E4F",
+            "ZZZZ-YYYY-1234",
+            "JSON-SECRET-99",
+            "raw-inv-secret",
+            "tok-secret-42",
+        ] {
+            assert!(
+                !err.contains(secret),
+                "secret {secret:?} leaked in error: {err}"
+            );
+        }
         assert!(
-            !err.contains("leaked-secret"),
-            "secret leaked in error: {err}"
+            !err.chars().any(is_qr_block_char),
+            "QR Unicode blocks leaked in error: {err}"
+        );
+        assert!(
+            err.contains("0123abcd-0123-4abc-8def-0123456789ab"),
+            "non-secret UUID should remain intact: {err}"
         );
         assert!(err.contains("[REDACTED]"), "{err}");
+        assert!(err.contains("[REDACTED QR]"), "{err}");
+
+        // 128-byte limit enforced by byte length (matching HostProfile), not char count.
+        let multibyte_over_128_bytes = "é".repeat(65); // 65 chars = 130 UTF-8 bytes
+        assert!(validate_name(&multibyte_over_128_bytes).is_err());
+        let multibyte_128_bytes = "é".repeat(64); // 64 chars = 128 UTF-8 bytes
+        assert_eq!(
+            validate_name(&multibyte_128_bytes).unwrap(),
+            multibyte_128_bytes
+        );
+
+        // Partial pairing (`device_paired: false, host_linked: true`) produces a Partial error
+        // and never claims device or terminal grants were established.
+        let opts = parse_args_with_env(
+            &os(&["ubuntu@gpu.example", "--terminal", "--worker-host"]),
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        let partial_receipt = RedeemedHost {
+            id: "0123abcd-0123-4abc-8def-0123456789ab".into(),
+            name: "GPU Box".into(),
+            origin: format!("iroh://{key}"),
+            device_paired: false,
+            host_linked: true,
+            notice: Some("Linked session host (desktop pairing skipped: locked)".into()),
+        };
+        let Err(RedemptionError::Partial(partial)) =
+            evaluate_redemption(&opts, &parsed, &partial_receipt)
+        else {
+            panic!("expected partial pairing failure");
+        };
+        assert_eq!(partial.established_roles, vec!["session-host link"]);
+        assert_eq!(partial.missing_roles, vec!["device pairing"]);
+        assert!(partial.summary.contains("Confirmed   session-host link"));
+        assert!(
+            partial.summary.contains(
+                "worker-host (requested in invitation; not established: device, terminal)"
+            ),
+            "{}",
+            partial.summary
+        );
+        assert!(partial.message.contains("Partial pairing failure"));
     }
 }

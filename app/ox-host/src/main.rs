@@ -304,10 +304,11 @@ const USAGE: &str = "Usage: ox-host COMMAND [--socket PATH] [--state-dir PATH] [
                             print a QR code, address and code for an invitation by this host's key;
                             --terminal adds terminal access, --worker-host lets another OX host
                             launch workers here with the same invitation, --commands lets its
-                            agents run commands here unattended
-  pair --window             wait five minutes for a device with this host's address to ask to pair
+                            agents run commands here unattended, --json prints JSON output
+  pair --window [--json]    wait five minutes for a device with this host's address to ask to pair
   redeem --stdin [--link-host] [--json]
                             redeem a host invitation URL from standard input on this machine
+                            (--link-host also links this session host; --json prints JSON receipt)
   iroh [on|off]             show, start or stop remote access by this host's own key
   relay [use ox|public | set URL [--gate ORIGIN] [--token-stdin] | off]
                             show or choose the iroh relay: OX (Helsinki), public, or your own

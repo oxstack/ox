@@ -121,13 +121,16 @@ const HOST_USAGE: &str = "Usage: ox host COMMAND
   install                   start the session host at login
   status                    show whether the host and its login service run
   ssh <user@host> [opts]    bootstrap OX over SSH (if needed) and auto-pair over Iroh QUIC
-  pair [--terminal] [--worker-host] [--commands]
+  pair [--terminal] [--worker-host] [--commands] [--json]
                             turn on remote access by this host’s key and print a QR code,
                             address and code; --terminal adds terminal access,
                             --worker-host lets another OX host launch workers here too,
-                            --commands lets its agents run commands here unattended
-  pair --window             wait five minutes for a device with this host’s address to ask to pair
-  redeem --stdin [--json]   redeem a host invitation URL from standard input locally
+                            --commands lets its agents run commands here unattended,
+                            --json prints machine-readable JSON instead of the QR block
+  pair --window [--json]    wait five minutes for a device with this host’s address to ask to pair
+  redeem --stdin [--link-host] [--json]
+                            redeem a host invitation URL from standard input locally
+                            (--link-host also links this computer’s session host; --json outputs JSON)
   iroh [on|off]             show, start or stop remote access by this host’s own key
   relay [set URL [--gate ORIGIN] [--token-stdin] | off]
                             show or set this host’s own iroh relay and its operator token
@@ -181,6 +184,7 @@ mod tests {
     fn the_host_wrapper_delegates_the_pairing_commands_its_output_names() {
         for command in [
             "pair",
+            "redeem",
             "iroh",
             "relay",
             "pending",
@@ -193,6 +197,7 @@ mod tests {
             "routine-access",
             "memory-sync",
             "moves",
+            "commands",
             "revoke",
             "rename",
             "dismiss-pairing",
