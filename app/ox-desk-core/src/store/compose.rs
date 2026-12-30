@@ -14,6 +14,7 @@ const UNCONFIRMED_INPUT: &str = "The session changed before Codex confirmed deli
 
 #[derive(Default)]
 pub(super) struct Draft {
+    pub contexts: Vec<crate::mentions::ComposerContext>,
     pub text: String,
     pub(super) images: Vec<crate::mentions::ImageInput>,
     sent: Option<SentInput>,
@@ -29,6 +30,9 @@ enum InputDelivery {
 }
 
 impl Draft {
+    pub(super) fn rendered(&self) -> String {
+        crate::mentions::attributed(&self.text, &self.contexts)
+    }
     pub(super) fn has_inline_image(&self) -> bool {
         self.images
             .iter()
@@ -36,7 +40,8 @@ impl Draft {
     }
 
     pub(super) fn has_unsent_or_pending(&self) -> bool {
-        !self.text.is_empty()
+        !self.contexts.is_empty()
+            || !self.text.is_empty()
             || !self.images.is_empty()
             || matches!(self.delivery, InputDelivery::Waiting)
     }
@@ -53,9 +58,11 @@ impl Draft {
     /// lives in the transport's pending list instead, and an unconfirmed send is
     /// filtered by `Store::unsent_drafts`. A draft with an attachment is left out
     /// rather than restored as different text without its attachment.
-    pub(super) fn unsent_text(&self) -> Option<&str> {
-        (self.sent.is_none() && self.images.is_empty() && !self.text.is_empty())
-            .then_some(self.text.as_str())
+    pub(super) fn unsent_text(&self) -> Option<String> {
+        (self.sent.is_none()
+            && self.images.is_empty()
+            && (!self.text.is_empty() || !self.contexts.is_empty()))
+        .then(|| self.rendered())
     }
 
     fn complete_delivery(&mut self, result: Result<(), String>) {
@@ -68,7 +75,7 @@ impl Draft {
     /// its attachments. A pasted image has no identity the transcript echoes, so two
     /// different pastes look alike (`None`).
     pub(super) fn signature(&self) -> (String, Vec<Option<String>>) {
-        signature(&self.text, &self.images)
+        signature(&self.rendered(), &self.images)
     }
     pub(super) fn restore_before(mut self, newer: &mut Draft) {
         if !self.text.is_empty() && !newer.text.is_empty() {
@@ -78,6 +85,8 @@ impl Draft {
         self.images.append(&mut newer.images);
         newer.text = self.text;
         newer.images = self.images;
+        self.contexts.append(&mut newer.contexts);
+        newer.contexts = self.contexts;
     }
 }
 enum SentInput {
@@ -365,7 +374,7 @@ impl Store {
             .iter()
             .filter_map(|(owner, draft)| {
                 let text = draft.unsent_text()?;
-                (!text.trim().is_empty()).then_some((owner.clone(), text.to_owned()))
+                (!text.trim().is_empty()).then_some((owner.clone(), text))
             })
             .filter(|(owner, _)| !self.holds_unconfirmed(owner.as_deref()))
             .collect();
@@ -375,7 +384,7 @@ impl Store {
     pub fn has_composer_input(&self) -> bool {
         self.drafts
             .values()
-            .any(|d| !d.text.is_empty() || !d.images.is_empty())
+            .any(|d| !d.text.is_empty() || !d.images.is_empty() || !d.contexts.is_empty())
             || self.has_pending_turn()
     }
     pub fn has_unsent_images(&self) -> bool {
@@ -1420,6 +1429,412 @@ pub(super) fn signature(
     (text.trim().to_owned(), images)
 }
 
+use crate::mentions::{ComposerContext, QueuedPrompt};
+impl Store {
+    pub fn contexts(&self, owner: Option<&str>) -> &[ComposerContext] {
+        self.drafts
+            .get(&owner.map(str::to_owned))
+            .map_or(&[], |d| &d.contexts)
+    }
+    pub fn contexts_mut(&mut self, owner: Option<&str>) -> &mut Vec<ComposerContext> {
+        &mut self
+            .drafts
+            .entry(owner.map(str::to_owned))
+            .or_default()
+            .contexts
+    }
+    pub fn stash_entries(&self) -> crate::mentions::StashEntries {
+        let mut entries = crate::mentions::StashEntries::default();
+        for (owner, stack) in &self.stashes {
+            entries.push(
+                owner.clone(),
+                stack
+                    .iter()
+                    .map(|d| (d.text.clone(), d.contexts.clone(), d.images.clone())),
+            );
+        }
+        entries
+    }
+    pub(crate) fn restore_stashed(
+        &mut self,
+        owner: Option<String>,
+        text: String,
+        contexts: Vec<ComposerContext>,
+        images: Vec<crate::mentions::ImageInput>,
+    ) {
+        self.stashes.entry(owner).or_default().push(Draft {
+            text,
+            contexts,
+            images,
+            ..Default::default()
+        });
+    }
+    pub fn stash_labels(&self, owner: Option<&str>) -> Vec<String> {
+        self.stashes
+            .get(&owner.map(str::to_owned))
+            .into_iter()
+            .flatten()
+            .map(|d| {
+                d.text
+                    .lines()
+                    .next()
+                    .map(|l| l.chars().take(24).collect())
+                    .or_else(|| d.contexts.first().map(ComposerContext::label))
+                    .unwrap_or_else(|| "Attachments".into())
+            })
+            .collect()
+    }
+    pub fn stash(&mut self, owner: Option<&str>, pick: Option<usize>) {
+        if self.pending_input(owner) || self.holds_unconfirmed(owner) {
+            self.post_notice("Check delivery before stashing this message.");
+            return;
+        }
+        let key = owner.map(str::to_owned);
+        if self.editing_prompt(owner).is_some() {
+            self.editing = None;
+        }
+        let stack = self.stashes.entry(key.clone()).or_default();
+        let restore = pick.is_some()
+            || !self
+                .drafts
+                .get(&key)
+                .is_some_and(Draft::has_unsent_or_pending);
+        let saved = if restore {
+            let i = pick.unwrap_or(stack.len().saturating_sub(1));
+            if i >= stack.len() {
+                return;
+            }
+            Some(stack.remove(i))
+        } else {
+            None
+        };
+        if let Some(draft) = self.drafts.remove(&key)
+            && draft.has_unsent_or_pending()
+        {
+            stack.push(draft);
+        }
+        if let Some(saved) = saved {
+            self.drafts.insert(key, saved);
+        }
+    }
+    pub fn clear_stash(&mut self, owner: Option<&str>) {
+        self.stashes.remove(&owner.map(str::to_owned));
+    }
+    pub fn queue_action(&self, thread: &str) -> Option<crate::actions::Action> {
+        let d = self.drafts.get(&Some(thread.to_owned()))?;
+        if !self.can_queue(thread) || !d.has_unsent_or_pending() || self.sending(Some(thread)) {
+            return None;
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?;
+        Some(crate::actions::Action::QueuePrompt(
+            thread.to_owned(),
+            QueuedPrompt {
+                id: format!("{}-{}", std::process::id(), now.as_nanos()),
+                created_at: now.as_secs(),
+                text: d.text.clone(),
+                contexts: d.contexts.clone(),
+                attachments: d.images.clone(),
+            },
+        ))
+    }
+    pub fn change_queue(&mut self, action: crate::actions::Action) -> io::Result<()> {
+        use crate::actions::Action::*;
+        let invalid = || io::Error::other("That follow-up is no longer available.");
+        match action {
+            QueuePrompt(thread, p) => {
+                if self
+                    .transcript(&thread)
+                    .and_then(|t| t.active_turn())
+                    .is_none()
+                {
+                    return Err(io::Error::other(
+                        "The turn has ended. Send your draft when ready.",
+                    ));
+                }
+                let q = self.prompt_queues.entry(thread).or_default();
+                if p.id.is_empty() || p.preview().is_empty() || q.iter().any(|item| item.id == p.id)
+                {
+                    return Err(invalid());
+                }
+                q.push(p);
+            }
+            EditQueuedPrompt(ref thread, ref id, _)
+            | RemoveQueuedPrompt(ref thread, ref id)
+            | ReorderQueuedPrompt(ref thread, ref id, _) => {
+                let q = self.prompt_queues.get_mut(thread).ok_or_else(invalid)?;
+                let at = q.iter().position(|p| p.id == *id).ok_or_else(invalid)?;
+                match action {
+                    EditQueuedPrompt(_, _, text) if !text.trim().is_empty() => q[at].text = text,
+                    ReorderQueuedPrompt(_, _, to) if to < q.len() => {
+                        let item = q.remove(at);
+                        q.insert(to, item);
+                    }
+                    RemoveQueuedPrompt(..) => {
+                        q.remove(at);
+                        if q.is_empty() {
+                            self.prompt_queues.remove(thread);
+                        }
+                    }
+                    _ => return Err(invalid()),
+                }
+            }
+            _ => return Err(invalid()),
+        }
+        self.changed.mark(Changed::NOTICE);
+        Ok(())
+    }
+    pub fn settled_cleanly(&self, thread: &str, turn: &str) -> bool {
+        self.transcript(thread).is_some_and(|t| {
+            t.active_turn().is_none()
+                && t.error().is_none()
+                && t.last_result.as_ref().is_some_and(|r| {
+                    r.turn == turn && r.outcome == crate::host_protocol::SessionOutcome::Completed
+                })
+        }) && !self
+            .asks()
+            .iter()
+            .any(|a| a.thread.as_deref().is_none_or(|t| t == thread))
+    }
+    pub fn references<'a>(
+        &self,
+        owner: Option<&str>,
+        query: &str,
+        hosts: impl IntoIterator<Item = &'a str>,
+    ) -> Vec<(String, &'static str)> {
+        let query = query.to_lowercase();
+        let mut rows = vec![];
+        let mut add = |kind: &str, badge, value: &str| {
+            let token = format!("{kind}:{value}");
+            if token.to_lowercase().contains(&query) {
+                rows.push((token, badge));
+            }
+        };
+        add("host", "HOST", "current");
+        for name in hosts {
+            add("host", "HOST", name);
+        }
+        let mut models: Vec<_> = self.command_caps(owner).models.keys().cloned().collect();
+        let current = self.options(owner).model;
+        if !current.is_empty() {
+            models.push(current);
+        }
+        models.sort();
+        models.dedup();
+        for model in models {
+            add("model", "MODEL", &model);
+        }
+        for thread in self.threads() {
+            if query.is_empty()
+                || "session".starts_with(&query)
+                || thread.id.to_lowercase().contains(&query)
+                || thread.title().to_lowercase().contains(&query)
+            {
+                rows.push((
+                    format!(
+                        "session:{} ({})",
+                        thread.id,
+                        thread.title().chars().take(48).collect::<String>()
+                    ),
+                    "THREAD",
+                ));
+            }
+        }
+        rows
+    }
+}
+
+use crate::mentions::{ComposerTool, ToolRow};
+impl Store {
+    pub fn editing_prompt(&self, owner: Option<&str>) -> Option<&str> {
+        let id = self.editing.as_deref()?;
+        self.prompt_queues
+            .get(owner?)?
+            .iter()
+            .any(|p| p.id == id)
+            .then_some(id)
+    }
+    pub fn tools(&self, owner: Option<&str>, mobile: bool) -> Vec<ToolRow> {
+        use crate::actions::Action::*;
+        use ComposerTool::*;
+        let mut rows = Vec::new();
+        if let Some(thread) = owner
+            && let Some(q) = self.prompt_queues.get(thread)
+        {
+            for (i, p) in q.iter().enumerate() {
+                let mut actions = vec![];
+                let id = p.id.clone();
+                if self.editing.as_ref() == Some(&id) {
+                    actions.push(("Save".into(), Save(id.clone())));
+                } else {
+                    actions.push(("Edit".into(), Edit(id.clone())));
+                }
+                if i > 0 {
+                    actions.push((
+                        "Up".into(),
+                        Queue(Box::new(ReorderQueuedPrompt(
+                            thread.into(),
+                            id.clone(),
+                            i - 1,
+                        ))),
+                    ));
+                }
+                if i + 1 < q.len() {
+                    actions.push((
+                        "Down".into(),
+                        Queue(Box::new(ReorderQueuedPrompt(
+                            thread.into(),
+                            id.clone(),
+                            i + 1,
+                        ))),
+                    ));
+                }
+                actions.push((
+                    if self.can_steer(thread) {
+                        "Steer now"
+                    } else {
+                        "Send now"
+                    }
+                    .into(),
+                    Queue(Box::new(PromoteQueuedPrompt(thread.into(), id.clone()))),
+                ));
+                actions.push((
+                    "Remove".into(),
+                    Queue(Box::new(RemoveQueuedPrompt(thread.into(), id))),
+                ));
+                rows.push(ToolRow {
+                    expanded: false,
+                    preview: Some(format!("#{}  {}", i + 1, p.preview())),
+                    actions,
+                });
+            }
+        }
+        let mut actions = vec![];
+        for (i, c) in self.contexts(owner).iter().enumerate() {
+            actions.push((c.label().chars().take(38).collect(), Preview(i)));
+            actions.push(("x".into(), Remove(i)));
+            if self.preview_context == Some(i) {
+                let mut preview = c.excerpt().to_string();
+                let mut controls = vec![];
+                if let ComposerContext::FileRange { note, .. }
+                | ComposerContext::DiffRange { note, .. } = c
+                {
+                    if let Some(note) = note {
+                        preview.push_str(&format!(" · {note}"));
+                    }
+                    controls.push(("Use draft as note".into(), Note(i)));
+                }
+                rows.push(ToolRow {
+                    expanded: true,
+                    preview: Some(preview),
+                    actions: controls,
+                });
+            }
+        }
+        let labels = self.stash_labels(owner);
+        if mobile
+            && (!self.draft(owner).is_empty()
+                || !self.contexts(owner).is_empty()
+                || !self.draft_images(owner).is_empty())
+        {
+            actions.push(("Stash".into(), Stash));
+        }
+        if !labels.is_empty() {
+            actions.push((
+                format!(
+                    "{} ({})",
+                    if mobile { "Restore" } else { "Stash" },
+                    labels.len()
+                ),
+                ShowStash,
+            ));
+            if self.show_stash {
+                for (i, l) in labels.iter().enumerate().rev() {
+                    actions.push((l.clone(), Restore(i)));
+                }
+                actions.push(("Clear".into(), Clear));
+            }
+        }
+        if !actions.is_empty() {
+            rows.push(ToolRow {
+                expanded: false,
+                preview: None,
+                actions,
+            });
+        }
+        rows
+    }
+    pub fn use_tool(
+        &mut self,
+        owner: Option<&str>,
+        tool: ComposerTool,
+    ) -> Option<crate::actions::Action> {
+        use ComposerTool::*;
+        match tool {
+            Stash => self.stash(owner, None),
+            ShowStash => self.show_stash = !self.show_stash,
+            Restore(i) => {
+                self.stash(owner, Some(i));
+                self.show_stash = false;
+            }
+            Clear => {
+                self.clear_stash(owner);
+                self.show_stash = false;
+            }
+            Preview(i) => self.preview_context = (self.preview_context != Some(i)).then_some(i),
+            Remove(i) => {
+                if i < self.contexts(owner).len() {
+                    self.contexts_mut(owner).remove(i);
+                }
+                self.preview_context = None;
+            }
+            Note(i) => {
+                let text = self.draft(owner).to_owned();
+                if let Some(note) = self.contexts_mut(owner).get_mut(i)?.note_mut() {
+                    *note = (!text.is_empty()).then_some(text);
+                    self.edit(owner, String::new());
+                }
+            }
+            Edit(id) => {
+                if self.pending_input(owner) || self.holds_unconfirmed(owner) {
+                    self.post_notice("Check delivery before editing this follow-up.");
+                    return None;
+                }
+                let text = self
+                    .prompt_queues
+                    .get(owner?)?
+                    .iter()
+                    .find(|p| p.id == id)?
+                    .text
+                    .clone();
+                if self
+                    .drafts
+                    .get(&owner.map(str::to_owned))
+                    .is_some_and(Draft::has_unsent_or_pending)
+                {
+                    self.stash(owner, None);
+                }
+                self.edit(owner, text);
+                self.editing = Some(id);
+            }
+            Save(id) => {
+                let text = self.draft(owner).to_owned();
+                if !text.trim().is_empty() {
+                    self.editing = None;
+                    return Some(crate::actions::Action::EditQueuedPrompt(
+                        owner?.into(),
+                        id,
+                        text,
+                    ));
+                }
+            }
+            Queue(action) => return Some(*action),
+        }
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1453,6 +1868,82 @@ mod tests {
         store
     }
 
+    #[test]
+    fn queue_order_edits_and_clean_settlement() {
+        use crate::actions::Action::*;
+        let mut s = ready();
+        let thread = "t".to_string();
+        s.transcripts.entry(thread.clone()).or_default().active_turn = Some("turn".into());
+        for id in ["one", "two"] {
+            s.change_queue(QueuePrompt(
+                thread.clone(),
+                QueuedPrompt {
+                    id: id.into(),
+                    text: id.into(),
+                    ..Default::default()
+                },
+            ))
+            .unwrap();
+        }
+        s.change_queue(EditQueuedPrompt(
+            thread.clone(),
+            "two".into(),
+            "updated".into(),
+        ))
+        .unwrap();
+        s.change_queue(ReorderQueuedPrompt(thread.clone(), "two".into(), 0))
+            .unwrap();
+        assert_eq!(s.prompt_queues[&thread][0].text, "updated");
+        assert!(!s.settled_cleanly(&thread, "turn"));
+        for (failed, stopped) in [(true, false), (false, true), (false, false)] {
+            let t = s.transcripts.get_mut(&thread).unwrap();
+            t.active_turn = None;
+            t.last_result = None;
+            t.record_result("turn", failed, stopped);
+            assert_eq!(s.settled_cleanly(&thread, "turn"), !failed && !stopped);
+            assert!(!s.settled_cleanly(&thread, "other"));
+        }
+        s.change_queue(RemoveQueuedPrompt(thread.clone(), "two".into()))
+            .unwrap();
+        assert_eq!(s.prompt_queues[&thread][0].id, "one");
+    }
+    #[test]
+    fn stash_round_trips_text_and_evidence_without_crossing_threads() {
+        let mut s = ready();
+        let id = Some("owner");
+        s.edit(id, "inspect".into());
+        s.contexts_mut(id).push(ComposerContext::MessageQuote {
+            role: "User".into(),
+            excerpt: "help".into(),
+        });
+        s.stash(id, None);
+        assert_eq!(s.draft(id), "");
+        assert!(s.contexts(id).is_empty());
+        assert!(s.stash_labels(None).is_empty());
+        assert!(s.unsent_drafts().is_empty());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stash.json");
+        let scope = crate::host_protocol::Scope {
+            project: "/p".into(),
+            route: s.profile().route.clone(),
+        };
+        let mut stash = crate::mentions::PromptStash::default();
+        stash.set_identity("host");
+        stash.replace(&scope, s.stash_entries());
+        stash.save(&path).unwrap();
+        let mut s = ready();
+        crate::mentions::PromptStash::load(&path, "other")
+            .unwrap()
+            .restore(&scope, &mut s);
+        assert!(s.stash_labels(id).is_empty());
+        crate::mentions::PromptStash::load(&path, "host")
+            .unwrap()
+            .restore(&scope, &mut s);
+        s.stash(id, None);
+        assert_eq!(s.draft(id), "inspect");
+        assert_eq!(s.contexts(id)[0].excerpt(), "help");
+        assert!(s.unsent_drafts()[0].1.contains("### Quote · User"));
+    }
     #[test]
     fn a_mode_chosen_while_running_applies_before_the_next_turn() {
         use crate::codex::activity::{Activity, Change};
@@ -1499,6 +1990,31 @@ mod tests {
         );
         assert!(!store.can_send(Some(&id)));
         assert_eq!(store.applied_ceiling(Some(&id)), Some(Level::Read));
+    }
+
+    #[test]
+    fn a_pending_question_pauses_the_queue_even_with_a_completed_result() {
+        let mut store = ready();
+        store.profile.route = Route::codex_api("fixture".into());
+        let t = store.transcripts.entry("chat".into()).or_default();
+        t.ready = true;
+        t.verified = true;
+        t.active_turn = Some("turn".into());
+        let frame = serde_json::json!({"method":"item/completed","params":{
+            "threadId":"chat","turnId":"turn","item":{"id":"call-1","type":"agentMessage",
+            "phase":"final_answer","delivery":"async","text":"Which file?","questions":[
+                {"title":"Which file?","options":["Photo","PDF"]}]}
+        }});
+        store.apply(LinkEvent::Frame(
+            Frame::decode(&serde_json::to_vec(&frame).unwrap(), |_| None).unwrap(),
+        ));
+        assert_eq!(store.asks().len(), 1);
+        let t = store.transcripts.get_mut("chat").unwrap();
+        t.active_turn = None;
+        t.record_result("turn", false, false);
+        assert!(!store.settled_cleanly("chat", "turn"));
+        store.asks.clear();
+        assert!(store.settled_cleanly("chat", "turn"));
     }
 
     #[test]

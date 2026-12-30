@@ -10,7 +10,7 @@ use crate::{
     },
 };
 use gpui::{prelude::FluentBuilder, *};
-use gpui_component::{ActiveTheme, input::RopeExt, menu::PopupMenu};
+use gpui_component::{ActiveTheme, menu::PopupMenu};
 use ox_desk_core::actions::Action;
 use std::collections::HashMap;
 mod patch;
@@ -799,7 +799,7 @@ impl Workbench {
         key: &FileKey,
         path_label: &str,
         excerpt: &Excerpt,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.live_move_locked() {
@@ -830,24 +830,10 @@ impl Workbench {
             return;
         }
         let owner = Some(key.0.clone());
-        let current_draft = store.draft(owner.as_deref());
-        let draft = excerpt.append_to(current_draft.to_owned(), path_label);
-        // Preserve editor tokens and make the insertion undoable. The existing draft action
-        // also covers an unmounted editor.
-        if let Some(editor) = self.editors.get(&owner)
-            && editor.read(cx).value().as_ref() == current_draft
-        {
-            let position = editor
-                .read(cx)
-                .text()
-                .offset_to_position(current_draft.len());
-            let insertion = draft[current_draft.len()..].to_owned();
-            editor.update(cx, |input, cx| {
-                if input.marked_text_range(window, cx).is_none() {
-                    input.set_cursor_position(position, window, cx);
-                    input.insert(insertion, window, cx);
-                }
-            });
+        if let Some(store) = &mut self.store {
+            store
+                .contexts_mut(owner.as_deref())
+                .push(excerpt.context(path_label));
         }
         self.review.selection = None;
         // Narrow layouts show the review instead of the composer.
@@ -856,6 +842,6 @@ impl Workbench {
             self.review_layout_changed(cx);
         }
         self.focus_editor_for = Some(owner.clone());
-        self.action(cx, Action::DraftEdit(owner, draft));
+        cx.notify();
     }
 }

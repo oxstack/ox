@@ -542,6 +542,28 @@ impl Preferences {
                     cx,
                 ),
             ))
+            .child(self.preference_choices(
+                "During a turn",
+                &[
+                    (
+                        "Steer now",
+                        Behavior {
+                            queue_next: false,
+                            ..b
+                        },
+                    ),
+                    (
+                        "Queue next",
+                        Behavior {
+                            queue_next: true,
+                            ..b
+                        },
+                    ),
+                ],
+                b,
+                p,
+                cx,
+            ))
             .when(cfg!(target_os = "macos"), |view| {
                 view.child(self.target(
                     p,

@@ -534,6 +534,42 @@ impl Display {
         gesture.anchor = None;
     }
 
+    /// OSC 133 A marks a prompt row. Only use a complete interval between
+    /// two visible prompts. The grid carries no command or exit status.
+    pub(crate) fn composer_excerpt(&self, grid: &Grid) -> Option<String> {
+        if let Some(text) = self.selected_text(grid) {
+            return Some(text);
+        }
+        let mut marks = grid
+            .rows
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, r)| r.prompt == ox_host_web::terminal_protocol::PromptMark::Prompt);
+        let end = marks.next()?.0;
+        let mut start = marks.next()?.0 + 1;
+        while start < end
+            && (grid.rows[start - 1].wrapped
+                || grid.rows[start].prompt
+                    == ox_host_web::terminal_protocol::PromptMark::Continuation)
+        {
+            start += 1;
+        }
+        if start >= end {
+            return None;
+        }
+        let text = grid.selected_text(Selection(
+            Position {
+                row: start,
+                column: 0,
+            },
+            Position {
+                row: end - 1,
+                column: usize::MAX,
+            },
+        ));
+        (!text.is_empty()).then_some(text)
+    }
     pub(crate) fn selected_text(&self, grid: &Grid) -> Option<String> {
         self.gesture
             .borrow()
@@ -1927,6 +1963,16 @@ mod tests {
         assert!(!Rc::ptr_eq(&display.rows[3], &previous[0]));
     }
 
+    #[test]
+    fn composer_uses_the_last_complete_shell_interval() {
+        use ox_host_web::terminal_protocol::PromptMark;
+        let mut grid:Grid=serde_json::from_str(r#"{"size":[4,2],"rows":[{"cells":[{"t":"$"},{}]},{"cells":[{"t":"O"},{"t":"K"}]},{"cells":[{"t":"$"},{}]},{"cells":[{},{}]}]}"#).unwrap();
+        let display = prepare(&grid);
+        grid.rows[0].prompt = PromptMark::Prompt;
+        assert!(display.composer_excerpt(&grid).is_none());
+        grid.rows[2].prompt = PromptMark::Prompt;
+        assert_eq!(display.composer_excerpt(&grid).as_deref(), Some("OK"));
+    }
     #[test]
     fn terminal_selection_preserves_hard_breaks_and_printed_spaces() {
         let grid: Grid = serde_json::from_str(

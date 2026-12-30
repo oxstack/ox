@@ -449,7 +449,9 @@ impl Engine {
             Action::SelectThread(thread) => (thread.as_str(), Effect::Open),
             Action::OpenCatalogRow(row) => (row.id.as_str(), Effect::Open),
             Action::ConfirmAliasAndResume(row) => (row.id.as_str(), Effect::Next),
-            Action::SendText(Some(thread), _)
+            Action::QueuePrompt(thread, _)
+            | Action::PromoteQueuedPrompt(thread, _)
+            | Action::SendText(Some(thread), _)
             | Action::SendImages(Some(thread), _, _)
             | Action::Submit(Some(thread))
             | Action::DraftEdit(Some(thread), _)

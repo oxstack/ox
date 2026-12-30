@@ -52,6 +52,7 @@ pub struct Remote {
     /// The newest host draft restore applied per session.
     restored_seen: HashMap<String, String>,
     /// Submitted input awaiting its host acknowledgement or Antigravity image result.
+    queue_receipts: HashMap<String, (String, crate::mentions::QueuedPrompt)>,
     pending: HashMap<String, PendingInput>,
     /// Input a replacement replica got back from its predecessor because the host never
     /// acknowledged it. The host may still have received it, so it waits in the composer
@@ -141,12 +142,13 @@ impl Unconfirmed {
         store
             .drafts
             .get(&self.owner)
-            .filter(|d| d.text == self.text && d.images == self.images)
+            .filter(|d| d.rendered() == self.text && d.images == self.images)
     }
 }
 
 /// Local composer state that a client can keep while a scope is disconnected.
 pub struct ReplicaDrafts {
+    stashes: HashMap<Option<String>, Vec<compose::Draft>>,
     awaiting_image_results: HashMap<String, PendingInput>,
     drafts: HashMap<Option<String>, compose::Draft>,
     unconfirmed: Vec<Unconfirmed>,
@@ -223,6 +225,7 @@ impl Store {
             await_new: None,
             stopping: HashMap::new(),
             restore: None,
+            queue_receipts: Default::default(),
             pending: HashMap::new(),
             unconfirmed: vec![],
             restored_notice: None,
@@ -331,8 +334,19 @@ impl Store {
     pub fn has_owner_capability(&self, owner: Option<&str>, capability: &str) -> bool {
         self.replica_composer_capability(owner, capability)
     }
-    /// Whether the active turn on `id` accepts a steer message.
-    /// Remote stores follow the host's advertised `"steer"` capability directly.
+    pub fn prefers_queue(&self, owner: Option<&str>, preferred: bool) -> bool {
+        owner.is_some_and(|id| self.can_queue(id) && (preferred || !self.can_steer(id)))
+    }
+    pub fn can_queue(&self, id: &str) -> bool {
+        self.state == Connection::Ready
+            && self.has_owner_capability(None, crate::host_protocol::PROMPT_QUEUE_CAPABILITY)
+            && self
+                .transcript(id)
+                .is_some_and(|t| t.active_turn().is_some())
+            && !self
+                .remote()
+                .is_some_and(|r| r.queue_receipts.values().any(|(owner, _)| owner == id))
+    }
     pub fn can_steer(&self, id: &str) -> bool {
         if let Some(remote) = self.remote() {
             return remote.can(id, "steer");
@@ -432,9 +446,12 @@ impl Store {
     }
     pub(super) fn pending_input(&self, owner: Option<&str>) -> bool {
         self.remote().is_some_and(|r| {
-            r.pending
+            r.queue_receipts
                 .values()
-                .any(|p| p.owner.as_deref() == owner && !p.acknowledged)
+                .any(|(id, _)| Some(id.as_str()) == owner)
+                || r.pending
+                    .values()
+                    .any(|p| p.owner.as_deref() == owner && !p.acknowledged)
         })
     }
     fn send_input(
@@ -486,7 +503,7 @@ impl Store {
         let (seen, after) = self.send_mark(owner, Some(draft));
         Some(UnconfirmedSend {
             thread: owner.map(str::to_owned),
-            text: draft.text.clone(),
+            text: draft.rendered(),
             attachments: draft.images.len(),
             seen,
             after,
@@ -514,7 +531,7 @@ impl Store {
             let draft = input.draft.as_ref().filter(|_| !input.acknowledged)?;
             Some(UnconfirmedSend {
                 thread: input.owner.clone(),
-                text: draft.text.clone(),
+                text: draft.rendered(),
                 attachments: draft.images.len(),
                 seen: input.seen,
                 after: input.after.clone(),
@@ -945,11 +962,31 @@ impl Store {
                 self.select_replica(&id);
                 self.remote_mut().await_new = None;
             }
+            Action::EditQueuedPrompt(thread, id, text) => {
+                let key =
+                    self.forward_id(Action::EditQueuedPrompt(thread.clone(), id, text.clone()))?;
+                self.remote_mut().queue_receipts.insert(
+                    key,
+                    (
+                        thread,
+                        crate::mentions::QueuedPrompt {
+                            text,
+                            ..Default::default()
+                        },
+                    ),
+                );
+            }
+            Action::QueuePrompt(thread, ref prompt) => {
+                let copy = prompt.clone();
+                let key = self.forward_id(Action::QueuePrompt(thread.clone(), copy.clone()))?;
+                self.remote_mut().queue_receipts.insert(key, (thread, copy));
+            }
             Action::Submit(owner) => {
                 if !self.can_send(owner.as_deref()) || self.sending(owner.as_deref()) {
                     return Err(io::Error::other("Wait for the thread to be ready"));
                 }
                 if self.draft(owner.as_deref()).trim().is_empty()
+                    && self.contexts(owner.as_deref()).is_empty()
                     && self.draft_images(owner.as_deref()).is_empty()
                 {
                     return Err(io::Error::other("Enter a message"));
@@ -958,7 +995,10 @@ impl Store {
                     return Err(io::Error::other(warning));
                 }
 
-                let text = self.draft(owner.as_deref()).to_string();
+                let text = crate::mentions::attributed(
+                    self.draft(owner.as_deref()),
+                    self.contexts(owner.as_deref()),
+                );
                 let images = self.draft_images(owner.as_deref());
                 if images
                     .iter()
@@ -1144,6 +1184,15 @@ impl Store {
                 self.reconcile_unconfirmed();
             }
             Server::Ack { id } => {
+                if let Some((thread, p)) = self.remote_mut().queue_receipts.remove(&id) {
+                    let owner = Some(thread);
+                    if self.drafts.get(&owner).is_some_and(|d| {
+                        d.text == p.text && d.images == p.attachments && d.contexts == p.contexts
+                    }) {
+                        self.drafts.remove(&owner);
+                    }
+                    self.changed.mark(Changed::NOTICE | Changed::DRAFT);
+                }
                 self.page_answered(&id);
                 if let Some(thread) = self.remote_mut().unconfirmed_options.remove(&id) {
                     self.changed.transcript(&thread);
@@ -1167,6 +1216,9 @@ impl Store {
                 }
             }
             Server::Error { id, message } => {
+                if let Some(key) = &id {
+                    self.remote_mut().queue_receipts.remove(key);
+                }
                 if let Some(id) = &id {
                     self.page_answered(id);
                 }
@@ -1257,7 +1309,7 @@ impl Store {
             } else {
                 UNCONFIRMED_SEND
             });
-            let text = draft.text.clone();
+            let text = draft.rendered();
             let images = draft.images.clone();
             draft.restore_before(drafts.entry(owner.clone()).or_default());
             unconfirmed.push(Unconfirmed {
@@ -1270,6 +1322,7 @@ impl Store {
             });
         }
         if drafts.is_empty()
+            && self.stashes.is_empty()
             && unconfirmed.is_empty()
             && restored_seen.is_empty()
             && awaiting_image_results.is_empty()
@@ -1277,6 +1330,7 @@ impl Store {
             return None;
         }
         Some(ReplicaDrafts {
+            stashes: std::mem::take(&mut self.stashes),
             awaiting_image_results,
             drafts,
             unconfirmed,
@@ -1288,6 +1342,7 @@ impl Store {
     /// Restore a saved composer into a fresh replica for the same scope before
     /// applying host events that may reconcile an unconfirmed send.
     pub fn restore_replica_drafts(&mut self, saved: ReplicaDrafts) {
+        self.stashes = saved.stashes;
         self.drafts = saved.drafts;
         let remote = self.remote_mut();
         remote.pending = saved.awaiting_image_results;
@@ -1431,6 +1486,9 @@ impl Store {
                     }
                     _ => Connection::Connecting,
                 };
+                if touched("prompt_queue") {
+                    self.prompt_queues = bits(&detail["prompt_queue"]).unwrap_or_default();
+                }
                 if touched("provider") {
                     self.profile.provider = bits(&detail["provider"]).unwrap_or_default();
                 }
@@ -2625,6 +2683,48 @@ mod local_command_tests {
                 .contains("file uploads")
         );
         assert_eq!(store.draft_images(None)[0].label(), "Plan.pdf");
+    }
+
+    #[test]
+    fn a_queue_receipt_cannot_consume_a_newer_private_draft() {
+        let mut store = Store::remote_client(profile(), |_, _| Ok("receipt".into()));
+        store
+            .apply_change(Change::State {
+                connection: "ready".into(),
+                capabilities: vec![],
+                detail: serde_json::json!({}),
+            })
+            .unwrap();
+        store.transcripts.entry("t".into()).or_default().active_turn = Some("turn".into());
+        store
+            .remote_mut()
+            .caps
+            .insert("t".into(), vec!["steer".into()]);
+        store.edit(Some("t"), "private".into());
+        assert!(store.queue_action("t").is_none());
+        assert!(store.can_steer("t"));
+        store
+            .remote_mut()
+            .scope_caps
+            .push(crate::host_protocol::PROMPT_QUEUE_CAPABILITY.into());
+        assert!(!store.prefers_queue(Some("t"), false));
+        store.remote_mut().caps.clear();
+        assert!(store.prefers_queue(Some("t"), false));
+        for newer in [true, false] {
+            let action = store.queue_action("t").unwrap();
+            store.dispatch(action).unwrap();
+            assert!(store.queue_action("t").is_none());
+            assert!(store.unconfirmed_sends().is_empty());
+            if newer {
+                store.edit(Some("t"), "newer".into());
+            }
+            store
+                .apply_host(Server::Ack {
+                    id: "receipt".into(),
+                })
+                .unwrap();
+            assert_eq!(store.draft(Some("t")), if newer { "newer" } else { "" });
+        }
     }
 
     #[test]

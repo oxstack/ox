@@ -55,6 +55,7 @@ enum WriteTask {
     Checkout(String, Checkout),
     Sidebar(String, crate::sidebar_state::SidebarState),
     SeenResult(String, Scope, String, SessionResult),
+    Stash(PathBuf, ox_desk_core::mentions::PromptStash),
     Drafts(
         PathBuf,
         Option<ox_desk_core::conversation_drafts::DraftFile>,
@@ -103,7 +104,8 @@ fn coalesce_segment(tasks: Vec<WriteTask>) -> Vec<WriteTask> {
                     keep[prev] = false;
                 }
             }
-            WriteTask::Checkout(..)
+            WriteTask::Stash(..)
+            | WriteTask::Checkout(..)
             | WriteTask::SeenResult(..)
             | WriteTask::Save(..)
             | WriteTask::ConfirmWorktreeRemoval(..)
@@ -201,6 +203,11 @@ fn writer() -> &'static std::sync::mpsc::Sender<WriteTask> {
                                 )
                             {
                                 eprintln!("Could not remember viewed session result: {e}");
+                            }
+                        }
+                        WriteTask::Stash(path, stash) => {
+                            if let Err(error) = stash.save(&path) {
+                                eprintln!("Could not save prompt stash: {error}");
                             }
                         }
                         WriteTask::Drafts(path, drafts, on_removed) => {
@@ -378,6 +385,9 @@ pub(crate) fn remember_seen_result(
     result: SessionResult,
 ) {
     let _ = writer().send(WriteTask::SeenResult(name, scope, thread, result));
+}
+pub(crate) fn save_stash(path: PathBuf, stash: ox_desk_core::mentions::PromptStash) {
+    let _ = writer().send(WriteTask::Stash(path, stash));
 }
 pub(crate) fn save_draft_file(
     path: PathBuf,

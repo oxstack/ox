@@ -470,8 +470,26 @@ impl Workbench {
         let Some(store) = &self.store else {
             return false;
         };
-        if store.selected() != owner.as_deref() || !store.can_compose(owner.as_deref()) {
+        if store.selected() != owner.as_deref()
+            || !(store.can_compose(owner.as_deref())
+                || owner
+                    .as_deref()
+                    .is_some_and(|thread| store.can_queue(thread)))
+        {
             return false;
+        }
+        if store.replica_can_attach_file(owner.as_deref())
+            && let Some(document) = clip
+                .text()
+                .as_deref()
+                .and_then(ox_desk_core::mentions::pasted_document)
+        {
+            self.store
+                .as_mut()
+                .unwrap()
+                .attach_image(owner.as_deref(), document);
+            cx.notify();
+            return true;
         }
         let inline_images = store.replica_can_attach_image(owner.as_deref());
         let can_pick = self.can_pick_files(store, owner.as_deref());

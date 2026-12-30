@@ -458,6 +458,9 @@ pub(crate) fn has_live_panel(cx: &App) -> bool {
 }
 
 impl Panel {
+    pub(crate) fn composer_excerpt(&self) -> Option<String> {
+        self.display.composer_excerpt(self.viewport.grid()?)
+    }
     #[allow(clippy::too_many_arguments)]
     fn new(
         project: PathBuf,

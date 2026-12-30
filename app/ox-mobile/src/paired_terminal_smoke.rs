@@ -247,6 +247,7 @@ impl Smoke {
                 terminal: shown,
                 can_submit: shown,
                 running: false,
+                queue_next: false,
                 enter_sends: false,
                 attachments: false,
                 can_attach: false,

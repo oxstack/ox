@@ -87,17 +87,45 @@ impl Completion {
 }
 
 /// The list for this draft and caret, before Escape hides it.
-fn completion(store: &Store, owner: Option<&str>, text: &str, caret: usize) -> Option<Completion> {
+fn completion(
+    store: &Store,
+    hosts: &[String],
+    owner: Option<&str>,
+    text: &str,
+    caret: usize,
+) -> Option<Completion> {
     if let Some(range) = token(text, caret) {
         let word = text[range].to_owned();
         let (files, _) = store.mention_matches(owner, &word[1..]);
-        let rows = files
+        let mut rows: Vec<_> = files
             .iter()
             .map(|path| CompletionRow {
                 value: path.to_string_lossy().into_owned(),
-                note: String::new(),
+                note: "FILE".into(),
             })
             .collect();
+        let refs = store.references(owner, &word[1..], hosts.iter().map(String::as_str));
+        let mut offset = rows.len().min(1);
+        for badge in ["HOST", "MODEL", "THREAD"] {
+            if let Some((value, _)) = refs.iter().find(|(_, b)| *b == badge) {
+                rows.insert(
+                    offset,
+                    CompletionRow {
+                        value: value.clone(),
+                        note: badge.into(),
+                    },
+                );
+                offset += 1;
+            }
+        }
+        for (value, badge) in refs {
+            if !rows.iter().take(offset).any(|r| r.value == value) {
+                rows.push(CompletionRow {
+                    value,
+                    note: badge.into(),
+                });
+            }
+        }
         return Some(Completion {
             word,
             complete: false,
@@ -225,9 +253,14 @@ impl Workbench {
         let store = self.store.as_ref()?;
         let (owner, editor) = self.composer_editor()?;
         let editor = editor.read(cx);
-        completion(store, owner.as_deref(), &editor.value(), editor.cursor()).filter(|list| {
-            !list.rows.is_empty() && self.keys.dismissed.as_deref() != Some(&list.word)
-        })
+        completion(
+            store,
+            &self.mention_hosts,
+            owner.as_deref(),
+            &editor.value(),
+            editor.cursor(),
+        )
+        .filter(|list| !list.rows.is_empty() && self.keys.dismissed.as_deref() != Some(&list.word))
     }
 
     /// The draft changed: start at the first row, and forget a dismissal of another word.
@@ -279,7 +312,9 @@ impl Workbench {
         let Some((owner, editor)) = self.typing_in_composer(window, cx) else {
             return false;
         };
-        if let Some(list) = self.open_completion(cx) {
+        if !matches!(key, "stash" | "raw")
+            && let Some(list) = self.open_completion(cx)
+        {
             match list.key(key, self.keys.index) {
                 ListKey::Highlight(index) => {
                     self.keys.index = index;
@@ -293,6 +328,20 @@ impl Workbench {
             return true;
         }
         match key {
+            "stash" => {
+                if let Some(store) = &mut self.store {
+                    store.stash(owner.as_deref(), None);
+                    self.schedule_draft_save(cx);
+                    cx.notify();
+                }
+                true
+            }
+            "raw" => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                    editor.update(cx, |e, cx| e.replace(text, window, cx));
+                }
+                true
+            }
             "up" => self.recall(owner, &editor, true, window, cx),
             "down" => self.recall(owner, &editor, false, window, cx),
             _ => false,
@@ -439,6 +488,26 @@ impl Workbench {
                     .w_full()
                     .min_w_0()
                     .gap(px(crate::kit::SPACE_M))
+                    .when(list.files, |line| {
+                        line.child(
+                            div()
+                                .w(px(80.))
+                                .flex_shrink_0()
+                                .font_family(crate::appearance::LABEL_FONT)
+                                .text_size(p.text(Step::Meta))
+                                .text_color(rgb(p.accent))
+                                .child(format!(
+                                    "{} {}",
+                                    match entry.note.as_str() {
+                                        "HOST" => ">_",
+                                        "MODEL" => "<>",
+                                        "THREAD" => "# ",
+                                        _ => "//",
+                                    },
+                                    entry.note
+                                )),
+                        )
+                    })
                     .child(
                         div()
                             .flex_shrink_0()
@@ -456,14 +525,22 @@ impl Workbench {
                             .truncate()
                             .text_size(p.text(Step::Meta))
                             .text_color(rgb(p.muted))
-                            .child(entry.note.clone()),
+                            .child(if list.files {
+                                if entry.note == "FILE" {
+                                    String::new()
+                                } else {
+                                    "Reference only".into()
+                                }
+                            } else {
+                                entry.note.clone()
+                            }),
                     ),
             )
         });
         col()
             .id("composer-completions")
             .role(Role::ListBox)
-            .aria_label(if list.files { "Files" } else { "Commands" })
+            .aria_label(if list.files { "References" } else { "Commands" })
             .w_full()
             .max_h(px(LIST_HEIGHT))
             .overflow_y_scroll()

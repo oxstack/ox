@@ -140,6 +140,9 @@ pub(crate) struct Panel {
     pointer: Pointer,
 }
 impl Panel {
+    pub(crate) fn composer_excerpt(&self) -> Option<String> {
+        self.display.composer_excerpt(self.grid.as_ref()?)
+    }
     fn new(
         host: Host,
         request: OpenTerminal,

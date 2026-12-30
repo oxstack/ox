@@ -436,7 +436,12 @@ fn trim_allocator() {
 
 fn action_thread(action: &Action) -> Option<&str> {
     match action {
-        Action::SelectThread(id)
+        Action::QueuePrompt(id, _)
+        | Action::EditQueuedPrompt(id, ..)
+        | Action::ReorderQueuedPrompt(id, ..)
+        | Action::RemoveQueuedPrompt(id, _)
+        | Action::PromoteQueuedPrompt(id, _)
+        | Action::SelectThread(id)
         | Action::GenerateTitle(id)
         | Action::RenameThread(id, _)
         | Action::ArchiveThread(id)
@@ -1252,6 +1257,7 @@ impl Engine {
                 ]
                 .map(str::to_owned)
                 .into();
+                capabilities.push(wire::PROMPT_QUEUE_CAPABILITY.into());
                 capabilities.push("worker_inventory".into());
                 capabilities.push("worker_codex_subscription".into());
                 capabilities.push("worker_placement".into());
@@ -1754,7 +1760,9 @@ impl Engine {
                 }
                 let ends = matches!(action, Action::EndSession(_) | Action::ForceEndSession(_));
                 let input_thread = match &action {
-                    Action::SendText(Some(thread), _) | Action::SendImages(Some(thread), _, _)
+                    Action::PromoteQueuedPrompt(thread, _)
+                    | Action::SendText(Some(thread), _)
+                    | Action::SendImages(Some(thread), _, _)
                         if scope.route.runtime == ox_desk_core::runtime::Runtime::Codex =>
                     {
                         Some(thread.clone())
@@ -2886,6 +2894,36 @@ impl Engine {
             return Ok(());
         }
         self.check_source_move_action(scope, &action)?;
+        match action {
+            Action::QueuePrompt(..)
+            | Action::EditQueuedPrompt(..)
+            | Action::ReorderQueuedPrompt(..)
+            | Action::RemoveQueuedPrompt(..) => {
+                return self
+                    .running
+                    .get_mut(scope)
+                    .unwrap()
+                    .store
+                    .change_queue(action);
+            }
+            Action::PromoteQueuedPrompt(thread, pid) => {
+                let store = &self.running[scope].store;
+                let prompt = store
+                    .prompt_queues
+                    .get(&thread)
+                    .and_then(|q| q.iter().find(|p| p.id == pid))
+                    .ok_or_else(|| io::Error::other("Follow-up no longer available."))?;
+                let send = prompt.send(thread.clone());
+                self.act_with_mode_approval(id, key, scope, send, approval, approved_mode)?;
+                return self
+                    .running
+                    .get_mut(scope)
+                    .unwrap()
+                    .store
+                    .change_queue(Action::RemoveQueuedPrompt(thread, pid));
+            }
+            _ => {}
+        }
         match &action {
             Action::LoadOlder(thread) if self.load_moved_history(scope, thread, true)? => {
                 return Ok(());
@@ -3338,6 +3376,18 @@ impl Engine {
             }
         }
         let live = self.running.get_mut(scope).expect("live scope");
+        let watching: Vec<_> = live
+            .store
+            .prompt_queues
+            .iter()
+            .filter_map(|(thread, q)| {
+                Some((
+                    thread.clone(),
+                    live.store.transcript(thread)?.active_turn()?.to_owned(),
+                    q.first()?.id.clone(),
+                ))
+            })
+            .collect();
         // A stock request ID may be cancelled and reused in one input batch.
         // Retire the old incarnation before considering the batch's resulting asks.
         for event in events {
@@ -3355,6 +3405,27 @@ impl Engine {
                     .retain(|id, _| live.store.asks().iter().any(|a| &a.id == id));
             }
         }
+        for (thread, turn, pid) in watching {
+            if self.running[scope].store.settled_cleanly(&thread, &turn)
+                && self.source_moves.ledger.can_start_turn(scope, &thread)
+            {
+                let key = format!("follow-up-{pid}");
+                if let Err(error) = self.act(
+                    0,
+                    &key,
+                    scope,
+                    Action::PromoteQueuedPrompt(thread, pid),
+                    None,
+                ) {
+                    self.running
+                        .get_mut(scope)
+                        .unwrap()
+                        .store
+                        .post_notice(format!("Follow-up paused: {error}"));
+                }
+            }
+        }
+        let live = self.running.get_mut(scope).unwrap();
         // A worker still delegated only to read reports its plan. After the
         // operator raises the worker, native plan exits return to normal approvals.
         let plan_exits: Vec<_> = live
@@ -5477,7 +5548,8 @@ impl Engine {
         let Some(live) = self.running.get(scope) else {
             return Ok(());
         };
-        let idle = live.store.live_threads().is_empty()
+        let idle = live.store.prompt_queues.is_empty()
+            && live.store.live_threads().is_empty()
             && live.store.active_turns() == 0
             && live.store.asks().is_empty()
             && !live.store.opening_thread()
@@ -13167,6 +13239,124 @@ mod tests {
             assert_eq!(saved.outgoing(&sender, "peer-source")[0]["text"], "review");
         }
 
+        fn working_codex(engine: &mut Engine, codex: &Scope, codex_id: &str) {
+            use ox_desk_core::codex::{
+                frame::RequestId,
+                reply::{Reply, TurnStatus},
+            };
+            let frame = |id, reply| {
+                LinkEvent::Frame(Frame::Reply {
+                    id: RequestId::Number(id),
+                    result: Ok(reply),
+                })
+            };
+            let account = || {
+                Reply::Account(
+                    serde_json::from_value(json!({
+                        "account":{"type":"chatgpt","email":"fixture@example.test"}
+                    }))
+                    .unwrap(),
+                )
+            };
+            let mut live = local_live(codex);
+            live.store.apply(frame(1, Reply::Acknowledged));
+            live.store.apply(frame(2, account()));
+            live.store
+                .dispatch(Action::SendText(None, "codex first turn".into()))
+                .unwrap();
+            live.store.apply(frame(
+                4,
+                Reply::Opened(
+                    serde_json::from_value(json!({
+                        "thread":{"id":codex_id,"modelProvider":"openai","cwd":codex.project},
+                        "modelProvider":"openai","model":"stock-model",
+                        "sandbox":{"type":"readOnly"},"approvalPolicy":"on-request",
+                        "approvalsReviewer":"user","activePermissionProfile":null
+                    }))
+                    .unwrap(),
+                ),
+            ));
+            live.store.apply(frame(5, account()));
+            live.store.apply(frame(
+                6,
+                Reply::Turn(TurnStatus {
+                    id: "working".into(),
+                    status: "inProgress".into(),
+                }),
+            ));
+            assert!(live.store.thread_busy(codex_id));
+            engine.running.insert(codex.clone(), live);
+            engine.process(codex, vec![], true).unwrap();
+        }
+        #[test]
+        fn prompt_queue_advances_once_only_on_success() {
+            use ox_desk_core::{
+                codex::activity::{Activity, Change as ActivityChange},
+                mentions::QueuedPrompt,
+            };
+            for (stopped, error) in [
+                (false, None),
+                (true, None),
+                (false, Some("turn failed".to_string())),
+            ] {
+                let root = tempfile::tempdir().unwrap();
+                let (tx, _rx) = std::sync::mpsc::sync_channel(32);
+                let mut engine = Engine::open(config(root.path()), root.path(), tx).unwrap();
+                let scope = Scope {
+                    project: root.path().to_owned(),
+                    route: Route::CODEX_SUBSCRIPTION,
+                };
+                working_codex(&mut engine, &scope, "thread");
+                for id in ["first", "second"] {
+                    engine
+                        .act(
+                            0,
+                            id,
+                            &scope,
+                            Action::QueuePrompt(
+                                "thread".into(),
+                                QueuedPrompt {
+                                    id: id.into(),
+                                    text: id.into(),
+                                    ..Default::default()
+                                },
+                            ),
+                            None,
+                        )
+                        .unwrap();
+                }
+                engine.process(&scope, vec![], true).unwrap();
+                assert_eq!(
+                    engine.running[&scope].state.detail["prompt_queue"]["thread"][1]["id"],
+                    "second"
+                );
+                let finished = || {
+                    LinkEvent::Frame(Frame::Activity(Activity {
+                        thread: "thread".into(),
+                        turn: "working".into(),
+                        change: ActivityChange::TurnCompleted {
+                            error: error.clone(),
+                            interrupted: stopped,
+                        },
+                    }))
+                };
+                engine.process(&scope, vec![finished()], false).unwrap();
+                engine.process(&scope, vec![finished()], false).unwrap();
+                let store = &engine.running[&scope].store;
+                let clean = !stopped && error.is_none();
+                assert_eq!(
+                    store.prompt_queues["thread"].len(),
+                    if clean { 1 } else { 2 },
+                    "{:?}",
+                    store.notice()
+                );
+                assert_eq!(
+                    store.prompt_queues["thread"][0].id,
+                    if clean { "second" } else { "first" }
+                );
+                assert_eq!(store.sending(Some("thread")), clean);
+            }
+        }
         #[test]
         fn hosted_codex_and_claude_exchange_session_messages_at_turn_boundaries() {
             use ox_desk_core::codex::{
@@ -13197,36 +13387,7 @@ mod tests {
                     .unwrap(),
                 )
             };
-            let mut live = local_live(&codex);
-            live.store.apply(frame(1, Reply::Acknowledged));
-            live.store.apply(frame(2, account()));
-            live.store
-                .dispatch(Action::SendText(None, "codex first turn".into()))
-                .unwrap();
-            live.store.apply(frame(
-                4,
-                Reply::Opened(
-                    serde_json::from_value(json!({
-                        "thread":{"id":codex_id,"modelProvider":"openai","cwd":codex.project},
-                        "modelProvider":"openai","model":"stock-model",
-                        "sandbox":{"type":"readOnly"},"approvalPolicy":"on-request",
-                        "approvalsReviewer":"user","activePermissionProfile":null
-                    }))
-                    .unwrap(),
-                ),
-            ));
-            live.store.apply(frame(5, account()));
-            live.store.apply(frame(
-                6,
-                Reply::Turn(TurnStatus {
-                    id: "working".into(),
-                    status: "inProgress".into(),
-                }),
-            ));
-            assert!(live.store.thread_busy(codex_id));
-            engine.running.insert(codex.clone(), live);
-            engine.process(&codex, vec![], true).unwrap();
-
+            working_codex(&mut engine, &codex, codex_id);
             let claude_access = engine.running[&claude]
                 .store
                 .applied_access(Some(&claude_id));

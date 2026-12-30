@@ -47,7 +47,7 @@ typedef struct {
 } OXComposerSuggestion;
 
 void ox_ios_show_composer(uint64_t epoch, uint64_t revision, bool visible,
-                          bool conversation, bool terminal, bool can_submit, bool running, bool enter_sends,
+                          bool conversation, bool terminal, bool can_submit, bool running, bool queue_next, bool enter_sends,
                           bool attachments, bool can_attach, bool can_read_transcript,
                           const uint8_t *text, size_t text_len,
                           const OXComposerSuggestion *suggestions, size_t suggestion_count);

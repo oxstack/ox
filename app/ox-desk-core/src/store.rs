@@ -205,6 +205,11 @@ pub struct Store {
     held_yolo_resumes: HashMap<String, bool>,
     worker_ceilings: HashMap<String, crate::modes::Level>,
     selection: u64,
+    pub prompt_queues: std::collections::BTreeMap<String, Vec<crate::mentions::QueuedPrompt>>,
+    editing: Option<String>,
+    preview_context: Option<usize>,
+    show_stash: bool,
+    stashes: HashMap<Option<String>, Vec<compose::Draft>>,
     drafts: HashMap<Option<String>, compose::Draft>,
     changed: Changed,
     profile: Profile,
@@ -331,6 +336,11 @@ impl Store {
             start_models: None,
             automated_launch: false,
             selection: 0,
+            prompt_queues: Default::default(),
+            editing: None,
+            preview_context: None,
+            show_stash: false,
+            stashes: Default::default(),
             drafts: HashMap::new(),
             changed: Changed::default(),
             profile,
@@ -410,6 +420,7 @@ impl Store {
             return false;
         }
         if self.is_opencode() {
+            self.stashes = std::mem::take(&mut previous.stashes);
             self.drafts = std::mem::take(&mut previous.drafts);
             self.selected.clone_from(&previous.selected);
             return false;
@@ -449,6 +460,7 @@ impl Store {
         self.reopen.retain(|id| !self.moving_threads.contains(id));
         self.reopen.sort_unstable();
         self.reopen.dedup();
+        self.stashes = std::mem::take(&mut previous.stashes);
         self.drafts = std::mem::take(&mut previous.drafts);
         self.next_preset = previous.next_preset;
         self.catalog = std::mem::take(&mut previous.catalog);

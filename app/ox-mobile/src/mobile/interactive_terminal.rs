@@ -289,11 +289,37 @@ impl Mobile {
             above_keyboard.as_f32(),
             typing,
         ));
+        let add_key = key.clone();
+        let source = terminal.clone();
         let toggle_key = key.clone();
         let actions = div()
             .flex()
             .flex_wrap()
             .gap_2()
+            .when(!showing_composer, |row| {
+                row.child(
+                    button("terminal-add", "Add to composer")
+                        .min_h(px(arcade::TOUCH_TARGET))
+                        .on_click(cx.listener(move |app, _, w, cx| {
+                            if let Some(excerpt) = source.read(cx).composer_excerpt() {
+                                app.add_context(
+                                    ox_desk_core::mentions::ComposerContext::TerminalExcerpt {
+                                        command: None,
+                                        excerpt,
+                                        exit_code: None,
+                                    },
+                                    cx,
+                                );
+                                app.toggle_inline_composer(&add_key, w, cx);
+                            } else {
+                                app.error = Some(
+                                    "Select output or show the last two shell prompts.".into(),
+                                );
+                                cx.notify();
+                            }
+                        })),
+                )
+            })
             .child(
                 button(
                     "toggle-command-terminal-composer",

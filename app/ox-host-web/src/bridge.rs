@@ -354,6 +354,14 @@ impl Access {
             Action::Mention(_, Some(query)) if query.len() > 512 => {
                 "That mention search is too long. Shorten it and try again.".into()
             }
+            Action::QueuePrompt(_, p)
+                if !p.attachments.is_empty()
+                    && (!valid_uploads(&p.attachments)
+                        || ox_desk_core::mentions::attributed(&p.text, &p.contexts).len()
+                            > 128 * 1024) =>
+            {
+                "Check the follow-up's attachment names, sizes and message length.".into()
+            }
             Action::SendImages(_, text, images) => {
                 if text.len() > 128 * 1024 {
                     "This message is too long to send with attachments. Shorten it and try again."
@@ -553,7 +561,18 @@ impl Access {
                     | Action::Stop(_)
                     | Action::EndSession(_)
                     | Action::ForceEndSession(_)
+                    | Action::EditQueuedPrompt(..)
+                    | Action::ReorderQueuedPrompt(..)
+                    | Action::PromoteQueuedPrompt(..)
+                    | Action::RemoveQueuedPrompt(..)
                     | Action::SendText(..) => approval.is_none(),
+                    Action::QueuePrompt(_, p) => {
+                        approval.is_none()
+                            && (p.attachments.is_empty()
+                                || (ox_desk_core::mentions::attributed(&p.text, &p.contexts).len()
+                                    <= 128 * 1024
+                                    && valid_uploads(&p.attachments)))
+                    }
                     Action::DismissNotice => approval.is_none(),
                     Action::NewDraft
                     | Action::PaletteMore

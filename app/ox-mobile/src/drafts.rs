@@ -36,6 +36,7 @@ use std::{
 /// credential whose identity it records.
 const LEGACY_FILE: &str = "composer-drafts.json";
 const PREFIX: &str = "composer-drafts-";
+const STASH_PREFIX: &str = "prompt-stash-";
 const SENDS_PREFIX: &str = "unconfirmed-sends-";
 const SUFFIX: &str = ".json";
 /// Pairing references are the 16 random bytes the pairing code generates,
@@ -57,10 +58,29 @@ type Saved = (Vec<SavedDraft>, Vec<SavedRestore>, Vec<UnconfirmedSend>);
 pub(crate) struct DraftStorage {
     identity: String,
     path: PathBuf,
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    stash: PathBuf,
     sends: PathBuf,
 }
 
 impl DraftStorage {
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    fn save_stash(
+        &self,
+        scope: &Scope,
+        entries: ox_desk_core::mentions::StashEntries,
+    ) -> io::Result<()> {
+        let mut file = ox_desk_core::mentions::PromptStash::load(&self.stash, &self.identity)?;
+        file.replace(scope, entries);
+        file.save(&self.stash)?;
+        if self.stash.exists()
+            && let Err(error) = protect(&self.stash)
+        {
+            let _ = conversation_drafts::remove(&self.stash);
+            return Err(error);
+        }
+        Ok(())
+    }
     /// Open the drafts of one pairing. The path is app-private storage; the
     /// identity is the per-credential value already recorded in the file's
     /// envelope.
@@ -73,6 +93,8 @@ impl DraftStorage {
         let storage = Self {
             identity: identity.to_owned(),
             path: directory.join(draft_file_name(pairing)?),
+            #[cfg(any(target_os = "ios", target_os = "android"))]
+            stash: directory.join(file_name(STASH_PREFIX, pairing)?),
             sends: directory.join(sends_file_name(pairing)?),
         };
         storage.adopt_legacy(&directory.join(LEGACY_FILE));
@@ -158,6 +180,7 @@ impl DraftStorage {
     }
 
     fn clear_pairing_in(directory: &Path, pairing: &str) -> io::Result<()> {
+        conversation_drafts::remove(&directory.join(file_name(STASH_PREFIX, pairing)?))?;
         let sends = conversation_drafts::remove(&directory.join(sends_file_name(pairing)?));
         conversation_drafts::remove(&directory.join(draft_file_name(pairing)?))?;
         sends
@@ -225,6 +248,8 @@ fn protect(_: &Path) -> io::Result<()> {
 }
 
 enum DraftWriteOp {
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    Stash(Scope, ox_desk_core::mentions::StashEntries),
     ReplaceScope {
         scope: Scope,
         drafts: Vec<(Option<String>, String)>,
@@ -247,6 +272,23 @@ pub(crate) struct DraftWriter {
 }
 
 impl DraftWriter {
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    pub(crate) fn stash(&self, scope: &Scope, store: &ox_desk_core::store::Store) {
+        let entries = store.stash_entries();
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(DraftWriteOp::Stash(scope.clone(), entries));
+        } else {
+            let _ = self.storage.save_stash(scope, entries);
+        }
+    }
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    pub(crate) fn restore_stash(&self, scope: &Scope, store: &mut ox_desk_core::store::Store) {
+        if let Ok(saved) =
+            ox_desk_core::mentions::PromptStash::load(&self.storage.stash, &self.storage.identity)
+        {
+            saved.restore(scope, store);
+        }
+    }
     pub(crate) fn new(storage: DraftStorage) -> Self {
         let (tx, rx) = flume::unbounded::<DraftWriteOp>();
         let worker_storage = storage.clone();
@@ -263,6 +305,10 @@ impl DraftWriter {
                         } => {
                             let _ =
                                 worker_storage.replace_scope(&scope, drafts, restored, unconfirmed);
+                        }
+                        #[cfg(any(target_os = "ios", target_os = "android"))]
+                        DraftWriteOp::Stash(scope, entries) => {
+                            let _ = worker_storage.save_stash(&scope, entries);
                         }
                         DraftWriteOp::Flush(done) => {
                             let _ = done.send(());
@@ -398,6 +444,7 @@ fn file_name(prefix: &str, pairing: &str) -> io::Result<String> {
 fn pairing_from_file_name(name: &str) -> Option<&str> {
     let pairing = name
         .strip_prefix(PREFIX)
+        .or_else(|| name.strip_prefix(STASH_PREFIX))
         .or_else(|| name.strip_prefix(SENDS_PREFIX))?
         .strip_suffix(SUFFIX)?;
     pairing_is_valid(pairing).then_some(pairing)

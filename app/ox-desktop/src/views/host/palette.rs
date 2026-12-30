@@ -468,7 +468,18 @@ impl Host {
                 .map(|(_, action)| *action);
             let toggle = binding == Some(ox_desk_core::keys::Command::Palette);
             let reverse_tab = key.modifiers == Modifiers::shift() && key.key == "tab";
+            let composer_shortcut = match (
+                key.modifiers.platform || key.modifiers.control,
+                key.modifiers.alt,
+                key.modifiers.shift,
+                key.key.as_str(),
+            ) {
+                (true, false, false, "s") => Some("stash"),
+                (true, false, true, "v") => Some("raw"),
+                _ => None,
+            };
             if binding.is_none()
+                && composer_shortcut.is_none()
                 && !reverse_tab
                 && (key.modifiers != Modifiers::default()
                     || !matches!(key.key.as_str(), "enter" | "escape" | "up" | "down" | "tab"))
@@ -497,6 +508,18 @@ impl Host {
                         || escape && pane.read(cx).escape_is_taken(window))
                 {
                     return;
+                }
+                if let Some(shortcut) = composer_shortcut {
+                    if conversation
+                        && !host.drawer_open
+                        && pane.update(cx, |pane, cx| pane.composer_key(shortcut, window, cx))
+                    {
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if binding.is_none() {
+                        return;
+                    }
                 }
                 if toggle {
                     host.toggle_palette(window, cx);

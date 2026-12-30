@@ -521,6 +521,124 @@
         {
           "additionalProperties": false,
           "properties": {
+            "queue_prompt": {
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "type": "string"
+                },
+                {
+                  "$ref": "#/$defs/QueuedPrompt"
+                }
+              ],
+              "type": "array"
+            }
+          },
+          "required": [
+            "queue_prompt"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "edit_queued_prompt": {
+              "maxItems": 3,
+              "minItems": 3,
+              "prefixItems": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "string"
+                }
+              ],
+              "type": "array"
+            }
+          },
+          "required": [
+            "edit_queued_prompt"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "reorder_queued_prompt": {
+              "maxItems": 3,
+              "minItems": 3,
+              "prefixItems": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "string"
+                },
+                {
+                  "format": "uint",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              ],
+              "type": "array"
+            }
+          },
+          "required": [
+            "reorder_queued_prompt"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "promote_queued_prompt": {
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "string"
+                }
+              ],
+              "type": "array"
+            }
+          },
+          "required": [
+            "promote_queued_prompt"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "remove_queued_prompt": {
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "string"
+                }
+              ],
+              "type": "array"
+            }
+          },
+          "required": [
+            "remove_queued_prompt"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
             "send_text": {
               "maxItems": 2,
               "minItems": 2,
@@ -2191,6 +2309,163 @@
         "decline"
       ],
       "type": "object"
+    },
+    "ComposerContext": {
+      "oneOf": [
+        {
+          "properties": {
+            "end_line": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "excerpt": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "diff_range",
+              "type": "string"
+            },
+            "note": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "path": {
+              "type": "string"
+            },
+            "start_line": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "path",
+            "start_line",
+            "end_line",
+            "excerpt"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "end_line": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "excerpt": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "file_range",
+              "type": "string"
+            },
+            "note": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "path": {
+              "type": "string"
+            },
+            "start_line": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "path",
+            "start_line",
+            "end_line",
+            "excerpt"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "command": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "excerpt": {
+              "type": "string"
+            },
+            "exit_code": {
+              "default": null,
+              "format": "int32",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "kind": {
+              "const": "terminal_excerpt",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "excerpt"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "excerpt": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "message_quote",
+              "type": "string"
+            },
+            "role": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "role",
+            "excerpt"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "job_id": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "worker_result",
+              "type": "string"
+            },
+            "label": {
+              "type": "string"
+            },
+            "summary": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "job_id",
+            "label",
+            "summary"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "Cursor": {
       "properties": {
@@ -4004,6 +4279,39 @@
         "question",
         "header"
       ],
+      "type": "object"
+    },
+    "QueuedPrompt": {
+      "properties": {
+        "attachments": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/ImageInput"
+          },
+          "type": "array"
+        },
+        "contexts": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/ComposerContext"
+          },
+          "type": "array"
+        },
+        "created_at": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "id": {
+          "default": "",
+          "type": "string"
+        },
+        "text": {
+          "default": "",
+          "type": "string"
+        }
+      },
       "type": "object"
     },
     "ReportedWindow": {

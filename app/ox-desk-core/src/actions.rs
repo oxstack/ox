@@ -96,6 +96,11 @@ actions! {
     DismissError(String)=>Target::Local,
     TerminalText(Option<String>,String)=>Target::Terminal,
     SendImages(Option<String>,String,Vec<crate::mentions::ImageInput>)=>Target::Runtime(Operation::Submit),
+    QueuePrompt(String,crate::mentions::QueuedPrompt)=>Target::Host,
+    EditQueuedPrompt(String,String,String)=>Target::Host,
+    ReorderQueuedPrompt(String,String,usize)=>Target::Host,
+    PromoteQueuedPrompt(String,String)=>Target::Host,
+    RemoveQueuedPrompt(String,String)=>Target::Host,
     SendText(Option<String>,String)=>Target::Runtime(Operation::Submit),
     Submit(Option<String>)=>Target::Runtime(Operation::Submit),
     Stop(String)=>Target::Runtime(Operation::Stop),
@@ -185,7 +190,12 @@ impl Store {
             Action::PaletteCommand(id, text) => {
                 return self.run_command(id.as_deref(), Some(&text));
             }
-            Action::StartWorker(_)
+            Action::QueuePrompt(..)
+            | Action::EditQueuedPrompt(..)
+            | Action::ReorderQueuedPrompt(..)
+            | Action::PromoteQueuedPrompt(..)
+            | Action::RemoveQueuedPrompt(..)
+            | Action::StartWorker(_)
             | Action::StartHandoff(_)
             | Action::YoloGrant(..)
             | Action::LinkedShellGrant(..) => {

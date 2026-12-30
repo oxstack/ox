@@ -141,7 +141,14 @@ impl Saved {
             Some((self.path.clone(), Some(saved), generation))
         }
     }
+    fn stash(&self, store: &Store) -> ox_desk_core::mentions::PromptStash {
+        let mut stash = ox_desk_core::mentions::PromptStash::default();
+        stash.set_identity(&self.identity);
+        stash.replace(&self.scope, store.stash_entries());
+        stash
+    }
     fn save(&self, store: &Store) -> io::Result<()> {
+        self.stash(store).save(&self.path.with_extension("stash"))?;
         let Some((path, drafts, generation)) = self.snapshot(store) else {
             return Ok(());
         };
@@ -156,6 +163,7 @@ impl Saved {
         }
     }
     fn save_background(&self, store: &Store) {
+        crate::workspace_state::save_stash(self.path.with_extension("stash"), self.stash(store));
         if let Some((path, drafts, generation)) = self.snapshot(store) {
             let on_removed = drafts
                 .is_none()

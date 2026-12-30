@@ -176,6 +176,25 @@ impl State {
         }
     }
 
+    pub(crate) fn context(
+        &self,
+        path: &str,
+        offset: usize,
+        page: &Page,
+    ) -> Option<ox_desk_core::mentions::ComposerContext> {
+        let (rows, excerpt) = if let Some(line) = self.selected_line(page) {
+            (line.rows.clone(), line.text.clone())
+        } else {
+            (0..page.lines.len(), page.plain()?)
+        };
+        Some(ox_desk_core::mentions::ComposerContext::DiffRange {
+            path: path.into(),
+            start_line: offset + rows.start + 1,
+            end_line: offset + rows.end,
+            excerpt,
+            note: Some("Visible patch rows".into()),
+        })
+    }
     pub(crate) fn selected_line(&self, page: &Page) -> Option<&VisibleLine> {
         let LineSelection::Selected(line) = &self.line_selection else {
             return None;
@@ -553,6 +572,10 @@ mod tests {
         state.toggle_line_selection();
         state.select_line(line.clone());
         assert_eq!(state.selected_line(&original), Some(&line));
+        assert_eq!(
+            state.context("src/a.rs", 0, &original).unwrap().excerpt(),
+            "+before"
+        );
         assert!(state.selected_line(&changed).is_none());
         state.record_copy(CopyKind::Line, true);
         assert!(state.copied(CopyKind::Line));

@@ -241,6 +241,290 @@ pub fn turn_input(text: String, images: &[ImageInput]) -> std::io::Result<Vec<Tu
     }
     Ok(input)
 }
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ComposerContext {
+    DiffRange {
+        path: String,
+        start_line: usize,
+        end_line: usize,
+        excerpt: String,
+        #[serde(default)]
+        note: Option<String>,
+    },
+    FileRange {
+        path: String,
+        start_line: usize,
+        end_line: usize,
+        excerpt: String,
+        #[serde(default)]
+        note: Option<String>,
+    },
+    TerminalExcerpt {
+        #[serde(default)]
+        command: Option<String>,
+        excerpt: String,
+        #[serde(default)]
+        exit_code: Option<i32>,
+    },
+    MessageQuote {
+        role: String,
+        excerpt: String,
+    },
+    WorkerResult {
+        job_id: String,
+        label: String,
+        summary: String,
+    },
+}
+
+impl ComposerContext {
+    pub fn label(&self) -> String {
+        match self {
+            Self::DiffRange {
+                path,
+                start_line,
+                end_line,
+                ..
+            } => format!("Diff · {path}:{start_line}-{end_line}"),
+            Self::FileRange {
+                path,
+                start_line,
+                end_line,
+                ..
+            } => format!("File · {path}:{start_line}-{end_line}"),
+            Self::TerminalExcerpt {
+                command, exit_code, ..
+            } => format!(
+                "Terminal{}{}",
+                command
+                    .as_ref()
+                    .map_or(String::new(), |c| format!(" · {c}")),
+                exit_code.map_or(String::new(), |n| format!(" (exit {n})"))
+            ),
+            Self::MessageQuote { role, .. } => format!("Quote · {role}"),
+            Self::WorkerResult { job_id, label, .. } => format!("Worker · {label} ({job_id})"),
+        }
+        .replace(['\n', '\r'], " ")
+    }
+    pub fn excerpt(&self) -> &str {
+        match self {
+            Self::DiffRange { excerpt, .. }
+            | Self::FileRange { excerpt, .. }
+            | Self::TerminalExcerpt { excerpt, .. }
+            | Self::MessageQuote { excerpt, .. } => excerpt,
+            Self::WorkerResult { summary, .. } => summary,
+        }
+    }
+    pub fn note_mut(&mut self) -> Option<&mut Option<String>> {
+        match self {
+            Self::DiffRange { note, .. } | Self::FileRange { note, .. } => Some(note),
+            _ => None,
+        }
+    }
+}
+
+pub fn attributed(text: &str, contexts: &[ComposerContext]) -> String {
+    let mut out = text.to_owned();
+    for context in contexts {
+        let body = context.excerpt();
+        let fence = "`".repeat(
+            3.max(
+                body.split(|c| c != '`')
+                    .map(str::len)
+                    .max()
+                    .unwrap_or_default()
+                    + 1,
+            ),
+        );
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        let language = if matches!(context, ComposerContext::DiffRange { .. }) {
+            "diff"
+        } else {
+            ""
+        };
+        out.push_str(&format!(
+            "### {}\n\n{fence}{language}\n{body}",
+            context.label()
+        ));
+        if !body.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&fence);
+        if let ComposerContext::DiffRange {
+            note: Some(note), ..
+        }
+        | ComposerContext::FileRange {
+            note: Some(note), ..
+        } = context
+        {
+            out.push_str("\n\nNote: ");
+            out.push_str(note);
+        }
+    }
+    out
+}
+
+#[derive(Default, Clone, Debug, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(default)]
+pub struct QueuedPrompt {
+    pub id: String,
+    pub text: String,
+    pub contexts: Vec<ComposerContext>,
+    pub attachments: Vec<ImageInput>,
+    pub created_at: u64,
+}
+impl QueuedPrompt {
+    pub fn preview(&self) -> String {
+        self.text
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .map(|l| l.chars().take(100).collect())
+            .or_else(|| self.contexts.first().map(ComposerContext::label))
+            .or_else(|| self.attachments.first().map(ImageInput::label))
+            .unwrap_or_default()
+    }
+    pub fn send(&self, thread: String) -> crate::actions::Action {
+        let text = attributed(&self.text, &self.contexts);
+        if self.attachments.is_empty() {
+            crate::actions::Action::SendText(Some(thread), text)
+        } else {
+            crate::actions::Action::SendImages(Some(thread), text, self.attachments.clone())
+        }
+    }
+}
+
+pub fn pasted_document(text: &str) -> Option<ImageInput> {
+    use base64::Engine as _;
+    (text.len() >= 32 * 1024).then(|| ImageInput::Document {
+        name: format!("Pasted text ({} KB).txt", text.len().div_ceil(1024)),
+        data: base64::engine::general_purpose::STANDARD
+            .encode(text)
+            .into(),
+    })
+}
+#[test]
+fn context_fences_and_paste_boundaries() {
+    let c: ComposerContext =
+        serde_json::from_value(serde_json::json!({"kind":"terminal_excerpt","excerpt":"```"}))
+            .unwrap();
+    assert_eq!(
+        attributed("check", &[c]),
+        "check\n\n### Terminal\n\n````\n```\n````"
+    );
+    assert!(pasted_document(&"a".repeat(32767)).is_none());
+    assert!(pasted_document(&"é".repeat(16384)).is_some());
+}
+
+/// Kept separately from plain drafts and pending sends so older clients can
+/// still read and update their files without discarding the stash.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub struct PromptStash {
+    identity: String,
+    scopes: Vec<(crate::host_protocol::Scope, StashEntries)>,
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
+}
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub struct StashEntries(Vec<(Option<String>, Vec<Stashed>)>);
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Stashed {
+    text: String,
+    #[serde(default)]
+    contexts: Vec<ComposerContext>,
+    #[serde(default)]
+    attachments: Vec<ImageInput>,
+}
+impl PromptStash {
+    pub fn set_identity(&mut self, identity: &str) {
+        self.identity = identity.to_owned();
+    }
+    pub fn load(path: &Path, identity: &str) -> io::Result<Self> {
+        let file = match File::open(path) {
+            Ok(f) => Some(f),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        if let Some(file) = file {
+            let saved: Self = serde_json::from_reader(io::BufReader::new(file))?;
+            if saved.identity == identity {
+                return Ok(saved);
+            }
+        }
+        Ok(Self {
+            identity: identity.into(),
+            ..Default::default()
+        })
+    }
+    pub fn replace(&mut self, scope: &crate::host_protocol::Scope, entries: StashEntries) {
+        self.scopes.retain(|(s, _)| s != scope);
+        if !entries.0.is_empty() {
+            self.scopes.push((scope.clone(), entries));
+        }
+    }
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        if self.scopes.is_empty() && self.extra.is_empty() {
+            return crate::conversation_drafts::remove(path);
+        }
+        crate::state_file::write_json(path, self)
+    }
+    pub fn restore(self, scope: &crate::host_protocol::Scope, store: &mut crate::store::Store) {
+        if let Some((_, entries)) = self.scopes.into_iter().find(|(s, _)| s == scope) {
+            for (owner, stack) in entries.0 {
+                for saved in stack {
+                    store.restore_stashed(
+                        owner.clone(),
+                        saved.text,
+                        saved.contexts,
+                        saved.attachments,
+                    );
+                }
+            }
+        }
+    }
+}
+impl StashEntries {
+    pub(crate) fn push(
+        &mut self,
+        owner: Option<String>,
+        drafts: impl Iterator<Item = (String, Vec<ComposerContext>, Vec<ImageInput>)>,
+    ) {
+        let stack: Vec<_> = drafts
+            .map(|(text, contexts, attachments)| Stashed {
+                text,
+                contexts,
+                attachments,
+            })
+            .collect();
+        if !stack.is_empty() {
+            self.0.push((owner, stack));
+        }
+    }
+}
+
+#[derive(Clone)]
+pub enum ComposerTool {
+    Stash,
+    ShowStash,
+    Restore(usize),
+    Clear,
+    Preview(usize),
+    Note(usize),
+    Remove(usize),
+    Edit(String),
+    Save(String),
+    Queue(Box<crate::actions::Action>),
+}
+pub struct ToolRow {
+    pub expanded: bool,
+    pub preview: Option<String>,
+    pub actions: Vec<(String, ComposerTool)>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

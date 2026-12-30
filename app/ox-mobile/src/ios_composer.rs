@@ -12,6 +12,7 @@ pub(crate) enum Action {
     Stop,
     Attach(crate::mobile::attachment_picker::Source),
     ReadTranscript,
+    PasteText(String),
     /// The encoded image UIKit read from the clipboard, or why there is none.
     PasteImage(Result<Vec<u8>, &'static str>),
     /// The editor of a terminal's compose line took the keyboard.
@@ -38,6 +39,7 @@ pub(crate) struct Controls {
     pub terminal: bool,
     pub can_submit: bool,
     pub running: bool,
+    pub queue_next: bool,
     pub enter_sends: bool,
     pub attachments: bool,
     pub can_attach: bool,
@@ -96,6 +98,7 @@ unsafe extern "C" {
         terminal: bool,
         can_submit: bool,
         running: bool,
+        queue_next: bool,
         enter_sends: bool,
         attachments: bool,
         can_attach: bool,
@@ -201,6 +204,7 @@ pub(crate) fn show(
                 controls.terminal,
                 controls.can_submit,
                 controls.running,
+                controls.queue_next,
                 controls.enter_sends,
                 controls.attachments,
                 controls.can_attach,
@@ -294,7 +298,7 @@ unsafe extern "C" fn ox_mobile_composer_event(
     len: usize,
 ) {
     let action = match kind {
-        0 | 1 => {
+        0 | 1 | 9 => {
             let text = if len == 0 {
                 String::new()
             } else {
@@ -305,7 +309,9 @@ unsafe extern "C" fn ox_mobile_composer_event(
                 };
                 text.to_owned()
             };
-            if kind == 0 {
+            if kind == 9 {
+                Action::PasteText(text)
+            } else if kind == 0 {
                 Action::Edit(text)
             } else {
                 Action::Submit(text)

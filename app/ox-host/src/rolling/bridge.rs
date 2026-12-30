@@ -929,6 +929,8 @@ fn must_pin(action: &Action) -> bool {
     matches!(
         action,
         Action::SendText(..)
+            | Action::QueuePrompt(..)
+            | Action::PromoteQueuedPrompt(..)
             | Action::SendImages(..)
             | Action::Submit(_)
             | Action::ForkThread(_)
