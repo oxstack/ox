@@ -8641,6 +8641,66 @@ mod tests {
         }
 
         #[test]
+        fn prompt_queue_blocks_immediate_and_after_turn_moves_even_after_preflight() {
+            use ox_desk_core::actions::MoveSession;
+            for after_turn in [false, true] {
+                let root = tempfile::tempdir().unwrap();
+                let state = root.path().canonicalize().unwrap();
+                let (tx, _mailbox) = std::sync::mpsc::sync_channel(32);
+                let (scope, _) = scopes(&state);
+                let mut engine = Engine::open(config(&state), &state, tx).unwrap();
+                let plan = move_plan(&engine, &scope, "lead");
+                let Action::QueuePrompt(_, prompt) = queued("lead") else {
+                    unreachable!()
+                };
+                let sending = (!after_turn).then(|| prompt.id.clone());
+                engine
+                    .ledger
+                    .save_queue(&scope, "lead", &[prompt], sending)
+                    .unwrap();
+                let active = after_turn.then_some("t1");
+                let status = if after_turn { "running" } else { "idle" };
+                let timeline = Timeline {
+                    detail: json!({"active": active, "ready": true}),
+                    ..Default::default()
+                };
+                let (mut source, _) = live_with(
+                    &scope,
+                    vec![view(&scope, "lead", status, "default")],
+                    vec![("lead", timeline)],
+                    vec![],
+                );
+                engine.restore_prompt_queues(&scope, &mut source.store);
+                engine.running.insert(scope.clone(), source);
+                let action = MoveSession {
+                    thread: "lead".into(),
+                    destination: plan.target_host.to_string(),
+                    operation: plan.id.to_string(),
+                    after_turn,
+                };
+                let error = engine
+                    .start_move(1, "move".into(), scope.clone(), action)
+                    .unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("Send or clear queued follow-ups")
+                );
+                // A follow-up can also arrive while the destination checks the move.
+                let result = match active {
+                    Some(turn) => engine.queue_move_for_turn(&plan, turn.into()),
+                    None => engine.prepare_source_move(&plan, false),
+                };
+                assert_eq!(result.unwrap_err().to_string(), error.to_string());
+                assert_eq!(engine.source_move_status(plan.id).unwrap(), None);
+                assert_eq!(
+                    Ledger::open(&state).unwrap().restore_queues(&scope).0["lead"][0].id,
+                    "q"
+                );
+            }
+        }
+
+        #[test]
         fn queued_source_move_reserves_the_next_turn_until_the_exact_result_is_idle() {
             use crate::move_ledger::Status;
             let root = tempfile::tempdir().unwrap();
@@ -8659,6 +8719,12 @@ mod tests {
                 engine.prepare_source_move(&plan, true).unwrap(),
                 Status::Queued
             );
+            let error = engine
+                .act(0, "enqueue", &scope, queued("lead"), None)
+                .unwrap_err();
+            assert!(error.to_string().contains("reserved for the host move"));
+            assert!(engine.ledger.queue(&scope, "lead").is_none());
+            assert!(engine.running[&scope].store.prompt_queues.is_empty());
             let send = || Action::SendText(Some("lead".into()), "existing turn".into());
             assert!(engine.check_source_move_action(&scope, &send()).is_ok());
             assert!(
@@ -13572,15 +13638,16 @@ mod tests {
             use ox_desk_core::codex::activity::{Activity, Change as ActivityChange};
             for auto in [false, true] {
                 let root = tempfile::tempdir().unwrap();
+                let state = root.path().canonicalize().unwrap();
                 let (tx, _rx) = std::sync::mpsc::sync_channel(32);
-                let mut engine = Engine::open(config(root.path()), root.path(), tx).unwrap();
+                let mut engine = Engine::open(config(&state), &state, tx).unwrap();
                 let scope = Scope {
-                    project: root.path().into(),
+                    project: state.clone(),
                     route: Route::CODEX_SUBSCRIPTION,
                 };
                 working_codex(&mut engine, &scope, "t");
                 let _frames = subscriber(&mut engine, 1, &scope);
-                let path = root.path().join(crate::durable::QUEUES);
+                let path = state.join(crate::durable::QUEUES);
                 if auto {
                     engine.act(1, "enqueue", &scope, queued("t"), None).unwrap();
                     std::fs::remove_file(&path).unwrap();
@@ -13631,7 +13698,7 @@ mod tests {
                 let (tx, _rx) = std::sync::mpsc::sync_channel(32);
                 let mut engine = Engine::open(config(root.path()), root.path(), tx).unwrap();
                 let scope = Scope {
-                    project: root.path().into(),
+                    project: root.path().canonicalize().unwrap(),
                     route: Route::CODEX_SUBSCRIPTION,
                 };
                 working_codex(&mut engine, &scope, "t");
@@ -13769,7 +13836,7 @@ mod tests {
                 let root = tempfile::tempdir().unwrap();
                 let (tx, _rx) = std::sync::mpsc::sync_channel(32);
                 let scope = Scope {
-                    project: root.path().into(),
+                    project: root.path().canonicalize().unwrap(),
                     route: Route::CODEX_SUBSCRIPTION,
                 };
                 let mut engine =
@@ -14009,7 +14076,7 @@ esac
             let (tx, _rx) = std::sync::mpsc::sync_channel(32);
             let mut engine = Engine::open(config(root.path()), root.path(), tx).unwrap();
             let scope = Scope {
-                project: root.path().to_owned(),
+                project: root.path().canonicalize().unwrap(),
                 route: Route::CODEX_SUBSCRIPTION,
             };
             working_codex(&mut engine, &scope, "t");
@@ -14056,7 +14123,7 @@ esac
             ] {
                 let root = tempfile::tempdir().unwrap();
                 let scope = Scope {
-                    project: root.path().to_path_buf(),
+                    project: root.path().canonicalize().unwrap(),
                     route: Runtime::OpenCode.route(Some("fixture/model".into())),
                 };
                 let (mut engine, commands, _mailbox) = opencode_route(root.path(), &scope);
@@ -14274,7 +14341,7 @@ esac
                 let (tx, _rx) = std::sync::mpsc::sync_channel(32);
                 let mut engine = Engine::open(config(root.path()), root.path(), tx).unwrap();
                 let scope = Scope {
-                    project: root.path().to_owned(),
+                    project: root.path().canonicalize().unwrap(),
                     route: Route::CODEX_SUBSCRIPTION,
                 };
                 let (peer, _frames) = crate::transport::test_peer();

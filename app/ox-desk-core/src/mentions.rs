@@ -730,7 +730,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("stash");
         let scope = crate::host_protocol::Scope {
-            project: dir.path().into(),
+            project: dir.path().canonicalize().unwrap(),
             route: crate::runtime::Route::CODEX_SUBSCRIPTION,
         };
         for bad in [b"{".to_vec(), vec![0; MAX_FILE_BYTES + 1]] {

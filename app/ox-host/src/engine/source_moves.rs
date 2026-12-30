@@ -70,6 +70,17 @@ enum Effect<'a> {
 }
 
 impl Engine {
+    // Move bundles do not carry follow-ups. Check again after network preflight
+    // before reserving the writer, including sends awaiting a receipt.
+    pub(super) fn check_move_queue(&self, scope: &Scope, thread: &str) -> io::Result<()> {
+        if self.ledger.queue(scope, thread).is_some() {
+            return Err(io::Error::other(
+                "Send or clear queued follow-ups before moving this session.",
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn prepare_source_move(
         &mut self,
         plan: &Plan,
@@ -81,6 +92,7 @@ impl Engine {
             return self.source_moves.ledger.prepare_source(plan);
         }
         if !after_current_turn {
+            self.check_move_queue(scope, thread)?;
             if !self.move_source_quiescent(plan) {
                 return Err(io::Error::other(
                     "Wait for the source session and its workers to finish.",
@@ -118,6 +130,7 @@ impl Engine {
             .get(&plan.source.scope)
             .ok_or_else(|| io::Error::other("Open the source session first."))?;
         let thread = &plan.source.native;
+        self.check_move_queue(&plan.source.scope, thread)?;
         let active = live
             .store
             .transcript(thread)
@@ -449,8 +462,8 @@ impl Engine {
             Action::SelectThread(thread) => (thread.as_str(), Effect::Open),
             Action::OpenCatalogRow(row) => (row.id.as_str(), Effect::Open),
             Action::ConfirmAliasAndResume(row) => (row.id.as_str(), Effect::Next),
-            Action::QueuePrompt(thread, _)
-            | Action::EditQueuedPrompt(thread, ..)
+            Action::QueuePrompt(thread, _) => (thread.as_str(), Effect::Next),
+            Action::EditQueuedPrompt(thread, ..)
             | Action::RemoveQueuedPrompt(thread, ..)
             | Action::ReorderQueuedPrompt(thread, ..)
             | Action::PromoteQueuedPrompt(thread, _)
