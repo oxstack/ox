@@ -23,9 +23,13 @@ impl UpdateView for Host {
     fn reconnect_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.retry_protocol_discovery(cx);
         for (index, pane) in self.panes.iter().enumerate() {
-            if index == self.active || pane.read(cx).store.as_ref().is_some_and(|store| {
-                matches!(store.state(), Connection::Closed(message) if Mismatch::parse(message).is_some())
-            }) {
+            if index == self.active
+                || pane
+                    .read(cx)
+                    .visible_error()
+                    .and_then(Mismatch::parse)
+                    .is_some()
+            {
                 pane.update(cx, |pane, cx| pane.reconnect(window, cx));
             }
         }
