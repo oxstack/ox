@@ -1796,7 +1796,10 @@ fn mixed_generation_git_diff_scopes_tracks_per_owner_capability_and_refuses_unsu
         wire::PR_WATCH_CAPABILITY,
         wire::PROJECT_ACTIONS_CAPABILITY,
         wire::TRANSCRIPT_SEARCH_CAPABILITY,
-        wire::QUOTA_RESUME_CAPABILITY
+        wire::QUOTA_RESUME_CAPABILITY,
+        wire::EXECUTION_PLANNER_CAPABILITY,
+        wire::MEMORY_FRESHNESS_CAPABILITY,
+        wire::PORTABLE_TASK_CAPABILITY
     ]);
     let remote = engine(UnixListener::bind(&socket).unwrap(), secondary_hello);
     let pool = pool(&root, Some(backend(&socket, Slot::Secondary)));
@@ -1835,6 +1838,9 @@ fn mixed_generation_git_diff_scopes_tracks_per_owner_capability_and_refuses_unsu
         wire::PROJECT_ACTIONS_CAPABILITY,
         wire::TRANSCRIPT_SEARCH_CAPABILITY,
         wire::QUOTA_RESUME_CAPABILITY,
+        wire::EXECUTION_PLANNER_CAPABILITY,
+        wire::MEMORY_FRESHNESS_CAPABILITY,
+        wire::PORTABLE_TASK_CAPABILITY,
     ] {
         let caps = public_hello["capabilities"].as_array().unwrap();
         assert_eq!(

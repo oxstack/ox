@@ -127,7 +127,17 @@ fn same_synced_entry(a: &MemoryEntry, b: &MemoryEntry) -> bool {
         && a.kind == b.kind
         && a.sensitivity == b.sensitivity
         && a.created_at_ms == b.created_at_ms
-        && (a.deleted || (a.text == b.text && a.tags == b.tags && a.pin == b.pin))
+        && (a.deleted
+            || (a.text == b.text
+                && a.tags == b.tags
+                && a.pin == b.pin
+                && a.source_run == b.source_run
+                && a.verified_at == b.verified_at
+                && a.verified_host == b.verified_host
+                && a.applies_to_capability == b.applies_to_capability
+                && a.stale_reason == b.stale_reason
+                && a.stale_since == b.stale_since
+                && a.extra == b.extra))
 }
 
 fn apply_sync_bounded(
@@ -544,5 +554,83 @@ mod tests {
             "expected multibyte entries to split into multiple pages"
         );
         assert_eq!(drained.len(), 5);
+    }
+
+    #[test]
+    fn apply_sync_replicates_provenance_fields_and_accepts_legacy_peer_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path_a = dir.path().join("a.json");
+        let path_b = dir.path().join("b.json");
+        let store_a = MemoryStore::open(&path_a);
+        let store_b = MemoryStore::open(&path_b);
+
+        let entry_a = store_a
+            .upsert_with_provenance(
+                NewMemory {
+                    id: None,
+                    scope: Scope::Project("github.com/oxstack/ox".into()),
+                    kind: Kind::Fact,
+                    sensitivity: Sensitivity::Private,
+                    text: "Simulator checks use xcrun simctl.".into(),
+                    tags: vec!["ios".into()],
+                    pin: true,
+                    source_host: "mac-a".into(),
+                },
+                ox_memory::MemoryProvenance {
+                    source_run: Some("turn-9".into()),
+                    verified_at: Some(1_700_000_123),
+                    verified_host: Some("mac-a".into()),
+                    applies_to_capability: Some("ios-simulator".into()),
+                },
+            )
+            .unwrap()
+            .entry()
+            .clone();
+
+        // Simulate an older peer JSON payload without provenance fields.
+        let legacy_peer_entry: MemoryEntry = serde_json::from_value(serde_json::json!({
+            "id": "legacy000001",
+            "scope": {"type": "global"},
+            "kind": "preference",
+            "sensitivity": "public",
+            "text": "Legacy peer preference without provenance fields.",
+            "pin": false,
+            "created_at_ms": 500,
+            "updated_at_ms": 600,
+            "source_host": "older-host",
+            "seq": 1
+        }))
+        .unwrap();
+        store_b.merge_remote(&[legacy_peer_entry]).unwrap();
+
+        let (delta_a, _) = store_a.export_peer_since(0).unwrap();
+        let resp = apply_sync(
+            &path_b,
+            &SyncRequest {
+                source: "mac-a".into(),
+                target: "host-b".into(),
+                request_id: "ddcba183-5073-4e9a-9825-e8730784ce61".into(),
+                since_seq: 0,
+                entries: delta_a,
+            },
+        )
+        .unwrap();
+        assert_eq!(resp.stats.inserted, 1);
+        assert_eq!(resp.entries.len(), 1);
+        assert_eq!(resp.entries[0].id, "legacy000001");
+
+        let synced_on_b = store_b
+            .list(None, None, Sensitivity::LocalOnly)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.id == entry_a.id)
+            .unwrap();
+        assert_eq!(synced_on_b.source_run.as_deref(), Some("turn-9"));
+        assert_eq!(synced_on_b.verified_at, Some(1_700_000_123));
+        assert_eq!(synced_on_b.verified_host.as_deref(), Some("mac-a"));
+        assert_eq!(
+            synced_on_b.applies_to_capability.as_deref(),
+            Some("ios-simulator")
+        );
     }
 }

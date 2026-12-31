@@ -100,6 +100,8 @@ mod literal_text;
 mod live_sessions;
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 mod markdown_cache;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+mod mission_control_model;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod mobile;
 mod move_open;

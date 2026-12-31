@@ -692,6 +692,15 @@ fn unsupported_action_on_slot(views: &Views, slot: Slot, action: &Action) -> Opt
                 "The OX host release that owns this session does not support quota auto-resume yet.",
             )
         }
+        Action::BuildExecutionPlan(_) if !views.supports_execution_planner(slot) => Some(
+            "The OX host release that owns this session does not support the Execution Planner yet.",
+        ),
+        Action::PreflightPortableTask(_) if !views.supports_portable_task(slot) => {
+            Some("The OX host release that owns this session does not support portable tasks yet.")
+        }
+        Action::ManageMemoryLifecycle(..) if !views.supports_memory_freshness(slot) => Some(
+            "The OX host release that owns this session does not support memory freshness yet.",
+        ),
         _ => None,
     }
 }

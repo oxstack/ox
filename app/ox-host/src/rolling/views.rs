@@ -121,6 +121,9 @@ pub(super) struct Views {
     engine_project_actions: [bool; 2],
     engine_transcript_search: [bool; 2],
     engine_quota_resume: [bool; 2],
+    engine_execution_planner: [bool; 2],
+    engine_memory_freshness: [bool; 2],
+    engine_portable_task: [bool; 2],
     owner_caps: [Vec<String>; 2],
     engine_hello_seen: [bool; 2],
     remote_connected: bool,
@@ -150,6 +153,9 @@ impl Views {
             engine_project_actions: [false; 2],
             engine_transcript_search: [false; 2],
             engine_quota_resume: [false; 2],
+            engine_execution_planner: [false; 2],
+            engine_memory_freshness: [false; 2],
+            engine_portable_task: [false; 2],
             owner_caps: Default::default(),
             engine_hello_seen: [false; 2],
             remote_connected: false,
@@ -172,6 +178,12 @@ impl Views {
         self.engine_transcript_search[side] =
             has(ox_desk_core::host_protocol::TRANSCRIPT_SEARCH_CAPABILITY);
         self.engine_quota_resume[side] = has(ox_desk_core::host_protocol::QUOTA_RESUME_CAPABILITY);
+        self.engine_execution_planner[side] =
+            has(ox_desk_core::host_protocol::EXECUTION_PLANNER_CAPABILITY);
+        self.engine_memory_freshness[side] =
+            has(ox_desk_core::host_protocol::MEMORY_FRESHNESS_CAPABILITY);
+        self.engine_portable_task[side] =
+            has(ox_desk_core::host_protocol::PORTABLE_TASK_CAPABILITY);
     }
 
     pub fn hello_seen(&self, slot: Slot) -> bool {
@@ -203,6 +215,18 @@ impl Views {
         self.engine_quota_resume[usize::from(slot == Slot::Secondary)]
     }
 
+    pub fn supports_execution_planner(&self, slot: Slot) -> bool {
+        self.engine_execution_planner[usize::from(slot == Slot::Secondary)]
+    }
+
+    pub fn supports_memory_freshness(&self, slot: Slot) -> bool {
+        self.engine_memory_freshness[usize::from(slot == Slot::Secondary)]
+    }
+
+    pub fn supports_portable_task(&self, slot: Slot) -> bool {
+        self.engine_portable_task[usize::from(slot == Slot::Secondary)]
+    }
+
     fn mixed_git_diff_scopes(&self) -> bool {
         self.engine_hello_seen == [true, true]
             && self.engine_git_diff_scopes[0] != self.engine_git_diff_scopes[1]
@@ -217,8 +241,28 @@ impl Views {
             && self.engine_quota_resume[0] != self.engine_quota_resume[1]
     }
 
+    fn mixed_execution_planner(&self) -> bool {
+        self.engine_hello_seen == [true, true]
+            && self.engine_execution_planner[0] != self.engine_execution_planner[1]
+    }
+
+    fn mixed_memory_freshness(&self) -> bool {
+        self.engine_hello_seen == [true, true]
+            && self.engine_memory_freshness[0] != self.engine_memory_freshness[1]
+    }
+
+    fn mixed_portable_task(&self) -> bool {
+        self.engine_hello_seen == [true, true]
+            && self.engine_portable_task[0] != self.engine_portable_task[1]
+    }
+
     fn any_mixed_session_caps(&self) -> bool {
-        self.mixed_git_diff_scopes() || self.mixed_pr_watch() || self.mixed_quota_resume()
+        self.mixed_git_diff_scopes()
+            || self.mixed_pr_watch()
+            || self.mixed_quota_resume()
+            || self.mixed_execution_planner()
+            || self.mixed_memory_freshness()
+            || self.mixed_portable_task()
     }
 
     fn stamp_session_capabilities(
@@ -249,6 +293,9 @@ impl Views {
                         | OUTBOX_DEDUPE
                         | ox_desk_core::host_protocol::SIDE_CHAT_CAPABILITY
                         | ox_desk_core::host_protocol::REVIEW_GUIDE_CAPABILITY
+                        | ox_desk_core::host_protocol::EXECUTION_PLANNER_CAPABILITY
+                        | ox_desk_core::host_protocol::MEMORY_FRESHNESS_CAPABILITY
+                        | ox_desk_core::host_protocol::PORTABLE_TASK_CAPABILITY
                 ) || self.owner_caps[owner_side].contains(c)
             });
         }
@@ -268,6 +315,18 @@ impl Views {
         if self.mixed_quota_resume() {
             row.detail["quota_resume"] =
                 serde_json::Value::Bool(self.engine_quota_resume[owner_side]);
+        }
+        if self.mixed_execution_planner() {
+            row.detail["execution_planner"] =
+                serde_json::Value::Bool(self.engine_execution_planner[owner_side]);
+        }
+        if self.mixed_memory_freshness() {
+            row.detail["memory_freshness"] =
+                serde_json::Value::Bool(self.engine_memory_freshness[owner_side]);
+        }
+        if self.mixed_portable_task() {
+            row.detail["portable_task"] =
+                serde_json::Value::Bool(self.engine_portable_task[owner_side]);
         }
         row
     }
@@ -440,6 +499,24 @@ impl Views {
                     patch.insert(
                         "quota_resume".into(),
                         serde_json::Value::Bool(self.engine_quota_resume[0]),
+                    );
+                }
+                if self.mixed_execution_planner() {
+                    patch.insert(
+                        "execution_planner".into(),
+                        serde_json::Value::Bool(self.engine_execution_planner[0]),
+                    );
+                }
+                if self.mixed_memory_freshness() {
+                    patch.insert(
+                        "memory_freshness".into(),
+                        serde_json::Value::Bool(self.engine_memory_freshness[0]),
+                    );
+                }
+                if self.mixed_portable_task() {
+                    patch.insert(
+                        "portable_task".into(),
+                        serde_json::Value::Bool(self.engine_portable_task[0]),
                     );
                 }
                 out.push(Server::Delta {
@@ -766,6 +843,18 @@ impl Views {
                     s.detail["quota_resume"] =
                         serde_json::Value::Bool(self.engine_quota_resume[draft_side]);
                 }
+                if self.mixed_execution_planner() {
+                    s.detail["execution_planner"] =
+                        serde_json::Value::Bool(self.engine_execution_planner[draft_side]);
+                }
+                if self.mixed_memory_freshness() {
+                    s.detail["memory_freshness"] =
+                        serde_json::Value::Bool(self.engine_memory_freshness[draft_side]);
+                }
+                if self.mixed_portable_task() {
+                    s.detail["portable_task"] =
+                        serde_json::Value::Bool(self.engine_portable_task[draft_side]);
+                }
             }
         }
         Ok(Server::Snapshot {
@@ -886,6 +975,21 @@ impl Views {
                                 if self.mixed_quota_resume() {
                                     detail["quota_resume"] = serde_json::Value::Bool(
                                         self.engine_quota_resume[draft_side],
+                                    );
+                                }
+                                if self.mixed_execution_planner() {
+                                    detail["execution_planner"] = serde_json::Value::Bool(
+                                        self.engine_execution_planner[draft_side],
+                                    );
+                                }
+                                if self.mixed_memory_freshness() {
+                                    detail["memory_freshness"] = serde_json::Value::Bool(
+                                        self.engine_memory_freshness[draft_side],
+                                    );
+                                }
+                                if self.mixed_portable_task() {
+                                    detail["portable_task"] = serde_json::Value::Bool(
+                                        self.engine_portable_task[draft_side],
                                     );
                                 }
                             }
@@ -1080,6 +1184,18 @@ impl Views {
                     (
                         self.engine_quota_resume,
                         ox_desk_core::host_protocol::QUOTA_RESUME_CAPABILITY,
+                    ),
+                    (
+                        self.engine_execution_planner,
+                        ox_desk_core::host_protocol::EXECUTION_PLANNER_CAPABILITY,
+                    ),
+                    (
+                        self.engine_memory_freshness,
+                        ox_desk_core::host_protocol::MEMORY_FRESHNESS_CAPABILITY,
+                    ),
+                    (
+                        self.engine_portable_task,
+                        ox_desk_core::host_protocol::PORTABLE_TASK_CAPABILITY,
                     ),
                 ] {
                     if flags.iter().any(|&b| b) && !capabilities.iter().any(|c| c == cap) {

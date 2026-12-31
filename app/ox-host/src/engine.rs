@@ -556,7 +556,10 @@ fn action_thread(action: &Action) -> Option<&str> {
         Action::OpenCatalogRow(row) | Action::ConfirmAliasAndResume(row) => Some(row.id.as_str()),
         Action::StartHandoff(start) => Some(start.source.as_str()),
         Action::MoveSession(start) => Some(start.thread.as_str()),
-        Action::DraftEdit(id, _)
+        Action::PreflightPortableTask(req) => Some(req.thread.as_str()),
+        Action::BuildExecutionPlan(req) => req.thread.as_deref(),
+        Action::ManageMemoryLifecycle(id, _)
+        | Action::DraftEdit(id, _)
         | Action::Mention(id, _)
         | Action::ExecuteCommand(id)
         | Action::NativeCommand(id, _)
@@ -673,6 +676,8 @@ mod move_send;
 mod notices;
 mod opencode;
 mod oxa;
+mod planner;
+mod portable_task;
 pub(crate) mod pr_watch;
 pub(crate) mod quota_resume;
 pub(crate) mod review_guide;
@@ -1439,6 +1444,9 @@ impl Engine {
                     wire::PROJECT_ACTIONS_CAPABILITY,
                     wire::TRANSCRIPT_SEARCH_CAPABILITY,
                     wire::QUOTA_RESUME_CAPABILITY,
+                    wire::EXECUTION_PLANNER_CAPABILITY,
+                    wire::MEMORY_FRESHNESS_CAPABILITY,
+                    wire::PORTABLE_TASK_CAPABILITY,
                     wire::NEW_THREAD_ROUTE,
                     wire::LIVE_ACTIVITY_STATUS,
                     "host_status",
@@ -2011,6 +2019,15 @@ impl Engine {
                         }
                         self.refresh_session_quota_mark(&scope, &thread)?;
                         return self.reply(id, Server::Ack { id: key });
+                    }
+                    Action::BuildExecutionPlan(request) if approval.is_none() => {
+                        return self.handle_build_execution_plan(id, key, scope, request);
+                    }
+                    Action::PreflightPortableTask(request) if approval.is_none() => {
+                        return self.handle_preflight_portable_task(id, key, scope, *request);
+                    }
+                    Action::ManageMemoryLifecycle(_, op) if approval.is_none() => {
+                        return self.handle_memory_lifecycle(id, key, scope, op);
                     }
                     Action::CompactThread(thread) if approval.is_none() => {
                         if self.draining.is_some() || self.update_reserved() {

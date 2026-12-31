@@ -124,7 +124,10 @@ mod link_recovery;
 mod linked_worker;
 mod literal_view;
 mod memory_view;
+mod mission_control;
 mod older_history;
+mod planner_sheet;
+mod portable_task_sheet;
 mod projects_view;
 mod protocol_update;
 mod route_selector;
@@ -856,6 +859,8 @@ pub(crate) struct Mobile {
     /// The last turn and the one-shot finale for the open conversation.
     finale: scene::FinaleState,
     conversation_tools_open: bool,
+    planner_sheet: Option<planner_sheet::MobilePlannerSheet>,
+    portable_task_sheet: Option<portable_task_sheet::MobilePortableTaskSheet>,
     conversation_worker_count: Cell<Option<(u64, WorkerCounts)>>,
     worker_history: bool,
     /// How far into its changes the person has paged, for one approval.
@@ -1422,6 +1427,8 @@ impl Mobile {
             last_finale_haptic_seed: 0,
             finale: scene::FinaleState::default(),
             conversation_tools_open: false,
+            planner_sheet: None,
+            portable_task_sheet: None,
             conversation_worker_count: Cell::new(None),
             worker_history: false,
             ask_page: None,
@@ -2121,7 +2128,8 @@ impl Mobile {
         if let Some(active) = &self.remote_activity {
             active.show(command);
         } else {
-            crate::live_activity::issue(command);
+            let fleet = self.live_activity_fleet_summary();
+            crate::live_activity::issue_with_fleet(command, Some(fleet));
         }
     }
 
@@ -2836,6 +2844,8 @@ impl Mobile {
         if screen != Screen::Conversation {
             self.hide_inline_terminal(window, cx);
             self.composer_over_inline_terminal = None;
+            self.planner_sheet = None;
+            self.portable_task_sheet = None;
         }
         let from = self.screen;
         if screen != Screen::Projects {
@@ -9205,6 +9215,8 @@ impl Mobile {
         let layers = back::Layers {
             review_sheet: self.showing_review_sheet(),
             cabinet: self.cabinet.is_some(),
+            planner_sheet: conversation && self.planner_sheet.is_some(),
+            portable_task_sheet: conversation && self.portable_task_sheet.is_some(),
             session_actions: conversation && self.session_actions.thread().is_some(),
             access_picker: conversation && self.access_picker.belongs_to(self.owner()),
             file_preview: conversation && self.file_preview.is_open(),
@@ -9261,6 +9273,8 @@ impl Mobile {
             Step::ReviewSheet => self.close_review_sheet(cx),
             // The same as the cabinet's Close: an unfinished run is kept.
             Step::Cabinet => self.leave_pocket_cabinet(cx),
+            Step::PlannerSheet => self.close_mobile_planner(cx),
+            Step::PortableTaskSheet => self.dismiss_mobile_portable_task_layer(window, cx),
             Step::SessionActions => self.session_actions.close(),
             Step::AccessPicker => self.access_picker.close(),
             Step::FilePreview => self.close_file_preview(cx),
@@ -12428,6 +12442,18 @@ impl Mobile {
             .children(android_alert_controls)
             .children(notification_controls)
             .child(all_hosts_row)
+            .child(Self::settings_switch(
+                "settings-mission-control",
+                "Mission Control on Home",
+                "Show decision-first Needs you, Ready for review, and Working cards on Home.",
+                self.mission_control_enabled(),
+                false,
+                palette,
+                cx.listener(|app, enabled: &bool, _, cx| {
+                    arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                    app.set_mission_control_enabled(*enabled, cx);
+                }),
+            ))
             .child(text_size_row)
             .child(appearance_row)
             .child(motion_card)
@@ -14625,6 +14651,9 @@ impl Mobile {
                     .when_some(self.access_picker_button(cx), |row, permissions| {
                         row.child(permissions)
                     })
+                    .when_some(self.mobile_planner_button(cx), |row, planner| {
+                        row.child(planner)
+                    })
                     .when_some(tools_button, |row, tools| row.child(tools))
                     .when(inline_workers, |row| {
                         row.child(self.workers_button(workers, cx).ghost().px_2())
@@ -14691,6 +14720,14 @@ impl Mobile {
                         arcade::haptics::trigger(arcade::haptics::Haptic::Light);
                         app.conversation_tools_open = false;
                         app.open_find_transcript(window, cx);
+                    }),
+                ));
+            }
+            if self.can_open_execution_planner() {
+                drawer = drawer.child(button("tools-plan-run", "Plan run…").w_full().on_click(
+                    cx.listener(|app, _, window, cx| {
+                        arcade::haptics::trigger(arcade::haptics::Haptic::Light);
+                        app.open_mobile_planner(window, cx);
                     }),
                 ));
             }
@@ -14761,6 +14798,18 @@ impl Mobile {
                                         app.open_handoff(window, cx)
                                     }),
                                 ))
+                                .when(self.can_open_portable_task(), |drawer| {
+                                    drawer.child(
+                                        button("continue-elsewhere", "Continue elsewhere…")
+                                            .w_full()
+                                            .on_click(cx.listener(|app, _, window, cx| {
+                                                arcade::haptics::trigger(
+                                                    arcade::haptics::Haptic::Light,
+                                                );
+                                                app.open_mobile_portable_task(None, window, cx);
+                                            })),
+                                    )
+                                })
                         })
                 })
                 .when_some(memory_activity, |drawer, labels| {
@@ -14791,6 +14840,12 @@ impl Mobile {
             })
             .when_some(self.find_match_bar(cx), |view, bar| view.child(bar))
             .when_some(tools_drawer, |view, drawer| view.child(drawer))
+            .when_some(self.mobile_planner_sheet_card(cx), |view, sheet| {
+                view.child(sheet)
+            })
+            .when_some(self.mobile_portable_task_sheet_card(cx), |view, sheet| {
+                view.child(sheet)
+            })
             .children(
                 owner
                     .zip(session_messages)
@@ -15456,6 +15511,8 @@ impl Mobile {
         if self.conversation_tools_open {
             self.session_actions.close();
             self.access_picker.close();
+            self.planner_sheet = None;
+            self.portable_task_sheet = None;
             self.file_preview.close();
             self.file_preview_task = None;
         }

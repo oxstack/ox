@@ -2151,10 +2151,13 @@ impl Mobile {
     /// Home on a host that stores projects.
     pub(super) fn home_screen(&mut self, window: &Window, cx: &Context<Self>) -> gpui::AnyElement {
         let all = self.all_hosts_selected();
-        let list = if all {
-            self.all_hosts_list(cx)
+        let list = if self.mission_control_enabled() && self.catalog.query.trim().is_empty() {
+            self.sync_recent_activity();
+            self.mission_control_screen(&cx.entity(), window, cx)
+        } else if all {
+            self.all_hosts_list(cx).into_any_element()
         } else {
-            self.current_host_list(cx)
+            self.current_host_list(cx).into_any_element()
         };
         column()
             .min_h_0()
@@ -2307,10 +2310,12 @@ impl Mobile {
                 header.pb_2().into_any_element()
             } else if self.directory.support.projects {
                 header
+                    .child(self.home_mission_bar(entity, window, cx))
                     .child(self.home_header(entity, window, cx))
                     .into_any_element()
             } else {
                 header
+                    .child(self.home_mission_bar(entity, window, cx))
                     .child(self.folder_list_header(entity, window, cx))
                     .into_any_element()
             };

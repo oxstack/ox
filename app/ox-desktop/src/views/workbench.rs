@@ -25,6 +25,8 @@ mod browser_preview;
 pub(crate) mod drafts;
 pub(super) mod empty;
 mod file_preview;
+mod planner;
+mod portable_task;
 mod review;
 pub(super) mod thread_menu;
 mod usage;
@@ -412,6 +414,8 @@ pub struct Workbench {
     /// target opens only while that session is still the one on screen.
     pub(super) handoff_source: Option<String>,
     pub(super) launch: Option<super::worker_sheet::Launch>,
+    planner_sheet: Option<planner::PlannerSheet>,
+    portable_sheet: Option<portable_task::PortableTaskSheet>,
     pub(super) move_picker: Option<super::session_move::Picker>,
     pub(super) launch_picker: Option<(
         super::worker_sheet::LaunchKind,
@@ -725,6 +729,8 @@ impl Workbench {
             launch_request: None,
             handoff_source: None,
             launch: None,
+            planner_sheet: None,
+            portable_sheet: None,
             move_picker: None,
             launch_picker: None,
             front,
@@ -1962,6 +1968,8 @@ impl Workbench {
         self.editor_order.clear();
         self.file_size_cache.clear();
         self.file_preview = None;
+        self.planner_sheet = None;
+        self.portable_sheet = None;
         self.answer_fields.clear();
         self.runner = None;
         self.fire = None;
@@ -2205,6 +2213,9 @@ impl Workbench {
         let start_worker = (!move_pending)
             .then(|| self.start_worker_button(p, cx))
             .flatten();
+        let continue_elsewhere_btn = (!move_pending && !source_reserved)
+            .then(|| self.continue_elsewhere_button(p, cx))
+            .flatten();
         let review_toggle = self.review_toggle(cx);
         let preview_toggle = self.browser_preview_toggle(cx);
         let phone_thread = self
@@ -2275,6 +2286,12 @@ impl Workbench {
         let preview = self.browser_preview_panel(narrow_preview, cx);
         let launch = (!source_reserved)
             .then(|| self.launch_sheet(window.viewport_size().height * 0.6, cx))
+            .flatten();
+        let planner_overlay = (!source_reserved)
+            .then(|| self.execution_planner_sheet(window.viewport_size().height * 0.62, cx))
+            .flatten();
+        let portable_overlay = (!source_reserved)
+            .then(|| self.portable_task_sheet(window.viewport_size().height * 0.65, cx))
             .flatten();
         let file_preview = self.file_preview_sheet(window.viewport_size().height * 0.6, cx);
         let usage = self.usage_bar(cx);
@@ -2763,6 +2780,7 @@ impl Workbench {
                                     .gap(px(SPACE_S))
                                     .child(breadcrumb)
                                     .children(self.side_toggle(cx))
+                                    .children(continue_elsewhere_btn)
                                     .children(project_actions_button)
                                     .children(terminal)
                                     .children(disclosure),
@@ -3268,6 +3286,8 @@ impl Workbench {
                                 false,
                             ))
                         })
+                        .children(planner_overlay)
+                        .children(portable_overlay)
                         .children(launch)
                         .children(file_preview)
                         .children(move_panel)

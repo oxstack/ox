@@ -1,9 +1,11 @@
 use crate::{
-    Kind, MemoryEntry, MemoryError, NewMemory, RecallHit, RecallQuery, Scope, Sensitivity,
-    format_tier1_brief, generate_id, normalize_tags, normalize_text, now_ms, rank_memories,
+    Kind, MAX_PROVENANCE_CHARS, MemoryEntry, MemoryError, MemoryProvenance, NewMemory, RecallHit,
+    RecallQuery, Scope, Sensitivity, format_tier1_brief, generate_id, normalize_capability,
+    normalize_provenance_field, normalize_tags, normalize_text, now_ms, now_secs, rank_memories,
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
     io::Write,
     os::fd::AsRawFd,
@@ -21,6 +23,8 @@ struct StoreFile {
     next_seq: u64,
     #[serde(default)]
     entries: Vec<MemoryEntry>,
+    #[serde(default, flatten, skip_serializing_if = "BTreeMap::is_empty")]
+    extra: BTreeMap<String, serde_json::Value>,
 }
 
 impl Default for StoreFile {
@@ -29,6 +33,7 @@ impl Default for StoreFile {
             version: SCHEMA_VERSION,
             next_seq: 0,
             entries: Vec::new(),
+            extra: BTreeMap::new(),
         }
     }
 }
@@ -77,11 +82,19 @@ impl UpsertOutcome {
 }
 
 /// Result of an exact, revision-checked text edit.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum EditOutcome {
     Saved(MemoryEntry),
     Stale,
     Unavailable,
+}
+
+/// Result of reverifying a memory entry against the active host's capabilities.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ReverifyOutcome {
+    Verified(MemoryEntry),
+    StillStale { entry: MemoryEntry, reason: String },
 }
 
 /// Summary of a remote LWW sync merge.
@@ -114,8 +127,18 @@ impl MemoryStore {
 
     /// Create, update (by `id`), or deduplicate a memory entry.
     pub fn upsert(&self, input: NewMemory) -> Result<UpsertOutcome, MemoryError> {
+        self.upsert_with_provenance(input, MemoryProvenance::default())
+    }
+
+    /// Create, update (by `id`), or deduplicate a memory entry with optional provenance metadata.
+    pub fn upsert_with_provenance(
+        &self,
+        input: NewMemory,
+        provenance: MemoryProvenance,
+    ) -> Result<UpsertOutcome, MemoryError> {
         let text = normalize_text(&input.text)?;
         let tags = normalize_tags(&input.tags);
+        let provenance = provenance.normalized();
 
         let _lock = self.lock_exclusive()?;
         let mut file = self.read_unlocked()?;
@@ -149,12 +172,20 @@ impl MemoryStore {
                 && input.sensitivity == Sensitivity::LocalOnly
             {
                 let created_at_ms = file.entries[idx].created_at_ms;
+                let prev_source_run = provenance
+                    .source_run
+                    .or_else(|| file.entries[idx].source_run.clone());
+                let prev_verified_at = provenance.verified_at.or(file.entries[idx].verified_at);
+                let prev_verified_host = provenance
+                    .verified_host
+                    .or_else(|| file.entries[idx].verified_host.clone());
+                let prev_capability = provenance
+                    .applies_to_capability
+                    .or_else(|| file.entries[idx].applies_to_capability.clone());
+                let prev_extra = file.entries[idx].extra.clone();
                 let tomb_seq = file.alloc_seq();
                 let old = &mut file.entries[idx];
-                old.deleted = true;
-                old.pin = false;
-                old.text.clear();
-                old.tags.clear();
+                old.scrub_for_tombstone();
                 old.updated_at_ms = now.max(old.updated_at_ms.saturating_add(1));
                 old.source_host = input.source_host.clone();
                 old.seq = tomb_seq;
@@ -177,6 +208,13 @@ impl MemoryStore {
                     source_host: input.source_host,
                     seq: new_seq,
                     deleted: false,
+                    source_run: prev_source_run,
+                    verified_at: prev_verified_at,
+                    verified_host: prev_verified_host,
+                    applies_to_capability: prev_capability,
+                    stale_reason: None,
+                    stale_since: None,
+                    extra: prev_extra,
                 };
                 file.entries.push(promoted.clone());
                 self.write_unlocked(&file)?;
@@ -190,6 +228,20 @@ impl MemoryStore {
             entry.text = text;
             entry.tags = tags;
             entry.pin = input.pin;
+            if let Some(run) = provenance.source_run {
+                entry.source_run = Some(run);
+            }
+            if let Some(at) = provenance.verified_at {
+                entry.verified_at = Some(at);
+            }
+            if let Some(host) = provenance.verified_host {
+                entry.verified_host = Some(host);
+            }
+            if provenance.applies_to_capability.is_some() {
+                entry.applies_to_capability = provenance.applies_to_capability;
+            }
+            entry.stale_reason = None;
+            entry.stale_since = None;
             entry.updated_at_ms = now.max(entry.updated_at_ms.saturating_add(1));
             entry.source_host = input.source_host;
             entry.seq = seq;
@@ -219,6 +271,32 @@ impl MemoryStore {
                     file.entries[idx].tags.push(tag);
                     changed = true;
                 }
+            }
+            if let Some(run) = provenance.source_run
+                && file.entries[idx].source_run.as_deref() != Some(run.as_str())
+            {
+                file.entries[idx].source_run = Some(run);
+                changed = true;
+            }
+            if let Some(at) = provenance.verified_at
+                && file.entries[idx].verified_at != Some(at)
+            {
+                file.entries[idx].verified_at = Some(at);
+                file.entries[idx].stale_reason = None;
+                file.entries[idx].stale_since = None;
+                changed = true;
+            }
+            if let Some(host) = provenance.verified_host
+                && file.entries[idx].verified_host.as_deref() != Some(host.as_str())
+            {
+                file.entries[idx].verified_host = Some(host);
+                changed = true;
+            }
+            if let Some(cap) = provenance.applies_to_capability
+                && file.entries[idx].applies_to_capability.as_deref() != Some(cap.as_str())
+            {
+                file.entries[idx].applies_to_capability = Some(cap);
+                changed = true;
             }
             if changed {
                 let seq = file.alloc_seq();
@@ -251,6 +329,13 @@ impl MemoryStore {
             source_host: input.source_host,
             seq,
             deleted: false,
+            source_run: provenance.source_run,
+            verified_at: provenance.verified_at,
+            verified_host: provenance.verified_host,
+            applies_to_capability: provenance.applies_to_capability,
+            stale_reason: None,
+            stale_since: None,
+            extra: BTreeMap::new(),
         };
         file.entries.push(entry.clone());
         self.write_unlocked(&file)?;
@@ -259,7 +344,7 @@ impl MemoryStore {
 
     /// Tombstone-delete a memory entry by id.
     ///
-    /// Clears `text` and `tags` so tombstones remain payload-free during peer sync.
+    /// Clears `text`, `tags`, and provenance so tombstones remain payload-free during peer sync.
     pub fn forget(&self, id: &str, source_host: &str) -> Result<MemoryEntry, MemoryError> {
         let id = id.trim();
         let _lock = self.lock_exclusive()?;
@@ -273,10 +358,7 @@ impl MemoryStore {
             .ok_or_else(|| {
                 MemoryError::NotFound(format!("No active memory found with id '{id}'."))
             })?;
-        entry.deleted = true;
-        entry.pin = false;
-        entry.text.clear();
-        entry.tags.clear();
+        entry.scrub_for_tombstone();
         entry.updated_at_ms = now.max(entry.updated_at_ms.saturating_add(1));
         entry.source_host = source_host.to_string();
         entry.seq = seq;
@@ -393,12 +475,178 @@ impl MemoryStore {
             .ok_or_else(|| {
                 MemoryError::NotFound(format!("No active memory found with id '{id}'."))
             })?;
-        entry.deleted = true;
-        entry.pin = false;
-        entry.text.clear();
-        entry.tags.clear();
+        entry.scrub_for_tombstone();
         entry.updated_at_ms = now.max(entry.updated_at_ms.saturating_add(1));
         entry.source_host = host.to_string();
+        entry.seq = seq;
+        let saved = entry.clone();
+        self.write_unlocked(&file)?;
+        Ok(saved)
+    }
+
+    /// Flag an active memory entry stale (e.g. when a verified command fails or a host loses a capability).
+    pub fn mark_stale(
+        &self,
+        id: &str,
+        reason: &str,
+        stale_at_secs: i64,
+        source_host: &str,
+    ) -> Result<MemoryEntry, MemoryError> {
+        let id = id.trim();
+        let reason = normalize_provenance_field(reason, MAX_PROVENANCE_CHARS).ok_or_else(|| {
+            MemoryError::InvalidInput("Provide a non-empty stale reason.".to_string())
+        })?;
+        let _lock = self.lock_exclusive()?;
+        let mut file = self.read_unlocked()?;
+        let now = now_ms();
+        let seq = file.alloc_seq();
+        let entry = file
+            .entries
+            .iter_mut()
+            .find(|e| e.id == id && !e.deleted)
+            .ok_or_else(|| {
+                MemoryError::NotFound(format!("No active memory found with id '{id}'."))
+            })?;
+        entry.stale_reason = Some(reason);
+        entry.stale_since = Some(entry.stale_since.unwrap_or(stale_at_secs.max(1)));
+        entry.updated_at_ms = now.max(entry.updated_at_ms.saturating_add(1));
+        entry.source_host = source_host.to_string();
+        entry.seq = seq;
+        let saved = entry.clone();
+        self.write_unlocked(&file)?;
+        Ok(saved)
+    }
+
+    /// Re-check capability requirements and refresh `verified_at` / `verified_host`, or persist
+    /// the missing-capability stale reason when the required capability is still absent.
+    pub fn reverify(
+        &self,
+        id: &str,
+        host: &str,
+        available_capabilities: Option<&BTreeSet<String>>,
+        verified_at_secs: i64,
+    ) -> Result<ReverifyOutcome, MemoryError> {
+        self.reverify_matching(id, host, available_capabilities, verified_at_secs, |e| {
+            !e.deleted
+        })
+    }
+
+    /// Project-scoped `reverify`.
+    pub fn reverify_for_project(
+        &self,
+        project: &str,
+        id: &str,
+        host: &str,
+        available_capabilities: Option<&BTreeSet<String>>,
+        verified_at_secs: i64,
+    ) -> Result<ReverifyOutcome, MemoryError> {
+        self.reverify_matching(id, host, available_capabilities, verified_at_secs, |e| {
+            !e.deleted && e.scope.applies_to(Some(project), Some(host))
+        })
+    }
+
+    fn reverify_matching(
+        &self,
+        id: &str,
+        host: &str,
+        available_capabilities: Option<&BTreeSet<String>>,
+        verified_at_secs: i64,
+        eligible: impl Fn(&MemoryEntry) -> bool,
+    ) -> Result<ReverifyOutcome, MemoryError> {
+        let id = id.trim();
+        let _lock = self.lock_exclusive()?;
+        let mut file = self.read_unlocked()?;
+        let now = now_ms();
+        let at = if verified_at_secs > 0 {
+            verified_at_secs
+        } else {
+            now_secs()
+        };
+        let idx = file
+            .entries
+            .iter()
+            .position(|e| e.id == id && eligible(e))
+            .ok_or_else(|| {
+                MemoryError::NotFound(format!("No active memory found with id '{id}'."))
+            })?;
+        if let Some(cap) = file.entries[idx]
+            .applies_to_capability
+            .as_deref()
+            .and_then(normalize_capability)
+            && let Some(caps) = available_capabilities
+            && !crate::capability_satisfied(&cap, caps)
+        {
+            let reason = format!("Capability '{cap}' is still unavailable on {host}.");
+            let seq = file.alloc_seq();
+            let entry = &mut file.entries[idx];
+            entry.stale_reason = Some(reason.clone());
+            entry.stale_since = Some(entry.stale_since.unwrap_or(at));
+            entry.updated_at_ms = now.max(entry.updated_at_ms.saturating_add(1));
+            entry.source_host = host.to_owned();
+            entry.seq = seq;
+            let saved = entry.clone();
+            self.write_unlocked(&file)?;
+            return Ok(ReverifyOutcome::StillStale {
+                entry: saved,
+                reason,
+            });
+        }
+        let seq = file.alloc_seq();
+        let entry = &mut file.entries[idx];
+        entry.verified_at = Some(at);
+        entry.verified_host = normalize_provenance_field(host, MAX_PROVENANCE_CHARS);
+        entry.stale_reason = None;
+        entry.stale_since = None;
+        entry.updated_at_ms = now.max(entry.updated_at_ms.saturating_add(1));
+        entry.source_host = host.to_owned();
+        entry.seq = seq;
+        let saved = entry.clone();
+        self.write_unlocked(&file)?;
+        Ok(ReverifyOutcome::Verified(saved))
+    }
+
+    /// Acknowledge and keep an entry ("Keep" lifecycle action), clearing any persisted stale marker.
+    pub fn keep_fresh(&self, id: &str, host: &str) -> Result<MemoryEntry, MemoryError> {
+        self.keep_fresh_matching(id, host, |e| !e.deleted)
+    }
+
+    /// Project-scoped `keep_fresh`.
+    pub fn keep_fresh_for_project(
+        &self,
+        project: &str,
+        id: &str,
+        host: &str,
+    ) -> Result<MemoryEntry, MemoryError> {
+        self.keep_fresh_matching(id, host, |e| {
+            !e.deleted && e.scope.applies_to(Some(project), Some(host))
+        })
+    }
+
+    fn keep_fresh_matching(
+        &self,
+        id: &str,
+        host: &str,
+        eligible: impl Fn(&MemoryEntry) -> bool,
+    ) -> Result<MemoryEntry, MemoryError> {
+        let id = id.trim();
+        let _lock = self.lock_exclusive()?;
+        let mut file = self.read_unlocked()?;
+        let now = now_ms();
+        let seq = file.alloc_seq();
+        let entry = file
+            .entries
+            .iter_mut()
+            .find(|e| e.id == id && eligible(e))
+            .ok_or_else(|| {
+                MemoryError::NotFound(format!("No active memory found with id '{id}'."))
+            })?;
+        entry.stale_reason = None;
+        entry.stale_since = None;
+        if entry.verified_at.is_some() {
+            entry.verified_at = Some(now_secs());
+        }
+        entry.updated_at_ms = now.max(entry.updated_at_ms.saturating_add(1));
+        entry.source_host = host.to_owned();
         entry.seq = seq;
         let saved = entry.clone();
         self.write_unlocked(&file)?;
@@ -427,10 +675,17 @@ impl MemoryStore {
             return Ok(EditOutcome::Stale);
         }
         let seq = file.alloc_seq();
+        let now = now_ms();
         let entry = &mut file.entries[index];
         entry.text = text;
+        entry.stale_reason = None;
+        entry.stale_since = None;
+        if entry.verified_at.is_some() {
+            entry.verified_at = Some((now / 1000) as i64);
+            entry.verified_host = normalize_provenance_field(source_host, MAX_PROVENANCE_CHARS);
+        }
         entry.seq = seq;
-        entry.updated_at_ms = now_ms().max(entry.updated_at_ms.saturating_add(1));
+        entry.updated_at_ms = now.max(entry.updated_at_ms.saturating_add(1));
         entry.source_host = source_host.to_owned();
         let saved = entry.clone();
         self.write_unlocked(&file)?;
@@ -593,9 +848,28 @@ impl MemoryStore {
             }
             let mut sanitized = remote.clone();
             if sanitized.deleted {
-                sanitized.text.clear();
-                sanitized.tags.clear();
-                sanitized.pin = false;
+                sanitized.scrub_for_tombstone();
+            } else {
+                sanitized.source_run = sanitized
+                    .source_run
+                    .as_deref()
+                    .and_then(|s| normalize_provenance_field(s, MAX_PROVENANCE_CHARS));
+                sanitized.verified_at = sanitized.verified_at.filter(|ts| *ts > 0);
+                sanitized.verified_host = sanitized
+                    .verified_host
+                    .as_deref()
+                    .and_then(|s| normalize_provenance_field(s, MAX_PROVENANCE_CHARS));
+                sanitized.applies_to_capability = sanitized
+                    .applies_to_capability
+                    .as_deref()
+                    .and_then(normalize_capability);
+                sanitized.stale_reason = sanitized
+                    .stale_reason
+                    .as_deref()
+                    .and_then(|s| normalize_provenance_field(s, MAX_PROVENANCE_CHARS));
+                if sanitized.stale_reason.is_none() {
+                    sanitized.stale_since = None;
+                }
             }
             if let Some(&idx) = by_id.get(&sanitized.id) {
                 if file.entries[idx].sensitivity == Sensitivity::LocalOnly {
@@ -1228,5 +1502,98 @@ mod tests {
         assert_eq!(local_items.len(), 1);
         assert_eq!(local_items[0].id, promoted.id);
         assert_eq!(local_items[0].text, "Now strictly local note.");
+    }
+
+    #[test]
+    fn lifecycle_actions_reverify_update_keep_and_forget_manage_stale_provenance() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemoryStore::open(dir.path().join("memory.json"));
+
+        let created = store
+            .upsert_with_provenance(
+                new_mem(
+                    "Build container images with docker compose.",
+                    Scope::Project("github.com/oxstack/ox".into()),
+                    Kind::Fact,
+                    Sensitivity::Private,
+                    true,
+                ),
+                MemoryProvenance {
+                    source_run: Some("turn-42".into()),
+                    verified_at: Some(1_700_000_000),
+                    verified_host: Some("host-a".into()),
+                    applies_to_capability: Some("Docker".into()),
+                },
+            )
+            .unwrap()
+            .entry()
+            .clone();
+        assert_eq!(created.applies_to_capability.as_deref(), Some("docker"));
+        assert_eq!(created.source_run.as_deref(), Some("turn-42"));
+
+        // Mark stale when command fails
+        let stale = store
+            .mark_stale(
+                &created.id,
+                "Command `docker compose build` failed (daemon unavailable).",
+                1_700_000_500,
+                "host-a",
+            )
+            .unwrap();
+        assert!(stale.stale_reason.is_some());
+        assert_eq!(stale.stale_since, Some(1_700_000_500));
+
+        // Reverify when capability is still missing keeps it stale
+        let missing_caps = BTreeSet::from(["linux".to_string(), "git".to_string()]);
+        let outcome = store
+            .reverify(&created.id, "host-a", Some(&missing_caps), 1_700_000_600)
+            .unwrap();
+        assert!(matches!(outcome, ReverifyOutcome::StillStale { .. }));
+
+        // Reverify when capability returns clears stale and updates verified_at
+        let with_docker = BTreeSet::from(["linux".to_string(), "docker".to_string()]);
+        let ReverifyOutcome::Verified(verified) = store
+            .reverify(&created.id, "host-b", Some(&with_docker), 1_700_001_000)
+            .unwrap()
+        else {
+            panic!("expected reverify to succeed");
+        };
+        assert_eq!(verified.stale_reason, None);
+        assert_eq!(verified.stale_since, None);
+        assert_eq!(verified.verified_at, Some(1_700_001_000));
+        assert_eq!(verified.verified_host.as_deref(), Some("host-b"));
+
+        // Mark stale again, then Keep clears stale state
+        store
+            .mark_stale(&created.id, "Age check", 1_700_002_000, "host-b")
+            .unwrap();
+        let kept = store.keep_fresh(&created.id, "host-b").unwrap();
+        assert_eq!(kept.stale_reason, None);
+        assert_eq!(kept.stale_since, None);
+
+        // Mark stale again, then Update (edit_entry) updates text and clears stale
+        let stale2 = store
+            .mark_stale(&created.id, "Outdated flags", 1_700_003_000, "host-b")
+            .unwrap();
+        let EditOutcome::Saved(edited) = store
+            .edit_entry(
+                &created.id,
+                stale2.seq,
+                "Build container images with docker buildx.",
+                "host-b",
+            )
+            .unwrap()
+        else {
+            panic!("expected edit to save");
+        };
+        assert_eq!(edited.stale_reason, None);
+        assert_eq!(edited.text, "Build container images with docker buildx.");
+
+        // Forget scrubs provenance from tombstone
+        let forgotten = store.forget(&created.id, "host-b").unwrap();
+        assert!(forgotten.deleted);
+        assert_eq!(forgotten.source_run, None);
+        assert_eq!(forgotten.applies_to_capability, None);
+        assert_eq!(forgotten.verified_at, None);
     }
 }

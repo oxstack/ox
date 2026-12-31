@@ -125,6 +125,9 @@ pub(crate) struct Access {
     project_actions: bool,
     transcript_search: bool,
     quota_resume: bool,
+    execution_planner: bool,
+    memory_freshness: bool,
+    portable_task: bool,
     ready: bool,
     projects: HashSet<PathBuf>,
     routes: HashSet<Route>,
@@ -183,6 +186,15 @@ impl Access {
                     self.quota_resume = capabilities
                         .iter()
                         .any(|c| c == ox_desk_core::host_protocol::QUOTA_RESUME_CAPABILITY);
+                    self.execution_planner = capabilities
+                        .iter()
+                        .any(|c| c == ox_desk_core::host_protocol::EXECUTION_PLANNER_CAPABILITY);
+                    self.memory_freshness = capabilities
+                        .iter()
+                        .any(|c| c == ox_desk_core::host_protocol::MEMORY_FRESHNESS_CAPABILITY);
+                    self.portable_task = capabilities
+                        .iter()
+                        .any(|c| c == ox_desk_core::host_protocol::PORTABLE_TASK_CAPABILITY);
                     self.ready = true;
                     self.projects = projects.into_iter().collect();
                     self.routes = routes.into_iter().collect();
@@ -497,6 +509,29 @@ impl Access {
                 if !self.quota_resume =>
             {
                 "Update OX on this host to use quota auto-resume or idle compaction.".into()
+            }
+            Action::BuildExecutionPlan(_) if !self.execution_planner => {
+                "Update OX on this host to use the Execution Planner.".into()
+            }
+            Action::BuildExecutionPlan(req) if !req.is_valid() => {
+                "Check the execution planner request bounds and try again.".into()
+            }
+            Action::PreflightPortableTask(_) if !self.portable_task => {
+                "Update OX on this host to inspect portable tasks.".into()
+            }
+            Action::PreflightPortableTask(req) if !req.is_valid() => {
+                "Check the portable task preflight parameters and try again.".into()
+            }
+            Action::ManageMemoryLifecycle(..) if !self.memory_freshness => {
+                "Update OX on this host to manage memory freshness.".into()
+            }
+            Action::ManageMemoryLifecycle(thread, op)
+                if thread
+                    .as_ref()
+                    .is_some_and(|t| t.is_empty() || t.len() > 256)
+                    || !op.is_valid() =>
+            {
+                "Provide a valid memory identifier and note text.".into()
             }
             _ if self.class == crate::admin::DeviceClass::Desktop => {
                 "This action is unavailable over a remote desktop connection.".into()
@@ -842,6 +877,20 @@ impl Access {
                             && approval.is_none()
                             && !thread.is_empty()
                             && thread.len() <= 256
+                    }
+                    Action::BuildExecutionPlan(req) => {
+                        self.execution_planner && approval.is_none() && req.is_valid()
+                    }
+                    Action::PreflightPortableTask(req) => {
+                        self.portable_task && approval.is_none() && req.is_valid()
+                    }
+                    Action::ManageMemoryLifecycle(thread, op) => {
+                        self.memory_freshness
+                            && approval.is_none()
+                            && thread
+                                .as_ref()
+                                .is_none_or(|t| !t.is_empty() && t.len() <= 256)
+                            && op.is_valid()
                     }
                     Action::YoloGrant(id, _) | Action::LinkedShellGrant(id, _) => {
                         approval.is_none() && !id.is_empty() && id.len() <= 512
@@ -2314,5 +2363,120 @@ mod tests {
             );
             assert!(capable.permit(&app, &request));
         }
+    }
+
+    #[test]
+    fn planner_portable_task_and_memory_freshness_enforce_capabilities_and_bounds() {
+        let (_dir, app) = cold_app();
+        let scope = Scope {
+            project: "/approved".into(),
+            route: Runtime::Codex.route(None),
+        };
+        let mut legacy = Access {
+            class: crate::admin::DeviceClass::Phone,
+            ..Access::default()
+        };
+        assert!(legacy.permit(&app, &Client::Hello { version: VERSION }));
+        legacy
+            .host(
+                &app,
+                &serde_json::to_vec(&Server::Hello {
+                    version: VERSION,
+                    projects: vec!["/approved".into()],
+                    routes: vec![scope.route.clone()],
+                    capabilities: vec![],
+                    host: None,
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        assert!(legacy.permit(
+            &app,
+            &Client::Subscribe {
+                scope: Some(scope.clone()),
+                terminal: false,
+                after: None,
+            },
+        ));
+
+        let mut capable = Access {
+            class: crate::admin::DeviceClass::Phone,
+            ..Access::default()
+        };
+        assert!(capable.permit(&app, &Client::Hello { version: VERSION }));
+        capable
+            .host(
+                &app,
+                &serde_json::to_vec(&Server::Hello {
+                    version: VERSION,
+                    projects: vec!["/approved".into()],
+                    routes: vec![scope.route.clone()],
+                    capabilities: vec![
+                        ox_desk_core::host_protocol::EXECUTION_PLANNER_CAPABILITY.into(),
+                        ox_desk_core::host_protocol::MEMORY_FRESHNESS_CAPABILITY.into(),
+                        ox_desk_core::host_protocol::PORTABLE_TASK_CAPABILITY.into(),
+                    ],
+                    host: None,
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        assert!(capable.permit(
+            &app,
+            &Client::Subscribe {
+                scope: Some(scope.clone()),
+                terminal: false,
+                after: None,
+            },
+        ));
+
+        for action in [
+            Action::BuildExecutionPlan(ox_desk_core::planner::ExecutionPlanRequest {
+                thread: Some("t1".into()),
+                draft_hint: Some("run fast api".into()),
+            }),
+            Action::PreflightPortableTask(Box::new(
+                ox_desk_core::portable_task::PortablePreflightRequest {
+                    thread: "t1".into(),
+                    destination_host: Some("peer-1".into()),
+                    target_route: None,
+                    context_chips: vec!["src/lib.rs".into()],
+                    include_export_bundle: false,
+                },
+            )),
+            Action::ManageMemoryLifecycle(
+                Some("t1".into()),
+                ox_desk_core::portable_task::MemoryLifecycleAction::Reverify { id: "mem-1".into() },
+            ),
+        ] {
+            let req = Client::Act {
+                id: "w4-req".into(),
+                scope: scope.clone(),
+                action,
+                approval: None,
+            };
+            assert!(!legacy.permit(&app, &req));
+            assert_eq!(
+                legacy.invalid(&app, &req).unwrap().0.as_deref(),
+                Some("w4-req")
+            );
+            assert!(capable.permit(&app, &req));
+        }
+
+        // Oversized draft_hint or invalid thread must be rejected with correlated error.
+        let bad_plan = Client::Act {
+            id: "bad-plan".into(),
+            scope,
+            action: Action::BuildExecutionPlan(ox_desk_core::planner::ExecutionPlanRequest {
+                thread: None,
+                draft_hint: Some("x".repeat(4096)),
+            }),
+            approval: None,
+        };
+        assert!(!capable.permit(&app, &bad_plan));
+        assert_eq!(
+            capable.invalid(&app, &bad_plan).unwrap().0.as_deref(),
+            Some("bad-plan")
+        );
     }
 }

@@ -213,12 +213,15 @@ pub enum MemoryAction {
         sensitivity: ox_memory::Sensitivity,
         pin: bool,
         tags: Vec<String>,
+        applies_to_capability: Option<String>,
     },
     Edit {
         previous: ox_memory::MemoryEntry,
         text: String,
     },
     Pin(ox_memory::MemoryEntry),
+    Reverify(String),
+    Keep(String),
     Forget(String),
 }
 
@@ -255,6 +258,18 @@ struct RemoteMemoryEntry {
     #[serde(default)]
     saved_here: bool,
     #[serde(default)]
+    source_run: Option<String>,
+    #[serde(default)]
+    verified_at: Option<i64>,
+    #[serde(default)]
+    verified_host: Option<String>,
+    #[serde(default)]
+    applies_to_capability: Option<String>,
+    #[serde(default)]
+    stale_reason: Option<String>,
+    #[serde(default)]
+    stale_since: Option<i64>,
+    #[serde(default)]
     edit: Option<RemoteMemoryEdit>,
 }
 
@@ -282,6 +297,7 @@ pub fn memory(
             sensitivity,
             pin,
             tags,
+            applies_to_capability,
         } => json!({
             "action": "add_project_memory",
             "text": text,
@@ -290,6 +306,7 @@ pub fn memory(
             "sensitivity": sensitivity.as_str(),
             "pin": pin,
             "tags": tags,
+            "applies_to_capability": applies_to_capability,
         }),
         MemoryAction::Edit { previous, text } => json!({
             "action": "edit_project_memory",
@@ -301,6 +318,14 @@ pub fn memory(
             "action": "pin_project_memory",
             "id": entry.id,
             "pin": !entry.pin,
+        }),
+        MemoryAction::Reverify(id) => json!({
+            "action": "reverify_project_memory",
+            "id": id,
+        }),
+        MemoryAction::Keep(id) => json!({
+            "action": "keep_project_memory",
+            "id": id,
         }),
         MemoryAction::Forget(id) => json!({
             "action": "forget_project_memory",
@@ -365,6 +390,13 @@ pub fn memory(
                 },
                 seq,
                 deleted: false,
+                source_run: row.source_run,
+                verified_at: row.verified_at,
+                verified_host: row.verified_host,
+                applies_to_capability: row.applies_to_capability,
+                stale_reason: row.stale_reason,
+                stale_since: row.stale_since,
+                ..Default::default()
             }
         })
         .collect();

@@ -451,6 +451,31 @@ pub fn select_for_continuation(
     select_history(items, "", window)
 }
 
+/// Extract the task objective and deterministic budgeted conversation excerpt
+/// for a [`crate::portable_task::PortableTaskBundle`].
+pub fn portable_objective_and_excerpt(
+    timeline: &Timeline,
+    fallback_title: &str,
+) -> (String, Vec<Carried>, u32, u32) {
+    let mut source_items = handoff_items(timeline);
+    let _ = strip_carried_context(&mut source_items);
+    let objective = source_items
+        .iter()
+        .find(|i| i.kind == Kind::User)
+        .map(|i| one_line(&i.text, 280))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| one_line(fallback_title, 280));
+    match select_for_continuation(&source_items, Some(DEFAULT_CONTEXT)) {
+        Ok(sel) => (objective, sel.carried, sel.refs.total, sel.refs.omitted),
+        Err(_) => (
+            objective,
+            Vec::new(),
+            source_items.len() as u32,
+            source_items.len() as u32,
+        ),
+    }
+}
+
 fn select_history(
     items: &[SourceItem],
     request: &str,

@@ -1146,6 +1146,9 @@ impl Store {
         session.capabilities.extend([
             crate::host_protocol::SIDE_CHAT_CAPABILITY.into(),
             crate::host_protocol::REVIEW_GUIDE_CAPABILITY.into(),
+            crate::host_protocol::EXECUTION_PLANNER_CAPABILITY.into(),
+            crate::host_protocol::MEMORY_FRESHNESS_CAPABILITY.into(),
+            crate::host_protocol::PORTABLE_TASK_CAPABILITY.into(),
         ]);
         session.capabilities.push("open".into());
         session

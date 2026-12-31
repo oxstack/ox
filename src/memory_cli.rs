@@ -35,6 +35,8 @@ fn run_in(args: &[OsString], cwd: &Path, store: MemoryStore) -> Result<u8, Relay
         "add" | "save" => cmd_add(&store, &rest, &project, &host),
         "pin" => cmd_pin(&store, &rest, true, &host),
         "unpin" => cmd_pin(&store, &rest, false, &host),
+        "reverify" => cmd_reverify(&store, &rest, &host),
+        "keep" => cmd_keep(&store, &rest, &host),
         "rm" | "forget" | "delete" => cmd_rm(&store, &rest, &host),
         "brief" => cmd_brief(&store, &rest, &project, &host),
         other => Err(RelayError::from(format!(
@@ -83,21 +85,29 @@ fn cmd_list(
         println!("No memories stored.");
         return Ok(0);
     }
-    for entry in items {
+    let freshness = ox_memory::FreshnessContext::for_local_host(host, std::iter::empty());
+    for raw_entry in items {
+        let entry = raw_entry.with_evaluated_freshness(&freshness);
         let pin = if entry.pin { "*" } else { " " };
         let tags = if entry.tags.is_empty() {
             String::new()
         } else {
             format!(" [{}]", entry.tags.join(","))
         };
+        let stale = entry
+            .stale_reason
+            .as_deref()
+            .map(|r| format!(" (STALE: {r})"))
+            .unwrap_or_default();
         println!(
-            "{pin} {}  {:<14} {:<10} {:<10} {}{}",
+            "{pin} {}  {:<14} {:<10} {:<10} {}{}{}",
             entry.id,
             entry.kind.as_str(),
             entry.sensitivity.as_str(),
             entry.scope.short_label(),
             entry.text,
-            tags
+            tags,
+            stale
         );
     }
     Ok(0)
@@ -191,6 +201,7 @@ fn cmd_add(
     let mut pin = false;
     let mut tags = Vec::new();
     let mut id: Option<String> = None;
+    let mut capability: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -216,6 +227,10 @@ fn cmd_add(
                     }
                 }
             }
+            "--capability" => {
+                let val = next_val(args, &mut i, "--capability")?;
+                capability = Some(val.to_string());
+            }
             "--id" => {
                 let val = next_val(args, &mut i, "--id")?;
                 id = Some(val.to_string());
@@ -231,17 +246,27 @@ fn cmd_add(
     }
 
     let text = text_parts.join(" ");
+    let verified = kind == Kind::Fact || capability.is_some();
+    let provenance = ox_memory::MemoryProvenance {
+        source_run: None,
+        verified_at: verified.then_some(ox_memory::now_secs()),
+        verified_host: verified.then(|| host.to_string()),
+        applies_to_capability: capability,
+    };
     let outcome = store
-        .upsert(NewMemory {
-            id,
-            scope,
-            kind,
-            sensitivity,
-            text,
-            tags,
-            pin,
-            source_host: host.to_string(),
-        })
+        .upsert_with_provenance(
+            NewMemory {
+                id,
+                scope,
+                kind,
+                sensitivity,
+                text,
+                tags,
+                pin,
+                source_host: host.to_string(),
+            },
+            provenance,
+        )
         .map_err(err)?;
     let entry = outcome.entry();
     println!(
@@ -279,6 +304,35 @@ fn cmd_rm(store: &MemoryStore, args: &[String], host: &str) -> Result<u8, RelayE
     };
     let entry = store.forget(id, host).map_err(err)?;
     println!("removed {} {}", entry.id, entry.text);
+    Ok(0)
+}
+
+fn cmd_reverify(store: &MemoryStore, args: &[String], host: &str) -> Result<u8, RelayError> {
+    let Some(id) = args.first() else {
+        return Err(RelayError::from("Usage: ox memory reverify <id>"));
+    };
+    let caps = ox_memory::detect_local_capabilities(std::iter::empty());
+    match store
+        .reverify(id, host, Some(&caps), ox_memory::now_secs())
+        .map_err(err)?
+    {
+        ox_memory::ReverifyOutcome::Verified(entry) => {
+            println!("reverified {} {}", entry.id, entry.text);
+            Ok(0)
+        }
+        ox_memory::ReverifyOutcome::StillStale { entry, reason } => {
+            println!("still_stale {} ({reason})", entry.id);
+            Ok(1)
+        }
+    }
+}
+
+fn cmd_keep(store: &MemoryStore, args: &[String], host: &str) -> Result<u8, RelayError> {
+    let Some(id) = args.first() else {
+        return Err(RelayError::from("Usage: ox memory keep <id>"));
+    };
+    let entry = store.keep_fresh(id, host).map_err(err)?;
+    println!("kept {} {}", entry.id, entry.text);
     Ok(0)
 }
 

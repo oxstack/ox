@@ -288,6 +288,10 @@ enum MemoryAction {
         pin: bool,
         #[serde(default)]
         tags: Vec<String>,
+        #[serde(default)]
+        applies_to_capability: Option<String>,
+        #[serde(default)]
+        source_run: Option<String>,
     },
     #[serde(rename = "edit_project_memory")]
     Edit {
@@ -304,6 +308,18 @@ enum MemoryAction {
         id: String,
         pin: bool,
     },
+    #[serde(rename = "reverify_project_memory")]
+    Reverify {
+        #[serde(default)]
+        project: Option<PathBuf>,
+        id: String,
+    },
+    #[serde(rename = "keep_project_memory")]
+    Keep {
+        #[serde(default)]
+        project: Option<PathBuf>,
+        id: String,
+    },
     #[serde(rename = "forget_project_memory")]
     Forget {
         #[serde(default)]
@@ -313,13 +329,18 @@ enum MemoryAction {
 }
 impl MemoryAction {
     fn apply(self, path: PathBuf, host: &str) -> Result<Value, ox_memory::MemoryError> {
-        use ox_memory::{EditOutcome, Kind, MemoryStore, NewMemory, Scope, Sensitivity};
+        use ox_memory::{
+            EditOutcome, FreshnessContext, Kind, MemoryProvenance, MemoryStore, NewMemory,
+            ReverifyOutcome, Scope, Sensitivity, now_secs,
+        };
 
         let project_path = match &self {
             Self::Read { project }
             | Self::Add { project, .. }
             | Self::Edit { project, .. }
             | Self::Pin { project, .. }
+            | Self::Reverify { project, .. }
+            | Self::Keep { project, .. }
             | Self::Forget { project, .. } => project.as_ref(),
         };
         let canonical = match project_path {
@@ -333,6 +354,7 @@ impl MemoryAction {
             }
             None => None,
         };
+        let freshness_ctx = FreshnessContext::for_local_host(host, std::iter::empty());
         let store = MemoryStore::open(path);
         let edit_status = match self {
             Self::Read { .. } => None,
@@ -343,6 +365,8 @@ impl MemoryAction {
                 sensitivity,
                 pin,
                 tags,
+                applies_to_capability,
+                source_run,
                 ..
             } => {
                 let target_scope = match scope.as_deref().map(str::trim) {
@@ -358,16 +382,31 @@ impl MemoryAction {
                         )));
                     }
                 };
-                store.upsert(NewMemory {
-                    id: None,
-                    scope: target_scope,
-                    kind: kind.unwrap_or(Kind::Preference),
-                    sensitivity: sensitivity.unwrap_or(Sensitivity::Private),
-                    text,
-                    tags,
-                    pin,
-                    source_host: host.to_owned(),
-                })?;
+                let resolved_kind = kind.unwrap_or(Kind::Preference);
+                let has_cap = applies_to_capability
+                    .as_deref()
+                    .is_some_and(|c| !c.trim().is_empty());
+                let provenance = MemoryProvenance {
+                    source_run,
+                    verified_at: (resolved_kind == Kind::Fact || has_cap)
+                        .then_some(freshness_ctx.now_secs),
+                    verified_host: (resolved_kind == Kind::Fact || has_cap)
+                        .then(|| host.to_owned()),
+                    applies_to_capability,
+                };
+                store.upsert_with_provenance(
+                    NewMemory {
+                        id: None,
+                        scope: target_scope,
+                        kind: resolved_kind,
+                        sensitivity: sensitivity.unwrap_or(Sensitivity::Private),
+                        text,
+                        tags,
+                        pin,
+                        source_host: host.to_owned(),
+                    },
+                    provenance,
+                )?;
                 None
             }
             Self::Edit {
@@ -399,6 +438,38 @@ impl MemoryAction {
                 }
                 Some("saved")
             }
+            Self::Reverify { id, .. } => {
+                let outcome = match &canonical {
+                    Some(project) => store.reverify_for_project(
+                        project,
+                        &id,
+                        host,
+                        Some(&freshness_ctx.current_capabilities),
+                        now_secs(),
+                    )?,
+                    None => store.reverify(
+                        &id,
+                        host,
+                        Some(&freshness_ctx.current_capabilities),
+                        now_secs(),
+                    )?,
+                };
+                Some(match outcome {
+                    ReverifyOutcome::Verified(_) => "verified",
+                    ReverifyOutcome::StillStale { .. } => "still_stale",
+                })
+            }
+            Self::Keep { id, .. } => {
+                match &canonical {
+                    Some(project) => {
+                        store.keep_fresh_for_project(project, &id, host)?;
+                    }
+                    None => {
+                        store.keep_fresh(&id, host)?;
+                    }
+                }
+                Some("saved")
+            }
             Self::Forget { id, .. } => {
                 match &canonical {
                     Some(project) => {
@@ -417,12 +488,13 @@ impl MemoryAction {
         };
         let entries: Vec<_> = entries
             .into_iter()
-            .map(|entry| {
+            .map(|raw_entry| {
+                let entry = raw_entry.with_evaluated_freshness(&freshness_ctx);
                 let scope_value = match &entry.scope {
                     Scope::Global => None,
                     Scope::Project(v) | Scope::Host(v) => Some(v.as_str()),
                 };
-                json!({
+                let mut row = json!({
                     "id": entry.id,
                     "seq": entry.seq,
                     "text": entry.text,
@@ -436,7 +508,28 @@ impl MemoryAction {
                     "source_host": entry.source_host,
                     "saved_here": entry.source_host == host,
                     "edit": {"id": entry.id, "seq": entry.seq},
-                })
+                });
+                if let Some(map) = row.as_object_mut() {
+                    if let Some(v) = entry.source_run {
+                        map.insert("source_run".into(), v.into());
+                    }
+                    if let Some(v) = entry.verified_at {
+                        map.insert("verified_at".into(), v.into());
+                    }
+                    if let Some(v) = entry.verified_host {
+                        map.insert("verified_host".into(), v.into());
+                    }
+                    if let Some(v) = entry.applies_to_capability {
+                        map.insert("applies_to_capability".into(), v.into());
+                    }
+                    if let Some(v) = entry.stale_reason {
+                        map.insert("stale_reason".into(), v.into());
+                    }
+                    if let Some(v) = entry.stale_since {
+                        map.insert("stale_since".into(), v.into());
+                    }
+                }
+                row
             })
             .collect();
         let mut result = json!({"entries": entries});
@@ -1853,6 +1946,8 @@ mod memory_tests {
             sensitivity: None,
             pin: false,
             tags: Vec::new(),
+            applies_to_capability: None,
+            source_run: None,
         }
         .apply(path.clone(), "fixture")
         .unwrap();
@@ -1977,6 +2072,8 @@ mod memory_tests {
             sensitivity: Some(Sensitivity::LocalOnly),
             pin: true,
             tags: vec!["workflow".into()],
+            applies_to_capability: None,
+            source_run: None,
         }
         .apply(path.clone(), "local")
         .unwrap();

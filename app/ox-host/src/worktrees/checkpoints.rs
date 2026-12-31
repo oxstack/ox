@@ -316,6 +316,16 @@ fn lookup(git: &Checkout, state: &Path, scope: &Scope, id: &str, turn: &str) -> 
     }
     Ok(point)
 }
+
+/// Latest hidden Git checkpoint reference (`refs/ox/checkpoints/...`) recorded for `(scope, id)`.
+pub(crate) fn latest_reference(state: &Path, scope: &Scope, id: &str) -> Option<String> {
+    load(&file(state, scope, id))
+        .ok()?
+        .into_iter()
+        .find(|p| p.reference.starts_with("refs/ox/checkpoints/"))
+        .map(|p| p.reference)
+}
+
 pub(crate) fn inspect(scope: &Scope, id: &str, turn: &str, policy: &GitDiffPolicy) -> GitDiffView {
     let label = "Before turn · working tree";
     checkout(&scope.project, policy, |git| {

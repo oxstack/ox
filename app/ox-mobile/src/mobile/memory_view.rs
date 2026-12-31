@@ -25,6 +25,8 @@ enum Pending {
     Add,
     Edit,
     Pin,
+    Reverify,
+    Keep,
     Forget,
 }
 
@@ -33,6 +35,8 @@ struct Draft {
     _subscription: Subscription,
     tags: Entity<InputState>,
     _tags_subscription: Subscription,
+    capability: Entity<InputState>,
+    _capability_subscription: Subscription,
     scope: ScopeChoice,
     kind: KindChoice,
     sensitivity: SensitivityChoice,
@@ -272,6 +276,17 @@ impl Mobile {
                 cx.notify();
             }
         });
+        let capability = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Host capability, e.g. docker, ios-simulator, gpu (optional)")
+        });
+        let capability_subscription =
+            cx.subscribe_in(&capability, window, |_, _, event, window, cx| {
+                keyboard(event, window, cx);
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            });
         let default_scope = if state.project.is_some() && !state.all_scopes {
             ScopeChoice::Project
         } else {
@@ -282,6 +297,8 @@ impl Mobile {
             _subscription: subscription,
             tags,
             _tags_subscription: tags_subscription,
+            capability,
+            _capability_subscription: capability_subscription,
             scope: default_scope,
             kind: KindChoice::Preference,
             sensitivity: SensitivityChoice::Private,
@@ -332,6 +349,8 @@ impl Mobile {
             },
             None => {
                 let tags = project_memory::parse_tags(&draft.tags.read(cx).value());
+                let applies_to_capability =
+                    project_memory::normalize_capability(&draft.capability.read(cx).value());
                 let project = match draft.scope {
                     ScopeChoice::Project => state.project.clone(),
                     ScopeChoice::Global | ScopeChoice::Host => state.active_project(),
@@ -344,6 +363,7 @@ impl Mobile {
                     sensitivity: Some(draft.sensitivity.as_str().to_owned()),
                     pin: draft.pin,
                     tags,
+                    applies_to_capability,
                 }
             }
         };
@@ -376,6 +396,10 @@ impl Mobile {
             project_memory::Request::Add { project, .. } => (Pending::Add, project.as_ref()),
             project_memory::Request::Edit { project, .. } => (Pending::Edit, project.as_ref()),
             project_memory::Request::Pin { project, .. } => (Pending::Pin, project.as_ref()),
+            project_memory::Request::Reverify { project, .. } => {
+                (Pending::Reverify, project.as_ref())
+            }
+            project_memory::Request::Keep { project, .. } => (Pending::Keep, project.as_ref()),
             project_memory::Request::Forget { project, .. } => (Pending::Forget, project.as_ref()),
         };
         if let Some(project) = request_project
@@ -436,9 +460,20 @@ impl Mobile {
                             (Pending::Add, None)
                             | (Pending::Edit, Some(EditStatus::Saved))
                             | (Pending::Pin, Some(EditStatus::Saved))
+                            | (
+                                Pending::Reverify,
+                                Some(EditStatus::Verified | EditStatus::Saved),
+                            )
+                            | (Pending::Keep, Some(EditStatus::Kept | EditStatus::Saved))
                             | (Pending::Forget, Some(EditStatus::Deleted)) => {
                                 state.draft = None;
                                 state.saved = true;
+                            }
+                            (Pending::Reverify, Some(EditStatus::StillStale)) => {
+                                state.error = Some(
+                                    "Still stale on this host: required capability is not currently available."
+                                        .into(),
+                                );
                             }
                             (Pending::Edit, Some(EditStatus::Stale | EditStatus::Unavailable)) => {}
                             (Pending::Edit, None) => {
@@ -580,6 +615,7 @@ impl Mobile {
         if let Some(draft) = &state.draft {
             let focus = draft.text.read(cx).focus_handle(cx);
             let tags_focus = draft.tags.read(cx).focus_handle(cx);
+            let cap_focus = draft.capability.read(cx).focus_handle(cx);
             let draft_id = draft.text.entity_id();
             let expected = draft.edit.as_ref().map(|edit| edit.base.clone());
             let text = draft.text.read(cx).value();
@@ -736,6 +772,12 @@ impl Mobile {
                             .min_h(px(arcade::TOUCH_TARGET))
                             .disabled(busy),
                         tags_focus,
+                    ))
+                    .child(keyboard_on_tap(
+                        Input::new(&draft.capability)
+                            .min_h(px(arcade::TOUCH_TARGET))
+                            .disabled(busy),
+                        cap_focus,
                     ));
             }
             if let Some(edit) = &draft.edit {
@@ -930,28 +972,68 @@ impl Mobile {
                     ));
                 } else {
                     view = view.children(filtered.into_iter().enumerate().map(|(index, entry)| {
+                        let is_stale = entry.stale_reason.is_some();
                         let mut row = arcade::card(palette)
                             .gap(px(6.))
-                            .child(div().text_sm().text_color(rgb(palette.fg)).child(
-                                conversation_rows::selectable(
-                                    format!("memory-text-{index}"),
-                                    entry.text.clone(),
-                                ),
-                            ))
+                            .when(is_stale, |card| card.border_color(rgb(palette.warning)))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_sm()
+                                            .text_color(rgb(palette.fg))
+                                            .child(conversation_rows::selectable(
+                                                format!("memory-text-{index}"),
+                                                entry.text.clone(),
+                                            )),
+                                    )
+                                    .when(is_stale, |r| {
+                                        r.child(arcade::status_pill(
+                                            palette,
+                                            Tone::Warning,
+                                            "STALE",
+                                            cx,
+                                        ))
+                                    }),
+                            )
+                            .when_some(entry.stale_reason.as_deref(), |card, reason| {
+                                card.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(palette.warning))
+                                        .child(format!("! {reason}")),
+                                )
+                            })
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(rgb(palette.muted))
                                     .child(entry.detail_for(state.all_scopes || !has_project)),
-                            );
+                            )
+                            .when_some(entry.provenance_line(), |card, prov| {
+                                card.child(
+                                    div().text_xs().text_color(rgb(palette.muted)).child(prov),
+                                )
+                            });
                         if let Some(target) = entry
                             .edit_target()
                             .filter(|target| !duplicates.contains(target.revision.id.as_str()))
                         {
                             let pin_id = target.revision.id.clone();
+                            let reverify_id = target.revision.id.clone();
+                            let keep_id = target.revision.id.clone();
                             let next_pin = !entry.pinned;
                             let forget_id = target.revision.id.clone();
                             let project_for_pin = active_project.clone();
+                            let project_for_reverify = active_project.clone();
+                            let project_for_keep = active_project.clone();
                             let project_for_forget = active_project.clone();
                             row = row.child(
                                 div()
@@ -959,22 +1041,70 @@ impl Mobile {
                                     .flex_wrap()
                                     .justify_end()
                                     .gap_2()
+                                    .when(is_stale, |actions| {
+                                        actions
+                                            .child(
+                                                button(("reverify-memory-note", index), "Reverify")
+                                                    .disabled(busy || state.draft.is_some())
+                                                    .on_click(cx.listener(
+                                                        move |app, _, window, cx| {
+                                                            if app.memory_view_current(generation) {
+                                                                arcade::haptics::trigger(
+                                                                    arcade::haptics::Haptic::Light,
+                                                                );
+                                                                app.request_project_memory(
+                                                                    project_memory::Request::Reverify {
+                                                                        project: project_for_reverify.clone(),
+                                                                        id: reverify_id.clone(),
+                                                                    },
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            }
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                button(("keep-memory-note", index), "Keep")
+                                                    .disabled(busy || state.draft.is_some())
+                                                    .on_click(cx.listener(
+                                                        move |app, _, window, cx| {
+                                                            if app.memory_view_current(generation) {
+                                                                arcade::haptics::trigger(
+                                                                    arcade::haptics::Haptic::Light,
+                                                                );
+                                                                app.request_project_memory(
+                                                                    project_memory::Request::Keep {
+                                                                        project: project_for_keep.clone(),
+                                                                        id: keep_id.clone(),
+                                                                    },
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            }
+                                                        },
+                                                    )),
+                                            )
+                                    })
                                     .child(
-                                        button(("edit-memory-note", index), "Edit")
-                                            .accessibility_label("Edit memory note")
-                                            .disabled(busy || state.draft.is_some())
-                                            .on_click(cx.listener(move |app, _, window, cx| {
-                                                if app.memory_view_current(generation) {
-                                                    arcade::haptics::trigger(
-                                                        arcade::haptics::Haptic::Light,
-                                                    );
-                                                    app.open_memory_draft(
-                                                        Some(target.clone()),
-                                                        window,
-                                                        cx,
-                                                    );
-                                                }
-                                            })),
+                                        button(
+                                            ("edit-memory-note", index),
+                                            if is_stale { "Update" } else { "Edit" },
+                                        )
+                                        .accessibility_label("Edit memory note")
+                                        .disabled(busy || state.draft.is_some())
+                                        .on_click(cx.listener(move |app, _, window, cx| {
+                                            if app.memory_view_current(generation) {
+                                                arcade::haptics::trigger(
+                                                    arcade::haptics::Haptic::Light,
+                                                );
+                                                app.open_memory_draft(
+                                                    Some(target.clone()),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }
+                                        })),
                                     )
                                     .child(
                                         button(

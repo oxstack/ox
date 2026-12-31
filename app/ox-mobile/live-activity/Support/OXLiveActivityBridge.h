@@ -15,6 +15,13 @@ extern "C" {
 // push data.
 void ox_live_activity_start(double startedAtEpoch);
 void ox_live_activity_update(const char *phase, double startedAtEpoch);
+void ox_live_activity_update_fleet(
+    const char *phase,
+    double startedAtEpoch,
+    int32_t workingCount,
+    int32_t needsYouCount,
+    int32_t readyCount
+);
 void ox_live_activity_end(void);
 
 // Token-enabled, app-started activity for one exact turn.

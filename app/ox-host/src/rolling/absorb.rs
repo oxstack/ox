@@ -134,6 +134,7 @@ pub(crate) fn merge(state: &Path, other: &Path) -> io::Result<()> {
     crate::engine::pr_watch::absorb_sidecar(state, other)?;
     crate::repo_config::absorb_sidecar(state, other)?;
     crate::engine::quota_resume::absorb_sidecar(state, other)?;
+    merge_memory_sidecar(state, other)?;
     if !other.join(crate::durable::LEDGER).exists() && !other.join(crate::durable::QUEUES).exists()
     {
         return Ok(());
@@ -237,6 +238,35 @@ fn copy_missing(from: &Path, to: &Path) -> io::Result<()> {
         }
     }
     fs::File::open(to)?.sync_all()
+}
+
+/// If a secondary generation directory wrote a separate `memory.json`, copy it
+/// when the primary has none or merge its shareable entries cleanly.
+fn merge_memory_sidecar(state: &Path, other: &Path) -> io::Result<()> {
+    let from = other.join("memory.json");
+    if !from.try_exists()? {
+        return Ok(());
+    }
+    let to = state.join("memory.json");
+    if !to.try_exists()? {
+        let mut copy = tempfile::NamedTempFile::new_in(state)?;
+        io::copy(&mut fs::File::open(&from)?, copy.as_file_mut())?;
+        copy.as_file().sync_all()?;
+        match copy.persist_noclobber(&to) {
+            Ok(_) => (),
+            Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => (),
+            Err(e) => return Err(e.error),
+        }
+        return fs::File::open(state)?.sync_all();
+    }
+    let other_store = ox_memory::MemoryStore::open(&from);
+    let primary_store = ox_memory::MemoryStore::open(&to);
+    if let Ok((delta, _)) = other_store.export_peer_since(0)
+        && !delta.is_empty()
+    {
+        let _ = primary_store.merge_remote(&delta);
+    }
+    Ok(())
 }
 
 /// Session moves are keyed by operation. Unread fields stay as written.

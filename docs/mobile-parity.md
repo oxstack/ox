@@ -138,6 +138,53 @@ you change the draft, the outbox shows the error and keeps the original
 follow-up, context and attachments. Use **Retry queue** when a turn is running
 or **Dismiss** to remove the saved follow-up.
 
+## Execution planner, Mission Control, memory freshness and portable tasks
+
+Before sending a prompt on Desktop or Mobile, choose **Plan run…** to open the
+optional **Execution Planner** (`execution_planner` capability on protocol 13,
+minimum 12). The host builds a read-only `ExecutionPlan` uniting configured
+routes, remaining subscription quota windows, paired host hardware and load,
+and `ox-memory` `RoutingPolicy` rules into selectable presets (**Current
+subscription**, **Fast API**, **Economical**, **Parallel fleet**, and **Local
+private**). Direct **Send** never waits on or requires the planner. Any preset
+that changes billing or provider from the active route displays a **Billing
+change** badge, is never pre-selected silently, and updates the composer target
+route only after an explicit selection and **Apply plan** (never auto-sending).
+**Local private** recommends only routes that satisfy the `LocalOnly`
+sensitivity ceiling (never cloud subscription accounts or Google Antigravity).
+
+On OX Mobile Home, toggle **Mission Control** (or **Settings → WORKSPACE →
+Mission Control on Home**, saved locally on the device) for a decision-first
+overview header (`N working · M need you · K ready for review`) and actionable
+**Needs you** (approvals, questions, quota-reset auto-resume, active host
+terminals), **Ready for review** (completed turns and workers with diff stats
+and screenshot pills), and **Working** cards. When multiple sessions or workers
+are active across hosts, the opt-in iPhone Live Activity payload carries
+additive optional fleet counts (`working_count`, `needs_you_count`,
+`ready_count`, `headline`) so Lock Screen and Dynamic Island can display a
+fleet summary such as `3 working · 1 needs you · 2 ready` while remaining
+backward compatible with single-session snapshots.
+
+Saved `ox-memory` entries support optional evidence provenance (`source_run`,
+`verified_at`, `verified_host`, `applies_to_capability`, `stale_reason`,
+`stale_since`), replicated across `memory_sync` while preserving unknown fields
+on older peers. Entries are flagged **Stale** when their required host
+capability is missing on the host or when optional `OX_MEMORY_STALE_DAYS` is
+set to a positive day limit (`0` by default, leaving age-based expiry off
+unless configured). Stale cards on Desktop and Mobile (`memory_freshness`)
+offer **Reverify**, **Update**, **Keep**, and **Forget**.
+
+From a Desktop thread header/menu or Mobile conversation **Tools**, choose
+**Continue elsewhere…** (`portable_task`) to inspect a versioned
+`PortableTaskBundle` (`portable-task-v1.json` sidecar alongside legacy move
+archives): objective and handoff excerpt, composer context chips and queued
+prompts, bounded `O_NOFOLLOW` working-tree snapshot and checkpoint reference,
+linked worker and verification summaries, and sensitivity-filtered `ox-memory`
+notes (`LocalOnly` entries are withheld from cross-host and exported bundles).
+Selecting a destination host runs live capability preflight checks (repository,
+runtime, required host capabilities, worktree readiness, and sensitivity
+policy) before **Continue on \<host\>** or **Export bundle**.
+
 ## The table
 
 ### 1. Getting started without a desktop
@@ -195,8 +242,8 @@ or **Dismiss** to remove the saved follow-up.
 | P29 | Copy selected provider keys or the Brave key to another paired host. `settings.js` `keyDestinations()`, `reviewTransfer()`, `ox-host-web/src/key_transfer.rs`. | native · 5 | `present`. Pair a destination from its invitation in **Send API keys**, then review the eligible destination and selected key records. The hosts exchange the key values directly over their authenticated link (#215). The app can require Face ID or passcode on iPhone and device lock on Android before the transfer (#379). Physical-device verification remains open. |
 | P30 | Start a worker: placement host, hardware needs, task, runtime, model, mode and permission; read worker results. `index.html` `#worker-sheet`, `#worker-results`, `app.js` worker handlers. | native · 5 | `partial`. A conversation shows linked workers for its exact route and session (#168) and can open a same-host worker conversation (#207). Start worker sends a reviewed local launch for the current project (#212). **Check linked hosts** reviews the current signed host and route inventory before an explicit launch with Read access (#237). Linked-only routes can launch on eligible linked hosts (#243). The launch checks the exact host and CPU, memory, GPU and OS requirements (#247, #251). The phone can open a linked worker on its already-paired destination after checking the current signed roster and exact conversation route (#245). Physical-device verification remains open. |
 | P31 | Continue in another runtime or model with a handoff request. `index.html` `#handoff-form`, `app.js` `handoffRoutes()`. | native · 5 | `present` - **Continue in…** offers supported runtime routes and waits for the paired host to confirm the requested handoff (#169). |
-| P32 | Move a session to another host after the current turn. `index.html` `#move-dialog`, `move-controls.js`. | native · 5 | `partial`. Move destinations reads linked destination, route and grant eligibility (#179). Move can run after the current turn (#185) or immediately when idle (#209). The app shows the signed operation state and offers Check, Cancel or Retry when available (#216). A verified receipt can open the moved conversation on an already paired destination (#226). A physical-device move remains open. |
-| P33 | OX Memory: recent activity, manage project memory, and worker-link memory grants. `index.html` `#memory-activity`, `settings.js` `memory()`, `workerLinks()`. | native · 5 | `partial`. A conversation shows recent memory activity from the paired host (#167). **OX Memory** lists the project's saved entries (#173), and the project page saves a private note (#205). **Worker links** shows the linked hosts and their memory grants (#227). The phone reviews and changes memory-sharing permission for one link (#232). Disabling sharing stops future authorization for that link. The phone can edit a saved private project note. It checks the host version and preserves the draft for review when the host changed the note (#259, #260). |
+| P32 | Move a session to another host after the current turn. `index.html` `#move-dialog`, `move-controls.js`. | native · 5 | `partial`. Move destinations reads linked destination, route and grant eligibility (#179), and **Continue elsewhere…** (`portable_task`) runs destination capability preflight over a versioned `PortableTaskBundle` (objective, context chips, queued prompts, `O_NOFOLLOW` dirty working-tree snapshot, linked workers, and sensitivity-filtered memories) or exports the bundle JSON. Move can run after the current turn (#185) or immediately when idle (#209). The app shows the signed operation state and offers Check, Cancel or Retry when available (#216). A verified receipt can open the moved conversation on an already paired destination (#226). A physical-device move remains open. |
+| P33 | OX Memory: recent activity, manage project memory, and worker-link memory grants. `index.html` `#memory-activity`, `settings.js` `memory()`, `workerLinks()`. | native · 5 | `partial`. A conversation shows recent memory activity from the paired host (#167). **OX Memory** lists the project's saved entries (#173), and the project page saves a private note (#205), including optional host capability provenance (`applies_to_capability`) and stale-entry lifecycle controls (**Reverify**, **Update**, **Keep**, **Forget**). **Worker links** shows the linked hosts and their memory grants (#227). The phone reviews and changes memory-sharing permission for one link (#232). Disabling sharing stops future authorization for that link. The phone can edit a saved private project note. It checks the host version and preserves the draft for review when the host changed the note (#259, #260). |
 
 ### 6. Advanced configuration
 
@@ -215,7 +262,7 @@ Issue #95 tracks these native capabilities and their production verification.
 | --- | --- | --- | --- |
 | N1 | Approval and question push from a self-hosted host through an OX relay, tap-through to the right host and request, including a cold launch and a resolved or offline request. | `partial`. The OCI relay (#145) supplies APNs and FCM transport and ordered enrollment. The signed host sender (#161) emits an opaque approval reference, which the paired host checks against a live request (#133). The iPhone has enrollment controls (#143) and cold-start tap routing (#147). The opt-in Android Firebase adapter receives approval notices (#149) and captures the opaque reference from a notification launch intent (#156). The opt-in build manages the active host’s enrollment (#194). A fresh signed lookup routes taps to the exact live approval or question on an already paired host with alerts enabled (#206, #236, #239, #288). An Android API 36 fixture opened a later question from a cold intent, waited for an explicit answer, and rejected replay without a second action. End-to-end delivery on signed physical devices remains open. | G6, G1, G2 |
 | N2 | Notification actions that authenticate and approve or deny the exact pending request, from a locked phone. | `partial`. The Android integration test used signed enrollment with the loopback relay and the Firebase adapter's rendered action payload. A locked notification required the emulator PIN. A wrong PIN sent no action, the correct PIN sent one exact denial, and an authenticated replay sent no second action. Physical-device delivery and verification remain open. [Paired button rehearsal](https://github.com/oxstack/ox/pull/425#issuecomment-7391891383) | G6 |
-| N3 | Live view of running sessions on the lock screen (Live Activity on iPhone). | `partial`. The opt-in widget follows the selected conversation. The host sends phase updates for the exact opted-in turn while iOS suspends OX and ends the activity when that turn completes (#448, #449). Signed widget installation and lock-screen verification remain open. | G7 |
+| N3 | Live view of running sessions on the lock screen (Live Activity on iPhone). | `partial`. The opt-in widget follows the selected conversation and supports additive optional fleet summary counts (`working_count`, `needs_you_count`, `ready_count`, `headline`) when multiple sessions or workers are active across hosts. The host sends phase updates for the exact opted-in turn while iOS suspends OX and ends the activity when that turn completes (#448, #449). Signed widget installation and lock-screen verification remain open. | G7 |
 | N4 | Optional device-owner authentication before terminal access and before copying keys to a host. | `present`. iPhone offers Face ID or passcode for terminal access (#119) and reviewed provider-key transfer (#215). Android offers device lock for both (#379). Verify the available authentication methods on physical devices. | G7 |
 
 ## Stays elsewhere, with the reason

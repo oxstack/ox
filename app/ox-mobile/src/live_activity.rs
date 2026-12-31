@@ -216,10 +216,43 @@ impl<K: PartialEq> Preview<K> {
     }
 }
 
+/// Optional aggregate fleet counts shown when multiple sessions/workers are active.
+#[cfg_attr(
+    not(all(target_os = "ios", feature = "live-activity")),
+    allow(dead_code)
+)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FleetSummary {
+    pub(crate) working_count: u32,
+    pub(crate) needs_you_count: u32,
+    pub(crate) ready_count: u32,
+}
+
+#[cfg_attr(
+    not(all(target_os = "ios", feature = "live-activity")),
+    allow(dead_code)
+)]
+impl FleetSummary {
+    pub(crate) fn should_show(self) -> bool {
+        let total = self
+            .working_count
+            .saturating_add(self.needs_you_count)
+            .saturating_add(self.ready_count);
+        total > 1 || self.ready_count > 0
+    }
+}
+
 #[cfg(all(target_os = "ios", feature = "live-activity"))]
 unsafe extern "C" {
     fn ox_live_activity_start(started_at_epoch: f64);
     fn ox_live_activity_update(phase: *const std::ffi::c_char, started_at_epoch: f64);
+    fn ox_live_activity_update_fleet(
+        phase: *const std::ffi::c_char,
+        started_at_epoch: f64,
+        working_count: i32,
+        needs_you_count: i32,
+        ready_count: i32,
+    );
     fn ox_live_activity_end();
 }
 
@@ -229,18 +262,49 @@ unsafe extern "C" {
 /// reads a non-positive value as "no timer". No other value crosses this
 /// boundary.
 #[cfg(all(target_os = "ios", feature = "live-activity"))]
+#[allow(dead_code)]
 pub(crate) fn issue(command: Command) {
+    issue_with_fleet(command, None);
+}
+
+#[cfg(all(target_os = "ios", feature = "live-activity"))]
+pub(crate) fn issue_with_fleet(command: Command, fleet: Option<FleetSummary>) {
     use std::ffi::CString;
 
-    match command {
-        Command::Start { started_at } => unsafe { ox_live_activity_start(started_at) },
-        Command::Update { phase, started_at } => {
+    let fleet = fleet.filter(|f| f.should_show());
+    match (command, fleet) {
+        (Command::End, _) => unsafe { ox_live_activity_end() },
+        (Command::Start { started_at }, Some(summary)) => {
+            let phase = CString::new(Phase::Running.name()).expect("phase names contain no NUL");
+            unsafe {
+                ox_live_activity_update_fleet(
+                    phase.as_ptr(),
+                    started_at,
+                    summary.working_count.min(i32::MAX as u32) as i32,
+                    summary.needs_you_count.min(i32::MAX as u32) as i32,
+                    summary.ready_count.min(i32::MAX as u32) as i32,
+                );
+            }
+        }
+        (Command::Update { phase, started_at }, Some(summary)) => {
+            let phase = CString::new(phase.name()).expect("phase names contain no NUL");
+            unsafe {
+                ox_live_activity_update_fleet(
+                    phase.as_ptr(),
+                    started_at.unwrap_or(0.0),
+                    summary.working_count.min(i32::MAX as u32) as i32,
+                    summary.needs_you_count.min(i32::MAX as u32) as i32,
+                    summary.ready_count.min(i32::MAX as u32) as i32,
+                );
+            }
+        }
+        (Command::Start { started_at }, None) => unsafe { ox_live_activity_start(started_at) },
+        (Command::Update { phase, started_at }, None) => {
             let phase = CString::new(phase.name()).expect("phase names contain no NUL");
             unsafe {
                 ox_live_activity_update(phase.as_ptr(), started_at.unwrap_or(0.0));
             }
         }
-        Command::End => unsafe { ox_live_activity_end() },
     }
 }
 

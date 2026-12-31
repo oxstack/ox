@@ -103,6 +103,13 @@ impl Workbench {
             cx.notify();
             return true;
         }
+        if self.planner_sheet.is_some() {
+            self.close_execution_planner(cx);
+            return true;
+        }
+        if self.dismiss_portable_task_layer(cx) {
+            return true;
+        }
         if self.launch.is_some() {
             self.close_launch(cx);
             return true;
@@ -173,6 +180,8 @@ impl Workbench {
         let can_end = store.can_end_session(&id);
         let can_launch =
             store.state() == &ox_desk_core::store::Connection::Ready && !store.in_terminal(&id);
+        let can_plan_run = can_launch && store.supports_execution_planner_for(Some(&id));
+        let can_portable_task = can_launch && store.supports_portable_task_for(&id);
         if !manage && !can_end && !can_launch {
             self.thread_edit = None;
             return None;
@@ -250,6 +259,8 @@ impl Workbench {
                 let end = view.clone();
                 let ended = id.clone();
                 let handoff = view.clone();
+                let plan_run = view.clone();
+                let portable = view.clone();
                 menu.when(has_tools, |menu| menu.item(crate::kit::menu_item(tools_label).on_click(move |_, _, cx| {
                     let _ = tools.update(cx, |s, cx| {
                         s.session_tools_open = !s.session_tools_open;
@@ -314,9 +325,19 @@ impl Workbench {
                         });
                     }),
                 ))
+                .when(can_plan_run, |menu| menu.item(
+                    crate::kit::menu_item("Plan run…").on_click(move |_, _, cx| {
+                        let _ = plan_run.update(cx, |s, cx| s.open_execution_planner(cx));
+                    }),
+                ))
                 .when(can_launch, |menu| menu.item(
                     crate::kit::menu_item("Continue in…").on_click(move |_, _, cx| {
                         let _ = handoff.update(cx, |s, cx| s.request_launch(LaunchKind::Handoff, cx));
+                    }),
+                ))
+                .when(can_portable_task, |menu| menu.item(
+                    crate::kit::menu_item("Continue elsewhere…").on_click(move |_, _, cx| {
+                        let _ = portable.update(cx, |s, cx| s.open_portable_task(None, cx));
                     }),
                 ))
                 .when(can_end, |menu| menu.item(

@@ -804,6 +804,7 @@ impl Workbench {
                             .when(show_attach, |r| r.child(attach_button))
                             .children(model)
                             .child(access)
+                            .children(self.plan_run_button(p, cx))
                             .when(effective.is_some_and(Access::bypasses_permissions), |r| {
                                 r.child(match &self.fire {
                                     Some(fire) => fire.clone().into_any_element(),

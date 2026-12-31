@@ -298,13 +298,38 @@ impl Mobile {
         )
     }
 
-    fn save_all_hosts_preferences(&mut self) {
+    pub(super) fn save_all_hosts_preferences(&mut self) {
         if self.overview.fixture {
             return;
         }
         self.error = preferences::save_all_hosts(&self.overview.prefs)
             .err()
             .map(|_| "Could not save the All hosts choice for the next launch.".into());
+    }
+
+    pub(super) fn peer_live_sessions(
+        &self,
+    ) -> Vec<(String, String, &crate::live_sessions::LiveSessions)> {
+        let mut out = Vec::new();
+        for host in self.ordered_hosts() {
+            if host.legacy
+                || Some(host.pairing.as_str()) == self.pairing.as_deref()
+                || !self.overview.prefs.includes(&host.pairing)
+            {
+                continue;
+            }
+            if let Some(feed) = self.overview.feeds.get(&host.pairing)
+                && matches!(
+                    feed.connection,
+                    Some(Connection::Online | Connection::Connecting)
+                )
+                && let Some(live) = feed.sessions.live()
+            {
+                let name = host.name.clone().unwrap_or_else(|| host.pairing.clone());
+                out.push((host.pairing.clone(), name, live));
+            }
+        }
+        out
     }
 
     pub(super) fn set_home_scope(
@@ -916,11 +941,15 @@ impl Mobile {
         if index == 0 {
             let tools = self.home_tools(entity, window, cx);
             let scene = self.home_scene(entity, window, cx);
+            let searching = !self.catalog.query.trim().is_empty();
             return column()
                 .pb_2()
                 .children(scene)
                 .children(tools)
                 .child(self.catalog.search_bar(entity, window, cx))
+                .when(!searching, |c| {
+                    c.child(self.home_mission_bar(entity, window, cx))
+                })
                 .into_any_element();
         }
         let Some(built) = &self.overview.built else {
@@ -1278,7 +1307,7 @@ impl Mobile {
 
     /// Open a thread from the overview. A thread on another host switches to
     /// that host first, as the Hosts tab does, and then opens it there.
-    fn open_overview_row(
+    pub(super) fn open_overview_row(
         &mut self,
         pairing: String,
         scope: Scope,

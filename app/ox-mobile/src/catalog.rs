@@ -450,6 +450,12 @@ impl Catalog {
         self.approval_count
     }
 
+    /// Live session rows and waiting ask sets for the active host.
+    #[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
+    pub(crate) fn live_sessions(&self) -> &LiveSessions {
+        &self.live
+    }
+
     /// How many rows this catalog's own "Needs you" filter would draw
     /// right now. Home's shortcut is shown only while this is non-zero, so a
     /// loading, disconnected, archived or no-longer-listed row never leaves a

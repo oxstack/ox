@@ -490,6 +490,55 @@
         {
           "additionalProperties": false,
           "properties": {
+            "build_execution_plan": {
+              "$ref": "#/$defs/ExecutionPlanRequest"
+            }
+          },
+          "required": [
+            "build_execution_plan"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "preflight_portable_task": {
+              "$ref": "#/$defs/PortablePreflightRequest"
+            }
+          },
+          "required": [
+            "preflight_portable_task"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "manage_memory_lifecycle": {
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/MemoryLifecycleAction"
+                }
+              ],
+              "type": "array"
+            }
+          },
+          "required": [
+            "manage_memory_lifecycle"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
             "search_threads": {
               "type": "string"
             }
@@ -3014,6 +3063,66 @@
       ],
       "type": "object"
     },
+    "ExecutionPlan": {
+      "description": "Complete pre-run execution plan snapshot returned by `ox-host`.",
+      "properties": {
+        "current_host": {
+          "type": "string"
+        },
+        "current_model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "current_route": {
+          "$ref": "#/$defs/Route"
+        },
+        "generated_at": {
+          "default": 0,
+          "format": "int64",
+          "type": "integer"
+        },
+        "options": {
+          "items": {
+            "$ref": "#/$defs/PlanOption"
+          },
+          "type": "array"
+        },
+        "unavailable": {
+          "items": {
+            "$ref": "#/$defs/UnavailablePreset"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "current_route",
+        "current_host",
+        "options"
+      ],
+      "type": "object"
+    },
+    "ExecutionPlanRequest": {
+      "additionalProperties": false,
+      "description": "Client request for an on-demand pre-run execution plan snapshot.",
+      "properties": {
+        "draft_hint": {
+          "description": "Optional bounded draft excerpt used solely to match `ox-memory` `RoutingPolicy` rules.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "thread": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "ExternalCaller": {
       "additionalProperties": false,
       "description": "A worker gateway the host does not run, such as `ox claude` in a terminal.\nThe host can verify only the OS user. `launch` is a random token private to\nthat gateway; the host keeps only its digest. `session` is the native session\nthe gateway has observed, from its resume arguments or the stock client's own\nMCP request metadata.",
@@ -4012,6 +4121,89 @@
       ],
       "type": "object"
     },
+    "MemoryLifecycleAction": {
+      "description": "Lifecycle mutation requested on an `ox-memory` entry from a session surface.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "op": {
+              "const": "reverify",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "id"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "op": {
+              "const": "keep",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "id"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "expected_seq": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "id": {
+              "type": "string"
+            },
+            "op": {
+              "const": "update",
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "id",
+            "expected_seq",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "op": {
+              "const": "forget",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "id"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "ModeRequest": {
       "description": "What a launcher asks for. `Inherit` is the default. On the wire it is a\nstring: `inherit`, a level name or a native preset name.",
       "type": "string"
@@ -4432,6 +4624,696 @@
         }
       ]
     },
+    "PlanOption": {
+      "description": "One concrete, selectable pre-run execution plan option.",
+      "properties": {
+        "billing_changes_from_current": {
+          "default": false,
+          "type": "boolean"
+        },
+        "billing_label": {
+          "type": "string"
+        },
+        "host": {
+          "description": "Display name of the execution host (e.g. `\"this computer\"` or `\"mac-studio\"`).",
+          "type": "string"
+        },
+        "host_id": {
+          "description": "Stable host identifier when targeting a paired worker host.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "host_load_label": {
+          "type": "string"
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "policy_matches": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "preset": {
+          "$ref": "#/$defs/PlanPreset"
+        },
+        "privacy_badge": {
+          "$ref": "#/$defs/PrivacyBadge"
+        },
+        "quota_remaining_pct": {
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "quota_reset_at": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "remote_host": {
+          "description": "True when `host_id` targets a remote paired host rather than the current host.",
+          "type": "boolean"
+        },
+        "route": {
+          "$ref": "#/$defs/Route"
+        },
+        "tradeoff_badges": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "warnings": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "preset",
+        "route",
+        "host",
+        "billing_label",
+        "host_load_label",
+        "privacy_badge"
+      ],
+      "type": "object"
+    },
+    "PlanPreset": {
+      "description": "Pre-run routing preset offered in the Execution Planner sheet.",
+      "enum": [
+        "current_subscription",
+        "fast_api",
+        "economical",
+        "parallel_fleet",
+        "local_private"
+      ],
+      "type": "string"
+    },
+    "PortableMemoryItem": {
+      "description": "Non-sensitive `ox-memory` item carried inside a [`PortableTaskBundle`].",
+      "properties": {
+        "applies_to_capability": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "pinned": {
+          "type": "boolean"
+        },
+        "scope": {
+          "type": "string"
+        },
+        "sensitivity": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        },
+        "verified_at": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "verified_host": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "scope",
+        "kind",
+        "sensitivity",
+        "text"
+      ],
+      "type": "object"
+    },
+    "PortablePreflightCheck": {
+      "description": "One crisp preflight readiness row shown before clicking \"Continue on <host>\".",
+      "properties": {
+        "detail": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "description": "`\"repo\"`, `\"runtime\"`, `\"capability\"`, `\"worktree\"`, or `\"sensitivity\"`.",
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/PreflightStatus"
+        }
+      },
+      "required": [
+        "status",
+        "kind",
+        "label"
+      ],
+      "type": "object"
+    },
+    "PortablePreflightRequest": {
+      "additionalProperties": false,
+      "description": "Client request for `Action::PreflightPortableTask`.",
+      "properties": {
+        "context_chips": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "destination_host": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "include_export_bundle": {
+          "default": false,
+          "type": "boolean"
+        },
+        "target_route": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Route"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "thread": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "thread"
+      ],
+      "type": "object"
+    },
+    "PortableStaleMemory": {
+      "description": "Stale memory entry surfaced in the Continue Elsewhere / Memory review card for operator action.",
+      "properties": {
+        "applies_to_capability": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "scope": {
+          "type": "string"
+        },
+        "sensitivity": {
+          "type": "string"
+        },
+        "seq": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "stale_reason": {
+          "type": "string"
+        },
+        "stale_since": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "text": {
+          "type": "string"
+        },
+        "verified_at": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "verified_host": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "seq",
+        "scope",
+        "kind",
+        "sensitivity",
+        "text",
+        "stale_reason"
+      ],
+      "type": "object"
+    },
+    "PortableTaskBundle": {
+      "description": "Versioned, self-contained Portable Development Task bundle.",
+      "properties": {
+        "context_chips": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "created_at": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "handoff_excerpt": {
+          "items": {
+            "$ref": "#/$defs/Carried"
+          },
+          "type": "array"
+        },
+        "memories": {
+          "items": {
+            "$ref": "#/$defs/PortableMemoryItem"
+          },
+          "type": "array"
+        },
+        "objective": {
+          "type": "string"
+        },
+        "omitted_items": {
+          "default": 0,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "queued_prompts": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "schema_version": {
+          "default": 1,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "source_host_id": {
+          "type": "string"
+        },
+        "source_host_name": {
+          "type": "string"
+        },
+        "source_route": {
+          "$ref": "#/$defs/Route"
+        },
+        "source_session": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "total_items": {
+          "default": 0,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "verification_summary": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "withheld_sensitive_memories": {
+          "default": 0,
+          "description": "Count only (no IDs or text) of `LocalOnly` or above-ceiling memories withheld from export.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "workers": {
+          "items": {
+            "$ref": "#/$defs/PortableWorkerSummary"
+          },
+          "type": "array"
+        },
+        "workspace": {
+          "$ref": "#/$defs/PortableWorkspaceSnapshot",
+          "default": {
+            "additions": 0,
+            "deletions": 0,
+            "dirty_files": 0
+          }
+        }
+      },
+      "required": [
+        "created_at",
+        "source_host_id",
+        "source_host_name",
+        "source_session",
+        "source_route",
+        "title",
+        "objective"
+      ],
+      "type": "object"
+    },
+    "PortableTaskDestination": {
+      "description": "One candidate destination host offered in the Continue Elsewhere picker.",
+      "properties": {
+        "capabilities": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "has_project": {
+          "type": "boolean"
+        },
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "online": {
+          "type": "boolean"
+        },
+        "os": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "routes": {
+          "items": {
+            "$ref": "#/$defs/Route"
+          },
+          "type": "array"
+        },
+        "supports_move": {
+          "type": "boolean"
+        },
+        "unavailable_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "online",
+        "supports_move",
+        "has_project"
+      ],
+      "type": "object"
+    },
+    "PortableTaskPreflight": {
+      "description": "Host reply to `Action::PreflightPortableTask`.",
+      "properties": {
+        "bundle": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PortableTaskBundle"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Populated when `include_export_bundle` is true (or for clipboard/file export)."
+        },
+        "can_continue": {
+          "type": "boolean"
+        },
+        "checks": {
+          "items": {
+            "$ref": "#/$defs/PortablePreflightCheck"
+          },
+          "type": "array"
+        },
+        "destination_host": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "destinations": {
+          "items": {
+            "$ref": "#/$defs/PortableTaskDestination"
+          },
+          "type": "array"
+        },
+        "stale_memories": {
+          "items": {
+            "$ref": "#/$defs/PortableStaleMemory"
+          },
+          "type": "array"
+        },
+        "summary": {
+          "$ref": "#/$defs/PortableTaskSummary"
+        },
+        "thread": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "thread",
+        "summary",
+        "can_continue"
+      ],
+      "type": "object"
+    },
+    "PortableTaskSummary": {
+      "description": "Compact summary chips displayed at the top of the Continue Elsewhere sheet.",
+      "properties": {
+        "active_workers": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "additions": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "branch": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "carried_items": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "checkpoint_ref": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "completed_workers": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "context_chip_count": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "deletions": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "dirty_files": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "head_commit": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "included_memories": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "objective": {
+          "type": "string"
+        },
+        "queued_prompt_count": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "title": {
+          "type": "string"
+        },
+        "total_items": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "verification_summary": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "withheld_sensitive_memories": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "title",
+        "objective",
+        "carried_items",
+        "total_items",
+        "context_chip_count",
+        "queued_prompt_count",
+        "dirty_files",
+        "additions",
+        "deletions",
+        "active_workers",
+        "completed_workers",
+        "included_memories",
+        "withheld_sensitive_memories"
+      ],
+      "type": "object"
+    },
+    "PortableWorkerSummary": {
+      "description": "Summary of a linked worker job associated with the portable task's lead session.",
+      "properties": {
+        "host": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "job_id": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "result_ref": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "runtime": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "job_id",
+        "runtime",
+        "status"
+      ],
+      "type": "object"
+    },
+    "PortableWorkspaceSnapshot": {
+      "description": "Summary of the working-tree state captured for a portable task.",
+      "properties": {
+        "additions": {
+          "default": 0,
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "branch": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "checkpoint_ref": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "deletions": {
+          "default": 0,
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "dirty_files": {
+          "default": 0,
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "head_commit": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "patch_excerpt": {
+          "description": "Bounded, `O_NOFOLLOW`-verified UTF-8 patch excerpt for dirty tracked/untracked files.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "patch_truncated": {
+          "type": "boolean"
+        },
+        "repository": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "PrWatchCall": {
       "description": "Gateway MCP operations routed via `ParentCall::PrWatch`.",
       "oneOf": [
@@ -4562,6 +5444,24 @@
         }
       },
       "type": "object"
+    },
+    "PreflightStatus": {
+      "description": "Status of a single destination capability preflight check.",
+      "enum": [
+        "ready",
+        "warning",
+        "blocked"
+      ],
+      "type": "string"
+    },
+    "PrivacyBadge": {
+      "description": "Data boundary badge displayed on each pre-run execution option.",
+      "enum": [
+        "local_only",
+        "private",
+        "standard"
+      ],
+      "type": "string"
     },
     "ProcessView": {
       "description": "One live process the host runs for a project and billing route.\n\nA Claude process serves one thread. A Codex app-server serves a scope and lists\nevery thread subscribed on it. To end a process, send `Action::EndSession(thread)`\nfor each id in `threads` (scoped to `scope`). The host refuses `EndSession` on a busy\nthread; `Action::ForceEndSession(thread)` ends it anyway, after the user confirmed.",
@@ -7316,6 +8216,91 @@
           "type": "object"
         },
         {
+          "description": "On-demand pre-run execution plan snapshot answering `Action::BuildExecutionPlan`.",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "plan": {
+              "$ref": "#/$defs/ExecutionPlan"
+            },
+            "scope": {
+              "$ref": "#/$defs/Scope"
+            },
+            "type": {
+              "const": "execution_plan",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "scope",
+            "plan"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Destination host capability preflight & bundle summary answering `Action::PreflightPortableTask`.",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "preflight": {
+              "$ref": "#/$defs/PortableTaskPreflight"
+            },
+            "scope": {
+              "$ref": "#/$defs/Scope"
+            },
+            "type": {
+              "const": "portable_task_preflight",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "scope",
+            "preflight"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Confirmation of an `ox-memory` freshness lifecycle mutation (`Action::ManageMemoryLifecycle`).",
+          "properties": {
+            "entry_id": {
+              "type": "string"
+            },
+            "id": {
+              "type": "string"
+            },
+            "scope": {
+              "$ref": "#/$defs/Scope"
+            },
+            "stale_reason": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "status": {
+              "type": "string"
+            },
+            "type": {
+              "const": "memory_lifecycle",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "scope",
+            "entry_id",
+            "status"
+          ],
+          "type": "object"
+        },
+        {
           "properties": {
             "id": {
               "type": [
@@ -7902,6 +8887,22 @@
         "thread_id",
         "title",
         "snippet"
+      ],
+      "type": "object"
+    },
+    "UnavailablePreset": {
+      "description": "Explanation when a preset has no eligible route on the host/fleet (e.g. no `LocalOnly` route).",
+      "properties": {
+        "preset": {
+          "$ref": "#/$defs/PlanPreset"
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "preset",
+        "reason"
       ],
       "type": "object"
     },

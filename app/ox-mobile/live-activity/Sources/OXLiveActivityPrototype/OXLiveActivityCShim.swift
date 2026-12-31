@@ -27,6 +27,16 @@ private let oxLiveActivityDispatcher = OXSessionLiveActivityDispatcher<OXSession
         _ = await OXSessionLiveActivityBridge.shared.start(startedAt: startedAt)
     case let .update(phase, startedAt):
         _ = await OXSessionLiveActivityBridge.shared.update(phase: phase, startedAt: startedAt)
+    case let .updateFleet(phase, startedAt, workingCount, needsYouCount, readyCount):
+        _ = await OXSessionLiveActivityBridge.shared.update(
+            OXSessionActivitySnapshot(
+                phase: phase,
+                startedAt: startedAt,
+                working_count: workingCount,
+                needs_you_count: needsYouCount,
+                ready_count: readyCount
+            )
+        )
     case let .remoteShow(generation, phase, startedAt):
         _ = await OXSessionLiveActivityBridge.shared.remoteShow(
             generation: generation,
@@ -95,6 +105,28 @@ public func ox_live_activity_copy_push_token(
 @_cdecl("ox_live_activity_end")
 public func ox_live_activity_end() {
     oxLiveActivityDispatcher.submit(.end)
+}
+
+@_cdecl("ox_live_activity_update_fleet")
+public func ox_live_activity_update_fleet(
+    _ phaseName: UnsafePointer<CChar>,
+    _ startedAtEpoch: Double,
+    _ workingCount: Int32,
+    _ needsYouCount: Int32,
+    _ readyCount: Int32
+) {
+    guard let phase = OXSessionActivityPhase(rawValue: String(cString: phaseName)) else {
+        return
+    }
+    oxLiveActivityDispatcher.submit(
+        .updateFleet(
+            phase: phase,
+            startedAt: oxLiveActivityDate(fromEpoch: startedAtEpoch),
+            workingCount: max(0, Int(workingCount)),
+            needsYouCount: max(0, Int(needsYouCount)),
+            readyCount: max(0, Int(readyCount))
+        )
+    )
 }
 
 private func oxLiveActivityDate(fromEpoch epoch: Double) -> Date? {

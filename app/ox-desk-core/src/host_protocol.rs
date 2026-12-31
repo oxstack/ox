@@ -97,6 +97,9 @@ pub fn declare_capabilities(
             PROJECT_ACTIONS_CAPABILITY,
             TRANSCRIPT_SEARCH_CAPABILITY,
             QUOTA_RESUME_CAPABILITY,
+            EXECUTION_PLANNER_CAPABILITY,
+            MEMORY_FRESHNESS_CAPABILITY,
+            PORTABLE_TASK_CAPABILITY,
         ] {
             if caps.iter().any(|c| c == cap) {
                 declared.insert(cap.into());
@@ -707,6 +710,15 @@ pub const TRANSCRIPT_SEARCH_CAPABILITY: &str = crate::transcript_search::CAPABIL
 /// Hosts that support quota-reset auto-resume (`Action::ArmQuotaResume`, `CancelQuotaResume`, `CompactThread`).
 pub const QUOTA_RESUME_CAPABILITY: &str = crate::quota_resume::CAPABILITY;
 
+/// Hosts that compute pre-run execution plans (`Action::BuildExecutionPlan`).
+pub const EXECUTION_PLANNER_CAPABILITY: &str = crate::planner::CAPABILITY;
+
+/// Hosts that track evidence-backed memory freshness & lifecycle actions (`Action::ManageMemoryLifecycle`).
+pub const MEMORY_FRESHNESS_CAPABILITY: &str = crate::portable_task::MEMORY_FRESHNESS_CAPABILITY;
+
+/// Hosts that build portable task bundles & run destination capability preflight (`Action::PreflightPortableTask`).
+pub const PORTABLE_TASK_CAPABILITY: &str = crate::portable_task::CAPABILITY;
+
 /// Hosts that store defined projects and accept `Client::EditProject`.
 pub const PROJECTS: &str = "projects";
 
@@ -1291,6 +1303,27 @@ pub enum Server {
         thread: Option<String>,
         request: GitDiffScope,
         view: GitDiffView,
+    },
+    /// On-demand pre-run execution plan snapshot answering `Action::BuildExecutionPlan`.
+    ExecutionPlan {
+        id: String,
+        scope: Scope,
+        plan: Box<crate::planner::ExecutionPlan>,
+    },
+    /// Destination host capability preflight & bundle summary answering `Action::PreflightPortableTask`.
+    PortableTaskPreflight {
+        id: String,
+        scope: Scope,
+        preflight: Box<crate::portable_task::PortableTaskPreflight>,
+    },
+    /// Confirmation of an `ox-memory` freshness lifecycle mutation (`Action::ManageMemoryLifecycle`).
+    MemoryLifecycle {
+        id: String,
+        scope: Scope,
+        entry_id: String,
+        status: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stale_reason: Option<String>,
     },
     Error {
         id: Option<String>,
